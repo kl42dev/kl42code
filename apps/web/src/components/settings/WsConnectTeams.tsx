@@ -1,0 +1,381 @@
+import type {
+  WsConnectSettingsIssue,
+  WsConnectSettingsResult,
+  WsConnectSettingsSession,
+} from "@t3tools/client-runtime/relay";
+import type {
+  WsConnectListMyTeamsResponse,
+  WsConnectTeam,
+  WsConnectTeamMember,
+} from "@t3tools/contracts/wsConnectAuth";
+import { useGT } from "gt-react";
+import { useEffect, useState } from "react";
+
+import { Button } from "../ui/button";
+import {
+  useWsConnectRequest,
+  WsConnectConfirmButton,
+  WsConnectIssueMessage,
+  WsConnectPagedList,
+  WsConnectTextAction,
+} from "./WsConnectSettingsParts";
+
+const isTeamAccessLost = (result: WsConnectSettingsResult<unknown>) =>
+  result.status === "error" &&
+  (result.issue.code === "teamUnavailable" || result.issue.code === "teamAdminRequired");
+
+export function WsConnectTeams({
+  settings,
+  installationAdmin,
+  userId,
+}: {
+  readonly settings: WsConnectSettingsSession;
+  readonly installationAdmin: boolean;
+  readonly userId: string;
+}) {
+  const gt = useGT();
+  const [mine, setMine] = useState<WsConnectSettingsResult<WsConnectListMyTeamsResponse> | null>(
+    null,
+  );
+  const [all, setAll] = useState<readonly WsConnectTeam[] | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const { busy, issue, run } = useWsConnectRequest();
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Load team roles when WS Connect settings opens.
+  useEffect(() => {
+    let mounted = true;
+    void settings.listMyTeams().then((result) => {
+      if (mounted) setMine(result);
+    });
+    return () => {
+      mounted = false;
+    };
+  }, [settings]);
+
+  const myTeams = mine?.status === "ok" ? mine.value.teams : [];
+  const visibleTeams = installationAdmin && all ? all : myTeams;
+  const administered = new Set(myTeams.filter(({ role }) => role === "admin").map(({ id }) => id));
+  const selected = myTeams.find(({ id }) => id === selectedId && administered.has(id));
+  const showSection = installationAdmin || myTeams.length > 1 || administered.size > 0;
+
+  async function refresh(loadAll = all !== null) {
+    await run<unknown>(async () => {
+      const result = await settings.listMyTeams();
+      setMine(result);
+      if (result.status !== "ok" || !installationAdmin || !loadAll) return result;
+      const installation = await settings.listAdminTeams();
+      if (installation.status === "ok") setAll(installation.value.teams);
+      if (installation.status === "error" && installation.issue.code === "accessDenied")
+        setAll(null);
+      return installation;
+    });
+  }
+
+  if (!showSection && mine?.status !== "error") return null;
+
+  return (
+    <section className="space-y-3 border-t border-border pt-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-sm font-medium">{gt("Teams")}</h3>
+        <div className="flex flex-wrap gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy || mine === null}
+            onClick={() => void refresh(installationAdmin)}
+          >
+            {installationAdmin && all === null
+              ? gt("Load installation teams")
+              : gt("Refresh teams")}
+          </Button>
+          {installationAdmin ? (
+            <WsConnectTextAction
+              label={gt("Create team")}
+              title={gt("Create a team")}
+              field={gt("Team name")}
+              maxLength={128}
+              disabled={busy || mine === null}
+              onSubmit={async (name) => {
+                const result = await settings.createTeam({ name });
+                if (result.status === "ok") void refresh(true);
+                return result;
+              }}
+            />
+          ) : null}
+        </div>
+      </div>
+      <WsConnectIssueMessage issue={issue ?? (mine?.status === "error" ? mine.issue : null)} />
+      {visibleTeams.length > 0 ? (
+        <WsConnectPagedList
+          items={visibleTeams}
+          renderItem={(team) => (
+            <TeamRow
+              key={team.id}
+              team={team}
+              settings={settings}
+              canManage={administered.has(team.id)}
+              installationAdmin={installationAdmin}
+              busy={busy}
+              onChanged={() => void refresh()}
+              selected={selected?.id === team.id}
+              onSelect={() => setSelectedId(selected?.id === team.id ? null : team.id)}
+            />
+          )}
+        />
+      ) : null}
+      {selected ? (
+        <TeamRoster
+          key={selected.id}
+          team={selected}
+          settings={settings}
+          userId={userId}
+          onSelfMembershipChanged={() => {
+            setSelectedId(null);
+            void refresh();
+          }}
+        />
+      ) : null}
+    </section>
+  );
+}
+
+function TeamRow({
+  team,
+  settings,
+  canManage,
+  installationAdmin,
+  busy,
+  selected,
+  onSelect,
+  onChanged,
+}: {
+  readonly team: WsConnectTeam;
+  readonly settings: WsConnectSettingsSession;
+  readonly canManage: boolean;
+  readonly installationAdmin: boolean;
+  readonly busy: boolean;
+  readonly selected: boolean;
+  readonly onSelect: () => void;
+  readonly onChanged: () => void;
+}) {
+  const gt = useGT();
+  const archived = team.archivedAt !== null;
+  const request = useWsConnectRequest();
+  const disabled = busy || request.busy;
+  async function setArchived(value: boolean) {
+    const result = await request.run(() => settings.setTeamArchived(team.id, value));
+    if (result.status === "ok") onChanged();
+  }
+
+  return (
+    <li className="space-y-2 py-3">
+      <p className="wrap-anywhere text-sm font-medium">
+        {team.name}
+        {archived ? (
+          <> · {gt("Archived")}</>
+        ) : canManage ? (
+          <> · {gt("Team administrator")}</>
+        ) : null}
+      </p>
+      <div className="flex flex-wrap gap-2">
+        {canManage && !archived ? (
+          <>
+            <Button size="sm" variant="outline" aria-expanded={selected} onClick={onSelect}>
+              {selected ? gt("Hide roster") : gt("Manage roster")}
+            </Button>
+            <WsConnectTextAction
+              label={gt("Rename")}
+              title={gt("Rename {team}", { team: team.name })}
+              field={gt("Team name")}
+              initialValue={team.name}
+              maxLength={128}
+              disabled={disabled}
+              onSubmit={async (name) => {
+                const result = await settings.renameTeam(team.id, name);
+                if (result.status === "ok" || isTeamAccessLost(result)) onChanged();
+                return result;
+              }}
+            />
+          </>
+        ) : null}
+        {installationAdmin ? (
+          archived ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={disabled}
+              onClick={() => void setArchived(false)}
+            >
+              {gt("Restore team")}
+            </Button>
+          ) : (
+            <WsConnectConfirmButton
+              label={gt("Archive team")}
+              title={gt("Archive {team}?", { team: team.name })}
+              description={gt(
+                "The team's shared servers are suspended and their access grants are revoked. The team's Library is kept. You can restore the team later.",
+              )}
+              disabled={disabled}
+              onConfirm={() => void setArchived(true)}
+            />
+          )
+        ) : null}
+        {installationAdmin && (!canManage || archived) ? (
+          <WsConnectTextAction
+            label={gt("Appoint team administrator")}
+            title={gt("Appoint an administrator for {team}", { team: team.name })}
+            field={gt("Account ID")}
+            maxLength={36}
+            description={gt(
+              "Ask the person for the account ID shown with their WS Connect sessions.",
+            )}
+            disabled={disabled}
+            onSubmit={async (id) => {
+              const result = await settings.putTeamMember(team.id, id, {
+                role: "admin",
+                recovery: true,
+              });
+              if (result.status === "ok") onChanged();
+              return result;
+            }}
+          />
+        ) : null}
+      </div>
+      {installationAdmin && !canManage && !archived ? (
+        <p className="text-xs text-muted-foreground">
+          {gt("A team administrator can rename the team and manage its roster.")}
+        </p>
+      ) : null}
+      <WsConnectIssueMessage issue={request.issue} />
+    </li>
+  );
+}
+
+function TeamRoster({
+  team,
+  settings,
+  userId,
+  onSelfMembershipChanged,
+}: {
+  readonly team: WsConnectTeam;
+  readonly settings: WsConnectSettingsSession;
+  readonly userId: string;
+  readonly onSelfMembershipChanged: () => void;
+}) {
+  const gt = useGT();
+  const [accessIssue, setAccessIssue] = useState<WsConnectSettingsIssue | null>(null);
+  const [members, setMembers] = useState<readonly WsConnectTeamMember[] | null>(null);
+  const { busy, issue, run } = useWsConnectRequest();
+
+  async function load() {
+    setAccessIssue(null);
+    const result = await run(() => settings.listTeamMembers(team.id));
+    if (result.status === "ok") setMembers(result.value.members);
+    if (isTeamAccessLost(result)) setMembers(null);
+  }
+
+  async function add(id: string) {
+    if (members?.some(({ userId }) => userId === id.toLowerCase())) {
+      return { status: "error", issue: { code: "alreadyTeamMember" } } as const;
+    }
+    const result = await settings.putTeamMember(team.id, id, { role: "member" });
+    if (result.status === "ok") {
+      setMembers((old) => [...(old ?? []), result.value.member]);
+    }
+    if (result.status === "error" && isTeamAccessLost(result)) {
+      setMembers(null);
+      setAccessIssue(result.issue);
+    }
+    return result;
+  }
+
+  async function changeMember(member: WsConnectTeamMember, remove: boolean) {
+    const result = await run<unknown>(async () => {
+      if (remove) return settings.removeTeamMember(team.id, member.userId);
+      const result = await settings.putTeamMember(team.id, member.userId, {
+        role: member.role === "admin" ? "member" : "admin",
+      });
+      if (result.status === "ok") {
+        setMembers(
+          (old) =>
+            old?.map((entry) => (entry.userId === member.userId ? result.value.member : entry)) ??
+            null,
+        );
+      }
+      return result;
+    });
+    if (isTeamAccessLost(result)) setMembers(null);
+    if (result.status !== "ok") return;
+    if (member.userId === userId && member.role === "admin") {
+      onSelfMembershipChanged();
+    } else if (remove) {
+      setMembers((old) => old?.filter((entry) => entry.userId !== member.userId) ?? null);
+    }
+  }
+
+  return (
+    <div className="min-w-0 space-y-3 rounded-lg border border-border p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h4 className="wrap-anywhere text-sm font-medium">
+          {gt("{team} roster", { team: team.name })}
+        </h4>
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => void load()}>
+            {members ? gt("Refresh roster") : gt("Load roster")}
+          </Button>
+          {members ? (
+            <WsConnectTextAction
+              label={gt("Add member")}
+              title={gt("Add a member to {team}", { team: team.name })}
+              field={gt("Account ID")}
+              maxLength={36}
+              description={gt(
+                "Ask the person for the account ID shown with their WS Connect sessions.",
+              )}
+              disabled={busy}
+              onSubmit={add}
+            />
+          ) : null}
+        </div>
+      </div>
+      <WsConnectIssueMessage issue={issue ?? accessIssue} />
+      {members ? (
+        <WsConnectPagedList
+          items={members}
+          renderItem={(member) => (
+            <li key={member.userId} className="space-y-2 py-2">
+              <p className="wrap-anywhere text-sm">
+                {member.username} ·{" "}
+                {member.role === "admin" ? gt("Team administrator") : gt("Member")}
+                {!member.enabled ? <> · {gt("Disabled")}</> : null}
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy || (!member.enabled && member.role === "member")}
+                  onClick={() => void changeMember(member, false)}
+                >
+                  {member.role === "admin" ? gt("Make member") : gt("Make team administrator")}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => void changeMember(member, true)}
+                >
+                  {gt("Remove member")}
+                </Button>
+              </div>
+              {!member.enabled && member.role === "member" ? (
+                <p className="text-xs text-muted-foreground">
+                  {gt("Enable this account before making it a team administrator.")}
+                </p>
+              ) : null}
+            </li>
+          )}
+        />
+      ) : null}
+    </div>
+  );
+}

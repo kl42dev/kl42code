@@ -38,6 +38,7 @@ const refusalCodes = {
 export interface WsConnectSettingsIssue {
   readonly code:
     | (typeof refusalCodes)[keyof typeof refusalCodes]
+    | "alreadyTeamMember"
     | "invalidResponse"
     | "featureUnavailable";
   readonly retryAfterSeconds?: number;

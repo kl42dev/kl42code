@@ -4,6 +4,9 @@ import type { MFunctionType } from "gt-i18n/types";
 import type { WsConnectSettingsIssue } from "./wsConnectSettings.ts";
 
 const issueMessages = {
+  alreadyTeamMember: msg(
+    "This person is already on the team. Use the roster to change their role.",
+  ),
   invalidInput: msg("Check the information you entered and try again."),
   invalidCredentials: msg("Check your username and password."),
   sessionExpired: msg("Your WS Connect session ended. Sign in again."),
