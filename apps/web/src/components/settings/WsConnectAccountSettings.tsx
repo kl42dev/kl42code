@@ -261,14 +261,14 @@ function AccountPanel({
           </AccountForm>
           {invitations && settings ? (
             <WsConnectSessions
-              key={settings.key}
+              key={`sessions:${settings.key}`}
               settings={settings}
               accountId={capabilities?.teamsV1 ? account.userId : undefined}
             />
           ) : null}
           {capabilities?.teamsV1 && settings ? (
             <WsConnectTeams
-              key={settings.key}
+              key={`teams:${settings.key}`}
               settings={settings}
               userId={account.userId}
               installationAdmin={isInstallationAdmin}
@@ -279,7 +279,7 @@ function AccountPanel({
           {isInstallationAdmin ? (
             <>
               {invitations && settings ? (
-                <div key={settings.key} className="space-y-4">
+                <div key={`accounts:${settings.key}`} className="space-y-4">
                   <WsConnectAccounts settings={settings} />
                   <WsConnectClosedLibraries
                     settings={settings}
@@ -296,7 +296,7 @@ function AccountPanel({
                 />
               ) : null}
               {capabilities?.auditV1 && settings ? (
-                <WsConnectAudit key={settings.key} settings={settings} />
+                <WsConnectAudit key={`audit:${settings.key}`} settings={settings} />
               ) : null}
             </>
           ) : null}

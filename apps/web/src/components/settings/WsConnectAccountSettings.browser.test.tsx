@@ -99,6 +99,8 @@ it.each([
       await expect
         .element(screen.getByRole("heading", { name: "Manage team servers" }))
         .toBeVisible();
+      // The refreshed session remounts the keyed panels; none may be left behind.
+      expect(screen.getByRole("heading", { name: "Sessions" }).elements()).toHaveLength(1);
     }
   } finally {
     await wsConnectController.signOut();
