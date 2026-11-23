@@ -173,7 +173,7 @@
     },
     "packages/provider-pi-durable": {
       "includeEntryExports": true,
-      "entry": ["src/host/main.ts", "src/server/hostSupervisor.fixture.ts"],
+      "entry": ["runtime/host.ts", "src/host/main.ts", "src/server/hostSupervisor.fixture.ts"],
     },
     "packages/issue-tracker-linear": {
       // graphqlgen reads its config; the generated operations export every selection's class.

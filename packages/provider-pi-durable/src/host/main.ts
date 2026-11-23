@@ -400,10 +400,12 @@ async function runEntry() {
   }
 }
 
-if (import.meta.main) {
+export async function runHostEntry() {
   try {
     await runEntry();
   } catch (cause) {
     process.exitCode = isHostError(cause) && cause.code === "starting-or-busy" ? HOST_BUSY_EXIT : 1;
   }
 }
+
+if (import.meta.main) await runHostEntry();
