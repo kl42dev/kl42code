@@ -1150,7 +1150,7 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
     "binds DPoP to the actual assertion request and stops issuance on account, session or grant revocation",
     () =>
       Effect.gen(function* () {
-        const { admin, alice, bob, api, call, sql } = yield* fixture();
+        const { admin, alice, bob, api, call, db, sql } = yield* fixture();
         const environmentId = EnvironmentId.make("dpop-env");
         const started = yield* api.startEnrollment({
           headers: admin.headers,
@@ -1240,7 +1240,12 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
           401,
           "team_host_auth_invalid",
         );
-        yield* sql`DELETE FROM ws_connect_sessions WHERE user_id = ${aliceId}`;
+        yield* sql`
+          UPDATE ws_connect_sessions SET expires_at = '2100-01-01T00:00:00Z' WHERE user_id = ${aliceId}
+        `;
+        yield* LocalAuth.LocalAuth.use((auth) => auth.logoutAll(Redacted.make(alice.token))).pipe(
+          Effect.provide(LocalAuth.layer.pipe(Layer.provide(Layer.succeed(RelayDb.RelayDb, db)))),
+        );
         yield* expectCode(
           yield* call("POST", path, alice.token, { environmentId }, dpop(path, alice.token).proof),
           401,

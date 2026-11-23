@@ -168,6 +168,9 @@ describe("self-hosted teams migration", () => {
         yield* sql`SELECT to_jsonb(e) AS row FROM ws_team_host_enrollments e ORDER BY enrollment_id`;
       const beforeGrants =
         yield* sql`SELECT to_jsonb(g) AS row FROM ws_team_host_grants g ORDER BY grant_id`;
+      const [beforeSession] = yield* sql<{ token_digest: string; expires_at: Date }>`
+        SELECT token_digest, expires_at FROM ws_connect_sessions WHERE user_id = ${admin}
+      `;
       const beforeJournal = yield* journal(sql);
 
       yield* Database.migrate;
@@ -231,6 +234,22 @@ describe("self-hosted teams migration", () => {
         account: { userId: admin, username: "test-admin", role: "admin" },
         expiresAt: "2100-01-01T00:00:00.000Z",
       });
+      const [backfilled] = yield* sql<{
+        token_digest: string;
+        expires_at: Date;
+        session_id: string;
+      }>`
+        SELECT token_digest, expires_at, session_id FROM ws_connect_sessions WHERE user_id = ${admin}
+      `;
+      expect(backfilled?.token_digest === beforeSession?.token_digest).toBe(true);
+      expect(backfilled?.expires_at).toEqual(beforeSession?.expires_at);
+      expect(yield* auth.listSessions(token)).toEqual([
+        {
+          sessionId: backfilled?.session_id,
+          current: true,
+          expiresAt: "2100-01-01T00:00:00.000Z",
+        },
+      ]);
       expect(yield* auth.setUserStatus(token, disabled, true)).toEqual({
         userId: disabled,
         username: "test-disabled",

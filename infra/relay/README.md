@@ -92,26 +92,35 @@ client connections outside loopback. Health is available at `GET /health`.
 
 For an internet-facing deployment, keep the Node listener private and use an HTTPS reverse proxy
 that buffers request bodies before forwarding and enforces header, body, and connection limits.
-Login bodies are limited to 4 KiB and must arrive at Node within two seconds. Keep proxy limits for
-other routes compatible with their larger payloads.
+Login, activation, and new account administration bodies are limited to 4 KiB and must arrive at
+Node within two seconds. Keep proxy limits for other routes compatible with their larger payloads.
 
 The relay admits up to eight login requests per minute per TCP peer (an IPv4 address or IPv6
 `/64`). Behind a reverse proxy, set `WS_CONNECT_TRUSTED_PROXY_IP` to the single IP address the relay
 sees as its immediate peer. The proxy must overwrite `X-Real-IP` with the verified client IP on
 every request. Restrict reachability so only that trusted proxy can connect from the configured
-address. Without that setting, clients behind the same proxy share its login budget. Missing or
+address. Invitation redemption and password completion each have their own budget with the same
+limits. Without a trusted proxy setting, clients behind the same proxy share its budgets. Missing or
 invalid `X-Real-IP` from the configured proxy also falls back to its peer address. The relay ignores
 forwarding headers from all other peers.
 
 Pipe one UTF-8 password line to `vp run self-hosted:bootstrap-admin -- <username> --password-stdin`.
 Passwords require at least 12 Unicode characters and at most 256 UTF-8 bytes. Bootstrap creates
 the first installation administrator and adds them as administrator of the initial team.
-Installation administrators manage accounts under `/v1/ws-connect/admin/users` and assign
-installation roles with `PATCH /v1/ws-connect/admin/users/:userId`. To recover a named
-administrator, pipe a new password to
+Installation administrators issue 48-hour invitations under `/v1/ws-connect/admin/invitations`
+and hand each code to its recipient once. The recipient redeems it for ten minutes to set their
+password. Reset invitations for enabled members replace the password and revoke sessions on
+completion. Legacy administrator create and reset requests return `409 invitation_required`.
+Installation administrators can rename and close accounts and assign installation roles under
+`/v1/ws-connect/admin/users`. Closing an account revokes its access, reserves its username and
+retains its Private Library.
+
+To recover a named administrator, pipe a new password to
 `vp run self-hosted:reset-admin-password -- <username> --password-stdin`. This revokes the
 selected account's sessions. Accounts can change their own passwords under
 `/v1/ws-connect/auth/password`, which issues a replacement token and revokes the previous tokens.
+Accounts can list active sessions at `/v1/ws-connect/auth/sessions` and revoke them all with
+`POST /v1/ws-connect/auth/logout-all`.
 
 Installation administrators create, archive and restore teams. Team administrators manage their
 team's name, roster and roles. The relay requires an enabled administrator for the installation

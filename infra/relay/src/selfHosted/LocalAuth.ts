@@ -4,9 +4,11 @@ import * as NodeCrypto from "node:crypto";
 import {
   WsConnectAccessToken,
   type WsConnectAccount,
+  type WsConnectActiveSession,
   type WsConnectAdminUser,
   type WsConnectAuthResponse,
   type WsConnectClosedAccount,
+  WsConnectDeviceLabel,
   type WsConnectInvitation,
   WsConnectInvitationId,
   type WsConnectIssueInvitationRequest,
@@ -56,6 +58,7 @@ export { type Failure, LocalAuthError } from "./AuthErrors.ts";
 
 type Secret = Redacted.Redacted<string>;
 type PasswordLogin = { readonly username: string; readonly password: Secret };
+type DeviceLogin = PasswordLogin & { readonly deviceLabel?: string };
 type PasswordChange = { readonly currentPassword: Secret; readonly newPassword: Secret };
 type SessionGrant = Omit<WsConnectAuthResponse, "accessToken"> & { readonly accessToken: Secret };
 type InvitationGrant = Omit<WsConnectIssueInvitationResponse, "code"> & { readonly code: Secret };
@@ -76,8 +79,11 @@ export class LocalAuth extends Context.Service<
   {
     readonly bootstrapAdmin: (input: PasswordLogin) => Effect.Effect<WsConnectAccount, Failure>;
     readonly resetAdminPassword: (input: PasswordLogin) => Effect.Effect<void, Failure>;
-    readonly login: (input: PasswordLogin) => Effect.Effect<SessionGrant, Failure>;
+    readonly login: (input: DeviceLogin) => Effect.Effect<SessionGrant, Failure>;
     readonly session: (token: Secret) => Effect.Effect<WsConnectSessionResponse, Failure>;
+    readonly listSessions: (
+      token: Secret,
+    ) => Effect.Effect<ReadonlyArray<WsConnectActiveSession>, Failure>;
     readonly lockSessionAccount: (token: Secret, userId: string) => Effect.Effect<void, Failure>;
     readonly withAccountSession: <A, E, R>(
       token: Secret,
@@ -85,6 +91,7 @@ export class LocalAuth extends Context.Service<
       use: (accounts: LockedSessionAccounts) => Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E | Failure, R>;
     readonly logout: (token: Secret) => Effect.Effect<void, Failure>;
+    readonly logoutAll: (token: Secret) => Effect.Effect<void, Failure>;
     readonly changePassword: (
       token: Secret,
       input: PasswordChange,
@@ -108,6 +115,7 @@ export class LocalAuth extends Context.Service<
     readonly completeActivation: (
       ticket: Secret,
       password: Secret,
+      deviceLabel?: string,
     ) => Effect.Effect<SessionGrant, Failure>;
     readonly setUserStatus: (
       token: Secret,
@@ -136,6 +144,7 @@ const isUsername = Schema.is(WsConnectUsername);
 const isPassword = Schema.is(WsConnectPassword);
 const isNewPassword = Schema.is(WsConnectNewPassword);
 const isAccessToken = Schema.is(WsConnectAccessToken);
+const isDeviceLabel = Schema.is(WsConnectDeviceLabel);
 const isUserId = Schema.is(WsConnectUserId);
 const isInvitationId = Schema.is(WsConnectInvitationId);
 const isUserUpdate = Schema.is(WsConnectUpdateUserRequest);
@@ -263,7 +272,12 @@ const make = Effect.gen(function* () {
 
   const lookupSession = Effect.fn("wsConnect.auth.lookupSession")(function* (digest: string) {
     const [record] = yield* db
-      .select({ ...accountColumns, expiresAt: wsConnectSessions.expiresAt })
+      .select({
+        ...accountColumns,
+        expiresAt: wsConnectSessions.expiresAt,
+        sessionId: wsConnectSessions.sessionId,
+        deviceLabel: wsConnectSessions.deviceLabel,
+      })
       .from(wsConnectSessions)
       .innerJoin(wsConnectUsers, eq(wsConnectSessions.userId, wsConnectUsers.userId))
       .where(
@@ -275,7 +289,12 @@ const make = Effect.gen(function* () {
         ),
       );
     if (!record) return yield* new LocalAuthError({ code: "invalid_session" });
-    return { account: accountView(record), expiresAt: record.expiresAt.toISOString() };
+    return {
+      account: accountView(record),
+      expiresAt: record.expiresAt.toISOString(),
+      sessionId: record.sessionId,
+      deviceLabel: record.deviceLabel,
+    };
   });
 
   const authenticate = Effect.fn("wsConnect.auth.authenticate")(function* (token: Secret) {
@@ -435,6 +454,7 @@ const make = Effect.gen(function* () {
 
   const issueSession = Effect.fn("wsConnect.auth.issueSession")(function* (
     account: WsConnectAccount,
+    deviceLabel?: string,
   ) {
     const token = randomCredential();
     const [record] = yield* db
@@ -442,6 +462,8 @@ const make = Effect.gen(function* () {
       .values({
         userId: account.userId,
         tokenDigest: digestToken(token),
+        deviceLabel: deviceLabel ?? null,
+        createdAt: timeOfStatement,
         expiresAt: sql`${timeOfStatement} + interval '30 days'`,
       })
       .returning({ expiresAt: wsConnectSessions.expiresAt });
@@ -533,8 +555,12 @@ const make = Effect.gen(function* () {
   }, persisted("resetAdminPassword"));
 
   const login = Effect.fn("wsConnect.auth.login")(
-    function* (input: PasswordLogin) {
-      if (!isUsername(input.username) || !isPassword(Redacted.value(input.password))) {
+    function* (input: DeviceLogin) {
+      if (
+        !isUsername(input.username) ||
+        !isPassword(Redacted.value(input.password)) ||
+        (input.deviceLabel !== undefined && !isDeviceLabel(input.deviceLabel))
+      ) {
         return yield* new LocalAuthError({ code: "invalid_input" });
       }
       const [candidate] = yield* db
@@ -559,7 +585,7 @@ const make = Effect.gen(function* () {
           ) {
             return yield* new LocalAuthError({ code: "invalid_credentials" });
           }
-          return yield* issueSession(current);
+          return yield* issueSession(current, input.deviceLabel);
         }),
       );
     },
@@ -577,12 +603,56 @@ const make = Effect.gen(function* () {
     return { account, expiresAt };
   }, persisted("session"));
 
+  const listSessions = Effect.fn("wsConnect.auth.listSessions")(function* (token: Secret) {
+    const identity = yield* authenticate(token);
+    const columns = wsConnectSessions;
+    return yield* withLockedAccounts(identity, { lock: "share" }, ({ actor }) =>
+      db
+        .select({
+          sessionId: columns.sessionId,
+          createdAt: columns.createdAt,
+          deviceLabel: columns.deviceLabel,
+          expiresAt: columns.expiresAt,
+        })
+        .from(wsConnectSessions)
+        .where(and(eq(columns.userId, actor.userId), gt(columns.expiresAt, timeOfStatement)))
+        .orderBy(sql`${columns.createdAt} DESC NULLS LAST`, asc(columns.sessionId))
+        .pipe(
+          Effect.map((rows) =>
+            rows.map(({ sessionId, createdAt, deviceLabel, expiresAt }) => ({
+              sessionId,
+              current: sessionId === identity.sessionId,
+              expiresAt: expiresAt.toISOString(),
+              ...(createdAt && { createdAt: createdAt.toISOString() }),
+              ...(deviceLabel && { deviceLabel }),
+            })),
+          ),
+        ),
+    );
+  }, persisted("listSessions"));
+
   const logout = Effect.fn("wsConnect.auth.logout")(function* (token: Secret) {
     const identity = yield* authenticate(token);
     yield* withLockedSession(identity, () =>
       db.delete(wsConnectSessions).where(eq(wsConnectSessions.tokenDigest, identity.digest)),
     );
   }, persisted("logout"));
+
+  const logoutAll = Effect.fn("wsConnect.auth.logoutAll")(function* (token: Secret) {
+    const identity = yield* authenticate(token);
+    yield* withLockedSession(identity, (account) =>
+      Effect.gen(function* () {
+        const sessionsRevoked = yield* revokeSessions(account.userId);
+        yield* appendAuditEvent(db, {
+          actor: account,
+          action: "account.logout_all",
+          targetType: "account",
+          targetId: account.userId,
+          details: { sessionsRevoked },
+        });
+      }),
+    );
+  }, persisted("logoutAll"));
 
   const changePassword = Effect.fn("wsConnect.auth.changePassword")(function* (
     token: Secret,
@@ -627,7 +697,7 @@ const make = Effect.gen(function* () {
           targetId: id,
           details: { sessionsRevoked, ...(invitationsRevoked > 0 && { invitationsRevoked }) },
         });
-        return yield* issueSession(account);
+        return yield* issueSession(account, identity.deviceLabel ?? undefined);
       }),
     );
   }, persisted("changePassword"));
@@ -889,9 +959,13 @@ const make = Effect.gen(function* () {
   const completeActivation = Effect.fn("wsConnect.auth.completeActivation")(function* (
     ticket: Secret,
     password: Secret,
+    deviceLabel?: string,
   ) {
     const candidate = yield* readInvitationCredential("ticket", ticket);
-    if (!isNewPassword(Redacted.value(password))) {
+    if (
+      !isNewPassword(Redacted.value(password)) ||
+      (deviceLabel !== undefined && !isDeviceLabel(deviceLabel))
+    ) {
       return yield* new LocalAuthError({ code: "invalid_input" });
     }
     const passwordHash = yield* withPasswordAttempt(
@@ -931,7 +1005,7 @@ const make = Effect.gen(function* () {
             details: { sessionsRevoked },
           });
         }
-        return yield* issueSession(account);
+        return yield* issueSession(account, deviceLabel);
       }),
     );
   }, persisted("completeActivation"));
@@ -1151,9 +1225,11 @@ const make = Effect.gen(function* () {
     resetAdminPassword,
     login,
     session,
+    listSessions,
     lockSessionAccount,
     withAccountSession,
     logout,
+    logoutAll,
     changePassword,
     listUsers,
     issueInvitation,

@@ -9,6 +9,7 @@ import {
   WsConnectClosedAccountResponse,
   WsConnectIssueInvitationResponse,
   WsConnectListInvitationsResponse,
+  WsConnectListSessionsResponse,
   WsConnectRedeemInvitationResponse,
   WsConnectListMyTeamsResponse,
   WsConnectTeamResponse,
@@ -26,6 +27,7 @@ import * as HttpServer from "effect/http/HttpServer";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as NetAddress from "effect/net/NetAddress";
+import * as Statement from "effect/sql/Statement";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as RelayDb from "../db.ts";
@@ -256,8 +258,8 @@ describe("self-hosted HTTP routes", () => {
     }).pipe(withDatabase),
   );
 
-  it.effect.each(["disable", "closure"] as const)(
-    "rechecks Registry writes admitted before account %s",
+  it.effect.each(["disable", "closure", "logout-all"] as const)(
+    "rechecks Registry writes admitted before %s",
     (operation) =>
       Effect.gen(function* () {
         const { send } = yield* makeFixture();
@@ -299,8 +301,14 @@ describe("self-hosted HTTP routes", () => {
         const adminToken = Redacted.make(admin.accessToken);
         if (operation === "disable") {
           yield* auth.setUserStatus(adminToken, member.account.userId, false);
-        } else {
+        } else if (operation === "closure") {
           yield* auth.closeUser(adminToken, member.account.userId);
+        } else {
+          const logout = yield* send(WS_CONNECT_AUTH_PATHS.logoutAll, {
+            method: "POST",
+            headers: memberHeaders,
+          });
+          expect(logout.status).toBe(204);
         }
         upload.enqueue(
           new TextEncoder().encode(
@@ -319,10 +327,164 @@ describe("self-hosted HTTP routes", () => {
           code: "auth_invalid",
         });
         expect(
-          yield* sql`SELECT 1 FROM relay_registry_projects WHERE project_id = 'late-write'`,
-        ).toEqual([]);
+          yield* sql`SELECT project_id FROM relay_registry_projects ORDER BY project_id`,
+        ).toEqual([{ project_id: "kept-project" }]);
       }).pipe(withDatabase),
   );
+
+  it.effect("lists only the caller's active sessions and signs out all of their devices", () =>
+    Effect.gen(function* () {
+      const { send } = yield* makeFixture();
+      const auth = yield* LocalAuth.LocalAuth;
+      const { $client: sql } = yield* RelayDb.RelayDb;
+      const { login, session, sessions, logoutAll } = WS_CONNECT_AUTH_PATHS;
+      expect((yield* send(sessions)).status).toBe(401);
+
+      const primary = yield* readAuth(yield* send(login, json(credentials)));
+      const primaryHeaders = { authorization: `Bearer ${primary.accessToken}` };
+      const label = "Studio Mac";
+      const secondary = yield* readAuth(
+        yield* send(login, json({ ...credentials, deviceLabel: label })),
+      );
+      const secondaryHeaders = { authorization: `Bearer ${secondary.accessToken}` };
+      const other = yield* activateTestUser(auth, Redacted.make(primary.accessToken), {
+        username: "another-account",
+        password: Redacted.make(credentials.password),
+      });
+      const { userId } = primary.account;
+      yield* sql`
+        INSERT INTO ws_connect_sessions (token_digest, user_id, expires_at)
+        VALUES (repeat('0', 64), ${userId}, '2000-01-01')
+      `;
+      const readList = (response: Response) =>
+        Effect.promise(() => response.json()).pipe(
+          Effect.flatMap(
+            Schema.decodeUnknownEffect(WsConnectListSessionsResponse, {
+              onExcessProperty: "error",
+            }),
+          ),
+          Effect.catchTags({ SchemaError: () => Effect.die("Unexpected session listing") }),
+        );
+      const first = yield* send(sessions, { headers: primaryHeaders });
+      expect(first.status).toBe(200);
+      expect(first.headers.get("cache-control")).toBe("no-store");
+      const listing = yield* readList(first);
+      expect(listing.sessions).toHaveLength(2);
+      expect(listing).toEqual({
+        sessions: expect.arrayContaining([
+          {
+            sessionId: expect.any(String),
+            current: true,
+            createdAt: expect.any(String),
+            expiresAt: primary.expiresAt,
+          },
+          {
+            sessionId: expect.any(String),
+            current: false,
+            createdAt: expect.any(String),
+            expiresAt: secondary.expiresAt,
+            deviceLabel: label,
+          },
+        ]),
+      });
+      const second = yield* send(sessions, { headers: secondaryHeaders });
+      expect(second.status).toBe(200);
+      expect(yield* readList(second)).toEqual({
+        sessions: listing.sessions.map((metadata) => ({ ...metadata, current: !metadata.current })),
+      });
+
+      const logout = { method: "POST", headers: primaryHeaders };
+      yield* sql`ALTER TABLE ws_connect_audit_events ADD CONSTRAINT reject_fixture_logout CHECK (action <> 'account.logout_all')`;
+      expect((yield* send(logoutAll, logout)).status).toBe(500);
+      expect((yield* send(session, { headers: primaryHeaders })).status).toBe(200);
+      expect((yield* send(session, { headers: secondaryHeaders })).status).toBe(200);
+      yield* sql`ALTER TABLE ws_connect_audit_events DROP CONSTRAINT reject_fixture_logout`;
+      expect((yield* send(logoutAll, logout)).status).toBe(204);
+      expect((yield* send(session, { headers: primaryHeaders })).status).toBe(401);
+      expect((yield* send(sessions, { headers: secondaryHeaders })).status).toBe(401);
+      expect((yield* auth.session(other.accessToken)).account.userId).toBe(other.account.userId);
+      expect(yield* sql`SELECT 1 FROM ws_connect_sessions WHERE user_id = ${userId}`).toEqual([]);
+      expect(
+        yield* sql`
+        SELECT actor_id, target_id, details FROM ws_connect_audit_events WHERE action = 'account.logout_all'
+      `,
+      ).toEqual([{ actor_id: userId, target_id: userId, details: { sessionsRevoked: 3 } }]);
+    }).pipe(withDatabase),
+  );
+
+  if (realPostgres) {
+    it.effect("holds a Registry write's session check until commit when sign-out races it", () =>
+      Effect.gen(function* () {
+        const { send, account } = yield* makeFixture();
+        const { $client: sql } = yield* RelayDb.RelayDb;
+        const { login, logoutAll } = WS_CONNECT_AUTH_PATHS;
+        const session = yield* readAuth(yield* send(login, json(credentials)));
+        const headers = { authorization: `Bearer ${session.accessToken}` };
+        const writing = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const revoking = yield* Deferred.make<void>();
+        const write = yield* send(
+          "/v1/registry/projects",
+          json(
+            {
+              projectId: "authorized-write",
+              name: "Authorized write",
+              gitReference: null,
+              desiredSelection: [],
+            },
+            headers,
+          ),
+        ).pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) =>
+            statement.compile()[0].toLowerCase().startsWith('insert into "relay_registry_projects"')
+              ? Deferred.succeed(writing, undefined).pipe(
+                  Effect.andThen(Deferred.await(release)),
+                  Effect.as(statement),
+                )
+              : Effect.succeed(statement),
+          ),
+          Effect.forkScoped,
+        );
+        yield* Effect.raceFirst(
+          Deferred.await(writing),
+          Fiber.join(write).pipe(
+            Effect.andThen(Effect.die("The request did not reach the Library write")),
+          ),
+        );
+        const signOut = yield* send(logoutAll, { method: "POST", headers }).pipe(
+          Effect.provideService(Statement.CurrentTransformer, (statement) =>
+            statement.compile()[0].toLowerCase().includes("for update")
+              ? Deferred.succeed(revoking, undefined).pipe(Effect.as(statement))
+              : Effect.succeed(statement),
+          ),
+          Effect.forkScoped,
+        );
+        yield* Effect.gen(function* () {
+          yield* Effect.raceFirst(
+            Deferred.await(revoking),
+            Fiber.join(signOut).pipe(
+              Effect.andThen(Effect.die("Sign-out did not reach the account lock")),
+            ),
+          );
+          expect(
+            yield* Effect.result(sql`
+            SELECT 1 FROM ws_connect_users WHERE user_id = ${account.userId} FOR UPDATE NOWAIT
+          `),
+          ).toMatchObject({ failure: { reason: { cause: { code: "55P03" } } } });
+        }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
+        expect((yield* Fiber.join(write)).status).toBe(200);
+        expect((yield* Fiber.join(signOut)).status).toBe(204);
+        expect((yield* send("/v1/registry/projects/authorized-write", { headers })).status).toBe(
+          401,
+        );
+        expect(
+          yield* sql`
+          SELECT project_id FROM relay_registry_projects WHERE project_id = 'authorized-write'
+        `,
+        ).toEqual([{ project_id: "authorized-write" }]);
+      }).pipe(withDatabase),
+    );
+  }
 
   it.live("keeps installation authority separate from team membership and team authority", () =>
     Effect.gen(function* () {
@@ -330,7 +492,10 @@ describe("self-hosted HTTP routes", () => {
       const discovery = yield* send(WS_CONNECT_CAPABILITIES_PATH);
       expect(discovery.status).toBe(200);
       expect(discovery.headers.get("cache-control")).toBe("no-store");
-      expect(yield* Effect.promise(() => discovery.json())).toEqual({ teamsV1: true });
+      expect(yield* Effect.promise(() => discovery.json())).toEqual({
+        teamsV1: true,
+        accountAdminV2: true,
+      });
       const auth = yield* LocalAuth.LocalAuth;
       const admin = yield* auth.login({
         ...credentials,
@@ -837,35 +1002,47 @@ describe("self-hosted HTTP routes", () => {
     }).pipe(withDatabase),
   );
 
-  it.effect("uses the login body deadline and byte limit for team writes", () =>
+  it.effect("uses the login body deadline and byte limit for team and account writes", () =>
     Effect.gen(function* () {
       const { send } = yield* makeFixture();
-      const admin = yield* readAuth(yield* send(WS_CONNECT_AUTH_PATHS.login, json(credentials)));
-      const reading = yield* Deferred.make<void>();
-      const headers = {
-        authorization: `Bearer ${admin.accessToken}`,
-        "content-type": "application/json",
-      };
-      const path = WS_CONNECT_TEAM_PATHS.adminTeams;
-      expect((yield* send(path, { method: "POST", headers, body: "x".repeat(4097) })).status).toBe(
-        413,
-      );
-      const request = yield* send(path, {
-        method: "POST",
-        headers,
-        body: new ReadableStream<Uint8Array>(
-          {
-            pull() {
-              Deferred.doneUnsafe(reading, Effect.void);
+      const auth = yield* LocalAuth.LocalAuth;
+      const paths = WS_CONNECT_AUTH_PATHS;
+      const admin = yield* readAuth(yield* send(paths.login, json(credentials)));
+      const { code } = yield* auth.issueInvitation(Redacted.make(admin.accessToken), {
+        purpose: "activate",
+        username: "slow-upload",
+      });
+      const { ticket } = yield* auth.redeemInvitation(code);
+      const routes = [
+        ["POST", WS_CONNECT_TEAM_PATHS.adminTeams, admin.accessToken],
+        ["POST", paths.invitations, admin.accessToken],
+        ["PATCH", paths.user.replace(":userId", admin.account.userId), admin.accessToken],
+        ["POST", paths.completeActivation, Redacted.value(ticket)],
+      ] as const;
+      for (const [method, path, credential] of routes) {
+        const reading = yield* Deferred.make<void>();
+        const headers = {
+          authorization: `Bearer ${credential}`,
+          "content-type": "application/json",
+        };
+        expect((yield* send(path, { method, headers, body: "x".repeat(4097) })).status).toBe(413);
+        const request = yield* send(path, {
+          method,
+          headers,
+          body: new ReadableStream<Uint8Array>(
+            {
+              pull() {
+                Deferred.doneUnsafe(reading, Effect.void);
+              },
             },
-          },
-          { highWaterMark: 0 },
-        ),
-        duplex: "half",
-      }).pipe(Effect.forkScoped);
-      yield* Deferred.await(reading);
-      yield* TestClock.adjust("2 seconds");
-      expect(request.pollUnsafe()).toMatchObject({ _tag: "Success", value: { status: 400 } });
+            { highWaterMark: 0 },
+          ),
+          duplex: "half",
+        }).pipe(Effect.forkScoped);
+        yield* Deferred.await(reading);
+        yield* TestClock.adjust("2 seconds");
+        expect((yield* Fiber.join(request)).status).toBe(400);
+      }
     }).pipe(withDatabase),
   );
 });

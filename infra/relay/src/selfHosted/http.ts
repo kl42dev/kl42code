@@ -15,6 +15,7 @@ import {
   type WsConnectIssueInvitationResponse,
   type WsConnectListAdminTeamsResponse,
   type WsConnectListMyTeamsResponse,
+  type WsConnectListSessionsResponse,
   type WsConnectListTeamMembersResponse,
   type WsConnectListUsersResponse,
   WsConnectLoginRequest,
@@ -239,9 +240,9 @@ const layerPublicCredentialRoutes = (trustedProxy: NetAddress.IpAddress | undefi
         "POST",
         paths.login,
         Effect.gen(function* () {
-          const { username, password } = yield* admitLogin(loginBody);
+          const { password, ...input } = yield* admitLogin(loginBody);
           return sessionGrantResponse(
-            yield* auth.login({ username, password: Redacted.make(password) }),
+            yield* auth.login({ ...input, password: Redacted.make(password) }),
           );
         }).pipe(
           mapAuthErrors,
@@ -273,7 +274,7 @@ const layerPublicCredentialRoutes = (trustedProxy: NetAddress.IpAddress | undefi
         "POST",
         paths.completeActivation,
         Effect.gen(function* () {
-          const { ticket, newPassword } = yield* admitCompletion(
+          const { ticket, newPassword, deviceLabel } = yield* admitCompletion(
             Effect.gen(function* () {
               const ticket = yield* readBearer.pipe(
                 Effect.mapError(
@@ -281,11 +282,13 @@ const layerPublicCredentialRoutes = (trustedProxy: NetAddress.IpAddress | undefi
                 ),
               );
               yield* auth.authorizeActivation(ticket);
-              const { newPassword } = yield* completeActivationBody;
-              return { ticket, newPassword: Redacted.make(newPassword) };
+              const { newPassword, deviceLabel } = yield* completeActivationBody;
+              return { ticket, newPassword: Redacted.make(newPassword), deviceLabel };
             }),
           );
-          return sessionGrantResponse(yield* auth.completeActivation(ticket, newPassword));
+          return sessionGrantResponse(
+            yield* auth.completeActivation(ticket, newPassword, deviceLabel),
+          );
         }).pipe(mapAuthErrors, Effect.map(closeRejectedCredentialRequest)),
       );
     }),
@@ -305,11 +308,30 @@ const layerIdentityRoutes = HttpRouter.use(
       }).pipe(mapAuthErrors),
     );
     yield* router.add(
+      "GET",
+      WS_CONNECT_AUTH_PATHS.sessions,
+      Effect.gen(function* () {
+        const token = yield* readBearer;
+        return HttpServerResponse.jsonUnsafe({
+          sessions: yield* auth.listSessions(token),
+        } satisfies WsConnectListSessionsResponse);
+      }).pipe(mapAuthErrors),
+    );
+    yield* router.add(
       "POST",
       WS_CONNECT_AUTH_PATHS.logout,
       Effect.gen(function* () {
         const token = yield* readBearer;
         yield* auth.logout(token);
+        return HttpServerResponse.empty({ status: 204 });
+      }).pipe(mapAuthErrors),
+    );
+    yield* router.add(
+      "POST",
+      WS_CONNECT_AUTH_PATHS.logoutAll,
+      Effect.gen(function* () {
+        const token = yield* readBearer;
+        yield* auth.logoutAll(token);
         return HttpServerResponse.empty({ status: 204 });
       }).pipe(mapAuthErrors),
     );
@@ -433,7 +455,10 @@ const layerTeamRoutes = HttpRouter.use(
     yield* router.add(
       "GET",
       WS_CONNECT_CAPABILITIES_PATH,
-      HttpServerResponse.jsonUnsafe({ teamsV1: true } satisfies WsConnectCapabilities),
+      HttpServerResponse.jsonUnsafe({
+        teamsV1: true,
+        accountAdminV2: true,
+      } satisfies WsConnectCapabilities),
     );
     yield* router.add(
       "GET",

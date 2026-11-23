@@ -13,13 +13,16 @@ const teamPath = `${teamsPath}/:teamId`;
 export const WS_CONNECT_CAPABILITIES_PATH = "/v1/ws-connect/capabilities";
 export const WsConnectCapabilities = Schema.Struct({
   teamsV1: Schema.optionalKey(Schema.Boolean),
+  accountAdminV2: Schema.optionalKey(Schema.Boolean),
 });
 export type WsConnectCapabilities = typeof WsConnectCapabilities.Type;
 
 export const WS_CONNECT_AUTH_PATHS = {
   login: "/v1/ws-connect/auth/login",
   session: "/v1/ws-connect/auth/session",
+  sessions: "/v1/ws-connect/auth/sessions",
   logout: "/v1/ws-connect/auth/logout",
+  logoutAll: "/v1/ws-connect/auth/logout-all",
   password: "/v1/ws-connect/auth/password",
   users: usersPath,
   user: `${usersPath}/:userId`,
@@ -71,6 +74,11 @@ export const WsConnectNewPassword = WsConnectPassword.check(
   }),
 );
 
+export const WsConnectDeviceLabel = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(128),
+  Schema.isPattern(/^[^\p{Cc}\p{Cs}]+$/u),
+);
+
 export const WsConnectAccessToken = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u));
 const WsConnectInvitationCode = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u));
 const WsConnectPasswordChangeTicket = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u));
@@ -105,6 +113,20 @@ const sessionFields = {
 export const WsConnectSessionResponse = Schema.Struct(sessionFields);
 export type WsConnectSessionResponse = typeof WsConnectSessionResponse.Type;
 
+const WsConnectActiveSession = Schema.Struct({
+  sessionId: Schema.String.check(Schema.isUUID(4)),
+  current: Schema.Boolean,
+  deviceLabel: Schema.optionalKey(WsConnectDeviceLabel),
+  createdAt: Schema.optionalKey(utcTimestamp),
+  expiresAt: utcTimestamp,
+});
+export type WsConnectActiveSession = typeof WsConnectActiveSession.Type;
+
+export const WsConnectListSessionsResponse = Schema.Struct({
+  sessions: Schema.Array(WsConnectActiveSession),
+});
+export type WsConnectListSessionsResponse = typeof WsConnectListSessionsResponse.Type;
+
 export const WsConnectAuthResponse = Schema.Struct({
   ...sessionFields,
   accessToken: WsConnectAccessToken,
@@ -114,6 +136,7 @@ export type WsConnectAuthResponse = typeof WsConnectAuthResponse.Type;
 export const WsConnectLoginRequest = Schema.Struct({
   username: WsConnectUsername,
   password: WsConnectPassword,
+  deviceLabel: Schema.optionalKey(WsConnectDeviceLabel),
 });
 export type WsConnectLoginRequest = typeof WsConnectLoginRequest.Type;
 
@@ -211,6 +234,7 @@ export type WsConnectRedeemInvitationResponse = typeof WsConnectRedeemInvitation
 
 export const WsConnectCompleteActivationRequest = Schema.Struct({
   newPassword: WsConnectNewPassword,
+  deviceLabel: Schema.optionalKey(WsConnectDeviceLabel),
 });
 
 export const WsConnectTeamId = Schema.String.check(Schema.isUUID(4));

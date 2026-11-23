@@ -29,6 +29,7 @@ export type AuditEvent = {
     | "account.status"
     | "account.password_change"
     | "account.password_reset"
+    | "account.logout_all"
     | "account.recover"
     | "invitation.issue"
     | "invitation.redeem"

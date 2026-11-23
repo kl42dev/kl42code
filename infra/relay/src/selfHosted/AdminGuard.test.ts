@@ -94,9 +94,20 @@ describe("WS Connect administrator guard", () => {
         expect(
           yield* Effect.result(auth.setUserRole(second.accessToken, secondId, "admin")),
         ).toMatchObject({ failure: { code: "admin_required" } });
+        const resetRequest = { purpose: "reset", userId: secondId } as const;
+        const { code } = yield* auth.issueInvitation(first.accessToken, resetRequest);
+        const { ticket } = yield* auth.redeemInvitation(code);
         expect(yield* auth.setUserRole(first.accessToken, secondId, "admin")).toMatchObject({
           userId: secondId,
           role: "admin",
+        });
+        expect(yield* Effect.result(auth.authorizeActivation(ticket))).toMatchObject({
+          failure: { code: "invalid_activation_ticket" },
+        });
+        expect(
+          yield* Effect.result(auth.issueInvitation(first.accessToken, resetRequest)),
+        ).toMatchObject({
+          failure: { code: "admin_account_required" },
         });
         expect(
           yield* Effect.result(auth.bootstrapAdmin({ username: "fixture-extra", password })),
