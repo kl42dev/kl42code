@@ -87,7 +87,6 @@ import {
 /** How long the manager's catalog waits for an instance's folder scan before answering without it. */
 const CATALOG_SCAN_WAIT = Duration.seconds(4);
 const CATALOG_FOLLOW_UP_WAIT = Duration.minutes(1);
-const MAX_RESOLVED_COPY_LOCATORS = 4096;
 /**
  * All a turn or an extension pull spends on pins its provider does not list, discovery and file
  * reads together. The extension's whole pull gives up after 2 s, its own names included.
@@ -257,9 +256,6 @@ export const layer = Layer.effect(
     const coldWaits = new Map<string, string>();
     // Background warm-ups started by a pull-only provider's turn, by instance and folder.
     const warmUpsInFlight = new Set<string>();
-    // Copy identities of the skill objects a registry snapshot holds, reused while it lasts.
-    const copyIdentities = new WeakMap<ServerProviderSkill, string | null>();
-    const resolvedCopyLocators = new Map<string, string>();
 
     const currentSettings = settings.getSettings.pipe(
       Effect.orElseSucceed(() => DEFAULT_SERVER_SETTINGS),
@@ -542,38 +538,32 @@ export const layer = Layer.effect(
       }
     });
 
-    // One physical file is one copy: a folder locator and links resolve to the file they reach.
-    const copyIdentity = Effect.fnUntraced(function* (skill: ServerProviderSkill) {
-      if (!path.isAbsolute(skill.path)) return activePromptLexicalCopyId(skill.path);
-      const cached = copyIdentities.get(skill);
-      if (cached !== undefined) return cached ?? activePromptLexicalCopyId(skill.path);
-      const located = yield* locateCatalogSkillFile(skill.path).pipe(Effect.option);
-      const identity = Option.isSome(located) ? `file:${located.value.real}` : null;
-      copyIdentities.set(skill, identity);
-      return identity ?? activePromptLexicalCopyId(skill.path);
-    });
+    const declaredManagedSkillRoots = Effect.fn("ActivePrompts.declaredManagedSkillRoots")(
+      function* (cwd: string | null) {
+        if (Option.isNone(instanceRegistry)) return [];
+        return (yield* Effect.forEach(
+          yield* instanceRegistry.value.listInstances,
+          (instance) => instance.managedSkillRoots?.(cwd) ?? Effect.succeed([]),
+        ))
+          .flat()
+          .map((root) => ({ ...root, directory: path.resolve(root.directory) }));
+      },
+    );
 
     const managedSkillRoots = Effect.fn("ActivePrompts.managedSkillRoots")(function* (
       cwd: string | null,
     ) {
-      if (Option.isNone(instanceRegistry)) return [];
-      const roots = (yield* Effect.forEach(
-        yield* instanceRegistry.value.listInstances,
-        (instance) => instance.managedSkillRoots?.(cwd) ?? Effect.succeed([]),
-      )).flat();
       return yield* Effect.forEach(
-        roots,
-        (root) => {
-          const directory = path.resolve(root.directory);
-          return realPathThroughExisting(path, directory).pipe(
-            Effect.map((real) => ({ ...root, directory, real })),
-          );
-        },
+        yield* declaredManagedSkillRoots(cwd),
+        (root) =>
+          realPathThroughExisting(path, root.directory).pipe(
+            Effect.map((real) => ({ ...root, real })),
+          ),
         { concurrency: 8 },
       );
     });
 
-    // The catalog and the file operation already trace these checks.
+    // The file operation already traces these checks.
     const managedKindAtPath = Effect.fnUntraced(function* (
       roots: ReadonlyArray<{
         readonly directory: string;
@@ -648,48 +638,49 @@ export const layer = Layer.effect(
           }),
         { concurrency: "unbounded" },
       );
-      const identities = new Map<ServerProviderSkill, string>();
-      const managedCopies = new Map<string, ActivePromptManagedSkillKind>();
-      const managedRoots = yield* managedSkillRoots(scanCwd ?? cwd);
-      yield* Effect.forEach(
-        lists.flatMap((list) => list.skills),
-        (skill) =>
-          copyIdentity(skill).pipe(
-            Effect.tap(
-              Effect.fnUntraced(function* (id) {
-                identities.set(skill, id);
-                const managed =
-                  activePromptManagedSkillKind(skill) ??
-                  (path.isAbsolute(skill.path)
-                    ? yield* managedKindAtPath(
-                        managedRoots,
-                        skill.path,
-                        copyIdentities.get(skill) == null
-                          ? null
-                          : { path: id.slice("file:".length), missing: 0 },
-                      )
-                    : undefined);
-                if (managed === "plugin" || (managed !== undefined && !managedCopies.has(id))) {
-                  managedCopies.set(id, managed);
-                }
-              }),
-            ),
+      const skills = lists.flatMap((list) => list.skills);
+      // Only same-name copies with different local locators need disk reads to merge aliases.
+      const localByName = Map.groupBy(
+        skills.filter((skill) => path.isAbsolute(skill.path)),
+        (skill) => activePromptSkillKey(skill.name),
+      );
+      const possibleAliases = new Set(
+        [...localByName.values()].flatMap((group) => {
+          const locators = group.map((skill) => skill.path);
+          return new Set(locators.map(activePromptLexicalCopyId)).size > 1 ? locators : [];
+        }),
+      );
+      const resolved = yield* Effect.forEach(
+        possibleAliases,
+        (locator) =>
+          locateSkillFile(locator).pipe(
+            Effect.map(({ real }) => [locator, real] as const),
+            Effect.option,
           ),
-        { concurrency: 16, discard: true },
+        { concurrency: 16 },
       );
-      const catalog = mergeActivePromptCatalog(
-        lists,
-        cwd,
-        (skill) => identities.get(skill) ?? activePromptLexicalCopyId(skill.path),
-      );
-      if (managedCopies.size === 0) return catalog;
+      const realFiles = new Map(resolved.flatMap(Option.toArray));
+      const catalog = mergeActivePromptCatalog(lists, cwd, (skill) => {
+        const real = realFiles.get(skill.path);
+        return real === undefined ? activePromptLexicalCopyId(skill.path) : `file:${real}`;
+      });
+      const roots = yield* declaredManagedSkillRoots(scanCwd ?? cwd);
+      if (roots.length === 0) return catalog;
       return {
         ...catalog,
         skills: catalog.skills.map((skill) => ({
           ...skill,
           copies: skill.copies.map((copy) => {
-            const managed = managedCopies.get(copy.id);
-            return managed === undefined || copy.managed === managed ? copy : { ...copy, managed };
+            if (copy.managed !== undefined) return copy;
+            // A listing inside a managed root may link out to another listing's ordinary file.
+            const managed = roots.find((root) =>
+              copy.listings.every(
+                (listing) =>
+                  path.isAbsolute(listing.path) &&
+                  isWithinExactRoot(path, path.resolve(listing.path), root.directory),
+              ),
+            )?.kind;
+            return managed === undefined ? copy : { ...copy, managed };
           }),
         })),
       };
@@ -735,20 +726,6 @@ export const layer = Layer.effect(
       return { file, real, fileId: skillFileId(real, realInfo), info: realInfo };
     });
 
-    const locateCatalogSkillFile = (locator: string) =>
-      locateSkillFile(locator).pipe(
-        Effect.tap(({ real }) =>
-          Effect.sync(() => {
-            const key = path.resolve(locator);
-            resolvedCopyLocators.delete(key);
-            resolvedCopyLocators.set(key, `file:${real}`);
-            if (resolvedCopyLocators.size > MAX_RESOLVED_COPY_LOCATORS) {
-              resolvedCopyLocators.delete(resolvedCopyLocators.keys().next().value!);
-            }
-          }),
-        ),
-      );
-
     const managementOfSkillFile = Effect.fn("ActivePrompts.managementOfSkillFile")(function* (
       skill: ServerProviderSkill,
       file: { readonly file: string; readonly real: string },
@@ -779,39 +756,30 @@ export const layer = Layer.effect(
         }
       }
 
-      const lexicalIdentityPath = (value: string) => {
-        const normalized = path.normalize(value);
-        return ignoreMissingPathCase ? normalized.toLowerCase() : normalized;
-      };
-      const skillKey = activePromptSkillKey(skill.name);
-      let managed: ActivePromptManagedSkillKind | undefined;
-      // Only a listing already known to share this file can trigger a managed root check.
+      const managedLocators = new Map<string, ActivePromptManagedSkillKind>();
       for (const list of held) {
         for (const candidate of list) {
-          if (!path.isAbsolute(candidate.path)) continue;
-          const candidateKind = activePromptManagedSkillKind(candidate);
-          const resolved =
-            copyIdentities.get(candidate) ?? resolvedCopyLocators.get(path.resolve(candidate.path));
-          if (candidateKind === undefined && resolved === undefined) continue;
-          const identity = resolved ?? activePromptLexicalCopyId(candidate.path);
-          const copyPath = identity.slice("file:".length);
-          const matches =
-            identity.startsWith("file:") &&
-            (resolved === undefined
-              ? lexicalIdentityPath(copyPath) === lexicalIdentityPath(file.real)
-              : copyPath === file.real);
-          // An unresolved managed copy of the same name may be an alias. A full cache
-          // can also have evicted aliases listed under a different name.
-          const uncertain =
-            resolved === undefined &&
-            candidateKind !== undefined &&
-            (resolvedCopyLocators.size >= MAX_RESOLVED_COPY_LOCATORS ||
-              activePromptSkillKey(candidate.name) === skillKey);
-          if (!matches && !uncertain) continue;
-          const kind = candidateKind ?? (yield* managedKindAtPath(roots, candidate.path, real));
-          if (kind === "plugin") return kind;
-          if (kind !== undefined) managed = kind;
+          const kind = activePromptManagedSkillKind(candidate);
+          if (
+            kind !== undefined &&
+            path.isAbsolute(candidate.path) &&
+            (kind === "plugin" || !managedLocators.has(candidate.path))
+          ) {
+            managedLocators.set(candidate.path, kind);
+          }
         }
+      }
+      let managed: ActivePromptManagedSkillKind | undefined;
+      for (const [locator, kind] of managedLocators) {
+        const candidate = yield* locateSkillFile(locator).pipe(Effect.option);
+        if (
+          Option.isNone(candidate) ||
+          !isWithinExactRoot(path, file.real, path.dirname(candidate.value.real))
+        ) {
+          continue;
+        }
+        if (kind === "plugin") return kind;
+        managed = kind;
       }
       return managed;
     });
@@ -1566,7 +1534,7 @@ export const layer = Layer.effect(
             detail: `Skill '${skill.name}' has no local file to change.`,
           });
         }
-        const located = yield* locateCatalogSkillFile(skill.path).pipe(
+        const located = yield* locateSkillFile(skill.path).pipe(
           Effect.mapError((cause) =>
             input.expectedFileId !== undefined &&
             typeof cause !== "string" &&
@@ -1609,7 +1577,7 @@ export const layer = Layer.effect(
       if (skill === undefined) return unavailableRead(undefined, input.skillName, "missing");
       if (!path.isAbsolute(skill.path)) return unavailableRead(skill, skill.name, "virtual");
       const read = yield* Effect.gen(function* () {
-        const located = yield* locateCatalogSkillFile(skill.path);
+        const located = yield* locateSkillFile(skill.path);
         const handle = yield* fileSystem.open(located.real, { flag: "r" });
         const info = yield* handle.stat;
         if (!sameSkillFile(located.info, info)) return yield* fileConflict(skill.name);
@@ -1670,7 +1638,7 @@ export const layer = Layer.effect(
       target: { readonly skill: ServerProviderSkill },
       expectedFileId: string,
     ) {
-      const current = yield* locateCatalogSkillFile(target.skill.path).pipe(Effect.option);
+      const current = yield* locateSkillFile(target.skill.path).pipe(Effect.option);
       if (Option.isNone(current) || current.value.fileId !== expectedFileId) {
         return yield* fileConflict(target.skill.name);
       }

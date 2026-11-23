@@ -721,14 +721,6 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
       );
       const systemSkill = yield* writeSkill(workspace, "sys", "System prompt.");
       const unrelated = yield* writeSkill(home, "unrelated-plugin", "Plugin prompt.");
-      let unrelatedStats = 0;
-      const trackedFiles = FileSystem.FileSystem.of({
-        ...fs,
-        stat: (file) => {
-          if (file === unrelated.file) unrelatedStats++;
-          return fs.stat(file);
-        },
-      });
       const managedRoot = path.join(home, ".claude", "plugins", "cache");
       yield* fs.makeDirectory(managedRoot, { recursive: true });
       yield* fs.symlink(managedRoot, path.join(home, ".claude", "skills"));
@@ -809,7 +801,6 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
             layerUnusedStores,
           ),
         ),
-        Layer.provide(Layer.succeed(FileSystem.FileSystem, trackedFiles)),
       );
 
       yield* Effect.gen(function* () {
@@ -929,7 +920,6 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
         assert.isTrue(removed.deleted);
         assert.isFalse(yield* fs.exists(created.filePath));
         assert.isFalse(yield* fs.exists(path.dirname(created.filePath)));
-        assert.equal(unrelatedStats, 0);
       }).pipe(Effect.provide(layer));
     }),
   );
@@ -2393,7 +2383,13 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           assert.deepEqual(
             {
               management: catalog.skills[0]?.copies[0]?.managed,
-              preview: [preview.body, preview.filePath, preview.editable, preview.deletable],
+              preview: [
+                preview.body,
+                preview.filePath,
+                preview.managed,
+                preview.editable,
+                preview.deletable,
+              ],
               save: mutation(save),
               edited,
               remove: mutation(remove),
@@ -2406,10 +2402,11 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
                   }),
             },
             {
-              management: managed,
+              management: linked || caseVariant ? undefined : managed,
               preview: [
                 "Managed.",
                 linked ? path.join(alias, "SKILL.md") : locator,
+                managed,
                 managed === undefined,
                 managed === undefined,
               ],
@@ -2588,6 +2585,194 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       }),
   );
 
+  it.effect.each(["crowded catalog", "disabled owner", "missing managed file"] as const)(
+    "keeps an ordinary skill editable and deletable with a %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-user-skill-" }),
+        );
+        const cwd = path.join(home, "project");
+        const user = yield* writeSkill(cwd, "personal-rule", "Original.");
+        const ownerPath =
+          scenario === "missing managed file"
+            ? path.join(home, "absent", "SKILL.md")
+            : (yield* writeSkill(home, "managed", "Provider-owned.")).file;
+        const managed = {
+          name: scenario === "crowded catalog" ? "managed-rule" : "personal-rule",
+          path: ownerPath,
+          scope: "bundled",
+          enabled: true,
+        };
+        const others =
+          scenario === "crowded catalog"
+            ? yield* Effect.forEach(
+                Array.from({ length: 5_000 }, (_, index) => `filler-${index}`),
+                (name) => {
+                  const file = path.join(cwd, `${name}.md`);
+                  return fs
+                    .writeFileString(file, name)
+                    .pipe(Effect.as({ name, path: file, enabled: true }));
+                },
+                { concurrency: 16 },
+              )
+            : [];
+        const cursor = withSnapshot(providerOf("cursor", {}), cwd, [
+          { name: "personal-rule", path: user.file, enabled: true },
+          ...others,
+        ]);
+        const grok = providerOf("grok", {
+          enabled: scenario === "missing managed file",
+          skills: [managed],
+        });
+        const fixture = registryFixture({
+          discovering: ["cursor"],
+          providers: [cursor, grok],
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const catalog = yield* service.listSkills({ cwd });
+          assert.lengthOf(catalog.skills, others.length + 1);
+          const at = { instanceId: cursor.instanceId, cwd, skillName: "personal-rule" };
+          const read = yield* service.readSkill(at);
+          assert.deepEqual([read.managed, read.editable, read.deletable], [undefined, true, true]);
+          yield* service.writeSkill({ ...at, expectedRevision: read.revision!, content: "Saved." });
+          assert.equal(yield* fs.readFileString(user.file), "Saved.");
+          assert.isTrue((yield* service.deleteSkill(at)).deleted);
+        }).pipe(
+          Effect.provide(
+            layerFixture(
+              fixture,
+              Layer.mergeAll(
+                Layer.succeed(HostProcess.HomeDirectory, home),
+                Layer.succeed(HostProcess.Environment, { HOME: home }),
+                Layer.mock(KnownWorkspaces)({
+                  contains: (real) => Effect.succeed(real === cwd),
+                }),
+              ),
+            ),
+          ),
+        );
+      }),
+  );
+
+  it.effect.each([
+    { held: "status", enabled: true, nested: false },
+    { held: "other workspace", enabled: false, nested: false },
+    { held: "machine", enabled: false, nested: true },
+  ] as const)(
+    "refuses edits through a differently named alias using the $held inventory",
+    ({ held, enabled, nested }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-managed-alias-" }),
+        );
+        const cwd = path.join(home, "repo");
+        const bundled = yield* writeSkill(home, "managed", "Provider-owned.");
+        const target = nested
+          ? yield* writeSkill(bundled.directory, "nested", "Provider-owned.")
+          : bundled;
+        const installLink = path.join(home, "provider-install");
+        yield* fs.symlink(bundled.directory, installLink);
+        yield* fs.makeDirectory(cwd);
+        const alias = path.join(cwd, "my-alias");
+        yield* fs.symlink(target.directory, alias);
+        const cursor = withSnapshot(providerOf("cursor", {}), cwd, [
+          { name: "my-alias", path: alias, enabled: true },
+        ]);
+        const managed = {
+          name: "provider-rule",
+          path: `${installLink}${path.sep}`,
+          enabled: false,
+          managed: "builtIn",
+        } satisfies ServerProviderSkill;
+        const grokId = ProviderInstanceId.make("grok");
+        const owner = () => {
+          const provider = providerOf("grok", {
+            enabled,
+            skills: held === "status" ? [{ ...managed }] : [],
+          });
+          return held === "other workspace"
+            ? withSnapshot(provider, home, [{ ...managed }])
+            : provider;
+        };
+        const fixture = registryFixture({
+          discovering: ["cursor"],
+          providers: [cursor, owner()],
+          inventory: (id, directory) =>
+            held === "machine" && id === grokId && directory === null
+              ? { outcome: "current", snapshot: undefined, machineSkills: [{ ...managed }] }
+              : undefined,
+        });
+        const at = { instanceId: cursor.instanceId, cwd, skillName: "my-alias" };
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const check = Effect.gen(function* () {
+            const read = yield* service.readSkill(at);
+            const write = yield* service
+              .writeSkill({ ...at, expectedRevision: read.revision!, content: "Changed." })
+              .pipe(Effect.result);
+            const remove = yield* service.deleteSkill(at).pipe(Effect.result);
+            const refusal = (result: typeof write | typeof remove) =>
+              result._tag === "Failure" ? [result.failure.code, result.failure.detail] : "changed";
+            const managedRefusal = [
+              "not_editable",
+              "Skill 'my-alias' is managed by its provider, so it cannot be changed here.",
+            ];
+            assert.deepEqual(
+              [
+                [read.managed, read.editable, read.deletable],
+                refusal(write),
+                refusal(remove),
+                yield* fs.readFileString(target.file),
+              ],
+              [["builtIn", false, false], managedRefusal, managedRefusal, "Provider-owned."],
+            );
+          });
+          yield* check;
+          for (const _refresh of [1, 2, 3]) {
+            fixture.providers = [cursor, owner()];
+            yield* service.listSkills({ cwd, refresh: true });
+            yield* check;
+          }
+          yield* fs.remove(installLink);
+          assert.isTrue((yield* service.readSkill(at)).editable);
+          yield* fs.symlink(bundled.directory, installLink);
+          assert.isFalse((yield* service.readSkill(at)).editable);
+        }).pipe(
+          Effect.provide(
+            layerFixture(
+              fixture,
+              Layer.mergeAll(
+                Layer.succeed(HostProcess.HomeDirectory, home),
+                Layer.succeed(HostProcess.Environment, { HOME: home }),
+                Layer.mock(KnownWorkspaces)({
+                  contains: (real) => Effect.succeed(real === cwd),
+                }),
+                Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+                  listInstances: Effect.succeed([
+                    { instanceId: cursor.instanceId, snapshotForCwd: () => Effect.die("stubbed") },
+                    ...(held === "machine"
+                      ? [
+                          {
+                            instanceId: grokId,
+                            machineSkillDiscovery: "neutral-directory",
+                          },
+                        ]
+                      : []),
+                  ] as unknown as ReadonlyArray<ProviderInstance>),
+                }),
+              ),
+            ),
+          ),
+        );
+      }),
+  );
+
   it.effect("keeps a pending catalog's held project skills in their observed folder", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -2730,6 +2915,17 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       const home = path.join(root, "home");
       const review = yield* writeSkill(path.join(cwd, ".claude/skills"), "review", "Review.");
       const style = yield* writeSkill(path.join(home, ".agents/skills"), "style", "Style.");
+      const unrelated = yield* writeSkill(home, "unrelated-plugin", "Plugin.");
+      let unrelatedStats = 0;
+      const trackedFiles = FileSystem.FileSystem.of({
+        ...fs,
+        stat: (file) => {
+          if (file === unrelated.file) unrelatedStats++;
+          return fs.stat(file);
+        },
+      });
+      using realpath = vi.spyOn(NodeFSP, "realpath");
+      const priorRealpaths = realpath.mock.calls.length;
       // The same file through a linked folder and a linked file.
       yield* fs.makeDirectory(path.join(home, ".claude/skills"), { recursive: true });
       yield* fs.symlink(style.directory, path.join(home, ".claude/skills/style"));
@@ -2762,7 +2958,10 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           ]),
           // Discovery failed with nothing held: its machine list only.
           providerOf("grok", {
-            skills: [{ name: "machine", path: "/grok/machine", enabled: true }],
+            skills: [
+              { name: "machine", path: "/grok/machine", enabled: true },
+              { name: "unrelated-plugin", path: unrelated.file, enabled: true, managed: "plugin" },
+            ],
           }),
           providerOf("kiro", {}),
           providerOf("acpRegistry", {
@@ -2788,7 +2987,13 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         const fiber = yield* Effect.forkChild(service.listSkills({ cwd }));
         yield* TestClock.adjust("5 seconds");
         return yield* Fiber.join(fiber);
-      }).pipe(Effect.provide(layerFixture(fixture)));
+      }).pipe(
+        Effect.provide(layerFixture(fixture, Layer.succeed(FileSystem.FileSystem, trackedFiles))),
+      );
+      assert.equal(unrelatedStats, 0);
+      assert.isFalse(
+        realpath.mock.calls.slice(priorRealpaths).some(([file]) => file === unrelated.file),
+      );
 
       assert.deepEqual(fixture.scans.map((scan) => scan.instanceId).toSorted(), [
         "claudeAgent",
@@ -2813,7 +3018,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       );
       assert.deepEqual(
         catalog.skills.map((skill) => skill.name),
-        ["late", "machine", "Review", "style", "system-only"],
+        ["late", "machine", "Review", "style", "system-only", "unrelated-plugin"],
       );
       const byName = new Map(catalog.skills.map((skill) => [skill.name, skill.copies] as const));
       const realReview = yield* fs.realPath(review.file);
