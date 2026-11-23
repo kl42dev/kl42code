@@ -2218,9 +2218,14 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
     Effect.gen(function* () {
       const fixture = registryFixture({
         discovering: ["claudeAgent", "cursor"],
+        inventory: (id) =>
+          id === "acpRegistry"
+            ? { outcome: "current", snapshot: undefined, machineSkills: [] }
+            : undefined,
         providers: [
           providerOf("claudeAgent", {}),
           providerOf("cursor", {}),
+          providerOf("acpRegistry", {}),
           providerOf("kiro", {}),
         ],
       });
@@ -2257,10 +2262,17 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
             ],
           ],
         );
+        assert.deepEqual(fixture.machineRefreshes, ["acpRegistry"]);
         fixture.scans.length = 0;
+        fixture.machineRefreshes.length = 0;
         yield* service.listSkills({ cwd: null, refresh: true });
         assert.deepEqual(fixture.scans, []);
-        assert.deepEqual(fixture.machineRefreshes, ["claudeAgent", "cursor", "kiro"]);
+        assert.deepEqual(fixture.machineRefreshes, [
+          "claudeAgent",
+          "cursor",
+          "acpRegistry",
+          "kiro",
+        ]);
       }).pipe(Effect.provide(layerFixture(fixture, projectService)));
     }),
   );

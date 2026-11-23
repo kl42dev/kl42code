@@ -403,15 +403,17 @@ export const layer = Layer.effect(
         skills.length === 0 && input.discovers === false ? "unsupported" : "ready";
       if (cwd === null || input.discovers === false || Option.isNone(providerRegistry)) {
         if (Option.isSome(providerRegistry)) {
+          const target = { instanceId: provider.instanceId, cwd: null };
           if (cwd !== null) {
+            const refresh =
+              input.refresh &&
+              (yield* providerRegistry.value.workspaceSkillInventory(target)).outcome !==
+                "unsupported";
             yield* providerRegistry.value
-              .refreshMachineSkills(provider.instanceId, false)
+              .refreshMachineSkills(provider.instanceId, refresh)
               .pipe(Effect.timeoutOption(input.wait));
           }
-          const inventory = yield* providerRegistry.value.workspaceSkillInventory({
-            instanceId: provider.instanceId,
-            cwd: null,
-          });
+          const inventory = yield* providerRegistry.value.workspaceSkillInventory(target);
           if (inventory.outcome !== "unsupported") {
             const skills = inventory.machineSkills ?? provider.skills;
             const status =

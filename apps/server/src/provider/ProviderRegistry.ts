@@ -825,7 +825,10 @@ export const layer = Layer.effect(
             const previous = mergedProviders.get(key);
             const skillRead = options?.machineSkills;
             const finishedSkillRead =
-              skillRead && !skillRead.pending && pendingMachineSkills.has(skillRead.instance);
+              skillRead &&
+              !skillRead.pending &&
+              (pendingMachineSkills.has(skillRead.instance) ||
+                (!skillRead.unread && machineSkillFailures.has(skillRead.instance)));
             if (skillRead) {
               if (skillRead.unread) machineSkillFailures.add(skillRead.instance);
               else machineSkillFailures.delete(skillRead.instance);

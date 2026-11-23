@@ -12,6 +12,7 @@ import {
 import { AcpRegistrySettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createModelCapabilities } from "@t3tools/shared/model";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -32,6 +33,7 @@ import { AcpRegistryAdapterV2Driver, type AcpRegistryAdapterV2DriverEnv } from "
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
+import type { ProviderSnapshot } from "@t3tools/provider-core/server/snapshot";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import {
   defaultProviderContinuationIdentity,
@@ -340,13 +342,12 @@ function baseSnapshot(
 }
 
 export function applyAcpRegistryAvailableCommands(
-  provider: ServerProvider,
+  provider: ProviderSnapshot,
   commands: Option.Option<AcpRegistryAvailableCommands>,
-): ServerProvider {
-  return Option.match(commands, {
-    onNone: () => provider,
-    onSome: ({ slashCommands, skills }) => ({ ...provider, slashCommands, skills }),
-  });
+): ProviderSnapshot {
+  if (Option.isNone(commands)) return provider;
+  const { skillsPending: _skillsPending, skillsUnread: _skillsUnread, ...current } = provider;
+  return { ...current, slashCommands: commands.value.slashCommands, skills: commands.value.skills };
 }
 
 export function applyAcpRegistryLiveConfiguration(
@@ -705,7 +706,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       });
     const clearLearnedModels = Ref.set(learnedModels, []);
     const withLiveRuntimeState = Effect.fn("AcpRegistryDriver.withLiveRuntimeState")(function* (
-      input: ServerProvider,
+      input: ProviderSnapshot,
     ) {
       if (input.auth.status === "unauthenticated") yield* confirmedAuthentication.set(false);
       const provider =
@@ -749,10 +750,10 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
           ),
         ),
       ),
-      Effect.flatMap(withLiveRuntimeState),
       Effect.map((provider) =>
         provider.installed ? { ...provider, skillsPending: true as const } : provider,
       ),
+      Effect.flatMap(withLiveRuntimeState),
     );
     const enrichProvider = checkAcpRegistryProviderStatus(
       {
@@ -833,6 +834,13 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         publishSnapshot,
       }) {
         if (!snapshot.installed) return Effect.void;
+        const publishUnread = liveSnapshotSemaphore.withPermit(
+          getSnapshot.pipe(
+            Effect.flatMap(({ skillsPending, ...current }) =>
+              skillsPending ? publishSnapshot({ ...current, skillsUnread: true }) : Effect.void,
+            ),
+          ),
+        );
         const publishEnrichment = (
           Option.isSome(runtimeCoordinator)
             ? runtimeCoordinator.value.runBackgroundProbe(
@@ -845,42 +853,38 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         ).pipe(
           Effect.flatMap(
             Option.match({
-              onNone: () => Effect.void,
+              onNone: () => publishUnread,
               onSome: ({ provider, generation }) =>
                 liveSnapshotSemaphore.withPermit(
                   Ref.get(enrichmentCache).pipe(
                     Effect.flatMap((current) =>
                       current.generation === generation
-                        ? withLiveRuntimeState(provider).pipe(
-                            Effect.flatMap((snapshot) =>
-                              publishSnapshot(
-                                snapshot.installed && snapshot.nativeSessions === undefined
-                                  ? { ...snapshot, skillsUnread: true }
-                                  : snapshot,
-                              ),
-                            ),
-                          )
+                        ? withLiveRuntimeState(
+                            provider.installed && provider.nativeSessions === undefined
+                              ? { ...provider, skillsUnread: true }
+                              : provider,
+                          ).pipe(Effect.flatMap(publishSnapshot))
                         : Effect.void,
                     ),
                   ),
                 ),
             }),
           ),
+          Effect.tapCause((cause) =>
+            Cause.hasInterruptsOnly(cause) ? Effect.void : publishUnread,
+          ),
         );
         if (Option.isNone(runtimeCoordinator)) return publishEnrichment;
 
         const publishLiveCommands = runtimeCoordinator.value.watchAvailableCommands(
           instanceId,
-          ({ slashCommands, skills }) =>
+          (commands) =>
             liveSnapshotSemaphore.withPermit(
               getSnapshot.pipe(
-                Effect.flatMap(
-                  ({ skillsPending: _skillsPending, skillsUnread: _skillsUnread, ...current }) =>
-                    publishSnapshot({
-                      ...current,
-                      slashCommands,
-                      skills,
-                    }),
+                Effect.flatMap((current) =>
+                  publishSnapshot(
+                    applyAcpRegistryAvailableCommands(current, Option.some(commands)),
+                  ),
                 ),
               ),
             ),
