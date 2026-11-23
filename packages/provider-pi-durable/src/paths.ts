@@ -224,6 +224,8 @@ export function readPrivateFile(path: string, limit: number): Buffer | undefined
   }
   try {
     const stat = NodeFS.fstatSync(fd);
+    // Atomic replacement can unlink the opened inode before this read.
+    if (stat.nlink === 0) return undefined;
     assertPrivateFile(stat);
     if (stat.size > limit) throw new HostError({ code: "frame-limit" });
     const bytes = Buffer.allocUnsafe(limit + 1);
