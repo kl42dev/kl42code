@@ -101,7 +101,7 @@ const OPAQUE_JSON_MEDIA_HINT =
   /"(?:type|mimeType|mime_type|media_type|mediaType|mime|contentType|content_type)\\*"(?:\s|\\+[nrt])*:(?:\s|\\+[nrt])*\\*"(?:image|input_?image|content_?image|local_?image|generateImage|Buffer)|"(?:images|inlineData|inline_data|b64_json|b64Json|base64Data|base64_data|imageData|image_data|blob|dataBase64|deltaBase64)\\*"(?:\s|\\+[nrt])*:(?:\s|\\+[nrt])*\\*["[{]|data:image\\*\/|\\u00(?:22|5b|7b)/i;
 const INLINE_SVG_DATA_URL_START = /data:image\/svg\+xml[^,\s"' `<>]{0,256},\s*</i;
 const EMBEDDED_IMAGE_DATA_URL_PATTERN =
-  /data:(image\/[a-z0-9.+-]{1,64})((?:;[^,\s"'`<>()[\]{}]{0,64}){0,4}),([^\s"'`<>()[\]{}]*)/gi;
+  /data:(image\/[a-z0-9.+-]{1,64})((?:;[^,\s"'`<>()[\]{}]{0,64}){0,4}),(?:(?<=;base64(?:;[^;,\s"'`<>()[\]{}]{0,64}){0,3},)[ \t]+(?=[A-Za-z0-9+/_-]))?([^\s"'`<>()[\]{}]*)/gi;
 const OPAQUE_IMAGE_DATA_URL_PATTERN = /data:image\/[^\s"'`<>()[\]{}]*/gi;
 
 type LogValue = null | boolean | number | string | LogRecord | LogValue[];
