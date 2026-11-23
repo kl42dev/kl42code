@@ -4062,7 +4062,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   listPermissionRules: Effect.die("unexpected permission rules read"),
                   stopTask: options?.stopTask ?? (() => Effect.void),
                   interrupt: Effect.void,
-                  close: Queue.shutdown(processMessages),
+                  close: options?.close?.(processMessages) ?? Queue.shutdown(processMessages),
                 };
               }
               processQueues.push(sdkMessages);
@@ -22753,182 +22753,111 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
-  it.effect(
-    "preserves buffered local_bash notification classification across model/policy query replacement",
-    () =>
+  it.effect.each([{ wakeFinished: false }, { wakeFinished: true }])(
+    "retires a replaced process's task roster and retains deliverable wake output (finished=$wakeFinished)",
+    ({ wakeFinished }) =>
       Effect.gen(function* () {
-        const changes = yield* makeChangeSignal;
-        const fileSystem = yield* FileSystem.FileSystem;
-        const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const attachmentsDir = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "t3-claude-v2-buffer-replace-",
+        const harness = yield* makeWakeHarnessWithOptions({
+          freshQueueOnReopen: true,
+          close: Queue.shutdown,
         });
-        const processQueues: Array<Queue.Queue<SDKMessage>> = [];
-        const events: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
-        const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> =
-          [];
-        const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
-          instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
-          settings: DEFAULT_CLAUDE_SETTINGS,
-          environment: {},
-          attachmentsDir,
-          fileSystem,
-          path: yield* Path.Path,
-          random: yield* SecureRandom.SecureRandom,
-          idAllocator,
-          continuationRequests: {
-            offer: (request) =>
-              Effect.sync(() => {
-                continuationRequests.push(request);
-              }).pipe(Effect.andThen(changes.notify)),
-          },
-          queryRunner: {
-            allocateSessionId: Effect.succeed(WAKE_NATIVE_SESSION),
-            open: () =>
-              Effect.gen(function* () {
-                const sdkMessages = yield* Queue.unbounded<SDKMessage>();
-                processQueues.push(sdkMessages);
-                return {
-                  messages: Stream.fromQueue(sdkMessages),
-                  offer: () => Effect.void,
-                  setModel: () => Effect.void,
-                  applyFlagSettings: () => Effect.void,
-                  setPermissionMode: () => Effect.void,
-                  renameSession: () => Effect.void,
-                  backgroundTasks: () => Effect.succeed(false),
-                  mcpServerStatus: Effect.succeed([]),
-                  readMcpResource: () => Effect.die("unexpected MCP resource read"),
-                  callMcpTool: () => Effect.die("unexpected MCP tool call"),
-                  mcpAuthenticate: () => Effect.die("unexpected MCP sign-in"),
-                  mcpSubmitOAuthCallbackUrl: () => Effect.die("unexpected MCP sign-in"),
-                  reconnectMcpServer: () => Effect.die("unexpected MCP reconnect"),
-                  listPermissionRules: Effect.die("unexpected permission rules read"),
-                  stopTask: () => Effect.void,
-                  interrupt: Effect.void,
-                  close: Queue.shutdown(sdkMessages),
-                };
-              }),
-            forkSession: () => Effect.die("unused forkSession"),
-            subagentLaunchToolUseId: () => Effect.succeed(null),
-            subagentModel: () => Effect.succeed(null),
-            assertComplete: Effect.void,
-          },
-        });
-        const threadId = ThreadId.make("thread-claude-buffer-replace");
-        const runtime = yield* adapter.openSession({
-          threadId,
-          providerSessionId: ProviderSessionId.make("provider-session-claude-buffer-replace"),
-          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-          runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
-        });
-        const providerThread = yield* runtime.ensureThread({
-          threadId,
-          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-          runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
-        });
-        yield* runtime.events.pipe(
-          Stream.runForEach((event) =>
-            Effect.sync(() => {
-              events.push(event);
-            }).pipe(Effect.andThen(changes.notify)),
-          ),
-          Effect.forkScoped,
-        );
-        if (runtime.hasPendingBackgroundWork === undefined) {
-          return yield* Effect.die("Claude adapter runtime must expose hasPendingBackgroundWork.");
-        }
-        const hasPendingBackgroundWork = runtime.hasPendingBackgroundWork;
         const now = yield* DateTime.now;
-
-        yield* runtime.startTurn(
-          makeClaudeTestTurnInput({
-            threadId,
-            providerThread,
-            now,
-            attemptId: RunAttemptId.make("attempt-claude-buffer-replace-a"),
-            text: "Run the build in the background.",
-            attachments: [],
-          }),
+        const initial = makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now,
+          attemptId: RunAttemptId.make("attempt-claude-buffer-replace-a"),
+          text: "Run the build in the background.",
+          attachments: [],
+        });
+        yield* harness.runtime.startTurn(initial);
+        yield* harness.offerAndWait(wakeTaskStarted);
+        yield* harness.offerAndWait(turnOneResult);
+        yield* harness.awaitTerminal(1);
+        assert.isTrue(yield* harness.hasPendingBackgroundWork);
+        const recorded = providerThreadRosterEvents(harness.events).at(-1)!.providerThread;
+        assert.deepEqual(
+          recorded.pendingBackgroundTasks?.map((task) => task.taskId),
+          [WAKE_TASK_ID],
         );
-        assert.equal(processQueues.length, 1);
-        const firstProcess = processQueues[0]!;
-        yield* Queue.offer(firstProcess, wakeTaskStarted);
-        yield* Queue.offer(firstProcess, turnOneResult);
-        yield* changes.until(() => events.some((event) => event.type === "turn.terminal"));
-        assert.isTrue(yield* hasPendingBackgroundWork);
 
-        yield* Queue.offer(firstProcess, wakeNotification);
-        yield* yieldTicks(50);
-        assert.lengthOf(continuationRequests, 0);
+        yield* harness.offerAndWait(wakeNotification);
+        yield* harness.offerAndWait(wakeAssistant);
+        if (wakeFinished) yield* harness.offerAndWait(wakeResult);
+        const wake = yield* Queue.take(harness.continuationReceipts);
+        assert.equal(wake.detail, WAKE_SUMMARY);
+        assert.isTrue(yield* harness.hasPendingBackgroundWork);
 
-        const alternateModel = CLAUDE_TEST_RESTART_MODEL_SELECTION;
-        yield* runtime.startTurn(
-          makeClaudeTestTurnInput({
-            threadId,
-            providerThread: { ...providerThread, status: "active" },
-            now,
-            attemptId: RunAttemptId.make("attempt-claude-buffer-replace-user"),
-            text: "Switch model while background work completes.",
-            attachments: [],
-            providerTurnOrdinal: 2,
-            modelSelection: alternateModel,
-          }),
-        );
-        assert.equal(processQueues.length, 2);
-        const secondProcess = processQueues[1]!;
-        yield* Queue.offer(
-          secondProcess,
+        const afterWake = harness.events.length;
+        const replacement = makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: recorded,
+          now,
+          attemptId: RunAttemptId.make("attempt-claude-buffer-replace-user"),
+          text: "Switch model while background work completes.",
+          attachments: [],
+          providerTurnOrdinal: 2,
+          modelSelection: CLAUDE_TEST_RESTART_MODEL_SELECTION,
+        });
+        yield* harness.runtime.startTurn(replacement);
+        assert.lengthOf(harness.openedQueries, 2);
+        assert.equal(harness.openedQueries[1]?.resume, WAKE_NATIVE_SESSION);
+        yield* harness.offerAndWait(
           makeResultFrame({
             uuid: "00000000-0000-4000-8000-000000000701",
             result: "User turn finished after model switch.",
           }),
         );
-        yield* changes.until(
-          () => events.filter((event) => event.type === "turn.terminal").length === 2,
-        );
-        assert.isFalse(yield* hasPendingBackgroundWork);
-        assert.lengthOf(continuationRequests, 0);
+        yield* harness.awaitTerminal(2);
 
-        yield* Queue.offer(secondProcess, wakeResult);
-        yield* changes.until(() => continuationRequests.length === 1);
-        assert.equal(continuationRequests[0]?.detail, WAKE_SUMMARY);
-        yield* runtime.startTurn(
+        assert.deepEqual(
+          {
+            republishedTaskIds: [
+              ...new Set(
+                providerThreadRosterEvents(harness.events.slice(afterWake)).flatMap((event) =>
+                  (event.providerThread.pendingBackgroundTasks ?? []).map((task) => task.taskId),
+                ),
+              ),
+            ],
+            pending: yield* harness.hasPendingBackgroundWork,
+          },
+          { republishedTaskIds: [], pending: wakeFinished },
+        );
+        assert.deepEqual(publishedRoster(harness), []);
+        assert.deepEqual(harness.continuationRequests, [wake]);
+
+        yield* harness.runtime.startTurn(
           makeClaudeTestTurnInput({
-            threadId,
-            providerThread: { ...providerThread, status: "active" },
+            threadId: harness.threadId,
+            providerThread: recorded,
             now,
             attemptId: RunAttemptId.make("attempt-claude-buffer-replace-cont"),
-            text: "Background task completed.",
+            text: wake.detail ?? "Background task completed.",
             attachments: [],
             providerTurnOrdinal: 3,
-            modelSelection: alternateModel,
+            modelSelection: replacement.modelSelection,
             messageCreatedBy: "agent",
             messageCreationSource: "provider",
           }),
         );
-        yield* changes.until(
-          () => events.filter((event) => event.type === "turn.terminal").length === 3,
-        );
-        assert.isTrue(
-          events.some(
+        yield* harness.awaitTerminal(3);
+        assert.equal(
+          harness.events.some(
             (event) => event.type === "message.updated" && event.message.text === WAKE_RESULT_TEXT,
           ),
+          wakeFinished,
         );
-        assert.isFalse(
-          events.some(
+        assert.equal(
+          harness.events.some(
             (event) =>
-              event.type === "subagent.updated" ||
-              (event.type === "node.updated" && event.node.kind === "subagent"),
+              event.type === "message.updated" && event.message.text === WAKE_ASSISTANT_TEXT,
           ),
+          wakeFinished,
         );
-        assert.isFalse(
-          events.some(
-            (event) =>
-              event.type !== "provider_thread.updated" &&
-              JSON.stringify(event).includes(WAKE_TASK_ID),
-          ),
-        );
-        assert.isFalse(yield* hasPendingBackgroundWork);
+        assert.isFalse(harness.events.some((event) => event.type === "subagent.updated"));
+        assert.deepEqual(publishedRoster(harness), []);
+        assert.isFalse(yield* harness.hasPendingBackgroundWork);
+        assert.lengthOf(harness.offeredMessages, 2);
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -22939,6 +22868,109 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
         ),
       ),
+  );
+
+  it.effect("ends a subagent resumed by a replaced query that never attached a turn", () =>
+    Effect.gen(function* () {
+      const renameEntered = yield* Deferred.make<void>();
+      const releaseRename = yield* Deferred.make<void>();
+      const closeRequested = yield* Deferred.make<void>();
+      let blockedProcess: Queue.Queue<SDKMessage> | undefined;
+      const title = "Block on rename before attaching";
+      const harness = yield* makeWakeHarnessWithOptions({
+        freshQueueOnReopen: true,
+        renameSession: (name) =>
+          name === title
+            ? Deferred.succeed(renameEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseRename)),
+              )
+            : Effect.void,
+        close: (queue) =>
+          Effect.suspend(() =>
+            queue === blockedProcess
+              ? Deferred.succeed(closeRequested, undefined)
+              : Queue.shutdown(queue),
+          ),
+      });
+      const now = yield* DateTime.now;
+      const firstTurn = makeClaudeTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now,
+        attemptId: RunAttemptId.make("attempt-claude-unattached-a"),
+        text: "Run a background audit.",
+        attachments: [],
+      });
+      const taskId = "agent-resumed-before-attach";
+      const toolUseId = "toolu-resumed-before-attach";
+      const start = makeSubagentTaskStartedFrame({ taskId, toolUseId, uuid: "unattached-start" });
+      yield* harness.runtime.startTurn(firstTurn);
+      yield* harness.offerAndWait(start);
+      yield* harness.offerAndWait(
+        makeSubagentNotificationFrame({
+          taskId,
+          toolUseId,
+          uuid: "unattached-first-completion",
+          summary: "First audit finished.",
+        }),
+      );
+      yield* harness.offerAndWait(turnOneResult);
+      yield* harness.awaitTerminal(1);
+      assert.isFalse(yield* harness.hasPendingBackgroundWork);
+
+      const unattached = yield* harness.runtime
+        .startTurn({
+          ...firstTurn,
+          appThread: { ...firstTurn.appThread, title },
+          attemptId: RunAttemptId.make("attempt-claude-unattached-b"),
+          providerTurnOrdinal: 2,
+          modelSelection: CLAUDE_TEST_RESTART_MODEL_SELECTION,
+        })
+        .pipe(Effect.exit, Effect.forkScoped);
+      yield* Deferred.await(renameEntered);
+      blockedProcess = harness.processQueues[1]!;
+      yield* harness.offerAndWait(claudeSdkFrame({ ...start, uuid: "unattached-reopen" }));
+      yield* harness.awaitContinuation(1);
+      assert.isTrue(yield* harness.hasPendingBackgroundWork);
+      assert.lengthOf(harness.offeredMessages, 1);
+
+      const stop = yield* harness.runtime
+        .interruptTurn({
+          providerThread: harness.providerThread,
+          providerTurnId: harness.terminalEvents()[0]!.providerTurnId,
+          requestRuntimeRestart: true,
+        })
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(closeRequested);
+      yield* harness.runtime.startTurn({
+        ...firstTurn,
+        attemptId: RunAttemptId.make("attempt-claude-unattached-c"),
+        providerTurnOrdinal: 3,
+      });
+      assert.lengthOf(harness.openedQueries, 3);
+      yield* Queue.shutdown(blockedProcess);
+      yield* Fiber.join(stop);
+      yield* harness.offerAndWait(makeResultFrame({ uuid: "unattached-final", result: "Done." }));
+      yield* harness.awaitTerminal(2);
+      yield* Deferred.succeed(releaseRename, undefined);
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(unattached)));
+
+      const ended = harness.events.findLast(
+        (event) =>
+          event.type === "subagent.updated" && event.subagent.nativeTaskRef?.nativeId === taskId,
+      );
+      assert.equal(ended?.type === "subagent.updated" && ended.subagent.status, "cancelled");
+      assert.isFalse(yield* harness.hasPendingBackgroundWork);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
   );
 
   it.effect("refuses a thinking change that would kill a running background subagent", () =>
