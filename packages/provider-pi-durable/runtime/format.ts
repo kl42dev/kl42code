@@ -117,7 +117,20 @@ export function matchesNativeTarget(
   );
 }
 
-async function openRegularFile(file: string) {
+function hasSafeMode(stat: NodeFS.Stats, staged: boolean) {
+  return staged
+    ? stat.uid === process.getuid?.() && (stat.mode & 0o7077) === 0
+    : (stat.mode & 0o7022) === 0;
+}
+
+async function checkRuntimeDirectory(directory: string, staged: boolean) {
+  const stat = await NodeFSP.lstat(directory);
+  if (!stat.isDirectory() || !hasSafeMode(stat, staged)) {
+    throw new PiDurableRuntimeUnavailable({ reason: "unsafe-path" });
+  }
+}
+
+async function openRegularFile(file: string, staged: boolean) {
   const handle = await NodeFSP.open(
     file,
     NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK,
@@ -129,7 +142,7 @@ async function openRegularFile(file: string) {
   });
   try {
     const stat = await handle.stat();
-    if (!stat.isFile() || stat.nlink !== 1 || (stat.mode & 0o7022) !== 0) {
+    if (!stat.isFile() || stat.nlink !== 1 || !hasSafeMode(stat, staged)) {
       throw new PiDurableRuntimeUnavailable({ reason: "unsafe-path" });
     }
     return { handle, stat };
@@ -139,21 +152,32 @@ async function openRegularFile(file: string) {
   }
 }
 
-export async function readRuntimeMetadata(file: string) {
-  const { handle, stat } = await openRegularFile(file);
+export async function readRuntimeMetadata(file: string, staged: boolean) {
+  const { handle, stat } = await openRegularFile(file, staged);
   await using input = handle;
+  if ((stat.mode & 0o111) !== 0) {
+    throw new PiDurableRuntimeUnavailable({ reason: "unsupported-executable" });
+  }
   if (stat.size > MAX_MANIFEST_BYTES) {
     throw new PiDurableRuntimeUnavailable({ reason: "invalid-manifest" });
   }
   return input.readFile();
 }
 
-async function inspectFile(root: string, path: string, target: Target): Promise<RuntimeFile> {
-  const { handle, stat } = await openRegularFile(NodePath.join(root, path));
+async function inspectFile(
+  root: string,
+  path: string,
+  target: Target,
+  staged: boolean,
+): Promise<RuntimeFile> {
+  const { handle, stat } = await openRegularFile(NodePath.join(root, path), staged);
   await using input = handle;
-  const executable = (stat.mode & 0o111) !== 0;
+  const executable = (stat.mode & 0o100) !== 0;
   const kind = nativeKind(path);
-  if ((kind === "program" && !executable) || (kind === undefined && executable)) {
+  if (
+    (executable && kind === undefined) ||
+    (!executable && (kind === "program" || (stat.mode & 0o011) !== 0))
+  ) {
     throw new PiDurableRuntimeUnavailable({ reason: "unsupported-executable" });
   }
 
@@ -179,7 +203,9 @@ export async function captureRuntimeFiles(root: string, target: Target, staged =
   const files: RuntimeFile[] = [];
   const paths = new Set<string>();
   async function visit(relative: string) {
-    const entries = await NodeFSP.readdir(NodePath.join(root, relative), { withFileTypes: true });
+    const directory = NodePath.join(root, relative);
+    await checkRuntimeDirectory(directory, staged);
+    const entries = await NodeFSP.readdir(directory, { withFileTypes: true });
     if (entries.length === 0) {
       throw new PiDurableRuntimeUnavailable({ reason: "file-closure-mismatch" });
     }
@@ -195,7 +221,7 @@ export async function captureRuntimeFiles(root: string, target: Target, staged =
       } else if (!entry.isFile()) {
         throw new PiDurableRuntimeUnavailable({ reason: "unsafe-path" });
       } else if (path !== MANIFEST_FILE && (!staged || path !== RECEIPT_FILE)) {
-        files.push(await inspectFile(root, path, target));
+        files.push(await inspectFile(root, path, target, staged));
       }
     }
   }
@@ -213,9 +239,9 @@ export async function verifyRuntimeTree(
   },
 ) {
   try {
-    const info = await NodeFSP.lstat(root);
-    if (!info.isDirectory()) throw new PiDurableRuntimeUnavailable({ reason: "unsafe-path" });
-    const raw = await readRuntimeMetadata(NodePath.join(root, MANIFEST_FILE));
+    const staged = input.staged ?? false;
+    await checkRuntimeDirectory(root, staged);
+    const raw = await readRuntimeMetadata(NodePath.join(root, MANIFEST_FILE), staged);
     const digest = sha256(raw);
     if (
       input.expectedDigest !== undefined &&
@@ -279,7 +305,7 @@ export async function verifyRuntimeTree(
         throw new PiDurableRuntimeUnavailable({ reason: "file-closure-mismatch" });
       }
     }
-    const actual = await captureRuntimeFiles(root, input.target, input.staged);
+    const actual = await captureRuntimeFiles(root, input.target, staged);
     if (actual.length !== expected.size || actual.some(({ path }) => !expected.has(path))) {
       throw new PiDurableRuntimeUnavailable({ reason: "file-closure-mismatch" });
     }

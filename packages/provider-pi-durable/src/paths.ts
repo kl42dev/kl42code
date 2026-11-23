@@ -63,6 +63,16 @@ function checkAncestor(path: string) {
   }
 }
 
+export function checkHostAncestors(path: string) {
+  let ancestor = path;
+  for (;;) {
+    checkAncestor(ancestor);
+    const parent = NodePath.dirname(ancestor);
+    if (parent === ancestor) return;
+    ancestor = parent;
+  }
+}
+
 // SQLite leases are restricted to ext, XFS, Btrfs, tmpfs, OverlayFS and ZFS on Linux.
 const linuxLocalFileSystems = new Set([
   0xef53, 0x58465342, 0x9123683e, 0x01021994, 0x794c7630, 0x2fc12fc1,
@@ -95,13 +105,7 @@ function canonicalRoots(input: HostRootPaths): HostRootPaths {
     throw new HostError({ code: "unsafe-path" });
   }
   const stateDir = NodePath.join(baseDir, relative);
-  let ancestor = NodePath.dirname(stateDir);
-  for (;;) {
-    checkAncestor(ancestor);
-    const parent = NodePath.dirname(ancestor);
-    if (parent === ancestor) break;
-    ancestor = parent;
-  }
+  checkHostAncestors(NodePath.dirname(stateDir));
   if (!checkPrivateDirectory(stateDir)) throw new HostError({ code: "unsafe-path" });
   requireLocal(stateDir);
   return { baseDir, stateDir };

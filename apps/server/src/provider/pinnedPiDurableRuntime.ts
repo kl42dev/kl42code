@@ -22,6 +22,7 @@ import {
   isPiDurableRuntimeUnavailable,
   PiDurableRuntimeUnavailable,
 } from "../../../../packages/provider-pi-durable/runtime/unavailable.ts";
+import { checkHostAncestors } from "../../../../packages/provider-pi-durable/src/paths.ts";
 
 export interface RuntimeResource {
   readonly directory: string;
@@ -53,17 +54,28 @@ async function exists(path: string) {
   );
 }
 
+async function mkdirPrivate(directory: string) {
+  await NodeFSP.mkdir(directory, { mode: 0o700 });
+  await NodeFSP.chmod(directory, 0o700);
+}
+
 async function versionsDir(baseDir: string, create: boolean) {
   let directory = await NodeFSP.realpath(baseDir);
+  try {
+    checkHostAncestors(directory);
+  } catch {
+    throw new PiDurableRuntimeUnavailable({ reason: "unsafe-path" });
+  }
   for (const component of ["runtime", RESOURCE_DIRECTORY, "versions"]) {
     directory = NodePath.join(directory, component);
     if (create) {
-      await NodeFSP.mkdir(directory, { mode: 0o700 }).catch((error: unknown) => {
+      await mkdirPrivate(directory).catch((error: unknown) => {
         if (!isFileError(error, "EEXIST")) throw error;
       });
     }
     const info = await NodeFSP.lstat(directory);
-    if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o022) !== 0) {
+    const unsafeMode = component === "runtime" ? 0o022 : 0o7077;
+    if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & unsafeMode) !== 0) {
       throw new PiDurableRuntimeUnavailable({ reason: "unsafe-path" });
     }
   }
@@ -156,7 +168,7 @@ async function verifyStage(directory: string, digest: string, target: Target, re
       staged: true,
       retained,
     });
-    const receipt = await readRuntimeMetadata(NodePath.join(directory, RECEIPT_FILE));
+    const receipt = await readRuntimeMetadata(NodePath.join(directory, RECEIPT_FILE), true);
     if (receipt.toString("utf8") !== stageReceipt(digest)) {
       throw new PiDurableRuntimeUnavailable({ reason: "corrupt-stage" });
     }
@@ -190,9 +202,17 @@ async function stageRuntime(
     if (await exists(destination)) return await verifyStage(destination, source.digest, supported);
     const incoming = await NodeFSP.mkdtemp(NodePath.join(versions, ".incoming-"));
     try {
+      await NodeFSP.chmod(incoming, 0o700);
+      const directories = new Set([incoming]);
+      async function ensureDirectory(directory: string) {
+        if (directories.has(directory)) return;
+        await ensureDirectory(NodePath.dirname(directory));
+        await mkdirPrivate(directory);
+        directories.add(directory);
+      }
       for (const file of source.manifest.files) {
         const path = NodePath.join(incoming, file.path);
-        await NodeFSP.mkdir(NodePath.dirname(path), { recursive: true });
+        await ensureDirectory(NodePath.dirname(path));
         await NodeFSP.copyFile(
           NodePath.join(resource.directory, file.path),
           path,
@@ -208,6 +228,8 @@ async function stageRuntime(
         mode: 0o400,
         flag: "wx",
       });
+      await NodeFSP.chmod(NodePath.join(incoming, MANIFEST_FILE), 0o400);
+      await NodeFSP.chmod(NodePath.join(incoming, RECEIPT_FILE), 0o400);
       await verifyStage(incoming, source.digest, supported);
       await NodeFSP.rename(incoming, destination);
       return describeStage(destination, source.digest, source.manifest);

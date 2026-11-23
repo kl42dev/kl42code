@@ -24,7 +24,7 @@ async function home() {
   };
 }
 
-async function resource(parent: string, name = "distribution") {
+async function resource(parent: string, name = "distribution", staged = false) {
   const directory = NodePath.join(parent, name);
   const node = Buffer.alloc(32);
   node.writeUInt32LE(0xfeedfacf, 0);
@@ -41,8 +41,13 @@ async function resource(parent: string, name = "distribution") {
     Object.entries(assets).map(async ([path, contents]) => {
       const fullPath = NodePath.join(directory, path);
       const executable = path === "bin/node";
-      await NodeFSP.mkdir(NodePath.dirname(fullPath), { recursive: true });
-      await NodeFSP.writeFile(fullPath, contents, { mode: executable ? 0o755 : 0o644 });
+      await NodeFSP.mkdir(NodePath.dirname(fullPath), {
+        recursive: true,
+        mode: staged ? 0o700 : 0o755,
+      });
+      await NodeFSP.writeFile(fullPath, contents, {
+        mode: staged ? (executable ? 0o500 : 0o400) : executable ? 0o755 : 0o644,
+      });
       return { path, executable, bytes: Buffer.byteLength(contents), sha256: digest(contents) };
     }),
   );
@@ -73,7 +78,7 @@ async function resource(parent: string, name = "distribution") {
   const manifestPath = NodePath.join(directory, "manifest.json");
   async function publish() {
     const contents = JSON.stringify(manifest);
-    await NodeFSP.writeFile(manifestPath, contents);
+    await NodeFSP.writeFile(manifestPath, contents, { mode: staged ? 0o600 : 0o644 });
     return { directory, expectedDigest: digest(contents) };
   }
   return { ...(await publish()), manifest, manifestPath, publish };
@@ -101,8 +106,12 @@ it.each([
   ["payload-extra", "file-closure-mismatch"],
   ["file-symlink", "unsafe-path"],
   ["directory-symlink", "unsafe-path"],
+  ["writable-resource", "unsafe-path"],
+  ["writable-resource-subdirectory", "unsafe-path"],
   ["hardlink", "unsafe-path"],
   ["program-header", "unsupported-executable"],
+  ["program-without-owner-execute", "unsupported-executable"],
+  ["non-executable-with-execute-bit", "unsupported-executable"],
   ["wrong-target", "wrong-target"],
   ["different-writer", "incompatible-pin"],
 ] as const)("refuses %s with a path-free typed reason", async (change, reason) => {
@@ -145,8 +154,20 @@ it.each([
     case "hardlink":
       await NodeFSP.link(payload, NodePath.join(base.dir, "hardlink"));
       break;
+    case "writable-resource":
+      await NodeFSP.chmod(fixture.directory, 0o777);
+      break;
+    case "writable-resource-subdirectory":
+      await NodeFSP.chmod(NodePath.join(fixture.directory, "bin"), 0o775);
+      break;
     case "program-header":
       await NodeFSP.writeFile(NodePath.join(fixture.directory, "bin/node"), "#!/bin/sh\n");
+      break;
+    case "program-without-owner-execute":
+      await NodeFSP.chmod(NodePath.join(fixture.directory, "bin/node"), 0o401);
+      break;
+    case "non-executable-with-execute-bit":
+      await NodeFSP.chmod(payload, 0o601);
       break;
     case "wrong-target":
       Object.assign(fixture.manifest, { target: "linux-x64" });
@@ -194,7 +215,7 @@ it("refuses a corrupt installed pin without overwriting it", async () => {
   await using base = await home();
   const input = await resource(base.dir);
   const staged = await stagePiDurableRuntime(base.dir, input, target);
-  await NodeFSP.chmod(staged.entry, 0o644);
+  await NodeFSP.chmod(staged.entry, 0o600);
   await NodeFSP.writeFile(staged.entry, "changed");
   await expect(stagePiDurableRuntime(base.dir, input, target)).rejects.toMatchObject({
     reason: "corrupt-stage",
@@ -215,6 +236,75 @@ it("rejects a linked stage parent before copying payloads", async () => {
     reason: "unsafe-path",
   });
   expect(await NodeFSP.readdir(outside)).toEqual([]);
+});
+
+it.each([".", "home"])("rejects a writable non-sticky stage ancestor at %s", async (relative) => {
+  await using root = await home();
+  const baseDir = NodePath.join(root.dir, "home");
+  await NodeFSP.mkdir(baseDir);
+  const input = await resource(root.dir);
+  await NodeFSP.chmod(NodePath.join(root.dir, relative), 0o777);
+  await expect(stagePiDurableRuntime(baseDir, input, target)).rejects.toMatchObject({
+    reason: "unsafe-path",
+  });
+  await expect(NodeFSP.lstat(NodePath.join(baseDir, "runtime"))).rejects.toMatchObject({
+    code: "ENOENT",
+  });
+});
+
+it.each([".", "versions"])("requires a private stage parent at %s", async (relative) => {
+  await using base = await home();
+  const input = await resource(base.dir);
+  const staged = await stagePiDurableRuntime(base.dir, input, target);
+  await NodeFSP.chmod(NodePath.join(base.dir, "runtime/pi-durable", relative), 0o755);
+  await expect(stagePiDurableRuntime(base.dir, input, target)).rejects.toMatchObject({
+    reason: "unsafe-path",
+  });
+  await expect(
+    verifyRetainedPiDurableRuntime(base.dir, staged.runtime, target),
+  ).rejects.toMatchObject({
+    reason: "corrupt-stage",
+  });
+});
+
+it.each([
+  [".", 0o777],
+  ["bin", 0o775],
+  ["bin/node", 0o401],
+  ["host.mjs", 0o644],
+  ["manifest.json", 0o644],
+  ["receipt.json", 0o644],
+] as const)("rejects a published pin with loose permissions on %s", async (relative, mode) => {
+  await using base = await home();
+  const input = await resource(base.dir);
+  const staged = await stagePiDurableRuntime(base.dir, input, target);
+  await NodeFSP.chmod(NodePath.join(NodePath.dirname(staged.entry), relative), mode);
+  await expect(stagePiDurableRuntime(base.dir, input, target)).rejects.toMatchObject({
+    reason: "corrupt-stage",
+  });
+  await expect(
+    verifyRetainedPiDurableRuntime(base.dir, staged.runtime, target),
+  ).rejects.toMatchObject({
+    reason: "corrupt-stage",
+  });
+});
+
+it("creates every staged directory with mode 0700 under umask 0002", async () => {
+  await using base = await home();
+  const input = await resource(base.dir);
+  const previous = process.umask(0o002);
+  try {
+    await stagePiDurableRuntime(base.dir, input, target);
+  } finally {
+    process.umask(previous);
+  }
+  const runtime = NodePath.join(base.dir, "runtime");
+  const directories = await NodeFSP.readdir(runtime, { recursive: true, withFileTypes: true });
+  for (const entry of directories) {
+    if (!entry.isDirectory()) continue;
+    const path = NodePath.join(entry.parentPath, entry.name);
+    expect((await NodeFSP.lstat(path)).mode & 0o777, NodePath.relative(runtime, path)).toBe(0o700);
+  }
 });
 
 function contender(args: ReadonlyArray<string>) {
@@ -301,16 +391,17 @@ it("leaves an unpublished pin alone while a second process owns the stage lease"
 
 it("keeps an authenticated older Node build usable with the same data major and writer", async () => {
   await using base = await home();
-  const previous = await resource(base.dir);
+  const previous = await resource(base.dir, "previous", true);
   previous.manifest.nodeVersion = "26.12.0";
   previous.manifest.protocol.data.minor = 7;
   const old = await previous.publish();
   const pinned = NodePath.join(base.dir, "runtime/pi-durable/versions", old.expectedDigest);
-  await NodeFSP.mkdir(NodePath.dirname(pinned), { recursive: true });
+  await NodeFSP.mkdir(NodePath.dirname(pinned), { recursive: true, mode: 0o700 });
   await NodeFSP.rename(old.directory, pinned);
   await NodeFSP.writeFile(
     NodePath.join(pinned, "receipt.json"),
     JSON.stringify({ version: 1, manifestSha256: old.expectedDigest }) + "\n",
+    { mode: 0o400 },
   );
   const retained = {
     pin: { id: old.expectedDigest, digest: old.expectedDigest },
