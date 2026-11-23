@@ -302,8 +302,7 @@ describe("GitProcess", () => {
 
         expect(seen?.command).toBe("git");
         expect(seen?.args).toEqual(["rev-parse", "--show-toplevel"]);
-        expect(seen?.options.env).toBeUndefined();
-        expect(seen?.options.extendEnv).toBeUndefined();
+        expect(seen?.options.extendEnv).toBe(true);
         expect(seen?.options.cwd).toBe("/repo");
         expect(seen?.options.forceKillAfter).toBe("1 second");
       }),

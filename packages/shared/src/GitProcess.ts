@@ -167,10 +167,16 @@ export const make = Effect.gen(function* () {
     const noConsole =
       input.hideConsoleOnWindows === true &&
       runsGitWithoutConsole(hostPlatform, executable, resolvedArgs);
+    // A caller without an env overlay previously inherited the process environment.
+    const extendEnv = input.env === undefined ? true : input.extendEnv;
+    const baseEnv = extendEnv ? { ...globalThis.process.env, ...input.env } : (input.env ?? {});
+    // Failed auto-GC can leave a new full-size temporary pack after every fetch.
+    const maintenanceEnv = gitConfigEnv(baseEnv, "maintenance.auto", "false", hostPlatform);
+    const autoGcEnv = gitConfigEnv({ ...baseEnv, ...maintenanceEnv }, "gc.auto", "0", hostPlatform);
     const command = ChildProcess.make(executable, resolvedArgs, {
       ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
-      ...(input.env !== undefined ? { env: input.env } : {}),
-      ...(input.extendEnv !== undefined ? { extendEnv: input.extendEnv } : {}),
+      env: { ...input.env, ...maintenanceEnv, ...autoGcEnv },
+      ...(extendEnv !== undefined ? { extendEnv } : {}),
       ...(shell !== undefined ? { shell } : {}),
       ...(input.forceKillAfter !== undefined ? { forceKillAfter: input.forceKillAfter } : {}),
       ...(noConsole ? { detached: true, windowsHide: true } : {}),
