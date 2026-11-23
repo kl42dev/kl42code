@@ -109,7 +109,6 @@ const auditActions = {
   "host.link_approve": msg("Approved sharing a server with a team"),
   "host.link_detach": msg("Removed a team's server access"),
   "host.grant_set": msg("Changed someone’s server access"),
-  "host.assertion_issue": msg("Granted a server session"),
   "library.inspect": msg("Looked inside a closed Library"),
   "library.pull": msg("Opened a closed Library revision"),
   "library.transfer": msg("Transferred a closed Library"),
