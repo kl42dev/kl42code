@@ -114,12 +114,33 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
 
   // regression: #16652 stop storing tool image bytes no client reads
   it("strips a Cursor image part that names no mime type", () => {
+    const wrappedLf = `${PNG_BASE64.slice(0, 76)}\n${PNG_BASE64.slice(76)}`;
+    const wrappedCrlf = PNG_BASE64.match(/.{1,76}/g)!.join("\r\n");
+    const wrappedPemPadded = PADDED_BASE64.match(/.{1,64}/g)!.join("\n");
     const item = toolItem({
-      content: [{ text: { text: "captured" } }, { image: { data: PNG_BASE64 } }],
+      content: [
+        { text: { text: "captured" } },
+        { image: { data: PNG_BASE64 } },
+        { image: { data: wrappedLf } },
+      ],
+      nested: {
+        crlf: { type: "image", data: wrappedCrlf },
+        pem: { type: "image", data: wrappedPemPadded },
+        trailingNewline: { type: "image", data: `${PNG_BASE64}\n` },
+      },
     });
 
     expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
-      content: [{ text: { text: "captured" } }, { image: { sizeBytes: PNG_BYTES } }],
+      content: [
+        { text: { text: "captured" } },
+        { image: { sizeBytes: PNG_BYTES } },
+        { image: { sizeBytes: PNG_BYTES } },
+      ],
+      nested: {
+        crlf: { type: "image", sizeBytes: PNG_BYTES },
+        pem: { type: "image", sizeBytes: PNG_BYTES + 1 },
+        trailingNewline: { type: "image", sizeBytes: PNG_BYTES },
+      },
     });
   });
 
@@ -194,6 +215,15 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     const item = toolItem({
       nested: {
         byId: { type: "image", data: "asset-id-42" },
+        prose: {
+          type: "image",
+          data: "This is a long plain English description of a screenshot.\nIt spans multiple lines and has no base64 payload.",
+        },
+        code: {
+          type: "image",
+          data: 'export function render() {\n  return "<img src=\\"shot.png\\" />";\n}',
+        },
+        wordList: { type: "image", data: "alpha\nbeta\ngamma\ndelta" },
         remote: { type: "image", source: { type: "url", url: "https://example.test/shot.png" } },
         notImage: { mimeType: "application/pdf", data: PNG_BASE64 },
       },
