@@ -898,7 +898,7 @@ describe("messages frontend", () => {
           res.writeHead(200, { "content-type": "text/event-stream" });
           const payloads = makePayloads(nextSpec.wire, nextSpec.argsJson);
           for (const payload of payloads) {
-            if (nextSpec.wire === "messages" && typeof payload !== "string") {
+            if (nextSpec.wire === "messages" && typeof payload !== "string" && "type" in payload) {
               res.write(`event: ${payload.type}\ndata: ${JSON.stringify(payload)}\n\n`);
             } else {
               const data = typeof payload === "string" ? payload : JSON.stringify(payload);
