@@ -1,7 +1,7 @@
 import {
   CheckpointId,
   CheckpointScopeId,
-  type CommandId,
+  CommandId,
   latestProviderTurnForAttempt,
   type OrchestrationV2DomainEvent,
   ProviderThreadId,
@@ -443,7 +443,7 @@ export const layer: Layer.Layer<
       });
 
       // Lock against full-row thread writes that could restore the old native session after rollback.
-      yield* threadCommands.withLock(
+      const commitRollback = threadCommands.withLock(
         input.threadId,
         Effect.gen(function* () {
           const now = yield* DateTime.now;
@@ -533,9 +533,34 @@ export const layer: Layer.Layer<
               );
             }
           }
-          yield* eventSink.write({ events });
+          const attachmentIds =
+            runsToRollback.length === 0
+              ? []
+              : yield* projections.getRollbackToolImageAttachmentIds(
+                  input.threadId,
+                  runsToRollback.map(({ id }) => id),
+                );
+          if (attachmentIds.length === 0) {
+            yield* eventSink.write({ events });
+          } else {
+            const commandId = input.requestId ?? CommandId.make(`rollback:${events[0]!.id}`);
+            yield* eventSink.writeWithEffects({
+              events,
+              effects: [
+                {
+                  id: `effect:${commandId}:attachment.cleanup`,
+                  commandId,
+                  threadId: input.threadId,
+                  request: { type: "attachment.cleanup", attachmentIds },
+                },
+              ],
+            });
+          }
         }),
       );
+      yield* runsToRollback.length === 0
+        ? commitRollback
+        : threadCommands.withDeletionLock(commitRollback);
     });
 
     return CheckpointRollbackServiceV2.of({

@@ -102,7 +102,11 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
-import { threadHtmlRenderAttachmentIds } from "../attachmentStore.ts";
+import {
+  parseThreadSegmentFromAttachmentId,
+  threadHtmlRenderAttachmentIds,
+  toSafeThreadAttachmentSegment,
+} from "../attachmentStore.ts";
 import { DELEGATED_TASK_MESSAGE_CONDITION } from "./delegatedTaskMessage.ts";
 import {
   DEFERRED_COMMAND_MESSAGE_CONDITION,
@@ -558,6 +562,10 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadAttachmentIds: (
     threadId: ThreadId,
     options?: { readonly includeShownByLiveFork?: boolean },
+  ) => Effect.Effect<ReadonlyArray<string>, ProjectionStoreV2Error>;
+  readonly getRollbackToolImageAttachmentIds: (
+    threadId: ThreadId,
+    runIds: ReadonlyArray<RunId>,
   ) => Effect.Effect<ReadonlyArray<string>, ProjectionStoreV2Error>;
   readonly getThreadHistoryPage: (
     threadId: ThreadId,
@@ -6861,18 +6869,40 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       ), -1) BETWEEN ${from} AND ${through}
     `;
 
+    type RunFilter = (runIdColumn: string) => Statement.Fragment;
+    const toolImageAttachmentIds = Effect.fn("ProjectionStore.toolImageAttachmentIds")(function* (
+      threadId: ThreadId,
+      includesRun: RunFilter,
+    ) {
+      const segment = toSafeThreadAttachmentSegment(threadId);
+      if (segment === null) return [];
+      const rows = yield* sql<{ id: string }>`
+        SELECT DISTINCT json_extract(item.payload_json, attachment.fullkey || '.id') AS id
+        FROM orchestration_v2_projection_turn_items AS item,
+          json_each(item.payload_json, '$.output.attachments') AS attachment
+        WHERE item.thread_id = ${threadId}
+          AND item.type = 'dynamic_tool'
+          AND json_type(item.payload_json, '$.output.attachments') = 'array'
+          AND json_extract(item.payload_json, attachment.fullkey || '.type') = 'image'
+          AND json_type(item.payload_json, attachment.fullkey || '.id') = 'text'
+          AND ${includesRun("item.run_id")}
+      `;
+      return rows.flatMap(({ id }) =>
+        parseThreadSegmentFromAttachmentId(id) === segment ? [id] : [],
+      );
+    });
+
     const runAttachmentIds = Effect.fn("ProjectionStore.runAttachmentIds")(function* (
       threadId: ThreadId,
-      from: number,
-      through: number,
+      includesRun: RunFilter,
     ) {
-      const [messages, renders, answerFiles] = yield* Effect.all([
+      const [messages, renders, answerFiles, toolImages] = yield* Effect.all([
         sql<{ id: string }>`
       SELECT DISTINCT json_extract(attachment.value, '$.id') AS id
       FROM orchestration_v2_projection_messages AS message,
         json_each(message.payload_json, '$.attachments') AS attachment
       WHERE message.thread_id = ${threadId}
-        AND ${runOrdinalBetween("message.run_id", from, through)}
+        AND ${includesRun("message.run_id")}
     `,
         sql<{ payload_json: string }>`
       SELECT item.payload_json
@@ -6882,7 +6912,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         AND (item.payload_json LIKE '%htmlRender%'
           OR item.payload_json LIKE ${`%${MCP_APP_OUTPUT_KEY}%`}
           OR item.payload_json LIKE '%preview_recording_stop%')
-        AND ${runOrdinalBetween("item.run_id", from, through)}
+        AND ${includesRun("item.run_id")}
     `,
         sql<{ id: string }>`
       SELECT DISTINCT json_extract(attachment.value, '$.id') AS id
@@ -6891,12 +6921,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         json_each(question.value) AS attachment
       WHERE item.thread_id = ${threadId}
         AND item.type = 'user_input_request'
-        AND ${runOrdinalBetween("item.run_id", from, through)}
+        AND ${includesRun("item.run_id")}
     `,
+        toolImageAttachmentIds(threadId, includesRun),
       ]);
       return [
         ...messages.map((row) => row.id),
         ...answerFiles.map((row) => row.id),
+        ...toolImages,
         ...threadHtmlRenderAttachmentIds(
           threadId,
           renders.map((row) => {
@@ -6915,18 +6947,50 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       from: number,
       through: number,
     ) {
-      const candidates = yield* runAttachmentIds(threadId, from, through);
+      const candidates = yield* runAttachmentIds(threadId, (col) =>
+        runOrdinalBetween(col, from, through),
+      );
       if (from <= -1 || candidates.length === 0) return candidates;
-      const retained = new Set(yield* runAttachmentIds(threadId, -1, from - 1));
+      const retained = new Set(
+        yield* runAttachmentIds(threadId, (col) => runOrdinalBetween(col, -1, from - 1)),
+      );
       return candidates.filter((id) => !retained.has(id));
     });
 
-    // Deleting a fork also frees what its deleted sources kept only for it.
+    const unreferencedToolImageAttachmentIds = Effect.fn(
+      "ProjectionStore.unreferencedToolImageAttachmentIds",
+    )(function* (threadId: ThreadId, discardsRun: RunFilter) {
+      const candidates = yield* toolImageAttachmentIds(threadId, discardsRun);
+      if (candidates.length === 0) return candidates;
+      const retained = new Set(
+        yield* runAttachmentIds(threadId, (col) => sql`NOT COALESCE((${discardsRun(col)}), 0)`),
+      );
+      return candidates.filter((id) => !retained.has(id));
+    });
+
+    const getRollbackToolImageAttachmentIds: ProjectionStoreV2Shape["getRollbackToolImageAttachmentIds"] =
+      Effect.fn("ProjectionStore.getRollbackToolImageAttachmentIds")(
+        function* (threadId, runIds) {
+          if (runIds.length === 0) return [];
+          const { with_fork: shownThrough } = yield* lastRunsShownByLiveForks(threadId, threadId);
+          const discarded = encodeIdList(runIds);
+          return yield* unreferencedToolImageAttachmentIds(
+            threadId,
+            (col) => sql`
+            ${sql.literal(col)} IN (SELECT value FROM json_each(${discarded}))
+            AND ${runOrdinalBetween(col, (shownThrough ?? -1) + 1, Number.MAX_SAFE_INTEGER)}
+          `,
+          );
+        },
+        (effect, threadId) => effect.pipe(Effect.mapError(controlReadError(threadId))),
+      );
+
+    // A fork can be the last reader of a deleted source's files or a rolled-back tool image.
     const getThreadAttachmentIds: ProjectionStoreV2Shape["getThreadAttachmentIds"] = Effect.fn(
       "ProjectionStore.getThreadAttachmentIds",
     )(
       function* (threadId, options) {
-        const deletedSources = yield* sql<{ thread_id: ThreadId }>`
+        const sources = yield* sql<{ thread_id: ThreadId; deleted_at: string | null }>`
           WITH RECURSIVE source(thread_id) AS (
             SELECT json_extract(thread.payload_json, '$.forkedFrom.threadId')
             FROM orchestration_v2_projection_threads AS thread
@@ -6941,22 +7005,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               AND json_extract(thread.payload_json, '$.forkedFrom.type') = 'run'
               AND json_extract(thread.payload_json, '$.lineage.sideChat') IS NOT 1
           )
-          SELECT thread.thread_id
+          SELECT thread.thread_id, thread.deleted_at
           FROM source
           JOIN orchestration_v2_projection_threads AS thread USING (thread_id)
-          WHERE thread.deleted_at IS NOT NULL
         `;
         const afterRun = (ordinal: number | null) => (ordinal === null ? -1 : ordinal + 1);
         const own = yield* lastRunsShownByLiveForks(threadId, threadId);
         const released = yield* Effect.forEach(
-          options?.includeShownByLiveFork ? [] : deletedSources,
-          ({ thread_id: source }) =>
+          options?.includeShownByLiveFork ? [] : sources,
+          ({ thread_id: source, deleted_at }) =>
             lastRunsShownByLiveForks(source, threadId).pipe(
-              Effect.flatMap((shown) =>
-                shown.with_fork === null
-                  ? Effect.succeed([])
-                  : unshownRunAttachmentIds(source, afterRun(shown.without_fork), shown.with_fork),
-              ),
+              Effect.flatMap(({ with_fork: through, without_fork }) => {
+                const from = afterRun(without_fork);
+                if (through === null || from > through) return Effect.succeed([]);
+                if (deleted_at !== null) return unshownRunAttachmentIds(source, from, through);
+                return unreferencedToolImageAttachmentIds(
+                  source,
+                  (col) => sql`
+                  ${runOrdinalBetween(col, from, through)}
+                  AND EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_runs AS run
+                    WHERE run.run_id = ${sql.literal(col)} AND run.status = 'rolled_back'
+                  )
+                `,
+                );
+              }),
             ),
         );
         // A guest's waiting files are pending uploads that no message row holds yet.
@@ -9904,6 +9977,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       searchThread: readOnReader(searchThread),
       searchThreadStream,
       getThreadAttachmentIds: readOnReader(getThreadAttachmentIds),
+      getRollbackToolImageAttachmentIds: readOnReader(getRollbackToolImageAttachmentIds),
     } satisfies ProjectionStoreV2Shape;
   }),
 );

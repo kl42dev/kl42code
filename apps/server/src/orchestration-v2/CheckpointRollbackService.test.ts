@@ -1,8 +1,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it, vi } from "@effect/vitest";
 import {
+  ChatImageAttachment,
   CheckpointId,
   CheckpointRef,
+  ContextTransferId,
   EventId,
   MessageId,
   NodeId,
@@ -17,6 +19,7 @@ import {
   ProviderSessionId,
   ProviderThreadId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
@@ -31,6 +34,7 @@ import * as Layer from "effect/Layer";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { createDeterministicAttachmentId } from "../attachmentStore.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import { withTurnStartReservation, withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
@@ -39,6 +43,7 @@ import * as CheckpointService from "./CheckpointService.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as EventSink from "./EventSink.ts";
+import type { PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -562,6 +567,41 @@ const seedRollbackHistory = Effect.gen(function* () {
       threadId,
       occurredAt: now,
     } as OrchestrationV2DomainEvent);
+  const recordToolImages = (ordinal: number, ids: ReadonlyArray<string>) =>
+    apply({
+      type: "turn-item.updated",
+      runId: runId(ordinal),
+      payload: {
+        type: "dynamic_tool",
+        id: TurnItemId.make(`fixture-tool:${ordinal}`),
+        threadId,
+        runId: runId(ordinal),
+        nodeId: null,
+        providerThreadId,
+        providerTurnId: turnId(ordinal),
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 0,
+        status: "completed",
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        toolName: "read",
+        input: {},
+        output: {
+          attachments: ids.map((id) =>
+            ChatImageAttachment.make({
+              type: "image",
+              id,
+              name: "fixture.png",
+              mimeType: "image/png",
+              sizeBytes: 4,
+            }),
+          ),
+        },
+      },
+    });
   yield* apply({
     type: "thread.created",
     payload: {
@@ -789,6 +829,17 @@ const seedRollbackHistory = Effect.gen(function* () {
   const deletedRefs: CheckpointId[] = [];
   const discardedRepositoryOrdinals: number[] = [];
   const committed: OrchestrationV2DomainEvent[] = [];
+  const queued: PendingOrchestrationEffectV2[] = [];
+  const write: EventSink.EventSinkV2Shape["write"] = ({ events }) =>
+    Effect.gen(function* () {
+      for (const event of events) yield* store.apply(event);
+      committed.push(...events);
+      return [];
+    }).pipe(
+      Effect.mapError(
+        (cause) => new EventSink.EventSinkWriteError({ eventCount: events.length, cause }),
+      ),
+    );
   const serviceLayer = layerCheckpointRollbackService.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -811,20 +862,9 @@ const seedRollbackHistory = Effect.gen(function* () {
             }),
         }),
         Layer.mock(EventSink.EventSinkV2)({
-          write: ({ events }) =>
-            Effect.gen(function* () {
-              for (const event of events) yield* store.apply(event);
-              committed.push(...events);
-              return [];
-            }).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new EventSink.EventSinkWriteError({
-                    eventCount: events.length,
-                    cause,
-                  }),
-              ),
-            ),
+          write,
+          writeWithEffects: (input) =>
+            write(input).pipe(Effect.tap(() => Effect.sync(() => queued.push(...input.effects)))),
         }),
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
           open: () =>
@@ -840,7 +880,7 @@ const seedRollbackHistory = Effect.gen(function* () {
       ),
     ),
   );
-  const rollback = (ordinal: number) =>
+  const rollback = (ordinal: number, restoreFiles = true) =>
     Effect.gen(function* () {
       const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
       yield* service.execute({
@@ -848,6 +888,7 @@ const seedRollbackHistory = Effect.gen(function* () {
         providerThreadId,
         scopeId,
         checkpointId: checkpointId(ordinal),
+        restoreFiles,
       });
     }).pipe(Effect.provide(serviceLayer));
 
@@ -865,8 +906,79 @@ const seedRollbackHistory = Effect.gen(function* () {
     discardedRepositoryOrdinals,
     repositoryScopeId,
     committed,
+    recordToolImages,
+    providerInstanceId,
+    queued,
   };
 });
+
+const layerRollbackHistory = ProjectionStore.layer.pipe(
+  Layer.provideMerge(SqlitePersistence.layerMemory),
+);
+
+it.effect("queues cleanup for tool images from discarded runs", () =>
+  Effect.gen(function* () {
+    const history = yield* seedRollbackHistory;
+    const kept = createDeterministicAttachmentId(history.threadId, "kept")!;
+    const discarded = createDeterministicAttachmentId(history.threadId, "discarded")!;
+    const shownByFork = createDeterministicAttachmentId(history.threadId, "forked")!;
+    const otherThread = createDeterministicAttachmentId("another-thread", "copied")!;
+    yield* history.recordToolImages(2, [kept]);
+    yield* history.recordToolImages(3, [kept, shownByFork]);
+    yield* history.recordToolImages(4, [kept, discarded, otherThread]);
+    const { store, now, threadId, runId, providerInstanceId } = history;
+    const forkId = ThreadId.make("rollback-image-fork");
+    yield* store.apply({
+      id: EventId.make("rollback-image-fork-created"),
+      type: "thread.created",
+      threadId: forkId,
+      occurredAt: now,
+      payload: {
+        ...(yield* store.getThread(threadId)),
+        id: forkId,
+        lineage: {
+          parentThreadId: threadId,
+          relationshipToParent: "fork",
+          rootThreadId: threadId,
+        },
+        forkedFrom: { type: "run", threadId, runId: runId(3) },
+      },
+    });
+    yield* store.apply({
+      id: EventId.make("rollback-image-fork-transfer"),
+      type: "context-transfer.created",
+      threadId: forkId,
+      occurredAt: now,
+      payload: {
+        id: ContextTransferId.make("rollback-image-fork-transfer"),
+        type: "fork",
+        sourceThreadId: threadId,
+        targetThreadId: forkId,
+        sourcePoint: { threadId, runId: runId(3) },
+        basePoint: null,
+        sourceProviderInstanceId: providerInstanceId,
+        targetProviderInstanceId: providerInstanceId,
+        targetRunId: null,
+        status: "pending",
+        resolution: null,
+        createdBy: "user",
+        error: null,
+        createdAt: now,
+        updatedAt: now,
+        consumedAt: null,
+      },
+    });
+
+    yield* history.rollback(2, false);
+    yield* history.rollback(2, false);
+
+    assert.deepEqual(
+      history.queued.map(({ request }) => request),
+      [{ type: "attachment.cleanup", attachmentIds: [discarded] }],
+    );
+    assert.deepEqual(yield* store.getThreadAttachmentIds(forkId), [shownByFork]);
+  }).pipe(Effect.provide(layerRollbackHistory)),
+);
 
 it.layer(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMemory)))(
   "rollback history reads",

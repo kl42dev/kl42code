@@ -4,6 +4,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   ChatImageAttachment,
+  CommandId,
   DEFAULT_SERVER_SETTINGS,
   ProviderInstanceId,
   SecretProviderId,
@@ -332,6 +333,17 @@ it.live.skipIf(!hostSupported)("replays one managed coding turn through native a
       assert.isNotNull(assetPath);
       const savedBytes = yield* fs.readFile(assetPath);
       assert.deepEqual([...savedBytes.subarray(0, 8)], [...bytes.subarray(0, 8)]);
+
+      const commandId = CommandId.make("delete-managed-image-thread");
+      yield* orchestrator.dispatch({ type: "thread.delete", commandId, threadId });
+      const outbox = yield* EffectOutboxV2;
+      const cleanup = (yield* outbox.listByCommandId(commandId)).find(
+        ({ request }) => request.type === "attachment.cleanup",
+      );
+      assert.deepEqual(cleanup?.request, {
+        type: "attachment.cleanup",
+        attachmentIds: [image.id, saved.id],
+      });
     }).pipe(
       Effect.provide(layerProviderReplay(scenario, harness)),
       provideDeterministicTestRuntime,
