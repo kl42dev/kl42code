@@ -202,6 +202,10 @@
     "./server/capabilityInventory": {
       "types": "./src/server/capabilityInventory.ts",
       "import": "./src/server/capabilityInventory.ts"
+    },
+    "./server/contextFiles": {
+      "types": "./src/server/contextFiles.ts",
+      "import": "./src/server/contextFiles.ts"
     }
   },
   "scripts": {

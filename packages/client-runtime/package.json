@@ -187,6 +187,10 @@
       "types": "./src/threadInstructions.ts",
       "default": "./src/threadInstructions.ts"
     },
+    "./thread-context-files": {
+      "types": "./src/threadContextFiles.ts",
+      "default": "./src/threadContextFiles.ts"
+    },
     "./providerSkills": {
       "types": "./src/providerSkills.ts",
       "default": "./src/providerSkills.ts"

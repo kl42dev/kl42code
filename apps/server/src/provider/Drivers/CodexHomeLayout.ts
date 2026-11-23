@@ -5,6 +5,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as PlatformError from "effect/PlatformError";
 
+import type { ProviderContextFilesInstanceConfig } from "@t3tools/provider-core/server/contextFiles";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import type { ProviderManagedSkillRoot } from "@t3tools/provider-core/server/driver";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -14,6 +15,15 @@ export interface CodexHomeLayout {
   readonly sharedHomePath: string;
   readonly effectiveHomePath: string | undefined;
   readonly continuationKey: string;
+}
+
+export function codexContextFilesConfig(
+  layout: CodexHomeLayout,
+): ProviderContextFilesInstanceConfig {
+  return {
+    userConfigDir: layout.effectiveHomePath ?? layout.sharedHomePath,
+    ...(layout.mode === "authOverlay" ? { sharedUserConfigDir: layout.sharedHomePath } : {}),
+  };
 }
 
 const KNOWN_SHARED_DIRECTORIES = [

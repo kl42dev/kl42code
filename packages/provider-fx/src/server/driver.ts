@@ -28,6 +28,7 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
+import { UNKNOWN_CONTEXT_FILES_DECLARATION } from "@t3tools/provider-core/server/contextFiles";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
@@ -83,6 +84,7 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
     displayName: "fx",
     supportsMultipleInstances: true,
   },
+  contextFiles: UNKNOWN_CONTEXT_FILES_DECLARATION,
   configSchema: FxSettings,
   defaultConfig: (): FxSettings => decodeFxSettings({}),
   getStaticCapabilities: () => fxStaticCapabilities,

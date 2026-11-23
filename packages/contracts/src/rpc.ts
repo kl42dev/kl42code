@@ -1,4 +1,9 @@
 import {
+  ThreadContextFilesListError,
+  ThreadContextFilesListInput,
+  ThreadContextFilesListResult,
+} from "./threadContextFiles.ts";
+import {
   ThreadInstructionsReadInput,
   ThreadInstructionsReadResult,
   ThreadInstructionsReadError,
@@ -541,6 +546,7 @@ export const WS_METHODS = {
   activePromptsCreateSkill: "activePrompts.createSkill",
   activePromptsDeleteSkill: "activePrompts.deleteSkill",
   threadInstructionsRead: "thread.instructions.read",
+  threadContextFilesList: "thread.contextFiles.list",
   projectsListEntries: "projects.listEntries",
   projectsListIgnoredFiles: "projects.listIgnoredFiles",
   projectsReadFile: "projects.readFile",
@@ -1759,6 +1765,12 @@ const WsThreadInstructionsReadRpc = Rpc.make(WS_METHODS.threadInstructionsRead, 
   error: Schema.Union([ThreadInstructionsReadError, EnvironmentAuthorizationError]),
 });
 
+const WsThreadContextFilesListRpc = Rpc.make(WS_METHODS.threadContextFilesList, {
+  payload: ThreadContextFilesListInput,
+  success: ThreadContextFilesListResult,
+  error: Schema.Union([ThreadContextFilesListError, EnvironmentAuthorizationError]),
+});
+
 const WsActivePromptsReadSkillRpc = Rpc.make(WS_METHODS.activePromptsReadSkill, {
   payload: ActivePromptReadSkillInput,
   success: ActivePromptReadSkillResult,
@@ -2824,6 +2836,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsActivePromptsCreateSkillRpc,
   WsActivePromptsDeleteSkillRpc,
   WsThreadInstructionsReadRpc,
+  WsThreadContextFilesListRpc,
   WsProjectsCreateNewRpc,
   WsProjectsCreateFromThreadRpc,
   WsProjectsWriteFileRpc,

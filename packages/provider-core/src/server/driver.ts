@@ -26,6 +26,10 @@ import type * as Stream from "effect/Stream";
 
 import type * as ProviderAdapter from "./ProviderAdapter.ts";
 import type { ProviderAuthController } from "./auth.ts";
+import type {
+  DriverContextFilesDeclaration,
+  ProviderContextFilesInstanceConfig,
+} from "./contextFiles.ts";
 import type { ProviderDriverError } from "./errors.ts";
 import type { ManagedServerProvider } from "./snapshot.ts";
 import type { ProviderTextGeneration } from "./textGeneration.ts";
@@ -73,6 +77,8 @@ export interface ProviderInstance {
   /** A machine-only status read can report an authoritative empty skill list. */
   readonly machineSkillsFromStatus?: true;
   readonly capabilityInventoryForCwd?: (cwd: string) => Effect.Effect<ProviderCapabilityInventory>;
+  readonly contextFiles?: DriverContextFilesDeclaration;
+  readonly contextFilesConfig?: ProviderContextFilesInstanceConfig;
   /**
    * Cwds whose workspace skills may have changed. The registry rescans only cwds already
    * requested. The stream must end when the instance is torn down.
@@ -173,6 +179,7 @@ export interface ProviderDriverCreateInput<Config> {
 export interface ProviderDriver<Config, R = never, UsageR = never> {
   readonly driverKind: ProviderDriverKind;
   readonly metadata: ProviderDriverMetadata;
+  readonly contextFiles?: DriverContextFilesDeclaration;
   // Codec keeps DecodingServices = never; Schema would widen it through AnyProviderDriver.
   readonly configSchema: Schema.Codec<Config, unknown>;
   readonly defaultConfig: () => Config;

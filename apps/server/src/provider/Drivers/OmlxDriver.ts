@@ -26,6 +26,7 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
+import { CLAUDE_CONTEXT_FILES } from "./ClaudeDriver.ts";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import {
   haveProviderSnapshotSettingsChanged,
@@ -206,6 +207,7 @@ export const OmlxDriver: ProviderDriver<OmlxSettings, OmlxDriverEnv> = {
     displayName: "oMLX",
     supportsMultipleInstances: true,
   },
+  contextFiles: CLAUDE_CONTEXT_FILES,
   configSchema: OmlxSettings,
   defaultConfig: (): OmlxSettings => decodeOmlxSettings({}),
   getStaticCapabilities: () => ({
@@ -424,6 +426,7 @@ export const OmlxDriver: ProviderDriver<OmlxSettings, OmlxDriverEnv> = {
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
         ),
+      contextFilesConfig: { userConfigDir: configDir },
       orchestrationAdapter,
       textGeneration,
     } satisfies ProviderInstance;

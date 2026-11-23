@@ -35,6 +35,7 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
+import type { DriverContextFilesDeclaration } from "@t3tools/provider-core/server/contextFiles";
 import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   mergeProviderInstanceEnvironment,
@@ -77,12 +78,116 @@ const withInstanceIdentity =
     continuation: { groupKey: input.continuationGroupKey },
   });
 
+const OMP_CONTEXT_FILES: DriverContextFilesDeclaration = {
+  // Profile selection, source switches, imports and content deduplication can change these candidates.
+  status: "partial",
+  defaultUserConfigDir: ".omp/agent",
+  rules: [
+    {
+      applicability: "conditional",
+      scope: "user",
+      base: "config-dir",
+      pattern: { kind: "file", relativePath: "AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 100,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "user",
+      base: "home",
+      pattern: { kind: "file", relativePath: ".agent/AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 70,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "user",
+      base: "home",
+      pattern: { kind: "file", relativePath: ".agents/AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 70,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "nearest-nonempty-directory",
+      pattern: { kind: "file", relativePath: ".omp/AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 100,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "cwd",
+      pattern: { kind: "file", relativePath: ".claude/CLAUDE.md" },
+      slot: "one-per-scope",
+      priority: 80,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "ancestors",
+      pattern: { kind: "file", relativePath: ".agent/AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 70,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "ancestors",
+      pattern: { kind: "file", relativePath: ".agents/AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 70,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "cwd",
+      pattern: { kind: "file", relativePath: ".gemini/GEMINI.md" },
+      slot: "one-per-scope",
+      priority: 60,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "cwd",
+      pattern: { kind: "file", relativePath: ".github/copilot-instructions.md" },
+      slot: "one-per-scope",
+      priority: 30,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "ancestors",
+      excludeDotDirectories: true,
+      pattern: { kind: "file", relativePath: "AGENTS.md" },
+      slot: "one-per-scope",
+      priority: 10,
+      skipEmpty: true,
+    },
+    {
+      applicability: "conditional",
+      scope: "ancestors",
+      excludeDotDirectories: true,
+      pattern: { kind: "file", relativePath: "CLAUDE.md" },
+      slot: "one-per-scope",
+      priority: 10,
+      skipEmpty: true,
+    },
+  ],
+  precedence: "unknown",
+  sizeLimit: { kind: "none" },
+};
+
 export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
   driverKind: DRIVER_KIND,
   metadata: {
     displayName: "OMP",
     supportsMultipleInstances: true,
   },
+  contextFiles: OMP_CONTEXT_FILES,
   usage: ompUsageReader,
   configSchema: OmpSettings,
   defaultConfig: (): OmpSettings => decodeOmpSettings({}),
@@ -223,6 +328,13 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
             ),
           ),
         ),
+      ...(processEnv.PI_CODING_AGENT_DIR?.trim()
+        ? {
+            contextFilesConfig: {
+              userConfigDir: pathService.resolve(processEnv.PI_CODING_AGENT_DIR.trim()),
+            },
+          }
+        : {}),
       snapshotForCwd: (workspaceCwd) =>
         !effectiveConfig.enabled
           ? snapshot.getSnapshot

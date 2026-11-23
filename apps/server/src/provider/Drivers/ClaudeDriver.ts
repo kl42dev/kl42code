@@ -60,6 +60,7 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
+import type { DriverContextFilesDeclaration } from "@t3tools/provider-core/server/contextFiles";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { enrichProviderSnapshotWithVersionAdvisory } from "@t3tools/provider-core/server/maintenanceResolver";
 import {
@@ -100,12 +101,44 @@ export type ClaudeDriverEnv =
   | ProviderEventLoggers.ProviderEventLoggers
   | ServerConfig.ServerConfig;
 
+export const CLAUDE_CONTEXT_FILES: DriverContextFilesDeclaration = {
+  // SDK memory exclusions and per-turn attachment policy can affect every candidate.
+  status: "partial",
+  defaultUserConfigDir: ".claude",
+  rules: [
+    {
+      scope: "user",
+      base: "config-dir",
+      pattern: { kind: "file", relativePath: "CLAUDE.md" },
+      applicability: "conditional",
+    },
+    {
+      scope: "ancestors",
+      pattern: { kind: "file", relativePath: "CLAUDE.md" },
+      applicability: "conditional",
+    },
+    {
+      scope: "ancestors",
+      pattern: {
+        kind: "directory-glob",
+        directory: ".claude/rules",
+        extensions: [".md"],
+        recursive: true,
+      },
+      applicability: "conditional",
+    },
+  ],
+  precedence: "unknown",
+  sizeLimit: { kind: "unknown" },
+};
+
 export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.Path> = {
   driverKind: DRIVER_KIND,
   metadata: {
     displayName: "Claude",
     supportsMultipleInstances: true,
   },
+  contextFiles: CLAUDE_CONTEXT_FILES,
   configSchema: ClaudeSettings,
   defaultConfig: (): ClaudeSettings => decodeClaudeSettings({}),
   getStaticCapabilities: () => claudeStaticCapabilities,
@@ -505,6 +538,7 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
             ),
           ),
         ),
+      contextFilesConfig: { userConfigDir: configDir },
       orchestrationAdapter,
       textGeneration,
       consumeResetCredit,

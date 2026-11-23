@@ -87,6 +87,7 @@ describe("RPC authorization scopes", () => {
       WS_METHODS.vcsRefreshBranch,
       WS_METHODS.serverReadProviderInventory,
       WS_METHODS.threadInstructionsRead,
+      WS_METHODS.threadContextFilesList,
     ]) {
       expect(requiredScopeForRpcMethod(method)).toBe(AuthOrchestrationReadScope);
     }
@@ -179,6 +180,7 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
         WS_METHODS.guestShareCreate,
         WS_METHODS.serverProbe,
         WS_METHODS.threadInstructionsRead,
+        WS_METHODS.threadContextFilesList,
       ] as const;
       const group = WsRpcGroup.omit(
         ...[...WsRpcGroup.requests.keys()].filter(
@@ -201,6 +203,9 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
             group.toLayerHandler(WS_METHODS.serverProbe, () => Effect.succeed({})),
             group.toLayerHandler(WS_METHODS.threadInstructionsRead, () =>
               Effect.die("Team access cannot read thread instructions."),
+            ),
+            group.toLayerHandler(WS_METHODS.threadContextFilesList, () =>
+              Effect.die("Team access cannot list thread context files."),
             ),
             RpcAuthorization.layer(TEAM_HOST_PERMISSIONS[profile], undefined, {
               profile,
@@ -268,6 +273,9 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
       expect(yield* client[WS_METHODS.serverProbe]({}).pipe(Effect.isSuccess)).toBe(true);
       expect(
         yield* client[WS_METHODS.threadInstructionsRead]({ threadId }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
+      expect(
+        yield* client[WS_METHODS.threadContextFilesList]({ threadId }).pipe(Effect.flip),
       ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
       active = false;
       expect(yield* client[WS_METHODS.serverProbe]({}).pipe(Effect.isSuccess)).toBe(false);

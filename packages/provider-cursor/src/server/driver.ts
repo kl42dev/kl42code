@@ -30,6 +30,7 @@ import {
   type ProviderDriver,
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
+import type { DriverContextFilesDeclaration } from "@t3tools/provider-core/server/contextFiles";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
@@ -63,6 +64,30 @@ export type CursorDriverEnv =
   | CursorSdk.CursorSdk
   | ProviderHost.ProviderHost;
 
+const CURSOR_CONTEXT_FILES: DriverContextFilesDeclaration = {
+  // The SDK loads these rules only when the adapter enables the project settings source.
+  status: "partial",
+  rules: [
+    {
+      scope: "cwd",
+      pattern: { kind: "file", relativePath: "AGENTS.md" },
+      applicability: "conditional",
+    },
+    {
+      scope: "cwd",
+      pattern: {
+        kind: "directory-glob",
+        directory: ".cursor/rules",
+        extensions: [".mdc"],
+        recursive: true,
+      },
+      applicability: "conditional",
+    },
+  ],
+  precedence: "unknown",
+  sizeLimit: { kind: "unknown" },
+};
+
 export const CursorDriver: ProviderDriver<
   CursorSettings,
   CursorDriverEnv,
@@ -73,6 +98,7 @@ export const CursorDriver: ProviderDriver<
     displayName: "Cursor",
     supportsMultipleInstances: true,
   },
+  contextFiles: CURSOR_CONTEXT_FILES,
   configSchema: CursorSettings,
   defaultConfig: (): CursorSettings => decodeCursorSettings({}),
   getStaticCapabilities: () => cursorStaticCapabilities,

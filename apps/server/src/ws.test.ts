@@ -13,6 +13,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   AuthAccessReadScope,
+  AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSessionId,
@@ -142,6 +143,7 @@ import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManag
 import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
 import * as IssueService from "./issue/IssueService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
+import * as ThreadContextFiles from "./orchestration-v2/ThreadContextFiles.ts";
 import * as ThreadInstructions from "./orchestration-v2/ThreadInstructions.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
@@ -901,6 +903,7 @@ const layerUnusedConfigRpcServices = Layer.mergeAll(
   Layer.mock(PullRequestService.PullRequestService)({}),
   Layer.mock(IssueService.IssueService)({}),
   Layer.mock(ThreadIssueService.ThreadIssueService)({}),
+  Layer.mock(ThreadContextFiles.ThreadContextFiles)({}),
   Layer.mock(ThreadInstructions.ThreadInstructions)({}),
   Layer.mock(IssueTrackerConnections.IssueTrackerConnections)({}),
   Layer.mock(PullRequestSyncReactor.PullRequestSyncReactor)({}),
@@ -977,6 +980,76 @@ const layerSocketFixture = Layer.mergeAll(
   }),
   ProviderInstallationGate.layer,
   FetchHttpClient.layer,
+);
+
+it.effect.each([
+  { scopes: [AuthOrchestrationReadScope], withheld: true },
+  { scopes: [AuthOrchestrationReadScope, AuthFilesystemReadScope], withheld: false },
+])(
+  "context files gate host entries on filesystem read (withheld=$withheld)",
+  ({ scopes, withheld }) =>
+    Effect.gen(function* () {
+      const contextFile = (scope: string, path: string) => ({
+        scope,
+        path,
+        applicability: "expected",
+        sizeBytes: 12,
+        truncated: false,
+        skipped: false,
+        ruleUnknown: true,
+      });
+      const cwd = "/fixture/workspace";
+      const workspaceFile = contextFile("cwd", `${cwd}/AGENTS.md`);
+      const hostFiles = [
+        contextFile("user", "~/.codex/AGENTS.md"),
+        contextFile("system", "/fixture/system/AGENTS.md"),
+      ];
+      const dependencies = Layer.mergeAll(
+        layerSocketFixture,
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+        Layer.mock(ThreadContextFiles.ThreadContextFiles)({
+          list: (_, options) =>
+            Effect.succeed({
+              driver: ProviderDriverKind.make("codex"),
+              cwd,
+              ruleUnknown: true,
+              truncated: false,
+              hostEntriesWithheld: options?.includeHostEntries !== true,
+              files: options?.includeHostEntries ? [...hostFiles, workspaceFile] : [workspaceFile],
+            }),
+        }),
+      );
+      const client = yield* RpcTest.makeClient(WsRpcGroup).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("context-files-scope-test"),
+              subject: "context-files-scope-test",
+              method: "browser-session-cookie",
+              scopes,
+            },
+            {},
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: true },
+          ).pipe(Layer.provide(dependencies), Layer.merge(RpcAuthorization.layer(scopes))),
+        ),
+      );
+      const result = yield* client[WS_METHODS.threadContextFilesList]({
+        threadId: ThreadId.make("context-files-scope-test"),
+      });
+      assert.equal(result.hostEntriesWithheld, withheld);
+      assert.deepEqual(result.files, withheld ? [workspaceFile] : [...hostFiles, workspaceFile]);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.fresh(layerConfigSources),
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+    ),
 );
 
 const encodeSocketFrame = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
@@ -1072,7 +1145,11 @@ it.effect.each(["expiry", "unlink", "standalone session revoke"] as const)(
                 label: "Socket test host",
                 platform: { os: "darwin", arch: "arm64" },
                 serverVersion: "0.0.0-test",
-                capabilities: { repositoryIdentity: true, threadInstructionsRead: true },
+                capabilities: {
+                  repositoryIdentity: true,
+                  threadInstructionsRead: true,
+                  threadContextFilesList: true,
+                },
               }),
             }),
           ),
@@ -1235,6 +1312,7 @@ it.effect.each(["expiry", "unlink", "standalone session revoke"] as const)(
       const config = decodeSocketExit(yield* rpc("config", WS_METHODS.serverGetConfig)).exit;
       assert.nestedPropertyVal(config, "value.environment.capabilities.teamHostAccess", 1);
       assert.notNestedProperty(config, "value.environment.capabilities.threadInstructionsRead");
+      assert.notNestedProperty(config, "value.environment.capabilities.threadContextFilesList");
       assert.notNestedProperty(config, "value.directEndpoints");
       assert.notNestedProperty(config, "value.settings.providerInstances.codex.env");
       assert.equal(
