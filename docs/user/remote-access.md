@@ -95,6 +95,20 @@ before signing in. To enter a custom address, use the HTTPS origin, such as `htt
 and select **Save address**. **Use default address** removes your override. Confirming a change to
 the active relay signs you out, clears the saved sign-in on this device, and disconnects Team servers.
 
+On a relay with invitations, an installation administrator can invite you from **Accounts**.
+Open **Use an invitation code** while signed out to activate your account or reset your password.
+A code is shown once to the administrator and expires in 48 hours. In **Sessions** you can see
+where you are signed in and sign out everywhere, including on the current device.
+
+Under **Teams**, installation administrators can create, archive and restore teams. Team
+administrators can rename their team and manage its roster. To add someone, ask them for the
+account ID shown with their WS Connect sessions.
+
+Closing an account reserves its username and keeps its Private Library. In **Closed Libraries**,
+an installation administrator can inspect it, preview transfer to a team they administer, or
+preview permanent deletion. Inspections appear in the action record. Installation and team
+administrators can view the records available to their role when the relay supports it.
+
 Sign in to your team's relay and open a server listed under **Team servers**.
 A grant gives you direct access over one of the host's approved HTTPS addresses,
 including a reachable address on a private network.

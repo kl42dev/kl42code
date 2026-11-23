@@ -32,6 +32,7 @@ import { WsConnectActivation } from "./WsConnectActivation";
 import { WsConnectAudit } from "./WsConnectAudit";
 import { WsConnectClosedLibraries } from "./WsConnectClosedLibraries";
 import { WsConnectSessions } from "./WsConnectSessions";
+import { WsConnectIssueMessage } from "./WsConnectSettingsParts";
 import { WsConnectTeams } from "./WsConnectTeams";
 
 export function WsConnectAccountSettings() {
@@ -71,6 +72,26 @@ function AccountSection() {
             state={state}
             capabilities={capabilities.value}
           />
+        ) : null}
+        {origin && capabilities.pending && !capabilities.value ? (
+          <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
+            {gt("Checking which settings this relay supports…")}
+          </Text>
+        ) : null}
+        {origin && capabilities.issue ? (
+          <View className="gap-2">
+            <WsConnectIssueMessage issue={capabilities.issue} />
+            <Button
+              size="compact"
+              label={gt("Retry checking settings")}
+              onPress={() => void wsConnectController.discoverSettings()}
+            />
+          </View>
+        ) : null}
+        {capabilities.legacyWriteBlocked && state.account?.role === "admin" ? (
+          <Text accessibilityLiveRegion="polite" className="text-sm">
+            {gt("Use an invitation to add a member or help them reset their password.")}
+          </Text>
         ) : null}
         <AccountStatus state={state} onRestoreRetry={wsConnectController.refreshSession} />
       </View>
@@ -250,7 +271,7 @@ function AccountPanel({
                 </View>
               ) : null}
               {capabilities && !invitations ? (
-                <UsersPanel
+                <LegacyUsersPanel
                   controller={controller}
                   account={account}
                   users={state.users}
@@ -293,7 +314,7 @@ function AccountPanel({
   );
 }
 
-function UsersPanel({
+function LegacyUsersPanel({
   controller,
   account,
   users,

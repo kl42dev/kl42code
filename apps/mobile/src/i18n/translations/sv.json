@@ -5936,6 +5936,8 @@
   "0f29347ee2e07ede": "Meddelandet kunde inte bekräftas. Kontrollera tråden innan du försöker igen.",
   "bb081b4501ebd5a7": "Skicka",
   "04f3a7fba387cfcb": "Loading relay address…",
+  "96c125c7a793296f": "Checking which settings this relay supports…",
+  "97a8e6ff33dc9b5c": "Retry checking settings",
   "b232816704c22aa2": "Relay address",
   "6413eb9ee38973e1": "Clear address",
   "172975dda76e95da": "Remove the WS Connect relay address {previous}? This signs you out and disconnects Team Hosts.",
