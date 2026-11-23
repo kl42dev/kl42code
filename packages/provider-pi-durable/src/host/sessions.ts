@@ -482,13 +482,11 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     ) =>
       use(
         binding,
-        async (session, storage) => {
-          const { conversation, harness, instanceId } = session;
+        async ({ conversation, harness, instanceId }, storage) => {
           const allowNewWork = admission === "open";
           const model = allowNewWork
             ? (await harness.snapshot(AgentDoc, conversation.id, context))?.model
             : undefined;
-          if (allowNewWork) await observe(session, storage);
           await conversation.commit(
             (tx) =>
               admitNativeInput(tx, conversation, binding, instanceId, input, () => {
@@ -527,14 +525,12 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     compact: (binding: PiDurableBinding, instructions?: string, guard: Guard = unguarded) =>
       use(
         binding,
-        async (session, storage) => {
-          const { conversation, harness } = session;
+        async ({ conversation, harness }, storage) => {
           assertReady(storage);
           const live = await harness.snapshot(LiveDoc, conversation.id, context);
           if (live?.run || live?.compactions?.length) throw new HostError({ code: "session-busy" });
           const model = (await harness.snapshot(AgentDoc, conversation.id, context))?.model;
           if (!acceptsModel(model)) throw new HostError({ code: "model-unavailable" });
-          await observe(session, storage);
           guard();
           return conversation.compact(instructions, context);
         },
@@ -565,14 +561,6 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
               const model = (await harness.snapshot(AgentDoc, id, context))?.model;
               if (!acceptsModel(model)) throw new HostError({ code: "model-unavailable" });
             }
-            await observe(
-              {
-                ...session,
-                conversation,
-                binding: { storageId: binding.storageId, conversationId: id },
-              },
-              storage,
-            );
           }
           guard();
           harness.resume();
