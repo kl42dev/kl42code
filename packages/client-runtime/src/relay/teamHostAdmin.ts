@@ -141,7 +141,7 @@ export function probeTeamHostManagementAccess(
       try: () => relay.listMyTeams!({ authorization: `Bearer ${token}` }),
       catch: (error) => {
         if (relay.isUnauthorized(error)) session.onUnauthorized(token);
-        return error;
+        return new TeamHostAdminError({ reason: describeError(error) });
       },
     }).pipe(Effect.orElseSucceed(() => []));
     return {

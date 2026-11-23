@@ -1,4 +1,3 @@
-import * as NodeCrypto from "node:crypto";
 import { EnvironmentId } from "@t3tools/contracts";
 import {
   TEAM_HOST_CHALLENGE_TYP,
@@ -6,6 +5,7 @@ import {
   TEAM_HOST_PERMISSIONS,
   teamHostEnvironmentAudience,
   teamHostLinkVisibilityNotice,
+  type TeamHostEnrollment,
 } from "@t3tools/contracts/teamHostAccess";
 import * as DateTime from "effect/DateTime";
 import * as Digest from "effect/crypto/Digest";
@@ -43,6 +43,30 @@ import {
   type TeamHostTrustedAdmin,
 } from "./teamHostAdmin.ts";
 import { wsConnectAccountAtom } from "./wsConnectSession.ts";
+
+async function makeEd25519TestSigner() {
+  const keyPair = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  const spki = new Uint8Array(await crypto.subtle.exportKey("spki", keyPair.publicKey));
+  const b64 = Buffer.from(spki).toString("base64");
+  const lines = b64.match(/.{1,64}/gu) ?? [b64];
+  const publicPem = `-----BEGIN PUBLIC KEY-----\n${lines.join("\n")}\n-----END PUBLIC KEY-----\n`;
+  const signJwt = async (claims: Record<string, unknown>) => {
+    const header = Buffer.from(
+      JSON.stringify({ alg: "EdDSA", typ: TEAM_HOST_LINK_CHALLENGE_TYP }),
+    ).toString("base64url");
+    const payload = Buffer.from(JSON.stringify(claims)).toString("base64url");
+    const signatureBytes = new Uint8Array(
+      await crypto.subtle.sign(
+        "Ed25519",
+        keyPair.privateKey,
+        new TextEncoder().encode(`${header}.${payload}`),
+      ),
+    );
+    const signature = Buffer.from(signatureBytes).toString("base64url");
+    return `${header}.${payload}.${signature}`;
+  };
+  return { publicPem, signJwt };
+}
 
 const user = { userId: "alice", role: "admin", username: "alice", enabled: true } as const;
 const environmentId = EnvironmentId.make("shared-host");
@@ -490,14 +514,11 @@ describe("team host administration", () => {
       role: "member" as const,
       enabled: true,
     };
-    const relayKeys = NodeCrypto.generateKeyPairSync("ed25519");
-    const relayPublicPem = relayKeys.publicKey.export({ type: "spki", format: "pem" }) as string;
-    const makeLinkChallenge = (approvalId: string, profile: "viewer" | "trusted-operator") => {
-      const header = Buffer.from(
-        JSON.stringify({ alg: "EdDSA", typ: TEAM_HOST_LINK_CHALLENGE_TYP }),
-      ).toString("base64url");
-      const claims = Buffer.from(
-        JSON.stringify({
+    const relaySigner = await makeEd25519TestSigner();
+    const relayPublicPem = relaySigner.publicPem;
+    const makeLinkChallenge = async (approvalId: string, profile: "viewer" | "trusted-operator") =>
+      Redacted.make(
+        await relaySigner.signJwt({
           iss: enrollment.relayIssuer,
           aud: teamHostEnvironmentAudience(environmentId),
           jti: `jti-${approvalId}`,
@@ -512,14 +533,7 @@ describe("team host administration", () => {
           profile,
           permissions: TEAM_HOST_PERMISSIONS[profile],
         }),
-      ).toString("base64url");
-      const signature = NodeCrypto.sign(
-        null,
-        Buffer.from(`${header}.${claims}`),
-        relayKeys.privateKey,
-      ).toString("base64url");
-      return Redacted.make(`${header}.${claims}.${signature}`);
-    };
+      );
 
     const { registry, session, relay: baseRelay, host: baseHost } = setup();
     let betaLink: {
@@ -591,7 +605,7 @@ describe("team host administration", () => {
           approvalId: "approval-b-1",
           profile,
           permissions: TEAM_HOST_PERMISSIONS[profile],
-          challenge: makeLinkChallenge("approval-b-1", profile),
+          challenge: await makeLinkChallenge("approval-b-1", profile),
           challengeExpiresAt,
         }),
       ),
@@ -1003,7 +1017,7 @@ describe("team host administration", () => {
     const teamA = "11111111-1111-4111-8111-111111111111";
     const teamB = "22222222-2222-4222-8222-222222222222";
     const { registry, session, relay: baseRelay, host: baseHost } = setup();
-    let hostEnrollment: typeof enrollment | null = { ...enrollment, teamId: teamA };
+    let hostEnrollment: TeamHostEnrollment | null = { ...enrollment, teamId: teamA };
     let globalDisabled = false;
     const beginScoped = vi.fn<NonNullable<TeamHostRelayAdmin["beginScoped"]>>(
       async (_headers, selectedTeamId, envId, expectedRevision) => {
@@ -1149,24 +1163,9 @@ describe("team host administration", () => {
   });
 
   it("verifies the link challenge signature against the enrolled relay key before display and refuses stale review confirmation", async () => {
-    const enrolledKeys = NodeCrypto.generateKeyPairSync("ed25519");
-    const wrongKeys = NodeCrypto.generateKeyPairSync("ed25519");
-    const enrolledPublicPem = enrolledKeys.publicKey.export({
-      type: "spki",
-      format: "pem",
-    }) as string;
-    const signChallenge = (privateKey: NodeCrypto.KeyObject, claims: Record<string, unknown>) => {
-      const header = Buffer.from(
-        JSON.stringify({ alg: "EdDSA", typ: TEAM_HOST_LINK_CHALLENGE_TYP }),
-      ).toString("base64url");
-      const payload = Buffer.from(JSON.stringify(claims)).toString("base64url");
-      const signature = NodeCrypto.sign(
-        null,
-        Buffer.from(`${header}.${payload}`),
-        privateKey,
-      ).toString("base64url");
-      return `${header}.${payload}.${signature}`;
-    };
+    const enrolledSigner = await makeEd25519TestSigner();
+    const wrongSigner = await makeEd25519TestSigner();
+    const enrolledPublicPem = enrolledSigner.publicPem;
 
     const teamA = "11111111-1111-4111-8111-111111111111";
     const teamB = "22222222-2222-4222-8222-222222222222";
@@ -1182,21 +1181,21 @@ describe("team host administration", () => {
       profile: "viewer" as const,
       permissions: TEAM_HOST_PERMISSIONS.viewer,
     };
-    const challengeA = signChallenge(enrolledKeys.privateKey, {
+    const challengeA = await enrolledSigner.signJwt({
       ...baseClaims,
       jti: "challenge-a",
       approvalId: "approval-a",
       teamId: teamB,
       teamName: "Beta",
     });
-    const challengeB = signChallenge(enrolledKeys.privateKey, {
+    const challengeB = await enrolledSigner.signJwt({
       ...baseClaims,
       jti: "challenge-b",
       approvalId: "approval-b",
       teamId: teamC,
       teamName: "Gamma",
     });
-    const forgedChallenge = signChallenge(wrongKeys.privateKey, {
+    const forgedChallenge = await wrongSigner.signJwt({
       ...baseClaims,
       jti: "challenge-forged",
       approvalId: "approval-forged",
@@ -1320,17 +1319,11 @@ describe("team host administration", () => {
   });
 
   it("refreshes roles on team_host_admin_required, discards spent challenges on 409, refreshes both sides on link proof invalid, and resets profile selection on profile forbidden", async () => {
-    const enrolledKeys = NodeCrypto.generateKeyPairSync("ed25519");
-    const enrolledPublicPem = enrolledKeys.publicKey.export({
-      type: "spki",
-      format: "pem",
-    }) as string;
-    const signChallenge = (approvalId: string, jti: string) => {
-      const header = Buffer.from(
-        JSON.stringify({ alg: "EdDSA", typ: TEAM_HOST_LINK_CHALLENGE_TYP }),
-      ).toString("base64url");
-      const payload = Buffer.from(
-        JSON.stringify({
+    const enrolledSigner = await makeEd25519TestSigner();
+    const enrolledPublicPem = enrolledSigner.publicPem;
+    const signChallenge = async (approvalId: string, jti: string) =>
+      Redacted.make(
+        await enrolledSigner.signJwt({
           iss: enrollment.relayIssuer,
           aud: teamHostEnvironmentAudience(environmentId),
           jti,
@@ -1345,14 +1338,7 @@ describe("team host administration", () => {
           profile: "viewer",
           permissions: TEAM_HOST_PERMISSIONS.viewer,
         }),
-      ).toString("base64url");
-      const signature = NodeCrypto.sign(
-        null,
-        Buffer.from(`${header}.${payload}`),
-        enrolledKeys.privateKey,
-      ).toString("base64url");
-      return Redacted.make(`${header}.${payload}.${signature}`);
-    };
+      );
 
     const teamA = "11111111-1111-4111-8111-111111111111";
     const teamB = "22222222-2222-4222-8222-222222222222";
@@ -1380,7 +1366,7 @@ describe("team host administration", () => {
         approvalId: "approval-conflict",
         profile,
         permissions: TEAM_HOST_PERMISSIONS[profile],
-        challenge: signChallenge("approval-conflict", "jti-conflict"),
+        challenge: await signChallenge("approval-conflict", "jti-conflict"),
         challengeExpiresAt,
       }),
     );
