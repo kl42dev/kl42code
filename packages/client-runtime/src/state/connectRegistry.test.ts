@@ -225,9 +225,10 @@ const harness = Effect.fnUntraced(function* (
     const promise = runPromise(Effect.exit(effect));
     latestRun = promise;
     activeRuns.add(promise);
-    void promise.finally(() => {
+    const cleanup = () => {
       activeRuns.delete(promise);
-    });
+    };
+    void promise.then(cleanup, cleanup);
     return promise;
   };
   const waitForActiveRuns = async () => {
@@ -2953,6 +2954,158 @@ describe("createConnectRegistryWorkflow", () => {
             space: "private",
             error: { kind: "space-forbidden", target: "team" },
           });
+        }),
+      ),
+  );
+
+  it.effect(
+    "refreshes team membership once on a scoped 403, dropping removed teams, keeping still-member teams to reload on next open, and never replaying writes",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const alphaTeam: WsConnectMyTeam = {
+            id: "11111111-1111-4111-8111-111111111111",
+            name: "Alpha",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "admin",
+          };
+          const betaTeam: WsConnectMyTeam = {
+            id: "22222222-2222-4222-8222-222222222222",
+            name: "Beta",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "admin",
+          };
+          const alphaScope = connectRegistryTeamScope(alphaTeam.id);
+          const betaScope = connectRegistryTeamScope(betaTeam.id);
+          let currentTeams: ReadonlyArray<WsConnectMyTeam> = [alphaTeam, betaTeam];
+          let deferTeams = false;
+          let teamsDeferred = Promise.withResolvers<Response>();
+          let teamsStarted = Promise.withResolvers<void>();
+
+          const forbiddenResponse = () =>
+            json(403, {
+              _tag: "ConnectRegistrySpaceForbiddenError",
+              code: "registry_space_forbidden",
+            });
+
+          const { workflow, signIn, requests, registry, waitForActiveRuns } = yield* harness({
+            "GET /v1/registry": () =>
+              json(200, { ...capabilities, teamScopes: true, publisherAttribution: true }),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => {
+              if (deferTeams) {
+                teamsStarted.resolve();
+                return teamsDeferred.promise;
+              }
+              return json(200, { teams: currentTeams });
+            },
+            "GET /v1/registry/packages": () =>
+              json(200, {
+                packages: [{ packageId, revisionCount: 1, latestPublishedAt: summary.publishedAt }],
+                nextCursor: null,
+              }),
+            "GET /v1/registry/projects": (_, __, space) =>
+              json(200, {
+                projects: [project(1, { name: space ?? "private" })],
+                nextCursor: null,
+              }),
+            [`POST ${publishRoute}`]: () => forbiddenResponse(),
+            [`DELETE ${revisionRoute}`]: () => forbiddenResponse(),
+          });
+
+          const version = () => workflow.getSnapshot().scopeVersion;
+          const teamsRequestCount = () =>
+            requests.filter(({ route }) => route === `GET ${WS_CONNECT_TEAM_PATHS.teams}`).length;
+
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.ensureLoaded(version()));
+          yield* Effect.promise(() => waitForActiveRuns());
+          expect(workflow.getSnapshot().teams).toEqual([alphaTeam, betaTeam]);
+
+          // Outcome 1: Alpha was revoked -> scoped 403 triggers one teams refresh and drops Alpha from the picker.
+          yield* Effect.promise(() => workflow.selectSpace(version(), alphaScope));
+          yield* Effect.promise(() =>
+            workflow.previewPublish(version(), { environmentId: source, packageId, revisionId }),
+          );
+          const publishReview = workflow.getSnapshot().publish!;
+          currentTeams = [betaTeam];
+          const teamsBeforeRevoked = teamsRequestCount();
+          yield* Effect.promise(() => workflow.confirmPublish(version(), publishReview));
+          yield* Effect.promise(() => waitForActiveRuns());
+
+          expect(teamsRequestCount()).toBe(teamsBeforeRevoked + 1);
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            teamAvailable: true,
+            teams: [betaTeam],
+            error: { kind: "space-forbidden", target: "team" },
+          });
+          expect(requests.filter(({ route }) => route === `POST ${publishRoute}`)).toMatchObject([
+            { space: alphaScope },
+          ]);
+
+          // Outcome 2: User is still a member of Beta (denied admin write) -> Beta stays in picker and reloads on next open.
+          yield* Effect.promise(() => workflow.selectSpace(version(), betaScope));
+          const betaMember: WsConnectMyTeam = { ...betaTeam, role: "member" };
+          currentTeams = [betaMember];
+          workflow.requestRemoval(version(), { kind: "revision", packageId, revisionId });
+          const removal = workflow.getSnapshot().removal!;
+          const teamsBeforeDeniedWrite = teamsRequestCount();
+          yield* Effect.promise(() => workflow.confirmRemoval(version(), removal));
+          yield* Effect.promise(() => waitForActiveRuns());
+
+          expect(teamsRequestCount()).toBe(teamsBeforeDeniedWrite + 1);
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            teamAvailable: true,
+            teams: [betaMember],
+            error: { kind: "space-forbidden", target: "team" },
+          });
+          expect(getConnectRegistryStore(registry).getSpaceSnapshot(betaScope)).toMatchObject({
+            availability: { status: "unknown" },
+            projects: null,
+          });
+          expect(requests.filter(({ route }) => route === `DELETE ${revisionRoute}`)).toMatchObject(
+            [{ space: betaScope }],
+          );
+
+          // Re-opening Beta loads its data again fresh, without replaying the refused write.
+          const requestsBeforeReopen = requests.length;
+          yield* Effect.promise(() => workflow.selectSpace(version(), betaScope));
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: betaScope,
+            canManage: false,
+            projects: { items: [project(1, { name: betaScope })] },
+          });
+          expect(
+            requests
+              .slice(requestsBeforeReopen)
+              .filter(
+                ({ route, space }) => route === "GET /v1/registry/projects" && space === betaScope,
+              ),
+          ).toHaveLength(1);
+          expect(requests.filter(({ route }) => route === `DELETE ${revisionRoute}`)).toHaveLength(
+            1,
+          );
+
+          // Single-flight: a scoped 403 while a teams request is already in flight joins it instead of issuing a second one.
+          deferTeams = true;
+          teamsDeferred = Promise.withResolvers<Response>();
+          teamsStarted = Promise.withResolvers<void>();
+          const teamsBeforeSingleFlight = teamsRequestCount();
+          const retryPromise = workflow.retryTeams(version());
+          yield* Effect.promise(() => teamsStarted.promise);
+          yield* Effect.promise(() =>
+            workflow.previewPublish(version(), { environmentId: source, packageId, revisionId }),
+          );
+          const publishReview2 = workflow.getSnapshot().publish!;
+          yield* Effect.promise(() => workflow.confirmPublish(version(), publishReview2));
+          expect(teamsRequestCount()).toBe(teamsBeforeSingleFlight + 1);
+          teamsDeferred.resolve(json(200, { teams: [betaMember] }));
+          yield* Effect.promise(() => retryPromise);
+          yield* Effect.promise(() => waitForActiveRuns());
+          expect(teamsRequestCount()).toBe(teamsBeforeSingleFlight + 1);
         }),
       ),
   );

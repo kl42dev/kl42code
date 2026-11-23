@@ -892,6 +892,7 @@ class ConnectRegistrySharedStore {
       readonly expectedOrigin?: string | null;
       readonly expectedSlot?: SpaceSlotRef | null;
       readonly initiatorPanelId?: symbol;
+      readonly run?: ConnectRegistryWorkflowOptions["run"];
     },
   ): void {
     if (!sameAccountIdentity(this.account, account)) return;
@@ -958,6 +959,16 @@ class ConnectRegistrySharedStore {
       });
     }
     this.emit();
+    if (selection.teamScopes && forbiddenSpace.startsWith("team:") && guard?.run) {
+      void this.loadTeams({
+        account,
+        expectedOrigin: selection.origin,
+        run: guard.run,
+        ...(guard.initiatorPanelId !== undefined
+          ? { initiatorPanelId: guard.initiatorPanelId }
+          : {}),
+      });
+    }
   }
 
   private getOrCreateSlot(account: RegistryAccount, spaceKey: ConnectRegistrySpaceKey): SpaceSlot {
@@ -1125,12 +1136,14 @@ class ConnectRegistrySharedStore {
     if (lostTeam) {
       if (selectedLost || evictedSelected) this.version += 1;
       const privateSlot = this.getOrCreateSlot(account, "private");
-      privateSlot.noticeOwner = initiatorPanelId ?? null;
-      privateSlot.snapshot = {
-        ...privateSlot.snapshot,
-        ...(capabilities ? { availability: { status: "ready", capabilities } } : {}),
-        refreshError: { kind: "team-unavailable" },
-      };
+      if (privateSlot.snapshot.refreshError?.kind !== "space-forbidden") {
+        privateSlot.noticeOwner = initiatorPanelId ?? null;
+        privateSlot.snapshot = {
+          ...privateSlot.snapshot,
+          ...(capabilities ? { availability: { status: "ready", capabilities } } : {}),
+          refreshError: { kind: "team-unavailable" },
+        };
+      }
     }
 
     if (this.latestProbe) {
@@ -1523,6 +1536,7 @@ class ConnectRegistrySharedStore {
         if (probed && failure.kind === "space-forbidden") {
           this.applySpaceForbidden(account, spaceKey, failure, {
             expectedSlot: { slot, generation },
+            run: input.run,
             ...(input.initiatorPanelId !== undefined
               ? { initiatorPanelId: input.initiatorPanelId }
               : {}),
@@ -1887,6 +1901,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
               expectedOrigin,
               expectedSlot,
               initiatorPanelId: panelId,
+              run: options.run,
             });
             sync();
             throw SPACE_FORBIDDEN_HANDLED;
@@ -1941,7 +1956,10 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         sharedStore.applyTerminalFailure(owner, status, failure);
         sync();
       } else if (failure.kind === "space-forbidden") {
-        sharedStore.applySpaceForbidden(owner, space, failure, { initiatorPanelId: panelId });
+        sharedStore.applySpaceForbidden(owner, space, failure, {
+          initiatorPanelId: panelId,
+          run: options.run,
+        });
         sync();
       } else {
         updatePanel({ error: failure });
