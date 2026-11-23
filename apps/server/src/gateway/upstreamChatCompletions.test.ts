@@ -811,6 +811,56 @@ describe("upstreamChatCompletions", () => {
   );
 
   it.live(
+    "blocks credentials split across separate Chat text blocks around an intervening tool call",
+    () =>
+      Effect.gen(function* () {
+        const syntheticSecret = `gw_${SecureRandom.uuidV4Unsafe().replaceAll("-", "").slice(0, 24)}`;
+        const syntheticKey = Redacted.make(syntheticSecret);
+        const chunk = (delta: Record<string, unknown>, finishReason: string | null = null) => ({
+          id: "c_split",
+          object: "chat.completion.chunk",
+          choices: [{ index: 0, delta, finish_reason: finishReason }],
+        });
+
+        const origin = yield* startHttpStub((_req, res) => {
+          writeDataOnlySse(res, [
+            chunk({ content: syntheticSecret.slice(0, 12) }),
+            chunk({
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_1",
+                  type: "function",
+                  function: { name: "fixture_echo", arguments: '{"value":"ok"}' },
+                },
+              ],
+            }),
+            chunk({ content: syntheticSecret.slice(12) }),
+            chunk({}, "tool_calls"),
+            "[DONE]",
+          ]);
+        });
+
+        const events = yield* Effect.scoped(
+          callUpstreamChatCompletions(flashRoute.id, syntheticKey, firstRoundRequest).pipe(
+            Effect.flatMap(Stream.runCollect),
+          ),
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+        expect(events.at(-1)).toEqual({
+          type: "failed",
+          failure: { code: "invalid-upstream-response" },
+        });
+        expect(events.some((e) => e.type === "completed")).toBe(false);
+        const allText = events
+          .filter((e) => e.type === "text-delta")
+          .map((e) => (e.type === "text-delta" ? e.text : ""))
+          .join("");
+        expect(allText.includes(syntheticSecret)).toBe(false);
+      }),
+  );
+
+  it.live(
     "fails without block-end or completion on malformed tool JSON, missing [DONE], or empty tool_calls stop",
     () =>
       Effect.gen(function* () {

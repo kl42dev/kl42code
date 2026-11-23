@@ -1088,6 +1088,180 @@ describe("upstreamMessages", () => {
   );
 
   it.live(
+    "blocks credentials split across separate text blocks while delivering prefix-ending blocks in full",
+    () =>
+      Effect.gen(function* () {
+        const syntheticSecret = `gw_${SecureRandom.uuidV4Unsafe().replaceAll("-", "").slice(0, 24)}`;
+        const syntheticKey = Redacted.make(syntheticSecret);
+        const msgStart = {
+          type: "message_start",
+          message: { id: "m_split", type: "message", role: "assistant", content: [], usage: {} },
+        };
+
+        const blockedScenarios: readonly {
+          readonly name: string;
+          readonly payloads: readonly Readonly<Record<string, unknown>>[];
+          readonly expectedBlock0Text: string;
+        }[] = [
+          {
+            name: "two-text-blocks",
+            expectedBlock0Text: syntheticSecret.slice(0, 12),
+            payloads: [
+              msgStart,
+              { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "text_delta", text: syntheticSecret.slice(0, 12) },
+              },
+              { type: "content_block_stop", index: 0 },
+              { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+              {
+                type: "content_block_delta",
+                index: 1,
+                delta: { type: "text_delta", text: syntheticSecret.slice(12) },
+              },
+              { type: "content_block_stop", index: 1 },
+              { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: {} },
+              { type: "message_stop" },
+            ],
+          },
+          {
+            name: "text-to-next-block-first-delta-final-char",
+            expectedBlock0Text: `before:${syntheticSecret.slice(0, -1)}`,
+            payloads: [
+              msgStart,
+              { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "text_delta", text: `before:${syntheticSecret.slice(0, -1)}` },
+              },
+              { type: "content_block_stop", index: 0 },
+              { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+              {
+                type: "content_block_delta",
+                index: 1,
+                delta: { type: "text_delta", text: `${syntheticSecret.slice(-1)}:after` },
+              },
+              { type: "content_block_stop", index: 1 },
+              { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: {} },
+              { type: "message_stop" },
+            ],
+          },
+          {
+            name: "text-to-next-block-start-text",
+            expectedBlock0Text: syntheticSecret.slice(0, 12),
+            payloads: [
+              msgStart,
+              { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "text_delta", text: syntheticSecret.slice(0, 12) },
+              },
+              { type: "content_block_stop", index: 0 },
+              {
+                type: "content_block_start",
+                index: 1,
+                content_block: { type: "text", text: syntheticSecret.slice(12) },
+              },
+              { type: "content_block_stop", index: 1 },
+              { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: {} },
+              { type: "message_stop" },
+            ],
+          },
+        ];
+
+        let idx = 0;
+        const origin = yield* startHttpStub((_req, res) => {
+          const current = blockedScenarios[idx++];
+          if (current !== undefined) {
+            writeSsePayloads(res, current.payloads);
+            return;
+          }
+          // Ordinary text whose blocks end with credential prefixes without completing it.
+          writeSsePayloads(res, [
+            msgStart,
+            { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+            {
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "text_delta", text: `hello ${syntheticSecret.slice(0, 8)}` },
+            },
+            { type: "content_block_stop", index: 0 },
+            { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+            {
+              type: "content_block_delta",
+              index: 1,
+              delta: { type: "text_delta", text: "-safe" },
+            },
+            { type: "content_block_stop", index: 1 },
+            { type: "content_block_start", index: 2, content_block: { type: "text", text: "" } },
+            {
+              type: "content_block_delta",
+              index: 2,
+              delta: { type: "text_delta", text: syntheticSecret.slice(0, 6) },
+            },
+            { type: "content_block_stop", index: 2 },
+            { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: {} },
+            { type: "message_stop" },
+          ]);
+        });
+
+        for (const scenario of blockedScenarios) {
+          const events = yield* Effect.scoped(
+            callUpstreamMessages(glmRoute.id, syntheticKey, firstRoundRequest).pipe(
+              Effect.flatMap(Stream.runCollect),
+            ),
+          ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+          expect(events.at(-1), scenario.name).toEqual({
+            type: "failed",
+            failure: { code: "invalid-upstream-response" },
+          });
+          expect(
+            events.some((e) => e.type === "completed"),
+            scenario.name,
+          ).toBe(false);
+          const allText = events
+            .filter((e) => e.type === "text-delta")
+            .map((e) => (e.type === "text-delta" ? e.text : ""))
+            .join("");
+          expect(allText.includes(syntheticSecret), scenario.name).toBe(false);
+          expect(
+            events
+              .filter((e) => e.type === "text-delta" && e.index === 0)
+              .map((e) => (e.type === "text-delta" ? e.text : ""))
+              .join(""),
+            scenario.name,
+          ).toBe(scenario.expectedBlock0Text);
+          expect(
+            events.some((e) => e.type === "text-delta" && e.index === 1),
+            scenario.name,
+          ).toBe(false);
+        }
+
+        const benign = yield* Effect.scoped(
+          callUpstreamMessages(glmRoute.id, syntheticKey, firstRoundRequest).pipe(
+            Effect.flatMap(Stream.runCollect),
+          ),
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+        const textByBlock = (index: number) =>
+          benign
+            .filter((e) => e.type === "text-delta" && e.index === index)
+            .map((e) => (e.type === "text-delta" ? e.text : ""))
+            .join("");
+
+        expect(textByBlock(0)).toBe(`hello ${syntheticSecret.slice(0, 8)}`);
+        expect(textByBlock(1)).toBe("-safe");
+        expect(textByBlock(2)).toBe(syntheticSecret.slice(0, 6));
+        expect(benign.at(-1)).toMatchObject({ type: "completed", stopReason: "end-turn" });
+      }),
+  );
+
+  it.live(
     "fails without block-end or completion on malformed tool JSON or tool_use stop without valid calls",
     () =>
       Effect.gen(function* () {

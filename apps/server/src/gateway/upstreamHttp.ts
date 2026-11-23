@@ -291,16 +291,22 @@ function buildKmpPrefixTable(pattern: string): Int32Array {
 interface StreamingSecretMatcher {
   readonly feed: (chunk: string) => { readonly matched: boolean; readonly release: string };
   readonly flush: () => string;
+  readonly getMatchedLen: () => number;
 }
 
-function createStreamingSecretMatcher(secret: string, table: Int32Array): StreamingSecretMatcher {
-  let matchedLen = 0;
+function createStreamingSecretMatcher(
+  secret: string,
+  table: Int32Array,
+  initialMatchedLen = 0,
+): StreamingSecretMatcher {
+  let matchedLen = initialMatchedLen;
+  let heldLen = 0;
   return {
     feed(chunk: string) {
       if (chunk.length === 0 || secret.length === 0) {
         return { matched: false, release: chunk };
       }
-      const prevHeld = matchedLen > 0 ? secret.slice(0, matchedLen) : "";
+      const prevHeld = heldLen > 0 ? secret.slice(matchedLen - heldLen, matchedLen) : "";
       let j = matchedLen;
       for (let i = 0; i < chunk.length; i += 1) {
         const code = chunk.charCodeAt(i);
@@ -312,22 +318,28 @@ function createStreamingSecretMatcher(secret: string, table: Int32Array): Stream
         }
         if (j === secret.length) {
           matchedLen = 0;
+          heldLen = 0;
           return { matched: true, release: "" };
         }
       }
+      const nextHeldLen = Math.min(j, prevHeld.length + chunk.length);
       matchedLen = j;
-      if (prevHeld.length === 0 && j === 0) {
+      heldLen = nextHeldLen;
+      if (prevHeld.length === 0 && nextHeldLen === 0) {
         return { matched: false, release: chunk };
       }
       const combined = prevHeld + chunk;
-      const release = j > 0 ? combined.slice(0, combined.length - j) : combined;
+      const release = nextHeldLen > 0 ? combined.slice(0, combined.length - nextHeldLen) : combined;
       return { matched: false, release };
     },
     flush() {
-      if (matchedLen === 0) return "";
-      const tail = secret.slice(0, matchedLen);
-      matchedLen = 0;
+      if (heldLen === 0) return "";
+      const tail = secret.slice(matchedLen - heldLen, matchedLen);
+      heldLen = 0;
       return tail;
+    },
+    getMatchedLen() {
+      return matchedLen;
     },
   };
 }
@@ -337,11 +349,18 @@ function createCredentialReflectionDecoder(
   secret: string,
 ): SseEventDecoder {
   const table = buildKmpPrefixTable(secret);
-  const blockMatchers = new Map<
-    number,
-    { readonly kind: "text" | "tool"; readonly matcher: StreamingSecretMatcher }
-  >();
+  const textMatcher = createStreamingSecretMatcher(secret, table);
+  let activeTextIndex: number | undefined;
+  const blockKinds = new Map<number, "text" | "tool">();
+  const toolMatchers = new Map<number, StreamingSecretMatcher>();
+  let lastToolMatchedLen = 0;
   let terminated = false;
+
+  const resetState = () => {
+    activeTextIndex = undefined;
+    blockKinds.clear();
+    toolMatchers.clear();
+  };
 
   const filterBatch = (
     rawEvents: readonly GatewayEvent[],
@@ -352,7 +371,7 @@ function createCredentialReflectionDecoder(
 
     const abortReflection = () => {
       terminated = true;
-      blockMatchers.clear();
+      resetState();
       out.push(failEvent({ code: "invalid-upstream-response" }));
       return { events: out, done: true };
     };
@@ -360,20 +379,20 @@ function createCredentialReflectionDecoder(
     for (const event of rawEvents) {
       switch (event.type) {
         case "text-start":
-          blockMatchers.set(event.index, {
-            kind: "text",
-            matcher: createStreamingSecretMatcher(secret, table),
-          });
+          blockKinds.set(event.index, "text");
           out.push(event);
           break;
 
         case "text-delta": {
-          let entry = blockMatchers.get(event.index);
-          if (entry === undefined) {
-            entry = { kind: "text", matcher: createStreamingSecretMatcher(secret, table) };
-            blockMatchers.set(event.index, entry);
+          if (activeTextIndex !== undefined && activeTextIndex !== event.index) {
+            const tail = textMatcher.flush();
+            if (tail.length > 0) {
+              out.push({ type: "text-delta", index: activeTextIndex, text: tail });
+            }
           }
-          const step = entry.matcher.feed(event.text);
+          activeTextIndex = event.index;
+          blockKinds.set(event.index, "text");
+          const step = textMatcher.feed(event.text);
           if (step.matched) return abortReflection();
           if (step.release.length > 0 || event.text.length === 0) {
             out.push({ type: "text-delta", index: event.index, text: step.release });
@@ -385,20 +404,30 @@ function createCredentialReflectionDecoder(
           if (containsCredential(event.callId, secret) || containsCredential(event.name, secret)) {
             return abortReflection();
           }
-          blockMatchers.set(event.index, {
-            kind: "tool",
-            matcher: createStreamingSecretMatcher(secret, table),
-          });
+          blockKinds.set(event.index, "tool");
+          toolMatchers.set(
+            event.index,
+            createStreamingSecretMatcher(
+              secret,
+              table,
+              toolMatchers.size === 0 ? lastToolMatchedLen : 0,
+            ),
+          );
           out.push(event);
           break;
 
         case "tool-arguments-delta": {
-          let entry = blockMatchers.get(event.index);
-          if (entry === undefined) {
-            entry = { kind: "tool", matcher: createStreamingSecretMatcher(secret, table) };
-            blockMatchers.set(event.index, entry);
+          let matcher = toolMatchers.get(event.index);
+          if (matcher === undefined) {
+            matcher = createStreamingSecretMatcher(
+              secret,
+              table,
+              toolMatchers.size === 0 ? lastToolMatchedLen : 0,
+            );
+            toolMatchers.set(event.index, matcher);
+            blockKinds.set(event.index, "tool");
           }
-          const step = entry.matcher.feed(event.partialJson);
+          const step = matcher.feed(event.partialJson);
           if (step.matched) return abortReflection();
           if (step.release.length > 0 || event.partialJson.length === 0) {
             out.push({
@@ -411,16 +440,27 @@ function createCredentialReflectionDecoder(
         }
 
         case "block-end": {
-          const entry = blockMatchers.get(event.index);
-          if (entry !== undefined) {
-            const tail = entry.matcher.flush();
-            blockMatchers.delete(event.index);
-            if (tail.length > 0) {
-              out.push(
-                entry.kind === "text"
-                  ? { type: "text-delta", index: event.index, text: tail }
-                  : { type: "tool-arguments-delta", index: event.index, partialJson: tail },
-              );
+          const kind = blockKinds.get(event.index);
+          blockKinds.delete(event.index);
+          if (kind === "text") {
+            if (activeTextIndex === event.index) {
+              const tail = textMatcher.flush();
+              activeTextIndex = undefined;
+              if (tail.length > 0) {
+                out.push({ type: "text-delta", index: event.index, text: tail });
+              }
+            }
+          } else if (kind === "tool") {
+            const matcher = toolMatchers.get(event.index);
+            if (matcher !== undefined) {
+              const tail = matcher.flush();
+              toolMatchers.delete(event.index);
+              if (toolMatchers.size === 0) {
+                lastToolMatchedLen = matcher.getMatchedLen();
+              }
+              if (tail.length > 0) {
+                out.push({ type: "tool-arguments-delta", index: event.index, partialJson: tail });
+              }
             }
           }
           out.push(event);
@@ -435,13 +475,13 @@ function createCredentialReflectionDecoder(
             return abortReflection();
           }
           terminated = true;
-          blockMatchers.clear();
+          resetState();
           out.push(event);
           return { events: out, done: true };
 
         case "failed":
           terminated = true;
-          blockMatchers.clear();
+          resetState();
           out.push(event);
           return { events: out, done: true };
 
@@ -453,7 +493,7 @@ function createCredentialReflectionDecoder(
 
     if (innerDone) {
       terminated = true;
-      blockMatchers.clear();
+      resetState();
     }
     return { events: out, done: innerDone };
   };
