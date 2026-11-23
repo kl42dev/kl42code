@@ -13,6 +13,7 @@ import {
   nativeHome,
   offlineRuntime,
 } from "../testkit/nativeFixture.ts";
+import { makeCodingExecution } from "./codingTools.ts";
 import { serveHost } from "./main.ts";
 import { acquireHostOwnership } from "./ownership.ts";
 import { makeNativeSessions } from "./sessions.ts";
@@ -44,6 +45,7 @@ async function attach(
     const { generation, admission } = attached;
     return {
       admission,
+      onFeed: client.onFeed,
       async request(method: string, body: unknown) {
         const reply = await client.request({
           kind: "session",
@@ -216,4 +218,136 @@ live("drops a conversation's replay buffer when its last subscriber leaves", () 
       await host.finished;
     }
   }),
+);
+
+live(
+  "reissues a parked approval to a new controller and settles only under the matching thread authority",
+  () =>
+    Effect.promise(async () => {
+      using home = nativeHome();
+      const runtime = await offlineRuntime([
+        (_transcript, { reply, call }) => reply(call("needs_approval", {})),
+        "The offline approval is settled.",
+      ]);
+      const native = {
+        ...runtime,
+        execution: await makeCodingExecution(undefined, { offlineApprovalBridge: true }),
+      };
+      const host = await serveHost(home.input, { native });
+      const policy = {
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        fullAccessOptIn: true,
+      } as const;
+      const capabilities = {
+        threadId: "approval-fixture",
+        authorityId: "65ec3842-90ca-4eea-9731-dff4d64a1b83",
+        permissionRevision: "5823824b-e587-40ee-8988-18312b15758e",
+        mcp: true,
+        approvals: true,
+        tools: ["needs_approval"],
+      };
+      const execution = {
+        cwd: home.input.paths.baseDir,
+        environment: { T3CODE_THREAD_ID: capabilities.threadId },
+        policy,
+      };
+      try {
+        const paths = resolveHostPaths(home.input.paths, home.input.instanceId);
+        await using first = await attach(paths, host.record);
+        const created = await first.request("create", { storageId: fixtureStorageId, execution });
+        if (created.method !== "create") throw new Error("Expected a binding");
+        const { binding } = created;
+        await first.request("configure", { binding, model: runtime.model });
+        await first.request("set-thread-capabilities", { binding, capabilities });
+
+        const parked = Promise.withResolvers<void>();
+        first.onFeed((frame) => {
+          if (frame.kind !== "feed") return;
+          if (
+            frame.body.type === "tasks" &&
+            frame.body.graph.tasks.some(
+              ({ kind, status }) => kind === "pi.tool" && status === "sleeping",
+            )
+          )
+            parked.resolve();
+          if (
+            frame.body.type === "commit" &&
+            frame.body.receipts.some(({ status }) => status === "done" || status === "unanswered")
+          )
+            parked.reject(new Error("The turn settled before its tool parked"));
+        });
+        await first.request("subscribe", { binding, subscriptionId: "before-detach" });
+        await first.request("submit", { binding, input: fixtureInput, policy });
+        await parked.promise;
+        const pending = await first.request("pending-approvals", { binding });
+        if (pending.method !== "pending-approvals" || pending.approvals.length !== 1) {
+          throw new Error("Expected one parked approval");
+        }
+        const approval = pending.approvals[0]!;
+        expect(approval).toMatchObject({
+          binding,
+          threadId: capabilities.threadId,
+          authorityId: capabilities.authorityId,
+          permissionRevision: capabilities.permissionRevision,
+          tool: "needs_approval",
+        });
+        await first.detach();
+
+        await using second = await attach(paths, host.record);
+        await second.request("open", { binding, execution });
+        expect(await second.request("pending-approvals", { binding })).toEqual(pending);
+        const resolve = { approval, decision: "approve" };
+        await expect(second.request("resolve-approval", resolve)).rejects.toMatchObject({
+          code: "approval-authority-unavailable",
+        });
+        await second.request("set-thread-capabilities", { binding, capabilities });
+        await expect(
+          second.request("resolve-approval", {
+            ...resolve,
+            approval: { ...approval, permissionRevision: capabilities.authorityId },
+          }),
+        ).rejects.toMatchObject({ code: "approval-authority-unavailable" });
+        expect(runtime.calls()).toBe(1);
+
+        const settled = Promise.withResolvers<void>();
+        second.onFeed((frame) => {
+          if (
+            frame.kind === "feed" &&
+            frame.body.type === "commit" &&
+            frame.body.receipts.some(({ status }) => status === "done" || status === "unanswered")
+          )
+            settled.resolve();
+        });
+        await second.request("subscribe", { binding, subscriptionId: "after-detach" });
+        expect(await second.request("resolve-approval", resolve)).toEqual({
+          method: "resolve-approval",
+          state: "delivered",
+        });
+        const duplicate = await second.request("resolve-approval", {
+          ...resolve,
+          decision: "deny",
+        });
+        expect(duplicate).toMatchObject({
+          method: "resolve-approval",
+          state: expect.stringMatching(/^(duplicate|closed)$/),
+        });
+        await settled.promise;
+        expect(runtime.calls()).toBe(2);
+        const history = await second.request("history", { binding, query: {} });
+        if (history.method !== "history") throw new Error("Expected committed history");
+        const results = history.page.rows.filter(({ entry }) => entry.kind === "tool-result");
+        expect(results).toHaveLength(1);
+        expect(results[0]?.entry).toMatchObject({
+          toolResult: { name: "needs_approval", isError: false },
+        });
+        await second.request("set-thread-capabilities", { binding, capabilities: null });
+        await expect(second.request("resolve-approval", resolve)).rejects.toMatchObject({
+          code: "approval-authority-unavailable",
+        });
+      } finally {
+        host.stop();
+        await host.finished;
+      }
+    }),
 );

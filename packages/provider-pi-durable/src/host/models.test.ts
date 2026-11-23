@@ -402,6 +402,11 @@ it.live.skipIf(!hostSupported)(
         body: { binding, modelRevision, model: { provider: "openai", modelId } },
       });
       await host.request({ method: "subscribe", body: { binding, subscriptionId: "watch" } });
+      await expect(
+        host.request({ method: "pending-approvals", body: { binding } }),
+      ).rejects.toMatchObject({
+        code: "unsupported-operation",
+      });
       await stageFixtureInstructions(host, binding, instructionRevision);
       await host.request({
         method: "submit",

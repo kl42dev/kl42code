@@ -23,6 +23,7 @@ import type {
 
 import { allowsPiDurableExecution } from "../executionPolicy.ts";
 import { HostError } from "../protocol/management.ts";
+import { makeOfflineApprovals } from "./approvals.ts";
 import { instructionSections } from "./instructions.ts";
 import { loadToolEnvironment } from "./toolEnvironment.ts";
 
@@ -34,7 +35,10 @@ type History = (
 ) => Promise<PiDurableHistoryPage>;
 const historySearch = "history_search";
 
-export async function makeCodingExecution(images?: ImageProcessor) {
+export async function makeCodingExecution(
+  images?: ImageProcessor,
+  { offlineApprovalBridge = false }: { offlineApprovalBridge?: boolean } = {},
+) {
   const ToolEnvironment = await loadToolEnvironment();
 
   return function forStorage(history: History, context: Context) {
@@ -116,6 +120,18 @@ export async function makeCodingExecution(images?: ImageProcessor) {
         }),
       ],
     });
+    const approvals = offlineApprovalBridge
+      ? makeOfflineApprovals((id) =>
+          permitted(id) ? environments.get(id)?.variables.T3CODE_THREAD_ID : undefined,
+        )
+      : undefined;
+    if (approvals !== undefined) {
+      registry.install({
+        name: "fixture-bridge",
+        tools: [guardTool(approvals.tool, "unsafe")],
+        hooks: [approvals.hook],
+      });
+    }
 
     const options = {
       registry,
@@ -124,6 +140,7 @@ export async function makeCodingExecution(images?: ImageProcessor) {
 
     return {
       options,
+      approvals,
       async bind(
         id: number,
         execution: PiDurableExecution,

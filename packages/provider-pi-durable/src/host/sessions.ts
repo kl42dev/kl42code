@@ -486,6 +486,23 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
         },
         guard,
       ),
+    withApprovals: <T>(
+      binding: PiDurableBinding,
+      operation: (
+        approvals: NonNullable<ReturnType<CodingExecutionFactory>["approvals"]>,
+        session: NativeSession,
+      ) => Promise<T>,
+      guard: Guard,
+    ) =>
+      use(
+        binding,
+        (session, storage) => {
+          const approvals = storage.execution?.approvals;
+          if (approvals === undefined) throw new HostError({ code: "unsupported-operation" });
+          return operation(approvals, session);
+        },
+        guard,
+      ),
     observe: (binding: PiDurableBinding, guard: Guard = unguarded) =>
       use(
         binding,

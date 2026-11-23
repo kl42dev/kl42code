@@ -472,6 +472,30 @@ const InstructionPart = Schema.Struct({
   text: shortText(PI_DURABLE_INSTRUCTION_PART_CHARS).check(Schema.isMinLength(1)),
 });
 export type PiDurableInstructionPart = typeof InstructionPart.Type;
+const ApprovalAuthority = {
+  threadId: Id,
+  authorityId: UUID,
+  permissionRevision: UUID,
+};
+export const PiDurableThreadCapabilities = Schema.Struct({
+  ...ApprovalAuthority,
+  mcp: Schema.Boolean,
+  approvals: Schema.Boolean,
+  tools: Features,
+});
+export type PiDurableThreadCapabilities = typeof PiDurableThreadCapabilities.Type;
+
+export const PiDurableApprovalIntent = Schema.Struct({
+  ...ApprovalAuthority,
+  taskId: Positive,
+  callId: shortText(128).check(Schema.isMinLength(1)),
+  tool: Id,
+});
+export type PiDurableApprovalIntent = typeof PiDurableApprovalIntent.Type;
+const ParkedApproval = Schema.Struct({ ...bindingField, ...PiDurableApprovalIntent.fields });
+export type PiDurableParkedApproval = typeof ParkedApproval.Type;
+const ApprovalDecision = Schema.Literals(["approve", "deny"]);
+export type PiDurableApprovalDecision = typeof ApprovalDecision.Type;
 const command = <const Method extends string, const Fields extends Schema.Struct.Fields>(
   method: Method,
   fields: Fields,
@@ -485,6 +509,12 @@ export const PiDurableSessionCommand = Schema.Union([
   command("set-execution-policy", { ...bindingField, policy: PiDurableExecutionPolicy }),
   command("configure", { ...bindingField, ...modelRevision, model: ModelRef }),
   command("stage-instructions", InstructionPart.fields),
+  command("set-thread-capabilities", {
+    ...bindingField,
+    capabilities: Schema.NullOr(PiDurableThreadCapabilities),
+  }),
+  command("pending-approvals", bindingField),
+  command("resolve-approval", { approval: ParkedApproval, decision: ApprovalDecision }),
   command("submit", {
     ...bindingField,
     ...modelRevision,
@@ -541,6 +571,12 @@ const SessionResult = Schema.Union([
   result("set-execution-policy", {}),
   result("configure", {}),
   result("stage-instructions", {}),
+  result("set-thread-capabilities", {}),
+  result("pending-approvals", {
+    approvals: Schema.Array(ParkedApproval).check(Schema.isMaxLength(24)),
+    truncated: Schema.Boolean,
+  }),
+  result("resolve-approval", { state: Schema.Literals(["delivered", "duplicate", "closed"]) }),
   result("submit", { receipt: Admission }),
   result("lookup-admission", { receipt: Schema.NullOr(Admission) }),
   result("abort", {}),
@@ -622,6 +658,8 @@ export const PiDurableProtocolErrorCode = Schema.Literals([
   "attachment-too-large",
   "image-runtime-unavailable",
   "instruction-unavailable",
+  "approval-authority-unavailable",
+  "approval-stale",
   "session-failed",
 ]);
 export type PiDurableProtocolErrorCode = typeof PiDurableProtocolErrorCode.Type;

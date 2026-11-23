@@ -145,6 +145,7 @@ export async function serveHost(
   function fence() {
     if (stopPhase !== undefined) return;
     stopPhase = "stopping";
+    controller?.data?.revokeAuthority();
     controller = undefined;
     idle.cancel();
   }
@@ -241,6 +242,13 @@ export async function serveHost(
           return error("replacement-blocked");
         const admission = request.mode === "current" ? "open" : "existing-work-only";
         const { features } = agreement.data.version;
+        if (
+          native?.configuration !== undefined &&
+          features.includes(NATIVE_SESSIONS_FEATURE) &&
+          PI_DURABLE_CODING_OFFER.requiredFeatures?.some((feature) => !features.includes(feature))
+        ) {
+          return error("incompatible-data");
+        }
         controller = {
           peer,
           generation: ++generation,

@@ -30,6 +30,7 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
   function controller(peer: JsonlPeer, instanceModels: boolean) {
     const subscriptions = new Map<string, Subscription>();
     const instructions = makeInstructionStaging();
+    const authority = new AbortController();
     let writing = Promise.resolve();
 
     async function unsubscribe(id: string) {
@@ -41,6 +42,7 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
     }
 
     function close() {
+      authority.abort();
       instructions.clear();
       void Promise.all([...subscriptions.keys()].map(unsubscribe)).catch(() => peer.close());
     }
@@ -153,6 +155,36 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
             assertAdmission();
             instructions.add(command.body);
             return { method: command.method };
+          case "set-thread-capabilities": {
+            const { binding, capabilities } = command.body;
+            await sessions.withApprovals(
+              binding,
+              (approvals, session) =>
+                approvals.setCapabilities(session, capabilities, authority.signal, guard),
+              guard,
+            );
+            return { method: command.method };
+          }
+          case "pending-approvals":
+            return {
+              method: command.method,
+              ...(await sessions.withApprovals(
+                command.body.binding,
+                (approvals, session) => approvals.pending(session),
+                guard,
+              )),
+            };
+          case "resolve-approval": {
+            const { approval, decision } = command.body;
+            return {
+              method: command.method,
+              state: await sessions.withApprovals(
+                approval.binding,
+                (approvals, session) => approvals.resolve(session, approval, decision, guard),
+                guard,
+              ),
+            };
+          }
           case "submit": {
             const { binding, input, modelRevision, policy, instructionRevision } = command.body;
             const receipt = await sessions.submit(
@@ -258,7 +290,7 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
       }
     }
 
-    return { dispatch, close };
+    return { dispatch, close, revokeAuthority: () => authority.abort() };
   }
 
   return {
