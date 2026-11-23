@@ -3,8 +3,15 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
+import {
+  CompactionTask,
+  type Conversation,
+  type SubmissionId,
+  type TaskId,
+} from "@earendil-works/pi-durable";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import { vi } from "vite-plus/test";
 
 import { hostSupported } from "../paths.ts";
 import { V1_OFFER } from "../protocol/management.ts";
@@ -16,7 +23,6 @@ import {
 } from "../testkit/nativeFixture.ts";
 import { acquireHostOwnership } from "./ownership.ts";
 import { makeNativeSessions, type NativeSession } from "./sessions.ts";
-import type { SubmissionId, TaskId } from "@earendil-works/pi-durable";
 
 const live = it.live.skipIf(!hostSupported);
 
@@ -311,6 +317,222 @@ live("reopens a killed host's unfinished input paused until explicit resume", ()
   }),
 );
 
+function trackConversationWatches(conversation: Conversation) {
+  const prototype = Object.getPrototypeOf(conversation) as Conversation;
+  const original = prototype.watch;
+  const active = new Set<number>();
+  let starts = 0;
+  const spy = vi.spyOn(prototype, "watch").mockImplementation(async function (
+    this: Conversation,
+    ...args
+  ) {
+    starts++;
+    const conversationId = this.id;
+    active.add(conversationId);
+    const watch = await original.apply(this, args);
+    const stop = watch.stop.bind(watch);
+    watch.stop = async () => {
+      active.delete(conversationId);
+      return stop();
+    };
+    return watch;
+  });
+  return {
+    starts: () => starts,
+    active: () => [...active],
+    [Symbol.dispose]: () => spy.mockRestore(),
+  };
+}
+
+live("does not leave a watcher after a refused submit", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const owner = acquireHostOwnership(home.input, V1_OFFER);
+    const sessions = makeNativeSessions(owner, await offlineRuntime([]));
+    try {
+      const { binding } = await sessions.create(fixtureStorageId);
+      const rootConversation = await sessions.withSession(
+        binding,
+        ({ conversation }) => conversation,
+      );
+      using watches = trackConversationWatches(rootConversation);
+
+      await expect(sessions.submit(binding, fixtureInput)).rejects.toMatchObject({
+        code: "model-unavailable",
+      });
+      expect(watches.starts()).toBe(0);
+      expect(watches.active()).toEqual([]);
+    } finally {
+      await sessions.interruptAndClose();
+      owner.release();
+    }
+  }),
+);
+
+live("does not let 64 refused submits block the next subscription", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const owner = acquireHostOwnership(home.input, V1_OFFER);
+    const sessions = makeNativeSessions(owner, await offlineRuntime([]));
+    try {
+      const { binding } = await sessions.create(fixtureStorageId);
+      const seedId = await sessions.withSession(binding, ({ conversation, context }) =>
+        conversation.commit(
+          async (tx) =>
+            (
+              await tx.appendEntry(conversation.id, {
+                kind: "pi.user",
+                model: [{ role: "user", content: "Fork seed.", timestamp: 0 }],
+              })
+            ).id,
+          context,
+        ),
+      );
+      const forks: Array<{ storageId: string; conversationId: number }> = [];
+      for (let index = 0; index < 64; index++) {
+        const forkId = await sessions.withSession(
+          binding,
+          async ({ conversation, context }) =>
+            (await conversation.fork(seedId, { ownership: { kind: "ownerless" } }, context)).id,
+        );
+        const forkBinding = { ...binding, conversationId: forkId };
+        await sessions.open(forkBinding);
+        forks.push(forkBinding);
+      }
+      await expect(sessions.submit(binding, fixtureInput)).rejects.toMatchObject({
+        code: "model-unavailable",
+      });
+      for (const fork of forks.slice(0, 63)) {
+        await expect(sessions.submit(fork, fixtureInput)).rejects.toMatchObject({
+          code: "model-unavailable",
+        });
+      }
+      const subscription = await sessions.observe(forks[63]!);
+      await subscription.release();
+    } finally {
+      await sessions.interruptAndClose();
+      owner.release();
+    }
+  }),
+);
+
+live("leaves no watcher after an unsubscribed submit or compact settles", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const baseRuntime = await offlineRuntime(["First answer.", "Compacted summary."]);
+    const runtime = {
+      ...baseRuntime,
+      options: {
+        ...baseRuntime.options,
+        settings: {
+          compaction: { enabled: false, keepRecentTokens: 1 },
+          retry: { enabled: false },
+        },
+      },
+    };
+    const owner = acquireHostOwnership(home.input, V1_OFFER);
+    const sessions = makeNativeSessions(owner, runtime);
+    try {
+      const { binding } = await sessions.create(fixtureStorageId);
+      await sessions.configure(binding, runtime.model);
+      const rootConversation = await sessions.withSession(
+        binding,
+        ({ conversation }) => conversation,
+      );
+      using watches = trackConversationWatches(rootConversation);
+
+      const receipt = await sessions.submit(binding, fixtureInput);
+      await sessions.withSession(binding, (session) => waitForAnswer(session, receipt.id));
+      expect.soft(watches.active()).toEqual([]);
+
+      await sessions.release(binding);
+      await sessions.open(binding);
+      const startsBeforeCompact = watches.starts();
+      await sessions.compact(binding);
+      await sessions.withSession(binding, ({ conversation, context }) =>
+        conversation.waitForIdle(context),
+      );
+      expect.soft(watches.starts()).toBe(startsBeforeCompact);
+      expect(watches.active()).toEqual([]);
+    } finally {
+      await sessions.interruptAndClose();
+      owner.release();
+    }
+  }),
+);
+
+live("does not mount feeds for unbound child conversations on resume", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const runtime = await offlineRuntime([]);
+    const owner = acquireHostOwnership(home.input, V1_OFFER);
+    const sessions = makeNativeSessions(owner, runtime);
+    let binding;
+    let childId;
+    try {
+      ({ binding } = await sessions.create(fixtureStorageId));
+      await sessions.configure(binding, runtime.model);
+      childId = await sessions.withSession(binding, async ({ conversation, harness, context }) => {
+        const rootTask = await conversation.commit(
+          (tx) =>
+            tx.createTask(
+              CompactionTask,
+              { reason: "manual" },
+              { ownership: { kind: "conversation" } },
+            ),
+          context,
+        );
+        const child = await harness.createConversation(
+          { ownership: { kind: "task", taskId: rootTask } },
+          context,
+        );
+        await child.commit(
+          (tx) =>
+            tx.createTask(
+              CompactionTask,
+              { reason: "manual" },
+              { ownership: { kind: "conversation" } },
+            ),
+          context,
+        );
+        return child.id;
+      });
+      await sessions.open({ ...binding, conversationId: childId });
+      await sessions.configure({ ...binding, conversationId: childId }, runtime.model);
+    } finally {
+      await sessions.interruptAndClose();
+      owner.release();
+    }
+
+    const reopenedOwner = acquireHostOwnership(home.input, V1_OFFER);
+    const reopenedSessions = makeNativeSessions(reopenedOwner, runtime);
+    try {
+      await reopenedSessions.open(binding);
+      const rootConversation = await reopenedSessions.withSession(
+        binding,
+        ({ conversation }) => conversation,
+      );
+      using watches = trackConversationWatches(rootConversation);
+
+      expect(await reopenedSessions.resume(binding)).toBe(true);
+      await reopenedSessions.withSession(binding, ({ harness, context }) =>
+        harness.waitForIdle(context),
+      );
+      expect(watches.starts()).toBe(0);
+      expect(watches.active()).toEqual([]);
+
+      const subscription = await reopenedSessions.observe(binding);
+      expect(watches.active()).toEqual([binding.conversationId]);
+      await subscription.release();
+      expect(watches.active()).toEqual([]);
+      expect(watches.active()).not.toContain(childId);
+    } finally {
+      await reopenedSessions.interruptAndClose();
+      reopenedOwner.release();
+    }
+  }),
+);
+
 live("keeps a steer accepted at the answer boundary in the original delivery chain", () =>
   Effect.promise(async () => {
     using home = nativeHome();
@@ -401,12 +623,15 @@ live("admits one manual compaction across retries and matches the pinned idle no
     const sessions = makeNativeSessions(owner, runtime);
     try {
       const { binding } = await sessions.create(fixtureStorageId);
+      const conversation = await sessions.withSession(binding, (session) => session.conversation);
+      using watches = trackConversationWatches(conversation);
       const maintenance = { identity: fixtureInput.identity, model: runtime.model };
       const first = await sessions.admitCompaction(binding, maintenance);
       const native = await sessions.withSession(binding, ({ harness, context }) =>
         harness.waitForTask(first.taskId as TaskId, context),
       );
       expect(native.state.outcome).toEqual({ status: "completed", result: {} });
+      expect(watches.starts()).toBe(0);
       await sessions.release(binding);
       await sessions.open(binding);
       expect(await sessions.admitCompaction(binding, maintenance)).toEqual(first);

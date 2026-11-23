@@ -13,7 +13,7 @@ import {
   offlineRuntime,
 } from "../testkit/nativeFixture.ts";
 import { recordNativeState } from "../testkit/recordNativeState.ts";
-import { pageHistory } from "./history.ts";
+import { historyEntry, pageHistory } from "./history.ts";
 import { serveHost } from "./main.ts";
 import { makeNativeFeed } from "./nativeState.ts";
 import { acquireHostOwnership } from "./ownership.ts";
@@ -413,4 +413,370 @@ live("carries committed tool arguments and nested results when live slots are fo
       }),
     );
   }),
+);
+
+live(
+  "delivers every committed entry once and in order whether subscribed before or after submit, compact, and resume",
+  () =>
+    Effect.promise(async () => {
+      type Sessions = ReturnType<typeof makeNativeSessions>;
+      type Binding = { storageId: string; conversationId: number };
+
+      async function historyIds(
+        sessions: Sessions,
+        binding: Binding,
+        after: number,
+        through: number,
+      ) {
+        const ids: number[] = [];
+        let cursor = after;
+        for (;;) {
+          const page = await sessions.withSession(binding, (session) =>
+            pageHistory(session, { order: "ascending", after: cursor, through }),
+          );
+          for (const row of page.rows) ids.push(row.entry.id);
+          if (page.next === undefined) return ids;
+          cursor = page.next;
+        }
+      }
+
+      async function committedIds(sessions: Sessions, binding: Binding) {
+        const rows = await sessions.withSession(binding, ({ conversation, context }) =>
+          conversation.entries({ order: "ascending" }, 64, undefined, context),
+        );
+        return rows.items.flatMap((entry) => (historyEntry(entry) === undefined ? [] : [entry.id]));
+      }
+
+      async function readUntil(
+        feed: Awaited<ReturnType<Sessions["observe"]>>["feed"],
+        startCursor: { epoch: string; sequence: number },
+        done: (frame: NonNullable<Awaited<ReturnType<typeof feed.read>>>) => boolean,
+      ) {
+        const { signal } = new AbortController();
+        const entryIds: number[] = [];
+        let cursor = startCursor;
+        for (;;) {
+          const frame = await feed.read(cursor, signal);
+          if (!frame) throw new Error("Expected live feed frame");
+          cursor = frame.cursor;
+          if (frame.body.type === "entries") {
+            for (const entry of frame.body.entries) entryIds.push(entry.id);
+          }
+          if (done(frame)) return { cursor, entryIds };
+        }
+      }
+
+      // Case 1: subscriber arrives after submit, after compact, and after resume.
+      {
+        using home = nativeHome();
+        const turn2Entered = Promise.withResolvers<void>();
+        const turn2Finish = Promise.withResolvers<string>();
+        const compactEntered = Promise.withResolvers<void>();
+        const compactFinish = Promise.withResolvers<string>();
+        const baseRuntime = await offlineRuntime([
+          "First answer.",
+          () => {
+            turn2Entered.resolve();
+            return turn2Finish.promise;
+          },
+          () => {
+            compactEntered.resolve();
+            return compactFinish.promise;
+          },
+          "Post-compact answer.",
+        ]);
+        const runtime = {
+          ...baseRuntime,
+          options: {
+            ...baseRuntime.options,
+            settings: {
+              compaction: { enabled: false, keepRecentTokens: 1 },
+              retry: { enabled: false },
+            },
+          },
+        };
+        const owner = acquireHostOwnership(home.input, V1_OFFER);
+        const sessions = makeNativeSessions(owner, runtime);
+        let binding: Binding;
+        try {
+          ({ binding } = await sessions.create(fixtureStorageId));
+          await sessions.configure(binding, runtime.model);
+
+          await sessions.submit(binding, fixtureInput);
+          await sessions.withSession(binding, ({ conversation, context }) =>
+            conversation.waitForIdle(context),
+          );
+
+          await sessions.submit(binding, {
+            ...fixtureInput,
+            identity: { ...fixtureInput.identity, deliveryId: "delivery-2", runId: "run-2" },
+            text: "Second prompt.",
+          });
+          await turn2Entered.promise;
+
+          const afterSubmit = await sessions.observe(binding);
+          const submitSnap = afterSubmit.feed.subscribe();
+          if (submitSnap.status !== "snapshot") throw new Error("Expected snapshot after submit");
+          const caughtUpSubmit = await historyIds(sessions, binding, 0, submitSnap.committedEntry);
+          turn2Finish.resolve("Second answer.");
+          const liveSubmit = await readUntil(
+            afterSubmit.feed,
+            submitSnap.cursor,
+            (frame) =>
+              frame.body.type === "commit" &&
+              frame.body.receipts.some(
+                (receipt) => receipt.deliveryId === "delivery-2" && receipt.status === "done",
+              ),
+          );
+          await afterSubmit.release();
+          expect([...caughtUpSubmit, ...liveSubmit.entryIds]).toEqual(
+            await committedIds(sessions, binding),
+          );
+
+          const compactionTaskId = await sessions.compact(binding);
+          await compactEntered.promise;
+          const afterCompact = await sessions.observe(binding);
+          const compactSnap = afterCompact.feed.subscribe();
+          if (compactSnap.status !== "snapshot") throw new Error("Expected snapshot after compact");
+          const caughtUpCompact = await historyIds(
+            sessions,
+            binding,
+            0,
+            compactSnap.committedEntry,
+          );
+          compactFinish.resolve("Compaction summary 1.");
+          const liveCompact = await readUntil(
+            afterCompact.feed,
+            compactSnap.cursor,
+            (frame) =>
+              frame.body.type === "commit" &&
+              frame.body.tasks.some((task) => task.id === compactionTaskId),
+          );
+          await afterCompact.release();
+          expect(liveCompact.entryIds.length).toBeGreaterThan(0);
+          expect([...caughtUpCompact, ...liveCompact.entryIds]).toEqual(
+            await committedIds(sessions, binding),
+          );
+
+          // Add another turn and park a compaction task so reopen starts paused.
+          await sessions.submit(binding, {
+            ...fixtureInput,
+            identity: { ...fixtureInput.identity, deliveryId: "delivery-3", runId: "run-3" },
+            text: "Third prompt.",
+          });
+          await sessions.withSession(binding, ({ conversation, context }) =>
+            conversation.waitForIdle(context),
+          );
+          await sessions.release(binding);
+          await sessions.open(binding);
+          await sessions.withSession(binding, ({ conversation, context }) =>
+            conversation.commit(
+              (tx) =>
+                tx.createTask(
+                  CompactionTask,
+                  { reason: "manual" },
+                  { ownership: { kind: "conversation" } },
+                ),
+              context,
+            ),
+          );
+        } finally {
+          turn2Finish.resolve("released");
+          compactFinish.resolve("released");
+          await sessions.interruptAndClose();
+          owner.release();
+        }
+
+        const resumeEntered = Promise.withResolvers<void>();
+        const resumeFinish = Promise.withResolvers<string>();
+        const baseResumeRuntime = await offlineRuntime([
+          () => {
+            resumeEntered.resolve();
+            return resumeFinish.promise;
+          },
+        ]);
+        const resumeRuntime = {
+          ...baseResumeRuntime,
+          options: {
+            ...baseResumeRuntime.options,
+            settings: {
+              compaction: { enabled: false, keepRecentTokens: 1 },
+              retry: { enabled: false },
+            },
+          },
+        };
+        const resumeOwner = acquireHostOwnership(home.input, V1_OFFER);
+        const resumeSessions = makeNativeSessions(resumeOwner, resumeRuntime);
+        try {
+          await resumeSessions.open(binding);
+          expect(await resumeSessions.resume(binding)).toBe(true);
+          await resumeEntered.promise;
+          const afterResume = await resumeSessions.observe(binding);
+          const resumeSnap = afterResume.feed.subscribe();
+          if (resumeSnap.status !== "snapshot") throw new Error("Expected snapshot after resume");
+          const caughtUpResume = await historyIds(
+            resumeSessions,
+            binding,
+            0,
+            resumeSnap.committedEntry,
+          );
+          resumeFinish.resolve("Resumed compaction summary.");
+          const liveResume = await readUntil(
+            afterResume.feed,
+            resumeSnap.cursor,
+            (frame) =>
+              frame.body.type === "commit" &&
+              frame.body.tasks.some((task) => task.kind === CompactionTask.definition.name),
+          );
+          await afterResume.release();
+          expect(liveResume.entryIds.length).toBeGreaterThan(0);
+          expect([...caughtUpResume, ...liveResume.entryIds]).toEqual(
+            await committedIds(resumeSessions, binding),
+          );
+        } finally {
+          resumeFinish.resolve("released");
+          await resumeSessions.interruptAndClose();
+          resumeOwner.release();
+        }
+      }
+
+      // Case 2: subscriber is present before submit, compact, and resume and misses nothing.
+      {
+        using home = nativeHome();
+        const baseRuntime = await offlineRuntime([
+          "Answer one.",
+          "Answer two.",
+          "Summary one.",
+          "Answer three.",
+        ]);
+        const runtime = {
+          ...baseRuntime,
+          options: {
+            ...baseRuntime.options,
+            settings: {
+              compaction: { enabled: false, keepRecentTokens: 1 },
+              retry: { enabled: false },
+            },
+          },
+        };
+        const owner = acquireHostOwnership(home.input, V1_OFFER);
+        const sessions = makeNativeSessions(owner, runtime);
+        let binding: Binding;
+        let seenBeforeClose: number[] = [];
+        try {
+          ({ binding } = await sessions.create(fixtureStorageId));
+          await sessions.configure(binding, runtime.model);
+          const sub = await sessions.observe(binding);
+          const snap = sub.feed.subscribe();
+          if (snap.status !== "snapshot") throw new Error("Expected initial snapshot");
+
+          await sessions.submit(binding, fixtureInput);
+          const r1 = await readUntil(
+            sub.feed,
+            snap.cursor,
+            (frame) =>
+              frame.body.type === "commit" &&
+              frame.body.receipts.some(
+                (receipt) => receipt.deliveryId === "delivery-1" && receipt.status === "done",
+              ),
+          );
+
+          await sessions.submit(binding, {
+            ...fixtureInput,
+            identity: { ...fixtureInput.identity, deliveryId: "delivery-2", runId: "run-2" },
+            text: "Second prompt.",
+          });
+          const r2 = await readUntil(
+            sub.feed,
+            r1.cursor,
+            (frame) =>
+              frame.body.type === "commit" &&
+              frame.body.receipts.some(
+                (receipt) => receipt.deliveryId === "delivery-2" && receipt.status === "done",
+              ),
+          );
+
+          const compactTaskId = await sessions.compact(binding);
+          const r3 = await readUntil(
+            sub.feed,
+            r2.cursor,
+            (frame) =>
+              frame.body.type === "commit" &&
+              frame.body.tasks.some((task) => task.id === compactTaskId),
+          );
+
+          await sessions.submit(binding, {
+            ...fixtureInput,
+            identity: { ...fixtureInput.identity, deliveryId: "delivery-3", runId: "run-3" },
+            text: "Third prompt.",
+          });
+          const r4 = await readUntil(
+            sub.feed,
+            r3.cursor,
+            (frame) =>
+              frame.body.type === "commit" &&
+              frame.body.receipts.some(
+                (receipt) => receipt.deliveryId === "delivery-3" && receipt.status === "done",
+              ),
+          );
+
+          await sub.release();
+          seenBeforeClose = [...r1.entryIds, ...r2.entryIds, ...r3.entryIds, ...r4.entryIds];
+          expect(seenBeforeClose).toEqual(await committedIds(sessions, binding));
+
+          await sessions.release(binding);
+          await sessions.open(binding);
+          await sessions.withSession(binding, ({ conversation, context }) =>
+            conversation.commit(
+              (tx) =>
+                tx.createTask(
+                  CompactionTask,
+                  { reason: "manual" },
+                  { ownership: { kind: "conversation" } },
+                ),
+              context,
+            ),
+          );
+        } finally {
+          await sessions.interruptAndClose();
+          owner.release();
+        }
+
+        const baseResumeRuntime = await offlineRuntime(["Resumed summary."]);
+        const resumeRuntime = {
+          ...baseResumeRuntime,
+          options: {
+            ...baseResumeRuntime.options,
+            settings: {
+              compaction: { enabled: false, keepRecentTokens: 1 },
+              retry: { enabled: false },
+            },
+          },
+        };
+        const resumeOwner = acquireHostOwnership(home.input, V1_OFFER);
+        const resumeSessions = makeNativeSessions(resumeOwner, resumeRuntime);
+        try {
+          await resumeSessions.open(binding);
+          const sub = await resumeSessions.observe(binding);
+          const snap = sub.feed.subscribe();
+          if (snap.status !== "snapshot") throw new Error("Expected snapshot before resume");
+          expect(await resumeSessions.resume(binding)).toBe(true);
+          const r5 = await readUntil(
+            sub.feed,
+            snap.cursor,
+            (frame) =>
+              frame.body.type === "commit" &&
+              frame.body.tasks.some((task) => task.kind === CompactionTask.definition.name),
+          );
+          await sub.release();
+          expect(r5.entryIds.length).toBeGreaterThan(0);
+          expect([...seenBeforeClose, ...r5.entryIds]).toEqual(
+            await committedIds(resumeSessions, binding),
+          );
+        } finally {
+          await resumeSessions.interruptAndClose();
+          resumeOwner.release();
+        }
+      }
+    }),
 );

@@ -489,10 +489,8 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     ) =>
       use(
         binding,
-        async (session, storage) => {
-          const { conversation, instanceId } = session;
+        async ({ conversation, instanceId }, storage) => {
           const allowNewWork = admission === "open";
-          if (allowNewWork) await observe(session, storage);
           await conversation.commit(async (tx) => {
             const current = await tx.doc(AgentDoc, conversation.id);
             const model = input.model ?? current.model;
@@ -571,9 +569,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     ) =>
       use(
         binding,
-        async (session, storage) => {
-          const { conversation, harness } = session;
-          if (admission === "open") await observe(session, storage);
+        async ({ conversation, harness }, storage) => {
           const { admitted, taskId, afterEntry } = await conversation.commit(async (tx) => {
             const result = await admitNativeCompaction(tx, conversation, input, () => {
               guard();
@@ -592,14 +588,12 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     compact: (binding: PiDurableBinding, instructions?: string, guard: Guard = unguarded) =>
       use(
         binding,
-        async (session, storage) => {
-          const { conversation, harness } = session;
+        async ({ conversation, harness }, storage) => {
           assertReady(storage);
           const live = await harness.snapshot(LiveDoc, conversation.id, context);
           if (live?.run || live?.compactions?.length) throw new HostError({ code: "session-busy" });
           const model = (await harness.snapshot(AgentDoc, conversation.id, context))?.model;
           if (!acceptsModel(model)) throw new HostError({ code: "model-unavailable" });
-          await observe(session, storage);
           guard();
           return conversation.compact(instructions, context);
         },
@@ -630,14 +624,6 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
               const model = (await harness.snapshot(AgentDoc, id, context))?.model;
               if (!acceptsModel(model)) throw new HostError({ code: "model-unavailable" });
             }
-            await observe(
-              {
-                ...session,
-                conversation,
-                binding: { storageId: binding.storageId, conversationId: id },
-              },
-              storage,
-            );
           }
           guard();
           harness.resume();
