@@ -365,10 +365,14 @@ it("serializes two staging processes and reuses the immutable published director
   ]);
 });
 
-it("waits for a second process to release the stage lease before publishing a new pin", async () => {
+it("waits for a second process to release the stage lease before sweeping and publishing", async () => {
   await using base = await home();
   const first = await resource(base.dir);
   const previous = await stagePiDurableRuntime(base.dir, first, target);
+  const versions = NodePath.join(base.dir, "runtime/pi-durable/versions");
+  const abandoned = ".incoming-crashed";
+  await NodeFSP.mkdir(NodePath.join(versions, abandoned), { mode: 0o700 });
+  await NodeFSP.writeFile(NodePath.join(versions, abandoned, "partial"), "partial");
   const replacement = await resource(base.dir, "next-product");
   replacement.manifest.sourceCommit = "b".repeat(40);
   const next = await replacement.publish();
@@ -398,12 +402,17 @@ it("waits for a second process to release the stage lease before publishing a ne
     ),
   ]);
   expect(waiting).toBe(true);
-  const versions = NodePath.join(base.dir, "runtime/pi-durable/versions");
-  expect(await NodeFSP.readdir(versions)).toEqual([previous.runtime.pin.digest]);
+  expect((await NodeFSP.readdir(versions)).sort()).toEqual([
+    abandoned,
+    previous.runtime.pin.digest,
+  ]);
   owner.start();
   await owner.exit;
   const staged = await staging;
   expect(staged.runtime.pin.digest).toBe(next.expectedDigest);
+  expect((await NodeFSP.readdir(versions)).sort()).toEqual(
+    [previous.runtime.pin.digest, next.expectedDigest].sort(),
+  );
 });
 
 it("reuses a pin when concurrent requests for it run in one process", async () => {

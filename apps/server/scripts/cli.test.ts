@@ -10,61 +10,10 @@ import * as Stream from "effect/Stream";
 import { Command } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
-import {
-  encodeRuntimeManifest,
-  IMAGE_WORKER_FILE,
-  LINUX_LIBATOMIC_FILE,
-  PHOTON_WASM_FILE,
-  sha256,
-} from "../../../packages/provider-pi-durable/runtime/format.ts";
-import pin from "../../../packages/provider-pi-durable/runtime/pin.json" with { type: "json" };
+import { makeRuntimeFixture } from "../../../scripts/pi-durable/test-runtime.ts";
 import { cli } from "./cli.ts";
 
 const runCli = Command.runWith(cli, { version: "0.0.0" });
-
-const linuxRuntime = Effect.fn("test.linuxRuntime")(function* (root: string) {
-  const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const elf = Buffer.alloc(20);
-  elf.writeUInt32BE(0x7f454c46, 0);
-  elf[4] = 2;
-  elf[5] = 1;
-  elf.writeUInt16LE(3, 16);
-  elf.writeUInt16LE(62, 18);
-  const files = [];
-  for (const [file, bytes] of Object.entries({
-    "bin/node": elf,
-    "host.mjs": Buffer.from("export {};\n"),
-    [IMAGE_WORKER_FILE]: Buffer.from("worker"),
-    [PHOTON_WASM_FILE]: Buffer.from("wasm"),
-    [LINUX_LIBATOMIC_FILE]: elf,
-    [`${LINUX_LIBATOMIC_FILE}.LICENSE`]: Buffer.from("libatomic notice"),
-    "licenses/Node.LICENSE": Buffer.from("Node notice"),
-  })) {
-    const destination = path.join(root, file);
-    const executable = file === "bin/node";
-    yield* fs.makeDirectory(path.dirname(destination), { recursive: true, mode: 0o755 });
-    yield* fs.writeFile(destination, bytes, { mode: executable ? 0o755 : 0o644 });
-    files.push({ path: file, bytes: bytes.length, sha256: sha256(bytes), executable });
-  }
-  const manifest = encodeRuntimeManifest({
-    version: 1,
-    target: "linux-x64",
-    sourceCommit: "a".repeat(40),
-    nodeVersion: pin.node,
-    nodeInputSha256: sha256(elf),
-    protocol: pin.protocol,
-    libraries: Object.entries(pin.libraries).map(([name, version]) => ({
-      name,
-      version,
-      snapshot: `${name}@${version}`,
-      integrity: "fixture",
-    })),
-    files,
-  });
-  yield* fs.writeFile(path.join(root, "manifest.json"), manifest, { mode: 0o644 });
-  return sha256(manifest);
-});
 
 it.layer(NodeServices.layer)("server package build", (it) => {
   it.effect.each([
@@ -88,7 +37,8 @@ it.layer(NodeServices.layer)("server package build", (it) => {
         const path = yield* Path.Path;
         const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-build-target-" });
         const resource = noRuntime ? undefined : path.join(root, "input");
-        const digest = resource === undefined ? "" : yield* linuxRuntime(resource);
+        const digest =
+          resource === undefined ? "" : yield* makeRuntimeFixture(resource, "linux-x64");
         const dist = path.join(root, "apps/server/dist");
         const bundle = path.join(dist, "bin.mjs");
         yield* fs.makeDirectory(dist, { recursive: true });

@@ -86,6 +86,7 @@ async function versionsDir(baseDir: string, create: boolean) {
 const stagingInProcess = new Map<string, Promise<void>>();
 const STAGE_LOCK_WAIT_MS = 30_000;
 const STAGE_LOCK_RETRY_MS = 50;
+const INCOMING_PREFIX = ".incoming-";
 
 async function withStageLock<A>(versions: string, stage: () => Promise<A>) {
   const previous = stagingInProcess.get(versions);
@@ -209,7 +210,12 @@ async function stageRuntime(
 
   return withStageLock(versions, async () => {
     if (await exists(destination)) return await verifyStage(destination, source.digest, supported);
-    const incoming = await NodeFSP.mkdtemp(NodePath.join(versions, ".incoming-"));
+    for (const entry of await NodeFSP.readdir(versions, { withFileTypes: true })) {
+      if (entry.isDirectory() && entry.name.startsWith(INCOMING_PREFIX)) {
+        await NodeFSP.rm(NodePath.join(versions, entry.name), { recursive: true, force: true });
+      }
+    }
+    const incoming = await NodeFSP.mkdtemp(NodePath.join(versions, INCOMING_PREFIX));
     try {
       await NodeFSP.chmod(incoming, 0o700);
       const directories = new Set([incoming]);

@@ -28,6 +28,7 @@ import {
   stagePreparedLinuxLibatomic,
 } from "./build-cli-archive.ts";
 import { smokeCliArchive } from "./smoke-cli-archive.ts";
+import { makeRuntimeFixture } from "./pi-durable/test-runtime.ts";
 
 const wsVersion = "0.1.12-nightly.20261121.ws-900011.1";
 
@@ -342,6 +343,47 @@ it.layer(NodeServices.layer)("build-cli-archive notarization", (it) => {
     }).pipe(Effect.scoped),
   );
 });
+
+it.layer(Layer.merge(NodeServices.layer, Digest.layerWebCrypto))(
+  "CLI archive runtime signatures",
+  (it) => {
+    it.effect.each(["linux", "darwin"] as const)(
+      "checks Darwin companion signatures on the Mac host (%s)",
+      (hostPlatform) =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-signatures-" });
+          const resource = path.join(root, "input");
+          const digest = yield* makeRuntimeFixture(resource, "darwin-arm64");
+          const dist = path.join(root, "apps/server/dist-exe");
+          yield* fs.makeDirectory(dist, { recursive: true });
+          yield* fs.writeFileString(path.join(dist, "t3-darwin-arm64"), digest);
+          const build = buildCliArchive({
+            platform: "mac",
+            arch: "arm64",
+            version: wsVersion,
+            outputDir: root,
+            resourceMonitorDir: Option.none(),
+            notarySubmissionFile: Option.none(),
+          }).pipe(
+            Effect.provideService(Path.Path, { ...path, fromFileUrl: () => Effect.succeed(root) }),
+            Effect.provideService(HostProcess.Platform, hostPlatform),
+          );
+          const stub = stubSpawner(() => ({ exitCode: 1 }));
+          const error = yield* Effect.flip(
+            withStubs(build, stub, { T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR: resource }),
+          );
+          if (hostPlatform === "darwin") {
+            assert.propertyVal(error, "_tag", "PiDurableCodeSignatureError");
+            assert.propertyVal(error, "step", "team-and-runtime");
+          } else {
+            assert.propertyVal(error, "_tag", "CliArchiveInputMissingError");
+          }
+        }),
+    );
+  },
+);
 
 /** The ELF header fields the bundle check reads: 64-bit, little-endian, shared object, machine. */
 const elfSharedObject = (machine: number) => {

@@ -28,11 +28,15 @@ import {
   MANIFEST_FILE,
   RESOURCE_DIRECTORY,
   LINUX_LIBATOMIC_FILE,
-  nativeKind,
   runtimeTarget,
   sha256,
   verifyRuntimeTree,
 } from "../../../../../packages/provider-pi-durable/runtime/format.ts";
+import {
+  isPiDurableRuntimeUnavailable,
+  PiDurableRuntimeUnavailable,
+} from "../../../../../packages/provider-pi-durable/runtime/unavailable.ts";
+import { verifyMacPiDurableRuntimeSignatures } from "../../../../../scripts/pi-durable/macos-sign.ts";
 import { prunePinnedRuntimes } from "../../cloud/pinnedRuntime.ts";
 import { ProcessRunner } from "../../processRunner.ts";
 import {
@@ -278,31 +282,43 @@ async function turn(
   }
 }
 
-async function pruneOldServer(baseDir: string, stagedExecutable: string) {
-  const removed = await Effect.runPromise(
-    TestClock.setTime(86_400_000).pipe(
-      Effect.andThen(prunePinnedRuntimes({ baseDir, keep: ["1.0.1"] })),
-      Effect.provideService(HostProcess.Platform, "darwin"),
-      Effect.provideService(HostProcess.HomeDirectory, baseDir),
-      Effect.provideService(HostProcess.Environment, { PATH: "" }),
-      Effect.provideService(ProcessRunner, {
-        run: () =>
-          Effect.succeed({
-            stdout: `p1\nftxt\nn${stagedExecutable}\n`,
-            stderr: "",
-            code: ChildProcessSpawner.ExitCode(0),
-            timedOut: false,
-            stdoutTruncated: false,
-            stderrTruncated: false,
-            stdoutInvalidUtf8: false,
-            stderrInvalidUtf8: false,
-          }),
-      }),
-      Effect.provide([NodeServices.layer, TestClock.layer()]),
-    ),
+export const pruneOldServer = Effect.fn("piDurableSmoke.pruneOldServer")(function* (
+  baseDir: string,
+  stagedExecutable: string,
+) {
+  yield* TestClock.setTime(86_400_000);
+  return yield* prunePinnedRuntimes({ baseDir, keep: ["1.0.1"] }).pipe(
+    Effect.provideService(HostProcess.HomeDirectory, baseDir),
+    Effect.provideService(HostProcess.Environment, { PATH: "" }),
+    Effect.provideService(ProcessRunner, {
+      run: () =>
+        Effect.succeed({
+          stdout: `p1\nftxt\nn${stagedExecutable}\n`,
+          stderr: "",
+          code: ChildProcessSpawner.ExitCode(0),
+          timedOut: false,
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          stdoutInvalidUtf8: false,
+          stderrInvalidUtf8: false,
+        }),
+    }),
   );
-  NodeAssert.deepEqual(removed, ["1.0.0"]);
-}
+}, Effect.provide(TestClock.layer()));
+
+export const verifyStagedMacSignatures = Effect.fn("piDurableSmoke.verifyStagedMacSignatures")(
+  function* (directory: string, expectedDigest: string) {
+    const { manifest } = yield* Effect.tryPromise({
+      try: () =>
+        verifyRuntimeTree(directory, { target: "darwin-arm64", expectedDigest, staged: true }),
+      catch: (cause) =>
+        isPiDurableRuntimeUnavailable(cause)
+          ? cause
+          : new PiDurableRuntimeUnavailable({ reason: "corrupt-stage" }),
+    });
+    yield* verifyMacPiDurableRuntimeSignatures(directory, manifest);
+  },
+);
 
 async function smoke(input: { directory: string; expectedDigest: string; verifyMac: boolean }) {
   const target = runtimeTarget(
@@ -314,7 +330,7 @@ async function smoke(input: { directory: string; expectedDigest: string; verifyM
   try {
     const oldServer = NodePath.join(baseDir, "runtime/versions/1.0.0");
     const oldResource = NodePath.join(oldServer, RESOURCE_DIRECTORY);
-    await NodeFSP.mkdir(oldServer, { recursive: true });
+    await NodeFSP.mkdir(oldServer, { recursive: true, mode: 0o755 });
     await NodeFSP.cp(input.directory, oldResource, { recursive: true });
     const sentinel = NodePath.join(oldServer, ".install-complete");
     await NodeFSP.writeFile(sentinel, "1.0.0\n");
@@ -348,18 +364,11 @@ async function smoke(input: { directory: string; expectedDigest: string; verifyM
     }
     if (input.verifyMac) {
       NodeAssert.equal(target, "darwin-arm64");
-      const { manifest } = await verifyRuntimeTree(stagedDirectory, {
-        target,
-        expectedDigest: input.expectedDigest,
-        staged: true,
-      });
-      for (const file of manifest.files.filter((file) => nativeKind(file.path) !== undefined)) {
-        await execFile("/usr/bin/codesign", [
-          "--verify",
-          "--strict",
-          NodePath.join(stagedDirectory, file.path),
-        ]);
-      }
+      await Effect.runPromise(
+        verifyStagedMacSignatures(stagedDirectory, input.expectedDigest).pipe(
+          Effect.provide(NodeServices.layer),
+        ),
+      );
     }
 
     await using provider = await fakeProvider();
@@ -386,7 +395,7 @@ async function smoke(input: { directory: string; expectedDigest: string; verifyM
       );
 
       const replacement = NodePath.join(baseDir, "runtime/versions/1.0.1", RESOURCE_DIRECTORY);
-      await NodeFSP.mkdir(NodePath.dirname(replacement), { recursive: true });
+      await NodeFSP.mkdir(NodePath.dirname(replacement), { recursive: true, mode: 0o755 });
       await NodeFSP.cp(oldResource, replacement, { recursive: true });
       const newManifestFile = NodePath.join(replacement, MANIFEST_FILE);
       const manifest = JSON.parse(await NodeFSP.readFile(newManifestFile, "utf8"));
@@ -403,7 +412,10 @@ async function smoke(input: { directory: string; expectedDigest: string; verifyM
         target,
       );
       NodeAssert.notEqual(newer.runtime.pin.digest, staged.runtime.pin.digest);
-      await pruneOldServer(baseDir, staged.executable);
+      const removed = await Effect.runPromise(
+        pruneOldServer(baseDir, staged.executable).pipe(Effect.provide(NodeServices.layer)),
+      );
+      NodeAssert.deepEqual(removed, ["1.0.0"]);
       await NodeAssert.rejects(NodeFSP.lstat(oldServer), { code: "ENOENT" });
       await NodeFSP.rm(NodePath.dirname(replacement), { recursive: true });
       const running = await supervisor.status();
@@ -459,18 +471,23 @@ async function smoke(input: { directory: string; expectedDigest: string; verifyM
   }
 }
 
-const { values } = NodeUtil.parseArgs({
-  options: {
-    "runtime-dir": { type: "string" },
-    sha256: { type: "string" },
-    "verify-mac-signature": { type: "boolean" },
-  },
-});
-const directory = values["runtime-dir"];
-const expectedDigest = values.sha256;
-NodeAssert.ok(directory && expectedDigest, "Supply --runtime-dir and the product build's --sha256");
-await smoke({
-  directory: NodePath.resolve(directory),
-  expectedDigest,
-  verifyMac: values["verify-mac-signature"] === true,
-});
+if (import.meta.main) {
+  const { values } = NodeUtil.parseArgs({
+    options: {
+      "runtime-dir": { type: "string" },
+      sha256: { type: "string" },
+      "verify-mac-signature": { type: "boolean" },
+    },
+  });
+  const directory = values["runtime-dir"];
+  const expectedDigest = values.sha256;
+  NodeAssert.ok(
+    directory && expectedDigest,
+    "Supply --runtime-dir and the product build's --sha256",
+  );
+  await smoke({
+    directory: NodePath.resolve(directory),
+    expectedDigest,
+    verifyMac: values["verify-mac-signature"] === true,
+  });
+}

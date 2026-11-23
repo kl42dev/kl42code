@@ -940,7 +940,7 @@ export const buildCliArchive = Effect.fn("buildCliArchive")(function* (input: {
   );
   if (piDurable !== undefined) {
     yield* assertCompiledPiDurablePin([builtExecutable], piDurable.digest);
-    if (piDurable.target === "darwin-arm64") {
+    if (piDurable.target === "darwin-arm64" && hostPlatform === "darwin") {
       yield* verifyMacPiDurableRuntimeSignatures(piDurable.directory, piDurable.manifest);
     }
   }
