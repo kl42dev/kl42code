@@ -120,12 +120,12 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
             assertAdmission();
             return {
               method: command.method,
-              ...(await sessions.create(command.body.storageId, guard)),
+              ...(await sessions.create(command.body.storageId, guard, command.body.execution)),
             };
           case "open":
             return {
               method: command.method,
-              ...(await sessions.open(command.body.binding, guard)),
+              ...(await sessions.open(command.body.binding, guard, command.body.execution)),
             };
           case "release":
             for (const [id, { binding }] of subscriptions) {
@@ -142,6 +142,9 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
             authorizeModel(command.body.modelRevision);
             await sessions.configure(command.body.binding, command.body.model, guard);
             return { method: command.method };
+          case "set-execution-policy":
+            await sessions.updatePolicy(command.body.binding, command.body.policy, guard);
+            return { method: command.method };
           case "submit":
             return {
               method: command.method,
@@ -151,6 +154,7 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
                 guard,
                 admission,
                 () => authorizeModel(command.body.modelRevision),
+                command.body.policy,
               ),
             };
           case "lookup-admission":
@@ -175,6 +179,7 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
                 command.body.binding,
                 command.body.instructions,
                 guard,
+                command.body.policy,
               ),
             };
           case "resume":

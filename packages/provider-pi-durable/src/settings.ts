@@ -6,6 +6,7 @@ import * as Schema from "effect/Schema";
 /** @public */
 export const PiDurableSettings = Schema.Struct({
   enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  fullAccessOptIn: Schema.optionalKey(Schema.Boolean),
   model: Schema.optionalKey(PiDurableModelConfig),
   credential: Schema.optionalKey(
     Schema.Union([

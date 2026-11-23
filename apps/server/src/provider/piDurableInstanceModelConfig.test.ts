@@ -7,6 +7,7 @@ import { SecretResolver } from "@t3tools/secret-provider-core/server/SecretResol
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 
 import { PiDurableSettings } from "@t3tools/provider-pi-durable/settings";
 import { resolvePiDurableInstanceModelConfig } from "./piDurableInstanceModelConfig.ts";
@@ -26,7 +27,7 @@ it.effect("resolves only the selected instance reference and rejects a revoked v
         { name: "SELECTED", value: selected, sensitive: true },
       ],
     } satisfies ProviderInstanceConfig;
-    const key = crypto.randomUUID();
+    const key = SecureRandom.uuidV4Unsafe();
     let current: string | undefined = key;
     let reads = 0;
     const resolver = SecretResolver.of({

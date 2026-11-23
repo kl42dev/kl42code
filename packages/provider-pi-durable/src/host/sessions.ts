@@ -20,6 +20,8 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import {
   PiDurableRuntime,
   type PiDurableBinding,
+  type PiDurableExecution,
+  type PiDurableExecutionPolicy,
   type PiDurableInput,
   type PiDurableWorkCounts,
 } from "@t3tools/contracts/piDurableHost";
@@ -32,8 +34,11 @@ import {
   resolveSessionPaths,
   writePrivateFile,
 } from "../paths.ts";
+import { allowsPiDurableExecution } from "../executionPolicy.ts";
 import { HostError, sameRuntimePin } from "../protocol/management.ts";
 import type { ManagedModelConfiguration } from "./models.ts";
+import type { CodingExecutionFactory } from "./codingTools.ts";
+import { pageHistory } from "./history.ts";
 import { admitNativeInput, lookupNativeAdmission, nativeThreadId } from "./nativeBinding.ts";
 import { makeNativeFeed, type NativeFeed } from "./nativeState.ts";
 import type { acquireHostOwnership } from "./ownership.ts";
@@ -57,6 +62,7 @@ export interface NativeRuntime {
   readonly context: Context;
   readonly options: HarnessOptions;
   readonly configuration?: ManagedModelConfiguration;
+  readonly execution?: CodingExecutionFactory;
 }
 
 export interface NativeSession {
@@ -82,6 +88,7 @@ interface Storage {
   readonly graphListeners: Set<(value: TaskGraph) => void>;
   readonly feeds: Map<number, ObservedFeed>;
   readonly bound: Set<number>;
+  readonly execution: ReturnType<CodingExecutionFactory> | undefined;
   requiresResume: boolean;
 }
 
@@ -204,6 +211,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     await closeFeeds(storage);
     await storage.graph.stop();
     await storage.harness.close(context);
+    await storage.execution?.close();
     slot.storage = undefined;
     slot.opening = undefined;
     notify();
@@ -221,11 +229,29 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     const db = await openNodeSqliteStorage(files.database);
     const { settings } = options;
     let harness: Harness | undefined;
+    const execution = runtime.execution?.(async (conversationId, query, toolContext) => {
+      const conversation = await harness?.conversation(conversationId, toolContext);
+      if (conversation === undefined || harness === undefined) {
+        throw new HostError({ code: "binding-missing" });
+      }
+      return pageHistory(
+        {
+          binding: { storageId, conversationId },
+          instanceId: owner.record.instanceId,
+          harness,
+          conversation,
+          context: toolContext,
+          findHead: (at) => db.findLatestHeadMarker(conversationId, at, toolContext),
+        },
+        query,
+      );
+    }, context);
     try {
       harness = await Harness.open(
         db,
         {
           ...options,
+          ...execution?.options,
           settings: () => ({
             ...(typeof settings === "function" ? settings() : settings),
             afterFailedRun: "withdraw",
@@ -249,6 +275,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
         graphListeners: new Set<(graph: TaskGraph) => void>(),
         feeds: new Map<number, ObservedFeed>(),
         bound: new Set<number>(),
+        execution,
         requiresResume: tasks.length > 0 || submissions.length > 0,
       };
       slot.storage = storage;
@@ -273,8 +300,16 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     }
   }
 
-  async function bind(binding: PiDurableBinding, create: boolean, guard: Guard) {
+  async function bind(
+    binding: PiDurableBinding,
+    create: boolean,
+    guard: Guard,
+    execution?: PiDurableExecution,
+  ) {
     if (closing) throw new HostError({ code: "stopping" });
+    if (runtime.execution !== undefined && !allowsPiDurableExecution(execution?.policy)) {
+      throw new HostError({ code: "unsupported-runtime-mode" });
+    }
     const { storageId, conversationId } = binding;
     const slot = slots.get(storageId) ?? { tail: Promise.resolve(), pending: 0 };
     slots.set(storageId, slot);
@@ -291,6 +326,20 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
           context,
         );
         if (conversation === undefined) throw new HostError({ code: "binding-missing" });
+        guard();
+        if (execution !== undefined) {
+          await storage.execution?.bind(
+            conversationId,
+            execution,
+            async () => {
+              const live = await storage.harness.snapshot(LiveDoc, conversation.id, context);
+              return (
+                !storage.requiresResume && live?.run === undefined && !live?.compactions?.length
+              );
+            },
+            guard,
+          );
+        }
         guard();
         storage.bound.add(conversationId);
         return { binding, nativeThreadId: nativeThreadId(binding) };
@@ -411,9 +460,24 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
       );
       return idle.every(Boolean);
     },
-    create: (storageId: string, guard: Guard = unguarded) =>
-      bind({ storageId, conversationId: ROOT_CONVERSATION_ID }, true, guard),
-    open: (binding: PiDurableBinding, guard: Guard = unguarded) => bind(binding, false, guard),
+    create: (storageId: string, guard: Guard = unguarded, execution?: PiDurableExecution) =>
+      bind({ storageId, conversationId: ROOT_CONVERSATION_ID }, true, guard, execution),
+    open: (binding: PiDurableBinding, guard: Guard = unguarded, execution?: PiDurableExecution) =>
+      bind(binding, false, guard, execution),
+    updatePolicy: (
+      binding: PiDurableBinding,
+      policy: PiDurableExecutionPolicy,
+      guard: Guard = unguarded,
+    ) =>
+      use(
+        binding,
+        (_session, storage) => {
+          if (storage.execution === undefined)
+            throw new HostError({ code: "unsupported-operation" });
+          return storage.execution.updatePolicy(binding.conversationId, policy);
+        },
+        guard,
+      ),
     observe: (binding: PiDurableBinding, guard: Guard = unguarded) =>
       use(
         binding,
@@ -494,6 +558,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
       guard: Guard = unguarded,
       admission: "open" | "existing-work-only" = "open",
       authorize: Guard = unguarded,
+      policy?: PiDurableExecutionPolicy,
     ) =>
       use(
         binding,
@@ -510,6 +575,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
                 guard();
                 if (!allowNewWork) throw new HostError({ code: "replacement-blocked" });
                 authorize();
+                storage.execution?.authorize(binding.conversationId, policy);
                 assertReady(storage);
                 if (!acceptsModel(model)) throw new HostError({ code: "model-unavailable" });
               }),
@@ -540,12 +606,18 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
         },
         guard,
       ),
-    compact: (binding: PiDurableBinding, instructions?: string, guard: Guard = unguarded) =>
+    compact: (
+      binding: PiDurableBinding,
+      instructions?: string,
+      guard: Guard = unguarded,
+      policy?: PiDurableExecutionPolicy,
+    ) =>
       use(
         binding,
         async (session, storage) => {
           const { conversation, harness } = session;
           assertReady(storage);
+          storage.execution?.authorize(binding.conversationId, policy);
           const live = await harness.snapshot(LiveDoc, conversation.id, context);
           if (live?.run || live?.compactions?.length) throw new HostError({ code: "session-busy" });
           const model = (await harness.snapshot(AgentDoc, conversation.id, context))?.model;

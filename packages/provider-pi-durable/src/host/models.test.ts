@@ -1,6 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- the synthetic transport binds only to loopback.
 import * as NodeChildProcess from "node:child_process";
-import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeURL from "node:url";
 import * as NodeCrypto from "node:crypto";
@@ -19,6 +18,12 @@ import { connectHost } from "../server/hostClient.ts";
 import { fixtureInput, fixtureStorageId, nativeHome } from "../testkit/nativeFixture.ts";
 import { serveHost } from "./main.ts";
 import { makeManagedRuntime } from "./models.ts";
+
+const policy = {
+  runtimeMode: "full-access",
+  interactionMode: "default",
+  fullAccessOptIn: true,
+} as const;
 
 function customConfig(path: string): PiDurableModelConfig {
   return {
@@ -125,12 +130,15 @@ async function describeWithEntry(cwd: string, config: PiDurableModelConfig) {
     stdio: ["pipe", "pipe", "ignore"],
   });
   const pid = child.pid;
-  const exit = NodeEvents.once(child, "close");
+  const exit = new Promise<number | null>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", resolve);
+  });
   const output: Buffer[] = [];
   child.stdout.on("data", (chunk) => output.push(chunk));
   try {
     child.stdin.end(JSON.stringify(config));
-    const [code] = await exit;
+    const code = await exit;
     if (code !== 0) throw new Error("Catalog entry failed");
     return JSON.parse(Buffer.concat(output).toString("utf8"));
   } finally {
@@ -231,7 +239,10 @@ it.live.skipIf(!hostSupported)(
         });
         const created = await fixture.request({
           method: "create",
-          body: { storageId: fixtureStorageId },
+          body: {
+            storageId: fixtureStorageId,
+            execution: { cwd: home.input.paths.baseDir, policy, environment: {} },
+          },
         });
         if (
           synced.method !== "set-model-config" ||
@@ -253,7 +264,7 @@ it.live.skipIf(!hostSupported)(
         await fixture.request({ method: "subscribe", body: { binding, subscriptionId: "watch" } });
         await fixture.request({
           method: "submit",
-          body: { binding, modelRevision, input: fixtureInput },
+          body: { binding, modelRevision, input: fixtureInput, policy },
         });
         return { binding, modelRevision };
       }
@@ -277,6 +288,7 @@ it.live.skipIf(!hostSupported)(
             method: "submit",
             body: {
               ...admission,
+              policy,
               input: { ...fixtureInput, identity: { ...fixtureInput.identity, deliveryId: "new" } },
             },
           }),
@@ -334,9 +346,25 @@ it.live.skipIf(!hostSupported)(
         method: "set-model-config",
         body: { config: { model, apiKey: key } },
       });
+      await expect(
+        host.request({
+          method: "create",
+          body: {
+            storageId: fixtureStorageId,
+            execution: {
+              cwd: home.input.paths.baseDir,
+              environment: {},
+              policy: { ...policy, interactionMode: "plan" },
+            },
+          },
+        }),
+      ).rejects.toMatchObject({ code: "unsupported-runtime-mode" });
       const created = await host.request({
         method: "create",
-        body: { storageId: fixtureStorageId },
+        body: {
+          storageId: fixtureStorageId,
+          execution: { cwd: home.input.paths.baseDir, policy, environment: {} },
+        },
       });
       if (
         synced.method !== "set-model-config" ||
@@ -354,7 +382,7 @@ it.live.skipIf(!hostSupported)(
       await host.request({ method: "subscribe", body: { binding, subscriptionId: "watch" } });
       await host.request({
         method: "submit",
-        body: { binding, modelRevision, input: fixtureInput },
+        body: { binding, modelRevision, input: fixtureInput, policy },
       });
       await host.terminal;
       const history = await host.request({ method: "history", body: { binding, query: {} } });

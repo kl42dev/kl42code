@@ -2,17 +2,65 @@
 import * as NodeCrypto from "node:crypto";
 
 import type { ProviderInstanceConfig } from "@t3tools/contracts";
-import { PiDurableApiKey } from "@t3tools/contracts/piDurableHost";
+import {
+  PiDurableApiKey,
+  type PiDurableBinding,
+  type PiDurableExecution,
+  type PiDurableExecutionPolicy,
+  type PiDurableSessionCommand,
+} from "@t3tools/contracts/piDurableHost";
+import type { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
-import { HostError, isHostError, type HostController } from "@t3tools/provider-pi-durable/server";
+import {
+  allowsPiDurableExecution,
+  HostError,
+  isHostError,
+  type HostController,
+} from "@t3tools/provider-pi-durable/server";
 import { PiDurableSettings } from "@t3tools/provider-pi-durable/settings";
 import { SecretResolver } from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { makePiDurableExecution, piDurableExecutionPolicy } from "./piDurableExecution.ts";
+
 const decodeSettings = Schema.decodeUnknownOption(PiDurableSettings);
 const isApiKey = Schema.is(PiDurableApiKey);
+
+const requestHost = Effect.fn("PiDurableInstanceModelConfig.hostRequest")(function* (
+  controller: HostController,
+  command: PiDurableSessionCommand,
+) {
+  const reply = yield* Effect.tryPromise({
+    try: (signal) =>
+      controller.request(
+        {
+          kind: "session",
+          id: NodeCrypto.randomUUID(),
+          generation: controller.generation,
+          ...command,
+        },
+        signal,
+      ),
+    catch: (cause) => (isHostError(cause) ? cause : new HostError({ code: "session-failed" })),
+  });
+  if (reply.kind !== "session-reply" || reply.result.method !== command.method) {
+    return yield* new HostError({ code: "invalid-frame" });
+  }
+  return reply.result;
+});
+
+/** @public */
+export const updatePiDurableExecutionPolicy = Effect.fn(
+  "PiDurableInstanceModelConfig.updatePolicy",
+)(function* (
+  controller: HostController,
+  binding: PiDurableBinding,
+  policy: PiDurableExecutionPolicy,
+) {
+  yield* requestHost(controller, { method: "set-execution-policy", body: { binding, policy } });
+});
 
 /** @public */
 export const resolvePiDurableInstanceModelConfig = Effect.fn(
@@ -48,7 +96,16 @@ export const withPiDurableModelConfig = Effect.fn("PiDurableInstanceModelConfig.
   A,
   E,
   R,
->(controller: HostController, use: (modelRevision: string) => Effect.Effect<A, E, R>) {
+>(
+  controller: HostController,
+  input: {
+    runtimePolicy: ProviderAdapterV2RuntimePolicy;
+    cwd: string;
+    threadId: string;
+    binding?: PiDurableBinding;
+  },
+  use: (modelRevision: string, execution: PiDurableExecution) => Effect.Effect<A, E, R>,
+) {
   const { settings } = yield* ProviderHost;
   const agreement = controller.agreement.data;
   if (agreement.state !== "compatible" || !agreement.version.features.includes("instance-models")) {
@@ -56,29 +113,25 @@ export const withPiDurableModelConfig = Effect.fn("PiDurableInstanceModelConfig.
   }
   return yield* settings.withSnapshot(
     Effect.fn("PiDurableInstanceModelConfig.withSnapshot")(function* (snapshot) {
-      const config = yield* resolvePiDurableInstanceModelConfig(
-        snapshot.providerInstances[controller.instanceId],
-      );
-      const reply = yield* Effect.tryPromise({
-        try: (signal) =>
-          controller.request(
-            {
-              kind: "session",
-              method: "set-model-config",
-              id: NodeCrypto.randomUUID(),
-              generation: controller.generation,
-              body: { config },
-            },
-            signal,
-          ),
-        catch: (cause) => (isHostError(cause) ? cause : new HostError({ code: "session-failed" })),
-      });
-      if (reply.kind !== "session-reply" || reply.result.method !== "set-model-config") {
-        return yield* new HostError({ code: "invalid-frame" });
+      const instance = snapshot.providerInstances[controller.instanceId];
+      const policy = piDurableExecutionPolicy(instance, input.runtimePolicy);
+      if (input.binding !== undefined && !allowsPiDurableExecution(policy)) {
+        yield* updatePiDurableExecutionPolicy(controller, input.binding, policy);
       }
-      if (reply.result.revision === null)
-        return yield* new HostError({ code: "credential-unavailable" });
-      return yield* use(reply.result.revision);
+      const execution = yield* makePiDurableExecution({
+        policy,
+        cwd: input.cwd,
+        threadId: input.threadId,
+      });
+      const config = yield* resolvePiDurableInstanceModelConfig(instance);
+      const result = yield* requestHost(controller, {
+        method: "set-model-config",
+        body: { config },
+      });
+      if (result.method !== "set-model-config")
+        return yield* new HostError({ code: "invalid-frame" });
+      if (result.revision === null) return yield* new HostError({ code: "credential-unavailable" });
+      return yield* use(result.revision, execution);
     }),
   );
 });

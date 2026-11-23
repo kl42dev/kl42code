@@ -8,6 +8,7 @@ import type {
 } from "@t3tools/contracts/piDurableHost";
 
 import { HostError } from "../protocol/management.ts";
+import { makeCodingExecution } from "./codingTools.ts";
 import { importFromPin } from "./pinnedPackage.ts";
 import type { NativeRuntime } from "./sessions.ts";
 
@@ -184,11 +185,12 @@ export async function makeManagedRuntime({
   ) {
     throw new Error("Expected the synthetic loopback origin");
   }
-  const [empty, { BACKGROUND_CONTEXT }] = await Promise.all([
+  const [empty, { BACKGROUND_CONTEXT }, execution] = await Promise.all([
     loadRegistry(),
     importFromPin("@earendil-works/chord", "dist/context/index.js") as Promise<{
       BACKGROUND_CONTEXT: NativeRuntime["context"];
     }>,
+    makeCodingExecution(),
   ]);
   const salt = NodeCrypto.randomBytes(32);
   let current:
@@ -272,6 +274,7 @@ export async function makeManagedRuntime({
   return {
     context: BACKGROUND_CONTEXT,
     configuration,
+    execution,
     options: {
       models: () => current?.registry.models ?? empty.models,
       registry: createRegistry(),

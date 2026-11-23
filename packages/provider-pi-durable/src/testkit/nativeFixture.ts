@@ -1,54 +1,80 @@
 // @effect-diagnostics nodeBuiltinImport:off -- fixtures use the installed Pi pin and private temporary homes.
 import * as NodeFS from "node:fs";
-import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
-import * as NodeURL from "node:url";
 import { createRegistry, type Harness, type HarnessOptions } from "@earendil-works/pi-durable";
 import { ProviderInstanceId } from "@t3tools/contracts";
 
+import { importFromPin } from "../host/pinnedPackage.ts";
 import type { HostLaunchInput } from "../server/hostSupervisor.ts";
 
 type Context = Parameters<Harness["inspect"]>[0];
 type Models = Exclude<HarnessOptions["models"], () => unknown>;
 type Provider = NonNullable<ReturnType<Models["getProvider"]>>;
 type Assistant = Awaited<ReturnType<Models["completeSimple"]>>;
-type Script = ReadonlyArray<string | (() => string | Promise<string>)>;
-
-async function importFromPin(pkg: string, entry: string): Promise<unknown> {
-  const pin = import.meta.resolve("@earendil-works/pi-durable/package.json");
-  const manifest = NodeModule.findPackageJSON(pkg, pin);
-  if (manifest === undefined) throw new Error(`Missing Pi Durable runtime dependency: ${pkg}`);
-  return import(NodeURL.pathToFileURL(NodePath.resolve(NodePath.dirname(manifest), entry)).href);
+type Transcript = Parameters<Provider["streamSimple"]>[1];
+type Block = Assistant["content"][number];
+interface ScriptHelpers {
+  reply(content: string | Block | Block[]): Assistant;
+  call(name: string, args: Record<string, unknown>): Block;
 }
+type Step = (
+  context: Transcript,
+  helpers: ScriptHelpers,
+) => string | Assistant | Promise<string | Assistant>;
+type Script = ReadonlyArray<string | Step>;
 
 export async function offlineRuntime(
   script: Script,
   retry: { enabled: boolean; baseDelayMs?: number } = { enabled: false },
 ) {
-  const [{ BACKGROUND_CONTEXT }, { createModels }, { fauxProvider, fauxAssistantMessage }] =
-    (await Promise.all([
-      importFromPin("@earendil-works/chord", "dist/context/index.js"),
-      importFromPin("@earendil-works/pi-ai", "dist/models.js"),
-      importFromPin("@earendil-works/pi-ai", "dist/providers/faux.js"),
-    ])) as [
-      { BACKGROUND_CONTEXT: Context },
-      { createModels: () => Models & { setProvider: (provider: Provider) => void } },
-      {
-        fauxProvider: () => {
-          provider: Provider;
-          getModel: () => { id: string };
-          state: { callCount: number };
-          setResponses: (script: Array<Assistant | (() => Promise<Assistant>)>) => void;
-        };
-        fauxAssistantMessage: (text: string) => Assistant;
-      },
-    ];
+  const [
+    { BACKGROUND_CONTEXT },
+    { createModels },
+    { fauxProvider, fauxAssistantMessage, fauxToolCall },
+  ] = (await Promise.all([
+    importFromPin("@earendil-works/chord", "dist/context/index.js"),
+    importFromPin("@earendil-works/pi-ai", "dist/models.js"),
+    importFromPin("@earendil-works/pi-ai", "dist/providers/faux.js"),
+  ])) as [
+    { BACKGROUND_CONTEXT: Context },
+    { createModels: () => Models & { setProvider: (provider: Provider) => void } },
+    {
+      fauxProvider: () => {
+        provider: Provider;
+        getModel: () => { id: string };
+        state: { callCount: number };
+        setResponses: (
+          script: Array<Assistant | ((context: Transcript) => Promise<Assistant>)>,
+        ) => void;
+      };
+      fauxAssistantMessage: (
+        content: Parameters<ScriptHelpers["reply"]>[0],
+        options?: { stopReason: "toolUse" },
+      ) => Assistant;
+      fauxToolCall: ScriptHelpers["call"];
+    },
+  ];
   const fake = fauxProvider();
   fake.setResponses(
     script.map((step) =>
       typeof step === "string"
         ? fauxAssistantMessage(step)
-        : async () => fauxAssistantMessage(await step()),
+        : async (context) => {
+            const result = await step(context, {
+              reply(content) {
+                const blocks = Array.isArray(content) ? content : [content];
+                const callsTool = blocks.some(
+                  (block) => typeof block !== "string" && block.type === "toolCall",
+                );
+                return fauxAssistantMessage(
+                  content,
+                  callsTool ? { stopReason: "toolUse" } : undefined,
+                );
+              },
+              call: fauxToolCall,
+            });
+            return typeof result === "string" ? fauxAssistantMessage(result) : result;
+          },
     ),
   );
   const models = createModels();

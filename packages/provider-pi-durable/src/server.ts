@@ -3,6 +3,7 @@ export { PiDurableSettings } from "./settings.ts";
 export * as PiDurableSessionProtocol from "./protocol/session.ts";
 /** @public */
 export { PI_DURABLE_CODING_OFFER } from "./protocol/session.ts";
+export { allowsPiDurableExecution } from "./executionPolicy.ts";
 export { hostSupported, listHostInstances, type HostRootPaths } from "./paths.ts";
 export { HostError, V1_OFFER } from "./protocol/management.ts";
 export {

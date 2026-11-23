@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 
 import { ProviderInstanceId } from "./providerInstance.ts";
+import { ProviderInteractionMode, RuntimeMode } from "./providerPolicy.ts";
 
 export const PI_DURABLE_CONTROL_DIRECTORY = "pd";
 
@@ -379,6 +380,36 @@ export type PiDurableModelCatalog = typeof PiDurableModelCatalog.Type;
 export const PiDurableApiKey = shortText(4096).check(Schema.isPattern(/^[!-~]+$/));
 const InstanceModelConfig = Schema.Struct({ model: PiDurableModelConfig, apiKey: PiDurableApiKey });
 export type PiDurableInstanceModelConfig = typeof InstanceModelConfig.Type;
+export const PiDurableExecutionPolicy = Schema.Struct({
+  runtimeMode: RuntimeMode,
+  interactionMode: ProviderInteractionMode,
+  maxRuntimeMode: Schema.optionalKey(RuntimeMode),
+  fullAccessOptIn: Schema.Boolean,
+});
+export type PiDurableExecutionPolicy = typeof PiDurableExecutionPolicy.Type;
+
+const EnvironmentValue = shortText(4096).check(Schema.isPattern(/^[^\u0000]*$/u));
+export const PiDurableToolEnvironment = Schema.Struct({
+  PATH: Schema.optionalKey(EnvironmentValue),
+  HOME: Schema.optionalKey(EnvironmentValue),
+  USER: Schema.optionalKey(EnvironmentValue),
+  LOGNAME: Schema.optionalKey(EnvironmentValue),
+  TMPDIR: Schema.optionalKey(EnvironmentValue),
+  LANG: Schema.optionalKey(EnvironmentValue),
+  LC_ALL: Schema.optionalKey(EnvironmentValue),
+  LC_CTYPE: Schema.optionalKey(EnvironmentValue),
+  T3CODE_THREAD_ID: Schema.optionalKey(Id),
+});
+export type PiDurableToolEnvironment = typeof PiDurableToolEnvironment.Type;
+
+const PiDurableExecution = Schema.Struct({
+  cwd: EnvironmentValue.check(Schema.isPattern(/^\//)),
+  environment: PiDurableToolEnvironment,
+  policy: PiDurableExecutionPolicy,
+});
+export type PiDurableExecution = typeof PiDurableExecution.Type;
+const execution = { execution: Schema.optionalKey(PiDurableExecution) };
+const policy = { policy: Schema.optionalKey(PiDurableExecutionPolicy) };
 const modelRevision = { modelRevision: Schema.optionalKey(UUID) };
 const command = <const Method extends string, const Fields extends Schema.Struct.Fields>(
   method: Method,
@@ -386,17 +417,19 @@ const command = <const Method extends string, const Fields extends Schema.Struct
 ) => Schema.Struct({ method: Schema.Literal(method), body: Schema.Struct(fields) });
 
 export const PiDurableSessionCommand = Schema.Union([
-  command("create", { storageId: UUID }),
-  command("open", bindingField),
+  command("create", { storageId: UUID, ...execution }),
+  command("open", { ...bindingField, ...execution }),
   command("release", bindingField),
   command("set-model-config", { config: Schema.NullOr(InstanceModelConfig) }),
+  command("set-execution-policy", { ...bindingField, policy: PiDurableExecutionPolicy }),
   command("configure", { ...bindingField, ...modelRevision, model: ModelRef }),
-  command("submit", { ...bindingField, ...modelRevision, input: PiDurableInput }),
+  command("submit", { ...bindingField, ...modelRevision, ...policy, input: PiDurableInput }),
   command("lookup-admission", { ...bindingField, deliveryId: Id }),
   command("abort", { ...bindingField, background: Schema.optionalKey(Schema.Boolean) }),
   command("compact", {
     ...bindingField,
     ...modelRevision,
+    ...policy,
     instructions: Schema.optionalKey(shortText(4096)),
   }),
   command("resume", bindingField),
@@ -431,6 +464,7 @@ const SessionResult = Schema.Union([
   result("open", opened),
   result("release", {}),
   result("set-model-config", { revision: Schema.NullOr(UUID) }),
+  result("set-execution-policy", {}),
   result("configure", {}),
   result("submit", { receipt: Admission }),
   result("lookup-admission", { receipt: Schema.NullOr(Admission) }),
@@ -506,6 +540,7 @@ export const PiDurableProtocolErrorCode = Schema.Literals([
   "credential-unavailable",
   "model-config-busy",
   "stale-model-config",
+  "unsupported-runtime-mode",
   "session-failed",
 ]);
 export type PiDurableProtocolErrorCode = typeof PiDurableProtocolErrorCode.Type;
