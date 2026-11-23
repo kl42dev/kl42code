@@ -83,6 +83,10 @@ function makeController(initial: Partial<TeamHostAdminState>): TeamHostAdminCont
     environmentId,
     selectedEnrollmentId: enrollmentId,
     enrollments: null,
+    installationHosts: null,
+    installationHostsNextCursor: null,
+    installationHostsError: null,
+    installationHostsDenied: false,
     relayError: null,
     host: {
       enrollment: {
@@ -107,6 +111,7 @@ function makeController(initial: Partial<TeamHostAdminState>): TeamHostAdminCont
     pendingLink: null,
     hostLinkReview: null,
     detachResult: null,
+    disableResult: null,
     selectionResetCount: 0,
     ...initial,
   };
@@ -114,12 +119,14 @@ function makeController(initial: Partial<TeamHostAdminState>): TeamHostAdminCont
     getSnapshot: () => snapshot,
     subscribe: () => () => true,
     refresh: vi.fn(async () => {}),
+    loadMoreInstallationHosts: vi.fn(async () => {}),
     selectTeam: vi.fn(async () => {}),
     select: vi.fn(async () => {}),
     selectEnrollment: vi.fn(async () => {}),
     cancelReview: vi.fn(),
     clearHostLinkReview: vi.fn(),
     clearDetachResult: vi.fn(),
+    clearDisableResult: vi.fn(),
     readPendingLinkChallenge: vi.fn(() => null),
     readHostApprovalProof: vi.fn(() => null),
     begin: vi.fn(async () => {}),
@@ -308,5 +315,108 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
     act(() => root.render(<TeamHostRows view={singleView} />));
     expect(container.textContent).not.toContain("Alpha");
     expect(container.textContent).toContain("Lab Host");
+  });
+
+  it("shows hosts by installation with archived anchor, disables immediately without Alert.alert, paginates, and hides when role is lost", async () => {
+    const { Alert } = await import("react-native");
+    vi.mocked(Alert.alert).mockClear();
+
+    const controller = makeController({
+      isInstallationAdmin: true,
+      multiTeamSupported: true,
+      teams: [{ id: teamB, name: "Beta", archivedAt: null, legacyDefault: false, role: "admin" }],
+      selectedTeamId: teamB,
+      environmentId: null,
+      selectedEnrollmentId: null,
+      enrollments: [],
+      installationHosts: [
+        {
+          enrollmentId,
+          environmentId,
+          status: "active",
+          revision: 2,
+          anchorTeam: { teamId: teamA, name: "Alpha", archived: true },
+          links: [
+            { teamId: teamA, name: "Alpha", archived: true, approvalId: null },
+            { teamId: teamB, name: "Beta", archived: false, approvalId: "approval-b-1" },
+          ],
+        },
+      ],
+      installationHostsNextCursor: enrollmentId,
+    });
+    const hosts = new Map([
+      [
+        environmentId,
+        {
+          label: "Lab Host",
+          canApproveViewer: true,
+          canApproveOperator: true,
+          supportsLinkApproval: true,
+        },
+      ],
+    ]);
+
+    act(() =>
+      root.render(
+        <TeamHostAdminPanel
+          controller={controller}
+          hosts={hosts}
+          users={null}
+          onLoadUsers={() => {}}
+        />,
+      ),
+    );
+
+    expect(container.textContent).toContain("Hosts in this installation");
+    expect(container.textContent).toContain("\u2068Alpha\u2069");
+    expect(container.textContent).toContain("11111111");
+    expect(container.textContent).toContain("Archived");
+    expect(container.textContent).toContain("\u2068Beta\u2069");
+    expect(container.textContent).toContain("22222222");
+    expect(container.textContent).toContain(
+      "Stops every team's access to this machine through the relay.",
+    );
+
+    act(() => buttons.get("Disable relay access")?.onPress?.());
+    expect(Alert.alert).not.toHaveBeenCalled();
+    expect(controller.disable).toHaveBeenCalledExactlyOnceWith(enrollmentId, 2);
+
+    act(() => buttons.get("Load more hosts")?.onPress?.());
+    expect(controller.loadMoreInstallationHosts).toHaveBeenCalledOnce();
+
+    // Role gone: list and disable control leave while refusal message stays visible.
+    buttons.clear();
+    const deniedController = makeController({
+      isInstallationAdmin: true,
+      multiTeamSupported: true,
+      teams: [{ id: teamB, name: "Beta", archivedAt: null, legacyDefault: false, role: "admin" }],
+      selectedTeamId: teamB,
+      environmentId: null,
+      selectedEnrollmentId: null,
+      enrollments: [],
+      installationHosts: null,
+      installationHostsNextCursor: null,
+      installationHostsDenied: true,
+      disableResult: {
+        enrollmentId,
+        environmentId,
+        status: "permissionDenied",
+        error: "permissionDenied",
+      },
+    });
+    act(() =>
+      root.render(
+        <TeamHostAdminPanel
+          controller={deniedController}
+          hosts={hosts}
+          users={null}
+          onLoadUsers={() => {}}
+        />,
+      ),
+    );
+
+    expect(container.textContent).not.toContain("Hosts in this installation");
+    expect(buttons.has("Disable relay access")).toBe(false);
+    expect(container.textContent).toContain("no longer have installation administrator access");
   });
 });

@@ -35,6 +35,10 @@ function makeController(initial: Partial<TeamHostAdminState>) {
     environmentId,
     selectedEnrollmentId: enrollmentId,
     enrollments: null,
+    installationHosts: null,
+    installationHostsNextCursor: null,
+    installationHostsError: null,
+    installationHostsDenied: false,
     relayError: null,
     host: {
       enrollment: {
@@ -59,6 +63,7 @@ function makeController(initial: Partial<TeamHostAdminState>) {
     pendingLink: null,
     hostLinkReview: null,
     detachResult: null,
+    disableResult: null,
     selectionResetCount: 0,
     ...initial,
   };
@@ -69,12 +74,14 @@ function makeController(initial: Partial<TeamHostAdminState>) {
       return () => listeners.delete(listener);
     },
     refresh: vi.fn(async () => {}),
+    loadMoreInstallationHosts: vi.fn(async () => {}),
     selectTeam: vi.fn(async () => {}),
     select: vi.fn(async () => {}),
     selectEnrollment: vi.fn(async () => {}),
     cancelReview: vi.fn(),
     clearHostLinkReview: vi.fn(),
     clearDetachResult: vi.fn(),
+    clearDisableResult: vi.fn(),
     readPendingLinkChallenge: vi.fn(() => null),
     readHostApprovalProof: vi.fn(() => null),
     begin: vi.fn(async () => {}),
@@ -356,5 +363,141 @@ describe("TeamHostAdminPanel", () => {
     await userEvent.click(toggle);
     await expect.element(screen.getByText("Linked teams on this host")).toBeVisible();
     await expect.element(screen.getByText("Approve an additional team")).toBeVisible();
+  });
+
+  it("shows hosts by installation with archived labels, disables immediately without confirmation, paginates, and hides when role is lost", async () => {
+    await page.viewport(360, 900);
+    const { controller, setState } = makeController({
+      isInstallationAdmin: true,
+      multiTeamSupported: true,
+      teams: [{ id: teamB, name: "Beta", archivedAt: null, legacyDefault: false, role: "admin" }],
+      selectedTeamId: teamB,
+      environmentId: null,
+      selectedEnrollmentId: null,
+      enrollments: [],
+      installationHosts: [
+        {
+          enrollmentId,
+          environmentId,
+          status: "active",
+          revision: 2,
+          anchorTeam: { teamId: teamA, name: "Alpha", archived: true },
+          links: [
+            { teamId: teamA, name: "Alpha", archived: true, approvalId: null },
+            { teamId: teamB, name: "Beta", archived: false, approvalId: "approval-b-1" },
+          ],
+        },
+      ],
+      installationHostsNextCursor: enrollmentId,
+    });
+    const hosts = new Map([
+      [
+        environmentId,
+        {
+          label: "Lab Host",
+          canApproveViewer: true,
+          canApproveOperator: true,
+          supportsLinkApproval: true,
+        },
+      ],
+    ]);
+
+    // Panel uses only controller props and renders standalone without router context.
+    await using screen = await render(
+      <div className="w-[360px] max-w-full overflow-x-hidden p-2">
+        <TeamHostAdminPanel
+          controller={controller}
+          hosts={hosts}
+          users={null}
+          onLoadUsers={() => {}}
+        />
+      </div>,
+      { router: false },
+    );
+
+    await expect.element(screen.getByText("Hosts in this installation")).toBeVisible();
+    expect(screen.container.textContent).toContain("Alpha");
+    expect(screen.container.textContent).toContain("11111111");
+    expect(screen.container.textContent).toContain("Archived");
+    expect(screen.container.textContent).toContain("Beta");
+    expect(screen.container.textContent).toContain("22222222");
+    await expect
+      .element(screen.getByText("Stops every team's access to this machine through the relay."))
+      .toBeVisible();
+
+    const disableButton = screen.getByRole("button", { name: "Disable relay access" });
+    await expect.element(disableButton).toBeEnabled();
+    await userEvent.click(disableButton);
+    expect(controller.disable).toHaveBeenCalledExactlyOnceWith(enrollmentId, 2);
+
+    const loadMoreButton = screen.getByRole("button", { name: "Load more hosts" });
+    await userEvent.click(loadMoreButton);
+    expect(controller.loadMoreInstallationHosts).toHaveBeenCalledOnce();
+
+    for (const button of Array.from(screen.container.querySelectorAll("button"))) {
+      expect(button.getBoundingClientRect().right).toBeLessThanOrEqual(360);
+    }
+
+    // Stale revision result is shown clearly.
+    setState({
+      disableResult: {
+        enrollmentId,
+        environmentId,
+        status: "staleVersion",
+        error: "staleVersion",
+      },
+    });
+    await expect
+      .element(screen.getByRole("alert"))
+      .toHaveTextContent(
+        "Could not disable Lab Host because its enrollment changed. The host list has been reloaded. Review the current state before trying again.",
+      );
+
+    // Role gone: list and disable control leave while refusal message stays visible.
+    setState({
+      installationHosts: null,
+      installationHostsNextCursor: null,
+      installationHostsDenied: true,
+      disableResult: {
+        enrollmentId,
+        environmentId,
+        status: "permissionDenied",
+        error: "permissionDenied",
+      },
+    });
+    await expect
+      .element(screen.getByRole("alert"))
+      .toHaveTextContent(
+        "Could not disable Lab Host because you no longer have installation administrator access.",
+      );
+    await expect.element(screen.getByText("Hosts in this installation")).not.toBeInTheDocument();
+    await expect
+      .element(screen.getByRole("button", { name: "Disable relay access" }))
+      .not.toBeInTheDocument();
+
+    // Non-installation team admin and older relay never render Hosts in this installation.
+    setState({
+      isInstallationAdmin: false,
+      installationHostsDenied: false,
+      disableResult: null,
+      installationHosts: [
+        {
+          enrollmentId,
+          environmentId,
+          status: "active",
+          revision: 2,
+          anchorTeam: { teamId: teamA, name: "Alpha", archived: true },
+          links: [{ teamId: teamA, name: "Alpha", archived: true, approvalId: null }],
+        },
+      ],
+    });
+    await expect.element(screen.getByRole("alert")).not.toBeInTheDocument();
+    await expect.element(screen.getByText("Hosts in this installation")).not.toBeInTheDocument();
+
+    setState({
+      isInstallationAdmin: true,
+      multiTeamSupported: false,
+    });
+    await expect.element(screen.getByText("Hosts in this installation")).not.toBeInTheDocument();
   });
 });

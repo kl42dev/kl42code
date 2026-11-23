@@ -1763,4 +1763,463 @@ describe("team host administration", () => {
         expect(onUnauthorized).toHaveBeenCalledExactlyOnceWith("relay-token");
       }),
   );
+
+  it("decodes GET /v1/ws-connect/admin/hosts with the contract schema and encodes cursor pagination in URL params", async () => {
+    const teamA = "11111111-1111-4111-8111-111111111111";
+    const teamB = "22222222-2222-4222-8222-222222222222";
+    const requests: Array<{ url: string; method: string; auth: string | null; body: unknown }> = [];
+    let nextResponse: () => Response = () =>
+      Response.json({
+        hosts: [
+          {
+            enrollmentId: "enrollment-1",
+            environmentId: "shared-host",
+            status: "active",
+            revision: 2,
+            anchorTeam: { teamId: teamA, name: "Alpha", archived: true },
+            links: [
+              { teamId: teamA, name: "Alpha", archived: true, approvalId: null },
+              { teamId: teamB, name: "Beta", archived: false, approvalId: "approval-b-1" },
+            ],
+          },
+        ],
+        nextCursor: "enrollment-1",
+      });
+
+    const fetchStub: typeof globalThis.fetch = async (input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      requests.push({
+        url: request.url,
+        method: request.method,
+        auth: request.headers.get("authorization"),
+        body: init?.body ?? null,
+      });
+      return nextResponse();
+    };
+
+    const registry = AtomRegistry.make();
+    const runtime = Atom.runtime(Layer.merge(FetchHttpClient.layer, Digest.layerWebCrypto));
+    const relay = createTeamHostRelayAdmin(
+      "https://connect.example.test",
+      fetchStub,
+      async (effect) => {
+        const result = await executeAtomQuery(registry, runtime.atom(effect), {
+          reportFailure: false,
+        });
+        if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+        return result.value;
+      },
+    );
+
+    try {
+      expect(relay.listInstallationHosts).toBeTypeOf("function");
+      const firstPage = await relay.listInstallationHosts!({ authorization: "Bearer token-1" }, {});
+      expect(firstPage.hosts).toHaveLength(1);
+      expect(firstPage.hosts[0]?.anchorTeam).toEqual({
+        teamId: teamA,
+        name: "Alpha",
+        archived: true,
+      });
+      expect(firstPage.nextCursor).toBe("enrollment-1");
+      expect(requests[0]).toEqual({
+        url: "https://connect.example.test/v1/ws-connect/admin/hosts",
+        method: "GET",
+        auth: "Bearer token-1",
+        body: null,
+      });
+
+      nextResponse = () => Response.json({ hosts: [], nextCursor: null });
+      const secondPage = await relay.listInstallationHosts!(
+        { authorization: "Bearer token-1" },
+        { cursor: "enrollment-1", limit: 25 },
+      );
+      expect(secondPage).toEqual({ hosts: [], nextCursor: null });
+      const secondUrl = new URL(requests[1]!.url);
+      expect(secondUrl.pathname).toBe("/v1/ws-connect/admin/hosts");
+      expect(secondUrl.searchParams.get("cursor")).toBe("enrollment-1");
+      expect(secondUrl.searchParams.get("limit")).toBe("25");
+      expect(requests[1]?.method).toBe("GET");
+      expect(requests[1]?.body).toBeNull();
+
+      // Malformed payload is rejected by the contract schema.
+      nextResponse = () => Response.json({ hosts: [{ enrollmentId: "bad" }], nextCursor: null });
+      await expect(
+        relay.listInstallationHosts!({ authorization: "Bearer token-1" }, {}),
+      ).rejects.toBeDefined();
+    } finally {
+      registry.dispose();
+    }
+  });
+
+  it("lists installation hosts across pages including archived anchors and disables them directly", async () => {
+    const teamA = "11111111-1111-4111-8111-111111111111";
+    const teamB = "22222222-2222-4222-8222-222222222222";
+    const env2 = EnvironmentId.make("archived-only-host");
+    const enrollment2 = "enrollment-2";
+    const { registry, session, relay: baseRelay, host: baseHost } = setup();
+
+    const host1Record = {
+      enrollmentId,
+      environmentId,
+      status: "active" as const,
+      revision: 2,
+      anchorTeam: { teamId: teamA, name: "Alpha", archived: true },
+      links: [
+        { teamId: teamA, name: "Alpha", archived: true, approvalId: null },
+        { teamId: teamB, name: "Beta", archived: false, approvalId: "approval-b-1" },
+      ],
+    };
+    const host2Record = {
+      enrollmentId: enrollment2,
+      environmentId: env2,
+      status: "pending" as const,
+      revision: 4,
+      anchorTeam: { teamId: teamA, name: "Alpha", archived: true },
+      links: [{ teamId: teamA, name: "Alpha", archived: true, approvalId: null }],
+    };
+
+    const listInstallationHosts = vi.fn<NonNullable<TeamHostRelayAdmin["listInstallationHosts"]>>(
+      async (_headers, query) => {
+        if (!query?.cursor) {
+          return { hosts: [host1Record], nextCursor: enrollmentId };
+        }
+        if (query.cursor === enrollmentId) {
+          return { hosts: [host2Record], nextCursor: null };
+        }
+        return { hosts: [], nextCursor: null };
+      },
+    );
+    const disableGlobal = vi.fn<NonNullable<TeamHostRelayAdmin["disableGlobal"]>>(
+      async (_headers, targetEnrollmentId, expectedRevision) => ({
+        enrollmentId: targetEnrollmentId,
+        revision: expectedRevision + 1,
+        status: "disabled" as const,
+      }),
+    );
+
+    const relay: TeamHostRelayAdmin = {
+      ...baseRelay,
+      capabilities: vi.fn(async () => ({ teamsV1: true, teamHostLinksV1: true })),
+      listMyTeams: vi.fn(async () => [
+        {
+          id: teamA,
+          name: "Alpha",
+          archivedAt: "2026-11-22T00:00:00.000Z",
+          legacyDefault: false,
+          role: "admin" as const,
+        },
+        { id: teamB, name: "Beta", archivedAt: null, legacyDefault: false, role: "admin" as const },
+      ]),
+      listTeamMembers: vi.fn(async () => []),
+      listTeamDirectory: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        hosts: [],
+        links: [
+          {
+            teamId: teamB,
+            environmentId,
+            enrollmentId,
+            approvalId: "approval-b-1",
+            profile: "viewer" as const,
+            permissions: TEAM_HOST_PERMISSIONS.viewer,
+          },
+        ],
+      })),
+      listScopedEnrollments: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        enrollments: [],
+      })),
+      listScopedGrants: vi.fn(async () => ({ approvalId: "approval-b-1", grants: [] })),
+      listInstallationHosts,
+      disableGlobal,
+    };
+
+    const controller = createTeamHostAdminController({
+      relay,
+      registry,
+      session,
+      host: () => baseHost,
+    });
+    await controller.refresh();
+
+    // Alpha is archived and absent from the active team picker, yet Host 1 is listed in installationHosts.
+    expect(controller.getSnapshot().teams?.map((team) => team.id)).toEqual([teamB]);
+    expect(controller.getSnapshot().enrollments).toEqual([]);
+    expect(controller.getSnapshot().installationHosts).toEqual([host1Record]);
+    expect(controller.getSnapshot().installationHostsNextCursor).toBe(enrollmentId);
+    expect(listInstallationHosts).toHaveBeenCalledTimes(1);
+    expect(listInstallationHosts.mock.calls[0]?.[1]).toEqual({});
+
+    // Cursor pagination loads page 2 without dropping page 1.
+    await controller.loadMoreInstallationHosts();
+    expect(listInstallationHosts).toHaveBeenCalledTimes(2);
+    expect(listInstallationHosts.mock.calls[1]?.[1]).toEqual({ cursor: enrollmentId });
+    expect(controller.getSnapshot().installationHosts).toEqual([host1Record, host2Record]);
+    expect(controller.getSnapshot().installationHostsNextCursor).toBeNull();
+
+    // Disable Host 2 (archived anchor only, no selected environment, no active links) using its enrollmentId & revision.
+    await controller.disable(enrollment2, 4);
+    expect(disableGlobal).toHaveBeenCalledExactlyOnceWith(
+      { authorization: "Bearer relay-session" },
+      enrollment2,
+      4,
+    );
+    expect(controller.getSnapshot().installationHosts).toEqual([host1Record]);
+    expect(controller.getSnapshot().disableResult).toEqual({
+      enrollmentId: enrollment2,
+      environmentId: env2,
+      status: "disabled",
+    });
+
+    // Disable Host 1 (archived anchor + active Beta link): removes Host 1 from installationHosts and Beta teamLinks.
+    await controller.disable(enrollmentId, 2);
+    expect(disableGlobal).toHaveBeenCalledTimes(2);
+    expect(controller.getSnapshot().installationHosts).toEqual([]);
+    expect(controller.getSnapshot().teamLinks).toEqual([]);
+    expect(controller.getSnapshot().disableResult).toEqual({
+      enrollmentId,
+      environmentId,
+      status: "disabled",
+    });
+  });
+
+  it("reloads installation hosts on 409 stale revision, hides list and controls on 403 role loss, and ends session on 401", async () => {
+    const teamA = "11111111-1111-4111-8111-111111111111";
+    const { registry, session, relay: baseRelay, host: baseHost } = setup();
+    let currentRevision = 2;
+
+    const listInstallationHosts = vi.fn<NonNullable<TeamHostRelayAdmin["listInstallationHosts"]>>(
+      async () => ({
+        hosts: [
+          {
+            enrollmentId,
+            environmentId,
+            status: "active" as const,
+            revision: currentRevision,
+            anchorTeam: { teamId: teamA, name: "Alpha", archived: true },
+            links: [{ teamId: teamA, name: "Alpha", archived: true, approvalId: null }],
+          },
+        ],
+        nextCursor: null,
+      }),
+    );
+    const disableGlobal = vi.fn<NonNullable<TeamHostRelayAdmin["disableGlobal"]>>();
+
+    const sessionWithClear = {
+      ...session,
+      onUnauthorized: vi.fn(() => {
+        registry.set(managedRelaySessionAtom, null);
+        registry.set(wsConnectAccountAtom, {
+          ...registry.get(wsConnectAccountAtom),
+          account: null,
+        });
+      }),
+    };
+    registry.set(managedRelaySessionAtom, sessionWithClear);
+
+    const relay: TeamHostRelayAdmin = {
+      ...baseRelay,
+      capabilities: vi.fn(async () => ({ teamsV1: true, teamHostLinksV1: true })),
+      listMyTeams: vi.fn(async () => []),
+      listTeamMembers: vi.fn(async () => []),
+      listTeamDirectory: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        hosts: [],
+        links: [],
+      })),
+      listScopedEnrollments: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        enrollments: [],
+      })),
+      listInstallationHosts,
+      disableGlobal,
+      isUnauthorized: (error) =>
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "team_host_auth_invalid",
+    };
+
+    const controller = createTeamHostAdminController({
+      relay,
+      registry,
+      session: sessionWithClear,
+      host: () => baseHost,
+    });
+    await controller.refresh();
+    expect(controller.getSnapshot().installationHosts?.[0]?.revision).toBe(2);
+
+    // 1. 409 conflict reloads the installation host list with the new revision and reports staleVersion.
+    currentRevision = 3;
+    disableGlobal.mockRejectedValueOnce({ code: "team_host_conflict" });
+    await controller.disable(enrollmentId, 2);
+    expect(disableGlobal).toHaveBeenCalledTimes(1);
+    expect(listInstallationHosts).toHaveBeenCalledTimes(2);
+    expect(controller.getSnapshot().installationHosts?.[0]?.revision).toBe(3);
+    expect(controller.getSnapshot().disableResult).toEqual({
+      enrollmentId,
+      environmentId,
+      status: "staleVersion",
+      error: "staleVersion",
+    });
+
+    // 2. 403 team_host_admin_required hides the list and controls and does not retry the route.
+    listInstallationHosts.mockClear();
+    disableGlobal.mockRejectedValueOnce({ code: "team_host_admin_required" });
+    await controller.disable(enrollmentId, 3);
+    expect(listInstallationHosts).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().installationHosts).toBeNull();
+    expect(controller.getSnapshot().installationHostsDenied).toBe(true);
+    expect(controller.getSnapshot().disableResult).toEqual({
+      enrollmentId,
+      environmentId,
+      status: "permissionDenied",
+      error: "permissionDenied",
+    });
+
+    // 3. 401 team_host_auth_invalid ends the session via onUnauthorized.
+    await controller.refresh();
+    expect(controller.getSnapshot().installationHosts?.[0]?.revision).toBe(3);
+    disableGlobal.mockRejectedValueOnce({ code: "team_host_auth_invalid" });
+    await controller.disable(enrollmentId, 3);
+    expect(sessionWithClear.onUnauthorized).toHaveBeenCalledExactlyOnceWith("relay-session");
+
+    // 4. List refusals: 403 hides the installation list, 500 leaves it unknown, and 400 on a cursor restarts from page 1 once.
+    const listRefusalFixture = setup();
+    const listFn = vi.fn<NonNullable<TeamHostRelayAdmin["listInstallationHosts"]>>();
+    const listRefusalController = createTeamHostAdminController({
+      relay: {
+        ...listRefusalFixture.relay,
+        capabilities: vi.fn(async () => ({ teamsV1: true, teamHostLinksV1: true })),
+        listMyTeams: vi.fn(async () => [
+          {
+            id: teamA,
+            name: "Alpha",
+            archivedAt: null,
+            legacyDefault: true,
+            role: "admin" as const,
+          },
+        ]),
+        listTeamMembers: vi.fn(async () => []),
+        listTeamDirectory: vi.fn(async (_headers, selectedTeamId) => ({
+          teamId: selectedTeamId,
+          hosts: [],
+          links: [],
+        })),
+        listScopedEnrollments: vi.fn(async (_headers, selectedTeamId) => ({
+          teamId: selectedTeamId,
+          enrollments: [],
+        })),
+        listInstallationHosts: listFn,
+      },
+      registry: listRefusalFixture.registry,
+      session: listRefusalFixture.session,
+      host: () => listRefusalFixture.host,
+    });
+
+    listFn.mockRejectedValueOnce({ code: "team_host_admin_required" });
+    await listRefusalController.refresh();
+    expect(listRefusalController.getSnapshot().installationHosts).toBeNull();
+    expect(listRefusalController.getSnapshot().installationHostsDenied).toBe(true);
+    expect(listRefusalController.getSnapshot().teams?.map((t) => t.id)).toEqual([teamA]);
+
+    listFn.mockRejectedValueOnce({ code: "team_host_internal" });
+    await listRefusalController.refresh();
+    expect(listRefusalController.getSnapshot().installationHosts).toBeNull();
+    expect(listRefusalController.getSnapshot().installationHostsDenied).toBe(false);
+    expect(listRefusalController.getSnapshot().installationHostsError).toBe("unavailable");
+
+    const hostRow = {
+      enrollmentId,
+      environmentId,
+      status: "active" as const,
+      revision: 2,
+      anchorTeam: { teamId: teamA, name: "Alpha", archived: false },
+      links: [{ teamId: teamA, name: "Alpha", archived: false, approvalId: null }],
+    };
+    listFn.mockResolvedValueOnce({ hosts: [hostRow], nextCursor: "stale-cursor" });
+    await listRefusalController.refresh();
+    listFn.mockClear();
+    listFn
+      .mockRejectedValueOnce({ code: "team_host_query_invalid" })
+      .mockResolvedValueOnce({ hosts: [hostRow], nextCursor: null });
+    await listRefusalController.loadMoreInstallationHosts();
+    expect(listFn).toHaveBeenCalledTimes(2);
+    expect(listFn.mock.calls[0]?.[1]).toEqual({ cursor: "stale-cursor" });
+    expect(listFn.mock.calls[1]?.[1]).toEqual({});
+    expect(listRefusalController.getSnapshot().installationHostsNextCursor).toBeNull();
+  });
+
+  it("never calls GET /v1/ws-connect/admin/hosts for a non-installation administrator or an older relay", async () => {
+    const teamB = "22222222-2222-4222-8222-222222222222";
+
+    // Case 1: team administrator who is NOT an installation administrator on a capable relay.
+    const teamAdminFixture = setup();
+    teamAdminFixture.registry.set(wsConnectAccountAtom, {
+      ...teamAdminFixture.registry.get(wsConnectAccountAtom),
+      account: { ...user, role: "member" },
+    });
+    const listInstallationHostsForMember =
+      vi.fn<NonNullable<TeamHostRelayAdmin["listInstallationHosts"]>>();
+    const memberController = createTeamHostAdminController({
+      relay: {
+        ...teamAdminFixture.relay,
+        capabilities: vi.fn(async () => ({ teamsV1: true, teamHostLinksV1: true })),
+        listMyTeams: vi.fn(async () => [
+          {
+            id: teamB,
+            name: "Beta",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "admin" as const,
+          },
+        ]),
+        listTeamMembers: vi.fn(async () => []),
+        listTeamDirectory: vi.fn(async (_headers, selectedTeamId) => ({
+          teamId: selectedTeamId,
+          hosts: [],
+          links: [],
+        })),
+        listScopedEnrollments: vi.fn(async (_headers, selectedTeamId) => ({
+          teamId: selectedTeamId,
+          enrollments: [],
+        })),
+        listInstallationHosts: listInstallationHostsForMember,
+      },
+      registry: teamAdminFixture.registry,
+      session: teamAdminFixture.session,
+      host: () => teamAdminFixture.host,
+    });
+    await memberController.refresh();
+    expect(listInstallationHostsForMember).not.toHaveBeenCalled();
+    expect(memberController.getSnapshot().installationHosts).toBeNull();
+    expect(memberController.getSnapshot().multiTeamSupported).toBe(true);
+    expect(memberController.getSnapshot().isInstallationAdmin).toBe(false);
+
+    // Case 2: installation administrator on an older relay without teamHostLinksV1 capability.
+    const olderRelayFixture = setup();
+    const listInstallationHostsForOldRelay =
+      vi.fn<NonNullable<TeamHostRelayAdmin["listInstallationHosts"]>>();
+    const oldRelayController = createTeamHostAdminController({
+      relay: {
+        ...olderRelayFixture.relay,
+        capabilities: vi.fn(async () => ({ teamsV1: true })),
+        listMyTeams: vi.fn(async () => []),
+        listTeamDirectory: vi.fn(async (_headers, selectedTeamId) => ({
+          teamId: selectedTeamId,
+          hosts: [],
+          links: [],
+        })),
+        listInstallationHosts: listInstallationHostsForOldRelay,
+      },
+      registry: olderRelayFixture.registry,
+      session: olderRelayFixture.session,
+      host: () => olderRelayFixture.host,
+    });
+    await oldRelayController.refresh();
+    expect(listInstallationHostsForOldRelay).not.toHaveBeenCalled();
+    expect(oldRelayController.getSnapshot().installationHosts).toBeNull();
+    expect(oldRelayController.getSnapshot().multiTeamSupported).toBe(false);
+    expect(olderRelayFixture.relay.list).toHaveBeenCalledOnce();
+  });
 });

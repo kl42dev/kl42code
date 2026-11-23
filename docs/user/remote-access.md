@@ -126,7 +126,8 @@ short lease. Detaching a team on the relay stops new access for that team; detac
 it on the host ends that team's active sessions immediately without disconnecting
 other linked teams. Disabling the host on the relay stops new access for all linked
 teams; unlinking the host on the host machine ends active sessions for all linked
-teams. Work already started by an agent continues on the host.
+teams. Installation administrators can view and disable any enrolled host under
+**Hosts in this installation**, including a host whose primary team is archived. Work already started by an agent continues on the host.
 
 ## NetBird
 

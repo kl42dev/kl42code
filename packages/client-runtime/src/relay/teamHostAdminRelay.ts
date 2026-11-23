@@ -232,6 +232,12 @@ export function createTeamHostRelayAdmin(
       scopedRequest((relay) => relay.listHosts({ headers, params: { teamId } })),
     listScopedEnrollments: (headers, teamId) =>
       scopedRequest((relay) => relay.listEnrollments({ headers, params: { teamId } })),
+    listInstallationHosts: (headers, query = {}) => {
+      const payload: { cursor?: string; limit?: number } = {};
+      if (query.cursor !== undefined) payload.cursor = query.cursor;
+      if (query.limit !== undefined) payload.limit = query.limit;
+      return scopedRequest((relay) => relay.listInstallationHosts({ headers, payload }));
+    },
     beginScoped: async (headers, teamId, environmentId, expectedRevision) => {
       const challenge = await scopedRequest((relay) =>
         relay.startEnrollment({

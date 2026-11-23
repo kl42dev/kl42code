@@ -1,15 +1,20 @@
 import {
+  canDisableInstallationHost,
   classifyLinkTargetSupport,
   deriveTeamHostLinkPanelVisibility,
   formatTeamHostShortTeamId,
   isolateTeamDisplayName,
+  shouldShowInstallationHostsSection,
+  splitInstallationHostTeams,
   splitTeamHostVisibilitySummary,
   type HostLinkApprovalReview,
   type PendingTeamLink,
   type TeamHostAdminController,
   type TeamHostAdminErrorReason,
+  type TeamHostAdminHost,
   type TeamHostAdminProfile,
   type TeamHostDetachOutcome,
+  type TeamHostDisableOutcome,
   type TeamHostGrantTarget,
 } from "@t3tools/client-runtime/relay/team-host-admin";
 import type { EnvironmentId } from "@t3tools/contracts";
@@ -51,6 +56,10 @@ export function TeamHostAdminPanel({
     environmentId,
     selectedEnrollmentId,
     enrollments,
+    installationHosts,
+    installationHostsNextCursor,
+    installationHostsError,
+    installationHostsDenied,
     review,
     multiTeamSupported,
     teams,
@@ -60,6 +69,7 @@ export function TeamHostAdminPanel({
     pendingLink,
     hostLinkReview,
     detachResult,
+    disableResult,
   } = state;
 
   const activeTeam =
@@ -118,7 +128,11 @@ export function TeamHostAdminPanel({
   };
 
   const teamNameForId = (teamId: string) =>
-    teams?.find((team) => team.id === teamId)?.name ?? teamId;
+    teams?.find((team) => team.id === teamId)?.name ??
+    installationHosts?.find((entry) => entry.anchorTeam.teamId === teamId)?.anchorTeam.name ??
+    teamId;
+
+  const showInstallationHosts = shouldShowInstallationHostsSection(state);
 
   return (
     <div className="min-w-0 space-y-3 border-t border-border pt-4">
@@ -130,7 +144,7 @@ export function TeamHostAdminPanel({
           disabled={busy}
           onClick={() => void controller.refresh()}
         >
-          {enrollments === null && teams === null
+          {enrollments === null && teams === null && installationHosts === null
             ? gt("Load team server settings")
             : gt("Refresh team server settings")}
         </Button>
@@ -138,6 +152,25 @@ export function TeamHostAdminPanel({
       <AdminError reason={state.relayError} />
       {detachResult ? (
         <DetachResultBanner result={detachResult} onDismiss={controller.clearDetachResult} />
+      ) : null}
+      {disableResult ? (
+        <DisableResultBanner
+          result={disableResult}
+          choices={choices}
+          onDismiss={controller.clearDisableResult}
+        />
+      ) : null}
+      {showInstallationHosts ? (
+        <InstallationHostsSection
+          controller={controller}
+          hosts={installationHosts}
+          nextCursor={installationHostsNextCursor}
+          error={installationHostsError}
+          isInstallationAdmin={state.isInstallationAdmin}
+          installationHostsDenied={installationHostsDenied}
+          busy={busy}
+          choices={choices}
+        />
       ) : null}
 
       {showTeamPicker && teams ? (
@@ -401,37 +434,57 @@ export function TeamHostAdminPanel({
               canApproveOperator={approved.canApproveOperator}
             />
           ) : null}
-          <div className="flex flex-wrap gap-2">
-            {state.isInstallationAdmin && relay && relay.status !== "disabled" ? (
-              <Button
-                size="sm"
-                variant="destructive-outline"
-                disabled={busy}
-                onClick={() =>
-                  void confirm(
-                    multiTeamSupported
-                      ? gt("Disable relay access for this host across all linked teams?")
-                      : gt("Disable team access on the relay?"),
-                    () => controller.disable(relay.enrollmentId, relay.revision),
-                  )
-                }
-              >
-                {gt("Disable relay access")}
-              </Button>
+          <div className="space-y-2">
+            {state.isInstallationAdmin &&
+            !installationHostsDenied &&
+            relay &&
+            relay.status !== "disabled" &&
+            (!multiTeamSupported ||
+              !installationHosts?.some((item) => item.enrollmentId === relay.enrollmentId)) ? (
+              multiTeamSupported ? (
+                <div className="space-y-1">
+                  <p className="text-xs text-muted-foreground">
+                    {gt("Stops every team's access to this machine through the relay.")}
+                  </p>
+                  <Button
+                    size="sm"
+                    variant="destructive-outline"
+                    disabled={busy}
+                    onClick={() => void controller.disable(relay.enrollmentId, relay.revision)}
+                  >
+                    {gt("Disable relay access")}
+                  </Button>
+                </div>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="destructive-outline"
+                  disabled={busy}
+                  onClick={() =>
+                    void confirm(gt("Disable team access on the relay?"), () =>
+                      controller.disable(relay.enrollmentId, relay.revision),
+                    )
+                  }
+                >
+                  {gt("Disable relay access")}
+                </Button>
+              )
             ) : null}
             {installed && approved ? (
-              <Button
-                size="sm"
-                variant="destructive-outline"
-                disabled={busy}
-                onClick={() =>
-                  void confirm(gt("Unlink this host and end its team sessions?"), () =>
-                    controller.unlink(installed.enrollmentId),
-                  )
-                }
-              >
-                {gt("Unlink from host")}
-              </Button>
+              <div>
+                <Button
+                  size="sm"
+                  variant="destructive-outline"
+                  disabled={busy}
+                  onClick={() =>
+                    void confirm(gt("Unlink this host and end its team sessions?"), () =>
+                      controller.unlink(installed.enrollmentId),
+                    )
+                  }
+                >
+                  {gt("Unlink from host")}
+                </Button>
+              </div>
             ) : null}
           </div>
           {multiTeamSupported && activeTeam && activeTeamLink && state.grants ? (
@@ -1036,6 +1089,177 @@ export function DetachResultBanner({
       <Button size="sm" variant="outline" onClick={onDismiss}>
         {gt("Dismiss")}
       </Button>
+    </div>
+  );
+}
+
+function DisableResultBanner({
+  result,
+  choices,
+  onDismiss,
+}: {
+  readonly result: TeamHostDisableOutcome;
+  readonly choices: ReadonlyMap<EnvironmentId, string>;
+  readonly onDismiss: () => void;
+}) {
+  const gt = useGT();
+  const host = choices.get(result.environmentId) ?? result.environmentId;
+  const isAlert = result.status !== "disabled";
+  const message =
+    result.status === "disabled"
+      ? gt("Disabled relay access for {host}. New relay access is stopped for every team.", {
+          host,
+        })
+      : result.status === "staleVersion"
+        ? gt(
+            "Could not disable {host} because its enrollment changed. The host list has been reloaded. Review the current state before trying again.",
+            { host },
+          )
+        : result.status === "permissionDenied"
+          ? gt(
+              "Could not disable {host} because you no longer have installation administrator access.",
+              { host },
+            )
+          : result.error === "notFound"
+            ? gt(
+                "Could not disable {host} because that enrollment is no longer present. The host list has been reloaded.",
+                { host },
+              )
+            : gt("Could not disable {host}. Check the current status before trying again.", {
+                host,
+              });
+
+  return (
+    <div className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-border p-2">
+      <p
+        role={isAlert ? "alert" : "status"}
+        className={
+          isAlert
+            ? "min-w-0 break-words text-xs text-destructive"
+            : "min-w-0 break-words text-xs text-muted-foreground"
+        }
+      >
+        {message}
+      </p>
+      <Button size="sm" variant="outline" onClick={onDismiss}>
+        {gt("Dismiss")}
+      </Button>
+    </div>
+  );
+}
+
+function InstallationHostsSection({
+  controller,
+  hosts,
+  nextCursor,
+  error,
+  isInstallationAdmin,
+  installationHostsDenied,
+  busy,
+  choices,
+}: {
+  readonly controller: TeamHostAdminController;
+  readonly hosts: ReadonlyArray<TeamHostAdminHost> | null;
+  readonly nextCursor: string | null;
+  readonly error: TeamHostAdminErrorReason | null;
+  readonly isInstallationAdmin: boolean;
+  readonly installationHostsDenied: boolean;
+  readonly busy: boolean;
+  readonly choices: ReadonlyMap<EnvironmentId, string>;
+}) {
+  const gt = useGT();
+  return (
+    <div className="min-w-0 space-y-3 rounded-lg border border-border p-3">
+      <h4 className="text-sm font-medium">{gt("Hosts in this installation")}</h4>
+      <AdminError reason={error} />
+      {hosts !== null ? (
+        hosts.length === 0 ? (
+          <p className="text-xs text-muted-foreground">
+            {gt("No hosts are currently enrolled in this installation.")}
+          </p>
+        ) : (
+          <ul className="divide-y divide-border">
+            {hosts.map((item) => {
+              const { anchor, extraLinks } = splitInstallationHostTeams(item);
+              const hostLabel = choices.get(item.environmentId);
+              const showRawEnvId = hostLabel !== undefined && hostLabel !== item.environmentId;
+              const statusLabel =
+                item.status === "active"
+                  ? gt("Active")
+                  : item.status === "pending"
+                    ? gt("Pending")
+                    : gt("Disabled");
+              const canDisable = canDisableInstallationHost(
+                item,
+                isInstallationAdmin,
+                installationHostsDenied,
+              );
+              return (
+                <li key={item.enrollmentId} className="space-y-2 py-2.5 first:pt-0 last:pb-0">
+                  <div className="min-w-0 space-y-0.5">
+                    <p className="break-all text-sm font-medium">
+                      {hostLabel ?? item.environmentId} · {statusLabel}
+                    </p>
+                    <p className="break-all font-mono text-xs text-muted-foreground">
+                      {showRawEnvId ? `${item.environmentId} · ` : ""}
+                      {item.enrollmentId}
+                    </p>
+                    <p className="break-words text-xs text-muted-foreground">
+                      {gt("Primary team")}: <bdi className="text-foreground">{anchor.name}</bdi>{" "}
+                      <span className="font-mono">
+                        ({formatTeamHostShortTeamId(anchor.teamId)})
+                      </span>
+                      {anchor.archived ? <> · {gt("Archived")}</> : null}
+                    </p>
+                    {extraLinks.length > 0 ? (
+                      <p className="break-words text-xs text-muted-foreground">
+                        {gt("Linked teams")}:{" "}
+                        {extraLinks.map((link, index) => (
+                          <span key={link.teamId}>
+                            {index > 0 ? ", " : null}
+                            <bdi className="text-foreground">{link.name}</bdi>{" "}
+                            <span className="font-mono">
+                              ({formatTeamHostShortTeamId(link.teamId)})
+                            </span>
+                            {link.archived ? <> · {gt("Archived")}</> : null}
+                          </span>
+                        ))}
+                      </p>
+                    ) : null}
+                  </div>
+                  {canDisable ? (
+                    <div className="space-y-1">
+                      <p className="text-xs text-muted-foreground">
+                        {gt("Stops every team's access to this machine through the relay.")}
+                      </p>
+                      <Button
+                        size="sm"
+                        variant="destructive-outline"
+                        disabled={busy}
+                        onClick={() => void controller.disable(item.enrollmentId, item.revision)}
+                      >
+                        {gt("Disable relay access")}
+                      </Button>
+                    </div>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
+        )
+      ) : null}
+      {nextCursor !== null ? (
+        <div>
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => void controller.loadMoreInstallationHosts()}
+          >
+            {gt("Load more hosts")}
+          </Button>
+        </div>
+      ) : null}
     </div>
   );
 }
