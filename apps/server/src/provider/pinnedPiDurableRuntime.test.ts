@@ -4,8 +4,9 @@ import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
-import { expect, it } from "vite-plus/test";
+import { expect, it, vi } from "vite-plus/test";
 
 import { stagePiDurableRuntime, verifyRetainedPiDurableRuntime } from "./pinnedPiDurableRuntime.ts";
 
@@ -355,10 +356,7 @@ it("serializes two staging processes and reuses the immutable published director
   second.start();
   const answers = await results;
   await Promise.all([first.exit, second.exit]);
-  expect(answers).toContain(`result:${input.expectedDigest}`);
-  for (const answer of answers) {
-    expect([`result:${input.expectedDigest}`, "result:staging-busy"]).toContain(answer);
-  }
+  expect(answers).toEqual([`result:${input.expectedDigest}`, `result:${input.expectedDigest}`]);
   const staged = await stagePiDurableRuntime(base.dir, input, target);
   expect(staged.runtime.pin.digest).toBe(input.expectedDigest);
   expect(await NodeFSP.readdir(NodePath.join(base.dir, "runtime/pi-durable/versions"))).toEqual([
@@ -366,7 +364,7 @@ it("serializes two staging processes and reuses the immutable published director
   ]);
 });
 
-it("leaves an unpublished pin alone while a second process owns the stage lease", async () => {
+it("waits for a second process to release the stage lease before publishing a new pin", async () => {
   await using base = await home();
   const first = await resource(base.dir);
   const previous = await stagePiDurableRuntime(base.dir, first, target);
@@ -378,15 +376,46 @@ it("leaves an unpublished pin alone while a second process owns the stage lease"
   const locked = owner.message("locked");
   owner.start();
   await locked;
-  await expect(stagePiDurableRuntime(base.dir, next, target)).rejects.toMatchObject({
-    reason: "staging-busy",
-  });
+  const contended = Promise.withResolvers<void>();
+  const exec = NodeSqlite.DatabaseSync.prototype.exec;
+  using _observeContention = vi
+    .spyOn(NodeSqlite.DatabaseSync.prototype, "exec")
+    .mockImplementation(function (this: NodeSqlite.DatabaseSync, sql) {
+      try {
+        exec.call(this, sql);
+      } catch (error) {
+        if (sql === "BEGIN EXCLUSIVE") contended.resolve();
+        throw error;
+      }
+    });
+  const staging = stagePiDurableRuntime(base.dir, next, target);
+  const waiting = await Promise.race([
+    contended.promise.then(() => true),
+    staging.then(
+      () => false,
+      () => false,
+    ),
+  ]);
+  expect(waiting).toBe(true);
   const versions = NodePath.join(base.dir, "runtime/pi-durable/versions");
   expect(await NodeFSP.readdir(versions)).toEqual([previous.runtime.pin.digest]);
   owner.start();
   await owner.exit;
-  const staged = await stagePiDurableRuntime(base.dir, next, target);
+  const staged = await staging;
   expect(staged.runtime.pin.digest).toBe(next.expectedDigest);
+});
+
+it("reuses a pin when concurrent requests for it run in one process", async () => {
+  await using base = await home();
+  const input = await resource(base.dir);
+  const stages = await Promise.all([
+    stagePiDurableRuntime(base.dir, input, target),
+    stagePiDurableRuntime(base.dir, input, target),
+  ]);
+  expect(stages.map(({ runtime }) => runtime.pin.digest)).toEqual([
+    input.expectedDigest,
+    input.expectedDigest,
+  ]);
 });
 
 it("keeps an authenticated older Node build usable with the same data major and writer", async () => {

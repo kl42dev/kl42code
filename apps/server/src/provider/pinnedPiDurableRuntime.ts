@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeTimersPromises from "node:timers/promises";
 
 import type { PiDurableRuntime } from "@t3tools/contracts/piDurableHost";
 import {
@@ -82,22 +83,21 @@ async function versionsDir(baseDir: string, create: boolean) {
   return directory;
 }
 
-const stagingInProcess = new Set<string>();
+const stagingInProcess = new Map<string, Promise<void>>();
+const STAGE_LOCK_WAIT_MS = 30_000;
+const STAGE_LOCK_RETRY_MS = 50;
 
 async function withStageLock<A>(versions: string, stage: () => Promise<A>) {
-  if (stagingInProcess.has(versions)) {
-    throw new PiDurableRuntimeUnavailable({ reason: "staging-busy" });
-  }
-  stagingInProcess.add(versions);
+  const previous = stagingInProcess.get(versions);
+  const pending = Promise.withResolvers<void>();
+  stagingInProcess.set(versions, pending.promise);
   try {
-    const lock = await acquireStageLock(versions);
-    try {
-      return await stage();
-    } finally {
-      lock.close();
-    }
+    await previous;
+    using _lock = await acquireStageLock(versions);
+    return await stage();
   } finally {
-    stagingInProcess.delete(versions);
+    if (stagingInProcess.get(versions) === pending.promise) stagingInProcess.delete(versions);
+    pending.resolve();
   }
 }
 
@@ -126,16 +126,25 @@ async function acquireStageLock(versions: string) {
 
   const lock = new NodeSqlite.DatabaseSync(path);
   try {
+    const deadline = performance.now() + STAGE_LOCK_WAIT_MS;
+    for (;;) {
+      try {
+        lock.exec("BEGIN EXCLUSIVE");
+        break;
+      } catch (error) {
+        if (!(error instanceof Error && "errcode" in error && error.errcode === 5)) throw error;
+        const remaining = deadline - performance.now();
+        if (remaining <= 0) throw new PiDurableRuntimeUnavailable({ reason: "staging-busy" });
+        // SQLite's synchronous busy handler would block other server requests.
+        await NodeTimersPromises.setTimeout(Math.min(STAGE_LOCK_RETRY_MS, remaining));
+      }
+    }
     if (lock.prepare("PRAGMA journal_mode").get()?.journal_mode !== "delete") {
       throw new PiDurableRuntimeUnavailable({ reason: "unsafe-path" });
     }
-    lock.exec("BEGIN EXCLUSIVE");
     return lock;
   } catch (error) {
     lock.close();
-    if (error instanceof Error && "errcode" in error && error.errcode === 5) {
-      throw new PiDurableRuntimeUnavailable({ reason: "staging-busy" });
-    }
     throw error;
   }
 }
