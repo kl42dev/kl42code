@@ -7,6 +7,7 @@ import type {
   PiDurableHistoryEntry,
   PiDurableSessionCommand,
   PiDurableSessionResult,
+  PiDurableTaskView,
 } from "@t3tools/contracts/piDurableHost";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -26,7 +27,10 @@ const view = { tools: [], compactions: [], inbox: [], truncated: false } as cons
 const graph = { tasks: [], truncated: false } as const;
 
 function fixture(
-  override?: (command: PiDurableSessionCommand) => PiDurableSessionResult | undefined,
+  override?: (
+    command: PiDurableSessionCommand,
+    proceed: () => PiDurableSessionResult,
+  ) => PiDurableSessionResult | undefined,
 ) {
   const commands: PiDurableSessionCommand[] = [];
   const listeners = new Set<(frame: PiDurableFeedFrame) => void>();
@@ -106,24 +110,40 @@ function fixture(
     }
   }
 
-  const peer: PiDurablePeer = {
-    instanceId: nativeFixtureInstanceId,
-    epoch,
-    agreement: {
-      management: 1,
-      data: { state: "compatible", version: NATIVE_SESSION_OFFER.data[0]! },
-    },
-    closed: new Promise<void>(() => {}),
-    isClosed: () => false,
-    onFeed(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    async request(command) {
-      commands.push(command);
-      return (override?.(command) ?? execute(command)) as never;
-    },
-  };
+  function makePeer() {
+    let disconnected = false;
+    const closed = Promise.withResolvers<void>();
+    const peer: PiDurablePeer = {
+      instanceId: nativeFixtureInstanceId,
+      epoch,
+      agreement: {
+        management: 1,
+        data: { state: "compatible", version: NATIVE_SESSION_OFFER.data[0]! },
+      },
+      closed: closed.promise,
+      isClosed: () => disconnected,
+      onFeed(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      async request(command) {
+        if (disconnected) throw new HostError({ code: "closed" });
+        commands.push(command);
+        return (override?.(command, () => execute(command)) ?? execute(command)) as never;
+      },
+    };
+    return {
+      peer,
+      disconnect() {
+        disconnected = true;
+        subscriptions.clear();
+        listeners.clear();
+        closed.resolve();
+      },
+    };
+  }
+  let client = makePeer();
+
   function publish(body: PiDurableFeedBody, conversationId = 1) {
     const cursor = { epoch, sequence: ++sequence };
     for (const [subscriptionId, binding] of subscriptions) {
@@ -141,7 +161,7 @@ function fixture(
     }
   }
 
-  function complete(deliveryId: string, steerId?: string) {
+  function complete(deliveryId: string, steerId?: string, send = true) {
     const receipt = receipts.get(deliveryId);
     if (receipt === undefined) throw new Error("Missing root receipt");
     const user = (receipt: Receipt): PiDurableHistoryEntry => ({
@@ -168,8 +188,10 @@ function fixture(
       status: "done" as const,
     }));
     for (const receipt of done) receipts.set(receipt.deliveryId, receipt);
-    publish({ type: "entries", entries: rows.slice(start) });
-    publish({ type: "commit", receipts: done, tasks: [], children: [] });
+    if (send) {
+      publish({ type: "entries", entries: rows.slice(start) });
+      publish({ type: "commit", receipts: done, tasks: [], children: [] });
+    }
   }
 
   function invalidate(subscriptionId: string) {
@@ -178,7 +200,15 @@ function fixture(
   }
 
   return {
-    connect: () => Effect.succeed(peer),
+    connect: (expectedEpoch?: string) =>
+      Effect.sync(() => {
+        if (client.peer.isClosed()) {
+          expect(expectedEpoch).toBe(epoch);
+          client = makePeer();
+        }
+        return client.peer;
+      }),
+    disconnect: () => client.disconnect(),
     commands,
     complete,
     invalidate,
@@ -331,5 +361,138 @@ it.effect.each([false, true])(
       expect(live).toHaveLength(1);
       const snapshot = yield* runtime.readThreadSnapshot({ providerThread });
       expect(snapshot.messages.map(({ id }) => id)).toEqual(live);
+    }),
+);
+
+it.effect.each(["same-epoch reconnect", "same-ID retry"] as const)(
+  "recovers an unconfirmed root admission through %s",
+  (path) =>
+    Effect.gen(function* () {
+      let lookupsAvailable = false;
+      let replacing = false;
+      const subscribed = Promise.withResolvers<void>();
+      const { connect, complete, disconnect, commands } = fixture((command, proceed) => {
+        if (command.method === "submit" && !lookupsAvailable) {
+          proceed();
+          throw new HostError({ code: "timeout" });
+        }
+        if (command.method === "lookup-admission" && !lookupsAvailable)
+          throw new HostError({ code: "unreachable" });
+        if (command.method === "subscribe" && replacing) subscribed.resolve();
+      });
+      const { runtime, input, turn, terminal } = yield* openFixtureSession(connect);
+      const providerThread = yield* runtime.ensureThread(input);
+      const root = turn(providerThread);
+      expect(yield* Effect.flip(runtime.startTurn(root))).toMatchObject({
+        _tag: "ProviderAdapterDeliveryUnknownError",
+      });
+      complete(root.deliveryRequestId!);
+      lookupsAvailable = true;
+
+      if (path === "same-epoch reconnect") {
+        replacing = true;
+        disconnect();
+        yield* Effect.promise(() => subscribed.promise);
+      } else {
+        expect(
+          yield* Effect.flip(
+            runtime.startTurn({
+              ...root,
+              message: { ...root.message, text: "Conflicting input" },
+            }),
+          ),
+        ).toMatchObject({
+          _tag: "ProviderAdapterTurnStartError",
+          cause: { code: "admission-conflict" },
+        });
+        yield* runtime.startTurn(root);
+      }
+      const snap = yield* runtime.readThreadSnapshot({ providerThread });
+      expect(snap.messages).toMatchObject([{ text: "Fixture answer." }]);
+      expect(Option.getOrThrow(yield* terminal(1))).toMatchObject({ status: "completed" });
+      expect(commands.filter(({ method }) => method === "submit")).toHaveLength(1);
+      expect(commands.filter(({ method }) => method === "lookup-admission")).toHaveLength(2);
+    }),
+);
+
+it.effect.each(["resync", "reconnect"] as const)(
+  "follows owned children discovered in a replacement snapshot on %s",
+  (path) =>
+    Effect.gen(function* () {
+      let replacing = false;
+      const childAttached = Promise.withResolvers<void>();
+      const children: PiDurableTaskView = {
+        tasks: [
+          {
+            id: 10,
+            kind: "fixture-child",
+            status: "running",
+            background: true,
+            abortRequested: false,
+            children: [2],
+          },
+        ],
+        truncated: false,
+      };
+      const { connect, complete, invalidate, disconnect, publish, subscriptions, commands } =
+        fixture((command, proceed) => {
+          if (command.method === "subscribe" && command.body.binding.conversationId === 2)
+            childAttached.resolve();
+          if (!replacing) return;
+          if (
+            path === "resync" &&
+            command.method === "subscribe" &&
+            command.body.binding.conversationId === 1
+          ) {
+            const base = proceed();
+            if (base.method !== "subscribe" || base.status !== "snapshot")
+              throw new Error("Missing root snapshot");
+            return { ...base, graph: children };
+          }
+          if (command.method === "inspect" && command.body.taskId === 10) {
+            const base = proceed();
+            if (base.method !== "inspect") throw new Error("Missing owner inspection");
+            return {
+              ...base,
+              inspection: {
+                ...base.inspection,
+                taskOutcome: { id: 10, kind: "fixture-child", status: "completed" },
+              },
+            };
+          }
+        });
+      const { runtime, input, turn } = yield* openFixtureSession(connect);
+      const providerThread = yield* runtime.ensureThread(input);
+      const root = turn(providerThread);
+      yield* runtime.startTurn(root);
+      if (path === "reconnect") {
+        publish({ type: "tasks", graph: children });
+        yield* Effect.promise(() => childAttached.promise);
+        yield* runtime.startTurn(root);
+      }
+      complete(root.deliveryRequestId!, undefined, false);
+      replacing = true;
+      if (path === "resync") invalidate([...subscriptions.keys()][0]!);
+      else disconnect();
+
+      const events = yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+      );
+      expect(events).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: "subagent.updated",
+            subagent: expect.objectContaining({ status: "completed" }),
+          }),
+          expect.objectContaining({ type: "background_work.updated", pending: false }),
+          expect.objectContaining({ type: "turn.terminal", status: "completed" }),
+        ]),
+      );
+      expect(
+        commands.filter(
+          (command) => command.method === "subscribe" && command.body.binding.conversationId === 2,
+        ),
+      ).toHaveLength(path === "reconnect" ? 2 : 1);
     }),
 );

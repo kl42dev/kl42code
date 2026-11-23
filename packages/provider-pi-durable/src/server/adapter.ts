@@ -147,6 +147,7 @@ type PendingTurn = {
   readonly projector: Projector;
   readonly input: PiDurableInput;
   readonly turn: Core.ProviderAdapterV2TurnInput;
+  readonly compact: boolean;
   readonly admissionPolicy?: AdmissionPolicy;
   uncertain: boolean;
   unresolvedSteerId?: string;
@@ -447,17 +448,29 @@ export const makePiDurableSessionRuntime = Object.assign(
       const parent = current;
       if (parent === undefined) return;
       const { peer, binding, execution } = parent;
-      for (const child of turn.projector.childOwners) {
+      const owners = new Map(
+        turn.projector.childOwners.map((child) => [child.conversationId, child]),
+      );
+      for (const child of owners.values()) {
         const childBinding = { ...binding, conversationId: child.conversationId };
-        let feed = feeds.get(child.conversationId);
-        if (feed === undefined) {
-          await peer.request({
-            method: "open",
-            body: { binding: childBinding, ...(execution === undefined ? {} : { execution }) },
-          });
-          feed = await subscribe(peer, childBinding, 0);
-          await resetFeed(turn, feed, now);
+        const previous = feeds.get(child.conversationId);
+        if (previous?.peer === peer && !previous.dropped && !peer.isClosed()) continue;
+        if (previous !== undefined) await closeFeed(previous);
+        await peer.request({
+          method: "open",
+          body: { binding: childBinding, ...(execution === undefined ? {} : { execution }) },
+        });
+        const feed = await subscribe(peer, childBinding, previous?.committedEntry ?? 0);
+        await resetFeed(turn, feed, now);
+        for (const discovered of turn.projector.childOwners) {
+          if (!owners.has(discovered.conversationId))
+            owners.set(discovered.conversationId, discovered);
         }
+      }
+      for (const child of [...owners.values()].reverse()) {
+        const feed = feeds.get(child.conversationId);
+        if (feed === undefined) continue;
+        const childBinding = feed.binding;
         const { inspection: owner } = await peer.request({
           method: "inspect",
           body: {
@@ -514,6 +527,42 @@ export const makePiDurableSessionRuntime = Object.assign(
       return yield* hostRequest(() => subscribe(peer, feed.binding, feed.committedEntry));
     });
 
+    const refreshFeed = Effect.fn("PiDurable.refreshFeed")(function* (feed: Feed) {
+      if (feed.peer.isClosed()) return yield* reconnect(feed);
+      return yield* hostRequest(async () => {
+        await closeFeed(feed);
+        return subscribe(feed.peer, feed.binding, feed.committedEntry);
+      });
+    });
+
+    const lookupAdmission = (feed: Feed, deliveryId: string) =>
+      feed.peer.request({
+        method: "lookup-admission",
+        body: { binding: feed.binding, deliveryId },
+      });
+
+    async function reconcileFeed(turn: PendingTurn, feed: Feed, now: DateTime.Utc) {
+      const root = feed.binding.conversationId === current?.binding.conversationId;
+      if (!turn.projector.accepted) {
+        if (!root || turn.compact) return false;
+        const { receipt } = await lookupAdmission(feed, turn.input.identity.deliveryId);
+        if (receipt === null) return false;
+        if (receipt.mode !== turn.input.mode || !matches(receipt.identity, turn.input.identity)) {
+          throw new HostError({ code: "invalid-frame" });
+        }
+        emit(turn.projector.admit(receipt, now));
+        feed.committedEntry = Math.min(feed.committedEntry, receipt.afterEntry);
+      }
+      await resetFeed(turn, feed, now);
+      await followOwnedChildren(turn, now);
+      if (root) {
+        if (turn.unresolvedSteerId === undefined) turn.uncertain = false;
+        await reconcileMaintenance(turn, feed, now);
+        await settleIfIdle(turn, feed, now);
+      }
+      return true;
+    }
+
     const follow = Effect.fnUntraced(function* ({ feed, frame }: Incoming, now: DateTime.Utc) {
       if (closing || feeds.get(feed.binding.conversationId) !== feed) return;
       const invalidated =
@@ -527,21 +576,8 @@ export const makePiDurableSessionRuntime = Object.assign(
         return;
       }
       if (invalidated) {
-        const replacement = feed.peer.isClosed()
-          ? yield* reconnect(feed)
-          : yield* hostRequest(async () => {
-              await closeFeed(feed);
-              return subscribe(feed.peer, feed.binding, feed.committedEntry);
-            });
-        yield* hostRequest(async () => {
-          await resetFeed(turn, replacement, now);
-          if (turn.projector.accepted && turn.unresolvedSteerId === undefined)
-            turn.uncertain = false;
-          if (replacement.binding.conversationId === current?.binding.conversationId) {
-            await reconcileMaintenance(turn, replacement, now);
-            await settleIfIdle(turn, replacement, now);
-          }
-        });
+        const replacement = yield* refreshFeed(feed);
+        yield* hostRequest(() => reconcileFeed(turn, replacement, now));
         return;
       }
       if (
@@ -812,14 +848,6 @@ export const makePiDurableSessionRuntime = Object.assign(
           ),
     );
 
-    const lookupAdmission = (feed: Feed, deliveryId: string) =>
-      hostRequest(() =>
-        feed.peer.request({
-          method: "lookup-admission",
-          body: { binding: feed.binding, deliveryId },
-        }),
-      );
-
     const deliverInput = Effect.fn("PiDurable.deliverInput")(function* (
       original: Feed,
       body: Omit<SubmitBody, "binding">,
@@ -833,7 +861,7 @@ export const makePiDurableSessionRuntime = Object.assign(
         hostRequest(() => feed.peer.request({ method: "submit", body: { binding, ...body } }));
       const lookup = Effect.gen(function* () {
         if (feed.peer.isClosed()) feed = yield* reconnect(feed);
-        return yield* lookupAdmission(feed, input.identity.deliveryId);
+        return yield* hostRequest(() => lookupAdmission(feed, input.identity.deliveryId));
       }).pipe(Effect.mapError(() => new HostError({ code: "unreachable" })));
       const lookupThenSubmit = Effect.gen(function* () {
         const { receipt } = yield* lookup;
@@ -1107,17 +1135,30 @@ export const makePiDurableSessionRuntime = Object.assign(
             messageId: turn.message.messageId,
           },
         };
-        if (active?.input.identity.deliveryId === deliveryId && active.projector.accepted) {
+        const previous = active;
+        if (previous?.input.identity.deliveryId === deliveryId) {
           if (
-            !matches(active.input.identity, input.identity) ||
-            active.input.text !== input.text ||
-            active.input.model?.provider !== model.provider ||
-            active.input.model.modelId !== model.modelId ||
-            !sameAttachments(active.turn.message.attachments, turn.message.attachments)
+            previous.compact !== compact ||
+            !matches(previous.input.identity, input.identity) ||
+            previous.input.text !== input.text ||
+            previous.input.model?.provider !== model.provider ||
+            previous.input.model.modelId !== model.modelId ||
+            !sameAttachments(previous.turn.message.attachments, turn.message.attachments)
           ) {
             return yield* new HostError({ code: "admission-conflict" });
           }
-          if (!active.uncertain) return;
+          if (previous.projector.accepted && !previous.uncertain) return;
+          const now = yield* DateTime.now;
+          const existing = feeds.get(resource.binding.conversationId);
+          const recovered = yield* Effect.result(
+            (existing === undefined
+              ? hostRequest(() => subscribe(resource.peer, resource.binding))
+              : refreshFeed(existing)
+            ).pipe(Effect.flatMap((feed) => hostRequest(() => reconcileFeed(previous, feed, now)))),
+          );
+          if (recovered._tag === "Success" && recovered.success) return;
+          previous.uncertain = true;
+          return yield* unknown(turn.providerThread);
         }
         if (
           active !== undefined &&
@@ -1139,7 +1180,7 @@ export const makePiDurableSessionRuntime = Object.assign(
         const knownReceipt =
           coding === undefined || compact
             ? undefined
-            : ((yield* lookupAdmission(feed, deliveryId)).receipt ?? undefined);
+            : ((yield* hostRequest(() => lookupAdmission(feed, deliveryId))).receipt ?? undefined);
 
         // The settings snapshot remains held through the native admission.
         const dispatch = Effect.fnUntraced(function* (
@@ -1178,6 +1219,7 @@ export const makePiDurableSessionRuntime = Object.assign(
           const pending: PendingTurn = {
             input,
             turn,
+            compact,
             ...(admissionPolicy === undefined ? {} : { admissionPolicy }),
             uncertain: false,
             projector: makeNativeStateProjector(
@@ -1235,10 +1277,7 @@ export const makePiDurableSessionRuntime = Object.assign(
         const caughtUp = yield* Effect.result(
           hostRequest(async () => {
             feed.committedEntry = Math.min(feed.committedEntry, afterEntry);
-            await resetFeed(pending, feed, now);
-            if (pending.maintenanceTask !== undefined)
-              await reconcileMaintenance(pending, feed, now);
-            await settleIfIdle(pending, feed, now);
+            await reconcileFeed(pending, feed, now);
           }),
         );
         if (caughtUp._tag === "Failure") {
