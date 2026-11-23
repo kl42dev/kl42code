@@ -12,13 +12,17 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Layer from "effect/Layer";
+import * as PlatformError from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
+import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -52,6 +56,33 @@ const sessionInput = {
   modelSelection: { instanceId, model: "glm-5.3" },
   runtimePolicy: { cwd: null, runtimeMode: "approval-required", interactionMode: "default" },
 } as const;
+
+const versionProcess = (output: string) =>
+  ChildProcessSpawner.makeHandle({
+    pid: ChildProcessSpawner.ProcessId(1),
+    exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+    isRunning: Effect.succeed(false),
+    kill: () => Effect.void,
+    unref: Effect.succeed(Effect.void),
+    stdin: Sink.drain,
+    stdout: Stream.make(new TextEncoder().encode(output)),
+    stderr: Stream.empty,
+    all: Stream.empty,
+    getInputFd: () => Sink.drain,
+    getOutputFd: () => Stream.empty,
+  });
+
+const grantStatus = (baseUrl: string, path: string, grant: Redacted.Redacted<string>) =>
+  Effect.promise(async (signal) => {
+    const response = await fetch(new URL(path, baseUrl), {
+      method: "POST",
+      headers: { authorization: `Bearer ${Redacted.value(grant)}` },
+      body: "{}",
+      signal,
+    });
+    await response.arrayBuffer();
+    return response.status;
+  });
 
 it.live("starts Codex with a scoped grant, a fixed local catalog, and a stable native home", () =>
   Effect.gen(function* () {
@@ -103,21 +134,7 @@ it.live("starts Codex with a scoped grant, a fixed local catalog, and a stable n
         if (!ChildProcess.isStandardCommand(command) || command.args.join(" ") !== "--version") {
           return Effect.die("The probe may only run the disposable version fixture.");
         }
-        return Effect.succeed(
-          ChildProcessSpawner.makeHandle({
-            pid: ChildProcessSpawner.ProcessId(1),
-            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-            isRunning: Effect.succeed(false),
-            kill: () => Effect.void,
-            unref: Effect.succeed(Effect.void),
-            stdin: Sink.drain,
-            stdout: Stream.make(new TextEncoder().encode(currentVersion)),
-            stderr: Stream.empty,
-            all: Stream.empty,
-            getInputFd: () => Sink.drain,
-            getOutputFd: () => Stream.empty,
-          }),
-        );
+        return Effect.succeed(versionProcess(currentVersion));
       }),
     );
     yield* Effect.gen(function* () {
@@ -238,4 +255,112 @@ it.live("starts Codex with a scoped grant, a fixed local catalog, and a stable n
       ),
     );
   }),
+);
+
+it.live.each(["process exit", "spawn failure", "revocation"] as const)(
+  "ends a Codex grant on %s while the session scope is open",
+  (end) =>
+    Effect.gen(function* () {
+      const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+      const killed = yield* Deferred.make<void>();
+      let grant: Redacted.Redacted<string> | undefined;
+      const spawner = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) => {
+          if (!ChildProcess.isStandardCommand(command)) return Effect.die("Unexpected spawn.");
+          if (command.args.join(" ") === "--version") {
+            return Effect.succeed(versionProcess("codex-cli 0.171.0-alpha.13"));
+          }
+          const authorization = command.options.env?.[CODEX_ENDPOINT_CREDENTIAL_VARIABLE];
+          if (authorization === undefined) return Effect.die("Expected a gateway grant.");
+          grant = Redacted.isRedacted(authorization) ? authorization : Redacted.make(authorization);
+          if (end === "spawn failure") {
+            return Effect.fail(
+              PlatformError.systemError({
+                _tag: "PermissionDenied",
+                module: "ChildProcess",
+                method: "spawn",
+                description: "Forced spawn failure.",
+              }),
+            );
+          }
+          const exitCode = Deferred.await(exited);
+          return Effect.succeed(
+            ChildProcessSpawner.makeHandle({
+              ...versionProcess(""),
+              pid: ChildProcessSpawner.ProcessId(2),
+              exitCode,
+              isRunning: Deferred.isDone(exited).pipe(Effect.map((done) => !done)),
+              kill: () =>
+                Deferred.succeed(killed, undefined).pipe(
+                  Effect.andThen(Deferred.succeed(exited, ChildProcessSpawner.ExitCode(0))),
+                  Effect.asVoid,
+                ),
+              stdout: Stream.fromEffect(exitCode).pipe(Stream.drain),
+            }),
+          );
+        }),
+      );
+      yield* Effect.gen(function* () {
+        const store = yield* ServerSecretStore.ServerSecretStore;
+        const gateway = yield* ModelGateway.ModelGateway;
+        yield* store.set(
+          "model-gateway-glm",
+          new TextEncoder().encode(SecureRandom.uuidV4Unsafe()),
+        );
+        const instance = yield* GatewayProviderInstance.create(instanceId, preset);
+        const sessionScope = yield* Scope.fork(yield* Effect.scope);
+        const opened = yield* instance.orchestrationAdapter
+          .openSession(sessionInput)
+          .pipe(Effect.provideService(Scope.Scope, sessionScope), Effect.result);
+        const port = gateway.boundPort();
+        if (port === undefined || grant === undefined)
+          throw new Error("Expected a launched grant.");
+        const admission = grantStatus(`http://127.0.0.1:${port}`, "/v1/responses", grant);
+        expect(opened._tag).toBe(end === "spawn failure" ? "Failure" : "Success");
+
+        if (end !== "spawn failure") {
+          expect(yield* admission).toBe(503);
+          if (end === "process exit") {
+            yield* Deferred.succeed(exited, ChildProcessSpawner.ExitCode(1));
+            expect(yield* Deferred.await(exited)).toBe(1);
+          } else {
+            yield* gateway.revokeInstance(instanceId);
+            yield* Deferred.await(killed);
+          }
+        }
+        expect(yield* admission).toBe(401);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            Codex.layerAppServerClientFactory.pipe(
+              Layer.provide(spawner),
+              Layer.provide(PortScanner.layerTest),
+              Layer.provide(Layer.mock(ProviderEventLoggers.ProviderEventLoggers, {})),
+            ),
+            spawner,
+            ModelGateway.layer,
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            ProviderInstallationGate.layer,
+            PortScanner.layerTest,
+            Layer.mock(Claude.ClaudeAgentSdkQueryRunner, {}),
+            Layer.mock(CodexInstallation.CodexInstallation, {
+              managedDirectory: "/fixture/managed",
+            }),
+            GatewayCredentials.layer.pipe(Layer.provideMerge(ServerSecretStore.layer)),
+            ServerSettingsService.layerTest({
+              providerInstances: { [instanceId]: { ...preset, driver: MODEL_GATEWAY_DRIVER } },
+            }),
+            Layer.succeed(SpawnExecutableResolution, () => "/fixture/codex"),
+            Layer.succeed(HostProcess.Environment, {}),
+          ).pipe(
+            Layer.provideMerge(
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-gateway-codex-exit-" }),
+            ),
+            Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        ),
+      );
+    }),
 );

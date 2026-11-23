@@ -304,7 +304,10 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
                 ),
                 Effect.mapError(() => unavailable("runtime-missing")),
               );
-              const launch = yield* acquireLaunch();
+              const grantScope = yield* Scope.fork(yield* Effect.scope);
+              const launch = yield* acquireLaunch().pipe(
+                Effect.provideService(Scope.Scope, grantScope),
+              );
               const config = {
                 ...codexBase,
                 binaryPath: launch.binaryPath,
@@ -325,7 +328,10 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
                 config,
                 environment: yield* mergeProviderProcessEnvironment("codex", config, [], host),
                 revision: launch.version,
-                gatewayRevoked: launch.revoked,
+                gatewayGrant: {
+                  revoked: launch.revoked,
+                  release: Scope.close(grantScope, Exit.void),
+                },
               };
             }),
           },

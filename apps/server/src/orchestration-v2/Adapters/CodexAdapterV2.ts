@@ -1562,7 +1562,7 @@ export interface CodexAppServerClientFactoryShape {
     readonly providerSessionId: OrchestrationV2ProviderSession["id"];
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly settings: CodexSettings;
-    readonly gatewayRevoked?: Effect.Effect<void>;
+    readonly gatewayGrant?: CodexEffectiveRuntime["gatewayGrant"];
     readonly environment: NodeJS.ProcessEnv;
   }) => Effect.Effect<
     CodexClient.CodexAppServerClient["Service"],
@@ -1903,7 +1903,7 @@ export const layerAppServerClientFactory: Layer.Layer<
               input.settings.launchArgs,
               input.environment,
               input.settings,
-              input.gatewayRevoked === undefined ? undefined : true,
+              input.gatewayGrant === undefined ? undefined : true,
             ),
           ),
           env: environment,
@@ -1920,10 +1920,13 @@ export const layerAppServerClientFactory: Layer.Layer<
               }),
           ),
         );
-        if (input.gatewayRevoked !== undefined) {
-          yield* input.gatewayRevoked.pipe(
-            Effect.andThen(handle.kill().pipe(Effect.ignore)),
-            Effect.forkScoped,
+        if (input.gatewayGrant !== undefined) {
+          yield* Effect.raceFirst(
+            handle.exitCode.pipe(Effect.ignore),
+            input.gatewayGrant.revoked.pipe(Effect.andThen(handle.kill().pipe(Effect.ignore))),
+          ).pipe(
+            Effect.ensuring(input.gatewayGrant.release),
+            Effect.forkScoped({ startImmediately: true }),
           );
         }
         // Its shells carry each thread's T3CODE_THREAD_ID, so port discovery reads listeners' threads.
@@ -2117,9 +2120,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           providerSessionId: input.providerSessionId,
           runtimePolicy: input.runtimePolicy,
           settings,
-          ...(resolvedRuntime?.gatewayRevoked === undefined
+          ...(resolvedRuntime?.gatewayGrant === undefined
             ? {}
-            : { gatewayRevoked: resolvedRuntime.gatewayRevoked }),
+            : { gatewayGrant: resolvedRuntime.gatewayGrant }),
           environment: resolvedRuntime?.environment ?? adapterOptions.environment,
         });
         const codexZone = codexTimeZone(resolvedRuntime?.environment ?? adapterOptions.environment);
