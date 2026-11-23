@@ -5,7 +5,7 @@ import { expect, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@t3tools/contracts";
 import { vi } from "vite-plus/test";
 
-import { hostSupported, resolveHostPaths } from "./paths.ts";
+import { hostSupported, readPrivateFile, resolveHostPaths } from "./paths.ts";
 
 vi.mock("node:fs", { spy: true });
 
@@ -56,3 +56,15 @@ it.skipIf(!hostSupported).each([
     }
   },
 );
+
+it.skipIf(!hostSupported)("treats a private record unlinked after open as absent", () => {
+  using temp = NodeFS.mkdtempDisposableSync(NodePath.join(NodeFS.realpathSync("/tmp"), "pd-"));
+  const file = NodePath.join(temp.path, "host.json");
+  NodeFS.writeFileSync(file, "old record", { mode: 0o600 });
+  const fstat = NodeFS.fstatSync;
+  using _replaced = vi.spyOn(NodeFS, "fstatSync").mockImplementationOnce((fd) => {
+    NodeFS.unlinkSync(file);
+    return fstat(fd);
+  });
+  expect(readPrivateFile(file, 128)).toBeUndefined();
+});
