@@ -12,10 +12,14 @@ management: `terminal:operate` is a shell as the server's user and
 `orchestration:operate` can start a full-access agent, and either can mint a
 session with every scope through `t3 auth session issue`, so withholding
 management from the default would not be a boundary. A narrower client gets
-explicit scopes. Creating another pairing link requires both `access:write` and
-every scope being delegated. The
-[auth handlers](../../apps/server/src/auth/http.ts) enforce this at issuance;
-client labels and device metadata have no authorization role.
+explicit scopes. Client labels and device metadata have no authorization role.
+
+`access:write` hands out what the session holds and revokes anything. Every
+route that returns a credential to the caller requires `access:write` and every
+scope that credential carries: a pairing link, an MCP sign-in approval, a link
+code from a linked environment, and a guest link, which reads a thread. Revoking
+is not capped by the caller's scopes. Admitting a T3 Connect device is not
+delegation; see [T3 Connect](./t3-connect.md).
 
 The access read model contains pairing metadata, never recoverable pairing
 secrets. Only the creation response returns the raw credential. Otherwise read
@@ -164,6 +168,8 @@ pairing's. A person starts it: the linking environment exposes it as a WebSocket
 RPC behind `access:write`, and the linked side as an HTTP route that accepts only
 a link's session. It is not an MCP tool, because a tool is reachable by whatever
 holds a thread credential, and hiding one from tool listings is only discovery.
+The same route mints a code that links another environment at a chosen access
+level, and the linking side's RPC requires the caller to hold that level's scopes.
 
 Issuer and resource URLs come from the request's Host and
 `X-Forwarded-Proto`, so one server answers over loopback, Tailscale Serve and a

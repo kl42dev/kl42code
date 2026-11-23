@@ -79,6 +79,9 @@ holds the same key; otherwise the device would mint itself a new session within
 seconds. While approval is off, every key that completes an
 exchange is recorded as trusted. Turning approval on therefore keeps current
 devices working and lists them for review, including any that got in before.
+Approving admits a device already signed in to the owner's cloud account and
+returns no credential to the approver, so `access:write` alone is enough, as it
+is for turning the setting off.
 See `issueConnectCredential` in the
 [environment auth service](../../apps/server/src/auth/EnvironmentAuth.ts).
 
