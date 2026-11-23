@@ -474,7 +474,7 @@ function restoreDiagnosticEnvelope(value: LogValue, envelope: LogRecord): LogVal
   }
   for (const [key, entry] of Object.entries(envelope)) {
     const current = value[key];
-    if (current === undefined) {
+    if (current === undefined || current === OPAQUE_OMITTED_MEDIA) {
       value[key] = entry;
     } else if (isLogRecord(current) && isLogRecord(entry)) {
       value[key] = restoreDiagnosticEnvelope(current, entry);
@@ -484,6 +484,7 @@ function restoreDiagnosticEnvelope(value: LogValue, envelope: LogRecord): LogVal
 }
 
 function snapshotProviderEvent(event: unknown, read: ReadProperty) {
+  // Reserve failure context before spending the body budget.
   const envelope = captureDiagnosticEnvelope(event, read);
   const ancestors = new WeakSet<object>();
   const serializers = new WeakMap<object, unknown>();
@@ -533,7 +534,6 @@ function snapshotProviderEvent(event: unknown, read: ReadProperty) {
   ): LogValue | undefined {
     if (remainingNodes <= 0) return omit();
     remainingNodes -= 1;
-    if (depth > MAX_RECORD_DEPTH) return OPAQUE_OMITTED_MEDIA;
     if (value === UNREADABLE) return omit();
     if (typeof value === "string") return fitsText(value) ? value : omit();
     if (typeof value === "number") return Number.isFinite(value) ? value : null;
@@ -541,6 +541,7 @@ function snapshotProviderEvent(event: unknown, read: ReadProperty) {
       if (value === null || typeof value === "boolean") return value;
       return typeof value === "bigint" ? omit() : undefined;
     }
+    if (depth >= MAX_RECORD_DEPTH) return OPAQUE_OMITTED_MEDIA;
     if (ancestors.has(value)) return omit();
     if (ArrayBuffer.isView(value) || NodeUtil.types.isAnyArrayBuffer(value)) {
       const length = read(value, "byteLength");
@@ -773,13 +774,8 @@ function imageBodyOmission(value: LogValue): OmittedMediaMetadata | undefined {
   return undefined;
 }
 
-interface MediaScan {
-  remainingEmbeddedNodes: number;
-}
-
 function sanitizeString(
   value: string,
-  scan: MediaScan,
   depth: number,
   jsonDepth: number,
 ): string | OmittedMediaMetadata {
@@ -801,8 +797,10 @@ function sanitizeString(
     ) {
       try {
         const parsed = JSON.parse(trimmed) as LogValue;
-        const sanitized = sanitizePlainValue(parsed, scan, depth + 1, jsonDepth + 1);
-        return sanitized === parsed ? value : JSON.stringify(sanitized);
+        if (!fitsRecordNodes(parsed)) return OPAQUE_OMITTED_MEDIA;
+        const sanitized = sanitizePlainValue(parsed, depth + 1, jsonDepth + 1);
+        if (sanitized === parsed) return value;
+        return fitsRecordNodes(sanitized) ? JSON.stringify(sanitized) : OPAQUE_OMITTED_MEDIA;
       } catch {
         if (MALFORMED_IMAGE_JSON_HINT.test(trimmed)) return OPAQUE_OMITTED_MEDIA;
       }
@@ -819,20 +817,25 @@ function sanitizeString(
 
 function sanitizePlainValue(
   value: LogValue,
-  scan: MediaScan,
   depth = 0,
   jsonDepth = 0,
   parentKey?: string,
   inImageContext = false,
 ): LogValue {
   if (depth > MAX_RECORD_DEPTH) return OPAQUE_OMITTED_MEDIA;
-  if (jsonDepth > 0 && scan.remainingEmbeddedNodes-- <= 0) return OPAQUE_OMITTED_MEDIA;
-  if (typeof value === "string") return sanitizeString(value, scan, depth, jsonDepth);
+  if (typeof value === "string") {
+    const sanitized = sanitizeString(value, depth, jsonDepth);
+    return depth === MAX_RECORD_DEPTH && typeof sanitized !== "string"
+      ? formatOmittedMediaPlaceholder(sanitized)
+      : sanitized;
+  }
+  if (depth === MAX_RECORD_DEPTH && value !== null && typeof value === "object") {
+    return OPAQUE_OMITTED_MEDIA;
+  }
   if (Array.isArray(value)) {
-    if (jsonDepth > 0 && value.length > scan.remainingEmbeddedNodes) return OPAQUE_OMITTED_MEDIA;
     let changed = false;
     const entries = value.map((entry) => {
-      const safe = sanitizePlainValue(entry, scan, depth + 1, jsonDepth);
+      const safe = sanitizePlainValue(entry, depth + 1, jsonDepth);
       changed ||= safe !== entry;
       return safe;
     });
@@ -841,7 +844,6 @@ function sanitizePlainValue(
   if (!isLogRecord(value)) return value;
 
   const keys = Object.keys(value);
-  if (jsonDepth > 0 && keys.length > scan.remainingEmbeddedNodes) return OPAQUE_OMITTED_MEDIA;
   if (value.type === "Buffer" && Array.isArray(value.data)) {
     return makeOmittedMedia(undefined, value.data.length);
   }
@@ -876,7 +878,7 @@ function sanitizePlainValue(
         continue;
       }
     }
-    const inspectedKey = sanitizeString(key, scan, depth + 1, jsonDepth);
+    const inspectedKey = sanitizeString(key, depth + 1, jsonDepth);
     let safeKey = key;
     if (inspectedKey !== key) {
       changed = true;
@@ -901,7 +903,7 @@ function sanitizePlainValue(
     const cleaned =
       binaryMime !== undefined && typeof entry === "string"
         ? makeOmittedMedia(binaryMime, approxBase64Bytes(entry, 0, entry.length))
-        : sanitizePlainValue(entry, scan, depth + 1, jsonDepth, key, imageChild);
+        : sanitizePlainValue(entry, depth + 1, jsonDepth, key, imageChild);
     changed ||= cleaned !== entry;
     entries.push([safeKey, cleaned]);
   }
@@ -960,19 +962,20 @@ function summarizeProviderEvent(value: LogValue): LogValue {
 
 function fitsRecordNodes(value: LogValue): boolean {
   let remaining = MAX_RECORD_NODES;
-  function fits(entry: LogValue | undefined): boolean {
+  function fits(entry: LogValue | undefined, depth: number): boolean {
     if (remaining-- <= 0) return false;
-    if (Array.isArray(entry)) return entry.every(fits);
-    return !isLogRecord(entry) || Object.values(entry).every(fits);
+    if (depth === MAX_RECORD_DEPTH) return true;
+    if (Array.isArray(entry)) return entry.every((child) => fits(child, depth + 1));
+    return !isLogRecord(entry) || Object.values(entry).every((child) => fits(child, depth + 1));
   }
-  return fits(value);
+  return fits(value, 0);
 }
 
 function prepareProviderEvent(event: unknown, stream?: EventNdjsonStream) {
   const read = makeSnapshotReader();
   if (stream !== undefined && !persistsProviderEvent(stream, event, read)) return undefined;
   const snapshot = snapshotProviderEvent(event, read);
-  const value = sanitizePlainValue(snapshot.value, { remainingEmbeddedNodes: MAX_RECORD_NODES });
+  const value = sanitizePlainValue(snapshot.value);
   if (!snapshot.summarize && fitsRecordNodes(value)) {
     const payload = JSON.stringify(value);
     if (Buffer.byteLength(payload) <= MAX_RECORD_BYTES) return { value, payload };
