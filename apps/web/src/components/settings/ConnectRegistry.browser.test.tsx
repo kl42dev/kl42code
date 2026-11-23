@@ -61,7 +61,8 @@ vi.mock(import("../../state/server"), async (original) => {
     ...mod,
     serverEnvironment: {
       ...mod.serverEnvironment,
-      configValueAtom: () => portableConfigAtom,
+      configValueAtom: (() =>
+        portableConfigAtom) as unknown as typeof mod.serverEnvironment.configValueAtom,
     },
   };
 });
