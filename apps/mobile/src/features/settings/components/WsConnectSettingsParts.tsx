@@ -1,10 +1,15 @@
-import { wsConnectIssueText, type WsConnectSettingsIssue } from "@t3tools/client-runtime/relay";
-import { useMessages } from "gt-react-native";
-import type { ReactNode } from "react";
+import {
+  wsConnectIssueText,
+  type WsConnectSettingsIssue,
+  type WsConnectSettingsResult,
+} from "@t3tools/client-runtime/relay";
+import { useGT, useMessages } from "gt-react-native";
+import { useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { KeyboardAvoidingView, Modal, Platform, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { AppText as Text } from "../../../components/ui/AppText";
+import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
+import { Button } from "../../../components/ui/Button";
 import { ScreenScrollView } from "../../../components/ui/ScreenScrollView";
 import { SheetHeader } from "../../../components/ui/SheetHeader";
 
@@ -62,5 +67,235 @@ export function WsConnectSheet({
         </View>
       </KeyboardAvoidingView>
     </Modal>
+  );
+}
+
+const pageSize = 20;
+const dateTimeFormat = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+
+export function wsConnectTime(value: string) {
+  return dateTimeFormat.format(Date.parse(value));
+}
+
+export function useWsConnectRequest() {
+  const [busy, setBusy] = useState(false);
+  const [issue, setIssue] = useState<WsConnectSettingsIssue | null>(null);
+  const inFlight = useRef(false);
+
+  async function run<A>(operation: () => Promise<WsConnectSettingsResult<A>>) {
+    if (inFlight.current) return { status: "stale" } as const;
+    inFlight.current = true;
+    setBusy(true);
+    setIssue(null);
+    const result = await operation();
+    inFlight.current = false;
+    setBusy(false);
+    if (result.status === "error") setIssue(result.issue);
+    return result;
+  }
+
+  return { busy, issue, run };
+}
+
+export function WsConnectSection({
+  title,
+  actions,
+  children,
+}: {
+  readonly title: string;
+  readonly actions?: ReactNode;
+  readonly children?: ReactNode;
+}) {
+  return (
+    <View className="gap-3 border-t border-border-subtle pt-4">
+      <Text accessibilityRole="header" className="text-sm font-t3-semibold">
+        {title}
+      </Text>
+      {actions ? <WsConnectActions>{actions}</WsConnectActions> : null}
+      {children}
+    </View>
+  );
+}
+
+export function WsConnectActions({ children }: { readonly children: ReactNode }) {
+  return <View className="flex-row flex-wrap items-start gap-2">{children}</View>;
+}
+
+export function WsConnectRow({ children }: { readonly children: ReactNode }) {
+  return <View className="gap-2 border-b border-border-subtle pb-3">{children}</View>;
+}
+
+export function WsConnectPagedList<Item>({
+  items,
+  renderItem,
+}: {
+  readonly items: readonly Item[];
+  readonly renderItem: (item: Item) => ReactNode;
+}) {
+  const gt = useGT();
+  const [visible, setVisible] = useState(pageSize);
+  return (
+    <View className="gap-3">
+      {items.slice(0, visible).map(renderItem)}
+      {visible < items.length ? (
+        <Button
+          size="compact"
+          label={gt("Load more")}
+          onPress={() => setVisible(visible + pageSize)}
+        />
+      ) : null}
+    </View>
+  );
+}
+
+export function WsConnectField({
+  label,
+  ...props
+}: ComponentProps<typeof AppTextInput> & { readonly label: string }) {
+  return (
+    <View className="gap-1">
+      <Text className="text-sm">{label}</Text>
+      <AppTextInput accessibilityLabel={label} {...props} />
+    </View>
+  );
+}
+
+export function WsConnectConfirmButton({
+  label,
+  title,
+  description,
+  disabled,
+  reason,
+  onConfirm,
+}: {
+  readonly label: string;
+  readonly title: string;
+  readonly description: string;
+  readonly disabled: boolean;
+  readonly reason?: string | undefined;
+  readonly onConfirm: () => void;
+}) {
+  const gt = useGT();
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Button
+        size="compact"
+        label={label}
+        disabled={disabled}
+        {...(reason && { accessibilityHint: reason })}
+        onPress={() => setOpen(true)}
+      />
+      {open ? (
+        <WsConnectSheet title={title} onClose={() => setOpen(false)}>
+          <Text className="text-sm text-foreground-muted">{description}</Text>
+          <WsConnectActions>
+            <Button label={gt("Cancel")} onPress={() => setOpen(false)} />
+            <Button
+              tone="danger"
+              label={label}
+              onPress={() => {
+                setOpen(false);
+                onConfirm();
+              }}
+            />
+          </WsConnectActions>
+        </WsConnectSheet>
+      ) : null}
+    </>
+  );
+}
+
+export function WsConnectTextAction({
+  label,
+  title,
+  field,
+  initialValue = "",
+  maxLength,
+  description,
+  disabled,
+  onSubmit,
+}: {
+  readonly label: string;
+  readonly title: string;
+  readonly field: string;
+  readonly initialValue?: string;
+  readonly maxLength: number;
+  readonly description?: string;
+  readonly disabled: boolean;
+  readonly onSubmit: (value: string) => Promise<WsConnectSettingsResult<unknown>>;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Button size="compact" label={label} disabled={disabled} onPress={() => setOpen(true)} />
+      {open ? (
+        <WsConnectTextForm
+          label={label}
+          title={title}
+          field={field}
+          initialValue={initialValue}
+          maxLength={maxLength}
+          description={description}
+          onSubmit={onSubmit}
+          onClose={() => setOpen(false)}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function WsConnectTextForm({
+  label,
+  title,
+  field,
+  initialValue,
+  maxLength,
+  description,
+  onSubmit,
+  onClose,
+}: {
+  readonly label: string;
+  readonly title: string;
+  readonly field: string;
+  readonly initialValue: string;
+  readonly maxLength: number;
+  readonly description: string | undefined;
+  readonly onSubmit: (value: string) => Promise<WsConnectSettingsResult<unknown>>;
+  readonly onClose: () => void;
+}) {
+  const [value, setValue] = useState(initialValue);
+  const { busy, issue, run } = useWsConnectRequest();
+  async function submit() {
+    if (!value.trim()) return;
+    const result = await run(() => onSubmit(value.trim()));
+    if (result.status === "ok") onClose();
+  }
+  return (
+    <WsConnectSheet title={title} onClose={onClose}>
+      <WsConnectField
+        label={field}
+        value={value}
+        autoComplete="off"
+        autoCapitalize="none"
+        autoCorrect={false}
+        editable={!busy}
+        maxLength={maxLength}
+        onChangeText={setValue}
+        onSubmitEditing={() => void submit()}
+      />
+      {description ? <Text className="text-sm text-foreground-muted">{description}</Text> : null}
+      <WsConnectIssueMessage issue={issue} />
+      <Button
+        tone="primary"
+        label={label}
+        disabled={!value.trim()}
+        loading={busy}
+        onPress={() => void submit()}
+      />
+    </WsConnectSheet>
   );
 }
