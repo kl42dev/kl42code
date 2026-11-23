@@ -148,7 +148,9 @@ function AccountRow({
   const protectedReason = lastAdmin
     ? gt("At least one enabled installation administrator must remain.")
     : undefined;
-  const promotionBlocked = isWsConnectAdminPromotionBlocked(user);
+  const promotionReason = isWsConnectAdminPromotionBlocked(user)
+    ? gt("Enable this account before making it an installation administrator.")
+    : undefined;
   const resetReason =
     user.role === "admin"
       ? gt("Reset invitations are available only for members.")
@@ -184,7 +186,8 @@ function AccountRow({
               ? gt("Remove administrator role")
               : gt("Make installation administrator")
           }
-          disabled={actions.disabled || lastAdmin || promotionBlocked}
+          disabled={actions.disabled || lastAdmin || promotionReason !== undefined}
+          accessibilityHint={protectedReason ?? promotionReason}
           onPress={() =>
             void change(() =>
               settings.updateUser(user.userId, {
@@ -210,10 +213,8 @@ function AccountRow({
       {protectedReason ? (
         <Text className="text-xs text-foreground-muted">{protectedReason}</Text>
       ) : null}
-      {promotionBlocked ? (
-        <Text className="text-xs text-foreground-muted">
-          {gt("Enable this account before making it an installation administrator.")}
-        </Text>
+      {promotionReason ? (
+        <Text className="text-xs text-foreground-muted">{promotionReason}</Text>
       ) : null}
       {resetReason ? <Text className="text-xs text-foreground-muted">{resetReason}</Text> : null}
       <WsConnectIssueMessage issue={request.issue} />

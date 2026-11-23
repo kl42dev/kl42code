@@ -12316,6 +12316,7 @@
   "593d169e1419d6c7": "This code and any password setup started with it will stop working. You can issue a new code later.",
   "14987bffe078aff3": "Rename {username}",
   "adbf9a05beb02163": "Close account",
+  "ff2dc91456bb03e7": "Close account for {username}",
   "ff93d94140852fef": "Close {username}’s account?",
   "645535f8502d3a76": "They can no longer sign in. Their username stays reserved and their Private Library is kept until you decide what to do with it. Closing the account cannot be undone.",
   "fdc8eec4a6e9fd26": "Invitation code",

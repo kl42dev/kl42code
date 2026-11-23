@@ -105,11 +105,11 @@ it("explains closure before writing and keeps the last administrator protected",
   const lastAdmin = screen
     .getByRole("listitem")
     .filter({ hasText: "admin · Installation administrator" })
-    .getByRole("button", { name: "Close account" });
-  const closeMember = screen
-    .getByRole("listitem")
-    .filter({ hasText: "river" })
-    .getByRole("button", { name: "Close account" });
+    .getByRole("button", { name: "Close account for admin" });
+  const river = screen.getByRole("listitem").filter({ hasText: "river" });
+  await expect.element(river.getByRole("button", { name: "Disable river" })).toBeEnabled();
+  await expect.element(river.getByRole("button", { name: "Rename river" })).toBeEnabled();
+  const closeMember = river.getByRole("button", { name: "Close account for river" });
   await expect.element(lastAdmin).toBeDisabled();
   await expect
     .element(lastAdmin)

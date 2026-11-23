@@ -106,6 +106,8 @@ function ActivationForm({
           importantForAutofill="no"
           autoCapitalize="none"
           autoCorrect={false}
+          spellCheck={false}
+          textContentType="none"
           secureTextEntry
           maxLength={ticket ? WS_CONNECT_PASSWORD_MAX_BYTES : 128}
           value={credential}

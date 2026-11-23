@@ -190,6 +190,11 @@ function AccountRow({
           size="sm"
           variant="outline"
           disabled={disabled || busy || lastAdmin}
+          aria-label={
+            user.enabled
+              ? gt("Disable {username}", { username: user.username })
+              : gt("Enable {username}", { username: user.username })
+          }
           aria-describedby={protectedReason ? id : undefined}
           onClick={() => void change(() => settings.setUserEnabled(user.userId, !user.enabled))}
         >
@@ -364,10 +369,12 @@ function RenameAccountButton({
   onChanged,
 }: AccountActionsProps & { readonly user: AccountTarget }) {
   const gt = useGT();
+  const title = gt("Rename {username}", { username: user.username });
   return (
     <WsConnectTextAction
       label={gt("Rename")}
-      title={gt("Rename {username}", { username: user.username })}
+      ariaLabel={title}
+      title={title}
       field={gt("Username")}
       maxLength={64}
       initialValue={user.username}
@@ -404,6 +411,7 @@ function CloseAccountButton({
     <>
       <WsConnectConfirmButton
         label={gt("Close account")}
+        ariaLabel={gt("Close account for {username}", { username: user.username })}
         title={gt("Close {username}’s account?", { username: user.username })}
         description={gt(
           "They can no longer sign in. Their username stays reserved and their Private Library is kept until you decide what to do with it. Closing the account cannot be undone.",

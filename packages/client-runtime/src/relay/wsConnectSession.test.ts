@@ -657,21 +657,29 @@ describe("WS Connect upgraded settings", () => {
     );
   });
 
-  it("treats a missing discovery route as legacy and switches on invitation_required", async () => {
+  it("discovers the upgraded settings when a legacy write requires invitations", async () => {
     const { controller, fetch, registry } = fixture();
     fetch
       .mockResolvedValueOnce(error(404))
       .mockResolvedValueOnce(auth(admin, firstToken))
-      .mockResolvedValueOnce(Response.json({ code: "invitation_required" }, { status: 409 }));
+      .mockResolvedValueOnce(Response.json({ code: "invitation_required" }, { status: 409 }))
+      .mockResolvedValueOnce(capabilities());
 
     expect(await controller.discoverSettings()).toEqual({ status: "ok", value: {} });
     await controller.signIn({ ...credentials, deviceLabel: "Desktop app" });
     expect(JSON.parse(String(fetch.mock.calls[1]?.[1]?.body))).not.toHaveProperty("deviceLabel");
     await controller.createUser({ username: "member", password });
     expect(registry.get(wsConnectSettingsCapabilitiesAtom).legacyWriteBlocked).toBe(true);
-    expect(registry.get(wsConnectSettingsCapabilitiesAtom).value).toEqual({ accountAdminV2: true });
+    expect(registry.get(wsConnectSettingsCapabilitiesAtom).value).toEqual({
+      accountAdminV2: true,
+      teamsV1: true,
+      auditV1: true,
+    });
     await controller.resetUserPassword(member.userId, { newPassword: password });
-    expect(fetch.mock.calls).toHaveLength(3);
+    expect(fetch.mock.calls.slice(2).map(([url]) => new URL(String(url)).pathname)).toEqual([
+      "/v1/ws-connect/admin/users",
+      "/v1/ws-connect/capabilities",
+    ]);
   });
 
   it("returns to legacy settings when discovery reports an older relay at the same address", async () => {

@@ -119,6 +119,7 @@ export function WsConnectPagedList<Item>({
 
 export function WsConnectConfirmButton({
   label,
+  ariaLabel,
   title,
   description,
   disabled,
@@ -126,6 +127,7 @@ export function WsConnectConfirmButton({
   onConfirm,
 }: {
   readonly label: string;
+  readonly ariaLabel?: string;
   readonly title: string;
   readonly description: string;
   readonly disabled: boolean;
@@ -144,6 +146,7 @@ export function WsConnectConfirmButton({
         variant="outline"
         disabled={disabled}
         aria-haspopup="dialog"
+        aria-label={ariaLabel}
         aria-describedby={describedBy}
         onClick={() => setOpen(true)}
       >
@@ -178,6 +181,7 @@ export function WsConnectConfirmButton({
 
 export function WsConnectTextAction({
   label,
+  ariaLabel,
   title,
   field,
   initialValue = "",
@@ -187,6 +191,7 @@ export function WsConnectTextAction({
   onSubmit,
 }: {
   readonly label: string;
+  readonly ariaLabel?: string;
   readonly title: string;
   readonly field: string;
   readonly initialValue?: string;
@@ -198,7 +203,9 @@ export function WsConnectTextAction({
   const [open, setOpen] = useState(false);
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger render={<Button variant="outline" size="sm" disabled={disabled} />}>
+      <DialogTrigger
+        render={<Button variant="outline" size="sm" disabled={disabled} aria-label={ariaLabel} />}
+      >
         {label}
       </DialogTrigger>
       {open ? (

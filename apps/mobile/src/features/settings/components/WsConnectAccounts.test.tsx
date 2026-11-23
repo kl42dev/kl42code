@@ -29,10 +29,19 @@ vi.mock("react-native", () => {
     },
     View: Container,
     KeyboardAvoidingView: Container,
-    Modal: ({ children, onRequestClose }: { children?: ReactNode; onRequestClose: () => void }) => (
+    Modal: ({
+      children,
+      onRequestClose,
+      onDismiss,
+    }: {
+      children?: ReactNode;
+      onRequestClose: () => void;
+      onDismiss?: () => void;
+    }) => (
       <div>
         {children}
         <button onClick={onRequestClose}>Dismiss sheet</button>
+        <button onClick={onDismiss}>Sheet dismissed</button>
       </div>
     ),
     Platform: { OS: "ios" },
@@ -59,15 +68,24 @@ vi.mock("../../../components/ui/AppText", () => ({
   ),
   AppTextInput: ({
     accessibilityLabel,
+    spellCheck,
+    secureTextEntry,
+    textContentType,
     value,
     onChangeText,
   }: {
     accessibilityLabel: string;
+    spellCheck?: boolean;
+    secureTextEntry?: boolean;
+    textContentType?: string;
     value: string;
     onChangeText: (text: string) => void;
   }) => (
     <input
       aria-label={accessibilityLabel}
+      type={secureTextEntry ? "password" : "text"}
+      spellCheck={spellCheck}
+      data-content-type={textContentType}
       value={value}
       onInput={(event) => onChangeText(event.currentTarget.value)}
       readOnly
@@ -91,13 +109,15 @@ vi.mock("../../../components/ui/Button", () => ({
     onPress,
     disabled,
     loading,
+    accessibilityHint,
   }: {
     label: string;
     onPress: () => void;
     disabled?: boolean;
     loading?: boolean;
+    accessibilityHint?: string;
   }) => (
-    <button disabled={disabled || loading} onClick={onPress}>
+    <button disabled={disabled || loading} aria-description={accessibilityHint} onClick={onPress}>
       {label}
     </button>
   ),
@@ -125,22 +145,26 @@ function setup() {
   };
   const previous = runtime.IS_REACT_ACT_ENVIRONMENT;
   runtime.IS_REACT_ACT_ENVIRONMENT = true;
+  const button = (label: string) =>
+    [...host.querySelectorAll("button")].find((entry) => entry.textContent === label);
+  const input = (label: string) =>
+    host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`);
   return {
     host,
+    button,
+    input,
     render: (component: ReactNode) => act(async () => root.render(component)),
     async click(label: string) {
-      const button = [...host.querySelectorAll("button")].find(
-        (entry) => entry.textContent === label,
-      );
-      if (!button) throw new Error(`Missing button: ${label}`);
-      await act(async () => button.click());
+      const target = button(label);
+      if (!target) throw new Error(`Missing button: ${label}`);
+      await act(async () => target.click());
     },
     async fill(label: string, value: string) {
-      const input = host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`);
-      if (!input) throw new Error(`Missing input: ${label}`);
+      const target = input(label);
+      if (!target) throw new Error(`Missing input: ${label}`);
       await act(async () => {
-        input.value = value;
-        input.dispatchEvent(new Event("input", { bubbles: true }));
+        target.value = value;
+        target.dispatchEvent(new Event("input", { bubbles: true }));
       });
     },
     async appState(state: AppStateStatus) {
@@ -167,26 +191,12 @@ it("covers an issued code offscreen and clears it on close without copying it au
     redeemedAt: null,
     ticketExpiresAt: null,
   };
-  const registry = AtomRegistry.make();
-  const fetch: typeof globalThis.fetch = async (input, init) => {
-    const path = new URL(String(input)).pathname;
-    if (path.endsWith("/capabilities")) return Response.json({ accountAdminV2: true });
-    if (path.endsWith("/login"))
-      return Response.json({ account: admin, expiresAt, accessToken: "T".repeat(43) });
-    if (path.endsWith("/users")) return Response.json({ users: [admin] });
+  const settings = await accountSettings([admin], (path, init) => {
     if (path.endsWith("/invitations") && init?.method === "POST") {
       return Response.json({ invitation, code }, { status: 201 });
     }
     return Response.json({ pendingUsers: [], invitations: [] });
-  };
-  const controller = createWsConnectSessionController({
-    origin: "https://relay.example.test",
-    registry,
-    fetch,
   });
-  await controller.discoverSettings();
-  await controller.signIn({ username: "admin", password: "test-password" });
-  const settings = registry.get(wsConnectSettingsSessionAtom)!;
   await using screen = setup();
   await screen.render(<WsConnectAccounts settings={settings} />);
   await screen.click("Invite someone");
@@ -207,6 +217,53 @@ it("covers an issued code offscreen and clears it on close without copying it au
   await screen.click("Done");
   await screen.click("Invite someone");
   expect(screen.host.textContent?.includes(code)).toBe(false);
+});
+
+async function accountSettings(
+  users: readonly (typeof admin)[],
+  handle: (path: string, init?: RequestInit) => Response = () =>
+    Response.json({ pendingUsers: [], invitations: [] }),
+) {
+  const registry = AtomRegistry.make();
+  const controller = createWsConnectSessionController({
+    origin: "https://relay.example.test",
+    registry,
+    fetch: async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith("/capabilities")) return Response.json({ accountAdminV2: true });
+      if (path.endsWith("/login")) {
+        return Response.json({ account: admin, expiresAt, accessToken: "T".repeat(43) });
+      }
+      if (path.endsWith("/users")) return Response.json({ users });
+      return handle(path, init);
+    },
+  });
+  await controller.discoverSettings();
+  await controller.signIn({ username: "admin", password: "fixture" });
+  return registry.get(wsConnectSettingsSessionAtom)!;
+}
+
+it("gives a reason to assistive technology for each blocked installation role change", async () => {
+  const settings = await accountSettings([
+    admin,
+    {
+      userId: "9be433f8-7e02-4559-8d3e-2a92614318d4",
+      username: "river",
+      role: "member",
+      enabled: false,
+    },
+  ]);
+  await using screen = setup();
+  await screen.render(<WsConnectAccounts settings={settings} />);
+  await screen.click("Load accounts");
+  const remove = screen.button("Remove administrator role");
+  expect(remove?.disabled).toBe(true);
+  expect(remove?.getAttribute("aria-description")).toMatch(
+    /at least one enabled installation administrator/i,
+  );
+  const promote = screen.button("Make installation administrator");
+  expect(promote?.disabled).toBe(true);
+  expect(promote?.getAttribute("aria-description")).toMatch(/enable this account/i);
 });
 
 async function activationController(
@@ -288,4 +345,31 @@ it("shows the activation wait as a status and clears it when the wait ends", asy
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("clears activation when native dismissal finishes", async () => {
+  const controller = await activationController(() => new Response(null, { status: 404 }));
+  await using screen = setup();
+  await screen.render(
+    <WsConnectActivation controller={controller} disabled={false} deviceLabel="iOS app" />,
+  );
+  await screen.click("Use an invitation code");
+  await screen.fill("Invitation code", "C".repeat(43));
+  await screen.click("Sheet dismissed");
+  expect(screen.input("Invitation code") === null).toBe(true);
+  await screen.click("Use an invitation code");
+  expect(screen.input("Invitation code")?.value).toBe("");
+});
+
+it("keeps keyboard assistance off for the activation credential field", async () => {
+  const controller = await activationController(() => new Response(null, { status: 404 }));
+  await using screen = setup();
+  await screen.render(
+    <WsConnectActivation controller={controller} disabled={false} deviceLabel="iOS app" />,
+  );
+  await screen.click("Use an invitation code");
+  const input = screen.input("Invitation code");
+  expect(input?.type).toBe("password");
+  expect(input?.getAttribute("spellcheck")).toBe("false");
+  expect(input?.getAttribute("data-content-type")).toBe("none");
 });

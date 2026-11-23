@@ -197,6 +197,7 @@ export function createWsConnectSessionController({
 
   async function readCapabilities(
     target: RelayBinding,
+    preserveInvitations: boolean,
   ): Promise<WsConnectSettingsResult<WsConnectCapabilities>> {
     const previous = capabilities();
     registry.set(wsConnectSettingsCapabilitiesAtom, { ...previous, pending: true, issue: null });
@@ -205,7 +206,7 @@ export function createWsConnectSessionController({
       if (binding !== target) return wsConnectSettingsStale;
       const latest = capabilities();
       const value =
-        latest.value !== previous.value && latest.legacyWriteBlocked
+        latest.legacyWriteBlocked && (preserveInvitations || latest.value !== previous.value)
           ? { ...discovered, accountAdminV2: true }
           : discovered;
       registry.set(wsConnectSettingsCapabilitiesAtom, {
@@ -223,6 +224,12 @@ export function createWsConnectSessionController({
     } finally {
       if (binding === target) discovery = undefined;
     }
+  }
+
+  function discoverSettings(preserveInvitations = false) {
+    if (!binding) return Promise.resolve(wsConnectSettingsStale);
+    discovery ??= readCapabilities(binding, preserveInvitations);
+    return discovery;
   }
   const update = (patch: Partial<WsConnectAccountState>) =>
     registry.set(wsConnectAccountAtom, { ...state(), ...patch });
@@ -429,6 +436,8 @@ export function createWsConnectSessionController({
           value: { ...capabilities().value, accountAdminV2: true },
           legacyWriteBlocked: true,
         });
+        if (discovery) await discovery;
+        if (current()) await discoverSettings(true);
       } else {
         const waitSeconds =
           status === 429 ? wsConnectWaitSeconds(wsConnectSettingsIssue(error)) : undefined;
@@ -617,11 +626,7 @@ export function createWsConnectSessionController({
 
   return {
     setOrigin,
-    discoverSettings: () => {
-      if (!binding) return Promise.resolve(wsConnectSettingsStale);
-      discovery ??= readCapabilities(binding);
-      return discovery;
-    },
+    discoverSettings: () => discoverSettings(),
     redeemInvitation: async (
       code: string,
       signal?: AbortSignal,
