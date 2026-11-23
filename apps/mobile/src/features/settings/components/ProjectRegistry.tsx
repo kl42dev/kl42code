@@ -26,6 +26,7 @@ import {
   ConnectRegistryStatus,
   RegistryManagementNotice,
   RegistryRemovalConfirm,
+  RegistrySpacePicker,
   useRegistrySpaceLabel,
 } from "./ConnectRegistryParts";
 
@@ -57,7 +58,8 @@ function ProjectRegistryForm(
   const { workflow, state } = props;
   const { scopeVersion } = state;
   const spaceLabel = useRegistrySpaceLabel();
-  const space = spaceLabel(state.space);
+  const space = spaceLabel(state);
+  const manageDisabled = state.busy || !state.canManage;
   const [name, setName] = useState("");
   const [git, setGit] = useState(EMPTY_GIT);
   const [kind, setKind] = useState<ConnectRegistryPlacementKind>("checkout");
@@ -79,6 +81,10 @@ function ProjectRegistryForm(
         )}
       </Text>
       <ConnectRegistryStatus state={state} onRefresh={() => void workflow.refresh(scopeVersion)} />
+      <RegistrySpacePicker
+        state={state}
+        onSelect={(nextSpace) => void workflow.selectSpace(scopeVersion, nextSpace)}
+      />
       <RegistryManagementNotice state={state} />
       <RegistryRemovalConfirm state={state} workflow={workflow} />
       {ready && state.projects && linked ? (
@@ -93,54 +99,50 @@ function ProjectRegistryForm(
             {gt("Desired selection")}
           </Text>
           <SelectionEntries state={state} entries={linked.project.desiredSelection} />
-          {state.canManage ? (
-            <>
-              <Button
-                tone="secondary"
-                disabled={state.busy || props.savedEntries === null}
-                onPress={() =>
-                  props.savedEntries &&
-                  void workflow.reportObservation(scopeVersion, {
-                    projectId: linked.project.projectId,
-                    ...placement,
-                    savedEntries: props.savedEntries,
-                  })
-                }
-                label={gt("Report saved selection")}
-              />
-              <Button
-                tone="secondary"
-                disabled={state.busy || state.draft !== null}
-                onPress={() => workflow.beginEdit(scopeVersion, linked.project.projectId)}
-                label={gt("Edit registry project")}
-              />
-              <Button
-                tone="danger"
-                disabled={state.busy}
-                onPress={() =>
-                  workflow.requestRemoval(scopeVersion, {
-                    kind: "placement",
-                    projectId: linked.project.projectId,
-                    ...placement,
-                    expectedRevision: linked.placement.revision,
-                  })
-                }
-                label={gt("Unlink this checkout")}
-              />
-              {props.savedEntries === null ? (
-                <Text className="text-xs text-foreground-muted">
-                  {gt("Refresh the local Library to report this checkout's saved selection.")}
-                </Text>
-              ) : null}
-              {state.draft?.projectId === linked.project.projectId ? (
-                <ProjectDraftEditor
-                  state={state}
-                  workflow={workflow}
-                  savedEntries={props.savedEntries}
-                  inspected={props.inspected}
-                />
-              ) : null}
-            </>
+          <Button
+            tone="secondary"
+            disabled={manageDisabled || props.savedEntries === null}
+            onPress={() =>
+              props.savedEntries &&
+              void workflow.reportObservation(scopeVersion, {
+                projectId: linked.project.projectId,
+                ...placement,
+                savedEntries: props.savedEntries,
+              })
+            }
+            label={gt("Report saved selection")}
+          />
+          <Button
+            tone="secondary"
+            disabled={manageDisabled || state.draft !== null}
+            onPress={() => workflow.beginEdit(scopeVersion, linked.project.projectId)}
+            label={gt("Edit registry project")}
+          />
+          <Button
+            tone="danger"
+            disabled={manageDisabled}
+            onPress={() =>
+              workflow.requestRemoval(scopeVersion, {
+                kind: "placement",
+                projectId: linked.project.projectId,
+                ...placement,
+                expectedRevision: linked.placement.revision,
+              })
+            }
+            label={gt("Unlink this checkout")}
+          />
+          {state.canManage && props.savedEntries === null ? (
+            <Text className="text-xs text-foreground-muted">
+              {gt("Refresh the local Library to report this checkout's saved selection.")}
+            </Text>
+          ) : null}
+          {state.canManage && state.draft?.projectId === linked.project.projectId ? (
+            <ProjectDraftEditor
+              state={state}
+              workflow={workflow}
+              savedEntries={props.savedEntries}
+              inspected={props.inspected}
+            />
           ) : null}
         </View>
       ) : null}
@@ -159,80 +161,80 @@ function ProjectRegistryForm(
               label={gt("Load more projects")}
             />
           ) : null}
-          {state.canManage ? (
-            <>
-              <Menu
+          <View pointerEvents={manageDisabled ? "none" : "auto"}>
+            <Menu
+              accessibilityLabel={gt("Placement kind")}
+              actions={(["checkout", "worktree"] as const).map((value) => ({
+                id: value,
+                title: kindLabel(value),
+                state: value === kind ? ("on" as const) : ("off" as const),
+              }))}
+              onPressAction={({ nativeEvent }) =>
+                setKind(nativeEvent.event === "worktree" ? "worktree" : "checkout")
+              }
+            >
+              <Pressable
+                accessibilityRole="button"
                 accessibilityLabel={gt("Placement kind")}
-                actions={(["checkout", "worktree"] as const).map((value) => ({
-                  id: value,
-                  title: kindLabel(value),
-                  state: value === kind ? ("on" as const) : ("off" as const),
-                }))}
-                onPressAction={({ nativeEvent }) =>
-                  setKind(nativeEvent.event === "worktree" ? "worktree" : "checkout")
-                }
+                accessibilityState={{ disabled: manageDisabled }}
+                disabled={manageDisabled}
+                className="min-h-11 flex-row items-center justify-between gap-3 rounded-xl bg-card px-3 active:opacity-70"
               >
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={gt("Placement kind")}
-                  className="min-h-11 flex-row items-center justify-between gap-3 rounded-xl bg-card px-3 active:opacity-70"
-                >
-                  <Text className="shrink text-sm text-foreground">{kindLabel(kind)}</Text>
-                  <SymbolView name="chevron.down" size={14} tintColorClassName="accent-chevron" />
-                </Pressable>
-              </Menu>
-              {state.projects.items.map((project) => (
-                <Button
-                  key={project.projectId}
-                  tone="secondary"
-                  disabled={state.busy}
-                  onPress={() =>
-                    void workflow.link(scopeVersion, {
-                      projectId: project.projectId,
-                      ...placement,
-                      kind,
-                    })
-                  }
-                  label={gt("Link this checkout to {name} in {space}", {
-                    name: project.name,
-                    space,
-                  })}
-                />
-              ))}
-              <Text className="text-xs font-t3-semibold text-foreground">
-                {gt("Register a new registry project")}
-              </Text>
-              <AppTextInput
-                accessibilityLabel={gt("Project name")}
-                placeholder={gt("Project name")}
-                value={name}
-                onChangeText={setName}
-                editable={!state.busy}
-                className={INPUT_CLASS}
-              />
-              <GitFields git={git} onChange={setGit} disabled={state.busy} />
-              <Button
-                tone="secondary"
-                disabled={state.busy || !name.trim()}
-                onPress={() =>
-                  void workflow.register(scopeVersion, {
-                    name,
-                    git,
-                    desiredSelection: [],
-                    placement: { ...placement, kind },
-                  })
-                }
-                label={gt("Register and link in {space}", { space })}
-              />
-              {state.registrationId ? (
-                <Button
-                  tone="secondary"
-                  disabled={state.busy}
-                  onPress={() => workflow.cancelRegistration(scopeVersion)}
-                  label={gt("Start a new registration")}
-                />
-              ) : null}
-            </>
+                <Text className="shrink text-sm text-foreground">{kindLabel(kind)}</Text>
+                <SymbolView name="chevron.down" size={14} tintColorClassName="accent-chevron" />
+              </Pressable>
+            </Menu>
+          </View>
+          {state.projects.items.map((project) => (
+            <Button
+              key={project.projectId}
+              tone="secondary"
+              disabled={manageDisabled}
+              onPress={() =>
+                void workflow.link(scopeVersion, {
+                  projectId: project.projectId,
+                  ...placement,
+                  kind,
+                })
+              }
+              label={gt("Link this checkout to {name} in {space}", {
+                name: project.name,
+                space,
+              })}
+            />
+          ))}
+          <Text className="text-xs font-t3-semibold text-foreground">
+            {gt("Register a new registry project in {space}", { space })}
+          </Text>
+          <AppTextInput
+            accessibilityLabel={gt("Project name")}
+            placeholder={gt("Project name")}
+            value={name}
+            onChangeText={setName}
+            editable={!manageDisabled}
+            className={INPUT_CLASS}
+          />
+          <GitFields git={git} onChange={setGit} disabled={manageDisabled} />
+          <Button
+            tone="secondary"
+            disabled={manageDisabled || !name.trim()}
+            onPress={() =>
+              void workflow.register(scopeVersion, {
+                name,
+                git,
+                desiredSelection: [],
+                placement: { ...placement, kind },
+              })
+            }
+            label={gt("Register and link in {space}", { space })}
+          />
+          {state.canManage && state.registrationId ? (
+            <Button
+              tone="secondary"
+              disabled={state.busy}
+              onPress={() => workflow.cancelRegistration(scopeVersion)}
+              label={gt("Start a new registration")}
+            />
           ) : null}
         </View>
       ) : null}

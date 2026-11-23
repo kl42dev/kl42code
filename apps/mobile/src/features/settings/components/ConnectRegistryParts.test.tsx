@@ -1,0 +1,377 @@
+import { RegistryContext } from "@effect/atom-react";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import type {
+  ConnectRegistryProjectId,
+  ConnectRegistryScope,
+} from "@t3tools/contracts/connectRegistry";
+import type { LibraryPackageId, LibraryRevisionId } from "@t3tools/contracts/library";
+import type { WsConnectMyTeam } from "@t3tools/contracts/wsConnectAuth";
+import {
+  connectRegistryTeamScope,
+  type ConnectRegistryState,
+  type ConnectRegistryWorkflow,
+} from "@t3tools/client-runtime/state/connectRegistry";
+import { AtomRegistry } from "effect/reactivity";
+import type { ReactNode } from "react";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+type MenuAction = { readonly id: string; readonly title: string; readonly state?: "on" | "off" };
+type CapturedMenu = {
+  readonly actions: ReadonlyArray<MenuAction>;
+  readonly onPressAction: (event: { readonly nativeEvent: { readonly event: string } }) => void;
+};
+type CapturedSegmented = {
+  readonly options: ReadonlyArray<{ readonly value: string; readonly label: string }>;
+  readonly selected: string;
+  readonly onSelect: (value: string) => void;
+};
+type CapturedButton = {
+  readonly label: string;
+  readonly disabled?: boolean;
+  readonly onPress: () => void;
+};
+
+const captured = vi.hoisted(() => ({
+  menu: null as CapturedMenu | null,
+  segmented: null as CapturedSegmented | null,
+  buttons: new Map<string, CapturedButton>(),
+  workflowState: null as ConnectRegistryState | null,
+  workflow: null as ConnectRegistryWorkflow | null,
+}));
+
+vi.mock("react-native", () => ({
+  View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Pressable: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+}));
+vi.mock("@react-navigation/native", () => ({
+  CommonActions: { navigate: vi.fn() },
+  useNavigation: () => ({ dispatch: vi.fn() }),
+}));
+vi.mock("../../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
+vi.mock("../../../components/ui/AppText", () => ({
+  AppText: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
+  AppTextInput: () => null,
+}));
+vi.mock("../../../components/ui/Button", () => ({
+  Button: (props: CapturedButton) => {
+    captured.buttons.set(props.label, props);
+    return (
+      <button type="button" disabled={props.disabled} onClick={props.onPress}>
+        {props.label}
+      </button>
+    );
+  },
+}));
+vi.mock("../../../components/ui/Menu", () => ({
+  Menu: (props: CapturedMenu & { readonly children?: ReactNode }) => {
+    captured.menu = { actions: props.actions, onPressAction: props.onPressAction };
+    return <div>{props.children}</div>;
+  },
+}));
+vi.mock("../../../components/ui/SegmentedControl", () => ({
+  SegmentedControl: (props: CapturedSegmented) => {
+    captured.segmented = props;
+    return null;
+  },
+}));
+vi.mock("../../../i18n/I18nProvider", () => ({
+  I18nProvider: ({ children }: { children?: ReactNode }) => <>{children}</>,
+}));
+vi.mock("../../cloud/publicConfig", () => ({
+  isWsConnectAvailable: () => true,
+}));
+vi.mock("../../cloud/wsConnect", () => ({
+  useHasConnectRegistryPublicConfig: () => true,
+}));
+vi.mock("../../../state/connectRegistry", () => ({
+  useConnectRegistryWorkflow: () => [captured.workflow, captured.workflowState] as const,
+}));
+vi.mock("../../../state/environments", () => ({
+  useEnvironments: () => ({ environments: [] }),
+}));
+vi.mock("../../../state/library", () => ({ library: {} }));
+vi.mock("../../../state/server", () => ({ serverEnvironment: {} }));
+vi.mock("./SettingsSection", () => ({
+  SettingsSection: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+}));
+
+import { RegistryManagementNotice, RegistrySpacePicker } from "./ConnectRegistryParts";
+import { ConnectRegistrySettings } from "./ConnectRegistrySettings";
+
+const alphaTeam: WsConnectMyTeam = {
+  id: "11111111-1111-4111-8111-111111111111",
+  name: "Alpha",
+  archivedAt: null,
+  legacyDefault: false,
+  role: "admin",
+};
+const betaTeam: WsConnectMyTeam = {
+  id: "22222222-2222-4222-8222-222222222222",
+  name: "Beta",
+  archivedAt: null,
+  legacyDefault: false,
+  role: "member",
+};
+const legacyTeam: WsConnectMyTeam = {
+  id: "33333333-3333-4333-8333-333333333333",
+  name: "Team",
+  archivedAt: null,
+  legacyDefault: true,
+  role: "admin",
+};
+
+const packageId = "acme.kit" as LibraryPackageId;
+const revA = `sha256:${"a".repeat(64)}` as LibraryRevisionId;
+const revB = `sha256:${"b".repeat(64)}` as LibraryRevisionId;
+
+function makeState(overrides: Partial<ConnectRegistryState> = {}): ConnectRegistryState {
+  return {
+    accountId: "user-1",
+    scopeVersion: 1,
+    space: "private",
+    teamAvailable: true,
+    teamScopes: true,
+    teams: [alphaTeam, betaTeam],
+    activeTeam: null,
+    canManage: true,
+    availability: {
+      status: "ready",
+      capabilities: {
+        schemaVersion: 1,
+        portableSchemaVersion: 1,
+        limits: {
+          revisionDecodedBytes: 1,
+          revisionFiles: 1,
+          requestBodyBytes: 1,
+          accountStoredBytes: 1,
+          accountRevisions: 1,
+          accountProjects: 1,
+          projectPlacements: 1,
+          selectionEntries: 1,
+          pageSize: 1,
+        },
+        teamScopes: true,
+        publisherAttribution: true,
+      },
+    },
+    refreshing: false,
+    refreshError: null,
+    busy: false,
+    error: null,
+    packages: {
+      items: [{ packageId, revisionCount: 2, latestPublishedAt: "2026-11-22T00:00:00.000Z" }],
+      nextCursor: null,
+    },
+    revisions: {
+      packageId,
+      items: [
+        {
+          packageId,
+          revisionId: revA,
+          version: "2.0",
+          name: "Kit",
+          fileCount: 1,
+          totalBytes: 12,
+          sourceEnvironmentId: null,
+          publishedAt: "2026-11-22T00:00:00.000Z",
+          publisher: { userId: "44444444-4444-4444-8444-444444444444", username: "alice" },
+        },
+        {
+          packageId,
+          revisionId: revB,
+          version: "1.0",
+          name: "Kit",
+          fileCount: 1,
+          totalBytes: 12,
+          sourceEnvironmentId: null,
+          publishedAt: "2026-10-01T00:00:00.000Z",
+        },
+      ],
+      nextCursor: null,
+    },
+    projects: {
+      items: [
+        {
+          projectId: "p1" as ConnectRegistryProjectId,
+          name: "Site",
+          gitReference: null,
+          desiredSelection: [],
+          revision: 1,
+          createdAt: "2026-11-22T00:00:00.000Z",
+          updatedAt: "2026-11-22T00:00:00.000Z",
+          placements: [
+            {
+              environmentId: EnvironmentId.make("env-1"),
+              localProjectId: ProjectId.make("local-1"),
+              kind: "checkout",
+              observation: null,
+              revision: 1,
+              linkedAt: "2026-11-22T00:00:00.000Z",
+              updatedAt: "2026-11-22T00:00:00.000Z",
+            },
+          ],
+        },
+      ],
+      nextCursor: null,
+    },
+    publish: null,
+    published: null,
+    pull: null,
+    pulled: null,
+    removal: null,
+    registrationId: null,
+    draft: null,
+    ...overrides,
+  };
+}
+
+let container: HTMLDivElement;
+let root: Root;
+let registry: AtomRegistry.AtomRegistry;
+
+beforeEach(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  container = document.createElement("div");
+  root = createRoot(container);
+  registry = AtomRegistry.make();
+  captured.menu = null;
+  captured.segmented = null;
+  captured.buttons.clear();
+  captured.workflowState = null;
+  captured.workflow = null;
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  registry.dispose();
+});
+
+describe("Mobile ConnectRegistry team picker and settings", () => {
+  it("renders a Menu with Private and each team's role when in multiple teams", () => {
+    const onSelect = vi.fn<(space: ConnectRegistryScope) => void>();
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <RegistrySpacePicker state={makeState()} onSelect={onSelect} />
+        </RegistryContext.Provider>,
+      ),
+    );
+
+    expect(captured.segmented).toBeNull();
+    expect(captured.menu?.actions).toEqual([
+      { id: "private", title: "Private Library", state: "on" },
+      { id: connectRegistryTeamScope(alphaTeam.id), title: "Alpha · Team admin", state: "off" },
+      { id: connectRegistryTeamScope(betaTeam.id), title: "Beta · Member", state: "off" },
+    ]);
+
+    act(() =>
+      captured.menu?.onPressAction({
+        nativeEvent: { event: connectRegistryTeamScope(betaTeam.id) },
+      }),
+    );
+    expect(onSelect).toHaveBeenCalledExactlyOnceWith(connectRegistryTeamScope(betaTeam.id));
+  });
+
+  it("keeps the two-way SegmentedControl with no extra chrome for one team and older relays", () => {
+    const onSelect = vi.fn<(space: ConnectRegistryScope) => void>();
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <RegistrySpacePicker
+            state={makeState({ teams: [legacyTeam], teamScopes: true })}
+            onSelect={onSelect}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+
+    const readSegmented = () => captured.segmented;
+    expect(captured.menu).toBeNull();
+    expect(readSegmented()?.options).toEqual([
+      { value: "private", label: "Private Library" },
+      { value: connectRegistryTeamScope(legacyTeam.id), label: "Team Library" },
+    ]);
+
+    captured.segmented = null;
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <RegistrySpacePicker
+            state={makeState({ teams: [], teamScopes: false, teamAvailable: true })}
+            onSelect={onSelect}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(readSegmented()?.options).toEqual([
+      { value: "private", label: "Private Library" },
+      { value: "team", label: "Team Library" },
+    ]);
+  });
+
+  it("shows publisher names and unknown, and disables admin controls for a team member", () => {
+    captured.workflowState = makeState({
+      space: connectRegistryTeamScope(betaTeam.id),
+      activeTeam: betaTeam,
+      canManage: false,
+    });
+    captured.workflow = {
+      refresh: vi.fn(),
+      selectSpace: vi.fn(),
+      openPackage: vi.fn(),
+      loadMorePackages: vi.fn(),
+      loadMoreProjects: vi.fn(),
+      loadMoreRevisions: vi.fn(),
+      previewPull: vi.fn(),
+      cancelPull: vi.fn(),
+      confirmPull: vi.fn(),
+      requestRemoval: vi.fn(),
+      cancelRemoval: vi.fn(),
+      confirmRemoval: vi.fn(),
+    } as unknown as ConnectRegistryWorkflow;
+
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <ConnectRegistrySettings />
+        </RegistryContext.Provider>,
+      ),
+    );
+
+    expect(container.textContent).toContain("Published by alice");
+    expect(container.textContent).toContain("Published by unknown");
+    expect(container.textContent).toContain(
+      "You are a member of Beta. Only team administrators can change projects and placements or remove published revisions.",
+    );
+    expect(captured.buttons.get("Remove from registry")?.disabled).toBe(true);
+    expect(captured.buttons.get("Unlink")?.disabled).toBe(true);
+    expect(captured.buttons.get("Remove registry project")?.disabled).toBe(true);
+    expect(captured.buttons.get("Review pull")?.disabled).toBe(false);
+  });
+
+  it("hides the member notice in Private and shows it in a member team scope", () => {
+    act(() =>
+      root.render(
+        <RegistryManagementNotice
+          state={makeState({ space: "private", activeTeam: null, canManage: true })}
+        />,
+      ),
+    );
+    expect(container.textContent).toBe("");
+
+    act(() =>
+      root.render(
+        <RegistryManagementNotice
+          state={makeState({
+            space: connectRegistryTeamScope(betaTeam.id),
+            activeTeam: betaTeam,
+            canManage: false,
+          })}
+        />,
+      ),
+    );
+    expect(container.textContent).toContain("You are a member of Beta.");
+  });
+});

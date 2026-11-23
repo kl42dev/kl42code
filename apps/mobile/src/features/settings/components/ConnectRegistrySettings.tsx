@@ -24,6 +24,7 @@ import {
   RegistrySpacePicker,
   RevisionFileList,
   useRegistrySpaceLabel,
+  useRevisionPublisherText,
 } from "./ConnectRegistryParts";
 import { ObservationLine, SelectionEntries } from "./ProjectRegistry";
 import { SettingsSection } from "./SettingsSection";
@@ -43,6 +44,7 @@ function TranslatedConnectRegistrySettings() {
   const [workflow, state] = useConnectRegistryWorkflow();
   const { scopeVersion, pull } = state;
   const spaceLabel = useRegistrySpaceLabel();
+  const publisherText = useRevisionPublisherText();
   const { environments } = useEnvironments();
   const labels = new Map(environments.map((entry) => [entry.environmentId, entry.label]));
   const ready = state.availability.status === "ready";
@@ -104,10 +106,13 @@ function TranslatedConnectRegistrySettings() {
         {pull ? (
           <View className="gap-3 border-t border-border-subtle pt-3">
             <Text className="text-sm font-t3-semibold text-foreground">
-              {gt("Review revision from {space}", { space: spaceLabel(state.space) })}
+              {gt("Review revision from {space}", { space: spaceLabel(state) })}
             </Text>
             <Text selectable className="text-xs text-foreground-muted">
               {pull.packageId} · {pull.summary.version ?? ""} · {pull.revisionId}
+            </Text>
+            <Text selectable className="text-xs text-foreground-muted">
+              {publisherText(pull.summary.publisher)} · {pull.summary.publishedAt}
             </Text>
             <Text className="text-xs text-foreground-muted">
               {gt("Files")}: {pull.files.length} · {pull.totalBytes} B
@@ -196,38 +201,34 @@ function TranslatedConnectRegistrySettings() {
                       · {placement.localProjectId}
                     </Text>
                     <ObservationLine project={project} placement={placement} />
-                    {state.canManage ? (
-                      <Button
-                        tone="danger"
-                        disabled={state.busy}
-                        onPress={() =>
-                          workflow.requestRemoval(state.scopeVersion, {
-                            kind: "placement",
-                            projectId: project.projectId,
-                            environmentId: placement.environmentId as EnvironmentId,
-                            localProjectId: placement.localProjectId,
-                            expectedRevision: placement.revision,
-                          })
-                        }
-                        label={gt("Unlink")}
-                      />
-                    ) : null}
+                    <Button
+                      tone="danger"
+                      disabled={state.busy || !state.canManage}
+                      onPress={() =>
+                        workflow.requestRemoval(state.scopeVersion, {
+                          kind: "placement",
+                          projectId: project.projectId,
+                          environmentId: placement.environmentId as EnvironmentId,
+                          localProjectId: placement.localProjectId,
+                          expectedRevision: placement.revision,
+                        })
+                      }
+                      label={gt("Unlink")}
+                    />
                   </View>
                 ))}
-                {state.canManage ? (
-                  <Button
-                    tone="danger"
-                    disabled={state.busy}
-                    onPress={() =>
-                      workflow.requestRemoval(state.scopeVersion, {
-                        kind: "project",
-                        projectId: project.projectId,
-                        expectedRevision: project.revision,
-                      })
-                    }
-                    label={gt("Remove registry project")}
-                  />
-                ) : null}
+                <Button
+                  tone="danger"
+                  disabled={state.busy || !state.canManage}
+                  onPress={() =>
+                    workflow.requestRemoval(state.scopeVersion, {
+                      kind: "project",
+                      projectId: project.projectId,
+                      expectedRevision: project.revision,
+                    })
+                  }
+                  label={gt("Remove registry project")}
+                />
               </View>
             ))}
             {state.projects.nextCursor ? (
@@ -250,6 +251,7 @@ function RevisionList(props: {
   readonly state: ConnectRegistryState;
 }) {
   const gt = useGT();
+  const publisherText = useRevisionPublisherText();
   const { workflow, state } = props;
   const revisions = state.revisions;
   if (!revisions) return null;
@@ -262,7 +264,7 @@ function RevisionList(props: {
             {revision.totalBytes} B · {revision.publishedAt}
           </Text>
           <Text selectable className="text-xs text-foreground-muted">
-            {revision.revisionId}
+            {publisherText(revision.publisher)} · {revision.revisionId}
           </Text>
           <Button
             tone="secondary"
@@ -275,20 +277,18 @@ function RevisionList(props: {
             }
             label={gt("Review pull")}
           />
-          {state.canManage ? (
-            <Button
-              tone="danger"
-              disabled={state.busy}
-              onPress={() =>
-                workflow.requestRemoval(state.scopeVersion, {
-                  kind: "revision",
-                  packageId: revision.packageId as LibraryPackageId,
-                  revisionId: revision.revisionId,
-                })
-              }
-              label={gt("Remove from registry")}
-            />
-          ) : null}
+          <Button
+            tone="danger"
+            disabled={state.busy || !state.canManage}
+            onPress={() =>
+              workflow.requestRemoval(state.scopeVersion, {
+                kind: "revision",
+                packageId: revision.packageId as LibraryPackageId,
+                revisionId: revision.revisionId,
+              })
+            }
+            label={gt("Remove from registry")}
+          />
         </View>
       ))}
       {revisions.nextCursor ? (
