@@ -201,18 +201,13 @@ function AccountPanel({
           />
           {origin.startsWith("https:") ? <TeamHostMemberPanel /> : null}
           {account.role === "admin" ? (
-            <>
-              <UsersPanel
-                controller={controller}
-                account={account}
-                users={state.users}
-                busy={busy}
-              />
-              <TeamHostManagement
-                users={state.users}
-                onLoadUsers={() => void controller.listUsers()}
-              />
-            </>
+            <UsersPanel controller={controller} account={account} users={state.users} busy={busy} />
+          ) : null}
+          {origin.startsWith("https:") ? (
+            <TeamHostManagement
+              users={state.users}
+              onLoadUsers={() => void controller.listUsers()}
+            />
           ) : null}
         </View>
       ) : (

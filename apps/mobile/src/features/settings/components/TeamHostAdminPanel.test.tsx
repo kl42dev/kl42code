@@ -1,0 +1,304 @@
+import type {
+  TeamHostAdminController,
+  TeamHostAdminState,
+} from "@t3tools/client-runtime/relay/team-host-admin";
+import type { TeamHostDirectoryView } from "@t3tools/client-runtime/relay/team-host-settings";
+import { EnvironmentId } from "@t3tools/contracts";
+import {
+  TEAM_HOST_PERMISSIONS,
+  teamHostLinkVisibilityNotice,
+} from "@t3tools/contracts/teamHostAccess";
+import type { ReactNode } from "react";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+const buttons = vi.hoisted(() => new Map<string, { disabled?: boolean; onPress?: () => void }>());
+
+vi.mock("react-native", () => ({
+  Alert: { alert: vi.fn() },
+  View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+}));
+vi.mock("../../../components/ui/AppText", () => ({
+  AppText: ({
+    children,
+    accessibilityRole,
+  }: {
+    children?: ReactNode;
+    accessibilityRole?: string;
+  }) => <span data-role={accessibilityRole}>{children}</span>,
+  AppTextInput: ({
+    accessibilityLabel,
+    editable,
+  }: {
+    accessibilityLabel?: string;
+    editable?: boolean;
+  }) => <input aria-label={accessibilityLabel} disabled={editable === false} readOnly />,
+}));
+vi.mock("../../../components/ui/Button", () => ({
+  Button: ({
+    label,
+    disabled,
+    onPress,
+  }: {
+    label: string;
+    disabled?: boolean;
+    onPress?: () => void;
+  }) => {
+    buttons.set(label, { disabled, onPress });
+    return (
+      <button type="button" disabled={disabled} onClick={onPress}>
+        {label}
+      </button>
+    );
+  },
+}));
+vi.mock("../../../components/ui/ThemedSwitch", () => ({
+  ThemedSwitch: () => null,
+}));
+vi.mock("../../../lib/copyTextWithHaptic", () => ({
+  copyTextWithHaptic: vi.fn(async () => {}),
+}));
+
+import { TeamHostAdminPanel } from "./TeamHostAdminPanel";
+import { TeamHostRows } from "./TeamHostRows";
+
+const environmentId = EnvironmentId.make("shared-host");
+const teamA = "11111111-1111-4111-8111-111111111111";
+const teamB = "22222222-2222-4222-8222-222222222222";
+const enrollmentId = "enrollment-1";
+
+function makeController(initial: Partial<TeamHostAdminState>): TeamHostAdminController {
+  const snapshot: TeamHostAdminState = {
+    busy: false,
+    isInstallationAdmin: false,
+    multiTeamSupported: true,
+    teams: [
+      { id: teamA, name: "Alpha", archivedAt: null, legacyDefault: true, role: "admin" },
+      { id: teamB, name: "Beta", archivedAt: null, legacyDefault: false, role: "member" },
+    ],
+    selectedTeamId: teamB,
+    teamLinks: [],
+    teamMembers: null,
+    environmentId,
+    selectedEnrollmentId: enrollmentId,
+    enrollments: null,
+    relayError: null,
+    host: {
+      enrollment: {
+        teamId: teamA,
+        environmentId,
+        enrollmentId,
+        relayIssuer: "https://connect.example.test",
+        relaySigningPublicKey: "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n",
+        origins: ["https://host.example.test"],
+        profile: "trusted-operator",
+        permissions: TEAM_HOST_PERMISSIONS["trusted-operator"],
+      },
+      hostKeyThumbprint: "a".repeat(43),
+      links: [],
+    },
+    hostSupportsLinkApproval: true,
+    hostError: null,
+    grants: null,
+    grantsApprovalId: null,
+    grantError: null,
+    review: null,
+    pendingLink: null,
+    hostLinkReview: null,
+    detachResult: null,
+    ...initial,
+  };
+  return {
+    getSnapshot: () => snapshot,
+    subscribe: () => () => true,
+    refresh: vi.fn(async () => {}),
+    selectTeam: vi.fn(async () => {}),
+    select: vi.fn(async () => {}),
+    selectEnrollment: vi.fn(async () => {}),
+    cancelReview: vi.fn(),
+    clearHostLinkReview: vi.fn(),
+    clearDetachResult: vi.fn(),
+    readPendingLinkChallenge: vi.fn(() => null),
+    readHostApprovalProof: vi.fn(() => null),
+    begin: vi.fn(async () => {}),
+    accept: vi.fn(async () => {}),
+    complete: vi.fn(async () => {}),
+    disable: vi.fn(async () => {}),
+    unlink: vi.fn(async () => {}),
+    startLink: vi.fn(async () => {}),
+    reviewLinkChallenge: vi.fn(async () => {}),
+    approveLinkOnHost: vi.fn(async () => {}),
+    completeLink: vi.fn(async () => {}),
+    cancelPendingLink: vi.fn(async () => {}),
+    detachLink: vi.fn(async () => {}),
+    setGrant: vi.fn(async () => {}),
+  };
+}
+
+let container: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  container = document.createElement("div");
+  root = createRoot(container);
+  buttons.clear();
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+});
+
+describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
+  it("shows the challenged team name and visibility notice before approval confirmation", () => {
+    const visibility = teamHostLinkVisibilityNotice({
+      teamId: teamB,
+      teamName: "Beta",
+      profile: "trusted-operator",
+    });
+    const controller = makeController({
+      hostLinkReview: {
+        enrollmentId,
+        environmentId,
+        teamId: teamB,
+        teamName: "Beta",
+        approvalId: "approval-b-1",
+        profile: "trusted-operator",
+        challengeExpiresAt: "2026-11-23T12:00:00.000Z",
+        visibility,
+        fromThisSession: false,
+        approvedProofReady: false,
+      },
+    });
+    const hosts = new Map([
+      [
+        environmentId,
+        {
+          label: "Lab Host",
+          canApproveViewer: true,
+          canApproveOperator: true,
+          supportsLinkApproval: true,
+        },
+      ],
+    ]);
+
+    act(() =>
+      root.render(
+        <TeamHostAdminPanel
+          controller={controller}
+          hosts={hosts}
+          users={null}
+          onLoadUsers={() => {}}
+        />,
+      ),
+    );
+
+    expect(container.textContent).toContain(visibility.summary);
+    expect(buttons.get("Approve Beta on host")?.disabled).toBe(false);
+    act(() => buttons.get("Approve Beta on host")?.onPress?.());
+    expect(controller.approveLinkOnHost).toHaveBeenCalledOnce();
+  });
+
+  it("disables team-admin controls for a member and shows partial detach alerts", () => {
+    const controller = makeController({
+      teamLinks: [
+        {
+          teamId: teamB,
+          environmentId,
+          enrollmentId,
+          approvalId: "approval-b-1",
+          profile: "viewer",
+          permissions: TEAM_HOST_PERMISSIONS.viewer,
+        },
+      ],
+      detachResult: {
+        teamId: teamB,
+        teamName: "Beta",
+        enrollmentId,
+        relay: "detached",
+        host: "failed",
+        hostError: "unavailable",
+      },
+    });
+    const hosts = new Map([
+      [
+        environmentId,
+        {
+          label: "Lab Host",
+          canApproveViewer: true,
+          canApproveOperator: false,
+          supportsLinkApproval: true,
+        },
+      ],
+    ]);
+
+    act(() =>
+      root.render(
+        <TeamHostAdminPanel
+          controller={controller}
+          hosts={hosts}
+          users={null}
+          onLoadUsers={() => {}}
+        />,
+      ),
+    );
+
+    expect(buttons.get("Start link for Beta")?.disabled).toBe(true);
+    expect(buttons.get("Detach team")?.disabled).toBe(true);
+    expect(container.textContent).toContain(
+      "Partial detach for Beta: stopped new access on the relay, but detaching on the host failed.",
+    );
+  });
+
+  it("groups multi-team member rows by team and omits team chrome for a single team", () => {
+    const connect = vi.fn();
+    const baseRow = {
+      enrollmentId,
+      label: "Lab Host",
+      origins: ["https://host.example.test"],
+      origin: null,
+      assignedProfile: "viewer" as const,
+      activeProfile: null,
+      open: false,
+      phase: "available" as const,
+    };
+    const multiView: TeamHostDirectoryView = {
+      status: "ready",
+      multiTeam: true,
+      rows: [
+        {
+          ...baseRow,
+          key: `${teamA}/${enrollmentId}`,
+          teamId: teamA,
+          teamName: "Alpha",
+          approvalId: null,
+        },
+        {
+          ...baseRow,
+          key: `${teamB}/${enrollmentId}`,
+          teamId: teamB,
+          teamName: "Beta",
+          approvalId: "approval-b-1",
+        },
+      ],
+      refresh: () => {},
+      connect,
+      disconnect: () => {},
+      open: () => {},
+    };
+
+    act(() => root.render(<TeamHostRows view={multiView} />));
+    expect(container.textContent).toContain("Alpha");
+    expect(container.textContent).toContain("Beta");
+
+    const singleView: TeamHostDirectoryView = {
+      ...multiView,
+      multiTeam: false,
+      rows: [multiView.rows[0]!],
+    };
+    act(() => root.render(<TeamHostRows view={singleView} />));
+    expect(container.textContent).not.toContain("Alpha");
+    expect(container.textContent).toContain("Lab Host");
+  });
+});

@@ -1,7 +1,11 @@
 import type {
+  HostLinkApprovalReview,
+  PendingTeamLink,
   TeamHostAdminController,
   TeamHostAdminErrorReason,
   TeamHostAdminProfile,
+  TeamHostDetachOutcome,
+  TeamHostGrantTarget,
 } from "@t3tools/client-runtime/relay/team-host-admin";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { WsConnectAdminUser } from "@t3tools/contracts/wsConnectAuth";
@@ -12,8 +16,16 @@ import { Alert, View } from "react-native";
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { ThemedSwitch } from "../../../components/ui/ThemedSwitch";
+import { copyTextWithHaptic } from "../../../lib/copyTextWithHaptic";
 
 type AdminState = ReturnType<TeamHostAdminController["getSnapshot"]>;
+
+export interface TeamHostAdminHostChoice {
+  readonly label: string;
+  readonly canApproveViewer: boolean;
+  readonly canApproveOperator: boolean;
+  readonly supportsLinkApproval?: boolean;
+}
 
 export function TeamHostAdminPanel({
   controller,
@@ -22,33 +34,78 @@ export function TeamHostAdminPanel({
   onLoadUsers,
 }: {
   readonly controller: TeamHostAdminController;
-  readonly hosts: ReadonlyMap<
-    EnvironmentId,
-    {
-      readonly label: string;
-      readonly canApproveViewer: boolean;
-      readonly canApproveOperator: boolean;
-    }
-  >;
+  readonly hosts: ReadonlyMap<EnvironmentId, TeamHostAdminHostChoice>;
   readonly users: ReadonlyArray<WsConnectAdminUser> | null;
   readonly onLoadUsers: () => void;
 }) {
   const gt = useGT();
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
-  const { busy, environmentId, enrollments, review } = state;
+  const {
+    busy,
+    environmentId,
+    selectedEnrollmentId,
+    enrollments,
+    review,
+    multiTeamSupported,
+    teams,
+    selectedTeamId,
+    teamLinks,
+    teamMembers,
+    pendingLink,
+    hostLinkReview,
+    detachResult,
+  } = state;
+
+  const activeTeam =
+    selectedTeamId === null ? null : (teams?.find((team) => team.id === selectedTeamId) ?? null);
+  const showTeamPicker = multiTeamSupported && teams !== null && teams.length > 1;
+  const isTeamAdmin = activeTeam?.role === "admin";
+
   const relay = enrollments?.find((entry) => entry.environmentId === environmentId);
   const choices = new Map([...hosts].map(([id, access]) => [id, access.label]));
+  for (const { environmentId: envId } of enrollments ?? []) {
+    if (!choices.has(envId)) choices.set(envId, envId);
+  }
+  for (const { environmentId: envId } of teamLinks ?? []) {
+    if (!choices.has(envId)) choices.set(envId, envId);
+  }
+
   const approved = environmentId === null ? undefined : hosts.get(environmentId);
   const host = approved ? state.host : null;
-  const installed = host?.enrollment;
-  for (const { environmentId } of enrollments ?? []) {
-    if (!choices.has(environmentId)) choices.set(environmentId, environmentId);
-  }
+  const installed = host?.enrollment ?? null;
+  const hostLinks = host?.links ?? [];
+
+  const activeEnrollmentId =
+    selectedEnrollmentId ??
+    installed?.enrollmentId ??
+    relay?.enrollmentId ??
+    teamLinks?.find((link) => link.environmentId === environmentId)?.enrollmentId ??
+    null;
+  const activeTeamLink =
+    activeEnrollmentId === null
+      ? null
+      : (teamLinks?.find((link) => link.enrollmentId === activeEnrollmentId) ?? null);
+
+  const showHostLinkedTeams =
+    host !== null &&
+    installed !== null &&
+    (hostLinks.length > 0 || (multiTeamSupported && state.hostSupportsLinkApproval));
+  const showHostLinkApproval =
+    host !== null &&
+    installed !== null &&
+    approved !== undefined &&
+    state.hostSupportsLinkApproval &&
+    (multiTeamSupported || hostLinkReview !== null);
+  const showTeamLinkSection = multiTeamSupported && activeTeam !== null;
+
   const confirm = (message: string, label: string, action: () => Promise<void>) =>
     Alert.alert(message, undefined, [
       { text: gt("Cancel"), style: "cancel" },
       { text: label, style: "destructive", onPress: () => void action() },
     ]);
+
+  const teamNameForId = (teamId: string) =>
+    teams?.find((team) => team.id === teamId)?.name ?? teamId;
 
   return (
     <View className="gap-3 border-t border-border-subtle pt-4">
@@ -61,14 +118,45 @@ export function TeamHostAdminPanel({
           disabled={busy}
           onPress={() => void controller.refresh()}
           label={
-            enrollments === null
+            enrollments === null && teams === null
               ? gt("Load team server settings")
               : gt("Refresh team server settings")
           }
         />
       </View>
       <AdminError reason={state.relayError} />
-      {enrollments !== null || choices.size > 0 ? (
+      {detachResult ? (
+        <DetachResultBanner result={detachResult} onDismiss={controller.clearDetachResult} />
+      ) : null}
+
+      {showTeamPicker ? (
+        <View className="gap-1">
+          <Text className="text-xs text-foreground-muted">{gt("Team")}</Text>
+          <View className="flex-row flex-wrap gap-2">
+            {teams.map((team) => (
+              <Button
+                key={team.id}
+                size="compact"
+                tone={team.id === selectedTeamId ? "primary" : "secondary"}
+                label={`${team.name} · ${team.role === "admin" ? gt("Team admin") : gt("Member")}`}
+                disabled={busy}
+                onPress={() => void controller.selectTeam(team.id)}
+              />
+            ))}
+          </View>
+        </View>
+      ) : null}
+
+      {multiTeamSupported && activeTeam && !isTeamAdmin ? (
+        <Text className="text-xs text-foreground-muted">
+          {gt(
+            "You are a member of {team}. Only team administrators can link hosts or manage grants for this team.",
+            { team: activeTeam.name },
+          )}
+        </Text>
+      ) : null}
+
+      {enrollments !== null || teamLinks !== null || choices.size > 0 ? (
         choices.size === 0 ? (
           <Text className="text-sm text-foreground-muted">
             {gt(
@@ -90,6 +178,28 @@ export function TeamHostAdminPanel({
           </View>
         )
       ) : null}
+
+      {showTeamLinkSection ? (
+        <TeamAdminLinkSection
+          key={activeTeam.id}
+          controller={controller}
+          teamName={activeTeam.name}
+          isTeamAdmin={isTeamAdmin}
+          busy={busy}
+          defaultEnrollmentId={
+            installed && installed.teamId !== activeTeam.id ? installed.enrollmentId : ""
+          }
+          hostCeiling={
+            installed && installed.teamId !== activeTeam.id ? installed.profile : "trusted-operator"
+          }
+          pendingLink={pendingLink?.teamId === activeTeam.id ? pendingLink : null}
+          hostApprovalInThisSession={hostLinkReview?.fromThisSession === true}
+          teamLinks={teamLinks ?? []}
+          selectedEnrollmentId={activeEnrollmentId}
+          choices={choices}
+        />
+      ) : null}
+
       {environmentId !== null ? (
         <View className="gap-3 rounded-xl border border-border-subtle p-3">
           <Text className="text-sm font-t3-semibold text-foreground">
@@ -97,15 +207,17 @@ export function TeamHostAdminPanel({
           </Text>
           <View accessibilityLiveRegion="polite" className="gap-1">
             <Text className="text-xs text-foreground-muted">
-              {enrollments === null
+              {enrollments === null && teamLinks === null
                 ? gt("Relay status unknown")
-                : relay?.status === "active"
-                  ? gt("Relay access active")
-                  : relay?.status === "pending"
-                    ? gt("Relay enrollment pending")
-                    : relay?.status === "disabled"
-                      ? gt("Relay access disabled")
-                      : gt("No relay enrollment")}
+                : activeTeamLink
+                  ? gt("Linked to {team}", { team: activeTeam?.name ?? activeTeamLink.teamId })
+                  : relay?.status === "active"
+                    ? gt("Relay access active")
+                    : relay?.status === "pending"
+                      ? gt("Relay enrollment pending")
+                      : relay?.status === "disabled"
+                        ? gt("Relay access disabled")
+                        : gt("No relay enrollment")}
             </Text>
             <Text className="text-xs text-foreground-muted">
               {!host
@@ -119,6 +231,11 @@ export function TeamHostAdminPanel({
                 {installed.relayIssuer} · {installed.enrollmentId}
               </Text>
             ) : null}
+            {host && multiTeamSupported && !state.hostSupportsLinkApproval ? (
+              <Text className="text-xs text-foreground-muted">
+                {gt("Update this host to approve additional teams.")}
+              </Text>
+            ) : null}
           </View>
           <AdminError reason={state.hostError} />
           {host ? (
@@ -129,6 +246,57 @@ export function TeamHostAdminPanel({
               </Text>
             </View>
           ) : null}
+
+          {showHostLinkedTeams ? (
+            <View className="gap-2 border-t border-border-subtle pt-3">
+              <Text className="text-sm font-t3-semibold text-foreground">
+                {gt("Linked teams on this host")}
+              </Text>
+              <Text className="text-xs text-foreground-muted">
+                {gt(
+                  "Every linked team sees the same shared threads on this machine. Detaching an additional team takes effect immediately and ends its active sessions on this host.",
+                )}
+              </Text>
+              <View className="gap-1 border-b border-border-subtle pb-2">
+                <Text className="text-sm text-foreground">
+                  {teamNameForId(installed.teamId)} · <ProfileLabel profile={installed.profile} /> ·{" "}
+                  {gt("Primary team")}
+                </Text>
+              </View>
+              {hostLinks.map((link) => (
+                <View key={link.teamId} className="gap-2 border-b border-border-subtle pb-2">
+                  <Text className="text-sm text-foreground">
+                    {link.teamName} · <ProfileLabel profile={link.profile} />
+                  </Text>
+                  <Text selectable className="text-xs text-foreground-muted">
+                    {link.approvalId}
+                  </Text>
+                  <View className="flex-row flex-wrap gap-2">
+                    <Button
+                      size="compact"
+                      tone="danger"
+                      disabled={busy}
+                      label={gt("Detach team")}
+                      onPress={() =>
+                        void controller.detachLink(link.enrollmentId, link.teamId, link.teamName)
+                      }
+                    />
+                  </View>
+                </View>
+              ))}
+            </View>
+          ) : null}
+
+          {showHostLinkApproval ? (
+            <HostLinkApprovalSection
+              controller={controller}
+              review={hostLinkReview}
+              busy={busy}
+              canApproveViewer={approved.canApproveViewer}
+              canApproveOperator={approved.canApproveOperator}
+            />
+          ) : null}
+
           {!review &&
           installed &&
           relay?.status === "pending" &&
@@ -142,6 +310,10 @@ export function TeamHostAdminPanel({
           {relay?.enrollment ? (
             <Text className="text-xs text-foreground-muted">
               {gt("Profile ceiling")} · <ProfileLabel profile={relay.enrollment.profile} />
+            </Text>
+          ) : activeTeamLink ? (
+            <Text className="text-xs text-foreground-muted">
+              {gt("Team access ceiling")} · <ProfileLabel profile={activeTeamLink.profile} />
             </Text>
           ) : null}
           {review ? (
@@ -158,6 +330,7 @@ export function TeamHostAdminPanel({
             !installed &&
             enrollments &&
             relay?.status !== "active" &&
+            state.isInstallationAdmin &&
             approved?.canApproveViewer ? (
             <EnrollmentForm
               key={environmentId}
@@ -167,15 +340,19 @@ export function TeamHostAdminPanel({
             />
           ) : null}
           <View className="flex-row flex-wrap gap-2">
-            {relay && relay.status !== "disabled" ? (
+            {state.isInstallationAdmin && relay && relay.status !== "disabled" ? (
               <Button
                 size="compact"
                 tone="danger"
                 disabled={busy}
                 label={gt("Disable relay access")}
                 onPress={() =>
-                  confirm(gt("Disable team access on the relay?"), gt("Disable relay access"), () =>
-                    controller.disable(relay.enrollmentId, relay.revision),
+                  confirm(
+                    multiTeamSupported
+                      ? gt("Disable relay access for this host across all linked teams?")
+                      : gt("Disable team access on the relay?"),
+                    gt("Disable relay access"),
+                    () => controller.disable(relay.enrollmentId, relay.revision),
                   )
                 }
               />
@@ -196,7 +373,21 @@ export function TeamHostAdminPanel({
               />
             ) : null}
           </View>
-          {relay?.status === "active" && relay.enrollment && state.grants ? (
+          {multiTeamSupported && activeTeam && activeTeamLink && state.grants ? (
+            <Grants
+              controller={controller}
+              enrollmentId={activeTeamLink.enrollmentId}
+              users={teamMembers}
+              onLoadUsers={() => void controller.refresh()}
+              grants={state.grants}
+              ceiling={activeTeamLink.profile}
+              busy={busy}
+              disabled={!isTeamAdmin}
+            />
+          ) : !multiTeamSupported &&
+            relay?.status === "active" &&
+            relay.enrollment &&
+            state.grants ? (
             <Grants
               controller={controller}
               enrollmentId={relay.enrollmentId}
@@ -205,11 +396,442 @@ export function TeamHostAdminPanel({
               grants={state.grants}
               ceiling={relay.enrollment.profile}
               busy={busy}
+              disabled={false}
             />
           ) : null}
           <AdminError reason={state.grantError} />
         </View>
       ) : null}
+    </View>
+  );
+}
+
+function TeamAdminLinkSection({
+  controller,
+  teamName,
+  isTeamAdmin,
+  busy,
+  defaultEnrollmentId,
+  hostCeiling,
+  pendingLink,
+  hostApprovalInThisSession,
+  teamLinks,
+  selectedEnrollmentId,
+  choices,
+}: {
+  readonly controller: TeamHostAdminController;
+  readonly teamName: string;
+  readonly isTeamAdmin: boolean;
+  readonly busy: boolean;
+  readonly defaultEnrollmentId: string;
+  readonly hostCeiling: TeamHostAdminProfile;
+  readonly pendingLink: PendingTeamLink | null;
+  readonly hostApprovalInThisSession: boolean;
+  readonly teamLinks: NonNullable<AdminState["teamLinks"]>;
+  readonly selectedEnrollmentId: string | null;
+  readonly choices: ReadonlyMap<EnvironmentId, string>;
+}) {
+  const gt = useGT();
+  const [draftEnrollmentId, setDraftEnrollmentId] = useState<string | null>(null);
+  const [profile, setProfile] = useState<TeamHostAdminProfile>("viewer");
+  const [proofDraft, setProofDraft] = useState("");
+  const [copiedChallenge, setCopiedChallenge] = useState(false);
+
+  const enrollmentId = draftEnrollmentId ?? defaultEnrollmentId;
+  const effectiveProfile = hostCeiling === "viewer" ? "viewer" : profile;
+
+  const copyChallenge = () => {
+    const token = controller.readPendingLinkChallenge();
+    if (!token) return;
+    copyTextWithHaptic(token);
+    setCopiedChallenge(true);
+  };
+
+  return (
+    <View className="gap-3 rounded-xl border border-border-subtle p-3">
+      <Text className="text-sm font-t3-semibold text-foreground">
+        {gt("Hosts linked to {team}", { team: teamName })}
+      </Text>
+      {teamLinks.length > 0 ? (
+        teamLinks.map((link) => (
+          <View key={link.enrollmentId} className="gap-2 border-b border-border-subtle pb-2">
+            <Text className="text-sm text-foreground">
+              {choices.get(link.environmentId) ?? link.environmentId} ·{" "}
+              <ProfileLabel profile={link.profile} />
+              {link.approvalId === null ? <> · {gt("Primary team")}</> : null}
+            </Text>
+            <Text selectable className="text-xs text-foreground-muted">
+              {link.enrollmentId}
+            </Text>
+            <View className="flex-row flex-wrap gap-2">
+              <Button
+                size="compact"
+                tone={selectedEnrollmentId === link.enrollmentId ? "primary" : "secondary"}
+                disabled={busy}
+                label={gt("Manage grants")}
+                onPress={() =>
+                  void controller.selectEnrollment(link.enrollmentId, link.environmentId)
+                }
+              />
+              {link.approvalId !== null ? (
+                <Button
+                  size="compact"
+                  tone="danger"
+                  disabled={busy || !isTeamAdmin}
+                  label={gt("Detach team")}
+                  onPress={() =>
+                    void controller.detachLink(link.enrollmentId, link.teamId, teamName)
+                  }
+                />
+              ) : null}
+            </View>
+          </View>
+        ))
+      ) : (
+        <Text className="text-xs text-foreground-muted">
+          {gt("No hosts are linked to {team} yet.", { team: teamName })}
+        </Text>
+      )}
+
+      {pendingLink ? (
+        <View className="gap-2 border-t border-border-subtle pt-3">
+          <Text className="text-sm font-t3-semibold text-foreground">
+            {gt("Waiting for host administrator approval for {team}", {
+              team: pendingLink.teamName,
+            })}
+          </Text>
+          <Text selectable className="text-xs text-foreground-muted">
+            {gt("Enrollment ID")}: {pendingLink.enrollmentId}
+          </Text>
+          <Text className="text-xs text-foreground-muted">
+            {gt("Profile ceiling")}: <ProfileLabel profile={pendingLink.profile} />
+          </Text>
+          <Text className="text-xs text-foreground-muted">
+            {gt("Challenge expires")}: {pendingLink.challengeExpiresAt}
+          </Text>
+          {pendingLink.hostApproved ? (
+            <View className="flex-row flex-wrap gap-2">
+              <Button
+                size="compact"
+                tone="primary"
+                disabled={busy || !isTeamAdmin}
+                label={gt("Complete link on relay")}
+                onPress={() => void controller.completeLink()}
+              />
+              <Button
+                size="compact"
+                disabled={busy}
+                label={gt("Cancel pending link")}
+                onPress={() => void controller.cancelPendingLink()}
+              />
+            </View>
+          ) : hostApprovalInThisSession ? (
+            <View className="gap-2">
+              <Text className="text-xs text-foreground-muted">
+                {gt(
+                  "Review and approve this team on the connected host below, then complete the link on the relay.",
+                )}
+              </Text>
+              <Button
+                size="compact"
+                disabled={busy}
+                label={gt("Cancel pending link")}
+                onPress={() => void controller.cancelPendingLink()}
+              />
+            </View>
+          ) : (
+            <View className="gap-2">
+              <Text className="text-xs text-foreground-muted">
+                {gt(
+                  "Approval must happen on the host machine by a host administrator with access and relay management permissions. Copy this challenge to the host administrator, then paste the signed proof they return.",
+                )}
+              </Text>
+              <View className="flex-row flex-wrap gap-2">
+                <Button
+                  size="compact"
+                  disabled={busy}
+                  label={copiedChallenge ? gt("Challenge copied") : gt("Copy link challenge")}
+                  onPress={copyChallenge}
+                />
+                <Button
+                  size="compact"
+                  disabled={busy}
+                  label={gt("Cancel pending link")}
+                  onPress={() => void controller.cancelPendingLink()}
+                />
+              </View>
+              <Text className="text-sm text-foreground">{gt("Host approval proof")}</Text>
+              <AppTextInput
+                accessibilityLabel={gt("Host approval proof")}
+                multiline
+                autoCapitalize="none"
+                autoCorrect={false}
+                spellCheck={false}
+                className="min-h-16 rounded-xl bg-card px-3 py-2 text-base text-foreground"
+                value={proofDraft}
+                onChangeText={setProofDraft}
+                editable={!busy && isTeamAdmin}
+              />
+              <Button
+                size="compact"
+                tone="primary"
+                disabled={busy || !isTeamAdmin || proofDraft.trim().length === 0}
+                label={gt("Complete link on relay")}
+                onPress={() => {
+                  const value = proofDraft;
+                  setProofDraft("");
+                  void controller.completeLink(value);
+                }}
+              />
+            </View>
+          )}
+        </View>
+      ) : (
+        <View className="gap-2 border-t border-border-subtle pt-3">
+          <Text className="text-sm font-t3-semibold text-foreground">
+            {gt("Link an additional host to {team}", { team: teamName })}
+          </Text>
+          <Text className="text-sm text-foreground">{gt("Host enrollment ID")}</Text>
+          <AppTextInput
+            accessibilityLabel={gt("Host enrollment ID")}
+            autoCapitalize="none"
+            autoCorrect={false}
+            spellCheck={false}
+            className="min-h-11 rounded-xl bg-card px-3 text-base text-foreground"
+            value={enrollmentId}
+            onChangeText={setDraftEnrollmentId}
+            editable={!busy && isTeamAdmin}
+          />
+          <Text className="text-sm text-foreground">{gt("Profile ceiling")}</Text>
+          <View className="flex-row flex-wrap gap-2">
+            <Button
+              size="compact"
+              tone={effectiveProfile === "viewer" ? "primary" : "secondary"}
+              disabled={busy || !isTeamAdmin}
+              label={gt("Viewer")}
+              onPress={() => setProfile("viewer")}
+            />
+            <Button
+              size="compact"
+              tone={effectiveProfile === "trusted-operator" ? "primary" : "secondary"}
+              disabled={busy || !isTeamAdmin || hostCeiling === "viewer"}
+              label={gt("Trusted Operator")}
+              onPress={() => setProfile("trusted-operator")}
+            />
+          </View>
+          <OperatorDetail />
+          <Button
+            size="compact"
+            tone="primary"
+            disabled={busy || !isTeamAdmin || enrollmentId.trim().length === 0}
+            label={gt("Start link for {team}", { team: teamName })}
+            onPress={() => void controller.startLink(enrollmentId, effectiveProfile)}
+          />
+        </View>
+      )}
+    </View>
+  );
+}
+
+function HostLinkApprovalSection({
+  controller,
+  review,
+  busy,
+  canApproveViewer,
+  canApproveOperator,
+}: {
+  readonly controller: TeamHostAdminController;
+  readonly review: HostLinkApprovalReview | null;
+  readonly busy: boolean;
+  readonly canApproveViewer: boolean;
+  readonly canApproveOperator: boolean;
+}) {
+  const gt = useGT();
+  const [challengeDraft, setChallengeDraft] = useState("");
+  const [copiedProof, setCopiedProof] = useState(false);
+
+  const copyProof = () => {
+    const token = controller.readHostApprovalProof();
+    if (!token) return;
+    copyTextWithHaptic(token);
+    setCopiedProof(true);
+  };
+
+  if (review) {
+    const blocked =
+      !canApproveViewer || (review.profile === "trusted-operator" && !canApproveOperator);
+    return (
+      <View className="gap-2 border-t border-border-subtle pt-3">
+        <Text className="text-sm font-t3-semibold text-foreground">
+          {gt("Approve additional team on this host")}
+        </Text>
+        <View className="gap-0.5">
+          <Text className="text-xs text-foreground-muted">{gt("Team")}</Text>
+          <Text className="text-sm font-t3-semibold text-foreground">{review.teamName}</Text>
+        </View>
+        <View className="gap-0.5">
+          <Text className="text-xs text-foreground-muted">{gt("Profile ceiling")}</Text>
+          <Text className="text-sm text-foreground">
+            <ProfileLabel profile={review.profile} />
+          </Text>
+        </View>
+        <View className="gap-0.5">
+          <Text className="text-xs text-foreground-muted">{gt("Enrollment ID")}</Text>
+          <Text selectable className="text-xs text-foreground">
+            {review.enrollmentId}
+          </Text>
+        </View>
+        <View className="gap-0.5">
+          <Text className="text-xs text-foreground-muted">{gt("Approval ID")}</Text>
+          <Text selectable className="text-xs text-foreground">
+            {review.approvalId}
+          </Text>
+        </View>
+        <View className="rounded-lg border border-border-subtle p-2">
+          <Text className="text-xs text-foreground">{review.visibility.summary}</Text>
+        </View>
+        {review.approvedProofReady ? (
+          <View className="gap-2">
+            <Text accessibilityLiveRegion="polite" className="text-xs text-foreground-muted">
+              {review.fromThisSession
+                ? gt("Approved {team} on this host. Complete the link on the relay above.", {
+                    team: review.teamName,
+                  })
+                : gt(
+                    "Approved {team} on this host. Send this signed proof to the initiating team administrator to complete the link on the relay. Kept in memory only.",
+                    { team: review.teamName },
+                  )}
+            </Text>
+            <View className="flex-row flex-wrap gap-2">
+              {!review.fromThisSession ? (
+                <Button
+                  size="compact"
+                  disabled={busy}
+                  label={copiedProof ? gt("Proof copied") : gt("Copy host approval proof")}
+                  onPress={copyProof}
+                />
+              ) : null}
+              <Button
+                size="compact"
+                disabled={busy}
+                label={gt("Clear proof")}
+                onPress={controller.clearHostLinkReview}
+              />
+            </View>
+          </View>
+        ) : (
+          <View className="flex-row flex-wrap gap-2">
+            <Button
+              size="compact"
+              tone="primary"
+              disabled={busy || blocked}
+              label={gt("Approve {team} on host", { team: review.teamName })}
+              onPress={() => void controller.approveLinkOnHost()}
+            />
+            <Button
+              size="compact"
+              disabled={busy}
+              label={gt("Cancel")}
+              onPress={controller.clearHostLinkReview}
+            />
+          </View>
+        )}
+      </View>
+    );
+  }
+
+  return (
+    <View className="gap-2 border-t border-border-subtle pt-3">
+      <Text className="text-sm font-t3-semibold text-foreground">
+        {gt("Approve an additional team")}
+      </Text>
+      <Text className="text-xs text-foreground-muted">
+        {gt(
+          "Paste a link challenge from another team administrator to review the team name, ceiling, and shared thread visibility before approving.",
+        )}
+      </Text>
+      <Text className="text-sm text-foreground">{gt("Team link challenge")}</Text>
+      <AppTextInput
+        accessibilityLabel={gt("Team link challenge")}
+        multiline
+        autoCapitalize="none"
+        autoCorrect={false}
+        spellCheck={false}
+        className="min-h-16 rounded-xl bg-card px-3 py-2 text-base text-foreground"
+        value={challengeDraft}
+        onChangeText={setChallengeDraft}
+        editable={!busy && canApproveViewer}
+      />
+      <Button
+        size="compact"
+        tone="primary"
+        disabled={busy || !canApproveViewer || challengeDraft.trim().length === 0}
+        label={gt("Review link challenge")}
+        onPress={() => {
+          const value = challengeDraft;
+          setChallengeDraft("");
+          void controller.reviewLinkChallenge(value);
+        }}
+      />
+    </View>
+  );
+}
+
+function DetachResultBanner({
+  result,
+  onDismiss,
+}: {
+  readonly result: TeamHostDetachOutcome;
+  readonly onDismiss: () => void;
+}) {
+  const gt = useGT();
+  const partial =
+    (result.relay === "detached" && result.host === "failed") ||
+    (result.host === "detached" && result.relay === "failed");
+  const failed = result.relay === "failed" && result.host === "failed";
+  const isAlert = partial || failed;
+
+  const message =
+    result.relay === "detached" && result.host === "detached"
+      ? gt("Detached {team} on both the relay and this host. Active sessions have ended.", {
+          team: result.teamName,
+        })
+      : result.relay === "detached" && result.host === "failed"
+        ? gt(
+            "Partial detach for {team}: stopped new access on the relay, but detaching on the host failed. Active sessions may continue until their lease expires.",
+            { team: result.teamName },
+          )
+        : result.host === "detached" && result.relay === "failed"
+          ? gt(
+              "Partial detach for {team}: detached on this host and ended active sessions, but detaching on the relay failed. Retry on the relay to stop new access.",
+              { team: result.teamName },
+            )
+          : result.relay === "detached"
+            ? gt(
+                "Detached {team} on the relay. New access is stopped; existing sessions on the host end when their lease expires unless a host administrator also detaches on the host.",
+                { team: result.teamName },
+              )
+            : result.host === "detached"
+              ? gt(
+                  "Detached {team} on this host and ended active sessions. A team administrator for {team} should also detach the link on the relay.",
+                  { team: result.teamName },
+                )
+              : gt("Could not detach {team}. Refresh the status before trying again.", {
+                  team: result.teamName,
+                });
+
+  return (
+    <View className="gap-2 rounded-xl border border-border-subtle p-2">
+      <Text
+        accessibilityRole={isAlert ? "alert" : "text"}
+        accessibilityLiveRegion="polite"
+        className={isAlert ? "text-xs text-danger-foreground" : "text-xs text-foreground-muted"}
+      >
+        {message}
+      </Text>
+      <View className="flex-row">
+        <Button size="compact" label={gt("Dismiss")} onPress={onDismiss} />
+      </View>
     </View>
   );
 }
@@ -355,14 +977,16 @@ function Grants({
   grants,
   ceiling,
   busy,
+  disabled,
 }: {
   readonly controller: TeamHostAdminController;
   readonly enrollmentId: string;
-  readonly users: ReadonlyArray<WsConnectAdminUser> | null;
+  readonly users: ReadonlyArray<TeamHostGrantTarget & { readonly username: string }> | null;
   readonly onLoadUsers: () => void;
   readonly grants: NonNullable<AdminState["grants"]>;
   readonly ceiling: TeamHostAdminProfile;
   readonly busy: boolean;
+  readonly disabled: boolean;
 }) {
   const gt = useGT();
   return (
@@ -370,7 +994,12 @@ function Grants({
       <Text className="text-sm font-t3-semibold text-foreground">{gt("Member grants")}</Text>
       {ceiling === "trusted-operator" ? <OperatorDetail /> : null}
       {users === null ? (
-        <Button size="compact" disabled={busy} label={gt("Load users")} onPress={onLoadUsers} />
+        <Button
+          size="compact"
+          disabled={busy || disabled}
+          label={gt("Load users")}
+          onPress={onLoadUsers}
+        />
       ) : (
         users.map((user) => {
           const grant = grants.find((item) => item.accountId === user.userId);
@@ -384,7 +1013,7 @@ function Grants({
               <View className="flex-row flex-wrap gap-2">
                 <Button
                   size="compact"
-                  disabled={busy || !user.enabled || profile === "viewer"}
+                  disabled={busy || disabled || !user.enabled || profile === "viewer"}
                   label={gt("Grant Viewer")}
                   onPress={() =>
                     void controller.setGrant(enrollmentId, user, grant?.version ?? 0, "viewer")
@@ -393,7 +1022,7 @@ function Grants({
                 {ceiling === "trusted-operator" ? (
                   <Button
                     size="compact"
-                    disabled={busy || !user.enabled || profile === "trusted-operator"}
+                    disabled={busy || disabled || !user.enabled || profile === "trusted-operator"}
                     label={gt("Grant Trusted Operator")}
                     onPress={() =>
                       void controller.setGrant(
@@ -409,7 +1038,7 @@ function Grants({
                   <Button
                     size="compact"
                     tone="danger"
-                    disabled={busy}
+                    disabled={busy || disabled}
                     label={gt("Revoke grant")}
                     onPress={() =>
                       void controller.setGrant(enrollmentId, user, grant?.version ?? 0, null)
@@ -450,12 +1079,22 @@ function AdminError({ reason }: { readonly reason: TeamHostAdminErrorReason | nu
     hostAdminRequired: gt(
       "Host status requires a connected session with access and relay management permissions.",
     ),
-    unsupportedHost: gt("This environment does not support team host access."),
+    unsupportedHost: gt("This environment does not support the requested team host feature."),
     invalidOrigins: gt("Enter distinct, canonical HTTPS origins."),
+    invalidChallenge: gt(
+      "The link challenge is invalid or does not match this host. Start a new challenge.",
+    ),
     reviewMismatch: gt("The returned enrollment differs from the review. Refresh both statuses."),
+    linkProofInvalid: gt(
+      "The host approval proof did not match the pending challenge. Refresh and start a new challenge.",
+    ),
     staleVersion: gt(
       "The enrollment or grant changed, or the challenge expired. Review the current status.",
     ),
+    profileForbidden: gt(
+      "That access level exceeds the host ceiling. Choose an allowed level and try again.",
+    ),
+    notFound: gt("The requested team, host, or account is no longer available."),
     permissionDenied: gt("The server denied the requested team host action."),
     unavailable: gt(
       "The request could not be confirmed. Check the current status before retrying.",

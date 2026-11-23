@@ -55,7 +55,7 @@ import {
 } from "./teamHostAdminScope.ts";
 import { wsConnectAccountAtom } from "./wsConnectSession.ts";
 
-export { teamHostAdminSessionAtom, teamHostScopeSessionAtom } from "./teamHostAdminScope.ts";
+export { teamHostScopeSessionAtom } from "./teamHostAdminScope.ts";
 export { createTeamHostRelayAdmin } from "./teamHostAdminRelay.ts";
 export {
   createTeamHostAdminEnvironmentAccess,

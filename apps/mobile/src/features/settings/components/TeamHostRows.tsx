@@ -5,9 +5,29 @@ import { View } from "react-native";
 import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 
+function groupRowsByTeam(rows: TeamHostDirectoryView["rows"]) {
+  const groups: Array<{
+    readonly teamId: string;
+    readonly teamName: string;
+    readonly rows: Array<TeamHostDirectoryView["rows"][number]>;
+  }> = [];
+  const byTeam = new Map<string, (typeof groups)[number]>();
+  for (const row of rows) {
+    let group = byTeam.get(row.teamId);
+    if (!group) {
+      group = { teamId: row.teamId, teamName: row.teamName ?? row.teamId, rows: [] };
+      byTeam.set(row.teamId, group);
+      groups.push(group);
+    }
+    group.rows.push(row);
+  }
+  return groups;
+}
+
 export function TeamHostRows({ view }: { readonly view: TeamHostDirectoryView }) {
   const gt = useGT();
-  const { rows, status } = view;
+  const { rows, status, multiTeam } = view;
+  const groups = multiTeam ? groupRowsByTeam(rows) : null;
   return (
     <View className="gap-3 border-t border-border-subtle pt-4">
       <View className="flex-row flex-wrap items-center justify-between gap-2">
@@ -36,9 +56,18 @@ export function TeamHostRows({ view }: { readonly view: TeamHostDirectoryView })
             : gt("Team server access is unavailable on this relay.")}
         </Text>
       ) : null}
-      {rows.map((row) => (
-        <TeamHostRow key={row.enrollmentId} row={row} view={view} />
-      ))}
+      {groups
+        ? groups.map((group) => (
+            <View key={group.teamId} className="gap-2">
+              <Text className="text-xs font-t3-semibold text-foreground-muted">
+                {group.teamName}
+              </Text>
+              {group.rows.map((row) => (
+                <TeamHostRow key={row.key} row={row} view={view} />
+              ))}
+            </View>
+          ))
+        : rows.map((row) => <TeamHostRow key={row.key} row={row} view={view} />)}
     </View>
   );
 }
@@ -51,7 +80,7 @@ function TeamHostRow({
   readonly view: TeamHostDirectoryView;
 }) {
   const gt = useGT();
-  const { phase, activeProfile, assignedProfile, enrollmentId } = row;
+  const { phase, activeProfile, assignedProfile, key } = row;
   const states = {
     available: gt("Disconnected"),
     connecting: gt("Connecting…"),
@@ -79,21 +108,17 @@ function TeamHostRow({
             size="compact"
             tone="primary"
             label={gt("Open workspace")}
-            onPress={() => view.open(enrollmentId)}
+            onPress={() => view.open(key)}
           />
         ) : null}
         {row.open ? (
-          <Button
-            size="compact"
-            label={gt("Disconnect")}
-            onPress={() => view.disconnect(enrollmentId)}
-          />
+          <Button size="compact" label={gt("Disconnect")} onPress={() => view.disconnect(key)} />
         ) : null}
         {canAttempt ? (
           <Button
             size="compact"
             label={phase === "available" ? gt("Connect") : gt("Try again")}
-            onPress={() => view.connect(enrollmentId)}
+            onPress={() => view.connect(key)}
           />
         ) : null}
       </View>

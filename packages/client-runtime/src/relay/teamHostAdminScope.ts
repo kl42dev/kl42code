@@ -7,7 +7,7 @@ import { wsConnectAccountAtom } from "./wsConnectSession.ts";
 
 type WsConnectSession = Extract<ManagedRelaySession, { readonly kind: "ws-connect" }>;
 
-export const teamHostAdminSessionAtom = Atom.make((get) => {
+const teamHostAdminSessionAtom = Atom.make((get) => {
   const session = get(managedRelaySessionAtom);
   const { account } = get(wsConnectAccountAtom);
   return session?.kind === "ws-connect" &&
