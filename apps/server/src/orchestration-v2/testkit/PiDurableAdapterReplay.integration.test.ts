@@ -3,6 +3,7 @@ import { ProviderInstanceId, type ProviderReplayTranscript } from "@t3tools/cont
 import {
   PiDurableFeedFrame,
   type PiDurableDeliveryIdentity,
+  type PiDurableHistoryQuery,
   type PiDurableSessionCommand,
   type PiDurableSessionResult,
 } from "@t3tools/contracts/piDurableHost";
@@ -54,39 +55,101 @@ const epoch = "00000000-0000-4000-8000-000000000001";
 
 function replayPeer(
   transcript: ProviderReplayTranscript,
-  loss: "none" | "reply" | "connection" | "refusal" | "compact",
+  loss: "none" | "reply" | "connection" | "refusal" | "compact" | "reconnect",
 ) {
   const frames = transcript.entries.flatMap((entry) =>
-    entry.type === "emit_inbound" && isFeed(entry.frame) ? [entry.frame] : [],
+    entry.type === "emit_inbound" && isFeed(entry.frame) && entry.frame.kind === "feed"
+      ? [entry.frame]
+      : [],
   );
   const listeners = new Set<(frame: PiDurableFeedFrame) => void>();
   const called: PiDurableDeliveryIdentity[] = [];
   const lookedUp: string[] = [];
+  const attachments: string[] = [];
+  const historyQueries: PiDurableHistoryQuery[] = [];
+  const closed = Promise.withResolvers<void>();
+  let disconnected = false;
   let receipt: Extract<PiDurableSessionResult, { method: "submit" }>["receipt"] | undefined;
   let subscriptionId: string | undefined;
   let binding: Extract<PiDurableSessionResult, { method: "create" }>["binding"] | undefined;
+
+  function publish(frame: (typeof frames)[number], identity: PiDurableDeliveryIdentity) {
+    assert.isDefined(binding);
+    assert.isDefined(subscriptionId);
+    const body =
+      frame.body.type === "entries"
+        ? {
+            ...frame.body,
+            entries: frame.body.entries.map((row) =>
+              row.identity === undefined ? row : { ...row, identity },
+            ),
+          }
+        : frame.body.type === "commit"
+          ? {
+              ...frame.body,
+              receipts: frame.body.receipts.map((row) => ({
+                ...row,
+                deliveryId: identity.deliveryId,
+              })),
+            }
+          : frame.body;
+    for (const listener of listeners) listener({ ...frame, body, binding, subscriptionId });
+  }
 
   function execute(command: PiDurableSessionCommand): PiDurableSessionResult {
     switch (command.method) {
       case "create":
         binding = { storageId: command.body.storageId, conversationId: 1 };
         return { method: "create", binding, nativeThreadId: `${binding.storageId}#1` };
+      case "open":
+        assert.deepEqual(command.body.binding, binding);
+        return {
+          method: "open",
+          binding: command.body.binding,
+          nativeThreadId: `${command.body.binding.storageId}#1`,
+        };
       case "inspect":
         return {
           method: "inspect",
           inspection: { scheduling: "running", tasks: [], submissions: [], truncated: false },
         };
-      case "subscribe":
+      case "subscribe": {
+        assert.isNotEmpty([...listeners]);
         subscriptionId = command.body.subscriptionId;
+        const barrier = disconnected
+          ? frames.findLast((frame) => frame.body.type === "entries")
+          : undefined;
+        if (barrier !== undefined && receipt !== undefined) {
+          for (const frame of frames) {
+            if (frame.cursor.sequence > barrier.cursor.sequence) publish(frame, receipt.identity);
+          }
+        }
         return {
           method: "subscribe",
           status: "snapshot",
-          cursor: { epoch, sequence: 1 },
-          committedEntry: 0,
+          cursor: barrier?.cursor ?? { epoch, sequence: 1 },
+          committedEntry: barrier?.committedEntry ?? 0,
           view: { tools: [], compactions: [], inbox: [], truncated: false },
           graph: { tasks: [], truncated: false },
-          receipts: [],
+          receipts: disconnected && receipt !== undefined ? [receipt] : [],
         };
+      }
+      case "history": {
+        const { query } = command.body;
+        historyQueries.push(query);
+        const entries = frames
+          .flatMap((frame) => (frame.body.type === "entries" ? frame.body.entries : []))
+          .filter(({ id }) => id > (query.after ?? 0) && id <= (query.through ?? 0));
+        const entry = entries[0];
+        return {
+          method: "history",
+          page: {
+            rows: entry === undefined ? [] : [{ entry, context: "active" }],
+            barrier: query.through ?? 0,
+            ...(entry !== undefined && entries.length > 1 ? { next: entry.id } : {}),
+          },
+        };
+      }
       case "submit": {
         assert.isDefined(
           subscriptionId,
@@ -106,26 +169,8 @@ function replayPeer(
           deliveryId: identity.deliveryId,
           identity,
         };
-        for (const frame of loss === "connection" ? [] : frames) {
-          if (frame.kind !== "feed") continue;
-          const body =
-            frame.body.type === "entries"
-              ? {
-                  ...frame.body,
-                  entries: frame.body.entries.map((row) =>
-                    row.identity === undefined ? row : { ...row, identity },
-                  ),
-                }
-              : frame.body.type === "commit"
-                ? {
-                    ...frame.body,
-                    receipts: frame.body.receipts.map((row) => ({
-                      ...row,
-                      deliveryId: identity.deliveryId,
-                    })),
-                  }
-                : frame.body;
-          for (const listener of listeners) listener({ ...frame, body, binding, subscriptionId });
+        if (loss !== "connection" && loss !== "reconnect") {
+          for (const frame of frames) publish(frame, identity);
         }
         if (loss === "reply" || loss === "connection") throw new HostError({ code: "timeout" });
         return { method: "submit", receipt };
@@ -162,7 +207,7 @@ function replayPeer(
         throw new Error(`Unexpected fixture command ${command.method}`);
     }
   }
-  const peer: PiDurablePeer = {
+  const replacement: PiDurablePeer = {
     epoch,
     isClosed: () => false,
     closed: new Promise<void>(() => {}),
@@ -174,7 +219,31 @@ function replayPeer(
     },
     request: async (command) => execute(command) as never,
   };
-  return { peer, called, lookedUp };
+  const peer: PiDurablePeer = {
+    ...replacement,
+    isClosed: () => disconnected,
+    closed: closed.promise,
+    request: async (command) => {
+      if (disconnected) throw new HostError({ code: "closed" });
+      return replacement.request(command);
+    },
+  };
+  return {
+    connect(expectedEpoch?: string) {
+      if (expectedEpoch === undefined) return Effect.succeed(peer);
+      attachments.push(expectedEpoch);
+      return Effect.succeed(replacement);
+    },
+    disconnect() {
+      disconnected = true;
+      listeners.clear();
+      closed.resolve();
+    },
+    called,
+    lookedUp,
+    attachments,
+    historyQueries,
+  };
 }
 
 const prompt = "An offline fixture prompt.";
@@ -185,6 +254,7 @@ it.effect.each([
   ["offline-text", "connection"],
   ["offline-text", "refusal"],
   ["offline-text", "compact"],
+  ["offline-text-folded", "reconnect"],
 ] as const)("replays %s with %s through the outbox and ingestion", ([name, loss]) =>
   Effect.gen(function* () {
     const transcript = yield* readReplayFixtureTranscript(new URL(`${name}.jsonl`, workspace));
@@ -205,7 +275,10 @@ it.effect.each([
       },
     }).pipe(Effect.provide(IdAllocator.layer), provideDeterministicTestRuntime);
 
-    const { peer, called, lookedUp } = replayPeer(transcript, loss);
+    const { connect, disconnect, called, lookedUp, attachments, historyQueries } = replayPeer(
+      transcript,
+      loss,
+    );
     const harness: OrchestratorV2ProviderReplayHarness = {
       driver: PI_DURABLE_DRIVER,
       decodeTranscript: (input) => Effect.succeed(input),
@@ -220,7 +293,7 @@ it.effect.each([
               core: CoreAdapter,
               projection,
               instanceId: modelSelection.instanceId,
-              peer: () => Effect.succeed(peer),
+              peer: connect,
               resolveModel: () => ({ provider: "faux", modelId: "offline" }),
             }),
         }),
@@ -255,11 +328,13 @@ it.effect.each([
           yield* outbox.awaitSettled(
             `effect:${step.command.commandId}:provider-turn.start:${state.runs[0]!.id}`,
           );
+          if (loss === "reconnect") disconnect();
           if (compacted !== undefined) yield* Fiber.join(first);
         }
       }
       if (compacted !== undefined) yield* Fiber.join(compacted);
-      else if (loss === "none" || loss === "reply") yield* Fiber.join(first);
+      else if (loss === "none" || loss === "reply" || loss === "reconnect")
+        yield* Fiber.join(first);
       const result = yield* orchestrator.getThreadProjection(fixture.projectionThreadIds[0]!);
       assert.lengthOf(called, loss === "compact" ? 2 : 1);
       assert.include(called[0]!.deliveryId, "provider-turn.start");
@@ -302,6 +377,17 @@ it.effect.each([
       }
       assert.lengthOf(result.providerTurns, loss === "compact" ? 2 : 1);
       assert.equal(result.providerTurns[0]!.status, "completed");
+      if (loss === "reconnect") {
+        assert.deepEqual(attachments, [epoch]);
+        assert.deepEqual(historyQueries, [
+          { order: "ascending", after: 0, through: 11 },
+          { order: "ascending", after: 8, through: 11 },
+        ]);
+        assert.include(result.providerTurns[0]!.turnTokenUsage, {
+          inputTokens: 8,
+          outputTokens: 7,
+        });
+      }
       assert.isTrue(
         result.checkpoints.some(
           (checkpoint) => checkpoint.appRunOrdinal === 1 && checkpoint.status === "ready",
