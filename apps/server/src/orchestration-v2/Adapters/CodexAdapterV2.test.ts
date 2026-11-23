@@ -2473,6 +2473,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           { type: "image" as const, url: "data:image/png;base64,AQID" },
         ];
         const requests: Array<{ method: string; params: unknown }> = [];
+        const settingsRequests: string[] = [];
         const harness = yield* makeCodexReplayHarness(
           {
             scenario,
@@ -2509,6 +2510,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             Effect.sync(() => {
               if (method === "turn/start" || method === "turn/steer")
                 requests.push({ method, params });
+              if (method === "thread/name/set" || method === "thread/settings/update")
+                settingsRequests.push(method);
             }),
         );
         const fileSystem = yield* FileSystem.FileSystem;
@@ -2530,6 +2533,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             .startTurn({ ...input, message: rejected })
             .pipe(Effect.result);
           assert.isEmpty(requests, "a refused send must not publish a turn/start request");
+          assert.isEmpty(settingsRequests, "a refused send must not rename the native thread");
           assert.match(
             knownProviderFailureMessage(result._tag === "Failure" ? result.failure : undefined) ??
               "",
@@ -2555,9 +2559,22 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         )[0]!;
         if (delivery === "steer") {
           const result = yield* harness.runtime
-            .steerTurn({ ...input, providerTurnId, message: rejected })
+            .steerTurn({
+              ...input,
+              providerTurnId,
+              message: rejected,
+              modelSelection: {
+                ...input.modelSelection,
+                options: [{ id: "serviceTier", value: "fast" }],
+              },
+            })
             .pipe(Effect.result);
           assert.lengthOf(requests, 1, "a refused steer must not publish a turn/steer request");
+          assert.deepEqual(
+            settingsRequests,
+            ["thread/name/set"],
+            "a refused steer must retain the service tier",
+          );
           assert.match(
             knownProviderFailureMessage(result._tag === "Failure" ? result.failure : undefined) ??
               "",
