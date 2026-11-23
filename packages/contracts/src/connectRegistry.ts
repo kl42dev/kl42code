@@ -15,7 +15,7 @@ import {
   LIBRARY_PORTABLE_SCHEMA_VERSION,
   LibraryPortableRevision,
 } from "./libraryPortable.ts";
-import { WsConnectTeamId } from "./wsConnectAuth.ts";
+import { WsConnectTeamId, WsConnectUserId, WsConnectUsername } from "./wsConnectAuth.ts";
 
 // The optional Connect WS registry: account-scoped package revisions and logical projects. The
 // Relay API registers these endpoints in `relay.ts`; an old or disabled relay answers 404.
@@ -68,6 +68,7 @@ export const ConnectRegistryCapabilities = Schema.Struct({
   limits: ConnectRegistryLimits,
   teamLibrary: Schema.optionalKey(Schema.Literal(true)),
   teamScopes: Schema.optionalKey(Schema.Literal(true)),
+  publisherAttribution: Schema.optionalKey(Schema.Literal(true)),
 });
 export type ConnectRegistryCapabilities = typeof ConnectRegistryCapabilities.Type;
 
@@ -98,6 +99,10 @@ export const ConnectRegistryRevisionSummary = Schema.Struct({
   /** Nonsecret provenance the publisher asserted; never verified by the registry. */
   sourceEnvironmentId: Schema.NullOr(StoredEnvironmentId),
   publishedAt: IsoDateTime,
+  /** Authenticated self-hosted publisher at publication time. Absent for historical revisions. */
+  publisher: Schema.optionalKey(
+    Schema.Struct({ userId: WsConnectUserId, username: WsConnectUsername }),
+  ),
 });
 export type ConnectRegistryRevisionSummary = typeof ConnectRegistryRevisionSummary.Type;
 

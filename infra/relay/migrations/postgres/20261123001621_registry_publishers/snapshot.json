@@ -1,0 +1,63 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "bd46fba4-bd5f-447a-81cb-f82f980c1393",
+  "prevIds": ["68c7eea9-c9bd-471e-9d5f-208bfd00ac19"],
+  "footprints": [
+    {
+      "statementType": "add_column",
+      "statementTarget": ["column", "public", "relay_registry_revisions", "publisher_user_id"],
+      "writes": [
+        "s|col|public.relay_registry_revisions.publisher_user_id",
+        "n|col|public.relay_registry_revisions.publisher_user_id",
+        "e|col|public.relay_registry_revisions.publisher_user_id"
+      ],
+      "reads": ["n|tbl|public.relay_registry_revisions", "n|sch|public"]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": ["column", "public", "relay_registry_revisions", "publisher_username"],
+      "writes": [
+        "s|col|public.relay_registry_revisions.publisher_username",
+        "n|col|public.relay_registry_revisions.publisher_username",
+        "e|col|public.relay_registry_revisions.publisher_username"
+      ],
+      "reads": ["n|tbl|public.relay_registry_revisions", "n|sch|public"]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "relay_registry_revisions",
+        "name": "publisher_user_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "relay_registry_revisions",
+        "name": "publisher_username",
+        "type": "varchar(64)",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    }
+  ]
+}

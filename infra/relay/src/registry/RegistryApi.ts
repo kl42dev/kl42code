@@ -16,6 +16,7 @@ import {
   CONNECT_REGISTRY_SCHEMA_VERSION,
   CONNECT_REGISTRY_SPACE_HEADER,
   type ConnectRegistryCapabilities,
+  type ConnectRegistryRevisionSummary,
   ConnectRegistryDisabledError,
   ConnectRegistryInvalidSpaceError,
   ConnectRegistryScope,
@@ -90,6 +91,7 @@ const capabilities: ConnectRegistryCapabilities = {
 const selfHostedCapabilities = {
   ...capabilities,
   teamScopes: true,
+  publisherAttribution: true,
 } satisfies ConnectRegistryCapabilities;
 
 export const RegistryLocalCredential = Context.Reference<Redacted.Redacted<string> | undefined>(
@@ -213,7 +215,7 @@ export const layerRegistryApi = HttpApiBuilder.group(
       run: (
         storageKey: string,
         space: ConnectRegistryScope,
-        userId: string,
+        publisher?: ConnectRegistryRevisionSummary["publisher"],
       ) => Effect.Effect<A, E, R>,
     ) {
       if (scopePolicy) yield* preventRegistryCaching;
@@ -234,14 +236,14 @@ export const layerRegistryApi = HttpApiBuilder.group(
               { lock: "share" },
               Effect.fnUntraced(function* ({ actor }) {
                 if (space === "private")
-                  return yield* run(privateRegistryNamespace(actor.userId), space, actor.userId);
+                  return yield* run(privateRegistryNamespace(actor.userId), space, actor);
                 const { teamId } = yield* requireTeamMembership(
                   scopePolicy,
                   actor.userId,
                   space,
                   access,
                 );
-                const action = run(teamRegistryNamespace(teamId), space, actor.userId);
+                const action = run(teamRegistryNamespace(teamId), space, actor);
                 return yield* access === "admin"
                   ? action.pipe(
                       Effect.provideService(ConnectRegistry.RegistryTeamAuditScope, {
@@ -252,7 +254,7 @@ export const layerRegistryApi = HttpApiBuilder.group(
                   : action;
               }),
             )
-          : run(userId, space, userId);
+          : run(userId, space);
       const traceId = yield* currentTraceId;
       return yield* scoped.pipe(
         Effect.tapError((error) =>
@@ -289,11 +291,11 @@ export const layerRegistryApi = HttpApiBuilder.group(
       .handle(
         "getCapabilities",
         Effect.fn("relay.api.registry.getCapabilities")(function* () {
-          return yield* forSpace("member", (_storageKey, space, userId) =>
+          return yield* forSpace("member", (_storageKey, space, actor) =>
             Effect.gen(function* () {
-              if (!scopePolicy) return capabilities;
+              if (!scopePolicy || !actor) return capabilities;
               const teamLibrary =
-                space === "team" || (yield* scopePolicy.hasLegacyMembership(userId));
+                space === "team" || (yield* scopePolicy.hasLegacyMembership(actor.userId));
               return teamLibrary
                 ? { ...selfHostedCapabilities, teamLibrary: true as const }
                 : selfHostedCapabilities;
@@ -318,8 +320,13 @@ export const layerRegistryApi = HttpApiBuilder.group(
       .handle(
         "publishRevision",
         Effect.fn("relay.api.registry.publishRevision")(function* ({ params, payload }) {
-          return yield* forSpace(bodyAccess.publishRevision, (userId) =>
-            registry.publish({ userId, packageId: params.packageId, request: payload }),
+          return yield* forSpace(bodyAccess.publishRevision, (userId, _space, publisher) =>
+            registry.publish({
+              userId,
+              packageId: params.packageId,
+              request: payload,
+              ...(publisher ? { publisher } : {}),
+            }),
           );
         }),
       )

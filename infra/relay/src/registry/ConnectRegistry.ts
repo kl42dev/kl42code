@@ -74,6 +74,17 @@ const isDomainError = Schema.is(
 
 // Rows are typed as plain strings; decoding restores the contract brands and rejects corrupt rows.
 const decodeSummary = Schema.decodeUnknownEffect(ConnectRegistryRevisionSummary);
+const decodeStoredSummary = ({
+  publisherUserId,
+  publisherUsername,
+  ...summary
+}: Omit<typeof relayRegistryRevisions.$inferSelect, "userId">) =>
+  decodeSummary({
+    ...summary,
+    ...(publisherUserId === null || publisherUsername === null
+      ? {}
+      : { publisher: { userId: publisherUserId, username: publisherUsername } }),
+  });
 const decodeProject = Schema.decodeUnknownEffect(ConnectRegistryProject);
 const decodePlacement = Schema.decodeUnknownEffect(ConnectRegistryPlacement);
 const decodeFile = Schema.decodeUnknownEffect(LibraryRevisionFile);
@@ -114,6 +125,7 @@ export class ConnectRegistry extends Context.Service<
       input: Account & {
         readonly packageId: LibraryPackageId;
         readonly request: ConnectRegistryPublishRequest;
+        readonly publisher?: ConnectRegistryRevisionSummary["publisher"];
       },
     ) => Effect.Effect<
       ConnectRegistryPublishResponse,
@@ -284,6 +296,8 @@ const make = Effect.gen(function* () {
     totalBytes: relayRegistryRevisions.totalBytes,
     sourceEnvironmentId: relayRegistryRevisions.sourceEnvironmentId,
     publishedAt: relayRegistryRevisions.publishedAt,
+    publisherUserId: relayRegistryRevisions.publisherUserId,
+    publisherUsername: relayRegistryRevisions.publisherUsername,
   };
 
   const findRevision = (userId: string, packageId: string, revisionId: string) =>
@@ -298,7 +312,9 @@ const make = Effect.gen(function* () {
         ),
       )
       .limit(1)
-      .pipe(Effect.flatMap((rows) => (rows[0] ? decodeSummary(rows[0]) : Effect.succeed(null))));
+      .pipe(
+        Effect.flatMap((rows) => (rows[0] ? decodeStoredSummary(rows[0]) : Effect.succeed(null))),
+      );
 
   // Check under the same namespace lock that protects revision deletion.
   const checkPublishedSelection = Effect.fn("relay.registry.check_published_selection")(function* (
@@ -395,7 +411,7 @@ const make = Effect.gen(function* () {
       .orderBy(desc(relayRegistryRevisions.publishedAt), asc(relayRegistryRevisions.revisionId))
       .limit(limit + 1)
       .pipe(persisted("list-revisions"));
-    const page = yield* Effect.forEach(rows.slice(0, limit), (row) => decodeSummary(row)).pipe(
+    const page = yield* Effect.forEach(rows.slice(0, limit), decodeStoredSummary).pipe(
       persisted("list-revisions-decode"),
     );
     const last = page.at(-1);
@@ -454,6 +470,8 @@ const make = Effect.gen(function* () {
             totalBytes: revision.totalBytes,
             sourceEnvironmentId: input.request.sourceEnvironmentId ?? null,
             publishedAt,
+            publisherUserId: input.publisher?.userId ?? null,
+            publisherUsername: input.publisher?.username ?? null,
           };
           yield* db.insert(relayRegistryRevisions).values(row);
           yield* db.insert(relayRegistryRevisionFiles).values(
@@ -469,7 +487,7 @@ const make = Effect.gen(function* () {
             })),
           );
           const { userId: _userId, ...summary } = row;
-          return { revision: yield* decodeSummary(summary), created: true };
+          return { revision: yield* decodeStoredSummary(summary), created: true };
         }),
       ).pipe(persisted("publish"));
     },
@@ -508,16 +526,15 @@ const make = Effect.gen(function* () {
         .pipe(persisted("pull"));
       const first = rows[0];
       if (!first) return yield* notFound("revision");
-      const summary = yield* decodeSummary({
-        packageId: first.packageId,
-        revisionId: first.revisionId,
-        version: first.version,
-        name: first.name,
-        fileCount: first.fileCount,
-        totalBytes: first.totalBytes,
-        sourceEnvironmentId: first.sourceEnvironmentId,
-        publishedAt: first.publishedAt,
-      }).pipe(persisted("pull-decode"));
+      const {
+        path: _path,
+        size: _size,
+        executable: _executable,
+        sha256: _sha,
+        content: _content,
+        ...storedSummary
+      } = first;
+      const summary = yield* decodeStoredSummary(storedSummary).pipe(persisted("pull-decode"));
       // A revision without file rows decodes a null path and fails here as corrupt storage.
       const portableFiles = yield* Effect.forEach(
         rows,

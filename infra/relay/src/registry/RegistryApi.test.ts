@@ -36,7 +36,6 @@ import {
   ConnectRegistryListRevisionsResponse,
   ConnectRegistryNotFoundError,
   ConnectRegistryProjectResponse,
-  ConnectRegistryPublishRequest,
   ConnectRegistryPublishResponse,
   ConnectRegistryPullResponse,
   ConnectRegistryPutPlacementRequest,
@@ -325,7 +324,6 @@ const expectError = <S extends Schema.Top>(
   return Schema.decodeUnknownSync(schema as never)(response.json) as S["Type"];
 };
 
-const decodePublish = Schema.decodeEffect(ConnectRegistryPublishRequest);
 const decodeRegistration = Schema.decodeEffect(ConnectRegistryRegisterProjectRequest);
 const decodePlacement = Schema.decodeUnknownEffect(ConnectRegistryPutPlacementRequest);
 
@@ -437,6 +435,8 @@ describe("feature detection", () => {
           );
           expect(capabilities.limits).toEqual(CONNECT_REGISTRY_LIMITS);
           expect(capabilities).not.toHaveProperty("teamLibrary");
+          expect(capabilities).not.toHaveProperty("teamScopes");
+          expect(capabilities).not.toHaveProperty("publisherAttribution");
           expect(yield* call("GET", "/v1/registry", { headers: teamHeaders })).toMatchObject({
             status: 403,
             json: { code: "registry_space_forbidden" },
@@ -477,6 +477,7 @@ describe("package revisions", () => {
             sourceEnvironmentId: "env-studio",
           },
         });
+        expect(created.revision).not.toHaveProperty("publisher");
         expectOk(
           ConnectRegistryPublishResponse,
           yield* call("POST", publishPath, { body: { revision: second } }),
@@ -1149,19 +1150,40 @@ describe("Library spaces", () => {
         const registry = yield* registryOver(db);
         const revision = envelope("demo-pack", demoFiles());
         const legacy = { userId: "ws-connect:team" };
-        const publish = yield* decodePublish({ revision });
         const { packageId, revisionId } = revision;
+        const historical = {
+          packageId,
+          revisionId,
+          version: "1.0.0",
+          name: null,
+          fileCount: revision.files.length,
+          totalBytes: revision.files.reduce((sum, entry) => sum + entry.file.size, 0),
+          sourceEnvironmentId: null,
+          publishedAt: "2026-11-20T10:00:00.000Z",
+        };
+        yield* db.$client`
+          INSERT INTO relay_registry_revisions
+            (user_id, package_id, revision_id, version, file_count, total_bytes, published_at)
+          VALUES (${legacy.userId}, ${packageId}, ${revisionId}, ${historical.version},
+                  ${historical.fileCount}, ${historical.totalBytes}, ${historical.publishedAt})
+        `;
+        yield* Effect.forEach(
+          revision.files,
+          ({ file, contentBase64 }) =>
+            db.$client`
+            INSERT INTO relay_registry_revision_files
+              (user_id, package_id, revision_id, path, size, executable, sha256, content)
+            VALUES (${legacy.userId}, ${packageId}, ${revisionId}, ${file.path}, ${file.size},
+                    ${file.executable}, ${file.sha256}, ${Buffer.from(contentBase64, "base64")})
+          `,
+          { discard: true },
+        );
         const pin = [{ packageId, revisionId }];
         const registration = yield* decodeRegistration(project("demo", { desiredSelection: pin }));
         const placement = yield* decodePlacement({
           expectedRevision: 0,
           kind: "checkout",
           observation: { ...observation("applied"), appliedSelection: pin },
-        });
-        const published = yield* registry.publish({
-          ...legacy,
-          packageId: publish.revision.packageId,
-          request: publish,
         });
         const projectKey = { ...legacy, projectId: registration.projectId };
         yield* registry.registerProject({
@@ -1176,16 +1198,20 @@ describe("Library spaces", () => {
           request: placement,
           requirePublishedSelection: true,
         });
-        const revisionKey = {
-          ...legacy,
-          packageId: published.revision.packageId,
-          revisionId: published.revision.revisionId,
-        };
         const revisionPath = `${publishPath}/${revisionId}`;
         const before = [
           ["/v1/registry/packages", yield* registry.listPackages(legacy)],
-          [publishPath, yield* registry.listRevisions(revisionKey)],
-          [revisionPath, yield* registry.pull(revisionKey)],
+          [publishPath, { revisions: [historical], nextCursor: null }],
+          [
+            revisionPath,
+            {
+              summary: historical,
+              revision: {
+                ...revision,
+                files: expect.arrayContaining(revision.files),
+              },
+            },
+          ],
           ["/v1/registry/projects", yield* registry.listProjects(legacy)],
           [projectPath, { project: yield* registry.getProject(projectKey) }],
         ] as const;
@@ -1209,7 +1235,7 @@ describe("Library spaces", () => {
               body: { revision },
             }),
           ),
-        ).toEqual({ ...published, created: false });
+        ).toEqual({ revision: historical, created: false });
         expect(
           expectOk(
             ConnectRegistryRegisterProjectResponse,
@@ -1261,15 +1287,17 @@ describe("Library spaces", () => {
           yield* call("GET", "/v1/registry"),
         );
         expect(privateCapabilities.teamLibrary).toBeUndefined();
-      }).pipe(Effect.provide(layerTestDatabase)),
+      }).pipe(Effect.provide(hasNativePostgres ? layerNativeTeamDatabase : layerTestDatabase)),
   );
 
   it.live("shares team publications and keeps colliding package and revision IDs separate", () =>
-    withRelay("self-hosted", ({ call, handle }) =>
+    withRelay("self-hosted", ({ call, handle, db }) =>
       Effect.gen(function* () {
+        if (!db) return yield* Effect.die("Expected a self-hosted registry database");
         const revision = envelope("demo-pack", demoFiles());
         const revisionPath = `${publishPath}/${revision.revisionId}`;
         const bob = { account: "user-b", headers: teamHeaders };
+        const publisher = { userId: alice.userId, username: `fixture-${alice.userId}` };
         expectOk(
           ConnectRegistryPublishResponse,
           yield* call("POST", publishPath, {
@@ -1281,16 +1309,22 @@ describe("Library spaces", () => {
           ConnectRegistryPublishResponse,
           yield* call("POST", publishPath, {
             headers: teamHeaders,
-            body: { revision, sourceEnvironmentId: "team-env" },
+            body: {
+              revision,
+              sourceEnvironmentId: "team-env",
+              publisher: { userId: localAccounts.get("admin")!.userId, username: "spoofed" },
+            },
           }),
         );
         expect(published.created).toBe(true);
+        expect(published.revision).toHaveProperty("publisher", publisher);
+        yield* db.$client`UPDATE ws_connect_users SET username = 'renamed-alice' WHERE user_id = ${alice.userId}`;
         expect(
           expectOk(
             ConnectRegistryPublishResponse,
             yield* call("POST", publishPath, { ...bob, body: { revision } }),
-          ).created,
-        ).toBe(false);
+          ),
+        ).toEqual({ revision: published.revision, created: false });
         expect(
           (yield* call("GET", `${revisionPath}?space=team`, { account: "user-b" })).status,
         ).toBe(404);
@@ -1304,7 +1338,9 @@ describe("Library spaces", () => {
         expect(
           expectOk(ConnectRegistryListRevisionsResponse, yield* call("GET", publishPath, bob))
             .revisions,
-        ).toMatchObject([{ revisionId: revision.revisionId, sourceEnvironmentId: "team-env" }]);
+        ).toMatchObject([
+          { revisionId: revision.revisionId, sourceEnvironmentId: "team-env", publisher },
+        ]);
         const client = yield* HttpApiClient.make(RelayApi, {
           baseUrl: "https://relay.example.test",
         }).pipe(
@@ -1329,6 +1365,7 @@ describe("Library spaces", () => {
         });
         expect(response.headers["cache-control"]).toBe("no-store");
         expect(pulled.summary.sourceEnvironmentId).toBe("team-env");
+        expect(pulled.summary).toHaveProperty("publisher", publisher);
         expect(pulled.revision).toMatchObject({
           ...revision,
           files: expect.arrayContaining(revision.files),
@@ -1390,7 +1427,7 @@ describe("Library spaces", () => {
         const marker = yield* call("GET", "/v1/registry");
         expect(marker).toMatchObject({
           status: 200,
-          json: { teamLibrary: true },
+          json: { teamLibrary: true, publisherAttribution: true },
           cacheControl: "no-store",
         });
       }),

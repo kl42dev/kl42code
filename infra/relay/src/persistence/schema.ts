@@ -21,6 +21,7 @@ import {
   primaryKey,
   text,
   uniqueIndex,
+  uuid,
   varchar,
 } from "drizzle-orm/pg-core";
 
@@ -225,6 +226,8 @@ export const relayRegistryRevisions = pgTable(
     totalBytes: integer("total_bytes").notNull(),
     sourceEnvironmentId: varchar("source_environment_id", { length: 191 }),
     publishedAt: varchar("published_at", { length: 64 }).notNull(),
+    publisherUserId: uuid("publisher_user_id"),
+    publisherUsername: varchar("publisher_username", { length: 64 }),
   },
   (table) => [
     primaryKey({ columns: [table.userId, table.packageId, table.revisionId] }),
