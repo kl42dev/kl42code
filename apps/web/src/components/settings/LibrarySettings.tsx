@@ -39,7 +39,7 @@ export function LibrarySettings() {
           <SettingsRow
             title={gt("Published packages")}
             description={gt(
-              "Packages published to your Private Library or Team Library are listed under Connect registry.",
+              "Packages published to your Private Library or team Libraries are listed under Connect registry.",
             )}
           />
         ) : null}
@@ -49,7 +49,7 @@ export function LibrarySettings() {
             description={
               account && wsConnectOrigin
                 ? gt("Signed in to {server}", { server: wsConnectOrigin })
-                : gt("Sign in to use Connect registry and Team Library.")
+                : gt("Sign in to use Connect registry and team Libraries.")
             }
             control={
               <Button render={<Link to="/settings/ws-connect" />} size="sm" variant="outline">

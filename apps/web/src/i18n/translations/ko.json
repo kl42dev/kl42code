@@ -8140,8 +8140,9 @@
   "6241b0f17b982854": "이 Connect 릴레이는 다른 레지스트리 버전을 사용합니다. T3 Code를 업데이트하세요.",
   "6a00ba02d0eaeaa2": "T3 Connect가 이 세션을 거부했습니다. 다시 로그인하세요.",
   "67540e9b2b72e30f": "Connect 레지스트리에 연결할 수 없습니다. 로컬 라이브러리는 계속 사용할 수 있으니 나중에 다시 시도하세요.",
-  "d9205e5a6bc2fc23": "이 릴레이는 더 이상 팀 라이브러리를 제공하지 않습니다. 계속하려면 비공개 라이브러리를 확인하세요.",
-  "8700839be0c13198": "이 계정은 선택한 라이브러리 공간에서 이 작업을 수행할 수 없습니다.",
+  "cb08838df97551fc": "That team Library is no longer available. Returned to Private Library.",
+  "1e467edc1b7baa0d": "Could not open your Private Library. You do not have access to do that.",
+  "2d506456d13c84cd": "You do not have access to do that in that team's Library. Returned to Private Library.",
   "cc6aa7df76cc47e7": "Connect 릴레이가 변경되었습니다. 레지스트리를 다시 확인하세요.",
   "daf10112bdab5741": "선택한 라이브러리 공간에 해당 리비전이 없습니다.",
   "6f09d9572b74d178": "해당 레지스트리 레코드가 더 이상 없습니다. 새로 고친 후 다시 시도하세요.",
@@ -8158,10 +8159,36 @@
   "c12c84516b1d7284": "해당 환경은 이동 가능한 리비전을 내보내거나 가져올 수 없습니다. 서버를 업데이트하세요.",
   "a4f1a8cff936c1cc": "이 연결에는 해당 환경 작업에 대한 권한이 없습니다.",
   "851a9f8e0fc908bb": "환경이 리비전을 거부했습니다: {reason}.",
-  "126eb66b7fc0e86d": "팀 라이브러리",
+  "52d5050fe3b493be": "ID {id}",
   "efdf15a25131483f": "비공개 라이브러리",
-  "830259628a961e14": "라이브러리 공간",
+  "126eb66b7fc0e86d": "팀 라이브러리",
+  "3727473de7c14e09": "Publish to Private Library",
+  "cc71849f0ff07819": "Publish to Team Library",
+  "9ec9e3b4962a532a": "Publishing uploads exactly these files to your Private Library. Only you will be able to use it. Review their contents for accidental secrets.",
+  "f8eb5419ba2614ce": "Publishing uploads exactly these files to Team Library. Members of your team will be able to use it. Review their contents for accidental secrets.",
+  "9a7b531225c78a1f": "Published to Private Library",
+  "4e2896bf211a4319": "Published to Team Library",
+  "531e854e61d34784": "Already in Private Library",
+  "862cd0a8399c4ee7": "Already in Team Library",
+  "1234c656101ddfa6": "Review revision from Private Library",
+  "4ba51f607d67ebbd": "Review revision from Team Library",
+  "4fd704f997e20d7d": "Connect registry project in Private Library",
+  "dbe288aa7ec9768c": "Connect registry project in Team Library",
+  "86d39227510ff489": "Link this checkout to {name} in Private Library",
+  "05a322af6921dfdf": "Link this checkout to {name} in Team Library",
+  "d1d8d80f31d8a443": "Register a new registry project in Private Library",
+  "2acbc800dafeec16": "Register a new registry project in Team Library",
+  "e95be80dcb959e27": "Register and link in Private Library",
+  "b72c4c4c04bc79af": "Register and link in Team Library",
+  "a96e910d508f9bb7": "Published by {publisher}",
+  "7244886f22266d63": "unknown",
+  "152c4573cd3664a8": "You are a member of team {team}. Only team administrators can change projects and placements or remove published revisions.",
+  "aad80aa17d886ee0": "ID",
   "1cb6ac84e79dd604": "팀 관리자만 레지스트리 프로젝트와 배치를 수정하거나 게시된 리비전을 삭제할 수 있습니다.",
+  "7c782ef6383c464b": "Could not load your teams",
+  "216d31ad60070342": "Retry teams",
+  "830259628a961e14": "라이브러리 공간",
+  "a256252492dc1fda": "Private Library · Only you",
   "e3d03cb5cfe9b7bb": "Connect 레지스트리를 새로고침하는 중…",
   "9f781391e805aa1b": "Connect 레지스트리를 새로고침할 수 없습니다. 마지막으로 불러온 데이터를 표시합니다.",
   "46d1825b63706ad8": "레지스트리에서 {packageId} {revision}을(를) 제거할까요? 환경 라이브러리의 사본은 유지됩니다.",
@@ -8169,17 +8196,138 @@
   "52323d2295a88b90": "{environment} / {project}을(를) 레지스트리 프로젝트 {projectId}에서 연결 해제할까요? 로컬 프로젝트는 변경되지 않습니다.",
   "2c5674665579a329": "제거",
   "65ca6ca43f7d2d66": "유지",
+  "93084cbdb2dab1f0": [
+    "Team:",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "3a5f2a2bdccbfef7": [
+    "Publish to team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "f839038d51b7c5c1": [
+    "Publishing uploads exactly these files to team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    ". Members of team ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    " will be able to use it. Review their contents for accidental secrets."
+  ],
+  "652fd7b69d770dbf": [
+    "Published to team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "566b5943e77a6040": [
+    "Already in team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "88946e107bd2fd71": [
+    "Review revision from team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "fd5f0f49b8b32120": [
+    "Connect registry project in team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "5911f9d26b8b5b89": [
+    "Link this checkout to ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " in team ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    }
+  ],
+  "8cebd8dd68bb32b5": [
+    "Register a new registry project in team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "900db2c433b0625a": [
+    "Register and link in team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "fbc49789609c233c": [
+    "Team: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " · Team admin"
+  ],
+  "95bb0475f5977625": [
+    "Team: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " · Member"
+  ],
+  "f087baa03750c98c": [
+    "You are a member of team",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    ". Only team administrators can change projects and placements or remove published revisions."
+  ],
   "d0b4db4fffce2b1e": "정확한 라이브러리 리비전을 보관하고 체크아웃을 레지스트리 프로젝트에 연결하세요.",
+  "72f7fdfa62714e1c": "가져오기는 모든 파일을 검증한 후 이 정확한 리비전을 선택한 환경의 라이브러리에 추가합니다. 선택이나 공급자는 변경되지 않습니다.",
+  "6dd8101c06b6a481": "이동 가능한 리비전을 지원하고 설정 변경을 허용하는 연결된 환경만 표시됩니다.",
+  "a6e19ffa6673e592": "가져오기 취소",
+  "7b60b5fee4597524": "{environment}에 가져옴",
   "3681e7c0ad63b157": "게시된 패키지",
   "461ae3d4da98db18": "아직 게시된 항목이 없습니다. 프로젝트 라이브러리에서 검사한 리비전을 게시하세요.",
   "ffbdbf918cf4d17e": "리비전 {count}개",
   "fd1b7fd8fb32b3c9": "리비전 보기",
   "616d68b8a89b9981": "패키지 더 불러오기",
-  "b0a7bd69ca4942cd": "{space}에서 가져온 리비전 검토",
-  "72f7fdfa62714e1c": "가져오기는 모든 파일을 검증한 후 이 정확한 리비전을 선택한 환경의 라이브러리에 추가합니다. 선택이나 공급자는 변경되지 않습니다.",
-  "6dd8101c06b6a481": "이동 가능한 리비전을 지원하고 설정 변경을 허용하는 연결된 환경만 표시됩니다.",
-  "a6e19ffa6673e592": "가져오기 취소",
-  "7b60b5fee4597524": "{environment}에 가져옴",
   "0de2837064d93b1c": "등록된 프로젝트",
   "0751233e1b0fa9df": "등록된 프로젝트가 없습니다.",
   "4769922203842310": "리비전 {revision}",
@@ -9166,9 +9314,9 @@
   "9bc1f1d86b39f590": "가져온 리비전",
   "2e9945b80164f45c": "로컬 라이브러리",
   "15a6942a08f2a3d8": "가져온 리비전은 각 환경의 라이브러리에 저장됩니다. 프로젝트의 리비전은 프로젝트 → 에이전트 기능에서 선택하며, 체크아웃의 t3.json으로 자체 리비전을 고정할 수 있습니다.",
-  "9e9b9fed98451626": "비공개 라이브러리나 팀 라이브러리에 게시된 패키지는 Connect 레지스트리에 표시됩니다.",
+  "31af20054ed57631": "Packages published to your Private Library or team Libraries are listed under Connect registry.",
   "59ed22ac1cc05921": "WS Connect",
-  "6b82a59fb04d2c5a": "Connect 레지스트리와 팀 라이브러리를 사용하려면 로그인하세요.",
+  "dae27fc4c735ff8a": "Sign in to use Connect registry and team Libraries.",
   "0b6fe0d5ed0e5ce1": "프로젝트 라이브러리 열기",
   "f8a4356455c55664": "WS Connect 열기",
   "3fb1bb95c6d88d69": "정확한 리비전 전송",
@@ -9513,7 +9661,6 @@
   "68cec388339daa63": "검토한 선택 저장",
   "4266582a829b4dec": "선택된 잠금",
   "2d62f495f7a0b0a3": "이 프로젝트에 선택된 라이브러리 구성 요소가 없습니다.",
-  "2334822b998c070b": "{space}의 Connect 레지스트리 프로젝트",
   "efeee0380691b2a6": "레지스트리 프로젝트는 원하는 정확한 선택과 배치 위치를 기록합니다. 자동으로 적용, 동기화 또는 활성화되는 것은 없습니다.",
   "5047d6f92401cabd": "저장된 선택 보고",
   "1f4c4a1b1f8f0e19": "레지스트리 프로젝트 편집",
@@ -9523,9 +9670,6 @@
   "954c3418902bd90a": "이 체크아웃은 레지스트리 프로젝트에 연결되어 있지 않습니다.",
   "a179efed45912e59": "배치 유형",
   "b84165d70370ef55": "체크아웃",
-  "a5ca3a8afa8ee9f2": "이 체크아웃을 {space}의 {name}에 연결",
-  "be7d6c25a2607541": "새 레지스트리 프로젝트 등록",
-  "597be3e9062b624c": "{space}에 등록하고 연결",
   "0f06605ecdbf14c9": "새 등록 시작",
   "6bd2f91e8c64727c": "원하는 리비전 {revision}과(와) 일치",
   "ec831c9c11c65039": "리비전 {observed} 기준으로 보고됨, 원하는 리비전은 {desired}",
@@ -9927,14 +10071,10 @@
   "5c0c973276a61fdb": "풀 리퀘스트 라우팅 권한을 저장할 수 없습니다",
   "1bfcffe8411e2439": "{environment} 풀 리퀘스트 라우팅",
   "ae4761ddc038b102": "여기서 신뢰하는 머신은 서로의 소스 제어 액세스를 통해 PR 데이터를 읽을 수 있습니다. 두 머신 모두에서 사용하도록 설정하세요. 읽기 및 작업은 해당 권한을 소유한 머신보다 넓은 권한을 사용할 수 있습니다. 이 기기에만 적용됩니다.",
-  "e9f56bb0d364d205": "{space}에 게시",
   "ecb8532201a2fbe2": "게시 검토",
   "6c0bf6c2fc6bfc1d": "이 연결로는 리비전을 내보낼 수 없습니다(filesystem.read 필요).",
   "f86646bf137610f1": "레지스트리에 비해 너무 큽니다. 리비전당 한도는 {bytes} B, 파일 {files}개입니다.",
-  "a42bf1bd38d82966": "게시하면 여기에 표시된 파일이 그대로 {space}에 업로드됩니다. 비밀 정보가 실수로 포함되지 않았는지 확인하세요.",
   "42c753f4da99202c": "게시 취소",
-  "e7afb199091f42fa": "레지스트리에 게시됨",
-  "bf8e5de69bdb958c": "이미 레지스트리에 있음",
   "02bca2d9c90e5f1e": "{value}초",
   "af22f973466903c3": "{value}분",
   "401ba3f2391d8742": "{value}시간",

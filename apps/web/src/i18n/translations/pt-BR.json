@@ -8177,8 +8177,9 @@
   "6241b0f17b982854": "Este relay do Connect usa outra versão do registro. Atualize o T3 Code.",
   "6a00ba02d0eaeaa2": "O T3 Connect rejeitou esta sessão. Entre novamente.",
   "67540e9b2b72e30f": "Registro do Connect inacessível. A biblioteca local continua disponível; tente novamente mais tarde.",
-  "d9205e5a6bc2fc23": "Este relay não oferece mais a biblioteca da equipe. Verifique a biblioteca privada para continuar.",
-  "8700839be0c13198": "Esta conta não pode executar essa ação no espaço selecionado da biblioteca.",
+  "cb08838df97551fc": "That team Library is no longer available. Returned to Private Library.",
+  "1e467edc1b7baa0d": "Could not open your Private Library. You do not have access to do that.",
+  "2d506456d13c84cd": "You do not have access to do that in that team's Library. Returned to Private Library.",
   "cc6aa7df76cc47e7": "O relay do Connect mudou. Verifique o registro novamente.",
   "daf10112bdab5741": "Essa revisão está ausente no espaço selecionado da biblioteca.",
   "6f09d9572b74d178": "Esse registro não existe mais. Atualize e tente novamente.",
@@ -8195,10 +8196,36 @@
   "c12c84516b1d7284": "Esse ambiente não consegue exportar nem importar revisões portáteis. Atualize o servidor dele.",
   "a4f1a8cff936c1cc": "Esta conexão não tem permissão para essa operação no ambiente.",
   "851a9f8e0fc908bb": "O ambiente rejeitou a revisão: {reason}.",
-  "126eb66b7fc0e86d": "Biblioteca da equipe",
+  "52d5050fe3b493be": "ID {id}",
   "efdf15a25131483f": "Biblioteca privada",
-  "830259628a961e14": "Espaço da biblioteca",
+  "126eb66b7fc0e86d": "Biblioteca da equipe",
+  "3727473de7c14e09": "Publish to Private Library",
+  "cc71849f0ff07819": "Publish to Team Library",
+  "9ec9e3b4962a532a": "Publishing uploads exactly these files to your Private Library. Only you will be able to use it. Review their contents for accidental secrets.",
+  "f8eb5419ba2614ce": "Publishing uploads exactly these files to Team Library. Members of your team will be able to use it. Review their contents for accidental secrets.",
+  "9a7b531225c78a1f": "Published to Private Library",
+  "4e2896bf211a4319": "Published to Team Library",
+  "531e854e61d34784": "Already in Private Library",
+  "862cd0a8399c4ee7": "Already in Team Library",
+  "1234c656101ddfa6": "Review revision from Private Library",
+  "4ba51f607d67ebbd": "Review revision from Team Library",
+  "4fd704f997e20d7d": "Connect registry project in Private Library",
+  "dbe288aa7ec9768c": "Connect registry project in Team Library",
+  "86d39227510ff489": "Link this checkout to {name} in Private Library",
+  "05a322af6921dfdf": "Link this checkout to {name} in Team Library",
+  "d1d8d80f31d8a443": "Register a new registry project in Private Library",
+  "2acbc800dafeec16": "Register a new registry project in Team Library",
+  "e95be80dcb959e27": "Register and link in Private Library",
+  "b72c4c4c04bc79af": "Register and link in Team Library",
+  "a96e910d508f9bb7": "Published by {publisher}",
+  "7244886f22266d63": "unknown",
+  "152c4573cd3664a8": "You are a member of team {team}. Only team administrators can change projects and placements or remove published revisions.",
+  "aad80aa17d886ee0": "ID",
   "1cb6ac84e79dd604": "Apenas administradores da equipe podem alterar projetos e posicionamentos no registro ou remover revisões publicadas.",
+  "7c782ef6383c464b": "Could not load your teams",
+  "216d31ad60070342": "Retry teams",
+  "830259628a961e14": "Espaço da biblioteca",
+  "a256252492dc1fda": "Private Library · Only you",
   "e3d03cb5cfe9b7bb": "Atualizando o registro do Connect…",
   "9f781391e805aa1b": "Não foi possível atualizar o registro do Connect. Exibindo os últimos dados carregados.",
   "46d1825b63706ad8": "Remover {packageId} {revision} do registro? As bibliotecas dos ambientes mantêm suas cópias.",
@@ -8206,17 +8233,138 @@
   "52323d2295a88b90": "Desvincular {environment} / {project} do projeto de registro {projectId}? O projeto local não é alterado.",
   "2c5674665579a329": "Remover",
   "65ca6ca43f7d2d66": "Manter",
+  "93084cbdb2dab1f0": [
+    "Team:",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "3a5f2a2bdccbfef7": [
+    "Publish to team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "f839038d51b7c5c1": [
+    "Publishing uploads exactly these files to team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    ". Members of team ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    " will be able to use it. Review their contents for accidental secrets."
+  ],
+  "652fd7b69d770dbf": [
+    "Published to team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "566b5943e77a6040": [
+    "Already in team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "88946e107bd2fd71": [
+    "Review revision from team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "fd5f0f49b8b32120": [
+    "Connect registry project in team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "5911f9d26b8b5b89": [
+    "Link this checkout to ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " in team ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    }
+  ],
+  "8cebd8dd68bb32b5": [
+    "Register a new registry project in team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "900db2c433b0625a": [
+    "Register and link in team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "fbc49789609c233c": [
+    "Team: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " · Team admin"
+  ],
+  "95bb0475f5977625": [
+    "Team: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " · Member"
+  ],
+  "f087baa03750c98c": [
+    "You are a member of team",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    ". Only team administrators can change projects and placements or remove published revisions."
+  ],
   "d0b4db4fffce2b1e": "Armazene revisões exatas da biblioteca e vincule checkouts a projetos do registro.",
+  "72f7fdfa62714e1c": "A importação adiciona esta revisão exata à biblioteca do ambiente escolhido depois de verificar cada arquivo. Nenhuma seleção ou provedor é alterado.",
+  "6dd8101c06b6a481": "Só são oferecidos ambientes conectados que aceitam revisões portáteis e permitem alterar configurações.",
+  "a6e19ffa6673e592": "Cancelar download",
+  "7b60b5fee4597524": "Importada em {environment}",
   "3681e7c0ad63b157": "Pacotes publicados",
   "461ae3d4da98db18": "Nada publicado ainda. Publique uma revisão inspecionada na biblioteca de um projeto.",
   "ffbdbf918cf4d17e": "{count} revisões",
   "fd1b7fd8fb32b3c9": "Mostrar revisões",
   "616d68b8a89b9981": "Carregar mais pacotes",
-  "b0a7bd69ca4942cd": "Revisar a revisão de {space}",
-  "72f7fdfa62714e1c": "A importação adiciona esta revisão exata à biblioteca do ambiente escolhido depois de verificar cada arquivo. Nenhuma seleção ou provedor é alterado.",
-  "6dd8101c06b6a481": "Só são oferecidos ambientes conectados que aceitam revisões portáteis e permitem alterar configurações.",
-  "a6e19ffa6673e592": "Cancelar download",
-  "7b60b5fee4597524": "Importada em {environment}",
   "0de2837064d93b1c": "Projetos registrados",
   "0751233e1b0fa9df": "Nenhum projeto registrado.",
   "4769922203842310": "revisão {revision}",
@@ -9206,9 +9354,9 @@
   "9bc1f1d86b39f590": "Revisão importada",
   "2e9945b80164f45c": "Biblioteca local",
   "15a6942a08f2a3d8": "As revisões importadas ficam armazenadas na Biblioteca de cada ambiente. Escolha as revisões de um projeto em Projetos → Recursos do agente; o t3.json de um checkout pode fixar as suas próprias.",
-  "9e9b9fed98451626": "Os pacotes publicados na sua Biblioteca privada ou Biblioteca da equipe aparecem em Registro do Connect.",
+  "31af20054ed57631": "Packages published to your Private Library or team Libraries are listed under Connect registry.",
   "59ed22ac1cc05921": "WS Connect",
-  "6b82a59fb04d2c5a": "Entre para usar o Registro do Connect e a Biblioteca da equipe.",
+  "dae27fc4c735ff8a": "Sign in to use Connect registry and team Libraries.",
   "0b6fe0d5ed0e5ce1": "Abrir biblioteca do projeto",
   "f8a4356455c55664": "Abrir WS Connect",
   "3fb1bb95c6d88d69": "Transferir revisão exata",
@@ -9553,7 +9701,6 @@
   "68cec388339daa63": "Salvar seleção revisada",
   "4266582a829b4dec": "Bloqueio selecionado",
   "2d62f495f7a0b0a3": "Nenhum componente da biblioteca selecionado para este projeto.",
-  "2334822b998c070b": "Projeto do registro do Connect em {space}",
   "efeee0380691b2a6": "Um projeto de registro guarda a seleção exata desejada e onde ele está posicionado. Nada é aplicado, sincronizado ou ativado automaticamente.",
   "5047d6f92401cabd": "Informar a seleção salva",
   "1f4c4a1b1f8f0e19": "Editar projeto do registro",
@@ -9563,9 +9710,6 @@
   "954c3418902bd90a": "Este checkout não está vinculado a um projeto de registro.",
   "a179efed45912e59": "Tipo de posicionamento",
   "b84165d70370ef55": "Checkout",
-  "a5ca3a8afa8ee9f2": "Vincular este checkout a {name} em {space}",
-  "be7d6c25a2607541": "Registrar um novo projeto no registro",
-  "597be3e9062b624c": "Registrar e vincular em {space}",
   "0f06605ecdbf14c9": "Iniciar um novo registro",
   "6bd2f91e8c64727c": "corresponde à revisão desejada {revision}",
   "ec831c9c11c65039": "informado para a revisão {observed}; a desejada é a revisão {desired}",
@@ -9969,14 +10113,10 @@
   "5c0c973276a61fdb": "Não foi possível salvar a permissão de roteamento de pull requests",
   "1bfcffe8411e2439": "Roteamento de pull requests de {environment}",
   "ae4761ddc038b102": "As máquinas em que você confia aqui podem ler dados de PRs pelo acesso ao controle de versão umas das outras. Ative nas duas máquinas. \"Ler e agir\" pode usar permissões mais amplas que as da máquina dona delas. Isso vale só para este dispositivo.",
-  "e9f56bb0d364d205": "Publicar em {space}",
   "ecb8532201a2fbe2": "Revisar publicação",
   "6c0bf6c2fc6bfc1d": "Esta conexão não pode exportar revisões (filesystem.read necessário).",
   "f86646bf137610f1": "Grande demais para o registro. O limite é {bytes} B e {files} arquivos por revisão.",
-  "a42bf1bd38d82966": "Ao publicar, exatamente estes arquivos serão enviados para {space}. Verifique se o conteúdo inclui informações sigilosas por engano.",
   "42c753f4da99202c": "Cancelar publicação",
-  "e7afb199091f42fa": "Publicada no registro",
-  "bf8e5de69bdb958c": "Já está no registro",
   "02bca2d9c90e5f1e": "{value}s",
   "af22f973466903c3": "{value}min",
   "401ba3f2391d8742": "{value}h",

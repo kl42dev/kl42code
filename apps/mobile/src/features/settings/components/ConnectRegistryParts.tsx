@@ -1,19 +1,28 @@
 import { useAtomValue } from "@effect/atom-react";
 import { CommonActions, useNavigation } from "@react-navigation/native";
 import {
+  formatConnectRegistryTeamLabel,
   registrySpaceLockedAtom,
   type ConnectRegistryAvailability,
   type ConnectRegistryFailure,
+  type ConnectRegistrySpaceDescriptor,
   type ConnectRegistryState,
+  type ConnectRegistryTeamChoice,
+  type ConnectRegistryTeamsStatus,
   type ConnectRegistryWorkflow,
 } from "@t3tools/client-runtime/state/connectRegistry";
-import type { ConnectRegistrySpace } from "@t3tools/contracts/connectRegistry";
+import type {
+  ConnectRegistryRevisionSummary,
+  ConnectRegistryScope,
+} from "@t3tools/contracts/connectRegistry";
 import type { LibraryRevisionFile } from "@t3tools/contracts/library";
 import { useGT } from "gt-react-native";
-import { View } from "react-native";
+import { Pressable, View } from "react-native";
 
+import { SymbolView } from "../../../components/ui/AppSymbol";
 import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
+import { Menu } from "../../../components/ui/Menu";
 import { SegmentedControl } from "../../../components/ui/SegmentedControl";
 import { isWsConnectAvailable } from "../../cloud/publicConfig";
 
@@ -58,9 +67,13 @@ function useFailureText() {
       case "offline":
         return availability(failure.kind);
       case "team-unavailable":
-        return gt("This relay no longer offers Team Library. Check Private Library to continue.");
+        return gt("That team Library is no longer available. Returned to Private Library.");
       case "space-forbidden":
-        return gt("This account cannot perform that action in the selected Library space.");
+        return failure.target === "private"
+          ? gt("Could not open your Private Library. You do not have access to do that.")
+          : gt(
+              "You do not have access to do that in that team's Library. Returned to Private Library.",
+            );
       case "origin-changed":
         return gt("The Connect relay changed. Check the registry again.");
       case "not-found":
@@ -113,53 +126,252 @@ function useFailureText() {
   };
 }
 
-export function useRegistrySpaceLabel() {
+function useRegistryTeamLabel() {
   const gt = useGT();
-  return (space: ConnectRegistrySpace) =>
-    space === "team" ? gt("Team Library") : gt("Private Library");
+  return (choice: Pick<ConnectRegistryTeamChoice, "name" | "disambiguator">) =>
+    formatConnectRegistryTeamLabel(choice, { idLabel: gt("ID"), isolateName: true });
+}
+
+function useRegistrySpaceLabel() {
+  const gt = useGT();
+  const teamLabel = useRegistryTeamLabel();
+  return (descriptor: ConnectRegistrySpaceDescriptor) => {
+    switch (descriptor.kind) {
+      case "private":
+        return gt("Private Library");
+      case "legacy-team":
+        return gt("Team Library");
+      case "team":
+        return gt("Team: {team}", { team: teamLabel(descriptor) });
+    }
+  };
+}
+
+export function useRegistrySpaceText() {
+  const gt = useGT();
+  const teamLabel = useRegistryTeamLabel();
+  return (descriptor: ConnectRegistrySpaceDescriptor) => {
+    const team = descriptor.kind === "team" ? teamLabel(descriptor) : "";
+    return {
+      publishHeading:
+        descriptor.kind === "private"
+          ? gt("Publish to Private Library")
+          : descriptor.kind === "legacy-team"
+            ? gt("Publish to Team Library")
+            : gt("Publish to team {team}", { team }),
+      publishReviewNotice:
+        descriptor.kind === "private"
+          ? gt(
+              "Publishing uploads exactly these files to your Private Library. Only you will be able to use it. Review their contents for accidental secrets.",
+            )
+          : descriptor.kind === "legacy-team"
+            ? gt(
+                "Publishing uploads exactly these files to Team Library. Members of your team will be able to use it. Review their contents for accidental secrets.",
+              )
+            : gt(
+                "Publishing uploads exactly these files to team {team}. Members of team {team} will be able to use it. Review their contents for accidental secrets.",
+                { team },
+              ),
+      publishedCreated:
+        descriptor.kind === "private"
+          ? gt("Published to Private Library")
+          : descriptor.kind === "legacy-team"
+            ? gt("Published to Team Library")
+            : gt("Published to team {team}", { team }),
+      publishedExisting:
+        descriptor.kind === "private"
+          ? gt("Already in Private Library")
+          : descriptor.kind === "legacy-team"
+            ? gt("Already in Team Library")
+            : gt("Already in team {team}", { team }),
+      reviewPullHeading:
+        descriptor.kind === "private"
+          ? gt("Review revision from Private Library")
+          : descriptor.kind === "legacy-team"
+            ? gt("Review revision from Team Library")
+            : gt("Review revision from team {team}", { team }),
+      projectSectionHeading:
+        descriptor.kind === "private"
+          ? gt("Connect registry project in Private Library")
+          : descriptor.kind === "legacy-team"
+            ? gt("Connect registry project in Team Library")
+            : gt("Connect registry project in team {team}", { team }),
+      linkCheckoutButton: (name: string) =>
+        descriptor.kind === "private"
+          ? gt("Link this checkout to {name} in Private Library", { name })
+          : descriptor.kind === "legacy-team"
+            ? gt("Link this checkout to {name} in Team Library", { name })
+            : gt("Link this checkout to {name} in team {team}", { name, team }),
+      registerHeading:
+        descriptor.kind === "private"
+          ? gt("Register a new registry project in Private Library")
+          : descriptor.kind === "legacy-team"
+            ? gt("Register a new registry project in Team Library")
+            : gt("Register a new registry project in team {team}", { team }),
+      registerButton:
+        descriptor.kind === "private"
+          ? gt("Register and link in Private Library")
+          : descriptor.kind === "legacy-team"
+            ? gt("Register and link in Team Library")
+            : gt("Register and link in team {team}", { team }),
+    };
+  };
+}
+
+export function useRevisionPublisherText() {
+  const gt = useGT();
+  return (publisher: ConnectRegistryRevisionSummary["publisher"]) =>
+    gt("Published by {publisher}", { publisher: publisher?.username ?? gt("unknown") });
+}
+
+export function useTeamAdminReason() {
+  const gt = useGT();
+  const teamLabel = useRegistryTeamLabel();
+  return (descriptor: ConnectRegistrySpaceDescriptor) => {
+    if (descriptor.kind === "private") return undefined;
+    if (descriptor.kind === "team") {
+      return gt(
+        "You are a member of team {team}. Only team administrators can change projects and placements or remove published revisions.",
+        { team: teamLabel(descriptor) },
+      );
+    }
+    return gt(
+      "Only team administrators can change registry projects and placements or remove published revisions.",
+    );
+  };
 }
 
 export function RegistrySpacePicker(props: {
-  readonly state: ConnectRegistryState;
-  readonly onSelect: (space: ConnectRegistrySpace) => void;
+  readonly space: ConnectRegistryScope;
+  readonly teamAvailable: boolean;
+  readonly teamScopes: boolean;
+  readonly teamChoices: ReadonlyArray<ConnectRegistryTeamChoice>;
+  readonly activeTeamChoice: ConnectRegistryTeamChoice | null;
+  readonly teamsStatus: ConnectRegistryTeamsStatus;
+  readonly onSelect: (space: ConnectRegistryScope) => void;
+  readonly onRetryTeams?: () => void;
 }) {
   const gt = useGT();
-  const label = useRegistrySpaceLabel();
+  const teamLabel = useRegistryTeamLabel();
   const spaceLocked = useAtomValue(registrySpaceLockedAtom);
-  if (!props.state.teamAvailable) return null;
+  const teamsFailed = props.teamsStatus === "error";
+  const teamsLoading = props.teamsStatus === "loading";
+  if (!props.teamAvailable && !teamsFailed) return null;
+
+  const teamsRetryNotice = teamsFailed ? (
+    <View className="gap-2">
+      <Text className="text-xs text-foreground-muted">{gt("Could not load your teams")}</Text>
+      {props.onRetryTeams ? (
+        <Button
+          tone="secondary"
+          disabled={spaceLocked || teamsLoading}
+          onPress={props.onRetryTeams}
+          label={gt("Retry teams")}
+        />
+      ) : null}
+    </View>
+  ) : null;
+
+  if (!props.teamAvailable) {
+    return teamsRetryNotice;
+  }
+
+  if (!props.teamScopes || props.teamChoices.length <= 1) {
+    const onlyChoice = props.teamChoices[0];
+    const teamValue: ConnectRegistryScope = onlyChoice ? onlyChoice.scope : "team";
+    const teamOptionLabel =
+      onlyChoice && !onlyChoice.isUntouchedLegacyDefault
+        ? gt("Team: {team}", { team: teamLabel(onlyChoice) })
+        : gt("Team Library");
+    const lockedLabel = props.space === "private" ? gt("Private Library") : teamOptionLabel;
+    return (
+      <View className="gap-2">
+        <Text className="text-xs text-foreground-muted">{gt("Library space")}</Text>
+        <View
+          pointerEvents={spaceLocked ? "none" : "auto"}
+          accessible={spaceLocked}
+          accessibilityLabel={spaceLocked ? lockedLabel : undefined}
+          accessibilityState={{ disabled: spaceLocked }}
+        >
+          <SegmentedControl
+            variant="card"
+            options={[
+              { value: "private", label: gt("Private Library") },
+              { value: teamValue, label: teamOptionLabel },
+            ]}
+            selected={props.space}
+            onSelect={props.onSelect}
+          />
+        </View>
+        {teamsRetryNotice}
+      </View>
+    );
+  }
+
+  const formatTeamOption = (choice: ConnectRegistryTeamChoice) =>
+    choice.team.role === "admin"
+      ? gt("Team: {team} · Team admin", { team: teamLabel(choice) })
+      : gt("Team: {team} · Member", { team: teamLabel(choice) });
+  const privateOptionLabel = gt("Private Library · Only you");
+  const selectedDisplay = props.activeTeamChoice
+    ? formatTeamOption(props.activeTeamChoice)
+    : privateOptionLabel;
+  const actions = [
+    {
+      id: "private",
+      title: privateOptionLabel,
+      state: props.space === "private" ? ("on" as const) : ("off" as const),
+    },
+    ...props.teamChoices.map((choice) => ({
+      id: choice.scope,
+      title: formatTeamOption(choice),
+      state: props.space === choice.scope ? ("on" as const) : ("off" as const),
+    })),
+  ];
+
+  const triggerAccessibilityLabel = gt("Library space: {selected}", {
+    selected: selectedDisplay,
+  });
+
   return (
     <View className="gap-2">
       <Text className="text-xs text-foreground-muted">{gt("Library space")}</Text>
-      <View
-        pointerEvents={spaceLocked ? "none" : "auto"}
-        accessible={spaceLocked}
-        accessibilityLabel={spaceLocked ? label(props.state.space) : undefined}
-        accessibilityState={{ disabled: spaceLocked }}
-      >
-        <SegmentedControl
-          options={[
-            { value: "private", label: label("private") },
-            { value: "team", label: label("team") },
-          ]}
-          selected={props.state.space}
-          onSelect={props.onSelect}
-        />
+      <View pointerEvents={spaceLocked ? "none" : "auto"}>
+        <Menu
+          accessibilityLabel={triggerAccessibilityLabel}
+          actions={actions}
+          onPressAction={({ nativeEvent }) => {
+            const next = nativeEvent.event as ConnectRegistryScope;
+            if (next === "private" || next.startsWith("team:")) props.onSelect(next);
+          }}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={triggerAccessibilityLabel}
+            accessibilityState={{ disabled: spaceLocked }}
+            disabled={spaceLocked}
+            className="min-h-11 flex-row items-center justify-between gap-3 rounded-xl bg-card px-3 py-2 active:opacity-70"
+          >
+            <Text className="min-w-0 shrink text-sm text-foreground">{selectedDisplay}</Text>
+            <SymbolView name="chevron.down" size={14} tintColorClassName="accent-chevron" />
+          </Pressable>
+        </Menu>
       </View>
+      {teamsRetryNotice}
     </View>
   );
 }
 
-export function RegistryManagementNotice({ state }: { readonly state: ConnectRegistryState }) {
-  const gt = useGT();
-  if (state.space !== "team" || state.canManage || state.availability.status !== "ready")
-    return null;
-  return (
-    <Text className="text-xs text-foreground-muted">
-      {gt(
-        "Only team administrators can change registry projects and placements or remove published revisions.",
-      )}
-    </Text>
-  );
+export function RegistryManagementNotice(props: {
+  readonly ready: boolean;
+  readonly canManage: boolean;
+  readonly spaceDescriptor: ConnectRegistrySpaceDescriptor;
+}) {
+  const adminReason = useTeamAdminReason();
+  if (props.spaceDescriptor.kind === "private" || props.canManage || !props.ready) return null;
+  const message = adminReason(props.spaceDescriptor);
+  if (!message) return null;
+  return <Text className="text-xs text-foreground-muted">{message}</Text>;
 }
 
 export function ConnectRegistryStatus(props: {
@@ -197,6 +409,7 @@ export function ConnectRegistryStatus(props: {
     hasLoadedLists &&
     props.state.refreshError !== null &&
     props.state.refreshError.kind !== "team-unavailable" &&
+    props.state.refreshError.kind !== "space-forbidden" &&
     props.state.error === props.state.refreshError;
   const openSignIn = () =>
     navigation.dispatch(
@@ -246,12 +459,17 @@ export function RevisionFileList(props: { readonly files: ReadonlyArray<LibraryR
 
 /** The second step of every irreversible registry action. */
 export function RegistryRemovalConfirm(props: {
-  readonly state: ConnectRegistryState;
+  readonly removal: ConnectRegistryState["removal"];
+  readonly spaceDescriptor: ConnectRegistrySpaceDescriptor;
+  readonly busy: boolean;
+  readonly ready: boolean;
+  readonly canManage: boolean;
+  readonly scopeVersion: number;
   readonly workflow: ConnectRegistryWorkflow;
 }) {
   const gt = useGT();
   const spaceLabel = useRegistrySpaceLabel();
-  const removal = props.state.removal;
+  const removal = props.removal;
   if (!removal) return null;
   const description =
     removal.kind === "revision"
@@ -274,22 +492,20 @@ export function RegistryRemovalConfirm(props: {
           );
   return (
     <View className="gap-2 rounded-xl border border-border-subtle p-3">
-      <Text className="text-xs text-foreground-muted">{spaceLabel(props.state.space)}</Text>
+      <Text className="text-xs text-foreground-muted">{spaceLabel(props.spaceDescriptor)}</Text>
       <Text selectable className="text-sm text-foreground">
         {description}
       </Text>
       <Button
         tone="danger"
-        disabled={
-          props.state.busy || props.state.availability.status !== "ready" || !props.state.canManage
-        }
-        onPress={() => void props.workflow.confirmRemoval(props.state.scopeVersion, removal)}
+        disabled={props.busy || !props.ready || !props.canManage}
+        onPress={() => void props.workflow.confirmRemoval(props.scopeVersion, removal)}
         label={removal.kind === "placement" ? gt("Unlink") : gt("Remove")}
       />
       <Button
         tone="secondary"
-        disabled={props.state.busy}
-        onPress={() => props.workflow.cancelRemoval(props.state.scopeVersion)}
+        disabled={props.busy}
+        onPress={() => props.workflow.cancelRemoval(props.scopeVersion)}
         label={gt("Keep")}
       />
     </View>

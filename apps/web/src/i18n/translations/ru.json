@@ -8177,8 +8177,9 @@
   "6241b0f17b982854": "Этот ретранслятор Connect использует другую версию реестра. Обновите T3 Code.",
   "6a00ba02d0eaeaa2": "T3 Connect отклонил этот сеанс. Войдите снова.",
   "67540e9b2b72e30f": "Реестр Connect недоступен. Локальная библиотека остаётся доступной; повторите попытку позже.",
-  "d9205e5a6bc2fc23": "Этот ретранслятор больше не предоставляет командную библиотеку. Чтобы продолжить, проверьте личную библиотеку.",
-  "8700839be0c13198": "Эта учётная запись не может выполнить это действие в выбранном пространстве библиотеки.",
+  "cb08838df97551fc": "That team Library is no longer available. Returned to Private Library.",
+  "1e467edc1b7baa0d": "Could not open your Private Library. You do not have access to do that.",
+  "2d506456d13c84cd": "You do not have access to do that in that team's Library. Returned to Private Library.",
   "cc6aa7df76cc47e7": "Ретранслятор Connect изменился. Проверьте реестр ещё раз.",
   "daf10112bdab5741": "В выбранном пространстве библиотеки нет этой ревизии.",
   "6f09d9572b74d178": "Эта запись реестра больше не существует. Обновите и повторите попытку.",
@@ -8195,10 +8196,36 @@
   "c12c84516b1d7284": "Эта среда не может экспортировать или импортировать переносимые ревизии. Обновите её сервер.",
   "a4f1a8cff936c1cc": "У этого подключения нет прав на эту операцию в среде.",
   "851a9f8e0fc908bb": "Среда отклонила ревизию: {reason}.",
-  "126eb66b7fc0e86d": "Командная библиотека",
+  "52d5050fe3b493be": "ID {id}",
   "efdf15a25131483f": "Личная библиотека",
-  "830259628a961e14": "Пространство библиотеки",
+  "126eb66b7fc0e86d": "Командная библиотека",
+  "3727473de7c14e09": "Publish to Private Library",
+  "cc71849f0ff07819": "Publish to Team Library",
+  "9ec9e3b4962a532a": "Publishing uploads exactly these files to your Private Library. Only you will be able to use it. Review their contents for accidental secrets.",
+  "f8eb5419ba2614ce": "Publishing uploads exactly these files to Team Library. Members of your team will be able to use it. Review their contents for accidental secrets.",
+  "9a7b531225c78a1f": "Published to Private Library",
+  "4e2896bf211a4319": "Published to Team Library",
+  "531e854e61d34784": "Already in Private Library",
+  "862cd0a8399c4ee7": "Already in Team Library",
+  "1234c656101ddfa6": "Review revision from Private Library",
+  "4ba51f607d67ebbd": "Review revision from Team Library",
+  "4fd704f997e20d7d": "Connect registry project in Private Library",
+  "dbe288aa7ec9768c": "Connect registry project in Team Library",
+  "86d39227510ff489": "Link this checkout to {name} in Private Library",
+  "05a322af6921dfdf": "Link this checkout to {name} in Team Library",
+  "d1d8d80f31d8a443": "Register a new registry project in Private Library",
+  "2acbc800dafeec16": "Register a new registry project in Team Library",
+  "e95be80dcb959e27": "Register and link in Private Library",
+  "b72c4c4c04bc79af": "Register and link in Team Library",
+  "a96e910d508f9bb7": "Published by {publisher}",
+  "7244886f22266d63": "unknown",
+  "152c4573cd3664a8": "You are a member of team {team}. Only team administrators can change projects and placements or remove published revisions.",
+  "aad80aa17d886ee0": "ID",
   "1cb6ac84e79dd604": "Только администраторы команды могут изменять проекты и размещения в реестре или удалять опубликованные ревизии.",
+  "7c782ef6383c464b": "Could not load your teams",
+  "216d31ad60070342": "Retry teams",
+  "830259628a961e14": "Пространство библиотеки",
+  "a256252492dc1fda": "Private Library · Only you",
   "e3d03cb5cfe9b7bb": "Обновление реестра Connect…",
   "9f781391e805aa1b": "Не удалось обновить реестр Connect. Показаны последние загруженные данные.",
   "46d1825b63706ad8": "Удалить {packageId} {revision} из реестра? Копии в библиотеках сред сохранятся.",
@@ -8206,17 +8233,138 @@
   "52323d2295a88b90": "Отвязать {environment} / {project} от проекта реестра {projectId}? Локальный проект не изменится.",
   "2c5674665579a329": "Удалить",
   "65ca6ca43f7d2d66": "Оставить",
+  "93084cbdb2dab1f0": [
+    "Team:",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "3a5f2a2bdccbfef7": [
+    "Publish to team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "f839038d51b7c5c1": [
+    "Publishing uploads exactly these files to team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    ". Members of team ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    },
+    " will be able to use it. Review their contents for accidental secrets."
+  ],
+  "652fd7b69d770dbf": [
+    "Published to team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "566b5943e77a6040": [
+    "Already in team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "88946e107bd2fd71": [
+    "Review revision from team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "fd5f0f49b8b32120": [
+    "Connect registry project in team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "5911f9d26b8b5b89": [
+    "Link this checkout to ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " in team ",
+    {
+      "i": 2,
+      "k": "_gt_value_2",
+      "v": "v"
+    }
+  ],
+  "8cebd8dd68bb32b5": [
+    "Register a new registry project in team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "900db2c433b0625a": [
+    "Register and link in team ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    }
+  ],
+  "fbc49789609c233c": [
+    "Team: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " · Team admin"
+  ],
+  "95bb0475f5977625": [
+    "Team: ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    " · Member"
+  ],
+  "f087baa03750c98c": [
+    "You are a member of team",
+    " ",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    ". Only team administrators can change projects and placements or remove published revisions."
+  ],
   "d0b4db4fffce2b1e": "Храните точные ревизии библиотеки и связывайте рабочие копии с проектами реестра.",
+  "72f7fdfa62714e1c": "Импорт добавляет именно эту ревизию в библиотеку выбранной среды после проверки каждого файла. Выбор и провайдеры не меняются.",
+  "6dd8101c06b6a481": "Предлагаются только подключённые среды, которые поддерживают переносимые ревизии и разрешают менять настройки.",
+  "a6e19ffa6673e592": "Отменить загрузку",
+  "7b60b5fee4597524": "Импортировано в {environment}",
   "3681e7c0ad63b157": "Опубликованные пакеты",
   "461ae3d4da98db18": "Пока ничего не опубликовано. Опубликуйте проверенную ревизию из библиотеки проекта.",
   "ffbdbf918cf4d17e": "Ревизий: {count}",
   "fd1b7fd8fb32b3c9": "Показать ревизии",
   "616d68b8a89b9981": "Загрузить ещё пакеты",
-  "b0a7bd69ca4942cd": "Проверить ревизию из пространства «{space}»",
-  "72f7fdfa62714e1c": "Импорт добавляет именно эту ревизию в библиотеку выбранной среды после проверки каждого файла. Выбор и провайдеры не меняются.",
-  "6dd8101c06b6a481": "Предлагаются только подключённые среды, которые поддерживают переносимые ревизии и разрешают менять настройки.",
-  "a6e19ffa6673e592": "Отменить загрузку",
-  "7b60b5fee4597524": "Импортировано в {environment}",
   "0de2837064d93b1c": "Зарегистрированные проекты",
   "0751233e1b0fa9df": "Зарегистрированных проектов нет.",
   "4769922203842310": "ревизия {revision}",
@@ -9207,9 +9355,9 @@
   "9bc1f1d86b39f590": "Импортированная ревизия",
   "2e9945b80164f45c": "Локальная библиотека",
   "15a6942a08f2a3d8": "Импортированные ревизии хранятся в библиотеке каждой среды. Ревизии проекта выбираются в разделе «Проекты → Возможности агента»; t3.json рабочей копии может закрепить свои.",
-  "9e9b9fed98451626": "Пакеты, опубликованные в Личной или Командной библиотеке, перечислены в разделе «Реестр Connect».",
+  "31af20054ed57631": "Packages published to your Private Library or team Libraries are listed under Connect registry.",
   "59ed22ac1cc05921": "WS Connect",
-  "6b82a59fb04d2c5a": "Войдите, чтобы пользоваться реестром Connect и командной библиотекой.",
+  "dae27fc4c735ff8a": "Sign in to use Connect registry and team Libraries.",
   "0b6fe0d5ed0e5ce1": "Открыть библиотеку проекта",
   "f8a4356455c55664": "Открыть WS Connect",
   "3fb1bb95c6d88d69": "Передать точную ревизию",
@@ -9554,7 +9702,6 @@
   "68cec388339daa63": "Сохранить проверенный выбор",
   "4266582a829b4dec": "Выбранный lock",
   "2d62f495f7a0b0a3": "Для этого проекта не выбраны компоненты библиотеки.",
-  "2334822b998c070b": "Проект реестра Connect в пространстве «{space}»",
   "efeee0380691b2a6": "Проект реестра хранит желаемый точный выбор и места размещения. Ничего не применяется, не синхронизируется и не активируется автоматически.",
   "5047d6f92401cabd": "Сообщить сохранённый выбор",
   "1f4c4a1b1f8f0e19": "Изменить проект реестра",
@@ -9564,9 +9711,6 @@
   "954c3418902bd90a": "Эта рабочая копия не связана с проектом реестра.",
   "a179efed45912e59": "Тип размещения",
   "b84165d70370ef55": "Рабочая копия",
-  "a5ca3a8afa8ee9f2": "Связать эту рабочую копию с проектом «{name}» в пространстве «{space}»",
-  "be7d6c25a2607541": "Зарегистрировать новый проект реестра",
-  "597be3e9062b624c": "Зарегистрировать и связать в пространстве «{space}»",
   "0f06605ecdbf14c9": "Начать новую регистрацию",
   "6bd2f91e8c64727c": "соответствует желаемой ревизии {revision}",
   "ec831c9c11c65039": "сообщено для ревизии {observed}; желаемая ревизия {desired}",
@@ -9970,14 +10114,10 @@
   "5c0c973276a61fdb": "Не удалось сохранить разрешение маршрутизации пул-реквестов",
   "1bfcffe8411e2439": "Маршрутизация пул-реквестов для {environment}",
   "ae4761ddc038b102": "Машины, которым вы здесь доверяете, могут читать данные PR через доступ друг друга к контролю версий. Включите на обеих машинах. «Чтение и действия» может использовать более широкие права, чем у машины-владельца. Действует только на этом устройстве.",
-  "e9f56bb0d364d205": "Опубликовать в пространстве «{space}»",
   "ecb8532201a2fbe2": "Проверить публикацию",
   "6c0bf6c2fc6bfc1d": "Это подключение не может экспортировать ревизии (требуется filesystem.read).",
   "f86646bf137610f1": "Слишком большая ревизия для реестра. Лимит: {bytes} Б и {files} файлов на ревизию.",
-  "a42bf1bd38d82966": "При публикации именно эти файлы будут загружены в пространство «{space}». Убедитесь, что в них случайно не попали секретные данные.",
   "42c753f4da99202c": "Отменить публикацию",
-  "e7afb199091f42fa": "Опубликовано в реестре",
-  "bf8e5de69bdb958c": "Уже в реестре",
   "02bca2d9c90e5f1e": "{value} с",
   "af22f973466903c3": "{value} мин",
   "401ba3f2391d8742": "{value} ч",
