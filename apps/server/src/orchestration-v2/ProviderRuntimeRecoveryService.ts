@@ -29,7 +29,10 @@ import {
   restartContinuationRun,
   restartStopRequested,
 } from "./RestartContinuation.ts";
-import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
+import {
+  isBufferedProviderNotification,
+  providerContinuationNotice,
+} from "./NotificationMailbox.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import {
   endOrphanedNativeSubagent,
@@ -568,7 +571,7 @@ export const make = Effect.gen(function* () {
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
       ];
       for (const [index, run] of heldRuns.entries()) {
-        if (bufferedMessageIds.has(run.userMessageId)) {
+        if (run.providerContinuation !== undefined || bufferedMessageIds.has(run.userMessageId)) {
           runs.push(run);
           continue;
         }
@@ -787,8 +790,27 @@ export const make = Effect.gen(function* () {
             payload: cancelledItem(item, now),
           });
         }
-        // Queued runs and unsent resumes leave no visible turn behind, so there is nothing to explain.
-        if (run.status === "queued" || unsentResumeRunIds.includes(run.id)) continue;
+        if (run.status === "queued") {
+          const notification =
+            run.providerContinuation === undefined
+              ? undefined
+              : queuedMessages.find((message) => message.id === run.userMessageId)?.notification;
+          if (notification !== undefined) {
+            events.push({
+              ...providerContinuationNotice({
+                id: ids.derive.userTurnItem({ messageId: run.userMessageId }),
+                threadId: projection.thread.id,
+                runId: run.id,
+                providerThreadId: run.providerThreadId,
+                notification,
+                now,
+              }),
+              id: yield* allocateEventId(),
+            });
+          }
+          continue;
+        }
+        if (unsentResumeRunIds.includes(run.id)) continue;
         events.push({
           id: yield* allocateEventId(),
           type: "turn-item.updated",

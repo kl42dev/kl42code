@@ -608,6 +608,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         updatedAt: now,
         lastError: null,
       };
+      let lastModelSelection = input.modelSelection;
       const events = yield* Queue.unbounded<
         ProviderAdapter.ProviderAdapterV2Event,
         ProviderAdapter.ProviderAdapterV2Error | Cause.Done
@@ -2578,6 +2579,9 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 .offer({
                   threadId: state.providerThread.appThreadId,
                   providerThreadId: state.providerThread.id,
+                  nativeThreadId: state.providerThread.nativeThreadRef?.nativeId ?? null,
+                  providerSession: sessionEntity,
+                  modelSelection: lastModelSelection,
                   driver: OMP_PROVIDER,
                   detail: null,
                   delivery: "adapter_buffered",
@@ -3872,6 +3876,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               nativePlanReview && !continuation && turnInput.message.text.trim() === "/plan-review";
             if (!continuation) {
               yield* applySelection(turnInput.modelSelection);
+              lastModelSelection = turnInput.modelSelection;
               if (nativePlanReview && !openPlanReview)
                 yield* request({
                   type: "set_plan_mode",

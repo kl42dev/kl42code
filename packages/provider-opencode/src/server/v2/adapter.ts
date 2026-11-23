@@ -352,6 +352,7 @@ interface ThreadState {
   readonly providerTurns: Map<string, OrchestrationV2ProviderTurn>;
   active: ActiveTurn | undefined;
   model: ModelRef | undefined;
+  lastModelSelection?: ModelSelection;
   /** Locally ended but possibly live; consume its next execution end without settling a new turn. */
   unsettled: boolean;
   /** A late first start belongs to the failed prompt; only a subsequent start proves a lost end. */
@@ -2323,6 +2324,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       yield* continuationRequests.offer({
         threadId: route,
         providerThreadId: state.providerThread.id,
+        nativeThreadId: state.sessionId,
+        providerSession: session,
+        ...(state.lastModelSelection === undefined
+          ? {}
+          : { modelSelection: state.lastModelSelection }),
         driver,
         detail: wake.detail,
         messageId: wake.messageId,
@@ -5016,6 +5022,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               if (stagedReverts.has(sessionId)) yield* clearRevert(sessionId);
               yield* prepareTurn(sessionId, state, turnInput);
               const turn = yield* begin;
+              state.lastModelSelection = turnInput.modelSelection;
               turn.unsent = true;
               yield* lock.withPermit(takeRunningWake(state));
               return { state, sessionId, turn };

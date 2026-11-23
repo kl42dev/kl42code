@@ -5,6 +5,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderThreadId,
   RunId,
   ThreadId,
@@ -12,6 +13,7 @@ import {
   type OrchestrationV2Notification,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -31,6 +33,10 @@ import * as ThreadManagementService from "./ThreadManagementService.ts";
 const threadId = ThreadId.make("thread-provider-continuation");
 const providerThreadId = ProviderThreadId.make("provider-thread-continuation");
 const driver = ProviderDriverKind.make("continuation-test");
+const providerSession = {
+  id: ProviderSessionId.make("session-provider-continuation"),
+  createdAt: DateTime.makeUnsafe("2026-01-01T00:00:00Z"),
+};
 const parentRunId = RunId.make("run-provider-continuation-parent");
 const delegatedMessageId = MessageId.make("message-provider-continuation-delegated");
 const projection = {
@@ -44,6 +50,8 @@ const request = (
 ): ProviderContinuationRequests.ProviderContinuationRequest => ({
   threadId,
   providerThreadId,
+  nativeThreadId: "native-thread-continuation",
+  providerSession,
   driver,
   detail,
   ...(dispatchIfCurrent === undefined ? {} : { dispatchIfCurrent }),
@@ -98,13 +106,16 @@ function layerTest(input: {
   readonly getThreadRecords: () => Effect.Effect<OrchestrationV2ThreadProjection>;
   readonly beforeDispatch?: (threadId: ThreadId) => Effect.Effect<void>;
 }) {
+  const emptyResult = { sequence: 0, storedEvents: [] };
   const layerThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
     getThreadRecords: input.getThreadRecords,
     dispatch: (command) =>
-      (
-        ("threadId" in command ? input.beforeDispatch?.(command.threadId) : undefined) ??
-        Effect.void
-      ).pipe(Effect.andThen(Queue.offer(input.dispatched, command)), Effect.as({} as never)),
+      command.type === "provider-continuation.dispatch" && command.noticeOnlyIfUnavailable === true
+        ? Effect.succeed(emptyResult)
+        : (
+            ("threadId" in command ? input.beforeDispatch?.(command.threadId) : undefined) ??
+            Effect.void
+          ).pipe(Effect.andThen(Queue.offer(input.dispatched, command)), Effect.as(emptyResult)),
   });
   const layerWorker = ProviderContinuationService.layer.pipe(
     Layer.provide(
@@ -167,11 +178,15 @@ describe("ProviderContinuationService", () => {
   it.effect("delivers a message_text wake as a real prompt, not a buffered wake", () => {
     return Effect.gen(function* () {
       const dispatched = yield* Queue.unbounded<unknown>();
+      const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
       yield* Effect.gen(function* () {
         const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
         yield* requests.offer({
           threadId,
           providerThreadId,
+          nativeThreadId: "native-thread-continuation",
+          providerSession,
+          modelSelection,
           driver,
           detail: "Delegated task completed.",
           notification: {
@@ -185,10 +200,14 @@ describe("ProviderContinuationService", () => {
           readonly creationSource: string;
           readonly text: string;
           readonly notification: OrchestrationV2Notification;
+          readonly modelSelection: typeof modelSelection;
+          readonly providerSession: typeof providerSession;
         };
         assert.notEqual(command.creationSource, "provider");
         assert.equal(command.creationSource, "server");
         assert.equal(command.text, "Delegated task completed.");
+        assert.deepEqual(command.modelSelection, modelSelection);
+        assert.deepEqual(command.providerSession, providerSession);
         assert.deepEqual(command.notification, {
           source: { kind: "monitor" },
           outcome: "updated",

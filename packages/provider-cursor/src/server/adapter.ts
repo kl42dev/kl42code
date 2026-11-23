@@ -1216,6 +1216,9 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           yield* continuationRequests.offer({
             threadId: turnInput.threadId,
             providerThreadId,
+            nativeThreadId: turnInput.providerThread.nativeThreadRef?.nativeId ?? null,
+            providerSession: session,
+            modelSelection: turnInput.modelSelection,
             driver: CursorAgentSdk.CURSOR_PROVIDER,
             dispatchIfCurrent: (dispatch) =>
               generation === wakeGeneration ? Effect.asSome(dispatch) : Effect.succeedNone,

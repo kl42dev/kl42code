@@ -1,6 +1,8 @@
 import {
   type OrchestrationV2Notification,
+  type OrchestrationV2ProviderSession,
   MessageId,
+  type ModelSelection,
   ProviderDriverKind,
   ProviderThreadId,
   RunId,
@@ -12,17 +14,12 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 
-export interface ProviderContinuationRequest {
+interface ProviderContinuationRequestBase {
   readonly threadId: ThreadId;
   readonly providerThreadId: ProviderThreadId;
   readonly driver: ProviderDriverKind;
   readonly detail: string | null;
   readonly notification?: OrchestrationV2Notification;
-  readonly delegatedCompletion?: {
-    readonly parentRunId: RunId;
-    readonly generation: number;
-    readonly messageId: MessageId;
-  };
   /** adapter_buffered (default) ingests existing CLI output; message_text delivers app-owned wake text. */
   readonly delivery?: "adapter_buffered" | "message_text";
   readonly messageId?: MessageId;
@@ -33,6 +30,23 @@ export interface ProviderContinuationRequest {
   /** Called when the run this request dispatched ends without starting, such as a cancelled queued run. */
   readonly onRunEndedWithoutStarting?: () => Effect.Effect<void>;
 }
+
+export type ProviderContinuationRequest = ProviderContinuationRequestBase &
+  (
+    | {
+        readonly providerSession: Pick<OrchestrationV2ProviderSession, "id" | "createdAt">;
+        readonly nativeThreadId: string | null;
+        readonly modelSelection?: ModelSelection;
+        readonly delegatedCompletion?: never;
+      }
+    | {
+        readonly delegatedCompletion: {
+          readonly parentRunId: RunId;
+          readonly generation: number;
+          readonly messageId: MessageId;
+        };
+      }
+  );
 
 /** The default drops requests; share the live layer with the worker that drains them. */
 export class ProviderContinuationRequests extends Context.Reference<{

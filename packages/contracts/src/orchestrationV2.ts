@@ -807,6 +807,16 @@ export const OrchestrationV2RunOutput = Schema.Struct({
 });
 export type OrchestrationV2RunOutput = typeof OrchestrationV2RunOutput.Type;
 
+const ProviderContinuationSession = Schema.Struct({
+  id: ProviderSessionId,
+  createdAt: Schema.DateTimeUtc,
+});
+
+const ProviderContinuationBinding = Schema.Struct({
+  ...ProviderContinuationSession.fields,
+  nativeThreadId: TrimmedNonEmptyString,
+});
+
 export const OrchestrationV2Run = Schema.Struct({
   id: RunId,
   threadId: ThreadId,
@@ -821,6 +831,7 @@ export const OrchestrationV2Run = Schema.Struct({
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
   queueHeld: Schema.optional(Schema.Boolean),
   steerWhenReadyRunId: Schema.optional(RunId),
+  providerContinuation: Schema.optional(ProviderContinuationBinding),
   requestedAt: Schema.DateTimeUtc,
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
@@ -2671,6 +2682,12 @@ export const OrchestrationV2RunJson = OrchestrationV2Run.mapFields((fields) => (
   startedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   completedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   workStartedAt: Schema.optional(Schema.DateTimeUtcFromString),
+  providerContinuation: Schema.optional(
+    ProviderContinuationBinding.mapFields((binding) => ({
+      ...binding,
+      createdAt: Schema.DateTimeUtcFromString,
+    })),
+  ),
 }));
 export type OrchestrationV2RunJson = typeof OrchestrationV2RunJson.Type;
 
@@ -3832,6 +3849,21 @@ export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
 
 // Excluded from dispatchCommand so only the server can send these.
 const OrchestrationV2InternalCommand = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("provider-continuation.dispatch"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    messageId: MessageId,
+    providerThreadId: ProviderThreadId,
+    nativeThreadId: Schema.NullOr(TrimmedNonEmptyString),
+    providerSession: ProviderContinuationSession,
+    driver: ProviderDriverKind,
+    modelSelection: Schema.optional(ModelSelection),
+    text: Schema.String,
+    notification: OrchestrationV2Notification,
+    creationSource: Schema.Literals(["provider", "server"]),
+    noticeOnlyIfUnavailable: Schema.optional(Schema.Boolean),
+  }),
   Schema.Struct({
     type: Schema.Literal("thread.runtime-mode.complete"),
     commandId: CommandId,
