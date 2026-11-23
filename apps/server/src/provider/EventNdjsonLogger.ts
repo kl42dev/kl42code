@@ -40,6 +40,7 @@ const MAX_RECORD_FIELDS = 1_024;
 const MAX_RECORD_DEPTH = 16;
 const MAX_EMBEDDED_JSON_DEPTH = 3;
 const MAX_TO_JSON_DEPTH = 4;
+const MAX_IMAGE_SOURCE_DEPTH = 4;
 const GLOBAL_THREAD_SEGMENT = "_global";
 const LOG_SCOPE = "provider-observability";
 const encodeUnknownJsonString = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
@@ -576,27 +577,46 @@ function extractPayloadApproxBytes(entry: unknown): number | undefined {
   return undefined;
 }
 
-function extractTypedImageApproxBytes(record: Record<string, unknown>): number | undefined {
-  for (const key of IMAGE_PAYLOAD_KEYS) {
-    const approx = extractPayloadApproxBytes(Reflect.get(record, key));
-    if (approx !== undefined) return approx;
+function extractTypedImageApproxBytes(
+  record: Record<string, unknown>,
+  seen: WeakSet<object> = new WeakSet<object>(),
+  sourceDepth = 0,
+): { readonly approxBytes?: number; readonly opaque: boolean } {
+  if (seen.has(record) || sourceDepth > MAX_IMAGE_SOURCE_DEPTH) {
+    return { opaque: true };
   }
-  if (isImageGenerationRecord(record)) {
-    const approx = extractPayloadApproxBytes(Reflect.get(record, "result"));
-    if (approx !== undefined) return approx;
-  }
-  for (const key of ["url", "uri", "imageUrl", "image_url"] as const) {
-    const entry = Reflect.get(record, key);
-    if (typeof entry === "string") {
-      const parsedUrl = parseStandaloneImageDataUrl(entry.trim());
-      if (parsedUrl !== null) return parsedUrl.approxBytes;
+  seen.add(record);
+  try {
+    for (const key of IMAGE_PAYLOAD_KEYS) {
+      const approx = extractPayloadApproxBytes(Reflect.get(record, key));
+      if (approx !== undefined) return { approxBytes: approx, opaque: false };
     }
+    if (isImageGenerationRecord(record)) {
+      const approx = extractPayloadApproxBytes(Reflect.get(record, "result"));
+      if (approx !== undefined) return { approxBytes: approx, opaque: false };
+    }
+    for (const key of ["url", "uri", "imageUrl", "image_url"] as const) {
+      const entry = Reflect.get(record, key);
+      if (typeof entry === "string") {
+        const parsedUrl = parseStandaloneImageDataUrl(entry.trim());
+        if (parsedUrl !== null) {
+          return {
+            ...(parsedUrl.approxBytes !== undefined ? { approxBytes: parsedUrl.approxBytes } : {}),
+            opaque: parsedUrl.mimeType === undefined && parsedUrl.approxBytes === undefined,
+          };
+        }
+      }
+    }
+    const source = Reflect.get(record, "source");
+    if (typeof source === "object" && source !== null && !Array.isArray(source)) {
+      return extractTypedImageApproxBytes(source as Record<string, unknown>, seen, sourceDepth + 1);
+    }
+    return { opaque: false };
+  } catch {
+    return { opaque: true };
+  } finally {
+    seen.delete(record);
   }
-  const source = Reflect.get(record, "source");
-  if (typeof source === "object" && source !== null && !Array.isArray(source)) {
-    return extractTypedImageApproxBytes(source as Record<string, unknown>);
-  }
-  return undefined;
 }
 
 function sanitizeStringValue(
@@ -1028,6 +1048,7 @@ function summarizeProviderEvent(event: unknown): unknown {
     parentKey: string | undefined,
     inImageContext: boolean,
     depth: number,
+    toJsonDepth: number,
   ): unknown => {
     if (typeof value === "string") {
       const sanitized = sanitizeStringForSummary(value);
@@ -1042,72 +1063,132 @@ function summarizeProviderEvent(event: unknown): unknown {
     }
     if (value === null || typeof value === "number" || typeof value === "boolean") return value;
     if (typeof value !== "object") return undefined;
-    if (isOmittedMediaMetadata(value)) return value;
     if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
       return makeOmittedMedia(undefined, value.byteLength);
     }
-    if (Array.isArray(value)) return { itemCount: value.length };
     if (ancestors.has(value)) return { truncated: true };
-    const record = value as Record<string, unknown>;
-    if (Reflect.get(record, "type") === "Buffer" && Array.isArray(Reflect.get(record, "data"))) {
-      return makeOmittedMedia(undefined, (Reflect.get(record, "data") as Array<unknown>).length);
-    }
-    if (hasMalformedImageMime(record)) {
+
+    let toJson: unknown;
+    try {
+      toJson = Reflect.get(value, "toJSON");
+    } catch {
       return OPAQUE_OMITTED_MEDIA;
     }
-    if (isImageGenerationRecord(record)) {
-      const summary: Record<string, unknown> = { truncated: true };
-      const rawResult = Reflect.get(record, "result");
-      const hasRawResult =
-        (typeof rawResult === "string" && rawResult.length > 0) ||
-        ArrayBuffer.isView(rawResult) ||
-        rawResult instanceof ArrayBuffer ||
-        Array.isArray(rawResult);
-      const approxBytes = hasRawResult ? extractPayloadApproxBytes(rawResult) : undefined;
-      for (const key of ["type", "id", "status", "savedPath"] as const) {
-        if (remainingFields <= 0) break;
-        const nested = Reflect.get(record, key);
-        if (nested === undefined) continue;
-        remainingFields -= 1;
-        summary[key] = summarize(nested, key, false, depth + 1);
+    if (typeof toJson === "function") {
+      if (toJsonDepth >= MAX_TO_JSON_DEPTH) {
+        return OPAQUE_OMITTED_MEDIA;
       }
-      if (hasRawResult || Reflect.get(record, "omittedMedia") === true) {
-        summary.omittedMedia = true;
-        if (approxBytes !== undefined) {
-          summary.approxBytes = approxBytes;
-        } else {
-          const existingApprox = Reflect.get(record, "approxBytes");
-          if (
-            typeof existingApprox === "number" &&
-            Number.isFinite(existingApprox) &&
-            existingApprox >= 0
-          ) {
-            summary.approxBytes = Math.floor(existingApprox);
-          }
+      let serialized: unknown;
+      try {
+        serialized = Reflect.apply(toJson, value, [parentKey ?? ""]);
+      } catch {
+        return OPAQUE_OMITTED_MEDIA;
+      }
+      if (serialized !== value) {
+        ancestors.add(value);
+        try {
+          return summarize(serialized, parentKey, inImageContext, depth, toJsonDepth + 1);
+        } finally {
+          ancestors.delete(value);
         }
       }
-      return summary;
     }
-    if (isTypedImageRecord(record, parentKey, inImageContext)) {
-      const mimeType = extractImageMimeType(record);
-      const approxBytes = extractTypedImageApproxBytes(record);
-      return makeOmittedMedia(mimeType, approxBytes);
+
+    if (isOmittedMediaMetadata(value)) {
+      return makeOmittedMedia(value.mimeType, value.approxBytes);
     }
+    if (Array.isArray(value)) return { itemCount: value.length };
+    const record = value as Record<string, unknown>;
+    try {
+      if (Reflect.get(record, "type") === "Buffer" && Array.isArray(Reflect.get(record, "data"))) {
+        return makeOmittedMedia(undefined, (Reflect.get(record, "data") as Array<unknown>).length);
+      }
+      if (hasMalformedImageMime(record)) {
+        return OPAQUE_OMITTED_MEDIA;
+      }
+      if (isImageGenerationRecord(record)) {
+        const summary: Record<string, unknown> = { truncated: true };
+        const rawResult = Reflect.get(record, "result");
+        const hasRawResult =
+          (typeof rawResult === "string" && rawResult.length > 0) ||
+          ArrayBuffer.isView(rawResult) ||
+          rawResult instanceof ArrayBuffer ||
+          Array.isArray(rawResult);
+        const approxBytes = hasRawResult ? extractPayloadApproxBytes(rawResult) : undefined;
+        ancestors.add(value);
+        try {
+          for (const key of ["type", "id", "status", "savedPath"] as const) {
+            if (remainingFields <= 0) break;
+            let nested: unknown;
+            try {
+              nested = Reflect.get(record, key);
+            } catch {
+              summary[key] = OPAQUE_OMITTED_MEDIA;
+              continue;
+            }
+            if (nested === undefined) continue;
+            remainingFields -= 1;
+            summary[key] = summarize(nested, key, false, depth + 1, 0);
+          }
+        } finally {
+          ancestors.delete(value);
+        }
+        if (hasRawResult || Reflect.get(record, "omittedMedia") === true) {
+          summary.omittedMedia = true;
+          if (approxBytes !== undefined) {
+            summary.approxBytes = approxBytes;
+          } else {
+            const existingApprox = Reflect.get(record, "approxBytes");
+            if (
+              typeof existingApprox === "number" &&
+              Number.isFinite(existingApprox) &&
+              existingApprox >= 0
+            ) {
+              summary.approxBytes = Math.floor(existingApprox);
+            }
+          }
+        }
+        return summary;
+      }
+      if (isTypedImageRecord(record, parentKey, inImageContext)) {
+        const mimeType = extractImageMimeType(record);
+        const extracted = extractTypedImageApproxBytes(record);
+        if (extracted.opaque) {
+          return OPAQUE_OMITTED_MEDIA;
+        }
+        return makeOmittedMedia(mimeType, extracted.approxBytes);
+      }
+    } catch {
+      return OPAQUE_OMITTED_MEDIA;
+    }
+
     const summary: Record<string, unknown> = { truncated: true };
     if (depth >= 6) return summary;
     ancestors.add(value);
-    for (const key of summaryFields) {
-      if (remainingFields <= 0) break;
-      const nested = Reflect.get(value, key);
-      if (nested === undefined) continue;
-      remainingFields -= 1;
-      summary[key] = summarize(nested, key, false, depth + 1);
+    try {
+      for (const key of summaryFields) {
+        if (remainingFields <= 0) break;
+        let nested: unknown;
+        try {
+          nested = Reflect.get(value, key);
+        } catch {
+          summary[key] = OPAQUE_OMITTED_MEDIA;
+          continue;
+        }
+        if (nested === undefined) continue;
+        remainingFields -= 1;
+        const summarized = summarize(nested, key, false, depth + 1, 0);
+        if (summarized !== undefined) {
+          summary[key] = summarized;
+        }
+      }
+    } finally {
+      ancestors.delete(value);
     }
-    ancestors.delete(value);
     return summary;
   };
   try {
-    return summarize(event, undefined, false, 0);
+    return summarize(event, undefined, false, 0, 0);
   } catch {
     return { truncated: true };
   }
