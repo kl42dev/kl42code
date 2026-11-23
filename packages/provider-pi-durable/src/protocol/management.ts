@@ -26,6 +26,7 @@ const HostErrorCode = Schema.Union([
     "closed",
     "socket-path-too-long",
     "unsupported-platform",
+    "development-disabled",
     "unsupported-filesystem",
     "starting-or-busy",
     "launch-failed",

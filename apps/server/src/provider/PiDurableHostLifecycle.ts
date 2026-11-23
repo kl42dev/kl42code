@@ -4,7 +4,6 @@ import * as NodeChildProcess from "node:child_process";
 import type { ManagedProviderHost, ProviderInstanceId } from "@t3tools/contracts";
 import {
   PI_DURABLE_CONTROL_DIRECTORY,
-  type PiDurableRuntime,
   type PiDurableHostStatus,
   type PiDurableVersionOffer,
 } from "@t3tools/contracts/piDurableHost";
@@ -34,7 +33,6 @@ import * as Equal from "effect/Equal";
 import * as FiberMap from "effect/FiberMap";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
@@ -42,23 +40,10 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
 import { isPiDurableRuntimeUnavailable } from "../../../../packages/provider-pi-durable/runtime/unavailable.ts";
-import { ServerConfig } from "../config.ts";
 import { SERVICE_LAUNCHER_CONTEXT_ENV, SERVICE_UNIT_ENV } from "../cloud/serviceProtocol.ts";
 import type { ShutdownDisposition } from "../cloud/updateHandoff.ts";
-import {
-  resolveProductRuntimeResource,
-  type StagedPiDurableRuntime,
-  stagePiDurableRuntime,
-  verifyRetainedPiDurableRuntime,
-} from "./pinnedPiDurableRuntime.ts";
-
-export const RuntimeAccess = Context.Reference<
-  | {
-      readonly stage: () => Promise<StagedPiDurableRuntime>;
-      readonly verifyRetained: (runtime: PiDurableRuntime) => Promise<void>;
-    }
-  | undefined
->("t3/provider/PiDurableHostLifecycle/RuntimeAccess", { defaultValue: () => undefined });
+import * as RuntimeAvailability from "./PiDurableRuntimeAvailability.ts";
+import type { StagedPiDurableRuntime } from "./pinnedPiDurableRuntime.ts";
 
 type Supervisor = ReturnType<typeof makeHostSupervisor>;
 
@@ -118,6 +103,8 @@ function spawnHost(
 function runtimeFailure(cause: unknown, fallback: "unreachable" | "launch-failed") {
   if (isHostError(cause)) return cause;
   if (isPiDurableRuntimeUnavailable(cause)) {
+    if (cause.reason === "unsupported-target")
+      return new HostError({ code: "unsupported-platform" });
     return new HostError({ code: "runtime-unavailable", runtimeUnavailableReason: cause.reason });
   }
   return new HostError({ code: fallback });
@@ -130,20 +117,7 @@ const make = Effect.gen(function* () {
   const agentScope = yield* AgentScope;
   const platform = yield* HostProcess.Platform;
   const environment = yield* HostProcess.Environment;
-  const target = `${platform}-${yield* HostProcess.Architecture}`;
-  const config = yield* Effect.serviceOption(ServerConfig);
-  const resource = resolveProductRuntimeResource({
-    isExecutable: yield* HostProcess.IsExecutable,
-    executablePath: yield* HostProcess.ExecutablePath,
-    bundleDir: import.meta.dirname,
-    desktopResourcesDir: Option.getOrUndefined(config)?.providerResourcesDir,
-  });
-  const runtimeAccess = (yield* RuntimeAccess) ?? {
-    stage: () => stagePiDurableRuntime(paths.baseDir, resource, target),
-    verifyRetained: async (runtime: PiDurableRuntime) => {
-      await verifyRetainedPiDurableRuntime(paths.baseDir, runtime, target);
-    },
-  };
+  const runtimeAvailability = yield* RuntimeAvailability.PiDurableRuntimeAvailability;
   const requiresScope =
     platform === "linux" &&
     (environment[SERVICE_LAUNCHER_CONTEXT_ENV] !== undefined ||
@@ -285,12 +259,17 @@ const make = Effect.gen(function* () {
     requireIdle,
   }: Parameters<PiDurableHostLifecycle["Service"]["startOrAttach"]>[0]) {
     if (!enabled) return undefined;
-    if (!hostSupported) return yield* new HostError({ code: "unsupported-platform" });
     if (closing) return yield* new HostError({ code: "stopping" });
-    const staged = yield* Effect.tryPromise({
-      try: runtimeAccess.stage,
-      catch: (cause) => runtimeFailure(cause, "launch-failed"),
-    });
+    const staged = yield* runtimeAvailability.resolve;
+    if (staged === "unsupported-platform" || staged === "development-disabled") {
+      return yield* new HostError({ code: staged });
+    }
+    if (typeof staged === "string") {
+      return yield* new HostError({
+        code: "runtime-unavailable",
+        runtimeUnavailableReason: staged,
+      });
+    }
     if (!path.isAbsolute(staged.executable) || !path.isAbsolute(staged.entry)) {
       return yield* new HostError({ code: "launch-failed" });
     }
@@ -302,7 +281,7 @@ const make = Effect.gen(function* () {
           {
             enabled,
             runtime: staged.runtime,
-            verifyRetainedRuntime: runtimeAccess.verifyRetained,
+            verifyRetainedRuntime: runtimeAvailability.verifyRetained,
             ...(offer === undefined ? {} : { offer }),
             ...(requireIdle === undefined ? {} : { requireIdle }),
             ...(ownedEpoch === undefined ? {} : { ownedEpoch }),
@@ -354,7 +333,7 @@ const make = Effect.gen(function* () {
           : yield* Effect.tryPromise({
               try: () =>
                 host.attachExisting(
-                  runtimeAccess.verifyRetained,
+                  runtimeAvailability.verifyRetained,
                   offer,
                   expectedEpoch,
                   ownedEpochs.get(instanceId) === expectedEpoch ? "current" : "existing-work",
@@ -460,3 +439,5 @@ const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(PiDurableHostLifecycle, make);
+
+export const layerWithRuntime = layer.pipe(Layer.provideMerge(RuntimeAvailability.layer));

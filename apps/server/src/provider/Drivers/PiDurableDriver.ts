@@ -5,9 +5,7 @@ import {
   hasHostRecord,
   isHostError,
   makePiDurableDriver,
-  supportsPiDurableHost,
 } from "@t3tools/provider-pi-durable/server";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -15,9 +13,8 @@ import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
 import type * as SecureRandom from "effect/crypto/SecureRandom";
 import type { SecretResolver } from "@t3tools/secret-provider-core/server/SecretResolver";
-import * as ServerConfig from "../../config.ts";
 import * as ProcessRunner from "../../processRunner.ts";
-import { PiDurableRuntimeAvailability } from "../PiDurableRuntimeAvailability.ts";
+import * as RuntimeAvailability from "../PiDurableRuntimeAvailability.ts";
 import type { PiDurableHostLifecycle } from "../PiDurableHostLifecycle.ts";
 import { resolvePiDurableInstanceModelConfig } from "../piDurableInstanceModelConfig.ts";
 import { makePiDurableCodingSessionRuntime } from "../piDurableSessionRuntime.ts";
@@ -27,15 +24,10 @@ const encodeModel = Schema.encodeOption(Schema.fromJsonString(PiDurableModelConf
 
 export const PiDurableDriver = makePiDurableDriver(
   Effect.fn("PiDurableDriver.resolve")(function* ({ instanceId, enabled, config }) {
-    const platform = yield* HostProcess.Platform;
-    const arch = yield* HostProcess.Architecture;
-    if (!supportsPiDurableHost(platform, arch)) return "unsupported-platform" as const;
-    if ((yield* ServerConfig.ServerConfig).devEnablePiDurable !== true)
-      return "development-disabled" as const;
     if (!enabled) return "instance-disabled" as const;
     if (config.fullAccessOptIn !== true || config.model === undefined)
       return "invalid-configuration" as const;
-    const staged = yield* (yield* PiDurableRuntimeAvailability).resolve;
+    const staged = yield* (yield* RuntimeAvailability.PiDurableRuntimeAvailability).resolve;
     if (typeof staged === "string") return staged;
     const { settings, paths } = yield* ProviderHost.ProviderHost;
     const location = yield* Effect.try({
@@ -87,9 +79,7 @@ export const PiDurableDriver = makePiDurableDriver(
       models: models.value,
       version: staged.runtime.piDurableVersion,
       openSession: (open: ProviderAdapter.ProviderAdapterV2OpenSessionInput) =>
-        makePiDurableCodingSessionRuntime(open, { enabled }).pipe(
-          Effect.provideContext(context),
-        ),
+        makePiDurableCodingSessionRuntime(open, { enabled }).pipe(Effect.provideContext(context)),
     };
   }),
 );

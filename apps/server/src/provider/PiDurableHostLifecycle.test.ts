@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- the subprocess fixture uses a disposable home and owns its child.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeURL from "node:url";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
@@ -8,10 +9,12 @@ import { vi } from "vite-plus/test";
 import {
   ChatFileAttachment,
   ChatImageAttachment,
+  DEFAULT_SERVER_SETTINGS,
   MessageId,
   ProviderInstanceId,
   RunAttemptId,
   RunId,
+  SecretProviderId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
@@ -20,27 +23,42 @@ import {
   isHostError,
   makeHostSupervisor,
   PI_DURABLE_CODING_OFFER,
+  PI_DURABLE_DRIVER,
   type HostLaunchHandle,
   type HostLaunchInput,
 } from "@t3tools/provider-pi-durable/server";
-import { AgentScope } from "@t3tools/shared/AgentScope";
+import { SecretResolver } from "@t3tools/secret-provider-core/server/SecretResolver";
+import { AgentScope, type AgentScopeShape } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
+import * as Fiber from "effect/Fiber";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Option from "effect/Option";
+import * as SecureRandom from "effect/crypto/SecureRandom";
+import { ExitCode } from "effect/process/ChildProcessSpawner";
 
 import { parseNativeBindingId } from "../../../../packages/provider-pi-durable/src/server/nativeIds.ts";
 import { openFixtureSession } from "../../../../packages/provider-pi-durable/src/testkit/adapterFixture.ts";
 
 import { resolveAttachmentPath } from "../attachmentStore.ts";
 import { SERVICE_LAUNCHER_CONTEXT_ENV } from "../cloud/serviceProtocol.ts";
+import * as ServerConfig from "../config.ts";
+import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
+import { ProcessRunner } from "../processRunner.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
+import { PiDurableDriver } from "./Drivers/PiDurableDriver.ts";
 import { preparePiDurableAttachments } from "./piDurableAttachments.ts";
 import * as PiDurableHostLifecycle from "./PiDurableHostLifecycle.ts";
+import * as PiDurableProviderManagement from "./PiDurableProviderManagement.ts";
+import * as PiDurableRuntimeAvailability from "./PiDurableRuntimeAvailability.ts";
+import { makePiDurableRuntimeResource } from "./testFixtures/piDurableRuntimeResource.ts";
+
+vi.mock("node:fs/promises", { spy: true });
 
 const live = it.live.skipIf(!hostSupported);
 const instanceId = ProviderInstanceId.make("pi-lifecycle-test");
@@ -53,11 +71,11 @@ const fixtureEntry = NodeURL.fileURLToPath(
   new URL("../../../../packages/provider-pi-durable/src/host/main.ts", import.meta.url),
 );
 
-const sourceRuntimeLayer = (executable: string, entry = fixtureEntry) =>
+const fixtureRuntimeLayer = (executable: string, entry = fixtureEntry) =>
   PiDurableHostLifecycle.layer.pipe(
     Layer.provide(
-      Layer.succeed(PiDurableHostLifecycle.RuntimeAccess, {
-        stage: () => Promise.resolve({ executable, entry, runtime }),
+      Layer.succeed(PiDurableRuntimeAvailability.PiDurableRuntimeAvailability, {
+        resolve: Effect.succeed({ executable, entry, runtime }),
         verifyRetained: () => Promise.resolve(),
       }),
     ),
@@ -115,6 +133,23 @@ function hostFixture(executable: string, entry = fixtureEntry, args: string[] = 
 
 const managedEnvironment = { [SERVICE_LAUNCHER_CONTEXT_ENV]: "fixture" };
 
+const runtimeConfig = (
+  { cwd, baseDir }: ProviderHost.ProviderHostPaths,
+  devEnablePiDurable: boolean,
+  providerResourcesDir?: string,
+) =>
+  Layer.effect(
+    ServerConfig.ServerConfig,
+    ServerConfig.ServerConfig.pipe(
+      Effect.map((config) => ({
+        ...config,
+        devEnablePiDurable,
+        devUrl: devEnablePiDurable ? new URL("http://127.0.0.1:5173") : undefined,
+        ...(providerResourcesDir === undefined ? {} : { providerResourcesDir }),
+      })),
+    ),
+  ).pipe(Layer.provide(ServerConfig.layerTest(cwd, baseDir)));
+
 it.effect.skipIf(!hostSupported)(
   "only probes Pi Durable state once when shutting down an unused home",
   () =>
@@ -137,7 +172,18 @@ it.effect.skipIf(!hostSupported)(
               return "quit" as const;
             }),
           );
-        }).pipe(Effect.provide(PiDurableHostLifecycle.layer)),
+        }).pipe(
+          Effect.provide(
+            PiDurableHostLifecycle.layer.pipe(
+              Layer.provide(
+                Layer.succeed(PiDurableRuntimeAvailability.PiDurableRuntimeAvailability, {
+                  resolve: Effect.die("Unexpected runtime resolution"),
+                  verifyRetained: () => Promise.reject(new Error("Unexpected retained runtime")),
+                }),
+              ),
+            ),
+          ),
+        ),
       ).pipe(
         Effect.provideService(ProviderHost.ProviderHost, {
           paths,
@@ -176,15 +222,254 @@ it.effect.skipIf(!hostSupported)(
         });
         expect(yield* lifecycle.status(instanceId)).toBeUndefined();
       }).pipe(
-        Effect.provide(PiDurableHostLifecycle.layer),
+        Effect.provide(
+          PiDurableHostLifecycle.layerWithRuntime.pipe(Layer.provide(runtimeConfig(paths, true))),
+        ),
         Effect.provideService(ProviderHost.ProviderHost, {
           paths,
         } as ProviderHost.ProviderHost["Service"]),
         Effect.provideService(HostProcess.Platform, "darwin"),
         Effect.provideService(HostProcess.Architecture, "arm64"),
+        Effect.provideService(HostProcess.Environment, {}),
       );
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+for (const [candidate, reason] of [
+  ["verified development runtime", undefined],
+  ["verified product runtime", undefined],
+  ["missing resource", "missing-resource"],
+  ["wrong target", "wrong-target"],
+  ["corrupted payload", "digest-mismatch"],
+  ["build switch off", "missing-resource"],
+  ["development switch off", "development-disabled"],
+  ["unsupported server target", "unsupported-platform"],
+] as const) {
+  live(`shares launch availability for ${candidate} and can stop a host on another pin`, () =>
+    Effect.gen(function* () {
+      const paths = yield* makeTestPaths();
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const executable = yield* HostProcess.ExecutablePath;
+      const resource = yield* Effect.promise(() =>
+        makePiDurableRuntimeResource(paths.baseDir, "pi-durable"),
+      );
+      if (candidate === "wrong target") {
+        Object.assign(resource.manifest, { target: "linux-x64" });
+      }
+      const { directory, expectedDigest } = yield* Effect.promise(resource.publish);
+      if (candidate === "corrupted payload") {
+        yield* fs.writeFileString(path.join(directory, "host.mjs"), "export { };");
+      }
+      const bundled =
+        candidate === "verified product runtime" ||
+        candidate === "build switch off" ||
+        candidate === "development switch off";
+      const buildAnchor = bundled && candidate !== "build switch off" ? expectedDigest : undefined;
+      const devResourceDir =
+        candidate === "missing resource" || candidate === "verified product runtime"
+          ? path.join(paths.baseDir, "absent")
+          : directory;
+      yield* Effect.acquireRelease(
+        Effect.sync(() => vi.stubGlobal("__T3CODE_PI_DURABLE_MANIFEST_SHA256__", buildAnchor)),
+        () => Effect.sync(() => vi.unstubAllGlobals()),
+      );
+      const existingId = ProviderInstanceId.make("pi-existing");
+      const host = yield* Effect.acquireRelease(
+        Effect.sync(() => hostFixture(executable)),
+        (child) => Effect.promise(() => child.close()),
+      );
+      const existing = yield* Effect.promise(() =>
+        makeHostSupervisor(paths, existingId).startOrAttach(
+          { enabled: true, runtime },
+          host.launch,
+        ),
+      );
+      if (existing === undefined) throw new Error("Missing fixture host");
+      yield* Effect.promise(() => existing.detach());
+
+      const config = {
+        enabled: true,
+        fullAccessOptIn: true,
+        model: { vendor: "openai" },
+        credential: { provider: SecretProviderId.make("fixture"), reference: "fixture" },
+      } as const;
+      const instance = { driver: PI_DURABLE_DRIVER, enabled: true, config };
+      const settings = {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: { [instanceId]: instance, [existingId]: instance },
+      };
+      const describe = vi.fn<ProcessRunner["Service"]["run"]>(() =>
+        Effect.succeed({
+          code: ExitCode(0),
+          stdout: JSON.stringify([
+            {
+              vendor: "openai",
+              modelId: "offline",
+              slug: "openai/offline",
+              name: "Offline",
+              isCustom: false,
+              images: false,
+              thinking: [],
+              contextWindow: 1024,
+              maxOutputTokens: 128,
+            },
+          ]),
+          stderr: "",
+          timedOut: false,
+          stdoutTruncated: false,
+          stderrTruncated: false,
+          stdoutInvalidUtf8: false,
+          stderrInvalidUtf8: false,
+        }),
+      );
+      const wrap = vi.fn<AgentScopeShape["wrap"]>(() =>
+        Effect.succeed({ command: executable, args: [fixtureEntry] }),
+      );
+      using open = vi.spyOn(NodeFSP, "open");
+      const runtimeReads = () =>
+        open.mock.calls.filter(
+          ([file]) =>
+            typeof file === "string" &&
+            (file.startsWith(directory + "/") || file.includes("/runtime/pi-durable/")),
+        ).length;
+      const stagedDir = path.join(
+        yield* fs.realPath(paths.baseDir),
+        "runtime",
+        "pi-durable",
+        "versions",
+        expectedDigest,
+      );
+
+      yield* Effect.gen(function* () {
+        const lifecycle = yield* PiDurableHostLifecycle.PiDurableHostLifecycle;
+        const management = yield* PiDurableProviderManagement.PiDurableProviderManagement;
+        const discovered = lifecycle.changes.pipe(
+          Stream.filterEffect(() =>
+            lifecycle.hosts.pipe(Effect.map((hosts) => hosts.has(existingId))),
+          ),
+          Stream.runHead,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        const discovery = yield* discovered;
+        yield* lifecycle.discover;
+        yield* Fiber.join(discovery);
+        expect(runtimeReads()).toBe(0);
+        const provider = yield* PiDurableDriver.create({
+          instanceId,
+          displayName: undefined,
+          enabled: true,
+          config,
+          environment: [],
+        });
+        const snapshot = yield* provider.snapshot.getSnapshot;
+        const started = yield* lifecycle
+          .startOrAttach({ instanceId, enabled: true })
+          .pipe(Effect.result);
+
+        if (reason === undefined) {
+          expect.soft(snapshot).toMatchObject({
+            status: "ready",
+            version: "1.6.0",
+            models: [{ slug: "openai/offline" }],
+          });
+          expect
+            .soft(describe.mock.calls.map(([input]) => [input.command, ...input.args]))
+            .toEqual([
+              [
+                path.join(stagedDir, "bin/node"),
+                path.join(stagedDir, "host.mjs"),
+                "--describe-models",
+              ],
+            ]);
+          expect
+            .soft(wrap.mock.calls.map(([input]) => [input.command, ...input.args]))
+            .toEqual([[path.join(stagedDir, "bin/node"), path.join(stagedDir, "host.mjs")]]);
+          expect.soft(Result.isSuccess(started) && started.success !== undefined).toBe(true);
+        } else {
+          expect.soft(snapshot).toMatchObject({
+            availability: "unavailable",
+            managedHost: { reason },
+            models: [],
+          });
+          expect.soft(describe).not.toHaveBeenCalled();
+          expect.soft(wrap).not.toHaveBeenCalled();
+          expect
+            .soft(Result.isFailure(started) ? started.failure : undefined)
+            .toMatchObject(
+              reason === "unsupported-platform" || reason === "development-disabled"
+                ? { code: reason }
+                : { code: "runtime-unavailable", runtimeUnavailableReason: reason },
+            );
+          if (candidate === "build switch off" || candidate === "development switch off") {
+            expect.soft(runtimeReads()).toBe(0);
+          }
+        }
+        const launched = Result.isSuccess(started) ? started.success : undefined;
+        if (launched !== undefined) {
+          yield* lifecycle.stop(instanceId, launched.epoch);
+          yield* Effect.promise(() => launched.closed);
+        }
+        const readsBeforeStatus = runtimeReads();
+        expect(yield* lifecycle.status(existingId)).toMatchObject({
+          status: { epoch: existing.epoch, phase: "idle" },
+        });
+        const stopped = yield* management.stop({
+          instanceId: existingId,
+          expectedEpoch: existing.epoch,
+        });
+        expect(stopped.host.phase).toBe("stopping");
+        expect(yield* Effect.promise(async () => host.childExit)).toMatchObject({ code: 0 });
+        expect(yield* lifecycle.status(existingId)).toBeUndefined();
+        expect(runtimeReads()).toBe(readsBeforeStatus);
+      }).pipe(
+        Effect.provide(
+          PiDurableProviderManagement.layer.pipe(
+            Layer.provideMerge(PiDurableHostLifecycle.layerWithRuntime),
+            Layer.provide([
+              ServerSettingsService.layerTest(settings),
+              Layer.mock(OrchestratorV2)({ withProviderQueuesHeld: (_id, stop) => stop }),
+            ]),
+            Layer.provideMerge(
+              Layer.mergeAll(
+                runtimeConfig(
+                  paths,
+                  candidate !== "development switch off",
+                  bundled ? paths.baseDir : undefined,
+                ),
+                Layer.mock(ProviderHost.ProviderHost)({
+                  paths,
+                  settings: {
+                    get: Effect.succeed(settings),
+                    withSnapshot: (use) => use(settings),
+                    changes: Stream.empty,
+                    subscribe: Effect.succeed(Stream.empty),
+                  },
+                  shouldRunBackgroundWork: () => Effect.succeed(false),
+                  awaitServerReady: Effect.never,
+                  resolveAttachmentPath: () => null,
+                }),
+                Layer.mock(SecretResolver)({ read: () => Effect.succeed(["fixture"]) }),
+                Layer.mock(ProcessRunner)({ run: describe }),
+              ),
+            ),
+          ),
+        ),
+        Effect.provideService(AgentScope, { ...AgentScope.defaultValue(), wrap }),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provideService(
+          HostProcess.Architecture,
+          candidate === "unsupported server target" ? "x64" : "arm64",
+        ),
+        Effect.provideService(HostProcess.Environment, {
+          T3CODE_DEV_PI_DURABLE_RUNTIME_DIR: devResourceDir,
+          T3CODE_DEV_PI_DURABLE_MANIFEST_SHA256: expectedDigest,
+        }),
+        Effect.provideService(HostProcess.IsExecutable, bundled),
+      );
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, SecureRandom.layerWebCrypto))),
+  );
+}
 
 live("requires a shared independent scope to launch a managed Linux host", () =>
   Effect.gen(function* () {
@@ -202,7 +487,7 @@ live("requires a shared independent scope to launch a managed Linux host", () =>
       expect(failure.code).toBe("independent-scope-unavailable");
       expect(sharedOptions).toEqual([true]);
     }).pipe(
-      Effect.provide(sourceRuntimeLayer(executable)),
+      Effect.provide(fixtureRuntimeLayer(executable)),
       Effect.provideService(ProviderHost.ProviderHost, {
         paths,
       } as ProviderHost.ProviderHost["Service"]),
@@ -247,7 +532,7 @@ live("attaches to a running Linux host without preparing a scope", () =>
       yield* lifecycle.stop(instanceId, attached!.epoch);
       expect(yield* Effect.promise(async () => fixture.childExit)).toMatchObject({ code: 0 });
     }).pipe(
-      Effect.provide(sourceRuntimeLayer(executable)),
+      Effect.provide(fixtureRuntimeLayer(executable)),
       Effect.provideService(ProviderHost.ProviderHost, {
         paths,
       } as ProviderHost.ProviderHost["Service"]),
@@ -293,7 +578,11 @@ for (const intent of ["quit", "detach", "update"] as const) {
         expect(yield* Effect.promise(async () => fixture.childExit)).toMatchObject({ code: 0 });
         yield* Effect.promise(() => controller!.closed);
       }).pipe(
-        Effect.provide(PiDurableHostLifecycle.layer),
+        Effect.provide(
+          PiDurableHostLifecycle.layerWithRuntime.pipe(
+            Layer.provide(ServerConfig.layerTest(paths.cwd, paths.baseDir)),
+          ),
+        ),
         Effect.provideService(ProviderHost.ProviderHost, {
           paths,
         } as ProviderHost.ProviderHost["Service"]),
@@ -334,7 +623,7 @@ const makeNativeTestHost = Effect.fn("PiDurableHostLifecycleTest.makeNativeTestH
   } as ProviderHost.ProviderHost["Service"]);
   const makeClient = Effect.fn("PiDurableHostLifecycleTest.makeClient")(function* () {
     const context = yield* Layer.build(
-      sourceRuntimeLayer(executable, entry).pipe(Layer.provide(hostLayer)),
+      fixtureRuntimeLayer(executable, entry).pipe(Layer.provide(hostLayer)),
     );
     const lifecycle = yield* Effect.provide(PiDurableHostLifecycle.PiDurableHostLifecycle, context);
     const connect: Parameters<typeof openFixtureSession>[0] = (expectedEpoch) =>

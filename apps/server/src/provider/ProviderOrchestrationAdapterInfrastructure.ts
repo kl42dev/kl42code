@@ -7,6 +7,7 @@ import * as ClaudeAdapterV2 from "../orchestration-v2/Adapters/ClaudeAdapterV2.t
 import * as CodexAdapterV2 from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as ProviderProcesses from "../process/providerProcesses.ts";
 import * as PiDurableHostLifecycle from "./PiDurableHostLifecycle.ts";
+import type * as PiDurableRuntimeAvailability from "./PiDurableRuntimeAvailability.ts";
 import type * as CursorAgentSdk from "@t3tools/provider-cursor/server/CursorAgentSdk";
 import * as CursorAgentSdkProcessRunner from "@t3tools/provider-cursor/server/CursorAgentSdkProcessRunner";
 import * as CursorSdk from "@t3tools/provider-cursor/server/CursorSdk";
@@ -20,7 +21,8 @@ export type ProviderOrchestrationAdapterInfrastructure =
   | CursorAgentSdk.CursorAgentSdkRunner
   | CursorSdk.CursorSdk
   | IdAllocator.IdAllocatorV2
-  | PiDurableHostLifecycle.PiDurableHostLifecycle;
+  | PiDurableHostLifecycle.PiDurableHostLifecycle
+  | PiDurableRuntimeAvailability.PiDurableRuntimeAvailability;
 
 // Subagent threads created before short ids keep their stored id when an adapter resumes them.
 export const layerIdAllocator = Layer.unwrap(
@@ -75,5 +77,5 @@ export const layer = Layer.mergeAll(
   CursorSdk.layer,
   layerIdAllocator,
   ProviderContinuationRequests.layer,
-  PiDurableHostLifecycle.layer,
+  PiDurableHostLifecycle.layerWithRuntime,
 );

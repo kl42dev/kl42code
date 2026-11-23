@@ -547,7 +547,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         }
         assert.isUndefined((yield* service.getSettings).providerInstances[instanceId]);
         assert.notInclude(
-          Object.values(deriveProviderInstanceConfigMap(yield* service.getSettings)).map(
+          Object.values(deriveProviderInstanceConfigMap(yield* service.getSettings, false)).map(
             (entry) => entry.driver,
           ),
           driver,
@@ -583,6 +583,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           config: { future: "keep" },
         });
         assert.isFalse(resolveProviderInstanceEnabled(saved.providerInstances[instanceId]!));
+        assert.isUndefined(deriveProviderInstanceConfigMap(saved, false)[instanceId]);
       }).pipe(
         Effect.provide(layerServerSettings()),
         Effect.provideService(HostProcess.Platform, platform),

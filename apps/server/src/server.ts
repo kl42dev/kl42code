@@ -819,7 +819,7 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
 const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
   Layer.provideMerge(layerPtyAdapter),
   Layer.provideMerge(
-    Layer.mergeAll(AcpRegistrySupport.layerFromHost, PiDurableHostLifecycle.layer).pipe(
+    Layer.mergeAll(AcpRegistrySupport.layerFromHost, PiDurableHostLifecycle.layerWithRuntime).pipe(
       Layer.provide(ProviderHostLive.layer),
     ),
   ),

@@ -56,6 +56,7 @@ import { makeManagedRuntime } from "../../../../../packages/provider-pi-durable/
 import { nativeHome } from "../../../../../packages/provider-pi-durable/src/testkit/nativeFixture.ts";
 import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachmentStore.ts";
 import * as PiDurableHostLifecycle from "../../provider/PiDurableHostLifecycle.ts";
+import * as PiDurableRuntimeAvailability from "../../provider/PiDurableRuntimeAvailability.ts";
 import * as PiDurableProviderManagement from "../../provider/PiDurableProviderManagement.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { makePiDurableCodingSessionRuntime } from "../../provider/piDurableSessionRuntime.ts";
@@ -259,8 +260,8 @@ for (const restrict of [false, true]) {
             PiDurableHostLifecycle.layer.pipe(
               Layer.provide([
                 Layer.succeed(ProviderHost, host),
-                Layer.succeed(PiDurableHostLifecycle.RuntimeAccess, {
-                  stage: () => Promise.resolve(staged),
+                Layer.succeed(PiDurableRuntimeAvailability.PiDurableRuntimeAvailability, {
+                  resolve: Effect.succeed(staged),
                   verifyRetained: () => Promise.resolve(),
                 }),
               ]),
