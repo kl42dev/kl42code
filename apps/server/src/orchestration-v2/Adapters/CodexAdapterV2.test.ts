@@ -12497,7 +12497,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             }),
           ],
         });
-        const harness = yield* makeCodexReplayHarness(transcript);
+        const renames: unknown[] = [];
+        const harness = yield* makeCodexReplayHarness(transcript, undefined, (method, params) =>
+          Effect.sync(() => {
+            if (method === "thread/name/set") renames.push(params);
+          }),
+        );
         yield* (yield* McpProviderSessions.McpProviderSessions).set({
           environmentId: EnvironmentId.make("test"),
           threadId: harness.threadId,
@@ -12533,6 +12538,31 @@ describe("CodexAdapterV2 post-settle continuation", () => {
 
         // Inspecting the goal must not cancel its resume on the wake.
         yield* harness.runtime.startTurn(yield* goalTurnInput(harness, "/goal"));
+        const wake = yield* goalTurnInput(harness, "Child finished");
+        const rejected = yield* harness.runtime
+          .startTurn({
+            ...wake,
+            appThread: { ...wake.appThread, title: "Refused rename" },
+            message: {
+              ...wake.message,
+              attachments: [
+                {
+                  type: "image",
+                  id: ChatAttachmentId.make("goal-wake-svg"),
+                  name: "drawing.svg",
+                  mimeType: "image/svg+xml",
+                  sizeBytes: 3,
+                },
+              ],
+            },
+          })
+          .pipe(Effect.result);
+        assert.match(
+          knownProviderFailureMessage(rejected._tag === "Failure" ? rejected.failure : undefined) ??
+            "",
+          /image format/i,
+        );
+        assert.lengthOf(renames, 1, "a refused goal wake must keep the native name");
         yield* harness.runtime.startTurn(yield* goalTurnInput(harness, "Child finished"));
         yield* harness.until(() => providerGoals(harness.events).at(-1) === "active");
       }).pipe(
