@@ -8,8 +8,12 @@ import * as ActivePrompts from "./provider/ActivePrompts.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import { WebSocket } from "@effect/platform-node/NodeWS";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Read the repository's test certificate fixture.
+import * as NodeFS from "node:fs";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Bind an isolated WebSocket negotiation fixture.
 import * as NodeHttp from "node:http";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Exercise the Node TLS upgrade path.
+import * as NodeHttps from "node:https";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -25,6 +29,7 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   EnvironmentId,
   EventId,
+  GatewayMutation,
   GitManagerError,
   VcsProcessSpawnError,
   MessageId,
@@ -65,6 +70,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Redacted from "effect/Redacted";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Schema from "effect/Schema";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
@@ -982,11 +988,128 @@ const layerSocketFixture = Layer.mergeAll(
 );
 
 const encodeSocketFrame = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const encodeGatewayMutation = Schema.encodeSync(GatewayMutation);
 const decodeSocketFrame = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const decodeSocketExit = Schema.decodeUnknownSync(
   Schema.Struct({
     exit: Schema.Struct({ _tag: Schema.String, value: Schema.optionalKey(Schema.Unknown) }),
   }),
+);
+
+it.live.each([
+  { transport: "non-loopback plaintext", remotePeer: true, allowed: false },
+  { transport: "direct TLS", remotePeer: true, tls: true, allowed: true },
+  { transport: "direct loopback", allowed: true },
+  { transport: "loopback proxy over HTTP", forwardedProto: "http", allowed: false },
+  { transport: "loopback proxy over HTTPS", forwardedProto: "https", allowed: true },
+  {
+    transport: "loopback proxy reporting HTTP over a TLS origin connection",
+    tls: true,
+    forwardedProto: "http",
+    allowed: false,
+  },
+  {
+    transport: "non-loopback plaintext with forwarded HTTPS",
+    remotePeer: true,
+    forwardedProto: "https",
+    allowed: false,
+  },
+])(
+  "applies the gateway key transport policy over $transport",
+  ({ remotePeer, tls, forwardedProto, allowed }) =>
+    Effect.gen(function* () {
+      const createServer = () => {
+        const server = tls
+          ? NodeHttps.createServer({
+              key: NodeFS.readFileSync(
+                new URL("./peer/fixtures/localhost-key.pem", import.meta.url),
+              ),
+              cert: NodeFS.readFileSync(
+                new URL("./peer/fixtures/localhost-cert.pem", import.meta.url),
+              ),
+            })
+          : NodeHttp.createServer();
+        if (remotePeer) {
+          // Keep the listener local while exercising what the transport sees for a remote peer.
+          server.prependListener("upgrade", (request: NodeHttp.IncomingMessage) => {
+            Object.defineProperty(request.socket, "remoteAddress", { value: "192.0.2.10" });
+          });
+        }
+        return server;
+      };
+      const services = Layer.mergeAll(
+        layerSocketFixture,
+        Layer.mock(GatewayCredentials.GatewayCredentials)({ update: () => Effect.void }),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          authenticateWebSocketUpgrade: () =>
+            Effect.succeed({
+              sessionId: AuthSessionId.make("gateway-transport-test"),
+              subject: "one-time-token",
+              method: "bearer-access-token",
+              scopes: AuthStandardClientScopes,
+            }),
+        }),
+        Layer.mock(SessionStore.SessionStore)({
+          cookieName: "gateway-transport-test",
+          legacyCookieName: undefined,
+          markConnected: () => Effect.void,
+          markDisconnected: () => Effect.void,
+          awaitInvalidation: () => Effect.never,
+        }),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+      );
+      const context = yield* Layer.build(
+        HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
+          Layer.provideMerge(NodeHttpServer.layer(createServer, { host: "127.0.0.1", port: 0 })),
+          Layer.provide(services),
+          Layer.provide(layerConfigSources),
+        ),
+      );
+      const { address } = Context.get(context, HttpServer.HttpServer);
+      if (address._tag === "UnixPathAddress") throw new Error("Expected a TCP address.");
+      const socket = yield* Effect.acquireRelease(
+        Effect.sync(
+          () =>
+            new WebSocket(
+              `${tls ? "wss" : "ws"}://127.0.0.1:${address.port}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}`,
+              {
+                rejectUnauthorized: false,
+                ...(forwardedProto === undefined
+                  ? {}
+                  : { headers: { "x-forwarded-proto": forwardedProto } }),
+              },
+            ),
+        ),
+        (socket) => Effect.sync(() => socket.terminate()),
+      );
+      const frame = yield* Effect.promise(
+        () =>
+          new Promise<unknown>((resolve, reject) => {
+            socket.once("error", reject);
+            socket.once("message", (data) => resolve(decodeSocketFrame(data.toString())));
+            socket.once("open", () => {
+              socket.send(
+                encodeSocketFrame({
+                  _tag: "Request",
+                  id: "configure",
+                  tag: WS_METHODS.serverConfigureModelGateway,
+                  payload: encodeGatewayMutation({
+                    operation: "replaceVendorKey",
+                    vendor: "glm",
+                    key: Redacted.make(SecureRandom.uuidV4Unsafe()),
+                  }),
+                  headers: [],
+                }),
+              );
+            });
+          }),
+      );
+      assert.equal(decodeSocketExit(frame).exit._tag, allowed ? "Success" : "Failure");
+      if (!allowed) {
+        assert.nestedPropertyVal(frame, "exit.cause[0].error._tag", "GatewayConfigurationError");
+        assert.nestedPropertyVal(frame, "exit.cause[0].error.reason", "insecure-transport");
+      }
+    }).pipe(Effect.scoped),
 );
 
 it.live.each([

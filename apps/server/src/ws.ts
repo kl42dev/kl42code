@@ -3848,13 +3848,16 @@ export const WS_RPC_SERVER_OPTIONS = {
   disableFatalDefects: true,
 } as const;
 
-function trustedGatewayKeyTransport(request: HttpServerRequest.HttpServerRequest) {
-  if (request.protocol === "https") return true;
-  const peer = NodeHttpServerRequest.toIncomingMessage(request).socket.remoteAddress;
-  const address = NetAddress.ipFromString(peer ?? "");
-  return (
-    address._tag === "Success" && NetAddress.isLoopback(NetAddress.toCanonical(address.success))
-  );
+function trustedGatewayKeyTransport(request: HttpServerRequest.HttpServerRequest, url: URL) {
+  const socket = NodeHttpServerRequest.toIncomingMessage(request).socket;
+  const address = NetAddress.ipFromString(socket?.remoteAddress ?? "");
+  const loopback =
+    address._tag === "Success" && NetAddress.isLoopback(NetAddress.toCanonical(address.success));
+  const forwardedProto = request.headers["x-forwarded-proto"];
+  if (loopback && forwardedProto !== undefined) {
+    return forwardedProto === "https" && url.protocol === "https:";
+  }
+  return loopback || (socket !== undefined && "encrypted" in socket && socket.encrypted === true);
 }
 
 const layerTeamHostRpcSerialization = Layer.succeed(RpcSerialization.RpcSerialization, {
@@ -3974,7 +3977,7 @@ export const layer = Layer.unwrap(
           Effect.provide(
             layerWsRpc(session, clientAnalyticsProps, serverBrowser, reportProfiles, {
               ...readSettingsClient(url.value),
-              trustedGatewayKeyTransport: trustedGatewayKeyTransport(request),
+              trustedGatewayKeyTransport: trustedGatewayKeyTransport(request, url.value),
             }).pipe(
               Layer.provideMerge(
                 teamHost === undefined ? RpcSerialization.layerJson : layerTeamHostRpcSerialization,
