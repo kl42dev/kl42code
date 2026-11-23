@@ -48,6 +48,7 @@ export class Teams extends Context.Service<
       teamId: string,
       archived: boolean,
     ) => Effect.Effect<WsConnectTeam, Failure>;
+    readonly authorizeAdminRead: (actor: TeamActor, teamId: string) => Effect.Effect<void, Failure>;
     readonly authorizeWrite: (
       actor: TeamActor,
       teamId: string,
@@ -83,11 +84,12 @@ const make = Effect.gen(function* () {
   const db = yield* RelayDb.RelayDb;
   const auth = yield* LocalAuth.LocalAuth;
 
-  const lockTeam = Effect.fn("wsConnect.teams.lockTeam")(function* (
+  const getTeam = Effect.fn("wsConnect.teams.getTeam")(function* (
     teamId: string,
-    lock: "share" | "update",
+    lock?: "share" | "update",
   ) {
-    const [team] = yield* db.select().from(teams).where(eq(teams.id, teamId)).for(lock);
+    const query = db.select().from(teams).where(eq(teams.id, teamId));
+    const [team] = yield* lock === undefined ? query : query.for(lock);
     if (!team) return yield* new LocalAuthError({ code: "team_not_found" });
     return team;
   });
@@ -103,9 +105,9 @@ const make = Effect.gen(function* () {
   const requireTeamAdmin = Effect.fn("wsConnect.teams.requireTeamAdmin")(function* (
     teamId: string,
     actor: TeamActor,
-    lock: "share" | "update",
+    lock?: "share" | "update",
   ) {
-    const team = yield* lockTeam(teamId, lock);
+    const team = yield* getTeam(teamId, lock);
     if (team.archivedAt) return yield* new LocalAuthError({ code: "team_not_found" });
     const caller = yield* membership(teamId, actor.userId);
     if (!caller && actor.role !== "admin") {
@@ -117,11 +119,17 @@ const make = Effect.gen(function* () {
     return team;
   });
 
+  const authorizeAdminRead = Effect.fn("wsConnect.teams.authorizeAdminRead")(
+    (actor: TeamActor, teamId: string) => requireTeamAdmin(teamId, actor),
+    Effect.asVoid,
+    persisted("authorizeTeamAdminRead"),
+  );
+
   const authorizeWrite = Effect.fn("wsConnect.teams.authorizeWrite")(
     function* (actor: TeamActor, teamId: string, operation: TeamWrite) {
       // Roster recovery uses installation authority and can run on archived teams.
       if (operation === "roster" && actor.role === "admin") {
-        yield* lockTeam(teamId, "share");
+        yield* getTeam(teamId, "share");
       } else {
         yield* requireTeamAdmin(teamId, actor, "share");
       }
@@ -230,7 +238,7 @@ const make = Effect.gen(function* () {
     return yield* auth.withAccountSession(token, { lock: "update" }, ({ actor }) =>
       Effect.gen(function* () {
         yield* requireInstallationAdmin(actor);
-        const team = yield* lockTeam(teamId, "update");
+        const team = yield* getTeam(teamId, "update");
         if ((team.archivedAt !== null) === archived) return teamView(team);
         if (!archived) yield* requireEligibleTeamAdmin(db, team.id);
         const revoked = archived ? yield* revokeTeamHostAccess(team) : {};
@@ -316,7 +324,7 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           if (input.recovery) yield* requireInstallationAdmin(actor);
           const team = input.recovery
-            ? yield* lockTeam(teamId, "update")
+            ? yield* getTeam(teamId, "update")
             : yield* requireTeamAdmin(teamId, actor, "update");
           if (subject?.state !== "active")
             return yield* new LocalAuthError({ code: "user_not_found" });
@@ -405,6 +413,7 @@ const make = Effect.gen(function* () {
     listAdminTeams,
     createTeam,
     setArchived,
+    authorizeAdminRead,
     authorizeWrite,
     rename,
     listMembers,

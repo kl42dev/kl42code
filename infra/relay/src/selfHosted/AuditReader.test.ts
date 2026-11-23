@@ -1,0 +1,450 @@
+import { describe, expect, it } from "@effect/vitest";
+import { WsConnectAuditPage } from "@t3tools/contracts/wsConnectAudit";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServer from "effect/http/HttpServer";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
+
+import * as RelayDb from "../db.ts";
+import * as Database from "./Database.ts";
+import { makeSelfHostedRoutes } from "./http.ts";
+import * as LocalAuth from "./LocalAuth.ts";
+import { layerNativeTeamDatabase, layerTestDatabase } from "./testDatabase.ts";
+
+const installationPath = "/v1/ws-connect/admin/audit";
+const teamPath = (teamId: string) => `/v1/ws-connect/teams/${teamId}/audit`;
+const id = (number: number) => `00000000-0000-4000-a000-${number.toString().padStart(12, "0")}`;
+const installationAdmin = id(1);
+const adminA = id(2);
+const adminB = id(3);
+const memberA = id(4);
+const pending = id(5);
+const disabled = id(6);
+const closed = id(7);
+const teamA = id(10);
+const teamB = id(11);
+const archived = id(12);
+
+const realPostgres = process.env["TEAM_HOST_TEST_POSTGRES_PORT"] !== undefined;
+const withDatabase = Effect.provide(
+  LocalAuth.layer.pipe(
+    Layer.provideMerge(realPostgres ? layerNativeTeamDatabase : layerTestDatabase),
+  ),
+);
+
+const fixture = Effect.fn("AuditReaderTest.fixture")(function* () {
+  yield* Database.migrate;
+  const db = yield* RelayDb.RelayDb;
+  const auth = yield* LocalAuth.LocalAuth;
+  const sql = db.$client;
+  yield* sql`
+    INSERT INTO ws_connect_users (user_id, username, role, enabled, state, password_hash, closed_at, library_disposition)
+    VALUES
+      (${installationAdmin}, 'renamed-actor', 'admin', true, 'active', 'fixture', NULL, NULL),
+      (${adminA}, 'team-admin-a', 'member', true, 'active', 'fixture', NULL, NULL),
+      (${adminB}, 'team-admin-b', 'member', true, 'active', 'fixture', NULL, NULL),
+      (${memberA}, 'team-member', 'member', true, 'active', 'fixture', NULL, NULL),
+      (${pending}, 'pending-account', 'member', false, 'pending', NULL, NULL, NULL),
+      (${disabled}, 'disabled-account', 'member', false, 'active', 'fixture', NULL, NULL),
+      (${closed}, 'closed-account', 'member', false, 'closed', NULL, '2026-01-01', 'kept')
+  `;
+  const token = (actor: string) => actor.replaceAll("-", "").padStart(43, "a");
+  for (const actor of [installationAdmin, adminA, adminB, memberA, pending, disabled, closed]) {
+    yield* sql`
+      INSERT INTO ws_connect_sessions (user_id, token_digest, expires_at)
+      VALUES (${actor}, encode(sha256(convert_to(${token(actor)}, 'UTF8')), 'hex'), '2100-01-01')
+    `;
+  }
+  yield* sql`
+    INSERT INTO ws_connect_teams (id, name, archived_at) VALUES
+      (${teamA}, 'Current team name', NULL),
+      (${teamB}, 'Second team', NULL),
+      (${archived}, 'Archived team', '2026-01-01')
+  `;
+  yield* sql`
+    INSERT INTO ws_connect_team_members (team_id, user_id, role) VALUES
+      (${teamA}, ${adminA}, 'admin'), (${teamA}, ${memberA}, 'member'),
+      (${teamB}, ${adminB}, 'admin'), (${archived}, ${adminA}, 'admin')
+  `;
+
+  const handler = yield* HttpRouter.toHttpEffect(
+    makeSelfHostedRoutes().pipe(
+      Layer.provide(Layer.succeed(LocalAuth.LocalAuth, auth)),
+      Layer.provide(Layer.succeed(RelayDb.RelayDb, db)),
+      Layer.provide(HttpServer.layerServices),
+    ),
+  );
+  const send = (path: string, actor?: string) =>
+    handler.pipe(
+      Effect.provideService(
+        HttpServerRequest.HttpServerRequest,
+        HttpServerRequest.fromWeb(
+          new Request(`http://test.invalid${path}`, {
+            headers: actor === undefined ? {} : { authorization: `Bearer ${token(actor)}` },
+          }),
+        ),
+      ),
+      Effect.scoped,
+      Effect.map((response) => HttpServerResponse.toWeb(response)),
+    );
+  const append = (
+    action: string,
+    targetType: string,
+    targetId: string,
+    input: {
+      readonly teamId?: string;
+      readonly eventId?: string;
+      readonly occurredAt?: string;
+      readonly system?: boolean;
+      readonly details?: object;
+    } = {},
+  ) =>
+    sql`
+      INSERT INTO ws_connect_audit_events
+        (id, occurred_at, actor_id, actor_name, action, team_id, target_type, target_id, details)
+      VALUES (
+        COALESCE(${input.eventId ?? null}::uuid, gen_random_uuid()),
+        ${input.occurredAt ?? "2026-01-10T00:00:00.123456Z"}::timestamptz,
+        ${input.system ? null : installationAdmin},
+        ${input.system ? "local operator" : "original-actor"},
+        ${action}, ${input.teamId ?? null}, ${targetType}, ${targetId},
+        ${JSON.stringify(input.details ?? {})}::jsonb
+      )
+    `;
+  return { send, append, sql };
+});
+
+const read = (response: Response) => Effect.promise(() => response.json());
+const decodePage = Schema.decodeUnknownEffect(WsConnectAuditPage, { onExcessProperty: "error" });
+const page = (response: Response) => {
+  expect(response.status).toBe(200);
+  expect(response.headers.get("cache-control")).toBe("no-store");
+  return read(response).pipe(Effect.flatMap(decodePage));
+};
+
+const installationActions = [
+  ["account.bootstrap", "account"],
+  ["account.create", "account"],
+  ["account.activate", "account"],
+  ["account.rename", "account"],
+  ["account.close", "account"],
+  ["account.role", "account"],
+  ["account.status", "account"],
+  ["account.password_change", "account"],
+  ["account.password_reset", "account"],
+  ["account.logout_all", "account"],
+  ["account.recover", "account"],
+  ["invitation.issue", "invitation"],
+  ["invitation.redeem", "invitation"],
+  ["invitation.revoke", "invitation"],
+  ["host.disable", "host_enrollment"],
+  ["library.inspect", "closed_library"],
+  ["library.pull", "closed_library"],
+  ["library.delete", "closed_library"],
+] as const;
+
+const teamActions = [
+  ["team.create", "team"],
+  ["team.rename", "team"],
+  ["team.archive", "team"],
+  ["team.restore", "team"],
+  ["membership.set", "membership"],
+  ["membership.remove", "membership"],
+  ["membership.recover", "membership"],
+  ["host.start", "host_enrollment"],
+  ["host.complete", "host_enrollment"],
+  ["host.link_start", "host_link"],
+  ["host.link_approve", "host_link"],
+  ["host.link_detach", "host_link"],
+  ["host.grant_set", "host_grant"],
+  ["host.assertion_issue", "host_grant"],
+  ["library.revision_remove", "library_revision"],
+  ["library.project_create", "library_project"],
+  ["library.project_update", "library_project"],
+  ["library.project_remove", "library_project"],
+  ["library.placement_set", "library_placement"],
+  ["library.placement_remove", "library_placement"],
+] as const;
+
+describe("WS Connect audit reads", () => {
+  it.effect("enforces the active installation and team roles", () =>
+    Effect.gen(function* () {
+      const { send } = yield* fixture();
+      for (const [path, actor, status, code] of [
+        [installationPath, undefined, 401, "invalid_session"],
+        [installationPath, adminA, 403, "admin_required"],
+        [teamPath(teamA), undefined, 401, "invalid_session"],
+        [teamPath(teamA), pending, 401, "invalid_session"],
+        [teamPath(teamA), disabled, 401, "invalid_session"],
+        [teamPath(teamA), closed, 401, "invalid_session"],
+        [teamPath(teamA), adminB, 404, "team_not_found"],
+        [teamPath(id(999)), adminA, 404, "team_not_found"],
+        [teamPath(archived), adminA, 404, "team_not_found"],
+        [teamPath(teamA), memberA, 403, "team_admin_required"],
+        [teamPath(teamA), installationAdmin, 403, "team_admin_required"],
+      ] as const) {
+        const response = yield* send(path, actor);
+        expect(response.status).toBe(status);
+        expect(yield* read(response)).toEqual({ code });
+      }
+      expect(yield* page(yield* send(installationPath, installationAdmin))).toEqual({
+        events: [],
+        nextCursor: null,
+      });
+      expect(yield* page(yield* send(teamPath(teamA), adminA))).toEqual({
+        events: [],
+        nextCursor: null,
+      });
+    }).pipe(withDatabase),
+  );
+
+  it.effect(
+    "keeps each team's actions and the destination side of Library transfers in scope",
+    () =>
+      Effect.gen(function* () {
+        const { send, append, sql } = yield* fixture();
+        for (const [action, targetType] of installationActions) {
+          // Legacy host disables may carry a team ID. Other installation actions must also fail closed.
+          yield* append(action, targetType, closed, { teamId: teamA });
+        }
+        const host = id(20);
+        for (const teamId of [teamA, teamB]) {
+          for (const [action, targetType] of teamActions) {
+            yield* append(action, targetType, targetType.startsWith("host_") ? host : teamId, {
+              teamId,
+            });
+          }
+          yield* append("library.transfer", "closed_library", closed, {
+            teamId,
+            details: {
+              before: { libraryDisposition: "kept" },
+              after: { libraryDisposition: "transferred" },
+              revisions: 4,
+              deduplicatedRevisions: 3,
+              projects: 2,
+              placementsUnlinked: 8,
+            },
+          });
+        }
+        for (const [teamId, admin] of [
+          [teamA, adminA],
+          [teamB, adminB],
+        ] as const) {
+          const path = teamPath(teamId);
+          const result = yield* page(yield* send(path, admin));
+          expect(result.nextCursor).toBeNull();
+          expect(result.events).toHaveLength(teamActions.length + 1);
+          expect(result.events).toEqual(
+            expect.arrayContaining(
+              teamActions.map(([action, targetType]) =>
+                expect.objectContaining({
+                  action,
+                  targetType,
+                  targetId: targetType.startsWith("host_") ? host : teamId,
+                  teamId,
+                }),
+              ),
+            ),
+          );
+          const transfer = (yield* page(
+            yield* send(
+              `${path}?action=library.transfer&targetType=team&targetId=${teamId}`,
+              admin,
+            ),
+          )).events;
+          expect(transfer).toEqual([
+            expect.objectContaining({
+              action: "library.transfer",
+              teamId,
+              targetType: "team",
+              targetId: teamId,
+              details: { revisions: 1, projects: 2 },
+            }),
+          ]);
+          for (const filter of [`targetId=${closed}`, "targetType=closed_library"]) {
+            expect(
+              (yield* page(yield* send(`${path}?action=library.transfer&${filter}`, admin))).events,
+            ).toEqual([]);
+          }
+        }
+        const all = yield* page(yield* send(`${installationPath}?limit=100`, installationAdmin));
+        expect(all.events).toHaveLength(installationActions.length + 2 * (teamActions.length + 1));
+        expect(all.events).toEqual(
+          expect.arrayContaining(
+            installationActions.map(([action, targetType]) =>
+              expect.objectContaining({ action, targetType, targetId: closed }),
+            ),
+          ),
+        );
+        expect(all.events).toContainEqual(
+          expect.objectContaining({
+            action: "library.transfer",
+            teamId: teamB,
+            targetType: "closed_library",
+            targetId: closed,
+            details: {
+              before: { libraryDisposition: "kept" },
+              after: { libraryDisposition: "transferred" },
+              revisions: 4,
+              deduplicatedRevisions: 3,
+              projects: 2,
+              placementsUnlinked: 8,
+            },
+          }),
+        );
+        expect(yield* sql`SELECT count(*)::int AS count FROM ws_connect_audit_events`).toEqual([
+          { count: all.events.length },
+        ]);
+      }).pipe(withDatabase),
+  );
+
+  it.effect(
+    "filters by historical values and strips legacy details outside the action allowlist",
+    () =>
+      Effect.gen(function* () {
+        const { send, append } = yield* fixture();
+        yield* append("team.rename", "team", teamA, {
+          teamId: teamA,
+          details: {
+            before: { name: "Original team", role: "admin", passwordHash: "omit" },
+            after: { name: "Renamed team", archivedAt: null, fileName: "omit" },
+            collection: "packages",
+            sessionsRevoked: 9,
+            token: "omit",
+            confirmation: "omit",
+            fileContent: "omit",
+          },
+        });
+        yield* append("team.rename", "team", teamA, {
+          teamId: teamA,
+          occurredAt: "2026-01-10T00:00:00.124Z",
+        });
+        yield* append("team.rename", "team", teamB, { teamId: teamB });
+        yield* append("team.restore", "team", teamA, { teamId: teamA });
+        yield* append("account.recover", "account", closed, {
+          system: true,
+          details: { sessionsRevoked: 3, ticket: "omit" },
+        });
+        const filter = new URLSearchParams({
+          teamId: teamA,
+          action: "team.rename",
+          targetType: "team",
+          targetId: teamA,
+          actorId: installationAdmin,
+          from: "2026-01-10T00:00:00.123456Z",
+          to: "2026-01-10T00:00:00.124Z",
+        });
+        const result = yield* page(yield* send(`${installationPath}?${filter}`, installationAdmin));
+        expect(result).toEqual({
+          events: [
+            {
+              id: expect.any(String),
+              occurredAt: "2026-01-10T00:00:00.123456Z",
+              actorId: installationAdmin,
+              actorName: "original-actor",
+              action: "team.rename",
+              teamId: teamA,
+              targetType: "team",
+              targetId: teamA,
+              details: { before: { name: "Original team" }, after: { name: "Renamed team" } },
+            },
+          ],
+          nextCursor: null,
+        });
+        const operator = yield* page(
+          yield* send(`${installationPath}?actorId=system`, installationAdmin),
+        );
+        expect(operator.events).toEqual([
+          expect.objectContaining({
+            actorId: null,
+            actorName: "local operator",
+            action: "account.recover",
+            details: { sessionsRevoked: 3 },
+          }),
+        ]);
+        for (const query of [
+          "limit=0",
+          "limit=101",
+          "limit=1.5",
+          "limit=2&limit=4",
+          "cursor=invalid",
+          "from=2026-02-30T00%3A00%3A00.000Z",
+          "from=2026-01-11T00%3A00%3A00Z&to=2026-01-10T00%3A00%3A00Z",
+        ]) {
+          const response = yield* send(`${installationPath}?${query}`, installationAdmin);
+          expect(response.status).toBe(400);
+          expect(yield* read(response)).toEqual({ code: "invalid_input" });
+        }
+        expect((yield* send(`${teamPath(teamA)}?teamId=${teamB}`, adminA)).status).toBe(400);
+      }).pipe(withDatabase),
+  );
+
+  if (realPostgres) {
+    it.effect(
+      "pages across timestamp ties on PostgreSQL while an audit append and team write are open",
+      () =>
+        Effect.gen(function* () {
+          const { send, append, sql } = yield* fixture();
+          const baseline = [
+            [id(25), "2026-01-10T00:00:00.123456Z"],
+            [id(24), "2026-01-10T00:00:00.123456Z"],
+            [id(26), "2026-01-10T00:00:00.123455Z"],
+            [id(23), "2026-01-10T00:00:00.123000Z"],
+          ] as const;
+          for (const [eventId, occurredAt] of baseline) {
+            yield* append("team.rename", "team", teamA, { teamId: teamA, eventId, occurredAt });
+          }
+          const written = yield* Deferred.make<void>();
+          const release = yield* Deferred.make<void>();
+          const writer = yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                yield* sql`UPDATE ws_connect_users SET username = 'new-team-admin' WHERE user_id = ${adminA}`;
+                yield* sql`UPDATE ws_connect_teams SET name = 'Concurrent rename' WHERE id = ${teamA}`;
+                yield* append("team.rename", "team", teamA, {
+                  teamId: teamA,
+                  eventId: id(27),
+                  occurredAt: "2026-01-10T00:00:00.123457Z",
+                });
+                yield* Deferred.succeed(written, undefined);
+                yield* Deferred.await(release);
+              }),
+            )
+            .pipe(Effect.forkScoped);
+          const path = `${teamPath(teamA)}?limit=1`;
+          const first = yield* Effect.gen(function* () {
+            yield* Deferred.await(written);
+            return yield* page(yield* send(path, adminA));
+          }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
+          yield* Fiber.join(writer);
+          const seen = first.events.map(({ id }) => id);
+          let cursor = first.nextCursor;
+          if (cursor === null) return yield* Effect.die("Expected another audit page");
+          expect(
+            (yield* send(
+              `${installationPath}?cursor=${encodeURIComponent(cursor)}`,
+              installationAdmin,
+            )).status,
+          ).toBe(400);
+          for (const [eventId] of baseline.slice(1)) {
+            if (cursor === null) return yield* Effect.die("Expected another audit page");
+            const next: WsConnectAuditPage = yield* page(
+              yield* send(`${path}&cursor=${encodeURIComponent(cursor)}`, adminA),
+            );
+            expect(next.events.map(({ id }) => id)).toEqual([eventId]);
+            seen.push(eventId);
+            cursor = next.nextCursor;
+          }
+          expect(cursor).toBeNull();
+          expect(seen).toEqual(baseline.map(([eventId]) => eventId));
+          const refreshed = yield* page(yield* send(path, adminA));
+          expect(refreshed.events).toEqual([expect.objectContaining({ id: id(27) })]);
+        }).pipe(withDatabase),
+    );
+  }
+});
