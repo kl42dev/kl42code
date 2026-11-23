@@ -174,6 +174,7 @@ import * as RemoteOpenTargets from "./environment/RemoteOpenTargets.ts";
 import * as AuthHttp from "./auth/http.ts";
 import * as ReplayMarkers from "./auth/replayMarkers.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
+import * as GatewayCredentials from "./gateway/GatewayCredentials.ts";
 import * as ModelGatewayExchange from "./gateway/ModelGatewayExchange.ts";
 import * as ModelGatewayPreviewTunnel from "./gateway/ModelGatewayPreviewTunnel.ts";
 import * as CodexManagedTokenBroker from "./provider/CodexManagedTokenBroker.ts";
@@ -844,6 +845,7 @@ const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
   Layer.provideMerge(layerRepositoryIdentityResolver),
   Layer.provideMerge(CodexManagedTokenBroker.layer),
   Layer.provideMerge(ModelGatewayExchange.layer),
+  Layer.provideMerge(GatewayCredentials.layer),
   Layer.provideMerge(layerServerEnvironment),
   Layer.provideMerge(layerAuth),
   Layer.provideMerge(

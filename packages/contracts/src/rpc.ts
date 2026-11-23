@@ -9,6 +9,7 @@ import {
   ActivePromptWriteSkillInput,
   ActivePromptWriteSkillResult,
 } from "./activePrompts.ts";
+import { GatewayConfigurationError, GatewayMutation } from "./modelGateway.ts";
 import { LibraryPortableRevision } from "./libraryPortable.ts";
 import * as LibraryRpc from "./libraryRpc.ts";
 import * as LibrarySource from "./librarySource.ts";
@@ -656,6 +657,7 @@ export const WS_METHODS = {
   peerLinksPairLink: "peerLinks.pairLink",
   serverGetSettings: "server.getSettings",
   serverUpdateSettings: "server.updateSettings",
+  serverConfigureModelGateway: "server.configureModelGateway",
   serverDiscoverSourceControl: "server.discoverSourceControl",
   serverCheckSecretSource: "server.checkSecretSource",
   serverSearchAcpRegistry: "server.searchAcpRegistry",
@@ -1087,6 +1089,11 @@ const WsServerUpdateSettingsRpc = Rpc.make(WS_METHODS.serverUpdateSettings, {
   }),
   success: ServerSettings,
   error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
+});
+
+const WsServerConfigureModelGatewayRpc = Rpc.make(WS_METHODS.serverConfigureModelGateway, {
+  payload: GatewayMutation,
+  error: Schema.Union([GatewayConfigurationError, EnvironmentAuthorizationError]),
 });
 
 const WsServerDiscoverSourceControlRpc = Rpc.make(WS_METHODS.serverDiscoverSourceControl, {
@@ -2671,6 +2678,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerGetSettingsRpc,
   WsServerReclaimDatabaseSpaceRpc,
   WsServerUpdateSettingsRpc,
+  WsServerConfigureModelGatewayRpc,
   WsPeerLinksListRpc,
   WsPeerLinksExportTransferRpc,
   WsPeerLinksNamesRpc,

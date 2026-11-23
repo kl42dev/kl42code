@@ -1,5 +1,6 @@
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import type * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
@@ -8,6 +9,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import { findGatewayRouteById, type GatewayVendor } from "./catalog.ts";
 import type { GatewayFailure, GatewayUpstream } from "./exchange.ts";
 import { executeMessagesExchange, formatMessagesError } from "./messages.ts";
+import * as GatewayCredentials from "./GatewayCredentials.ts";
 import * as ModelGateway from "./ModelGateway.ts";
 import { encodeResponsesError, openResponses } from "./responses.ts";
 import { callUpstreamChatCompletions } from "./upstreamChatCompletions.ts";
@@ -95,4 +97,8 @@ export const layerWith = (resolveKey: ResolveKey) =>
     },
   });
 
-export const layer = layerWith(() => Effect.undefined);
+export const layer = Layer.unwrap(
+  Effect.map(GatewayCredentials.GatewayCredentials, ({ readForRequest }) =>
+    layerWith(readForRequest),
+  ),
+);

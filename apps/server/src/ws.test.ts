@@ -1,3 +1,5 @@
+import * as GatewayCredentials from "./gateway/GatewayCredentials.ts";
+import * as ModelGateway from "./gateway/ModelGateway.ts";
 import * as LibraryTransfer from "./library/LibraryTransfer.ts";
 import * as LibraryManagement from "./library/LibraryManagement.ts";
 import * as LibrarySources from "./library/LibrarySources.ts";
@@ -840,6 +842,8 @@ it.effect("shell snapshots omit idle children and older settled threads only on 
 
 // Build the production RPC layer; unrelated capabilities fail if this test calls them.
 const layerUnusedConfigRpcServices = Layer.mergeAll(
+  Layer.mock(GatewayCredentials.GatewayCredentials)({}),
+  ModelGateway.layer,
   Layer.mock(DocumentText.DocumentText)({}),
   Layer.mock(ServerSecretStore.ServerSecretStore)({}),
   Layer.mock(SecretCheck.SecretCheck)({}),
