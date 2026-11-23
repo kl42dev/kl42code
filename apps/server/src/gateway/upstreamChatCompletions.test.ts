@@ -1,0 +1,573 @@
+import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
+import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run loopback HTTP/TLS stubs to verify fixed-origin upstream behavior.
+import * as NodeHttp from "node:http";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run a loopback HTTPS stub with a self-signed certificate to verify TLS refusal.
+import * as NodeHttps from "node:https";
+import * as NodeStreamConsumers from "node:stream/consumers";
+
+import { findGatewayRoute, GatewayUpstreamDestination } from "./catalog.ts";
+import type { GatewayEvent, GatewayFailure, GatewayRequest } from "./exchange.ts";
+import chatFixture from "./fixtures/chat-completions.json" with { type: "json" };
+import {
+  DEFAULT_GATEWAY_UPSTREAM_LIMITS,
+  GatewayUpstreamLimitsRef,
+  decodeJsonValue,
+} from "./upstreamHttp.ts";
+import {
+  callUpstreamChatCompletions,
+  encodeUpstreamChatCompletionsBody,
+} from "./upstreamChatCompletions.ts";
+
+const FIXTURE_KEY = Redacted.make("fixture-only-chat-key");
+
+// Non-secret self-signed 127.0.0.1 test certificate; rejected by bundled root CAs.
+const SELF_SIGNED_TEST_KEY = `-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg3EwCztQysKTvzdcR
+g0LWq+axzUd4tHi9PyMdqh7PlGShRANCAARfQpoLgv/tOsHWCLriDza7Ruaey2b7
+mR/nS6mLu6W7+agkEqDm0mE3F/ngpPjL4Jj0IGadeMcKNKFRSBgiLdfn
+-----END PRIVATE KEY-----
+`;
+const SELF_SIGNED_TEST_CERT = `-----BEGIN CERTIFICATE-----
+MIIBsDCCAVagAwIBAgIUWbn2Wt5kTxii1UU57NJMt/wTaUgwCgYIKoZIzj0EAwIw
+JDEiMCAGA1UEAwwZdDNjb2RlIG91dGJvdW5kIGh0dHAgdGVzdDAgFw0yNjEwMTEy
+MjQyMzZaGA8yMTI2MDkxNzIyNDIzNlowJDEiMCAGA1UEAwwZdDNjb2RlIG91dGJv
+dW5kIGh0dHAgdGVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABF9CmguC/+06
+wdYIuuIPNrtG5p7LZvuZH+dLqYu7pbv5qCQSoObSYTcX+eCk+MvgmPQgZp14xwo0
+oVFIGCIt1+ejZDBiMB0GA1UdDgQWBBSsekAc30Q/zdIE/tvVDQKJL5oiCDAfBgNV
+HSMEGDAWgBSsekAc30Q/zdIE/tvVDQKJL5oiCDAPBgNVHRMBAf8EBTADAQH/MA8G
+A1UdEQQIMAaHBH8AAAEwCgYIKoZIzj0EAwIDSAAwRQIgebUrkyP56242EJB7nCV7
+A+Ke/q0rNPya3fjQa9O5B+kCIQC1SfmdNaFcNJ4JINlus4FfrRnfKiADS2MIJR9f
+99BN0A==
+-----END CERTIFICATE-----
+`;
+
+const flashRoute = Result.getOrThrow(findGatewayRoute("glm", "glm-5.3-flash"));
+if (flashRoute.wire !== "chat-completions") throw new Error("Expected Chat Completions route");
+const glmMessagesRoute = Result.getOrThrow(findGatewayRoute("glm", "glm-5.3"));
+
+const fixtureTool = {
+  name: "fixture_echo",
+  description: "Return a fixture value.",
+  inputSchema: {
+    type: "object",
+    properties: { value: { type: "string" } },
+    required: ["value"],
+    additionalProperties: false,
+  },
+} as const;
+
+const firstRoundRequest: GatewayRequest = {
+  input: [{ role: "user", content: [{ type: "text", text: "Request a fixture value." }] }],
+  tools: [fixtureTool],
+  maxOutputTokens: 128,
+};
+
+const secondRoundRequest: GatewayRequest = {
+  input: [
+    { role: "user", content: [{ type: "text", text: "Request a fixture value." }] },
+    {
+      role: "assistant",
+      content: [
+        {
+          type: "tool-call",
+          callId: "call_fixture",
+          name: "fixture_echo",
+          argumentsJson: '{"value":"seed"}',
+        },
+      ],
+    },
+    {
+      role: "user",
+      content: [{ type: "tool-result", callId: "call_fixture", text: "fixture-result-42" }],
+    },
+  ],
+  tools: [fixtureTool],
+  maxOutputTokens: 128,
+};
+
+const startHttpStub = Effect.fn("UpstreamChatTest.startHttpStub")(function* (
+  handler: NodeHttp.RequestListener,
+) {
+  const server = yield* Effect.acquireDisposable(
+    Effect.promise(
+      () =>
+        new Promise<NodeHttp.Server>((resolve, reject) => {
+          const s = NodeHttp.createServer(handler);
+          s.once("error", reject);
+          s.listen(0, "127.0.0.1", () => {
+            s.off("error", reject);
+            resolve(s);
+          });
+        }),
+    ),
+  );
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Stub port unavailable");
+  return `http://127.0.0.1:${address.port}`;
+});
+
+const startHttpsStub = Effect.fn("UpstreamChatTest.startHttpsStub")(function* (
+  handler: NodeHttp.RequestListener,
+) {
+  const server = yield* Effect.acquireDisposable(
+    Effect.promise(
+      () =>
+        new Promise<NodeHttps.Server>((resolve, reject) => {
+          const s = NodeHttps.createServer(
+            { key: SELF_SIGNED_TEST_KEY, cert: SELF_SIGNED_TEST_CERT },
+            handler,
+          );
+          s.once("error", reject);
+          s.listen(0, "127.0.0.1", () => {
+            s.off("error", reject);
+            resolve(s);
+          });
+        }),
+    ),
+  );
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Stub port unavailable");
+  return `https://127.0.0.1:${address.port}`;
+});
+
+function writeDataOnlySse(
+  response: NodeHttp.ServerResponse,
+  payloads: readonly (Readonly<Record<string, unknown>> | string)[],
+): void {
+  response.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+  for (const payload of payloads) {
+    const data = typeof payload === "string" ? payload : JSON.stringify(payload);
+    response.write(`data: ${data}\n\n`);
+  }
+  response.end();
+}
+
+describe("upstreamChatCompletions", () => {
+  it.effect(
+    "rejects non-chat routes, missing credentials, and unsupported continuation input",
+    () =>
+      Effect.gen(function* () {
+        const wrongWire = yield* callUpstreamChatCompletions(
+          glmMessagesRoute,
+          FIXTURE_KEY,
+          firstRoundRequest,
+        ).pipe(Effect.flip);
+        expect(wrongWire).toEqual({ code: "route-unavailable" });
+
+        const emptyKey = yield* callUpstreamChatCompletions(
+          flashRoute,
+          Redacted.make(""),
+          firstRoundRequest,
+        ).pipe(Effect.flip);
+        expect(emptyKey).toEqual({ code: "missing-credential" });
+
+        const withErrorToolResult = encodeUpstreamChatCompletionsBody(flashRoute, {
+          input: [
+            { role: "user", content: [{ type: "text", text: "run tool" }] },
+            {
+              role: "assistant",
+              content: [
+                { type: "tool-call", callId: "call_1", name: "fixture_echo", argumentsJson: "{}" },
+              ],
+            },
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "follow up" },
+                { type: "tool-result", callId: "call_1", text: "denied", isError: true },
+              ],
+            },
+          ],
+          tools: [fixtureTool],
+        });
+        expect(Result.isSuccess(withErrorToolResult)).toBe(true);
+        if (Result.isSuccess(withErrorToolResult)) {
+          // Tool message immediately follows assistant tool_calls, before sibling user text.
+          expect(withErrorToolResult.success.messages.slice(-2)).toEqual([
+            { role: "tool", tool_call_id: "call_1", content: "Error: denied" },
+            { role: "user", content: "follow up" },
+          ]);
+        }
+
+        const withContinuation = encodeUpstreamChatCompletionsBody(flashRoute, {
+          input: [
+            { role: "user", content: [{ type: "text", text: "hi" }] },
+            {
+              role: "assistant",
+              content: [{ type: "continuation", bytes: Redacted.make(new Uint8Array([9])) }],
+            },
+          ],
+          tools: [],
+        });
+        expect(Result.isFailure(withContinuation) && withContinuation.failure).toEqual({
+          code: "unsupported-input",
+        });
+      }).pipe(Effect.scoped),
+  );
+
+  it.live("streams the fixture tool and text exchanges with late usage after the stop chunk", () =>
+    Effect.gen(function* () {
+      const receivedBodies: unknown[] = [];
+      const receivedHeaders: NodeHttp.IncomingHttpHeaders[] = [];
+      const receivedPaths: string[] = [];
+
+      const origin = yield* startHttpStub(async (req, res) => {
+        const exchange = chatFixture.exchanges[receivedBodies.length];
+        if (!exchange) {
+          res.writeHead(500).end();
+          return;
+        }
+        receivedPaths.push(req.url ?? "");
+        receivedHeaders.push(req.headers);
+        receivedBodies.push(decodeJsonValue(await NodeStreamConsumers.text(req)));
+        writeDataOnlySse(res, exchange.events);
+      });
+
+      const runRound = (request: GatewayRequest) =>
+        Effect.scoped(
+          callUpstreamChatCompletions(flashRoute, FIXTURE_KEY, request).pipe(
+            Effect.flatMap(Stream.runCollect),
+          ),
+        ).pipe(
+          Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
+        );
+
+      const round1 = yield* runRound(firstRoundRequest);
+      const round2 = yield* runRound(secondRoundRequest);
+
+      expect(receivedPaths).toEqual([
+        "/api/coding/paas/v4/chat/completions",
+        "/api/coding/paas/v4/chat/completions",
+      ]);
+      expect(receivedHeaders[0]?.authorization).toBe(`Bearer ${Redacted.value(FIXTURE_KEY)}`);
+      expect(receivedHeaders[0]?.["anthropic-version"]).toBeUndefined();
+      expect(receivedBodies).toEqual(chatFixture.exchanges.map((e) => e.body));
+
+      expect(round1).toEqual([
+        { type: "tool-call-start", index: 0, callId: "call_fixture", name: "fixture_echo" },
+        { type: "tool-arguments-delta", index: 0, partialJson: '{"value":' },
+        { type: "tool-arguments-delta", index: 0, partialJson: '"seed"}' },
+        { type: "block-end", index: 0 },
+        {
+          type: "completed",
+          stopReason: "tool-calls",
+          usage: {
+            inputTokens: 13,
+            outputTokens: 5,
+            cachedInputTokens: 2,
+            reasoningTokens: 1,
+          },
+        },
+      ] satisfies readonly GatewayEvent[]);
+
+      expect(round2).toEqual([
+        { type: "text-start", index: 0 },
+        { type: "text-delta", index: 0, text: "Fixture result is 42." },
+        { type: "block-end", index: 0 },
+        {
+          type: "completed",
+          stopReason: "end-turn",
+          usage: {
+            inputTokens: 17,
+            outputTokens: 4,
+            cachedInputTokens: 2,
+            reasoningTokens: 1,
+          },
+        },
+      ] satisfies readonly GatewayEvent[]);
+    }),
+  );
+
+  it.live(
+    "handles uncached usage without inventing zero fields and ignores unknown vendor fields",
+    () =>
+      Effect.gen(function* () {
+        const origin = yield* startHttpStub((_req, res) => {
+          writeDataOnlySse(res, [
+            {
+              id: "chatcmpl-extra",
+              object: "chat.completion.chunk",
+              system_fingerprint: "fp_123",
+              service_tier: "default",
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    role: "assistant",
+                    reasoning_content: "internal vendor reasoning",
+                    content: "Plain reply.",
+                    extra_delta_field: true,
+                  },
+                  finish_reason: null,
+                },
+              ],
+            },
+            {
+              id: "chatcmpl-extra",
+              object: "chat.completion.chunk",
+              choices: [{ index: 0, delta: {}, finish_reason: "length" }],
+            },
+            {
+              id: "chatcmpl-extra",
+              object: "chat.completion.chunk",
+              choices: [],
+              usage: { prompt_tokens: 11, completion_tokens: 3, total_tokens: 14 },
+            },
+            "[DONE]",
+          ]);
+        });
+
+        const events = yield* Effect.scoped(
+          callUpstreamChatCompletions(flashRoute, FIXTURE_KEY, firstRoundRequest).pipe(
+            Effect.flatMap(Stream.runCollect),
+          ),
+        ).pipe(
+          Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
+        );
+
+        expect(events).toEqual([
+          { type: "text-start", index: 0 },
+          { type: "text-delta", index: 0, text: "Plain reply." },
+          { type: "block-end", index: 0 },
+          {
+            type: "completed",
+            stopReason: "max-output-tokens",
+            usage: { inputTokens: 11, outputTokens: 3 },
+          },
+        ]);
+        const completed = events.at(-1);
+        expect(completed?.type === "completed" && completed.usage).not.toHaveProperty(
+          "cachedInputTokens",
+        );
+        expect(completed?.type === "completed" && completed.usage).not.toHaveProperty(
+          "reasoningTokens",
+        );
+      }),
+  );
+
+  it.live.each([
+    {
+      name: "401 authentication",
+      status: 401,
+      headers: { "content-type": "application/json" },
+      body: "secret-chat-401-body",
+      expected: { code: "authentication" } satisfies GatewayFailure,
+    },
+    {
+      name: "403 entitlement",
+      status: 403,
+      headers: { "content-type": "application/json" },
+      body: "secret-chat-403-body",
+      expected: { code: "entitlement" } satisfies GatewayFailure,
+    },
+    {
+      name: "429 rate-limited with Retry-After",
+      status: 429,
+      headers: { "content-type": "application/json", "retry-after": "15" },
+      body: "secret-chat-429-body",
+      expected: { code: "rate-limited", retryAfterSeconds: 15 } satisfies GatewayFailure,
+    },
+    {
+      name: "502 upstream-unavailable",
+      status: 502,
+      headers: { "content-type": "text/plain" },
+      body: "secret-chat-502-body",
+      expected: { code: "upstream-unavailable" } satisfies GatewayFailure,
+    },
+    {
+      name: "307 redirect refused",
+      status: 307,
+      headers: { location: "http://127.0.0.1:1/redirected" },
+      body: "redirect-secret",
+      expected: { code: "upstream-unavailable" } satisfies GatewayFailure,
+    },
+  ])(
+    "maps synthetic HTTP $name without reflecting upstream body or key",
+    ({ status, headers, body, expected }) =>
+      Effect.gen(function* () {
+        let requests = 0;
+        const origin = yield* startHttpStub((_req, res) => {
+          requests += 1;
+          res.writeHead(status, headers).end(body);
+        });
+
+        const failure = yield* Effect.scoped(
+          callUpstreamChatCompletions(flashRoute, FIXTURE_KEY, firstRoundRequest),
+        ).pipe(
+          Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
+          Effect.flip,
+        );
+
+        expect(requests).toBe(1);
+        expect(failure).toEqual(expected);
+        const serialized = JSON.stringify(failure);
+        expect(serialized).not.toContain(body);
+        expect(serialized).not.toContain(Redacted.value(FIXTURE_KEY));
+      }),
+  );
+
+  it.live("refuses an untrusted TLS certificate", () =>
+    Effect.gen(function* () {
+      let reached = false;
+      const origin = yield* startHttpsStub((_req, res) => {
+        reached = true;
+        res.writeHead(200).end();
+      });
+
+      const failure = yield* Effect.scoped(
+        callUpstreamChatCompletions(flashRoute, FIXTURE_KEY, firstRoundRequest),
+      ).pipe(
+        Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
+        Effect.flip,
+      );
+
+      expect(reached).toBe(false);
+      expect(failure).toEqual({ code: "upstream-unavailable" });
+    }),
+  );
+
+  it.live(
+    "emits sanitized failures on malformed JSON, truncated stream, and unsupported finish reason",
+    () =>
+      Effect.gen(function* () {
+        let scenario = 0;
+        const origin = yield* startHttpStub((_req, res) => {
+          scenario += 1;
+          if (scenario === 1) {
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.write("data: {broken\n\n");
+            res.end();
+          } else if (scenario === 2) {
+            // Truncated before [DONE]
+            writeDataOnlySse(res, chatFixture.exchanges[0]!.events.slice(0, 3));
+          } else {
+            writeDataOnlySse(res, [
+              {
+                id: "c1",
+                object: "chat.completion.chunk",
+                choices: [{ index: 0, delta: {}, finish_reason: "content_filter" }],
+              },
+              "[DONE]",
+            ]);
+          }
+        });
+
+        const run = () =>
+          Effect.scoped(
+            callUpstreamChatCompletions(flashRoute, FIXTURE_KEY, firstRoundRequest).pipe(
+              Effect.flatMap(Stream.runCollect),
+            ),
+          ).pipe(
+            Effect.provideService(
+              GatewayUpstreamDestination,
+              (route) => new URL(route.path, origin),
+            ),
+          );
+
+        expect(yield* run()).toEqual([
+          { type: "failed", failure: { code: "invalid-upstream-response" } },
+        ]);
+
+        const truncated = yield* run();
+        expect(truncated.at(-1)).toEqual({
+          type: "failed",
+          failure: { code: "invalid-upstream-response" },
+        });
+        expect(truncated.some((e) => e.type === "completed")).toBe(false);
+
+        expect(yield* run()).toEqual([
+          { type: "failed", failure: { code: "invalid-upstream-response" } },
+        ]);
+      }),
+  );
+
+  it.live("enforces output byte limits and cancels slow streams cleanly", () =>
+    Effect.gen(function* () {
+      const firstChunkSent = yield* Deferred.make<void>();
+      const serverObservedClose = yield* Deferred.make<void>();
+      let mode: "over-output" | "slow" = "over-output";
+
+      const origin = yield* startHttpStub((req, res) => {
+        if (mode === "over-output") {
+          writeDataOnlySse(res, [
+            {
+              id: "c_big",
+              object: "chat.completion.chunk",
+              choices: [{ index: 0, delta: { content: "y".repeat(512) }, finish_reason: null }],
+            },
+            "[DONE]",
+          ]);
+          return;
+        }
+        req.on("close", () => {
+          Deferred.doneUnsafe(serverObservedClose, Exit.void);
+        });
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(
+          `data: ${JSON.stringify({ id: "c_slow", object: "chat.completion.chunk", choices: [{ index: 0, delta: { content: "slow-chat" }, finish_reason: null }] })}\n\n`,
+        );
+        Deferred.doneUnsafe(firstChunkSent, Exit.void);
+      });
+
+      const overLimit = yield* Effect.scoped(
+        callUpstreamChatCompletions(flashRoute, FIXTURE_KEY, firstRoundRequest).pipe(
+          Effect.flatMap(Stream.runCollect),
+        ),
+      ).pipe(
+        Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
+        Effect.provideService(GatewayUpstreamLimitsRef, {
+          ...DEFAULT_GATEWAY_UPSTREAM_LIMITS,
+          maxOutputBytes: 128,
+        }),
+      );
+      expect(overLimit).toEqual([
+        { type: "failed", failure: { code: "invalid-upstream-response" } },
+      ]);
+
+      mode = "slow";
+      const scope = yield* Scope.make();
+      const gotDelta = yield* Deferred.make<GatewayEvent>();
+      const consumer = yield* Effect.forkDetach(
+        Effect.gen(function* () {
+          const stream = yield* callUpstreamChatCompletions(
+            flashRoute,
+            FIXTURE_KEY,
+            firstRoundRequest,
+          ).pipe(
+            Scope.provide(scope),
+            Effect.provideService(
+              GatewayUpstreamDestination,
+              (route) => new URL(route.path, origin),
+            ),
+          );
+          yield* stream.pipe(
+            Stream.runForEach((event) =>
+              event.type === "text-delta"
+                ? Deferred.succeed(gotDelta, event).pipe(Effect.andThen(Effect.never))
+                : Effect.void,
+            ),
+          );
+        }),
+      );
+
+      yield* Deferred.await(firstChunkSent);
+      expect(yield* Deferred.await(gotDelta)).toEqual({
+        type: "text-delta",
+        index: 0,
+        text: "slow-chat",
+      });
+
+      yield* Fiber.interrupt(consumer);
+      yield* Scope.close(scope, Exit.void);
+      yield* Deferred.await(serverObservedClose);
+    }),
+  );
+});

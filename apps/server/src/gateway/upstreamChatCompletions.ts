@@ -1,0 +1,502 @@
+import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
+import type * as Schema from "effect/Schema";
+import type * as Sse from "effect/encoding/Sse";
+
+import type { GatewayRoute } from "./catalog.ts";
+import type {
+  GatewayEvent,
+  GatewayFailure,
+  GatewayRequest,
+  GatewayUpstream,
+  GatewayUsage,
+} from "./exchange.ts";
+import {
+  decodeJsonValue,
+  isNonNegativeInteger,
+  isPlainObject,
+  openUpstreamSseStream,
+  type SseEventDecoder,
+} from "./upstreamHttp.ts";
+
+interface ChatCompletionsToolCallWire {
+  readonly id: string;
+  readonly type: "function";
+  readonly function: {
+    readonly name: string;
+    readonly arguments: string;
+  };
+}
+
+type ChatCompletionsMessageWire =
+  | { readonly role: "system"; readonly content: string }
+  | { readonly role: "user"; readonly content: string }
+  | {
+      readonly role: "assistant";
+      readonly content: string | null;
+      readonly tool_calls?: readonly ChatCompletionsToolCallWire[];
+    }
+  | { readonly role: "tool"; readonly tool_call_id: string; readonly content: string };
+
+interface ChatCompletionsToolWire {
+  readonly type: "function";
+  readonly function: {
+    readonly name: string;
+    readonly description?: string;
+    readonly parameters: Schema.JsonObject;
+    readonly strict?: boolean;
+  };
+}
+
+type ChatCompletionsToolChoiceWire =
+  | "auto"
+  | "none"
+  | "required"
+  | { readonly type: "function"; readonly function: { readonly name: string } };
+
+interface UpstreamChatCompletionsRequestBody {
+  readonly model: string;
+  readonly stream: true;
+  readonly stream_options: { readonly include_usage: true };
+  readonly max_tokens?: number;
+  readonly messages: readonly ChatCompletionsMessageWire[];
+  readonly tools?: readonly ChatCompletionsToolWire[];
+  readonly tool_choice?: ChatCompletionsToolChoiceWire;
+  readonly parallel_tool_calls?: boolean;
+  readonly stop?: readonly string[];
+}
+
+export function encodeUpstreamChatCompletionsBody(
+  route: Extract<GatewayRoute, { readonly wire: "chat-completions" }>,
+  request: GatewayRequest,
+): Result.Result<UpstreamChatCompletionsRequestBody, GatewayFailure> {
+  if (request.maxOutputTokens !== undefined) {
+    if (!Number.isInteger(request.maxOutputTokens) || request.maxOutputTokens <= 0) {
+      return Result.fail({ code: "invalid-input" });
+    }
+    if (request.maxOutputTokens > route.maxOutputTokens) {
+      return Result.fail({ code: "unsupported-input" });
+    }
+  }
+
+  const messages: ChatCompletionsMessageWire[] = [];
+
+  for (const message of request.input) {
+    if (message.role === "system" || message.role === "developer") {
+      const content = message.content.map((part) => part.text).join("\n\n");
+      if (content.length > 0) {
+        messages.push({ role: "system", content });
+      }
+      continue;
+    }
+
+    if (message.role === "user") {
+      // Emit tool results before sibling user text so role:"tool" always directly follows assistant tool_calls.
+      const textParts: string[] = [];
+      for (const part of message.content) {
+        if (part.type === "tool-result") {
+          const content =
+            part.isError === true
+              ? part.text.length > 0
+                ? `Error: ${part.text}`
+                : "Error"
+              : part.text;
+          messages.push({ role: "tool", tool_call_id: part.callId, content });
+        } else {
+          textParts.push(part.text);
+        }
+      }
+      if (textParts.length > 0) {
+        messages.push({ role: "user", content: textParts.join("\n") });
+      }
+      continue;
+    }
+
+    const textParts: string[] = [];
+    const toolCalls: ChatCompletionsToolCallWire[] = [];
+    for (const part of message.content) {
+      if (part.type === "text") {
+        textParts.push(part.text);
+      } else if (part.type === "tool-call") {
+        let parsedArgs: unknown;
+        try {
+          parsedArgs = decodeJsonValue(part.argumentsJson);
+        } catch {
+          return Result.fail({ code: "invalid-input" });
+        }
+        if (!isPlainObject(parsedArgs)) {
+          return Result.fail({ code: "invalid-input" });
+        }
+        toolCalls.push({
+          id: part.callId,
+          type: "function",
+          function: {
+            name: part.name,
+            arguments: part.argumentsJson,
+          },
+        });
+      } else {
+        return Result.fail({ code: "unsupported-input" });
+      }
+    }
+
+    if (toolCalls.length > 0) {
+      messages.push({
+        role: "assistant",
+        content: textParts.length > 0 ? textParts.join("") : null,
+        tool_calls: toolCalls,
+      });
+    } else if (textParts.length > 0) {
+      messages.push({ role: "assistant", content: textParts.join("") });
+    }
+  }
+
+  if (messages.length === 0) {
+    return Result.fail({ code: "invalid-input" });
+  }
+
+  const tools: ChatCompletionsToolWire[] | undefined =
+    request.tools.length > 0
+      ? request.tools.map((tool) => ({
+          type: "function",
+          function: {
+            name: tool.name,
+            ...(tool.description !== undefined ? { description: tool.description } : {}),
+            parameters: tool.inputSchema,
+            ...(tool.strict !== undefined ? { strict: tool.strict } : {}),
+          },
+        }))
+      : undefined;
+
+  let toolChoice: ChatCompletionsToolChoiceWire | undefined;
+  if (request.toolChoice !== undefined) {
+    if (
+      request.toolChoice === "auto" ||
+      request.toolChoice === "none" ||
+      request.toolChoice === "required"
+    ) {
+      toolChoice = request.toolChoice;
+    } else {
+      toolChoice = { type: "function", function: { name: request.toolChoice.name } };
+    }
+  }
+
+  return Result.succeed({
+    model: route.upstreamModel,
+    stream: true,
+    stream_options: { include_usage: true },
+    ...(request.maxOutputTokens !== undefined ? { max_tokens: request.maxOutputTokens } : {}),
+    messages,
+    ...(tools !== undefined ? { tools } : {}),
+    ...(toolChoice !== undefined ? { tool_choice: toolChoice } : {}),
+    ...(request.parallelToolCalls !== undefined && tools !== undefined
+      ? { parallel_tool_calls: request.parallelToolCalls }
+      : {}),
+    ...(request.stopSequences !== undefined && request.stopSequences.length > 0
+      ? { stop: request.stopSequences }
+      : {}),
+  });
+}
+
+function classifyChatStreamError(payload: Readonly<Record<string, unknown>>): GatewayFailure {
+  const errorObj = isPlainObject(payload.error) ? payload.error : undefined;
+  const errorType = typeof errorObj?.type === "string" ? errorObj.type : undefined;
+  const errorCode = typeof errorObj?.code === "string" ? errorObj.code : undefined;
+  if (errorType === "authentication_error" || errorCode === "invalid_api_key") {
+    return { code: "authentication" };
+  }
+  if (
+    errorType === "permission_error" ||
+    errorCode === "model_not_found" ||
+    errorCode === "insufficient_quota"
+  ) {
+    return { code: "entitlement" };
+  }
+  if (errorType === "rate_limit_error" || errorCode === "rate_limit_exceeded") {
+    return { code: "rate-limited" };
+  }
+  return { code: "upstream-unavailable" };
+}
+
+function parseChatUsage(
+  rawUsage: unknown,
+): Result.Result<GatewayUsage | undefined, GatewayFailure> {
+  if (rawUsage === undefined || rawUsage === null) return Result.succeed(undefined);
+  if (!isPlainObject(rawUsage)) return Result.fail({ code: "invalid-upstream-response" });
+
+  const readOptionalInt = (
+    obj: Readonly<Record<string, unknown>>,
+    key: string,
+  ): Result.Result<number | undefined, GatewayFailure> => {
+    const value = obj[key];
+    if (value === undefined || value === null) return Result.succeed(undefined);
+    return isNonNegativeInteger(value)
+      ? Result.succeed(value)
+      : Result.fail({ code: "invalid-upstream-response" });
+  };
+
+  const inputTokens = readOptionalInt(rawUsage, "prompt_tokens");
+  const outputTokens = readOptionalInt(rawUsage, "completion_tokens");
+  if (Result.isFailure(inputTokens) || Result.isFailure(outputTokens)) {
+    return Result.fail({ code: "invalid-upstream-response" });
+  }
+
+  let cachedInputTokens: number | undefined;
+  if (rawUsage.prompt_tokens_details !== undefined && rawUsage.prompt_tokens_details !== null) {
+    if (!isPlainObject(rawUsage.prompt_tokens_details)) {
+      return Result.fail({ code: "invalid-upstream-response" });
+    }
+    const parsedCached = readOptionalInt(rawUsage.prompt_tokens_details, "cached_tokens");
+    if (Result.isFailure(parsedCached)) return Result.fail(parsedCached.failure);
+    cachedInputTokens = parsedCached.success;
+  }
+
+  let reasoningTokens: number | undefined;
+  if (
+    rawUsage.completion_tokens_details !== undefined &&
+    rawUsage.completion_tokens_details !== null
+  ) {
+    if (!isPlainObject(rawUsage.completion_tokens_details)) {
+      return Result.fail({ code: "invalid-upstream-response" });
+    }
+    const parsedReasoning = readOptionalInt(rawUsage.completion_tokens_details, "reasoning_tokens");
+    if (Result.isFailure(parsedReasoning)) return Result.fail(parsedReasoning.failure);
+    reasoningTokens = parsedReasoning.success;
+  }
+
+  const usage: {
+    inputTokens?: number;
+    outputTokens?: number;
+    cachedInputTokens?: number;
+    reasoningTokens?: number;
+  } = {};
+  if (inputTokens.success !== undefined) usage.inputTokens = inputTokens.success;
+  if (outputTokens.success !== undefined) usage.outputTokens = outputTokens.success;
+  if (cachedInputTokens !== undefined) usage.cachedInputTokens = cachedInputTokens;
+  if (reasoningTokens !== undefined) usage.reasoningTokens = reasoningTokens;
+
+  return Result.succeed(Object.keys(usage).length > 0 ? usage : undefined);
+}
+
+interface OpenChatToolCall {
+  readonly blockIndex: number;
+  readonly callId: string;
+  readonly name: string;
+}
+
+function createUpstreamChatCompletionsDecoder(): SseEventDecoder {
+  let terminated = false;
+  let nextBlockIndex = 0;
+  let openTextBlockIndex: number | undefined;
+  const openToolCalls = new Map<number, OpenChatToolCall>();
+  let stopReason: "end-turn" | "tool-calls" | "max-output-tokens" | undefined;
+  let observedUsage: GatewayUsage | undefined;
+
+  const fail = (failure: GatewayFailure) => {
+    terminated = true;
+    return { events: [{ type: "failed", failure }] as const, done: true };
+  };
+
+  const closeOpenBlocks = (out: GatewayEvent[]) => {
+    const indicesToClose: number[] = [];
+    if (openTextBlockIndex !== undefined) {
+      indicesToClose.push(openTextBlockIndex);
+      openTextBlockIndex = undefined;
+    }
+    for (const openCall of openToolCalls.values()) {
+      indicesToClose.push(openCall.blockIndex);
+    }
+    openToolCalls.clear();
+    indicesToClose.sort((a, b) => a - b);
+    for (const index of indicesToClose) {
+      out.push({ type: "block-end", index });
+    }
+  };
+
+  return {
+    onEvent(sseEvent: Sse.Event) {
+      if (terminated) return { events: [], done: true };
+
+      const trimmedData = sseEvent.data.trim();
+      if (trimmedData === "[DONE]") {
+        if (stopReason === undefined) {
+          return fail({ code: "invalid-upstream-response" });
+        }
+        const events: GatewayEvent[] = [];
+        closeOpenBlocks(events);
+        terminated = true;
+        events.push({
+          type: "completed",
+          stopReason,
+          ...(observedUsage !== undefined ? { usage: observedUsage } : {}),
+        });
+        return { events, done: true };
+      }
+
+      let parsed: unknown;
+      try {
+        parsed = decodeJsonValue(sseEvent.data);
+      } catch {
+        return fail({ code: "invalid-upstream-response" });
+      }
+      if (!isPlainObject(parsed)) {
+        return fail({ code: "invalid-upstream-response" });
+      }
+      if (parsed.error !== undefined) {
+        return fail(classifyChatStreamError(parsed));
+      }
+
+      if (parsed.usage !== undefined && parsed.usage !== null) {
+        const parsedUsage = parseChatUsage(parsed.usage);
+        if (Result.isFailure(parsedUsage)) return fail(parsedUsage.failure);
+        if (parsedUsage.success !== undefined) {
+          observedUsage = { ...observedUsage, ...parsedUsage.success };
+        }
+      }
+
+      if (!Array.isArray(parsed.choices)) {
+        return fail({ code: "invalid-upstream-response" });
+      }
+      if (parsed.choices.length === 0) {
+        return { events: [], done: false };
+      }
+
+      const choice = parsed.choices[0];
+      if (!isPlainObject(choice)) {
+        return fail({ code: "invalid-upstream-response" });
+      }
+
+      const events: GatewayEvent[] = [];
+      const delta = choice.delta;
+      if (delta !== undefined && delta !== null) {
+        if (!isPlainObject(delta)) {
+          return fail({ code: "invalid-upstream-response" });
+        }
+
+        if (delta.content !== undefined && delta.content !== null) {
+          if (typeof delta.content !== "string") {
+            return fail({ code: "invalid-upstream-response" });
+          }
+          if (delta.content.length > 0) {
+            if (openToolCalls.size > 0) {
+              closeOpenBlocks(events);
+            }
+            if (openTextBlockIndex === undefined) {
+              openTextBlockIndex = nextBlockIndex++;
+              events.push({ type: "text-start", index: openTextBlockIndex });
+            }
+            events.push({ type: "text-delta", index: openTextBlockIndex, text: delta.content });
+          }
+        }
+
+        if (delta.tool_calls !== undefined && delta.tool_calls !== null) {
+          if (!Array.isArray(delta.tool_calls)) {
+            return fail({ code: "invalid-upstream-response" });
+          }
+          if (openTextBlockIndex !== undefined) {
+            events.push({ type: "block-end", index: openTextBlockIndex });
+            openTextBlockIndex = undefined;
+          }
+          for (const rawToolCall of delta.tool_calls) {
+            if (!isPlainObject(rawToolCall) || !isNonNegativeInteger(rawToolCall.index)) {
+              return fail({ code: "invalid-upstream-response" });
+            }
+            const fn = rawToolCall.function;
+            if (fn !== undefined && !isPlainObject(fn)) {
+              return fail({ code: "invalid-upstream-response" });
+            }
+            const existing = openToolCalls.get(rawToolCall.index);
+            if (existing === undefined) {
+              const callId = rawToolCall.id;
+              const name = fn?.name;
+              if (
+                typeof callId !== "string" ||
+                callId.length === 0 ||
+                typeof name !== "string" ||
+                name.length === 0
+              ) {
+                return fail({ code: "invalid-upstream-response" });
+              }
+              const blockIndex = nextBlockIndex++;
+              openToolCalls.set(rawToolCall.index, { blockIndex, callId, name });
+              events.push({ type: "tool-call-start", index: blockIndex, callId, name });
+              if (fn?.arguments !== undefined && fn.arguments !== null) {
+                if (typeof fn.arguments !== "string") {
+                  return fail({ code: "invalid-upstream-response" });
+                }
+                if (fn.arguments.length > 0) {
+                  events.push({
+                    type: "tool-arguments-delta",
+                    index: blockIndex,
+                    partialJson: fn.arguments,
+                  });
+                }
+              }
+            } else {
+              if (rawToolCall.id !== undefined && rawToolCall.id !== existing.callId) {
+                return fail({ code: "invalid-upstream-response" });
+              }
+              if (fn?.name !== undefined && fn.name !== existing.name) {
+                return fail({ code: "invalid-upstream-response" });
+              }
+              if (fn?.arguments !== undefined && fn.arguments !== null) {
+                if (typeof fn.arguments !== "string") {
+                  return fail({ code: "invalid-upstream-response" });
+                }
+                if (fn.arguments.length > 0) {
+                  events.push({
+                    type: "tool-arguments-delta",
+                    index: existing.blockIndex,
+                    partialJson: fn.arguments,
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+
+      const finishReason = choice.finish_reason;
+      if (finishReason !== undefined && finishReason !== null) {
+        if (finishReason === "stop") {
+          stopReason = "end-turn";
+        } else if (finishReason === "tool_calls") {
+          stopReason = "tool-calls";
+        } else if (finishReason === "length") {
+          stopReason = "max-output-tokens";
+        } else {
+          return fail({ code: "invalid-upstream-response" });
+        }
+        closeOpenBlocks(events);
+      }
+
+      return { events, done: false };
+    },
+
+    onEof() {
+      if (terminated) return [];
+      terminated = true;
+      return [{ type: "failed", failure: { code: "invalid-upstream-response" } }];
+    },
+  };
+}
+
+export const callUpstreamChatCompletions: GatewayUpstream = Effect.fn(
+  "GatewayUpstreamChatCompletions.call",
+)(function* (route, apiKey, request) {
+  if (route.wire !== "chat-completions") {
+    return yield* Effect.fail<GatewayFailure>({ code: "route-unavailable" });
+  }
+
+  const encodedBody = encodeUpstreamChatCompletionsBody(route, request);
+  if (Result.isFailure(encodedBody)) {
+    return yield* Effect.fail(encodedBody.failure);
+  }
+
+  return yield* openUpstreamSseStream({
+    route,
+    apiKey,
+    body: encodedBody.success,
+    decoder: createUpstreamChatCompletionsDecoder(),
+  });
+});
