@@ -30,6 +30,7 @@ import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
 import { WsConnectAccounts } from "./WsConnectAccounts";
 import { WsConnectActivation } from "./WsConnectActivation";
 import { WsConnectSessions } from "./WsConnectSessions";
+import { WsConnectTeams } from "./WsConnectTeams";
 
 export function WsConnectAccountSettings() {
   if (!isWsConnectAvailable()) return null;
@@ -223,6 +224,14 @@ function AccountPanel({
               key={settings.key}
               settings={settings}
               accountId={capabilities?.teamsV1 ? account.userId : undefined}
+            />
+          ) : null}
+          {capabilities?.teamsV1 && settings ? (
+            <WsConnectTeams
+              key={settings.key}
+              settings={settings}
+              userId={account.userId}
+              installationAdmin={account.role === "admin"}
             />
           ) : null}
           {origin.startsWith("https:") ? <TeamHostMemberPanel /> : null}
