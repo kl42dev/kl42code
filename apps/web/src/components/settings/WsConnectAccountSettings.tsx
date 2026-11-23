@@ -79,8 +79,10 @@ function RelayAddressForm({ settings }: { readonly settings: WsConnectAddressSet
       ),
     );
     setBusy(false);
-    if (result === "saved") setDraft(null);
-    else if (result !== "cancelled") setError(result);
+    if (result === "saved") {
+      setDraft(null);
+      setError(null);
+    } else if (result !== "cancelled") setError(result);
   }
 
   return (

@@ -1,3 +1,5 @@
+import { useAtomValue } from "@effect/atom-react";
+import { wsConnectAccountAtom, wsConnectOriginAtom } from "@t3tools/client-runtime/relay";
 import { Link } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 
@@ -13,6 +15,8 @@ export function LibrarySettings() {
   const gt = useGT();
   const searchableSetting = useSearchableSetting();
   const registry = useHasConnectRegistryPublicConfig();
+  const wsConnectOrigin = useAtomValue(wsConnectOriginAtom);
+  const { account } = useAtomValue(wsConnectAccountAtom);
   return (
     <SettingsPageContainer>
       <SettingsSection {...searchableSetting("library-checkouts")}>
@@ -42,7 +46,11 @@ export function LibrarySettings() {
         {isWsConnectAvailable() ? (
           <SettingsRow
             title={gt("WS Connect")}
-            description={gt("Sign in to use Connect registry and Team Library.")}
+            description={
+              account && wsConnectOrigin
+                ? gt("Signed in to {server}", { server: wsConnectOrigin })
+                : gt("Sign in to use Connect registry and Team Library.")
+            }
             control={
               <Button render={<Link to="/settings/ws-connect" />} size="sm" variant="outline">
                 <T>Open WS Connect</T>
