@@ -18,7 +18,7 @@ import { useEnvironmentShellHasSnapshot } from "../state/shell";
 import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { reportProjectFailure } from "./useProjectGroupUpdate";
-import { useNewThreadHandler } from "./useHandleNewThread";
+import { useStartThread } from "./useHandleNewThread";
 
 /**
  * Opens a folder on this computer as a project in this computer's environment: an
@@ -32,7 +32,7 @@ export function useOpenLocalWorkspace() {
   const updateProject = useOrchestrationCommand(projectEnvironment.update, {
     label: "project unarchive",
   });
-  const openThread = useNewThreadHandler();
+  const startThread = useStartThread();
   const shellHasSnapshot = useEnvironmentShellHasSnapshot(localEnvironment?.environmentId ?? null);
   const ready =
     localEnvironment?.connection.phase === "connected" &&
@@ -94,7 +94,7 @@ export function useOpenLocalWorkspace() {
             input: { projectId: projectRef.projectId, archived: false },
           }).then((result) => reportProjectFailure(m(msg("Failed to unarchive project")), result));
         }
-        return openThread(projectRef);
+        return startThread({ mode: "code", code: { projectRef } });
       },
     });
 

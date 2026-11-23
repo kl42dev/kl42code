@@ -32,10 +32,7 @@ import {
   type ServerRemoveKeybindingInput,
   type ServerUpsertKeybindingInput,
 } from "@t3tools/contracts";
-import {
-  mergeWithDefaultKeybindings,
-  parseKeybindingWhenExpression,
-} from "@t3tools/shared/keybindings";
+import { parseKeybindingWhenExpression } from "@t3tools/shared/keybindings";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -76,6 +73,8 @@ import { Toggle } from "../ui/toggle";
 import { toastManager } from "../ui/toast";
 import {
   buildKeybindingRows,
+  keybindingsForShortcutEnvironments,
+  serverSupportsKeybindingCommand,
   filterKeybindingRows,
   buildKeybindingCommandOptions,
   buildWhenVariableOptions,
@@ -91,6 +90,7 @@ import {
   type KeybindingGroup,
   type KeybindingRow,
   type WhenVariableOption,
+  supportedKeybindingTargets,
   unknownWhenVariables,
   whenAstToExpression,
   whenNodeRemoveLabel,
@@ -1496,12 +1496,22 @@ function useKeybindingCatalog() {
   const deliveryConfig =
     keybindingWriteTargets("composer.delivery", connectedEnvironments)[0]?.serverConfig ?? null;
   const supportsComposerDelivery = deliveryConfig !== null;
-  const merged = mergeWithDefaultKeybindings(
-    keybindingsWithComposerDelivery(environment?.serverConfig ?? null, deliveryConfig),
+  const representative = environment?.serverConfig ?? null;
+  const merged = keybindingsForShortcutEnvironments(
+    {
+      ...representative,
+      keybindings: keybindingsWithComposerDelivery(representative, deliveryConfig),
+    },
+    connectedEnvironments.map((entry) => entry.serverConfig),
   ).filter((binding) => binding.command !== "composer.delivery" || supportsComposerDelivery);
   const m = useMessages();
   return {
-    commandOptions: buildKeybindingCommandOptions(merged, m, supportsComposerDelivery),
+    commandOptions: buildKeybindingCommandOptions(
+      merged,
+      m,
+      supportsComposerDelivery,
+      connectedEnvironments,
+    ),
     allRows: buildKeybindingRows(merged, navigator.platform, sendShortcut, m),
   };
 }
@@ -1544,6 +1554,9 @@ export function KeybindingsSettingsPanel() {
   }
   const whenVariables = buildWhenVariableOptions();
   const { commandOptions, allRows } = useKeybindingCatalog();
+  const switchModeUnavailable = connectedEnvironments
+    .filter((entry) => !serverSupportsKeybindingCommand(entry.serverConfig, "sidebar.switchMode"))
+    .map((entry) => entry.label);
   const rows = filterKeybindingRows(allRows, query, m);
   const groups = groupKeybindingRows(rows);
   const anchorIds = keybindingAnchorIds(rows);
@@ -1573,7 +1586,10 @@ export function KeybindingsSettingsPanel() {
   };
 
   const saveKeybinding = (input: ServerUpsertKeybindingInput) => {
-    const targets = keybindingWriteTargets(input.command, connectedEnvironments);
+    const targets = supportedKeybindingTargets(
+      keybindingWriteTargets(input.command, connectedEnvironments),
+      input.command,
+    );
     if (
       !primaryEnvironment ||
       targets.length === 0 ||
@@ -1614,7 +1630,10 @@ export function KeybindingsSettingsPanel() {
   };
 
   const removeKeybinding = (row: KeybindingRow) => {
-    const targets = keybindingWriteTargets(row.command, connectedEnvironments);
+    const targets = supportedKeybindingTargets(
+      keybindingWriteTargets(row.command, connectedEnvironments),
+      row.command,
+    );
     if (
       !primaryEnvironment ||
       targets.length === 0 ||
@@ -1721,6 +1740,13 @@ export function KeybindingsSettingsPanel() {
         </div>
       </SettingsSection>
 
+      {switchModeUnavailable.length > 0 ? (
+        <p className="text-xs text-muted-foreground">
+          {gt("Update {environments} to assign the Switch Code / Chat shortcut there.", {
+            environments: switchModeUnavailable.join(", "),
+          })}
+        </p>
+      ) : null}
       {!canWriteSettings ? (
         <p className="text-xs text-muted-foreground">
           {connectedEnvironments.length === 0

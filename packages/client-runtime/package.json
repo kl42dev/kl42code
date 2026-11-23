@@ -367,6 +367,10 @@
       "types": "./src/state/sidebarGroups.ts",
       "default": "./src/state/sidebarGroups.ts"
     },
+    "./state/chat-mode": {
+      "types": "./src/state/chatMode.ts",
+      "default": "./src/state/chatMode.ts"
+    },
     "./state/relay": {
       "types": "./src/state/relayDiscovery.ts",
       "default": "./src/state/relayDiscovery.ts"

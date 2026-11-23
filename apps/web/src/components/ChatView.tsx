@@ -2,6 +2,7 @@ import {
   agentPanelCompactionBlocked,
   agentPanelMatchesSelection,
 } from "@t3tools/client-runtime/state/threads";
+import { getSidebarMode } from "../hooks/useChatMode";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
@@ -240,7 +241,7 @@ import {
 } from "../hooks/useSettings";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { usePanelAnimationSettings, usePanelPresence } from "../panelAnimations";
-import { useNewThreadHandler } from "../hooks/useHandleNewThread";
+import { useStartThread } from "../hooks/useHandleNewThread";
 import { useWorktreeRepositoryChoices } from "../hooks/useWorktreeRepositoryChoices";
 import { useRememberedWorktreeRepositories } from "../worktreeRepositoryChoiceStore";
 import { useOpenPanelPullRequestUrl } from "../hooks/useOpenPanelPullRequestUrl";
@@ -385,7 +386,6 @@ import {
   resolveComposerProviderSelection,
   resolveThreadMetadataUpdateForNextTurn,
   resolveSendEnvMode,
-  startNewThreadForProject,
   codexArtifactTemplatePromptToAppend,
   shouldRefocusComposerOnWindowFocus,
   hasCompactableConversation,
@@ -480,7 +480,7 @@ export default function ChatView(props: ChatViewProps) {
   const canOperateThread = useEnvironmentScope(environmentId, AuthOrchestrationOperateScope);
   const canOperateTerminal = useEnvironmentScope(environmentId, AuthTerminalOperateScope);
   const draftId = routeKind === "draft" ? props.draftId : null;
-  const handleNewThread = useNewThreadHandler();
+  const startThread = useStartThread();
   const routeThreadRef = scopeThreadRef(environmentId, threadId);
   const routeThreadKey = scopedThreadKey(routeThreadRef);
   const currentRouteThreadKeyRef = useRef<string | null>(routeThreadKey);
@@ -1208,10 +1208,12 @@ export default function ChatView(props: ChatViewProps) {
     !isServerThread && draftFallback
       ? draftFallback.selection
       : activeProjectSettings.settings.defaultModelSelection;
-  const handleNewThreadInActiveProject = () => {
-    startNewThreadForProject(activeProjectRef, handleNewThread);
-  };
-  const handleNewThreadInActiveProjectStable = useStableCallback(handleNewThreadInActiveProject);
+  const handleNewThreadInActiveProjectStable = useStableCallback(() => {
+    void startThread({
+      mode: getSidebarMode(),
+      code: activeProjectRef === null ? null : { projectRef: activeProjectRef },
+    });
+  });
   const projectGroupingSettings = selectProjectGroupingSettings(settings);
   const activeDraftLogicalProjectKey =
     !isServerThread && activeProject
@@ -1314,11 +1316,11 @@ export default function ChatView(props: ChatViewProps) {
     usePullRequestDraftThread({
       routeKind,
       draftId,
+      isServerThread,
       settings,
       projectGroupingSettings,
       activeProject,
       activeThreadKey,
-      isServerThread,
       canCheckoutPullRequestIntoThread,
     });
   const serverConfig = activeThread
@@ -3087,6 +3089,7 @@ export default function ChatView(props: ChatViewProps) {
     interactionMode,
     interactionModeEnabled,
     isLocalDraftThread,
+    isScratchProject: activeProjectIsScratch,
     canOverrideServerThreadEnvMode,
     setPendingServerThreadEnvModeEntry,
     setPendingServerThreadStartFromOriginByThreadId,
@@ -3188,7 +3191,6 @@ export default function ChatView(props: ChatViewProps) {
     acknowledgeActiveThreadWoke,
     onSideChat: sideChat.available ? sendSideChatStable : undefined,
     sideChatDisabledReason,
-    handleNewThreadInActiveProject,
     persistThreadSettingsForNextTurn,
     linkCheckoutPullRequest,
     releaseSentInteractionMode: releaseComposerInteractionMode,
@@ -3865,6 +3867,7 @@ export default function ChatView(props: ChatViewProps) {
                                 routeKind={routeKind}
                                 routeThreadRef={routeThreadRef}
                                 draftId={draftId}
+                                isScratchProject={activeProjectIsScratch}
                                 activeThreadId={activeThreadId}
                                 activeThread={activeThread}
                                 activeThreadRuns={serverProjection?.runs ?? EMPTY_RUNS}

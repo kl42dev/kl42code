@@ -1,6 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 import { threadListV2RowIndex } from "../features/threads/threadListV2";
 import { appAtomRegistry } from "./atom-registry";
@@ -27,13 +27,25 @@ export function useThreadListRevealTarget(
   items: ReadonlyArray<{ readonly key: string }>,
   scrollToIndex: (index: number) => void,
   enabled = true,
+  activeRoute?: { readonly routeKey: string; readonly rowKey: string },
 ) {
+  const revealedRoute = useRef<string | null>(null);
   const request = useAtomValue(threadListRevealRequestAtom);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- drives the list's imperative scroll when a reveal is requested from outside the list
   useEffect(() => {
-    if (!enabled || request === null) return;
-    appAtomRegistry.set(threadListRevealRequestAtom, null);
-    const index = threadListV2RowIndex(items, request.threadKey);
-    if (index !== -1) scrollToIndex(index);
-  }, [enabled, items, request, scrollToIndex]);
+    if (!enabled) return;
+    if (activeRoute === undefined) revealedRoute.current = null;
+    if (request !== null) {
+      appAtomRegistry.set(threadListRevealRequestAtom, null);
+      const index = threadListV2RowIndex(items, request.threadKey);
+      if (index !== -1) scrollToIndex(index);
+      return;
+    }
+    if (activeRoute === undefined || activeRoute.routeKey === revealedRoute.current) return;
+    const index = threadListV2RowIndex(items, activeRoute.rowKey);
+    if (index !== -1) {
+      revealedRoute.current = activeRoute.routeKey;
+      scrollToIndex(index);
+    }
+  }, [activeRoute, enabled, items, request, scrollToIndex]);
 }

@@ -1,3 +1,7 @@
+import {
+  MobileSidebarRouteModeContext,
+  useMobileRouteSidebarMode,
+} from "./features/home/useChatMode";
 import { isDraftThreadRoute } from "./features/threads/thread-route-state";
 import { ComponentCatalogScreen } from "./features/development/ComponentCatalogScreen";
 import { PullRequestGuideStopScreen } from "./features/pull-requests/guide/PullRequestGuideScreen";
@@ -482,12 +486,26 @@ export function rootPathnameFromState(state: NavigationState): string {
   return path.startsWith("/") ? path : `/${path}`;
 }
 
+function MobileSidebarRouteModeProvider(props: {
+  readonly children: React.ReactNode;
+  readonly params: ReactNavigation.RootParamList["Thread"] | undefined;
+}) {
+  const mode = useMobileRouteSidebarMode(props.params);
+  return (
+    <MobileSidebarRouteModeContext value={mode}>{props.children}</MobileSidebarRouteModeContext>
+  );
+}
+
 function RootStackLayout(props: {
   readonly children: React.ReactNode;
   readonly state: NavigationState;
 }) {
   const pathname = rootPathnameFromState(props.state);
   const workspaceLocation = workspaceLocationFromState(props.state);
+  const threadRoute =
+    workspaceLocation.routeName === "Thread"
+      ? props.state.routes.find((route) => route.key === workspaceLocation.routeKey)
+      : undefined;
   const settingsOpen = settingsOpenIn(
     props.state.routes
       .slice(0, props.state.index + 1)
@@ -517,14 +535,18 @@ function RootStackLayout(props: {
         <SettingsEnvironmentFilterProvider open={settingsOpen}>
           <WorkspaceConnectionStatusProvider>
             <AndroidWorkspaceTabsProvider state={props.state}>
-              <AdaptiveWorkspaceLayout
-                pathname={workspaceLocation.pathname}
-                workspaceRouteKey={workspaceLocation.routeKey}
-                workspaceRouteName={workspaceLocation.routeName}
+              <MobileSidebarRouteModeProvider
+                params={threadRoute?.params as ReactNavigation.RootParamList["Thread"] | undefined}
               >
-                {props.children}
-                <HardwareKeyboardCommandOverlay />
-              </AdaptiveWorkspaceLayout>
+                <AdaptiveWorkspaceLayout
+                  pathname={workspaceLocation.pathname}
+                  workspaceRouteKey={workspaceLocation.routeKey}
+                  workspaceRouteName={workspaceLocation.routeName}
+                >
+                  {props.children}
+                  <HardwareKeyboardCommandOverlay />
+                </AdaptiveWorkspaceLayout>
+              </MobileSidebarRouteModeProvider>
             </AndroidWorkspaceTabsProvider>
           </WorkspaceConnectionStatusProvider>
         </SettingsEnvironmentFilterProvider>

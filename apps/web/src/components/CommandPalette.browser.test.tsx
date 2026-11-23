@@ -37,10 +37,10 @@ vi.mock("../hooks/useHandleNewThread", async (original) => {
   const actual = await original<typeof import("../hooks/useHandleNewThread")>();
   return {
     ...actual,
+    useStartThread: () => entities.handleNewThread,
     useHandleNewThread: () => ({
       ...actual.useHandleNewThread(),
       activeThread: entities.activeThread,
-      handleNewThread: entities.handleNewThread,
     }),
   };
 });
@@ -284,8 +284,13 @@ describe("CommandPalette open intents", () => {
 
     await vi.waitFor(() =>
       expect(entities.handleNewThread).toHaveBeenCalledWith({
-        environmentId: open.environmentId,
-        projectId: open.id,
+        mode: "code",
+        code: {
+          projectRef: {
+            environmentId: open.environmentId,
+            projectId: open.id,
+          },
+        },
       }),
     );
   });
@@ -303,8 +308,13 @@ describe("CommandPalette open intents", () => {
 
     await vi.waitFor(() =>
       expect(entities.handleNewThread).toHaveBeenCalledWith({
-        environmentId: EnvironmentId.make("local"),
-        projectId: ProjectId.make("lima"),
+        mode: "code",
+        code: {
+          projectRef: {
+            environmentId: EnvironmentId.make("local"),
+            projectId: ProjectId.make("lima"),
+          },
+        },
       }),
     );
   });

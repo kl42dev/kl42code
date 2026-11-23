@@ -1,3 +1,4 @@
+import { startMobileThread } from "../threads/startMobileThread";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import * as Dialog from "../../components/ui/Dialog";
 import { m } from "../../i18n/messages";
@@ -272,12 +273,12 @@ export function presentPendingIncomingShare(): void {
   });
   presentation = transition.state;
   if (!transition.shareIdToPresent) return;
-  rootNavigationRef.dispatch(
-    selectWorkspaceDetail({
-      name: "Thread",
-      params: { draft: { incomingShareId: transition.shareIdToPresent } },
-    }),
-  );
+  startMobileThread({
+    mode: "code",
+    openThreadRoute: (params) =>
+      rootNavigationRef.dispatch(selectWorkspaceDetail({ name: "Thread", params })),
+    code: { incomingShareId: transition.shareIdToPresent },
+  });
 }
 
 /** App-lifetime: loads the inbox and re-ingests native handoffs on every resume. */

@@ -179,7 +179,7 @@ vi.mock("../localApi", () => ({
   readLocalApi: () => ({ dialogs: { confirm: state.confirm } }),
 }));
 vi.mock("../threadRoutes", () => ({
-  resolveThreadRouteRef: () => null,
+  resolveThreadRouteTarget: () => null,
   buildThreadRouteParams: (ref: ScopedThreadRef) => ref,
 }));
 vi.mock("../components/ui/toast", () => ({
@@ -190,7 +190,7 @@ vi.mock("../components/ui/toast", () => ({
     },
   },
 }));
-vi.mock("./useHandleNewThread", () => ({ useNewThreadHandler: () => async () => {} }));
+vi.mock("./useHandleNewThread", () => ({ useStartThread: () => async () => {} }));
 vi.mock("./useSettings", () => ({
   useClientSettings: (select: (settings: unknown) => unknown) =>
     select({

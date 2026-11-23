@@ -24,8 +24,13 @@ import { AsyncResult } from "effect/reactivity";
 import { msg } from "gt-react";
 import { useRouter } from "@tanstack/react-router";
 
-import { getFallbackThreadIdAfterDelete, pinOrderKeyBetween } from "../components/Sidebar.logic";
-import { useComposerDraftStore } from "../composerDraftStore";
+import {
+  buildChatSidebarThreadStates,
+  getFallbackThreadIdAfterDelete,
+  pinOrderKeyBetween,
+  shouldNavigateAfterThreadPark,
+} from "../components/Sidebar.logic";
+import { type DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { environmentSession, readEnvironmentScope } from "../state/session";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentServerConfigsAtom } from "../state/server";
@@ -34,8 +39,14 @@ import { orchestrationEnvironment } from "../state/orchestration";
 import { projectEnvironment } from "../state/projects";
 import { threadEnvironment } from "../state/threads";
 import { vcsEnvironment } from "../state/vcs";
-import { useNewThreadHandler } from "./useHandleNewThread";
+import {
+  filterChatViewThreads,
+  groupChatThreadsByDate,
+} from "@t3tools/client-runtime/state/chat-mode";
+import { getSidebarMode, readWebChatThreadContext } from "./useChatMode";
+import { useStartThread } from "./useHandleNewThread";
 import { refreshArchivedThreadsForEnvironment } from "../lib/archivedThreadsState";
+import { discardComposerDraft } from "../lib/discardComposerDraft";
 import { releaseComposerDraftUploads } from "../lib/composerDraftUploads";
 import { announce } from "../lib/announce";
 import { m } from "../i18n/messages";
@@ -46,6 +57,7 @@ import {
   readEnvironmentSupportsAutoSettleOptOut,
   readEnvironmentThreadRefs,
   readProject,
+  readQuietThreadShells,
   readThreadShell,
   readThreadShells,
 } from "../state/entities";
@@ -55,7 +67,11 @@ import { usePreviewMiniPlayerStore } from "../previewMiniPlayerStore";
 import { clearThreadPreviewState } from "../previewStateStore";
 import { useRightPanelStore } from "../rightPanelStore";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
-import { buildThreadRouteParams, resolveThreadRouteRef } from "../threadRoutes";
+import {
+  buildThreadRouteParams,
+  resolveActiveThreadRouteRef,
+  resolveThreadRouteTarget,
+} from "../threadRoutes";
 import { formatWorktreePathForDisplay, getOrphanedWorktreePathForThread } from "../worktreeCleanup";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { useClientSettings } from "./useSettings";
@@ -369,7 +385,7 @@ export function useThreadActions() {
   const clearTerminalUiState = useTerminalUiStateStore((state) => state.clearTerminalUiState);
   const markThreadVisited = useUiStateStore((state) => state.markThreadVisited);
   const router = useRouter();
-  const handleNewThread = useNewThreadHandler();
+  const startThread = useStartThread();
 
   const resolveThreadTarget = (target: ScopedThreadRef) => {
     const thread = readThreadShell(target);
@@ -381,9 +397,116 @@ export function useThreadActions() {
       threadRef: target,
     };
   };
+  const getCurrentRouteTarget = () =>
+    resolveThreadRouteTarget(router.state.matches.at(-1)?.params ?? {});
   const getCurrentRouteThreadRef = () => {
-    const currentRouteParams = router.state.matches[router.state.matches.length - 1]?.params ?? {};
-    return resolveThreadRouteRef(currentRouteParams);
+    const target = getCurrentRouteTarget();
+    if (target?.kind !== "draft") return target?.threadRef ?? null;
+    const drafts = useComposerDraftStore.getState();
+    return resolveActiveThreadRouteRef(
+      target,
+      drafts.getDraftSession(target.draftId),
+      drafts.getPromotedDraftRedirect(target.draftId),
+    );
+  };
+
+  const planChatDeparture = (
+    target: ScopedThreadRef | DraftId,
+    excludedKeys?: ReadonlySet<string>,
+  ) => {
+    const key = typeof target === "string" ? `draft:${target}` : scopedThreadKey(target);
+    const currentRoute = getCurrentRouteTarget();
+    const currentThread = getCurrentRouteThreadRef();
+    const currentKey = currentThread
+      ? scopedThreadKey(currentThread)
+      : currentRoute?.kind === "draft"
+        ? `draft:${currentRoute.draftId}`
+        : null;
+    if (currentKey !== key || getSidebarMode() !== "chat") return null;
+    const readChats = () => {
+      const context = readWebChatThreadContext();
+      return {
+        context,
+        threads: filterChatViewThreads(
+          readQuietThreadShells(),
+          context,
+          readDelegatedUnderParent(),
+        ),
+      };
+    };
+    const initial = readChats();
+    const keys = groupChatThreadsByDate(initial.threads, new Date()).flatMap(({ threads }) =>
+      threads.map((thread) => scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id))),
+    );
+    const index = keys.indexOf(key);
+    const following = index === -1 ? keys : [...keys.slice(index + 1), ...keys.slice(0, index)];
+    const requestingHref = router.state.location.href;
+    return async (replace = false) => {
+      if (
+        getSidebarMode() !== "chat" ||
+        (router.state.location.href !== requestingHref &&
+          !(replace && router.state.location.pathname === "/"))
+      )
+        return;
+      const { threads, context } = readChats();
+      const { settledThreadKeys, snoozedThreadKeys } = buildChatSidebarThreadStates({
+        threads,
+        loadedEnvironmentIds: new Set(context.serverConfigByEnvironmentId.keys()),
+        now: new Date().toISOString(),
+      });
+      const available = new Map(
+        threads.map((thread) => {
+          const ref = scopeThreadRef(thread.environmentId, thread.id);
+          return [scopedThreadKey(ref), ref] as const;
+        }),
+      );
+      const nextKey = following.find(
+        (candidate) =>
+          !excludedKeys?.has(candidate) &&
+          !settledThreadKeys.has(candidate) &&
+          !snoozedThreadKeys.has(candidate) &&
+          available.has(candidate),
+      );
+      const next = nextKey ? available.get(nextKey) : undefined;
+      await (next
+        ? router.navigate({
+            to: "/$environmentId/$threadId",
+            params: buildThreadRouteParams(next),
+            replace,
+          })
+        : router.navigate({ to: "/", replace }));
+    };
+  };
+
+  const navigateAfterChatPark = (
+    target: ScopedThreadRef,
+    action: "settle" | "snooze",
+    depart: ReturnType<typeof planChatDeparture>,
+  ) => {
+    if (depart === null) return;
+    const current = getCurrentRouteThreadRef();
+    if (
+      !shouldNavigateAfterThreadPark({
+        threadKey: scopedThreadKey(target),
+        currentThreadKey: current ? scopedThreadKey(current) : null,
+        action,
+        now: new Date().toISOString(),
+        thread: readThreadShell(target),
+      })
+    )
+      return;
+    return settlePromise(() => depart());
+  };
+
+  const discardDraft = async (draftId: DraftId) => {
+    // The menu can outlive draft promotion.
+    const drafts = useComposerDraftStore.getState();
+    const draft = drafts.getDraftSession(draftId);
+    if (!draft || draft.promotedTo) return;
+    // Leave first: the draft route sends a missing draft home, overriding a later navigation.
+    const departChat = drafts.draftsByThreadKey[draftId] ? planChatDeparture(draftId) : null;
+    if (departChat !== null) await settlePromise(() => departChat(true));
+    discardComposerDraft(draftId);
   };
 
   const unarchiveThread = async (target: ScopedThreadRef, opts: { navigate?: boolean } = {}) => {
@@ -424,9 +547,10 @@ export function useThreadActions() {
 
     const requestingRouteHref = router.state.location.href;
     const currentRouteThreadRef = getCurrentRouteThreadRef();
-    const shouldNavigateToDraft =
+    const isOpenThread =
       currentRouteThreadRef?.threadId === threadRef.threadId &&
       currentRouteThreadRef.environmentId === threadRef.environmentId;
+    const departChat = planChatDeparture(threadRef);
     const action = ThreadUndo.begin("archive", scopedThreadKey(threadRef));
     const archiveResult = await archiveThreadMutation({
       environmentId: threadRef.environmentId,
@@ -446,18 +570,25 @@ export function useThreadActions() {
     showThreadUndoNotice({
       action: "Archived",
       claim: action,
-      undo: () => unarchiveThread(threadRef, { navigate: shouldNavigateToDraft }),
+      undo: () => unarchiveThread(threadRef, { navigate: isOpenThread }),
       failureTitle: m(msg("Failed to undo archive")),
     });
 
-    if (shouldNavigateToDraft && router.state.location.href === requestingRouteHref) {
+    if (departChat !== null) {
+      const navigationResult = await settlePromise(() => departChat(true));
+      if (navigationResult._tag === "Failure") return navigationResult;
+    } else if (
+      isOpenThread &&
+      router.state.location.href === requestingRouteHref &&
+      getSidebarMode() !== "chat"
+    ) {
       const navigationResult = await settlePromise(() =>
-        handleNewThread(scopeProjectRef(thread.environmentId, thread.projectId)),
+        startThread({
+          mode: "code",
+          code: { projectRef: scopeProjectRef(thread.environmentId, thread.projectId) },
+        }),
       );
-      if (navigationResult._tag === "Failure") {
-        return navigationResult;
-      }
-      return archiveResult;
+      if (navigationResult._tag === "Failure") return navigationResult;
     }
 
     return archiveResult;
@@ -469,6 +600,19 @@ export function useThreadActions() {
   ) => {
     const permissionFailure = threadOperationFailure(target);
     if (permissionFailure) return permissionFailure;
+    const departChat = planChatDeparture(target, opts.deletedThreadKeys);
+    const sendDelete = async () => {
+      let navigatedDuringDelete = false;
+      // Missing threads replace the current entry. User navigation takes precedence.
+      const stopWatchingHistory = router.history.subscribe(({ action }) => {
+        if (action.type !== "REPLACE") navigatedDuringDelete = true;
+      });
+      const result = await deleteThreadMutation({
+        environmentId: target.environmentId,
+        input: { threadId: target.threadId },
+      }).finally(stopWatchingHistory);
+      return { result, navigatedDuringDelete };
+    };
     const resolved = resolveThreadTarget(target);
     if (!resolved) {
       let threads = readEnvironmentThreadRefs(target.environmentId).flatMap((ref) => {
@@ -485,10 +629,7 @@ export function useThreadActions() {
         });
         if (family._tag === "Success") threads = [...family.value.threads];
       }
-      const result = await deleteThreadMutation({
-        environmentId: target.environmentId,
-        input: { threadId: target.threadId },
-      });
+      const { result, navigatedDuringDelete } = await sendDelete();
       if (result._tag === "Success") {
         for (const ref of [
           target,
@@ -506,6 +647,9 @@ export function useThreadActions() {
         refreshArchivedThreadsForEnvironment(target.environmentId);
         clearTerminalUiState(target);
         clearDeletedThreadPanelState(target);
+        if (departChat !== null && !navigatedDuringDelete) {
+          await navigateAfterThreadDeletion(() => departChat(true));
+        }
       }
       return result;
     }
@@ -615,24 +759,18 @@ export function useThreadActions() {
     const shouldNavigateToFallback =
       currentRouteThreadRef?.threadId === threadRef.threadId &&
       currentRouteThreadRef.environmentId === threadRef.environmentId;
-    const fallbackThreadId = getFallbackThreadIdAfterDelete({
-      threads,
-      deletedThreadId: threadRef.threadId,
-      deletedThreadIds,
-      sortOrder: sidebarThreadSortOrder,
-      now: new Date().toISOString(),
-      delegatedUnderParent: readDelegatedUnderParent(),
-    });
-    let navigatedDuringDelete = false;
-    // The missing-thread redirect and the index draft replace this entry; any other history
-    // action while the delete is pending is the user's own choice, which must win.
-    const stopWatchingHistory = router.history.subscribe(({ action }) => {
-      if (action.type !== "REPLACE") navigatedDuringDelete = true;
-    });
-    const deleteResult = await deleteThreadMutation({
-      environmentId: threadRef.environmentId,
-      input: { threadId: threadRef.threadId },
-    }).finally(stopWatchingHistory);
+    const fallbackThreadId =
+      shouldNavigateToFallback && departChat === null
+        ? getFallbackThreadIdAfterDelete({
+            threads,
+            deletedThreadId: threadRef.threadId,
+            deletedThreadIds,
+            sortOrder: sidebarThreadSortOrder,
+            now: new Date().toISOString(),
+            delegatedUnderParent: readDelegatedUnderParent(),
+          })
+        : null;
+    const { result: deleteResult, navigatedDuringDelete } = await sendDelete();
     if (deleteResult._tag === "Failure") {
       return deleteResult;
     }
@@ -656,7 +794,9 @@ export function useThreadActions() {
     clearTerminalUiState(threadRef);
     clearDeletedThreadPanelState(threadRef);
 
-    if (shouldNavigateToFallback && !navigatedDuringDelete) {
+    if (departChat !== null && !navigatedDuringDelete) {
+      await navigateAfterThreadDeletion(() => departChat(true));
+    } else if (shouldNavigateToFallback && !navigatedDuringDelete && getSidebarMode() !== "chat") {
       const fallbackThread = fallbackThreadId
         ? readThreadShell(scopeThreadRef(threadRef.environmentId, fallbackThreadId))
         : null;
@@ -840,7 +980,10 @@ export function useThreadActions() {
     return result;
   };
 
-  const settleThread = async (target: ScopedThreadRef) => {
+  const settleThread = async (
+    target: ScopedThreadRef,
+    opts: { coParkingKeys?: ReadonlySet<string> | undefined } = {},
+  ) => {
     if (!readEnvironmentServerConfigLoaded(target.environmentId)) {
       return AsyncResult.failure(
         Cause.fail(
@@ -860,6 +1003,7 @@ export function useThreadActions() {
     // treats either as a promotion that un-settles; settling supersedes them.
     ThreadUndo.invalidate("pin", scopedThreadKey(target));
     ThreadUndo.invalidate("snooze", scopedThreadKey(target));
+    const departChat = planChatDeparture(target, opts.coParkingKeys);
     const action = ThreadUndo.begin("settle", scopedThreadKey(target));
     const result = await settleThreadMutation({
       environmentId: target.environmentId,
@@ -878,6 +1022,8 @@ export function useThreadActions() {
       undo: () => runUndoPlan(target, undoPlan),
       failureTitle: m(msg("Failed to undo settle")),
     });
+    const navigation = await navigateAfterChatPark(target, "settle", departChat);
+    if (navigation?._tag === "Failure") return navigation;
     return result;
   };
 
@@ -953,7 +1099,11 @@ export function useThreadActions() {
     });
   };
 
-  const snoozeThread = async (target: ScopedThreadRef, snoozedUntil: string) => {
+  const snoozeThread = async (
+    target: ScopedThreadRef,
+    snoozedUntil: string,
+    opts: { coParkingKeys?: ReadonlySet<string> | undefined } = {},
+  ) => {
     if (!readEnvironmentServerConfigLoaded(target.environmentId)) {
       return AsyncResult.failure(
         Cause.fail(
@@ -976,6 +1126,7 @@ export function useThreadActions() {
         ),
       );
     }
+    const departChat = planChatDeparture(target, opts.coParkingKeys);
     const action = ThreadUndo.begin("snooze", scopedThreadKey(target));
     const result = await snoozeThreadMutation({
       environmentId: target.environmentId,
@@ -991,6 +1142,8 @@ export function useThreadActions() {
       undo: () => runUndoPlan(target, ThreadUndo.planThreadUndo("snooze")),
       failureTitle: m(msg("Failed to wake thread")),
     });
+    const navigation = await navigateAfterChatPark(target, "snooze", departChat);
+    if (navigation?._tag === "Failure") return navigation;
     return result;
   };
 
@@ -1049,6 +1202,7 @@ export function useThreadActions() {
 
   return {
     archiveThread,
+    discardDraft,
     unarchiveThread,
     deleteThread,
     confirmAndDeleteThread,

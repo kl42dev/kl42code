@@ -262,7 +262,7 @@ function ThreadListV2Section(props: {
   );
 }
 
-const ThreadListV2SectionDivider = memo(function ThreadListV2SectionDivider(props: {
+export const ThreadListV2SectionDivider = memo(function ThreadListV2SectionDivider(props: {
   readonly label: string;
   readonly pane?: "screen" | "sidebar";
 }) {
@@ -800,7 +800,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     pr: ThreadPrPresentation,
   ) => void;
   readonly onDeleteThread: (thread: EnvironmentThreadShell) => void;
-  readonly onNewThreadOnBranch: (thread: EnvironmentThreadShell) => void;
+  readonly onNewThreadOnBranch?: ((thread: EnvironmentThreadShell) => void) | undefined;
   readonly onRenameThread: (thread: EnvironmentThreadShell) => void;
   readonly onRegenerateThreadTitle: (thread: EnvironmentThreadShell) => void;
   readonly onSettleThread: (thread: EnvironmentThreadShell) => Promise<boolean>;
@@ -1032,11 +1032,13 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
   const grouped =
     sidebarGroups.listGroups !== null &&
     resolveSidebarThreadGroupId(sidebarGroups.listGroups, thread) !== null;
+  const canStartThreadOnBranch = onNewThreadOnBranch !== undefined;
   const menuActions = useMemo(
     () => [
       ...buildThreadRowMenuActions(
         {
           nested: Platform.OS === "ios",
+          canStartThreadOnBranch,
           thread,
           variant,
           snoozed: snoozedRow,
@@ -1074,6 +1076,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       gt,
       m,
       canShareWithGuest,
+      canStartThreadOnBranch,
       sidebarProjectScope,
       canTurnIntoProject,
       props.autoSettleOptOutSupported,
@@ -1107,7 +1110,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         resolve: m,
         snoozePresets: props.snoozePresets,
         handlers: {
-          newThreadOnBranch: () => onNewThreadOnBranch(thread),
+          newThreadOnBranch: () => onNewThreadOnBranch?.(thread),
           settle: handleSettle,
           unsettle: handleUnsettle,
           snooze: handleSnooze,

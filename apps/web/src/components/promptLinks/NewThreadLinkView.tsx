@@ -31,7 +31,7 @@ import { type ReactNode, useEffect, useEffectEvent, useRef, useState } from "rea
 
 import { useComposerDraftStore } from "~/composerDraftStore";
 import { isElectron } from "~/env";
-import { useNewThreadHandler } from "~/hooks/useHandleNewThread";
+import { useStartThread } from "~/hooks/useHandleNewThread";
 import { useScratchProject } from "~/hooks/useScratchProject";
 import { newProjectId } from "~/lib/utils";
 import { useProjects, useThreadShells, waitForProject } from "~/state/entities";
@@ -113,7 +113,7 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
   const threads = useThreadShells();
   const { environments } = useEnvironments();
   const primaryEnvironmentId = usePrimaryEnvironmentId();
-  const handleNewThread = useNewThreadHandler();
+  const startThread = useStartThread();
   const { scratchEnvironmentId, openScratchProject } = useScratchProject();
   const startProjectClone = useAtomCommand(sourceControlEnvironment.startProjectClone, {
     reportFailure: false,
@@ -141,8 +141,14 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
   };
 
   const openDraft = async (project: EnvironmentProject, extraPrompt?: string) => {
-    const opened = await handleNewThread(scopeProjectRef(project.environmentId, project.id), {
-      replace: true,
+    const opened = await startThread({
+      mode: "code",
+      code: {
+        projectRef: scopeProjectRef(project.environmentId, project.id),
+        options: {
+          replace: true,
+        },
+      },
     }).catch(() => null);
     if (opened === null) {
       setState({ status: "failed", message: gt("T3 Code could not open a new thread.") });

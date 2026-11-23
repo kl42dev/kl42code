@@ -41,7 +41,7 @@ vi.mock(import("../state/environments"), async (original) => ({
 }));
 vi.mock(import("../hooks/useHandleNewThread"), async (original) => ({
   ...(await original()),
-  useNewThreadHandler: (() => () => undefined) as never,
+  useStartThread: (() => () => undefined) as never,
 }));
 vi.mock(import("../hooks/useAddProjectTargets"), async (original) => ({
   ...(await original()),

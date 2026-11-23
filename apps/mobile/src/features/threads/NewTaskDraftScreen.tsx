@@ -5,7 +5,7 @@ import { NativeScrollEdgeEffectsContext } from "../../native/NativeScrollViewMar
 import { DraftThreadHeader } from "./DraftThreadHeader";
 import { useComposerAttachmentActions } from "../../state/use-composer-attachment-actions";
 import { useWorkspaceBackNavigation } from "../layout/workspace/useAndroidWorkspaceNavigation";
-import { submittedThreadParams } from "./thread-route-state";
+import { consumeComposerFocusRequest, submittedThreadParams } from "./thread-route-state";
 import { ThreadScreenBinding, ThreadScreenFallback } from "./ThreadScreenHost";
 import { draftThreadShell } from "./draft-thread-shell";
 import { useRememberThreadProject } from "./useRememberThreadProject";
@@ -161,6 +161,7 @@ export function NewTaskDraftScreen(props: {
   };
   readonly draftId?: string;
   readonly incomingShareId?: string;
+  readonly focusComposerRequestId?: string;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -277,6 +278,22 @@ export function NewTaskDraftScreen(props: {
     });
   const queuesInsteadOfStarting = !environmentConnected || attachmentsUploading;
   const promptInputRef = useRef<ComposerEditorHandle>(null);
+  const readyForInitialComposerFocus =
+    props.focusComposerRequestId !== undefined &&
+    isFocused &&
+    selectedProject !== null &&
+    flow.selectedModel !== null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focuses the composer editor once after a New chat draft mounts and becomes ready
+  useEffect(() => {
+    const requestId = props.focusComposerRequestId;
+    if (!readyForInitialComposerFocus || requestId === undefined) return;
+    const frame = requestAnimationFrame(() => {
+      if (promptInputRef.current && consumeComposerFocusRequest(requestId)) {
+        promptInputRef.current.focus();
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [props.focusComposerRequestId, readyForInitialComposerFocus]);
   const loadedBranchesProjectKeyRef = useRef<string | null>(null);
   const [isReturningToProjectPicker, setIsReturningToProjectPicker] = useState(false);
   const incomingShare = props.incomingShareId ? getShare(props.incomingShareId) : null;

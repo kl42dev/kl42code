@@ -17,7 +17,7 @@ import {
 import { createServerEnvironmentAtoms } from "@t3tools/client-runtime/state/server";
 import { createOutdatedServerUpdateCommand } from "@t3tools/client-runtime/state/outdatedServerUpdate";
 import { createEnvironmentServerConfigsAtom } from "@t3tools/client-runtime/state/shell";
-import { mergeWithDefaultKeybindings } from "@t3tools/shared/keybindings";
+import { keybindingsForShortcutEnvironments } from "../components/settings/KeybindingsSettings.logic";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
 
@@ -136,27 +136,28 @@ export function createShortcutKeybindingsAtom(input: {
     ReadonlyMap<EnvironmentId, Pick<EnvironmentPresentation, "connection" | "serverConfig">>
   >;
 }) {
-  // Selected before merging, so unrelated config updates keep the merged array.
-  const customAtom = Atom.make((get) => {
-    const hasPrimary = get(input.primaryEnvironmentIdAtom) !== null;
-    const primary = hasPrimary ? get(input.primaryConfigAtom) : null;
-    if (primary?.environment.capabilities.composerDeliveryKeybinding === true)
-      return primary.keybindings;
-    const environments = [...get(input.environmentsAtom).values()];
-    const config = hasPrimary
-      ? primary
-      : (environments.find(isConnectedWithConfig)?.serverConfig ?? null);
+  return Atom.make((get): ServerConfig["keybindings"] => {
+    const connected = [...get(input.environmentsAtom).values()].filter(isConnectedWithConfig);
+    const primaryId = get(input.primaryEnvironmentIdAtom);
+    // An explicit primary still owns ordinary shortcuts while its config loads.
+    const representative =
+      primaryId === null ? (connected[0]?.serverConfig ?? null) : get(input.primaryConfigAtom);
     const deliveryConfig =
-      environments.find(
-        (entry) =>
-          isConnectedWithConfig(entry) &&
-          entry.serverConfig?.environment.capabilities.composerDeliveryKeybinding === true,
+      connected.find(
+        (entry) => entry.serverConfig?.environment.capabilities.composerDeliveryKeybinding === true,
       )?.serverConfig ?? null;
-    return keybindingsWithComposerDelivery(config, deliveryConfig);
+    const keys = keybindingsForShortcutEnvironments(
+      {
+        ...representative,
+        keybindings: keybindingsWithComposerDelivery(representative, deliveryConfig),
+      },
+      connected.map((entry) => entry.serverConfig),
+    );
+    const previous = Option.getOrNull(get.self<ServerConfig["keybindings"]>());
+    return previous?.length === keys.length && previous.every((key, index) => key === keys[index])
+      ? previous
+      : keys;
   });
-  return Atom.make((get): ServerConfig["keybindings"] =>
-    mergeWithDefaultKeybindings(get(customAtom)),
-  );
 }
 
 // Settings' presentations import this module; mirror their catalog order and

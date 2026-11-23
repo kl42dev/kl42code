@@ -3438,3 +3438,27 @@ it.effect("publishes edits made before the restored settings watch is registered
     }).pipe(Effect.provide(settingsLayer));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
+
+it.effect("offerChat defaults to true and persists per-environment updates", () =>
+  Effect.gen(function* () {
+    const decodedLegacy = yield* decodeServerSettingsJson("{}");
+    assert.isTrue(decodedLegacy.offerChat);
+
+    const service = yield* ServerSettingsModule.ServerSettingsService;
+    yield* service.start;
+    assert.isTrue((yield* service.getSettings).offerChat);
+
+    const disabled = yield* service.updateSettings({ offerChat: false });
+    assert.isFalse(disabled.offerChat);
+    assert.isFalse((yield* service.getSettings).offerChat);
+
+    const enabled = yield* service.updateSettings({ offerChat: true });
+    assert.isTrue(enabled.offerChat);
+  }).pipe(
+    Effect.provide(
+      layerServerSettings().pipe(
+        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
+);

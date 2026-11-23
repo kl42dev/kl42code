@@ -1,3 +1,4 @@
+import { startMobileThread } from "../threads/startMobileThread";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import * as Dialog from "../../components/ui/Dialog";
 import {
@@ -39,7 +40,6 @@ import { composerPullRequests } from "../../state/pull-requests";
 import { environmentServerConfigsAtom } from "../../state/server";
 import { environmentThreadShells } from "../../state/threads";
 import {
-  createNewTaskDraft,
   setComposerDraftText,
   updateComposerDraftSettings,
   waitForComposerDraftsLoaded,
@@ -234,9 +234,9 @@ async function openProjectDraft(project: EnvironmentProject, request: LinkedDraf
     );
     return;
   }
-  const draftKey = createNewTaskDraft({
-    environmentId: project.environmentId,
-    projectId: project.id,
+  const draftKey = startMobileThread({
+    mode: "code",
+    storeDraft: { environmentId: project.environmentId, projectId: project.id },
   });
   let pullRequestUnavailable: number | null = null;
   if (request.pullRequest) {
@@ -265,16 +265,16 @@ async function openProjectDraft(project: EnvironmentProject, request: LinkedDraf
     }
   }
   const modelUnavailable = writeDraft(draftKey, project.environmentId, request);
-  dispatchFromNewTask(
-    StackActions.push("Thread", {
-      draft: {
-        draftId: draftKey,
-        title: request.pullRequest
-          ? m(msg("PR #{number}", { number: request.pullRequest.number }))
-          : project.title,
-      },
-    }),
-  );
+  startMobileThread({
+    mode: "code",
+    openThreadRoute: (params) => dispatchFromNewTask(StackActions.push("Thread", params)),
+    code: {
+      draftId: draftKey,
+      title: request.pullRequest
+        ? m(msg("PR #{number}", { number: request.pullRequest.number }))
+        : project.title,
+    },
+  });
   if (request.prompt || pullRequestUnavailable !== null || modelUnavailable) {
     showPromptLinkNotice(
       promptLinkNotice({

@@ -1,3 +1,4 @@
+import { startMobileThread } from "../threads/startMobileThread";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useAtomValue } from "@effect/atom-react";
 import { visibleLinkedThreads } from "@t3tools/client-runtime/state/threads";
@@ -33,7 +34,6 @@ import { useEnvironmentQuery } from "../../state/query";
 import { environmentThreadShells } from "../../state/threads";
 import { useEnvironmentScope } from "../../state/session";
 import {
-  createNewTaskDraft,
   getComposerDraftSnapshot,
   insertComposerDraftContext,
   setComposerDraftText,
@@ -119,9 +119,12 @@ export function usePullRequestThreads(
       await waitForComposerDraftsLoaded();
       const draftKey = thread
         ? scopedThreadKey(target.environmentId, ThreadId.make(thread.id))
-        : createNewTaskDraft({
-            environmentId: target.environmentId,
-            projectId: target.input.projectId,
+        : startMobileThread({
+            mode: "code",
+            storeDraft: {
+              environmentId: target.environmentId,
+              projectId: target.input.projectId,
+            },
           });
       if (!thread)
         updateComposerDraftSettings(draftKey, {
@@ -179,8 +182,10 @@ export function usePullRequestThreads(
       previousPrompts.current.set(draftKey, pullRequestAgentPrompt(task, terminology));
       if (thread) openThread(thread);
       else
-        openThreadRoute({
-          draft: { draftId: draftKey, title: gt("Ask about #{number}", { number: pr.number }) },
+        startMobileThread({
+          mode: "code",
+          openThreadRoute,
+          code: { draftId: draftKey, title: gt("Ask about #{number}", { number: pr.number }) },
         });
     });
     pending.current = false;

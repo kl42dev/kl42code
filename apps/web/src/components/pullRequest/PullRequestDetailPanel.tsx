@@ -53,7 +53,7 @@ import { m } from "~/i18n/messages";
 import { type DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { type PullRequestDetailTab, useRightPanelStore } from "~/rightPanelStore";
 import { useEnvironmentSettings } from "~/hooks/useSettings";
-import { useNewThreadHandler } from "~/hooks/useHandleNewThread";
+import { useStartThread } from "~/hooks/useHandleNewThread";
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
 import { isCommandPaletteOpen } from "~/commandPaletteBus";
 import { resolveShortcutCommand, type ShortcutMatchContext } from "~/keybindings";
@@ -824,7 +824,7 @@ export function PullRequestDetailPanel({
   });
   const [pendingAction, setPendingAction] = useState<PullRequestAction | null>(null);
   const actionPending = pendingAction !== null;
-  const newThread = useNewThreadHandler();
+  const startThread = useStartThread();
   const { environments } = useEnvironments();
   const pickableEnvironments =
     context === "page"
@@ -965,7 +965,7 @@ export function PullRequestDetailPanel({
   ): Promise<{ draftId: DraftId } | null> => {
     const session =
       opened ??
-      (await newThread(projectRef).then(
+      (await startThread({ mode: "code", code: { projectRef } }).then(
         (result) => result,
         () => null,
       ));
@@ -1088,7 +1088,7 @@ export function PullRequestDetailPanel({
       acting?.projectId ?? handoffSummary.projectId,
     );
     // Checkout setup requires the thread to exist first.
-    const opened = await newThread(projectRef).then(
+    const opened = await startThread({ mode: "code", code: { projectRef } }).then(
       (session) => session,
       () => null,
     );
@@ -1122,10 +1122,16 @@ export function PullRequestDetailPanel({
       });
       return;
     }
-    const pointed = await newThread(projectRef, {
-      branch: prepared.value.branch,
-      worktreePath: prepared.value.worktreePath,
-      envMode: prepared.value.worktreePath === null ? "local" : "worktree",
+    const pointed = await startThread({
+      mode: "code",
+      code: {
+        projectRef: projectRef,
+        options: {
+          branch: prepared.value.branch,
+          worktreePath: prepared.value.worktreePath,
+          envMode: prepared.value.worktreePath === null ? "local" : "worktree",
+        },
+      },
     }).then(
       (session) => session,
       () => null,

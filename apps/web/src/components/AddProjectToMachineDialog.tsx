@@ -26,7 +26,7 @@ import { create } from "zustand";
 
 import { type DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { useAddProjectTargets } from "../hooks/useAddProjectTargets";
-import { useNewThreadHandler } from "../hooks/useHandleNewThread";
+import { useStartThread } from "../hooks/useHandleNewThread";
 import { useLogicalProjectEnvironments } from "../hooks/useLogicalProjectEnvironments";
 import {
   COPIED_FILES_MAX_COUNT,
@@ -100,7 +100,7 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
   const gt = useGT();
   const id = useId();
   const project = useProject(request.projectRef);
-  const handleNewThread = useNewThreadHandler();
+  const startThread = useStartThread();
   const { draftId: routeDraftId } = useParams({ strict: false });
   const { environments } = useEnvironments();
   const targets = useAddProjectTargets(project, useLogicalProjectEnvironments(project, false));
@@ -209,7 +209,7 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
       seedDraftModelSelection(draftId, targetRef);
       return;
     }
-    void handleNewThread(targetRef);
+    void startThread({ mode: "code", code: { projectRef: targetRef } });
   };
 
   const submit = async () => {

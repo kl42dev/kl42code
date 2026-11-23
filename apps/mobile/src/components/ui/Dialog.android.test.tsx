@@ -158,3 +158,41 @@ it("ignores a late action from a dialog that a newer one replaced", () => {
   expect(olderAction).toHaveBeenCalledOnce();
   expect(container.textContent).toContain("Newer");
 });
+
+it("renders all options and a separate Cancel action for Dialog.choose with four or more options", () => {
+  const { container } = mountHost();
+  const picked = vi.fn();
+  const cancelled = vi.fn();
+  act(() =>
+    Dialog.choose({
+      title: "Primary is offline",
+      message: "Choose another connected environment.",
+      options: [
+        { label: "Start on Env 1", onSelect: () => picked("env-1") },
+        { label: "Start on Env 2", onSelect: () => picked("env-2") },
+        { label: "Start on Env 3", onSelect: () => picked("env-3") },
+        { label: "Start on Env 4", onSelect: () => picked("env-4") },
+      ],
+      cancelText: "Cancel",
+      onCancel: cancelled,
+    }),
+  );
+
+  for (const label of [
+    "Start on Env 1",
+    "Start on Env 2",
+    "Start on Env 3",
+    "Start on Env 4",
+    "Cancel",
+  ]) {
+    expect(container.textContent).toContain(label);
+  }
+  const fourthButton = [...container.querySelectorAll("button")].find(
+    (button) => button.textContent === "Start on Env 4",
+  );
+  expect(fourthButton).toBeDefined();
+  act(() => fourthButton!.click());
+  expect(picked).toHaveBeenCalledWith("env-4");
+  expect(cancelled).not.toHaveBeenCalled();
+  expect(container.textContent).toBe("");
+});

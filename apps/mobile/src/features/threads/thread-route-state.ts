@@ -8,7 +8,21 @@ export type NewTaskDraftRouteParams = {
   readonly cloning?: string | string[];
   readonly draftId?: string | string[];
   readonly incomingShareId?: string | string[];
+  readonly focusComposer?: boolean;
 };
+
+const MAX_CONSUMED_FOCUS_REQUESTS = 64;
+const consumedComposerFocusRequests = new Set<string>();
+
+export function consumeComposerFocusRequest(requestId: string | undefined): boolean {
+  if (!requestId || consumedComposerFocusRequests.has(requestId)) return false;
+  if (consumedComposerFocusRequests.size >= MAX_CONSUMED_FOCUS_REQUESTS) {
+    const oldest = consumedComposerFocusRequests.values().next().value;
+    if (oldest !== undefined) consumedComposerFocusRequests.delete(oldest);
+  }
+  consumedComposerFocusRequests.add(requestId);
+  return true;
+}
 
 export function isDraftThreadRoute(
   route:

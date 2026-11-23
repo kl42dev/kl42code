@@ -1,6 +1,7 @@
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
 import type { EnvironmentShellStatus } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentThreadStatus } from "@t3tools/client-runtime/state/threads";
+import type { SidebarMode } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 
 export function threadRouteIsHydrating(input: {
@@ -56,6 +57,27 @@ export function threadRouteOpensDraft(input: {
     return true;
   }
   return input.connectionState !== "reconnecting" && input.connectionState !== "connecting";
+}
+
+/**
+ * A chat that went away leaves the user in the Chat list. A Code thread's route becomes a new task
+ * in a real project of its environment, never in the hidden scratch project.
+ */
+export function unavailableThreadReplacement<
+  Project extends { readonly environmentId: string },
+>(input: {
+  readonly mode: SidebarMode;
+  readonly environmentId: string;
+  readonly projects: ReadonlyArray<Project>;
+  readonly isScratch: (project: Project) => boolean;
+}): { readonly kind: "home" } | { readonly kind: "draft"; readonly project: Project | undefined } {
+  if (input.mode === "chat") return { kind: "home" };
+  return {
+    kind: "draft",
+    project: input.projects.find(
+      (project) => project.environmentId === input.environmentId && !input.isScratch(project),
+    ),
+  };
 }
 
 /**

@@ -480,6 +480,7 @@ function AssistantForkButton(props: {
       accessibilityLabel={gt("Fork from this response")}
       disabled={busy}
       onPress={() => {
+        // A history fork inherits the source run and environment.
         const targetThreadId = ThreadId.make(uuidv4());
         setBusy(true);
         void Haptics.selectionAsync();

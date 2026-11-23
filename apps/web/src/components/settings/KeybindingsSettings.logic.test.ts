@@ -2,6 +2,7 @@ import { assert, describe, expect, it } from "vite-plus/test";
 import type { ResolvedKeybindingsConfig } from "@t3tools/contracts";
 import {
   compileResolvedKeybindingsConfig,
+  DEFAULT_KEYBINDINGS,
   parseKeybindingShortcut,
 } from "@t3tools/shared/keybindings";
 
@@ -15,7 +16,9 @@ import {
   keybindingFromKeyboardEvent,
   keybindingWriteTargets,
   parseWhenExpressionDraft,
+  serverSupportsKeybindingCommand,
   shortcutToKeybindingInput,
+  supportedKeybindingTargets,
   unknownWhenVariables,
   whenAstToExpression,
 } from "./KeybindingsSettings.logic";
@@ -408,5 +411,37 @@ describe("KeybindingsSettings.logic", () => {
     );
 
     expect(rows.map((row) => row.conflicts)).toEqual([[], []]);
+  });
+
+  it("ships sidebar.switchMode without a default chord and restricts writes to servers that support it", () => {
+    expect(DEFAULT_KEYBINDINGS.some((entry) => entry.command === "sidebar.switchMode")).toBe(false);
+
+    const oldServer = { environment: { capabilities: {} } };
+    const newServer = { environment: { capabilities: { sidebarSwitchModeKeybinding: true } } };
+    expect(serverSupportsKeybindingCommand(oldServer, "sidebar.switchMode")).toBe(false);
+    expect(serverSupportsKeybindingCommand(newServer, "sidebar.switchMode")).toBe(true);
+    expect(serverSupportsKeybindingCommand(oldServer, "sidebar.toggle")).toBe(true);
+
+    const oldTarget = { environmentId: "old", serverConfig: oldServer };
+    const newTarget = { environmentId: "new", serverConfig: newServer };
+    expect(supportedKeybindingTargets([oldTarget, newTarget], "sidebar.switchMode")).toEqual([
+      newTarget,
+    ]);
+    expect(supportedKeybindingTargets([oldTarget], "sidebar.switchMode")).toEqual([]);
+    expect(supportedKeybindingTargets([oldTarget, newTarget], "sidebar.toggle")).toEqual([
+      oldTarget,
+      newTarget,
+    ]);
+
+    expect(
+      buildKeybindingCommandOptions([], undefined, false, [oldTarget]).includes(
+        "sidebar.switchMode",
+      ),
+    ).toBe(false);
+    expect(
+      buildKeybindingCommandOptions([], undefined, false, [oldTarget, newTarget]).includes(
+        "sidebar.switchMode",
+      ),
+    ).toBe(true);
   });
 });

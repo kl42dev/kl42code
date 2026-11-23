@@ -238,6 +238,10 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   linkedThreadRefreshes: Schema.optionalKey(Schema.Boolean),
   /** Answers `issues.linkedThreads`, the threads an issue is linked to. */
   issueLinkedThreads: Schema.optionalKey(Schema.Boolean),
+  /** Honors `offerChat` in server settings; older servers ignore the patch and always offer Chat. */
+  offerChatSetting: Schema.optionalKey(Schema.Boolean),
+  /** Accepts `sidebar.switchMode` in keybindings config and upsert/remove RPCs. */
+  sidebarSwitchModeKeybinding: Schema.optionalKey(Schema.Boolean),
 });
 export type ExecutionEnvironmentCapabilities = typeof ExecutionEnvironmentCapabilities.Type;
 

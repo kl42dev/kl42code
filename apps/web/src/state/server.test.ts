@@ -106,6 +106,37 @@ describe("createShortcutKeybindingsAtom", () => {
     }
   });
 
+  it.each([PRIMARY, null])(
+    "dispatches the switch chord on a capable mixed fleet (primary %s)",
+    (primary) => {
+      const legacy = config([{ key: "ctrl+alt+8", command: "sidebar.switchMode" }, ...STALE]);
+      const capable = (key: string) =>
+        ({
+          ...config([{ key, command: "sidebar.switchMode" }, ...SWAPPED]),
+          environment: { capabilities: { sidebarSwitchModeKeybinding: true } },
+        }) as ServerConfig;
+      const harness = makeHarness({
+        primaryEnvironmentId: primary,
+        primaryConfig: legacy,
+        environments: [
+          [PRIMARY, environment("connected", legacy)],
+          [A, environment("connected", capable("ctrl+alt+9"))],
+          [B, environment("connected", capable("ctrl+alt+0"))],
+        ],
+      });
+      const shortcut = (key: string) =>
+        resolveShortcutCommand(
+          { key, ctrlKey: true, altKey: true, shiftKey: false, metaKey: false },
+          harness.keybindings(),
+          { platform: "Linux" },
+        );
+      expect(shortcut("9")).toBe("sidebar.switchMode");
+      expect(shortcut("0")).toBe("sidebar.switchMode");
+      expect(shortcut("8")).toBeNull();
+      expect(harness.cmdN()).toBe("chat.newWithoutProject");
+    },
+  );
+
   it("uses the primary config or defaults until the primary is removed", () => {
     const harness = makeHarness({
       environments: [[B, environment("connected", config(SWAPPED))]],

@@ -88,6 +88,7 @@ export async function startFanoutThread(input: {
 }): Promise<boolean> {
   const { retryKey, uncertainSubmissions } = input;
   const uncertainThreadId = uncertainSubmissions.get(retryKey);
+  // Promotion delivers the composer draft already assigned to this project.
   const targetThreadId = uncertainThreadId ?? newThreadId();
   let requestMayHaveStarted = false;
   try {
