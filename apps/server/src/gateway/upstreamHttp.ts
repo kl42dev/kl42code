@@ -187,6 +187,57 @@ function failEvent(failure: GatewayFailure): GatewayEvent {
   return { type: "failed", failure };
 }
 
+function createSseEventByteLimiter(maxEventBytes: number): (chunk: Uint8Array) => boolean {
+  let currentEventBytes = 0;
+  let atLineStart = true;
+  let pendingCr = false;
+  let blankLineAfterCr = false;
+
+  return (chunk: Uint8Array): boolean => {
+    for (let i = 0; i < chunk.byteLength; i += 1) {
+      const b = chunk[i]!;
+      if (pendingCr) {
+        pendingCr = false;
+        if (b === 0x0a) {
+          if (blankLineAfterCr) {
+            blankLineAfterCr = false;
+            continue;
+          }
+          currentEventBytes += 1;
+          if (currentEventBytes > maxEventBytes) return false;
+          continue;
+        }
+        if (blankLineAfterCr) {
+          blankLineAfterCr = false;
+        }
+      }
+
+      if (b === 0x0d || b === 0x0a) {
+        if (atLineStart) {
+          currentEventBytes = 0;
+          if (b === 0x0d) {
+            pendingCr = true;
+            blankLineAfterCr = true;
+          }
+          continue;
+        }
+        currentEventBytes += 1;
+        if (currentEventBytes > maxEventBytes) return false;
+        atLineStart = true;
+        if (b === 0x0d) {
+          pendingCr = true;
+        }
+        continue;
+      }
+
+      atLineStart = false;
+      currentEventBytes += 1;
+      if (currentEventBytes > maxEventBytes) return false;
+    }
+    return true;
+  };
+}
+
 export function containsCredential(value: string, secret: string): boolean {
   return secret.length > 0 && value.includes(secret);
 }
@@ -620,6 +671,7 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
     }
 
     const filteredDecoder = createCredentialReflectionDecoder(options.decoder, key);
+    const checkEventByteLimit = createSseEventByteLimiter(limits.maxSseEventBytes);
     const textDecoder = new TextDecoder("utf-8", { fatal: false });
     const pendingEvents: Sse.Event[] = [];
     const parser = Sse.makeParser(
@@ -686,7 +738,7 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
       }
 
       const totalBytes = state.totalBytes + next.bytes.byteLength;
-      if (totalBytes > limits.maxOutputBytes) {
+      if (totalBytes > limits.maxOutputBytes || !checkEventByteLimit(next.bytes)) {
         destroyHandles();
         return [
           [failEvent({ code: "invalid-upstream-response" })],

@@ -1005,4 +1005,76 @@ describe("upstreamChatCompletions", () => {
       }
     }),
   );
+
+  it.live(
+    "enforces maxSseEventBytes on raw UTF-8 bytes before dispatch across single, split, and multibyte feeds",
+    () =>
+      Effect.gen(function* () {
+        const makeFrame = (content: string) =>
+          `data: ${JSON.stringify({ id: "c_lim", object: "chat.completion.chunk", choices: [{ index: 0, delta: { content }, finish_reason: null }] })}\n\n`;
+        const doneTail = `data: ${JSON.stringify({ id: "c_lim", object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`;
+
+        const oversizedSingle = Buffer.from(`${makeFrame("x".repeat(512))}${doneTail}`, "utf8");
+        // 55 three-byte UTF-8 characters: UTF-16 length is ~160 (< 220), UTF-8 byte length is ~270 (> 220).
+        const multibyteFrame = Buffer.from(`${makeFrame("漢".repeat(55))}${doneTail}`, "utf8");
+        const multiSmallFrames = Buffer.from(
+          `${makeFrame("a".repeat(30))}${makeFrame("b".repeat(30))}${makeFrame("c".repeat(30))}${doneTail}`,
+          "utf8",
+        );
+
+        let scenario = 0;
+        const origin = yield* startHttpStub((_req, res) => {
+          scenario += 1;
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          if (scenario === 1) {
+            // One oversized event in a single write
+            res.end(oversizedSingle);
+          } else if (scenario === 2) {
+            // Same oversized event split into 64-byte writes
+            for (let offset = 0; offset < oversizedSingle.byteLength; offset += 64) {
+              res.write(oversizedSingle.subarray(offset, offset + 64));
+            }
+            res.end();
+          } else if (scenario === 3) {
+            // Multibyte UTF-8 event split mid-character
+            for (let offset = 0; offset < multibyteFrame.byteLength; offset += 17) {
+              res.write(multibyteFrame.subarray(offset, offset + 17));
+            }
+            res.end();
+          } else {
+            // Multiple small valid events in one write whose combined bytes exceed 220
+            res.end(multiSmallFrames);
+          }
+        });
+
+        const run = () =>
+          Effect.scoped(
+            callUpstreamChatCompletions(flashRoute.id, FIXTURE_KEY, firstRoundRequest).pipe(
+              Effect.flatMap(Stream.runCollect),
+            ),
+          ).pipe(
+            Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin),
+            Effect.provideService(GatewayUpstreamLimitsRef, {
+              ...DEFAULT_GATEWAY_UPSTREAM_LIMITS,
+              maxSseEventBytes: 220,
+            }),
+          );
+
+        for (const label of ["single-feed", "split-feed", "multibyte-feed"] as const) {
+          const events = yield* run();
+          expect(events, label).toEqual([
+            { type: "failed", failure: { code: "invalid-upstream-response" } },
+          ]);
+        }
+
+        const smallEvents = yield* run();
+        expect(smallEvents.at(-1)).toEqual({ type: "completed", stopReason: "end-turn" });
+        expect(
+          smallEvents
+            .filter((e) => e.type === "text-delta")
+            .map((e) => (e.type === "text-delta" ? e.text : ""))
+            .join(""),
+        ).toBe(`${"a".repeat(30)}${"b".repeat(30)}${"c".repeat(30)}`);
+      }),
+  );
 });
