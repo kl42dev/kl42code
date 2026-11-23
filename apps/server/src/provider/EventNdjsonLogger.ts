@@ -39,6 +39,7 @@ const MAX_RECORD_CHARACTERS = 64 * 1024;
 const MAX_RECORD_FIELDS = 1_024;
 const MAX_RECORD_DEPTH = 16;
 const MAX_EMBEDDED_JSON_DEPTH = 3;
+const MAX_TO_JSON_DEPTH = 4;
 const GLOBAL_THREAD_SEGMENT = "_global";
 const LOG_SCOPE = "provider-observability";
 const encodeUnknownJsonString = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
@@ -83,8 +84,10 @@ const IMAGE_PARENT_KEYS = new Set(["image", "inlinedata", "inline_data", "image_
 const MIGHT_CONTAIN_MEDIA_JSON_HINT =
   /image|base64|data:|inlinedata|inline_data|b64_json|b64json|buffer|\\u/i;
 const MALFORMED_IMAGE_JSON_HINT =
-  /"(?:type|mimeType|mime_type|media_type|mediaType|mime|contentType|content_type)"\s*:\s*"image|"(?:inlineData|inline_data|b64_json|b64Json|base64Data|base64_data|imageData|image_data)"\s*:/i;
-const INLINE_SVG_DATA_URL_PATTERN = /data:image\/svg\+xml[^,\s"'`<>]*,<svg[\s\S]*?<\/svg>/gi;
+  /\\?"(?:type|mimeType|mime_type|media_type|mediaType|mime|contentType|content_type)\\?"\s*:\s*\\?"image|\\?"(?:inlineData|inline_data|b64_json|b64Json|base64Data|base64_data|imageData|image_data)\\?"\s*:/i;
+const INLINE_SVG_DATA_URL_PATTERN =
+  /data:image\/svg\+xml[^,\s"'`<>]*,\s*(?:<\?xml[\s\S]*?\?>\s*|<!--[\s\S]*?-->\s*|<!doctype[^>]*>\s*){0,4}<svg\b[\s\S]*?<\/svg>/gi;
+const UNCLOSED_INLINE_SVG_DATA_URL_PATTERN = /data:image\/svg\+xml[^,\s"'`<>]*,\s*</i;
 const EMBEDDED_IMAGE_DATA_URL_PATTERN =
   /data:(image\/[a-z0-9.+-]{1,64})((?:;[^,\s"'`<>()[\]{}]{0,64}){0,4}),([^\s"'`<>()[\]{}]*)/gi;
 const OPAQUE_IMAGE_DATA_URL_PATTERN = /data:image\/[^\s"'`<>()[\]{}]*/gi;
@@ -370,7 +373,15 @@ interface SanitizeBudget {
   remainingCharacters: number;
   remainingFields: number;
   exceeded: boolean;
+  mutated: number;
   readonly ancestors: WeakSet<object>;
+}
+
+function formatOmittedMediaPlaceholder(meta: OmittedMediaMetadata): string {
+  const parts = ["omittedMedia"];
+  if (meta.mimeType !== undefined) parts.push(`mimeType=${meta.mimeType}`);
+  if (meta.approxBytes !== undefined) parts.push(`approxBytes=${meta.approxBytes}`);
+  return `[${parts.join(" ")}]`;
 }
 
 function normalizeSafeImageMimeType(value: unknown): string | undefined {
@@ -467,6 +478,9 @@ function replaceEmbeddedImageDataUrls(value: string): string | OmittedMediaMetad
       commaIndex === -1 ? match.length : Math.max(0, match.length - commaIndex - 1);
     return `[omittedMedia mimeType=image/svg+xml approxBytes=${approxBytes}]`;
   });
+  if (UNCLOSED_INLINE_SVG_DATA_URL_PATTERN.test(replaced)) {
+    return OPAQUE_OMITTED_MEDIA;
+  }
   replaced = replaced.replace(
     EMBEDDED_IMAGE_DATA_URL_PATTERN,
     (_full, rawMime: string, params: string, body: string) => {
@@ -601,7 +615,10 @@ function sanitizeStringValue(
     value.slice(start, start + 11).toLowerCase() === "data:image/"
   ) {
     const parsed = parseStandaloneImageDataUrl(value.trim());
-    if (parsed !== null) return parsed;
+    if (parsed !== null) {
+      budget.mutated += 1;
+      return parsed;
+    }
   }
 
   if (value.length > MAX_RECORD_CHARACTERS) {
@@ -612,17 +629,22 @@ function sanitizeStringValue(
   if (trimmed.length > 0) {
     const first = trimmed.charCodeAt(0);
     const last = trimmed.charCodeAt(trimmed.length - 1);
-    const looksLikeJson = (first === 0x7b && last === 0x7d) || (first === 0x5b && last === 0x5d);
-    const looksLikeTruncatedJson = !looksLikeJson && (first === 0x7b || first === 0x5b);
+    const isJsonContainer = (first === 0x7b && last === 0x7d) || (first === 0x5b && last === 0x5d);
+    const isJsonString = trimmed.length >= 2 && first === 0x22 && last === 0x22;
+    const looksLikeJson = isJsonContainer || isJsonString;
+    const looksLikeTruncatedJson =
+      !looksLikeJson && (first === 0x7b || first === 0x5b || first === 0x22);
 
     if (looksLikeJson) {
       if (jsonDepth >= MAX_EMBEDDED_JSON_DEPTH) {
         if (MALFORMED_IMAGE_JSON_HINT.test(trimmed)) {
+          budget.mutated += 1;
           return OPAQUE_OMITTED_MEDIA;
         }
       } else if (MIGHT_CONTAIN_MEDIA_JSON_HINT.test(trimmed)) {
         try {
           const parsed: unknown = JSON.parse(trimmed);
+          const beforeMutated = budget.mutated;
           const sanitized = sanitizeUnknownValue(
             parsed,
             undefined,
@@ -630,11 +652,13 @@ function sanitizeStringValue(
             budget,
             depth + 1,
             jsonDepth + 1,
+            0,
           );
           if (budget.exceeded) {
+            budget.mutated += 1;
             return OPAQUE_OMITTED_MEDIA;
           }
-          if (sanitized !== parsed) {
+          if (budget.mutated !== beforeMutated) {
             try {
               return JSON.stringify(sanitized);
             } catch {
@@ -644,16 +668,42 @@ function sanitizeStringValue(
           return value;
         } catch {
           if (MALFORMED_IMAGE_JSON_HINT.test(trimmed)) {
+            budget.mutated += 1;
             return OPAQUE_OMITTED_MEDIA;
           }
         }
       }
     } else if (looksLikeTruncatedJson && MALFORMED_IMAGE_JSON_HINT.test(trimmed)) {
+      budget.mutated += 1;
       return OPAQUE_OMITTED_MEDIA;
     }
   }
 
-  return replaceEmbeddedImageDataUrls(value);
+  const replaced = replaceEmbeddedImageDataUrls(value);
+  if (replaced !== value) {
+    budget.mutated += 1;
+  }
+  return replaced;
+}
+
+function sanitizeObjectKey(
+  key: string,
+  budget: SanitizeBudget,
+  depth: number,
+  jsonDepth: number,
+): string {
+  if (key.length === 0) return key;
+  const trimmed = key.trim();
+  const first = trimmed.length > 0 ? trimmed.charCodeAt(0) : 0;
+  const mayContainMedia =
+    first === 0x7b || first === 0x5b || first === 0x22 || /data:image\//i.test(key);
+  if (!mayContainMedia) return key;
+  const sanitized = sanitizeStringValue(key, budget, depth, jsonDepth);
+  if (typeof sanitized !== "string") {
+    budget.mutated += 1;
+    return formatOmittedMediaPlaceholder(sanitized);
+  }
+  return sanitized;
 }
 
 function sanitizeUnknownValue(
@@ -663,6 +713,7 @@ function sanitizeUnknownValue(
   budget: SanitizeBudget,
   depth: number,
   jsonDepth: number,
+  toJsonDepth: number,
 ): unknown {
   if (typeof value === "string") {
     const sanitized = sanitizeStringValue(value, budget, depth, jsonDepth);
@@ -677,14 +728,8 @@ function sanitizeUnknownValue(
     return sanitized;
   }
   if (typeof value !== "object" || value === null) return value;
-  if (isOmittedMediaMetadata(value)) {
-    budget.remainingCharacters -= 64;
-    if (budget.remainingCharacters < 0) {
-      budget.exceeded = true;
-    }
-    return value;
-  }
   if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+    budget.mutated += 1;
     budget.remainingCharacters -= 64;
     if (budget.remainingCharacters < 0) {
       budget.exceeded = true;
@@ -696,11 +741,68 @@ function sanitizeUnknownValue(
     return value;
   }
   if (depth > MAX_RECORD_DEPTH) {
-    budget.remainingCharacters -= 32;
+    budget.mutated += 1;
+    budget.remainingCharacters -= 64;
     if (budget.remainingCharacters < 0) {
       budget.exceeded = true;
     }
     return OPAQUE_OMITTED_MEDIA;
+  }
+
+  let toJson: unknown;
+  try {
+    toJson = Reflect.get(value, "toJSON");
+  } catch {
+    budget.mutated += 1;
+    budget.remainingCharacters -= 64;
+    if (budget.remainingCharacters < 0) {
+      budget.exceeded = true;
+    }
+    return OPAQUE_OMITTED_MEDIA;
+  }
+  if (typeof toJson === "function") {
+    if (toJsonDepth >= MAX_TO_JSON_DEPTH) {
+      budget.mutated += 1;
+      budget.remainingCharacters -= 64;
+      if (budget.remainingCharacters < 0) {
+        budget.exceeded = true;
+      }
+      return OPAQUE_OMITTED_MEDIA;
+    }
+    let serialized: unknown;
+    try {
+      serialized = Reflect.apply(toJson, value, [parentKey ?? ""]);
+    } catch {
+      budget.mutated += 1;
+      budget.remainingCharacters -= 64;
+      if (budget.remainingCharacters < 0) {
+        budget.exceeded = true;
+      }
+      return OPAQUE_OMITTED_MEDIA;
+    }
+    budget.mutated += 1;
+    if (serialized !== value) {
+      budget.ancestors.add(value);
+      const result = sanitizeUnknownValue(
+        serialized,
+        parentKey,
+        inImageContext,
+        budget,
+        depth,
+        jsonDepth,
+        toJsonDepth + 1,
+      );
+      budget.ancestors.delete(value);
+      return result;
+    }
+  }
+
+  if (isOmittedMediaMetadata(value)) {
+    budget.remainingCharacters -= 64;
+    if (budget.remainingCharacters < 0) {
+      budget.exceeded = true;
+    }
+    return makeOmittedMedia(value.mimeType, value.approxBytes);
   }
   if (Array.isArray(value)) {
     if (value.length > budget.remainingFields) {
@@ -708,7 +810,7 @@ function sanitizeUnknownValue(
       return value;
     }
     budget.ancestors.add(value);
-    let next: Array<unknown> | undefined;
+    const out: Array<unknown> = [];
     for (let index = 0; index < value.length; index += 1) {
       budget.remainingFields -= 1;
       if (budget.remainingFields < 0) {
@@ -719,25 +821,39 @@ function sanitizeUnknownValue(
       try {
         entry = Reflect.get(value, index);
       } catch {
-        next ??= value.slice();
-        next[index] = OPAQUE_OMITTED_MEDIA;
+        budget.mutated += 1;
+        out.push(OPAQUE_OMITTED_MEDIA);
         continue;
       }
-      const sanitized = sanitizeUnknownValue(entry, undefined, false, budget, depth + 1, jsonDepth);
-      if (budget.exceeded) break;
-      if (sanitized !== entry) {
-        next ??= value.slice();
-        next[index] = sanitized;
+      if (entry === undefined || typeof entry === "function" || typeof entry === "symbol") {
+        out.push(null);
+        continue;
       }
+      const sanitized = sanitizeUnknownValue(
+        entry,
+        undefined,
+        false,
+        budget,
+        depth + 1,
+        jsonDepth,
+        0,
+      );
+      if (budget.exceeded) break;
+      out.push(
+        sanitized === undefined || typeof sanitized === "function" || typeof sanitized === "symbol"
+          ? null
+          : sanitized,
+      );
     }
     budget.ancestors.delete(value);
-    return next ?? value;
+    return budget.exceeded ? value : out;
   }
 
   const record = value as Record<string, unknown>;
   let keys: ReadonlyArray<string>;
   try {
     if (Reflect.get(record, "type") === "Buffer" && Array.isArray(Reflect.get(record, "data"))) {
+      budget.mutated += 1;
       budget.remainingCharacters -= 64;
       if (budget.remainingCharacters < 0) {
         budget.exceeded = true;
@@ -746,6 +862,7 @@ function sanitizeUnknownValue(
     }
     keys = Object.keys(record);
   } catch {
+    budget.mutated += 1;
     return OPAQUE_OMITTED_MEDIA;
   }
   if (keys.length > budget.remainingFields) {
@@ -763,10 +880,12 @@ function sanitizeUnknownValue(
     imageGenerationRecord = isImageGenerationRecord(record);
     imageRecord = isTypedImageRecord(record, parentKey, inImageContext);
   } catch {
+    budget.mutated += 1;
     return OPAQUE_OMITTED_MEDIA;
   }
   if (malformedMime) {
-    budget.remainingCharacters -= 32;
+    budget.mutated += 1;
+    budget.remainingCharacters -= 64;
     if (budget.remainingCharacters < 0) {
       budget.exceeded = true;
     }
@@ -774,15 +893,25 @@ function sanitizeUnknownValue(
   }
 
   budget.ancestors.add(value);
-  let next: Record<string, unknown> | undefined;
+  const out: Record<string, unknown> = {};
   let omittedField = false;
   let opaquePayload = false;
   let approxBytes: number | undefined;
   let urlMime: string | undefined;
 
   for (const key of keys) {
+    const safeKeyBase = sanitizeObjectKey(key, budget, depth + 1, jsonDepth);
+    if (budget.exceeded) break;
+    let safeKey = safeKeyBase;
+    if (safeKey !== key && Object.hasOwn(out, safeKey)) {
+      let suffix = 2;
+      while (Object.hasOwn(out, `${safeKeyBase}#${suffix}`)) {
+        suffix += 1;
+      }
+      safeKey = `${safeKeyBase}#${suffix}`;
+    }
     budget.remainingFields -= 1;
-    budget.remainingCharacters -= key.length;
+    budget.remainingCharacters -= Math.max(key.length, safeKey.length);
     if (budget.remainingFields < 0 || budget.remainingCharacters < 0) {
       budget.exceeded = true;
       break;
@@ -791,8 +920,11 @@ function sanitizeUnknownValue(
     try {
       entry = Reflect.get(record, key);
     } catch {
-      next ??= { ...record };
-      next[key] = OPAQUE_OMITTED_MEDIA;
+      budget.mutated += 1;
+      out[safeKey] = OPAQUE_OMITTED_MEDIA;
+      continue;
+    }
+    if (entry === undefined || typeof entry === "function" || typeof entry === "symbol") {
       continue;
     }
 
@@ -802,8 +934,7 @@ function sanitizeUnknownValue(
     ) {
       if (typeof entry === "string") {
         if (entry.length > 0) {
-          next ??= { ...record };
-          delete next[key];
+          budget.mutated += 1;
           omittedField = true;
           const parsedUrl = parseStandaloneImageDataUrl(entry.trim());
           if (parsedUrl !== null) {
@@ -820,14 +951,12 @@ function sanitizeUnknownValue(
           continue;
         }
       } else if (ArrayBuffer.isView(entry) || entry instanceof ArrayBuffer) {
-        next ??= { ...record };
-        delete next[key];
+        budget.mutated += 1;
         omittedField = true;
         approxBytes ??= entry.byteLength;
         continue;
       } else if (Array.isArray(entry)) {
-        next ??= { ...record };
-        delete next[key];
+        budget.mutated += 1;
         omittedField = true;
         approxBytes ??= entry.length;
         continue;
@@ -844,11 +973,15 @@ function sanitizeUnknownValue(
       budget,
       depth + 1,
       jsonDepth,
+      0,
     );
     if (budget.exceeded) break;
-    if (sanitized !== entry) {
-      next ??= { ...record };
-      next[key] = sanitized;
+    if (
+      sanitized !== undefined &&
+      typeof sanitized !== "function" &&
+      typeof sanitized !== "symbol"
+    ) {
+      out[safeKey] = sanitized;
     }
   }
 
@@ -860,20 +993,19 @@ function sanitizeUnknownValue(
     if (opaquePayload && resolvedMime === undefined && !imageGenerationRecord) {
       return OPAQUE_OMITTED_MEDIA;
     }
-    next ??= { ...record };
-    next.omittedMedia = true;
+    out.omittedMedia = true;
     if (resolvedMime !== undefined) {
-      next.mimeType = resolvedMime;
+      out.mimeType = resolvedMime;
     }
     if (!opaquePayload && approxBytes !== undefined) {
-      next.approxBytes = approxBytes;
+      out.approxBytes = approxBytes;
     }
     budget.remainingCharacters -= 48;
     if (budget.remainingCharacters < 0) {
       budget.exceeded = true;
     }
   }
-  return next ?? value;
+  return out;
 }
 
 function sanitizeStringForSummary(value: string): string | OmittedMediaMetadata {
@@ -881,6 +1013,7 @@ function sanitizeStringForSummary(value: string): string | OmittedMediaMetadata 
     remainingCharacters: MAX_RECORD_CHARACTERS,
     remainingFields: MAX_RECORD_FIELDS,
     exceeded: false,
+    mutated: 0,
     ancestors: new WeakSet<object>(),
   };
   return sanitizeStringValue(value, budget, 0, 0);
@@ -985,10 +1118,11 @@ export function boundProviderEventForLogging(event: unknown): unknown {
     remainingCharacters: MAX_RECORD_CHARACTERS,
     remainingFields: MAX_RECORD_FIELDS,
     exceeded: false,
+    mutated: 0,
     ancestors: new WeakSet<object>(),
   };
   try {
-    const sanitized = sanitizeUnknownValue(event, undefined, false, budget, 0, 0);
+    const sanitized = sanitizeUnknownValue(event, undefined, false, budget, 0, 0, 0);
     if (!budget.exceeded) return sanitized;
   } catch {}
   return summarizeProviderEvent(event);
