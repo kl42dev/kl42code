@@ -17,6 +17,7 @@ import type {
   GatewayUsage,
 } from "./exchange.ts";
 import {
+  DEFAULT_GATEWAY_UPSTREAM_LIMITS,
   containsCredential,
   decodeJsonValue,
   encodeJsonValue,
@@ -659,14 +660,40 @@ function formatSseFrame(eventName: string, payload: unknown): string {
   });
 }
 
+type BufferedStreamBlock =
+  | {
+      readonly kind: "text";
+      readonly deltas: string[];
+      ended: boolean;
+      bytes: number;
+    }
+  | {
+      readonly kind: "tool_use";
+      readonly callId: string;
+      readonly name: string;
+      readonly deltas: string[];
+      ended: boolean;
+      bytes: number;
+    };
+
 export function encodeMessagesStream(
   events: Stream.Stream<GatewayEvent>,
-  options: { readonly model: string; readonly messageId?: string },
+  options: {
+    readonly model: string;
+    readonly messageId?: string;
+    readonly maxBufferedBytes?: number;
+  },
 ): Stream.Stream<string> {
   return Stream.suspend(() => {
     const messageId = options.messageId ?? createMessageId();
+    const maxBufferedBytes =
+      options.maxBufferedBytes ?? DEFAULT_GATEWAY_UPSTREAM_LIMITS.maxOutputBytes;
     let started = false;
     let terminated = false;
+    let activeIndex = 0;
+    let activeKind: "text" | "tool_use" | undefined;
+    const bufferedBlocks = new Map<number, BufferedStreamBlock>();
+    let bufferedBytes = 0;
 
     const ensureStart = (frames: string[]) => {
       if (started) return;
@@ -688,77 +715,233 @@ export function encodeMessagesStream(
       );
     };
 
+    const failStream = (frames: string[], failure: GatewayFailure) => {
+      terminated = true;
+      bufferedBlocks.clear();
+      bufferedBytes = 0;
+      frames.push(formatSseFrame("error", formatMessagesError(failure).body));
+      return frames;
+    };
+
+    const emitTextStart = (frames: string[], index: number) => {
+      ensureStart(frames);
+      frames.push(
+        formatSseFrame("content_block_start", {
+          type: "content_block_start",
+          index,
+          content_block: { type: "text", text: "" },
+        }),
+      );
+    };
+
+    const emitTextDelta = (frames: string[], index: number, text: string) => {
+      ensureStart(frames);
+      frames.push(
+        formatSseFrame("content_block_delta", {
+          type: "content_block_delta",
+          index,
+          delta: { type: "text_delta", text },
+        }),
+      );
+    };
+
+    const emitToolStart = (frames: string[], index: number, callId: string, name: string) => {
+      ensureStart(frames);
+      frames.push(
+        formatSseFrame("content_block_start", {
+          type: "content_block_start",
+          index,
+          content_block: {
+            type: "tool_use",
+            id: callId,
+            name,
+            input: {},
+          },
+        }),
+      );
+    };
+
+    const emitToolDelta = (frames: string[], index: number, partialJson: string) => {
+      ensureStart(frames);
+      frames.push(
+        formatSseFrame("content_block_delta", {
+          type: "content_block_delta",
+          index,
+          delta: { type: "input_json_delta", partial_json: partialJson },
+        }),
+      );
+    };
+
+    const emitBlockStop = (frames: string[], index: number) => {
+      frames.push(
+        formatSseFrame("content_block_stop", {
+          type: "content_block_stop",
+          index,
+        }),
+      );
+    };
+
+    const drainBuffered = (frames: string[]) => {
+      while (activeKind === undefined) {
+        const next = bufferedBlocks.get(activeIndex);
+        if (next === undefined) break;
+        bufferedBlocks.delete(activeIndex);
+        bufferedBytes -= next.bytes;
+        if (next.kind === "text") {
+          emitTextStart(frames, activeIndex);
+          for (const text of next.deltas) {
+            emitTextDelta(frames, activeIndex, text);
+          }
+          activeKind = "text";
+        } else {
+          emitToolStart(frames, activeIndex, next.callId, next.name);
+          for (const partialJson of next.deltas) {
+            emitToolDelta(frames, activeIndex, partialJson);
+          }
+          activeKind = "tool_use";
+        }
+        if (next.ended) {
+          emitBlockStop(frames, activeIndex);
+          activeIndex += 1;
+          activeKind = undefined;
+        }
+      }
+    };
+
     const handleEvent = (event: GatewayEvent): readonly string[] => {
       if (terminated) return [];
       const frames: string[] = [];
 
       switch (event.type) {
         case "text-start":
-          ensureStart(frames);
-          frames.push(
-            formatSseFrame("content_block_start", {
-              type: "content_block_start",
-              index: event.index,
-              content_block: { type: "text", text: "" },
-            }),
-          );
+          if (event.index < activeIndex) {
+            return failStream(frames, { code: "invalid-upstream-response" });
+          }
+          if (event.index === activeIndex) {
+            if (activeKind !== undefined) {
+              return failStream(frames, { code: "invalid-upstream-response" });
+            }
+            activeKind = "text";
+            emitTextStart(frames, event.index);
+            return frames;
+          }
+          if (bufferedBlocks.has(event.index)) {
+            return failStream(frames, { code: "invalid-upstream-response" });
+          }
+          bufferedBlocks.set(event.index, { kind: "text", deltas: [], ended: false, bytes: 0 });
           return frames;
 
-        case "text-delta":
-          ensureStart(frames);
-          frames.push(
-            formatSseFrame("content_block_delta", {
-              type: "content_block_delta",
-              index: event.index,
-              delta: { type: "text_delta", text: event.text },
-            }),
-          );
+        case "text-delta": {
+          if (event.index < activeIndex) {
+            return failStream(frames, { code: "invalid-upstream-response" });
+          }
+          if (event.index === activeIndex) {
+            if (activeKind !== "text") {
+              return failStream(frames, { code: "invalid-upstream-response" });
+            }
+            emitTextDelta(frames, event.index, event.text);
+            return frames;
+          }
+          const buffered = bufferedBlocks.get(event.index);
+          if (buffered === undefined || buffered.kind !== "text" || buffered.ended) {
+            return failStream(frames, { code: "invalid-upstream-response" });
+          }
+          const deltaBytes = Buffer.byteLength(event.text, "utf8");
+          bufferedBytes += deltaBytes;
+          buffered.bytes += deltaBytes;
+          if (bufferedBytes > maxBufferedBytes) {
+            return failStream(frames, { code: "invalid-upstream-response" });
+          }
+          buffered.deltas.push(event.text);
           return frames;
+        }
 
-        case "tool-call-start":
-          ensureStart(frames);
-          frames.push(
-            formatSseFrame("content_block_start", {
-              type: "content_block_start",
-              index: event.index,
-              content_block: {
-                type: "tool_use",
-                id: event.callId,
-                name: event.name,
-                input: {},
-              },
-            }),
-          );
+        case "tool-call-start": {
+          if (event.index < activeIndex) {
+            return failStream(frames, { code: "invalid-upstream-response" });
+          }
+          if (event.index === activeIndex) {
+            if (activeKind !== undefined) {
+              return failStream(frames, { code: "invalid-upstream-response" });
+            }
+            activeKind = "tool_use";
+            emitToolStart(frames, event.index, event.callId, event.name);
+            return frames;
+          }
+          if (bufferedBlocks.has(event.index)) {
+            return failStream(frames, { code: "invalid-upstream-response" });
+          }
+          const metaBytes =
+            Buffer.byteLength(event.callId, "utf8") + Buffer.byteLength(event.name, "utf8");
+          bufferedBytes += metaBytes;
+          if (bufferedBytes > maxBufferedBytes) {
+            return failStream(frames, { code: "invalid-upstream-response" });
+          }
+          bufferedBlocks.set(event.index, {
+            kind: "tool_use",
+            callId: event.callId,
+            name: event.name,
+            deltas: [],
+            ended: false,
+            bytes: metaBytes,
+          });
           return frames;
+        }
 
-        case "tool-arguments-delta":
-          ensureStart(frames);
-          frames.push(
-            formatSseFrame("content_block_delta", {
-              type: "content_block_delta",
-              index: event.index,
-              delta: { type: "input_json_delta", partial_json: event.partialJson },
-            }),
-          );
+        case "tool-arguments-delta": {
+          if (event.index < activeIndex) {
+            return failStream(frames, { code: "invalid-upstream-response" });
+          }
+          if (event.index === activeIndex) {
+            if (activeKind !== "tool_use") {
+              return failStream(frames, { code: "invalid-upstream-response" });
+            }
+            emitToolDelta(frames, event.index, event.partialJson);
+            return frames;
+          }
+          const buffered = bufferedBlocks.get(event.index);
+          if (buffered === undefined || buffered.kind !== "tool_use" || buffered.ended) {
+            return failStream(frames, { code: "invalid-upstream-response" });
+          }
+          const deltaBytes = Buffer.byteLength(event.partialJson, "utf8");
+          bufferedBytes += deltaBytes;
+          buffered.bytes += deltaBytes;
+          if (bufferedBytes > maxBufferedBytes) {
+            return failStream(frames, { code: "invalid-upstream-response" });
+          }
+          buffered.deltas.push(event.partialJson);
           return frames;
+        }
 
-        case "block-end":
-          frames.push(
-            formatSseFrame("content_block_stop", {
-              type: "content_block_stop",
-              index: event.index,
-            }),
-          );
+        case "block-end": {
+          if (event.index < activeIndex) {
+            return failStream(frames, { code: "invalid-upstream-response" });
+          }
+          if (event.index === activeIndex) {
+            if (activeKind === undefined) {
+              return failStream(frames, { code: "invalid-upstream-response" });
+            }
+            emitBlockStop(frames, event.index);
+            activeIndex += 1;
+            activeKind = undefined;
+            drainBuffered(frames);
+            return frames;
+          }
+          const buffered = bufferedBlocks.get(event.index);
+          if (buffered === undefined || buffered.ended) {
+            return failStream(frames, { code: "invalid-upstream-response" });
+          }
+          buffered.ended = true;
           return frames;
+        }
 
         case "continuation":
-          terminated = true;
-          frames.push(
-            formatSseFrame("error", formatMessagesError({ code: "unsupported-input" }).body),
-          );
-          return frames;
+          return failStream(frames, { code: "unsupported-input" });
 
         case "completed": {
+          if (activeKind !== undefined || bufferedBlocks.size > 0) {
+            return failStream(frames, { code: "invalid-upstream-response" });
+          }
           ensureStart(frames);
           terminated = true;
           const stop = mapStopReasonOut(event);
@@ -775,9 +958,7 @@ export function encodeMessagesStream(
 
         case "failed":
           // Close after the terminal error without emitting message_stop or completing partial tool calls.
-          terminated = true;
-          frames.push(formatSseFrame("error", formatMessagesError(event.failure).body));
-          return frames;
+          return failStream(frames, event.failure);
       }
     };
 

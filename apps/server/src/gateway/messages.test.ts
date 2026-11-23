@@ -11,6 +11,7 @@ import * as NodeStreamConsumers from "node:stream/consumers";
 
 import type { GatewayEvent, GatewayFailure, GatewayUpstream } from "./exchange.ts";
 import chatFixture from "./fixtures/chat-completions.json" with { type: "json" };
+import chatInterleavedToolsFixture from "./fixtures/chat-interleaved-tools.json" with { type: "json" };
 import messagesFixture from "./fixtures/messages.json" with { type: "json" };
 import {
   encodeMessagesResponse,
@@ -874,6 +875,106 @@ describe("messages frontend", () => {
           expect(result.some((f) => f.event === "message_stop")).toBe(false);
           expect(result.at(-1)?.event).toBe("error");
         }
+      }),
+  );
+
+  it.live(
+    "serializes interleaved two-tool Chat deltas as sequential Messages blocks and builds final content",
+    () =>
+      Effect.gen(function* () {
+        const origin = yield* startHttpStub((_req, res) => {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          for (const payload of chatInterleavedToolsFixture.events) {
+            const data = typeof payload === "string" ? payload : JSON.stringify(payload);
+            res.write(`data: ${data}\n\n`);
+          }
+          res.end();
+        });
+
+        const sseResult = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const res = yield* executeMessagesExchange({
+              vendor: "glm",
+              path: "/v1/messages?beta=true",
+              body: {
+                model: "glm-5.3-flash",
+                max_tokens: 64,
+                stream: true,
+                messages: [{ role: "user", content: "run two tools" }],
+              },
+              apiKey: FIXTURE_KEY,
+              upstream: callUpstreamChatCompletions,
+              messageId: "msg_interleaved_sse",
+            });
+            expect(res.kind).toBe("sse");
+            if (res.kind !== "sse") throw new Error("Expected SSE");
+            return parseSseFrames(yield* Stream.runCollect(res.stream));
+          }),
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+        // Blocks must be strictly sequential: block 0 starts, streams, and stops before block 1 starts.
+        expect(
+          sseResult.map((f) => {
+            const d = f.data as Record<string, unknown>;
+            return "index" in d ? `${f.event}:${String(d.index)}` : f.event;
+          }),
+        ).toEqual([
+          "message_start",
+          "content_block_start:0",
+          "content_block_delta:0",
+          "content_block_delta:0",
+          "content_block_stop:0",
+          "content_block_start:1",
+          "content_block_delta:1",
+          "content_block_delta:1",
+          "content_block_stop:1",
+          "message_delta",
+          "message_stop",
+        ]);
+
+        const jsonResult = yield* Effect.scoped(
+          executeMessagesExchange({
+            vendor: "glm",
+            path: "/v1/messages",
+            body: {
+              model: "glm-5.3-flash",
+              max_tokens: 64,
+              stream: false,
+              messages: [{ role: "user", content: "run two tools" }],
+            },
+            apiKey: FIXTURE_KEY,
+            upstream: callUpstreamChatCompletions,
+            messageId: "msg_interleaved_json",
+          }),
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+        expect(jsonResult.kind).toBe("json");
+        if (jsonResult.kind === "json") {
+          expect(jsonResult.body.content).toEqual([
+            { type: "tool_use", id: "call_a", name: "fixture_echo", input: { value: "first" } },
+            { type: "tool_use", id: "call_b", name: "fixture_echo", input: { value: "second" } },
+          ]);
+        }
+
+        // Later-block buffering is bounded and fails cleanly when exceeded.
+        const overBufferFrames = parseSseFrames(
+          yield* Stream.runCollect(
+            encodeMessagesStream(
+              Stream.fromArray<GatewayEvent>([
+                { type: "tool-call-start", index: 0, callId: "call_a", name: "fixture_echo" },
+                { type: "tool-call-start", index: 1, callId: "call_b", name: "fixture_echo" },
+                { type: "tool-arguments-delta", index: 1, partialJson: "x".repeat(128) },
+                { type: "block-end", index: 0 },
+                { type: "block-end", index: 1 },
+                { type: "completed", stopReason: "tool-calls" },
+              ]),
+              { model: "glm-5.3-flash", messageId: "msg_overbuf", maxBufferedBytes: 64 },
+            ),
+          ),
+        );
+        expect(overBufferFrames.at(-1)?.event).toBe("error");
+        expect(overBufferFrames.some((f) => f.event === "content_block_stop")).toBe(false);
+        expect(overBufferFrames.some((f) => f.event === "message_stop")).toBe(false);
       }),
   );
 });

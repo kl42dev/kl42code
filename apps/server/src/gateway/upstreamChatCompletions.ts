@@ -409,9 +409,6 @@ function createUpstreamChatCompletionsDecoder(maxToolArgumentsBytes: number): Ss
             return fail({ code: "invalid-upstream-response" });
           }
           if (delta.content.length > 0) {
-            if (openToolCalls.size > 0 && !closeOpenBlocks(events)) {
-              return fail({ code: "invalid-upstream-response" });
-            }
             if (openTextBlockIndex === undefined) {
               openTextBlockIndex = nextBlockIndex++;
               events.push({ type: "text-start", index: openTextBlockIndex });

@@ -874,4 +874,70 @@ describe("upstreamChatCompletions", () => {
         }
       }),
   );
+
+  it.live("keeps a Chat tool call live across intervening text deltas until [DONE]", () =>
+    Effect.gen(function* () {
+      const origin = yield* startHttpStub((_req, res) => {
+        writeDataOnlySse(res, [
+          {
+            id: "c_interleave",
+            object: "chat.completion.chunk",
+            choices: [
+              {
+                index: 0,
+                delta: {
+                  tool_calls: [
+                    {
+                      index: 0,
+                      id: "call_1",
+                      type: "function",
+                      function: { name: "fixture_echo", arguments: '{"value":' },
+                    },
+                  ],
+                },
+                finish_reason: null,
+              },
+            ],
+          },
+          {
+            id: "c_interleave",
+            object: "chat.completion.chunk",
+            choices: [{ index: 0, delta: { content: "thinking out loud" }, finish_reason: null }],
+          },
+          {
+            id: "c_interleave",
+            object: "chat.completion.chunk",
+            choices: [
+              {
+                index: 0,
+                delta: { tool_calls: [{ index: 0, function: { arguments: '"done"}' } }] },
+                finish_reason: null,
+              },
+            ],
+          },
+          {
+            id: "c_interleave",
+            object: "chat.completion.chunk",
+            choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+          },
+          "[DONE]",
+        ]);
+      });
+
+      const events = yield* Effect.scoped(
+        callUpstreamChatCompletions(flashRoute.id, FIXTURE_KEY, firstRoundRequest).pipe(
+          Effect.flatMap(Stream.runCollect),
+        ),
+      ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+      expect(events.at(-1)).toEqual({ type: "completed", stopReason: "tool-calls" });
+      expect(events.filter((e) => e.type === "block-end" && e.index === 0)).toHaveLength(1);
+      expect(
+        events
+          .filter((e) => e.type === "tool-arguments-delta" && e.index === 0)
+          .map((e) => (e.type === "tool-arguments-delta" ? e.partialJson : ""))
+          .join(""),
+      ).toBe('{"value":"done"}');
+    }),
+  );
 });
