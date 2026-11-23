@@ -12,6 +12,7 @@ import { useGT } from "gt-react";
 import { useEffect, useState } from "react";
 
 import { Button } from "../ui/button";
+import { WsConnectAudit } from "./WsConnectAudit";
 import {
   useWsConnectRequest,
   WsConnectConfirmButton,
@@ -27,10 +28,12 @@ const isTeamAccessLost = (result: WsConnectSettingsResult<unknown>) =>
 export function WsConnectTeams({
   settings,
   installationAdmin,
+  auditAvailable,
   userId,
 }: {
   readonly settings: WsConnectSettingsSession;
   readonly installationAdmin: boolean;
+  readonly auditAvailable: boolean;
   readonly userId: string;
 }) {
   const gt = useGT();
@@ -124,16 +127,18 @@ export function WsConnectTeams({
         />
       ) : null}
       {selected ? (
-        <TeamRoster
-          key={selected.id}
-          team={selected}
-          settings={settings}
-          userId={userId}
-          onSelfMembershipChanged={() => {
-            setSelectedId(null);
-            void refresh();
-          }}
-        />
+        <div key={selected.id} className="min-w-0 space-y-3">
+          <TeamRoster
+            team={selected}
+            settings={settings}
+            userId={userId}
+            onSelfMembershipChanged={() => {
+              setSelectedId(null);
+              void refresh();
+            }}
+          />
+          {auditAvailable ? <WsConnectAudit settings={settings} team={selected} /> : null}
+        </div>
       ) : null}
     </section>
   );

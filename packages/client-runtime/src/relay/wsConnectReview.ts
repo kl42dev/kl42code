@@ -1,7 +1,49 @@
+import {
+  WsConnectAuditTimestamp,
+  type WsConnectAuditAdminQuery,
+} from "@t3tools/contracts/wsConnectAudit";
 import type { LibraryPortableFile } from "@t3tools/contracts/libraryPortable";
 import { decodeFilePreviewText } from "@t3tools/shared/filePreview";
 import { Base64 } from "effect/encoding";
 import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+
+const isTimestamp = Schema.is(WsConnectAuditTimestamp);
+
+function wsConnectAuditDate(value: string) {
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  const utc = /^\d{4}-\d{2}-\d{2}$/u.test(trimmed)
+    ? `${trimmed}T00:00:00Z`
+    : /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/u.test(trimmed)
+      ? `${trimmed}:00Z`
+      : trimmed;
+  return isTimestamp(utc) ? utc : null;
+}
+
+export function wsConnectAuditFilters({
+  from,
+  to,
+  action,
+  actorId,
+  targetType,
+  targetId,
+}: Record<
+  "from" | "to" | "action" | "actorId" | "targetType" | "targetId",
+  string
+>): WsConnectAuditAdminQuery | null {
+  const after = wsConnectAuditDate(from);
+  const before = wsConnectAuditDate(to);
+  if (after === null || before === null) return null;
+  return {
+    ...(after && { from: after }),
+    ...(before && { to: before }),
+    ...(action.trim() && { action: action.trim() }),
+    ...(actorId.trim() && { actorId: actorId.trim() }),
+    ...(targetType.trim() && { targetType: targetType.trim() }),
+    ...(targetId.trim() && { targetId: targetId.trim() }),
+  };
+}
 
 export function wsConnectLibraryFilePreview(file: LibraryPortableFile) {
   const limit = 64 * 1024;

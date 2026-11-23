@@ -1,3 +1,8 @@
+import type {
+  WsConnectAuditAction,
+  WsConnectAuditEntry,
+  WsConnectAuditTargetType,
+} from "@t3tools/contracts/wsConnectAudit";
 import type { WsConnectLibraryDisposition } from "@t3tools/contracts/wsConnectAuth";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
@@ -73,4 +78,79 @@ export function wsConnectLibraryDispositionText(
   m: MFunctionType,
 ) {
   return m(libraryDispositions[value]);
+}
+
+const auditActions = {
+  "account.bootstrap": msg("Set up the first administrator"),
+  "account.create": msg("Reserved a username"),
+  "account.activate": msg("Activated an account"),
+  "account.rename": msg("Renamed an account"),
+  "account.close": msg("Closed an account"),
+  "account.role": msg("Changed an installation role"),
+  "account.status": msg("Changed account access"),
+  "account.password_change": msg("Changed a password"),
+  "account.password_reset": msg("Reset a password"),
+  "account.logout_all": msg("Signed out on all devices"),
+  "account.recover": msg("Recovered an administrator account"),
+  "invitation.issue": msg("Issued an invitation"),
+  "invitation.redeem": msg("Used an invitation"),
+  "invitation.revoke": msg("Revoked an invitation"),
+  "team.create": msg("Created a team"),
+  "team.rename": msg("Renamed a team"),
+  "team.archive": msg("Archived a team"),
+  "team.restore": msg("Restored a team"),
+  "membership.set": msg("Added a team member or changed their role"),
+  "membership.remove": msg("Removed a team member"),
+  "membership.recover": msg("Appointed a team administrator"),
+  "host.start": msg("Started sharing a server"),
+  "host.complete": msg("Shared a server"),
+  "host.disable": msg("Stopped sharing a server"),
+  "host.link_start": msg("Requested to share a server with a team"),
+  "host.link_approve": msg("Approved sharing a server with a team"),
+  "host.link_detach": msg("Removed a team's server access"),
+  "host.grant_set": msg("Changed someone’s server access"),
+  "host.assertion_issue": msg("Granted a server session"),
+  "library.inspect": msg("Looked inside a closed Library"),
+  "library.pull": msg("Opened a closed Library revision"),
+  "library.transfer": msg("Transferred a closed Library"),
+  "library.delete": msg("Deleted a closed Library"),
+  "library.revision_remove": msg("Removed a Library revision"),
+  "library.project_create": msg("Added a Library project"),
+  "library.project_update": msg("Updated a Library project"),
+  "library.project_remove": msg("Removed a Library project"),
+  "library.placement_set": msg("Linked a project copy"),
+  "library.placement_remove": msg("Unlinked a project copy"),
+} satisfies Record<WsConnectAuditAction, string>;
+
+const auditTargets = {
+  account: msg("Account"),
+  invitation: msg("Invitation"),
+  team: msg("Team"),
+  membership: msg("Team member"),
+  host_enrollment: msg("Shared server"),
+  host_link: msg("Server shared with a team"),
+  host_grant: msg("Server access"),
+  closed_library: msg("Closed Library"),
+  library_revision: msg("Library revision"),
+  library_project: msg("Library project"),
+  library_placement: msg("Linked project copy"),
+} satisfies Record<WsConnectAuditTargetType, string>;
+
+export function wsConnectAuditActionText(action: string, m: MFunctionType, teamView = false) {
+  if (teamView && action === "library.transfer")
+    return m(msg("Transferred a closed Library into this team"));
+  return Object.hasOwn(auditActions, action)
+    ? m(auditActions[action as WsConnectAuditAction])
+    : action;
+}
+
+export function wsConnectAuditTargetText(target: string, m: MFunctionType) {
+  return Object.hasOwn(auditTargets, target)
+    ? m(auditTargets[target as WsConnectAuditTargetType])
+    : target;
+}
+
+export function wsConnectAuditTargetName(event: WsConnectAuditEntry) {
+  const { before, after } = event.details;
+  return after?.username ?? after?.name ?? before?.username ?? before?.name ?? event.targetId;
 }

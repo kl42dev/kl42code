@@ -294,5 +294,13 @@ export function useWsConnectCursorList<Item>() {
     setPage((old) => (old ? { ...old, items: update(old.items) } : old));
   }
 
-  return { items: page?.items, cursor: page?.cursor, busy, issue, load, updateItems };
+  return {
+    items: page?.items,
+    cursor: page?.cursor,
+    busy,
+    issue,
+    load,
+    updateItems,
+    clear: () => setPage(null),
+  };
 }
