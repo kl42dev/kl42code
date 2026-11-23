@@ -10947,7 +10947,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               (!offered || latch.closedFrames !== undefined || latch.monitorEvent) &&
               incompleteRoot !== undefined
             ) {
-              notices.set(incompleteRoot.uuid, {
+              notices.set("uuid" in incompleteRoot ? incompleteRoot.uuid : "wake", {
                 report: {
                   kind: isClaudeMonitorEventWake(messages.slice(lastCompleteFrame + 1))
                     ? "monitor"
