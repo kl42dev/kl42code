@@ -167,6 +167,10 @@ export function encodeUpstreamChatCompletionsBody(
     return Result.fail({ code: "invalid-input" });
   }
 
+  if (request.tools.some((tool) => tool.strict === true)) {
+    return Result.fail({ code: "unsupported-input" });
+  }
+
   const tools: ChatCompletionsToolWire[] | undefined =
     request.tools.length > 0
       ? request.tools.map((tool) => ({
@@ -175,7 +179,7 @@ export function encodeUpstreamChatCompletionsBody(
             name: tool.name,
             ...(tool.description !== undefined ? { description: tool.description } : {}),
             parameters: tool.inputSchema,
-            ...(tool.strict !== undefined ? { strict: tool.strict } : {}),
+            ...(tool.strict === false ? { strict: false } : {}),
           },
         }))
       : undefined;

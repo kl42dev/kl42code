@@ -173,6 +173,10 @@ export function encodeUpstreamMessagesBody(
     return Result.fail({ code: "invalid-input" });
   }
 
+  if (request.tools.some((tool) => tool.strict === true)) {
+    return Result.fail({ code: "unsupported-input" });
+  }
+
   const tools: UpstreamMessagesTool[] | undefined =
     request.tools.length > 0
       ? request.tools.map((tool) => ({

@@ -246,6 +246,20 @@ describe("upstreamMessages", () => {
         ]);
       }
 
+      const strictToolTrue = encodeUpstreamMessagesBody(glmRoute.id, {
+        ...firstRoundRequest,
+        tools: [{ ...fixtureTool, strict: true }],
+      });
+      expect(Result.isFailure(strictToolTrue) && strictToolTrue.failure).toEqual({
+        code: "unsupported-input",
+      });
+
+      const strictToolFalse = encodeUpstreamMessagesBody(glmRoute.id, {
+        ...firstRoundRequest,
+        tools: [{ ...fixtureTool, strict: false }],
+      });
+      expect(Result.isSuccess(strictToolFalse)).toBe(true);
+
       const overBodyBytes = yield* callUpstreamMessages(
         glmRoute.id,
         FIXTURE_KEY,

@@ -237,6 +237,20 @@ describe("upstreamChatCompletions", () => {
         expect(Result.isFailure(withContinuation) && withContinuation.failure).toEqual({
           code: "unsupported-input",
         });
+
+        const strictToolTrue = encodeUpstreamChatCompletionsBody(flashRoute.id, {
+          ...firstRoundRequest,
+          tools: [{ ...fixtureTool, strict: true }],
+        });
+        expect(Result.isFailure(strictToolTrue) && strictToolTrue.failure).toEqual({
+          code: "unsupported-input",
+        });
+
+        const strictToolFalse = encodeUpstreamChatCompletionsBody(flashRoute.id, {
+          ...firstRoundRequest,
+          tools: [{ ...fixtureTool, strict: false }],
+        });
+        expect(Result.isSuccess(strictToolFalse)).toBe(true);
       }).pipe(Effect.scoped),
   );
 
