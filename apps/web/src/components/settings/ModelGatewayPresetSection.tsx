@@ -147,7 +147,7 @@ export function ModelGatewayPresetDetails({
             target={target}
             preset={preset}
             presets={presets}
-            canClear={keyConfigured !== false}
+            keyConfigured={keyConfigured}
           />
         ) : (
           <SettingsRow
@@ -165,12 +165,12 @@ function GatewayPresetActions({
   target,
   preset,
   presets,
-  canClear,
+  keyConfigured,
 }: {
   readonly target: Target;
   readonly preset: GatewayPresetRow;
   readonly presets: readonly GatewayPresetRow[];
-  readonly canClear: boolean;
+  readonly keyConfigured: boolean | undefined;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -226,9 +226,9 @@ function GatewayPresetActions({
             {preset.enabled ? gt("Disable preset") : gt("Enable preset")}
           </Button>
           <Button variant="outline" size="sm" disabled={busy} onClick={() => edit("key")}>
-            {preset.status?.keyConfigured ? gt("Replace key") : gt("Add key")}
+            {keyConfigured ? gt("Replace key") : gt("Add key")}
           </Button>
-          {canClear ? (
+          {keyConfigured === true ? (
             <Button variant="outline" size="sm" disabled={busy} onClick={() => edit("clear")}>
               {gt("Clear key")}
             </Button>

@@ -1,14 +1,32 @@
 import { EnvironmentId, ProviderInstanceId } from "@t3tools/contracts";
+import type { GatewayPresetRow } from "@t3tools/client-runtime/model-gateway-settings";
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
-import { ModelGatewayPresetCreateForm } from "./ModelGatewayPresetSection";
+import {
+  ModelGatewayPresetCreateForm,
+  ModelGatewayPresetDetails,
+} from "./ModelGatewayPresetSection";
 
 const configure = vi.hoisted(() => vi.fn());
 vi.mock(import("../../hooks/useSettings"), async (original) => ({
   ...(await original()),
   useConfigureModelGateway: () => configure,
 }));
+
+const target = {
+  environmentId: EnvironmentId.make("local-fixture"),
+  environmentLabel: "Local fixture",
+  access: "editable",
+} as const;
+const readyPreset: GatewayPresetRow = {
+  instanceId: ProviderInstanceId.make("model-gateway-ready"),
+  harness: "codex",
+  vendor: "kimi",
+  label: "Codex · Kimi",
+  enabled: true,
+  status: { preset: "kimi", readiness: "ready", keyConfigured: true },
+};
 
 function form(environment: string, onCreated = vi.fn()) {
   return (
@@ -79,4 +97,23 @@ it("drops the key field when the vendor or environment changes", async () => {
   await screen.rerender(form("Second fixture"));
   await expect.element(field).toHaveValue("");
   expect(configure).not.toHaveBeenCalled();
+});
+
+it("offers replacement of the shared key while this preset is waiting for status", async () => {
+  configure.mockReset();
+  const pending: GatewayPresetRow = {
+    ...readyPreset,
+    instanceId: ProviderInstanceId.make("model-gateway-pending"),
+    harness: "claudeAgent",
+    label: "Claude Code · Kimi",
+    status: undefined,
+  };
+  await using screen = await render(
+    <ModelGatewayPresetDetails target={target} preset={pending} presets={[readyPreset, pending]} />,
+  );
+
+  await expect.element(screen.getByText("A key is set")).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Clear key" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Add key", exact: true }).query()).toBeNull();
+  await expect.element(screen.getByRole("button", { name: "Replace key" })).toBeEnabled();
 });

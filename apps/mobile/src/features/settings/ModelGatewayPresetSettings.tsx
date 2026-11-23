@@ -197,7 +197,7 @@ export function ModelGatewayPresetSettings({
                   disabled={busy}
                   onPress={() => open({ kind: "key", instanceId: preset.instanceId })}
                 />
-                {keyConfigured !== false ? (
+                {keyConfigured === true ? (
                   <ControlPill
                     variant="pill"
                     label={gt("Clear key")}
