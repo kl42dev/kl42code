@@ -373,3 +373,51 @@ it("keeps keyboard assistance off for the activation credential field", async ()
   expect(input?.getAttribute("spellcheck")).toBe("false");
   expect(input?.getAttribute("data-content-type")).toBe("none");
 });
+
+it("clears the password step after an invalid activation ticket", async () => {
+  const controller = await activationController((path) =>
+    path.endsWith("/activation/redeem")
+      ? Response.json({ purpose: "reset", ticket: "T".repeat(43), expiresAt })
+      : Response.json({ code: "invalid_activation_ticket" }, { status: 401 }),
+  );
+  await using screen = setup();
+  await screen.render(
+    <WsConnectActivation controller={controller} disabled={false} deviceLabel="iOS app" />,
+  );
+  await screen.click("Use an invitation code");
+  await screen.fill("Invitation code", "C".repeat(43));
+  await screen.click("Continue");
+  await screen.fill("New password", "fixture-password");
+  await screen.click("Save password and sign in");
+
+  expect(screen.input("New password")).toBeNull();
+  expect(screen.input("Invitation code")?.value).toBe("");
+  expect(screen.host.querySelector('[role="alert"]')?.textContent).toBe(
+    "This code could not be used. Check it or ask your administrator for a new one.",
+  );
+});
+
+it("aborts the invitation request when the activation sheet closes", async () => {
+  const pending = Promise.withResolvers<Response>();
+  const started = Promise.withResolvers<AbortSignal>();
+  const controller = await activationController((path, init) => {
+    if (!path.endsWith("/activation/redeem") || !init?.signal)
+      return new Response(null, { status: 404 });
+    started.resolve(init.signal);
+    return pending.promise;
+  });
+  await using screen = setup();
+  await screen.render(
+    <WsConnectActivation controller={controller} disabled={false} deviceLabel="iOS app" />,
+  );
+  await screen.click("Use an invitation code");
+  await screen.fill("Invitation code", "C".repeat(43));
+  await screen.click("Continue");
+  const signal = await started.promise;
+  await screen.click("Dismiss sheet");
+  try {
+    expect(signal.aborted).toBe(true);
+  } finally {
+    await act(async () => pending.resolve(new Response(null, { status: 499 })));
+  }
+});

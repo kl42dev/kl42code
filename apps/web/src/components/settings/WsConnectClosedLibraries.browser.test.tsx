@@ -78,3 +78,36 @@ it("shows the link count in a deletion preview without a placement list", async 
   await expect.element(dialog.getByText(/3 project links will be removed/)).toBeVisible();
   await expect.element(dialog.getByRole("list")).not.toBeInTheDocument();
 });
+
+it("records no inspection until the first explicit look and shows the notice only before it", async () => {
+  const { requests, settings } = await fixture();
+  // This panel does not use route data.
+  await using screen = await render(
+    <WsConnectClosedLibraries settings={settings} teamsAvailable />,
+    {
+      router: false,
+    },
+  );
+  expect(requests).toEqual([]);
+  await screen.rerender(<WsConnectClosedLibraries settings={settings} teamsAvailable />);
+  window.dispatchEvent(new Event("focus"));
+  expect(requests).toEqual([]);
+
+  await screen.getByRole("button", { name: "Show closed Libraries" }).click();
+  await screen.getByRole("button", { name: "Review the Library of river" }).click();
+  const notice = screen.getByText(/access is recorded in the action record/);
+  await expect.element(notice).toBeVisible();
+  window.dispatchEvent(new Event("focus"));
+  await screen.getByRole("button", { name: "Refresh closed Libraries" }).click();
+  expect(requests).toEqual([listPath, listPath]);
+  await expect.element(notice).toBeVisible();
+
+  await screen.getByRole("button", { name: "Look at packages" }).click();
+  expect(requests).toEqual([listPath, listPath, `${listPath}/${library.userId}/packages`]);
+  await expect.element(notice).not.toBeInTheDocument();
+  await screen.getByRole("button", { name: "Review the Library of river" }).click();
+  await screen.getByRole("button", { name: "Review the Library of river" }).click();
+  await expect.element(screen.getByRole("button", { name: "Look at packages" })).toBeVisible();
+  expect(requests).toHaveLength(3);
+  await expect.element(notice).not.toBeInTheDocument();
+});
