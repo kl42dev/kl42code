@@ -24,7 +24,11 @@ import {
   type ProviderSnapshotSettings,
 } from "@t3tools/provider-core/server/snapshotSettings";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
-import { type KiroAdapterV2DriverEnv, makeKiroAdapterV2Driver } from "./adapter.ts";
+import {
+  kiroStaticCapabilities,
+  type KiroAdapterV2DriverEnv,
+  makeKiroAdapterV2Driver,
+} from "./adapter.ts";
 import {
   buildInitialKiroProviderSnapshot,
   checkKiroProviderStatus,
@@ -72,6 +76,7 @@ export const KiroDriver: ProviderDriver<KiroSettings, KiroDriverEnv> = {
   },
   configSchema: KiroSettings,
   defaultConfig: (): KiroSettings => decodeKiroSettings({}),
+  getStaticCapabilities: () => kiroStaticCapabilities,
   create: Effect.fn("KiroDriver.create")(function* ({
     instanceId,
     displayName,

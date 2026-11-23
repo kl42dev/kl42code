@@ -1,3 +1,4 @@
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -56,7 +57,10 @@ import {
   makeTurnInput,
 } from "./AcpAdapterV2.testkit.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { AcpRegistryAdapterV2Driver } from "@t3tools/provider-acp-registry/server";
+import {
+  AcpRegistryAdapterV2Driver,
+  AcpRegistryDriver,
+} from "@t3tools/provider-acp-registry/server";
 import {
   ACP_REGISTRY_PROVIDER,
   makeAcpRegistryAdapterV2,
@@ -1448,13 +1452,18 @@ describe("AcpRegistryAdapterV2", () => {
     Effect.gen(function* () {
       const steering = Effect.fn("steering")(function* (config: Record<string, unknown>) {
         const instanceId = ProviderInstanceId.make("acp-registry-steering");
+        const settings = yield* decodeAcpRegistryAdapterSettings(config);
         const adapter = yield* makeAcpRegistryAdapterV2({
           selfInvocation: yield* resolveSelfInvocation(),
           instanceId,
-          settings: yield* decodeAcpRegistryAdapterSettings(config),
+          settings,
           environment: {},
         }).pipe(Effect.provide(layerInjectedRuntimeCatalog));
         const { turns } = yield* adapter.getCapabilities();
+        assert.equal(
+          AcpRegistryDriver.getStaticCapabilities?.(settings)?.delivery?.restart,
+          turns.supportsSteeringByInterruptRestart,
+        );
         return {
           supportsInterrupt: turns.supportsInterrupt,
           supportsActiveSteering: turns.supportsActiveSteering,
@@ -1959,6 +1968,19 @@ describe("AcpRegistryAdapterV2", () => {
           { usedTokens: 2_500, maxTokens: 10_000, cost: { amount: 0.42, currency: "USD" } },
         ],
       );
+      for (const config of [
+        { agentId: "claude-acp" },
+        { source: "local", commandPath: "/opt/bin/claude-agent-acp" },
+      ]) {
+        const settings = yield* decodeAcpRegistryAdapterSettings(config);
+        const capabilities = AcpRegistryDriver.getStaticCapabilities?.(settings);
+        assert.equal(
+          capabilities?.usage?.costSource,
+          childThreads.some((thread) => thread.contextUsage?.cost !== undefined)
+            ? "provider-reported"
+            : undefined,
+        );
+      }
       assert.deepEqual(childThreads.at(-1)?.nativeMetadata, {
         title: "Child review",
         updatedAt: "2026-10-19T00:00:00Z",
@@ -2930,6 +2952,7 @@ describe("AcpRegistryAdapterV2", () => {
 
   it.effect("counts per-turn usage for a local glm command", () =>
     Effect.gen(function* () {
+      const config = { source: "local", commandPath: "/opt/glm/bin/glm" };
       const session = yield* openClaudeReplaySession(
         [
           // GLM reports per-turn usage on the v1 prompt response.
@@ -2955,7 +2978,14 @@ describe("AcpRegistryAdapterV2", () => {
               method: "session/prompt",
               result: {
                 stopReason: "end_turn",
-                usage: { totalTokens: 3_000, inputTokens: 2_500, outputTokens: 500 },
+                usage: {
+                  totalTokens: 3_000,
+                  inputTokens: 2_500,
+                  outputTokens: 500,
+                  cachedReadTokens: 25,
+                  cachedWriteTokens: 50,
+                  thoughtTokens: 100,
+                },
               },
             },
           },
@@ -2964,7 +2994,7 @@ describe("AcpRegistryAdapterV2", () => {
         ],
         undefined,
         false,
-        { source: "local", commandPath: "/opt/glm/bin/glm" },
+        config,
       );
       yield* session.runtime.startTurn(session.turnInput(1)).pipe(Effect.forkScoped);
       const events = yield* session.until((event) => event.type === "turn.terminal");
@@ -2972,15 +3002,24 @@ describe("AcpRegistryAdapterV2", () => {
         (event) =>
           event.type === "provider_turn.updated" && event.providerTurn.status === "completed",
       );
-      assert.deepEqual(
-        completed?.type === "provider_turn.updated" ? completed.providerTurn.turnTokenUsage : null,
-        {
-          usageScope: "main_agent",
-          usageStatus: "complete",
-          hasSubagents: false,
-          inputTokens: 2_500,
-          outputTokens: 500,
-        },
+      const usage =
+        completed?.type === "provider_turn.updated" ? completed.providerTurn.turnTokenUsage : null;
+      assert.deepEqual(usage, {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+        inputTokens: 2_500,
+        outputTokens: 500,
+        cachedInputTokens: 25,
+        cacheCreationTokens: 50,
+        reasoningTokens: 100,
+      });
+      const settings = yield* decodeAcpRegistryAdapterSettings(config);
+      const capabilities = AcpRegistryDriver.getStaticCapabilities?.(settings);
+      assert.deepEqual(capabilities?.usage?.tokens, observedTurnTokenFields(usage));
+      assert.equal(
+        capabilities?.tools?.introspection,
+        session.runtime.mcpApps?.listTools ? "mcp" : "none",
       );
       const terminal = events.at(-1)!;
       if (terminal.type !== "turn.terminal") throw new Error("Missing terminal");

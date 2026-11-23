@@ -7,8 +7,16 @@ import {
 } from "@t3tools/contracts";
 import { createModelCapabilities } from "@t3tools/shared/model";
 import { assert, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 
-import { hydrateCachedProvider, isCachedProviderCorrelated } from "./providerStatusCache.ts";
+import {
+  hydrateCachedProvider,
+  isCachedProviderCorrelated,
+  readProviderStatusCache,
+  writeProviderStatusCache,
+} from "./providerStatusCache.ts";
 
 const emptyCapabilities = createModelCapabilities({ optionDescriptors: [] });
 const CODEX_DRIVER = ProviderDriverKind.make("codex");
@@ -32,6 +40,31 @@ const makeProvider = (
 });
 
 it.layer(NodeServices.layer)("providerStatusCache", (it) => {
+  it.effect("persists probe data without settings-derived capabilities", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const filePath = path.join(directory, "codex.json");
+      const cached = makeProvider(CODEX_DRIVER, { version: "2.0.0" });
+      const fallback = makeProvider(CODEX_DRIVER, { capabilities: { delivery: { steer: true } } });
+      yield* writeProviderStatusCache({
+        filePath,
+        provider: { ...cached, capabilities: { delivery: { steer: false } } },
+      });
+      assert.deepStrictEqual(JSON.parse(yield* fs.readFileString(filePath)), cached);
+      const cachedProvider = yield* readProviderStatusCache(filePath);
+      assert.deepStrictEqual(cachedProvider, cached);
+      assert.deepStrictEqual(
+        hydrateCachedProvider({ cachedProvider: cachedProvider!, fallbackProvider: fallback }),
+        {
+          ...fallback,
+          version: cached.version,
+        },
+      );
+    }),
+  );
+
   it("hydrates cached provider status while preserving current settings-derived models", () => {
     const cachedCodex = makeProvider(CODEX_DRIVER, {
       checkedAt: "2026-04-10T12:00:00.000Z",

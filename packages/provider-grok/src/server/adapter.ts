@@ -77,6 +77,7 @@ import {
 import {
   AcpProviderCapabilitiesV2,
   makeAcpAdapterV2,
+  makeAcpStaticProviderCapabilities,
   type AcpAdapterV2ExtensionContext,
   type AcpAdapterV2Flavor,
   type AcpAdapterV2RuntimeInput,
@@ -109,10 +110,6 @@ const GrokProviderCapabilitiesV2 = {
     exposesSubagentThreadIds: true,
     emitsSubagentLifecycle: true,
   },
-  tools: {
-    ...AcpProviderCapabilitiesV2.tools,
-    supportsMcpTools: true,
-  },
   checkpointing: {
     ...AcpProviderCapabilitiesV2.checkpointing,
     providerCanReadConversationSnapshot: true,
@@ -126,6 +123,18 @@ const GrokProviderCapabilitiesV2 = {
     supportsSteeringByInterruptRestart: false,
   },
 } satisfies OrchestrationV2ProviderCapabilities;
+
+export const grokStaticCapabilities = makeAcpStaticProviderCapabilities(
+  GrokProviderCapabilitiesV2,
+  {
+    context: { manualCompaction: true },
+    skills: {
+      builtInRecognition: "source.type: bundled",
+      pluginRecognition: "source.type: plugin",
+      nameRules: "flat names, plugin skills have no prefix",
+    },
+  },
+);
 
 const XAI_INTERJECT_METHOD = "_x.ai/interject";
 const isXAiInterjectQueued = Schema.is(

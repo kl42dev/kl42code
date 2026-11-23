@@ -57,6 +57,7 @@ import {
 } from "@t3tools/provider-testing/replayGate";
 import { readProviderReplayTranscript } from "@t3tools/provider-testing/replayTranscript";
 import { KiroSettings } from "@t3tools/provider-kiro/settings";
+import { KiroDriver } from "@t3tools/provider-kiro/server";
 import {
   KIRO_PROVIDER,
   kiroApprovalOptions,
@@ -502,6 +503,8 @@ describe("KiroAdapterV2", () => {
           assert.equal(terminalStatus(yield* collectTurn(events)), "completed");
           // `_kiro/session/compact` is not advertised, so T3 must not send it.
           const compacted = yield* Effect.exit(compact(2));
+          const capabilities = KiroDriver.getStaticCapabilities?.(KiroDriver.defaultConfig());
+          assert.isUndefined(capabilities?.context?.manualCompaction);
           const error = Exit.isFailure(compacted) ? Cause.squash(compacted.cause) : undefined;
           assert.instanceOf(error, ProviderAdapterTurnStartError);
           assert.instanceOf(

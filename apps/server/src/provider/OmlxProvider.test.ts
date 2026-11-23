@@ -22,7 +22,7 @@ import {
   makeClaudeQueryOptions,
   readClaudeLaunchArgSettings,
 } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
-import { buildOmlxClaudeLaunch } from "./Drivers/OmlxDriver.ts";
+import { buildOmlxClaudeLaunch, OmlxDriver } from "./Drivers/OmlxDriver.ts";
 import {
   DEFAULT_OMLX_SERVER_URL,
   generateOmlxText,
@@ -38,6 +38,11 @@ import {
 
 const decodeOmlxSettings = Schema.decodeSync(OmlxSettings);
 const DEFAULT_CLAUDE_VIEW = toClaudeSettingsView(decodeOmlxSettings({ enabled: true }));
+
+it("advertises oMLX native compaction without a threshold settings scope", () => {
+  const capabilities = OmlxDriver.getStaticCapabilities?.(OmlxDriver.defaultConfig());
+  expect(capabilities?.context?.autoCompaction).toEqual({ mode: "native" });
+});
 
 function makeMockHttpLayer(handler: typeof fetch) {
   return FetchHttpClient.layer.pipe(Layer.provide(Layer.succeed(FetchHttpClient.Fetch, handler)));

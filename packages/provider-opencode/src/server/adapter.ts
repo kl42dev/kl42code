@@ -209,6 +209,27 @@ const OpenCodeProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
+// The driver selects v1 or v2 after probing; advertise the features both protocols deliver.
+export function getOpenCodeStaticCapabilities(settings: OpenCodeSettings | undefined) {
+  return ProviderAdapter.makeStaticProviderCapabilities(OpenCodeProviderCapabilitiesV2, {
+    context: { usageReporting: "per-turn", manualCompaction: true },
+    usage: {
+      tokens: { input: true, output: true, cacheRead: true, cacheWrite: true, reasoning: true },
+      costSource: "none",
+    },
+    instructions: { channel: "system" },
+    ...(settings?.serverUrl.trim() === ""
+      ? {}
+      : {
+          durability: {
+            resumesInFlightTurns: false,
+            pendingRequestsSurviveRestart:
+              OpenCodeProviderCapabilitiesV2.sessions.pendingRequestsSurviveRestart,
+          },
+        }),
+  });
+}
+
 type TerminalTurnStatus = Extract<
   OrchestrationV2ProviderTurn["status"],
   "completed" | "interrupted" | "failed" | "cancelled"

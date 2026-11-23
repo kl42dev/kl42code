@@ -40,6 +40,7 @@ import {
 import {
   AcpProviderCapabilitiesV2,
   makeAcpAdapterV2,
+  makeAcpStaticProviderCapabilities,
   type AcpAdapterV2Flavor,
   type AcpAdapterV2RuntimeInput,
   type AcpAdapterV2SubagentUpdate,
@@ -60,10 +61,6 @@ const FxProviderCapabilitiesV2 = {
     ...AcpProviderCapabilitiesV2.threads,
     canReadThreadSnapshot: true,
   },
-  tools: {
-    ...AcpProviderCapabilitiesV2.tools,
-    supportsMcpTools: true,
-  },
   checkpointing: {
     ...AcpProviderCapabilitiesV2.checkpointing,
     providerCanReadConversationSnapshot: true,
@@ -74,6 +71,30 @@ const FxProviderCapabilitiesV2 = {
     emitsSubagentLifecycle: true,
   },
 } satisfies OrchestrationV2ProviderCapabilities;
+
+export const fxStaticCapabilities = makeAcpStaticProviderCapabilities(FxProviderCapabilitiesV2, {
+  context: { manualCompaction: false },
+  skills: {
+    projectRoots: [
+      ".fx/skills",
+      "skills",
+      ".opencode/skills",
+      ".codex/skills",
+      ".claude/skills",
+      ".agents/skills",
+      ".claw/skills",
+    ],
+    personalRoots: [
+      "~/.fx/skills",
+      "~/.config/opencode/skills",
+      "~/.codex/skills",
+      "~/.claude/skills",
+      "~/.agents/skills",
+      "~/.claw/skills",
+    ],
+    nameRules: "frontmatter name without /, at most 256 bytes, one level per root",
+  },
+});
 
 const FxSubagentRequest = Schema.Union([
   Schema.Struct({

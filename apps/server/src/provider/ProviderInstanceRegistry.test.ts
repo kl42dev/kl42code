@@ -21,6 +21,11 @@ import {
   type SecretReference,
 } from "@t3tools/contracts";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import { providerConversationRollbackSupport } from "@t3tools/provider-core/server/ProviderAdapter";
+import * as AcpRegistrySupport from "@t3tools/provider-acp-registry/server/AcpRegistrySupport";
+import { AcpRegistryDriver } from "@t3tools/provider-acp-registry/server";
+import { ModelCatalog } from "@t3tools/provider-core/server/ModelCatalog";
+import { OpenCodeRuntime } from "@t3tools/provider-opencode/server/OpenCodeRuntime";
 import { OpenCodeSettings } from "@t3tools/provider-opencode/settings";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -37,6 +42,7 @@ import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../config.ts";
@@ -55,6 +61,8 @@ import * as ProviderHostLive from "./ProviderHostLive.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
+import { BUILT_IN_DRIVERS } from "./builtInDrivers.ts";
+import { AntigravityInstallation } from "./AntigravityInstallation.ts";
 
 vi.mock("@anthropic-ai/claude-agent-sdk", { spy: true });
 
@@ -69,6 +77,7 @@ const layerTestHttpClient = Layer.succeed(
 const windowsHost = HostProcess.Platform.defaultValue() === "win32";
 
 const TEST_EPOCH = DateTime.makeUnsafe("1970-01-01T00:00:00.000Z");
+const decodeAcpRegistrySettings = Schema.decodeSync(AcpRegistryDriver.configSchema);
 
 const layerBackgroundPolicyAlwaysRun = Layer.mock(BackgroundPolicy.BackgroundPolicy)({
   reportClientActivity: () => Effect.void,
@@ -355,6 +364,124 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("publishes static capabilities for every production driver without a session", () =>
+    Effect.gen(function* () {
+      const drivers = BUILT_IN_DRIVERS.map((driver) => ({
+        ...driver,
+        create: () => Effect.die("a blocked provider must not start"),
+      }));
+      const { registry } = yield* makeProviderInstanceRegistry({
+        drivers,
+        configMap: Object.fromEntries(
+          drivers.map(({ driverKind }) => [driverKind, { driver: driverKind }]),
+        ),
+        blockedReason: () => "Test policy disables runtime creation.",
+      });
+      const snapshots = yield* registry.listUnavailable;
+      expect(snapshots).toHaveLength(drivers.length);
+      for (const { driverKind: kind } of drivers) {
+        const capabilities = snapshots.find((snapshot) => snapshot.driver === kind)?.capabilities;
+        expect(capabilities, kind).toBeDefined();
+        expect(Object.values(capabilities?.skills ?? {}), kind).not.toContain("unknown");
+        if (capabilities?.skills !== undefined) {
+          expect(Object.keys(capabilities.skills), kind).not.toHaveLength(0);
+        }
+      }
+    }).pipe(Effect.provide(Layer.mock(SecretResolver.SecretResolver)({}))),
+  );
+
+  it.effect.each(BUILT_IN_DRIVERS.map((driver) => [driver.driverKind, driver] as const))(
+    "matches %s adapter policy before a session",
+    ([kind, driver]) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const home = yield* fs.makeTempDirectoryScoped();
+        const settings =
+          kind === "acpRegistry"
+            ? decodeAcpRegistrySettings({ agentId: "github-copilot-cli" })
+            : driver.defaultConfig();
+        const instance = yield* driver
+          .create({
+            instanceId: ProviderInstanceId.make(kind),
+            displayName: undefined,
+            config: settings,
+            enabled: false,
+            environment: [],
+          })
+          .pipe(
+            Effect.provideService(HostProcess.HomeDirectory, home),
+            Effect.provideService(HostProcess.Environment, { HOME: home }),
+            Effect.provideService(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make(() => Effect.die("Unexpected provider process")),
+            ),
+            Effect.provideService(
+              HttpClient.HttpClient,
+              HttpClient.make(() => Effect.die("Unexpected provider HTTP request")),
+            ),
+          );
+        const policy = yield* instance.orchestrationAdapter.getCapabilities();
+        const capabilities = driver.getStaticCapabilities?.(settings);
+        expect(capabilities?.delivery).toEqual({
+          // Antigravity learns native steering at the ACP handshake.
+          ...(kind === "antigravity" ? {} : { steer: policy.turns.supportsActiveSteering }),
+          restart: policy.turns.supportsSteeringByInterruptRestart,
+          queue: policy.turns.supportsQueuedMessages,
+        });
+        expect(capabilities?.durability?.pendingRequestsSurviveRestart).toBe(
+          policy.sessions.pendingRequestsSurviveRestart,
+        );
+        expect(capabilities?.conversationRollback).toBe(
+          providerConversationRollbackSupport(policy) === "supported",
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            layerTest,
+            Layer.mock(AcpRegistrySupport.AcpRegistryCatalog)({}),
+            Layer.mock(AntigravityInstallation)({
+              managedDirectory: "unused-managed-installation",
+            }),
+            Layer.mock(OpenCodeRuntime)({
+              createOpenCodeSdkClient: () => {
+                throw new Error("Unexpected OpenCode SDK client");
+              },
+            }),
+            Layer.mock(ModelCatalog)({
+              current: () => Effect.undefined,
+              bundled: () => undefined,
+              refreshInBackground: Effect.void,
+            }),
+          ),
+        ),
+      ),
+  );
+
+  it("leaves per-agent ACP capabilities unknown until an agent is configured", () => {
+    for (const settings of [
+      AcpRegistryDriver.defaultConfig(),
+      decodeAcpRegistrySettings({ source: "registry", commandPath: "/tools/copilot" }),
+      decodeAcpRegistrySettings({ source: "local", agentId: "glm-acp-agent" }),
+      undefined,
+    ]) {
+      const capabilities = AcpRegistryDriver.getStaticCapabilities?.(settings);
+      expect(capabilities?.delivery).not.toHaveProperty("restart");
+      expect(capabilities?.usage?.tokens).toBeUndefined();
+    }
+  });
+
+  it("omits static cost for ACP agents without a cost-reporting fixture", () => {
+    for (const driver of BUILT_IN_DRIVERS) {
+      if (!["antigravity", "fx", "grok", "kiro", "acpRegistry"].includes(driver.driverKind)) {
+        continue;
+      }
+      const capabilities = driver.getStaticCapabilities?.(driver.defaultConfig());
+      expect(capabilities?.usage?.costSource, driver.driverKind).toBeUndefined();
+    }
+    const glm = decodeAcpRegistrySettings({ agentId: "glm-acp-agent" });
+    expect(AcpRegistryDriver.getStaticCapabilities?.(glm)?.usage?.costSource).toBeUndefined();
+  });
+
   it.effect("treats an explicit in-config enabled:false as disabling despite the envelope", () =>
     Effect.gen(function* () {
       const staleId = ProviderInstanceId.make("codex_stale");
@@ -376,6 +503,8 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
       expect(instance!.enabled).toBe(false);
       const snapshot = yield* instance!.snapshot.getSnapshot;
       expect(snapshot.enabled).toBe(false);
+      expect(snapshot.capabilities?.delivery).toEqual({ steer: true, restart: true, queue: true });
+      expect((yield* instance!.snapshot.refresh).capabilities).toEqual(snapshot.capabilities);
     }).pipe(Effect.provide(layerTest)),
   );
 

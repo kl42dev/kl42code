@@ -199,6 +199,30 @@ const OmpProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
+export const ompStaticCapabilities = ProviderAdapter.makeStaticProviderCapabilities(
+  OmpProviderCapabilitiesV2,
+  {
+    context: { usageReporting: "live", manualCompaction: true, autoCompaction: { mode: "native" } },
+    usage: {
+      tokens: { input: true, output: true, cacheRead: true, cacheWrite: true, reasoning: true },
+      costSource: "none",
+    },
+    instructions: { channel: "system" },
+    skills: {
+      projectRoots: [".agents/skills", ".claude/skills"],
+      personalRoots: ["~/.agents/skills"],
+      extraRoots: [
+        { mechanism: "--plugin-dir", scope: "session" },
+        { mechanism: "--config skills.customDirectories", scope: "session" },
+        { mechanism: "--skills", scope: "session" },
+      ],
+      nativeDisable:
+        "disabledExtensions skill:<name>, skills.ignoredSkills, or frontmatter enabled:false",
+      nameRules: "frontmatter name, one level per root, namespace/name on a collision",
+    },
+  },
+);
+
 export interface OmpAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
   readonly settings: OmpSettings;

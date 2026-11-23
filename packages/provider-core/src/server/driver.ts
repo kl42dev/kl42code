@@ -14,6 +14,7 @@ import type {
   ResolvedProviderInstanceEnvironment,
   ProviderInstanceId,
   ServerProvider,
+  ServerProviderCapabilities,
   ServerProviderWorkspaceSnapshot,
   ProviderCapabilityInventory,
 } from "@t3tools/contracts";
@@ -153,6 +154,8 @@ export interface ProviderDriver<Config, R = never, UsageR = never> {
   // Codec keeps DecodingServices = never; Schema would widen it through AnyProviderDriver.
   readonly configSchema: Schema.Codec<Config, unknown>;
   readonly defaultConfig: () => Config;
+  /** Static declarations only. Config is absent when the registry cannot resolve it. */
+  readonly getStaticCapabilities?: (config: Config | undefined) => ServerProviderCapabilities;
   /** Failures become unavailable snapshots; never throw defects. */
   readonly create: (
     input: ProviderDriverCreateInput<Config>,

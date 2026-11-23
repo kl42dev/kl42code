@@ -1,3 +1,4 @@
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Mock native realpath to exercise macOS case correction on every platform.
 import * as NodeFSP from "node:fs/promises";
 import { vi } from "vite-plus/test";
@@ -44,7 +45,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ProviderUsageLimitsReport } from "@t3tools/provider-core/server/snapshot";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
-import { makeMuseAdapterV2, type MuseAdapterV2Options } from "./adapter.ts";
+import { makeMuseAdapterV2, museStaticCapabilities, type MuseAdapterV2Options } from "./adapter.ts";
 
 const testLayer = Layer.mergeAll(
   NodeServices.layer,
@@ -776,6 +777,34 @@ describe("MuseAdapterV2", () => {
       const fake = yield* makeFakeMuse();
       const harness = yield* makeHarness(fake);
       const { nativeId } = yield* startConversation(harness, fake);
+      yield* fake.emit("session/contextUsage", { usedTokens: 1000, windowTokens: 100_000 });
+      const context = yield* harness.takeEvent(
+        "provider_thread.updated",
+        (event) => event.providerThread.contextUsage?.usedTokens === 1000,
+      );
+      assert.equal(
+        museStaticCapabilities.context?.usageReporting,
+        context.providerThread.contextUsage ? "live" : undefined,
+      );
+      yield* fake.emit("session/tokenUsage", {
+        turnId: nativeId,
+        promptTokens: 10,
+        usage: {
+          inputTokens: 10,
+          outputTokens: 3,
+          cachedTokens: 1,
+          cacheWriteTokens: 1,
+          reasoningTokens: 1,
+        },
+      });
+      const billed = yield* harness.takeEvent(
+        "provider_turn.updated",
+        (event) => event.providerTurn.turnTokenUsage !== undefined,
+      );
+      assert.deepEqual(
+        museStaticCapabilities.usage?.tokens,
+        observedTurnTokenFields(billed.providerTurn.turnTokenUsage),
+      );
       yield* fake.emit("item/started", {
         turnId: nativeId,
         item: {
@@ -1626,6 +1655,14 @@ describe("MuseAdapterV2", () => {
       const fake = yield* makeFakeMuse();
       const recovery = yield* makeFakeMuse("replacement");
       const harness = yield* makeHarness(fake, INSTANCE_ID, undefined, recovery);
+      assert.equal(
+        museStaticCapabilities.context?.manualCompaction,
+        harness.runtime.compactThread !== undefined,
+      );
+      assert.equal(
+        museStaticCapabilities.tools?.introspection,
+        harness.runtime.mcpApps?.listTools ? "mcp" : "none",
+      );
       yield* harness.runtime.compactThread!(yield* turnInput(harness.providerThread));
       const running = yield* harness.takeEvent("provider_turn.updated");
       yield* harness.runtime.interruptTurn({

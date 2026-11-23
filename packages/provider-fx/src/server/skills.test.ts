@@ -4,7 +4,8 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
-import { discoverFxSkills } from "./skills.ts";
+import { FxDriver } from "./driver.ts";
+import { discoverFxSkills, FX_HOME_ROOTS, FX_WORKSPACE_ROOTS } from "./skills.ts";
 
 describe("discoverFxSkills", () => {
   // fx 0.0.13 scans workspace roots from the workspace up to HOME, then
@@ -40,6 +41,15 @@ describe("discoverFxSkills", () => {
       yield* writeSkill(path.join(home, "skills"), "home-shared");
 
       const skills = yield* discoverFxSkills({ cwd: workspace, environment: { HOME: home } });
+      const advertised = FxDriver.getStaticCapabilities?.(FxDriver.defaultConfig())?.skills;
+      assert.deepEqual(
+        advertised?.projectRoots,
+        FX_WORKSPACE_ROOTS.map((root) => root.relative),
+      );
+      assert.deepEqual(
+        advertised?.personalRoots,
+        FX_HOME_ROOTS.map((root) => `~/${root.relative}`),
+      );
 
       assert.deepEqual(
         skills.map((skill) => skill.name),

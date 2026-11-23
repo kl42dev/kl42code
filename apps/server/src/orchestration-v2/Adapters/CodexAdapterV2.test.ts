@@ -72,6 +72,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as EffectWorker from "../EffectWorker.ts";
 import * as Orchestrator from "../Orchestrator.ts";
 import * as ProviderReplayHarness from "../testkit/ProviderReplayHarness.ts";
+import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ModelManifest from "../../provider/ModelManifest.ts";
@@ -3537,6 +3538,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         totalTokens: 15,
         inputTokens: 10,
         cachedInputTokens: 2,
+        cacheWriteInputTokens: 1,
         outputTokens: 5,
         reasoningOutputTokens: 1,
       };
@@ -3640,6 +3642,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.equal(contextReport.providerTurn.providerThreadId, harness.providerThread.id);
         assert.equal(contextReport.providerTurn.tokenUsage?.usedTokens, 15);
         assert.equal(contextReport.providerTurn.tokenUsage?.maxTokens, 200_000);
+        assert.equal(
+          CodexAdapterV2.codexStaticCapabilities.context?.usageReporting,
+          contextReport.providerTurn.completedAt === null ? "live" : "per-turn",
+        );
       }
       const completed = harness.events.find(
         (event) =>
@@ -3653,9 +3659,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           hasSubagents: false,
           inputTokens: 10,
           cachedInputTokens: 2,
+          cacheCreationTokens: 1,
           outputTokens: 5,
           reasoningTokens: 1,
         });
+        assert.deepEqual(
+          CodexAdapterV2.codexStaticCapabilities.usage?.tokens,
+          observedTurnTokenFields(completed.providerTurn.turnTokenUsage),
+        );
       }
       assert.isEmpty(assistantMessages(harness.events));
     }).pipe(
@@ -4555,6 +4566,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ],
       });
       const harness = yield* makeCodexReplayHarness(transcript);
+      assert.equal(
+        CodexAdapterV2.codexStaticCapabilities.context?.manualCompaction,
+        harness.runtime.compactThread !== undefined,
+      );
       assert.isDefined(harness.runtime.compactThread);
       yield* harness.runtime.compactThread!(
         makeCodexTestTurnInput({
@@ -9436,6 +9451,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           }),
         );
         const mcpApps = harness.runtime.mcpApps;
+        assert.equal(
+          CodexAdapterV2.codexStaticCapabilities.tools?.introspection,
+          mcpApps?.listTools ? "mcp" : "none",
+        );
         assert.ok(mcpApps, "Codex runtime should expose MCP apps");
 
         const result = yield* mcpApps.readResource({
