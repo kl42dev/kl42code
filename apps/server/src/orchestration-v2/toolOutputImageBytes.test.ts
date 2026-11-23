@@ -6,10 +6,12 @@ import {
   PlanId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderThreadId,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
+  type OrchestrationV2ProviderSession,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
 import {
@@ -20,7 +22,10 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { stripUnservedProviderTurnItemImageBytes } from "./toolOutputImageBytes.ts";
+import {
+  stripProviderSessionImageBytes,
+  stripUnservedProviderTurnItemImageBytes,
+} from "./toolOutputImageBytes.ts";
 
 const PNG_BYTES = 3_000;
 const PNG_BASE64 = Buffer.alloc(PNG_BYTES, 7).toString("base64");
@@ -612,5 +617,66 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
 
     expect(outputOf(item)).toEqual(snapshot);
     expect(stripped.result[0]).toBe(untouched);
+  });
+
+  it("strips image data URLs from provider session lastError and extensionStatuses", () => {
+    const cleanStatus = { key: "ext:clean", text: "Ready" };
+    const session: OrchestrationV2ProviderSession = {
+      id: ProviderSessionId.make("session:1"),
+      driver: ProviderDriverKind.make("pi"),
+      providerInstanceId: ProviderInstanceId.make("pi-default"),
+      status: "ready",
+      cwd: "/tmp",
+      model: "m",
+      capabilities: {
+        turns: {
+          supportsLiveSteering: false,
+          supportsNativeCompaction: false,
+          supportsNativeGoals: false,
+          exposesNativeTurnId: false,
+        },
+        threads: {
+          supportsNativeFork: false,
+          supportsNativeRollback: false,
+          supportsResumeAfterRestart: false,
+          canForkWhileSourceRunning: false,
+        },
+        approvals: {
+          supportsCommandApproval: false,
+          supportsFileChangeApproval: false,
+          supportsUserInput: false,
+        },
+        checkpointing: {
+          providerCanRollbackConversation: false,
+        },
+        media: { supportsImageAttachments: false, supportsFileAttachments: false },
+      },
+      extensionStatuses: [
+        cleanStatus,
+        { key: "ext:1", text: "Status data:image/png;base64,RVhUQ0FOQVJZ==" },
+      ],
+      createdAt: now,
+      updatedAt: now,
+      lastError: "Err data:image/png;base64,RVJSQ0FOQVJZ==",
+    };
+
+    const stripped = stripProviderSessionImageBytes(session);
+    expect(stripped.lastError).toBe("Err [image omitted]");
+    expect(stripped.extensionStatuses).toEqual([
+      cleanStatus,
+      { key: "ext:1", text: "Status [image omitted]" },
+    ]);
+    expect(stripped.extensionStatuses?.[0]).toBe(cleanStatus);
+
+    const statusOnlySession: OrchestrationV2ProviderSession = {
+      ...session,
+      lastError: null,
+    };
+    const strippedStatusOnly = stripProviderSessionImageBytes(statusOnlySession);
+    expect(strippedStatusOnly.extensionStatuses).toEqual([
+      cleanStatus,
+      { key: "ext:1", text: "Status [image omitted]" },
+    ]);
+    expect(stripProviderSessionImageBytes(strippedStatusOnly)).toBe(strippedStatusOnly);
   });
 });
