@@ -1,7 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - A synchronous digest of bytes already in memory.
 import * as NodeCrypto from "node:crypto";
-// @effect-diagnostics-next-line nodeBuiltinImport:off - Effect's realPath can preserve the caller's spelling.
-import * as NodeFSP from "node:fs/promises";
 
 import {
   ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES,
@@ -71,6 +69,13 @@ import { ProjectService } from "../project/ProjectService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { removeEmptyDirectory } from "../vcs/removeEmptyDirectory.ts";
 import { isWithinRoot, KnownWorkspaces } from "../workspace/KnownWorkspaces.ts";
+import {
+  isWithinExactRoot,
+  isWithinResolvedRoot,
+  nativeRealPath as realPath,
+  realPathThroughExisting,
+  type ResolvedPath,
+} from "../workspace/resolvedPaths.ts";
 import { resolveClaudeConfigDirPath } from "./Drivers/ClaudeSkills.ts";
 import { ProviderInstanceRegistry } from "./ProviderInstanceRegistry.ts";
 import {
@@ -225,7 +230,7 @@ export const layer = Layer.effect(
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const platform = yield* HostProcess.Platform;
-    const ignorePathCase = platform === "darwin" || platform === "win32";
+    const ignoreMissingPathCase = platform === "darwin" || platform === "win32";
     const homeDirectory = yield* Effect.serviceOption(HostProcess.HomeDirectory);
     // Read once here: references resolve in the caller's context, which may not be this layer's.
     const hostEnvironment = yield* HostProcess.Environment;
@@ -540,26 +545,52 @@ export const layer = Layer.effect(
       )).flat();
       return yield* Effect.forEach(
         roots,
-        (root) =>
-          realPathThroughExisting(root.directory).pipe(Effect.map((real) => ({ ...root, real }))),
+        (root) => {
+          const directory = path.resolve(root.directory);
+          return realPathThroughExisting(path, directory).pipe(
+            Effect.map((real) => ({ ...root, directory, real })),
+          );
+        },
         { concurrency: 8 },
       );
     });
 
-    const managedKindAtPath = (
+    // The catalog and the file operation already trace these checks.
+    const managedKindAtPath = Effect.fnUntraced(function* (
       roots: ReadonlyArray<{
         readonly directory: string;
-        readonly real: string | null;
+        readonly real: ResolvedPath | null;
         readonly kind: ActivePromptManagedSkillKind;
       }>,
       file: string,
-      real: string,
-    ) =>
-      roots.find(
-        (root) =>
-          isWithinRoot(path, file, root.directory, ignorePathCase) ||
-          (root.real !== null && isWithinRoot(path, real, root.real, ignorePathCase)),
-      )?.kind;
+      real: ResolvedPath | null,
+    ) {
+      const lexical = path.resolve(file);
+      for (const root of roots) {
+        if (
+          isWithinExactRoot(path, lexical, root.directory) ||
+          (real !== null &&
+            root.real !== null &&
+            isWithinResolvedRoot(path, real, root.real, ignoreMissingPathCase))
+        ) {
+          return root.kind;
+        }
+        if (
+          root.real === null ||
+          !ignoreMissingPathCase ||
+          !isWithinRoot(path, lexical, root.directory, true)
+        ) {
+          continue;
+        }
+        // A differently spelled managed root can contain a link leading out of it.
+        const prefix = lexical.split(path.sep).slice(0, root.directory.split(path.sep).length);
+        const alias = yield* realPathThroughExisting(path, prefix.join(path.sep));
+        if (alias !== null && isWithinResolvedRoot(path, alias, root.real, ignoreMissingPathCase)) {
+          return root.kind;
+        }
+      }
+      return undefined;
+    });
 
     /** Every enabled instance's list for the folder, read concurrently and merged by skill name. */
     const readCatalog = Effect.fn("ActivePrompts.readCatalog")(function* (input: {
@@ -606,13 +637,19 @@ export const layer = Layer.effect(
         lists.flatMap((list) => list.skills),
         (skill) =>
           copyIdentity(skill).pipe(
-            Effect.tap((id) =>
-              Effect.sync(() => {
+            Effect.tap(
+              Effect.fnUntraced(function* (id) {
                 identities.set(skill, id);
                 const managed =
                   activePromptManagedSkillKind(skill) ??
                   (path.isAbsolute(skill.path)
-                    ? managedKindAtPath(managedRoots, skill.path, id.slice("file:".length))
+                    ? yield* managedKindAtPath(
+                        managedRoots,
+                        skill.path,
+                        copyIdentities.get(skill) == null
+                          ? null
+                          : { path: id.slice("file:".length), missing: 0 },
+                      )
                     : undefined);
                 if (managed === "plugin" || (managed !== undefined && !managedCopies.has(id))) {
                   managedCopies.set(id, managed);
@@ -664,35 +701,7 @@ export const layer = Layer.effect(
       ),
     );
 
-    const realPath = (file: string) =>
-      Effect.tryPromise({
-        try: () => NodeFSP.realpath(file),
-        catch: (cause) =>
-          PlatformError.systemError({
-            _tag: (cause as NodeJS.ErrnoException).code === "ENOENT" ? "NotFound" : "Unknown",
-            module: "FileSystem",
-            method: "realPath",
-            pathOrDescriptor: file,
-            cause,
-          }),
-      });
     const realPathOrNull = (file: string) => realPath(file).pipe(Effect.orElseSucceed(() => null));
-
-    // A folder that may not exist yet, such as a first `~/.claude`: its nearest existing ancestor, resolved.
-    const realPathThroughExisting = Effect.fn("ActivePrompts.realPathThroughExisting")(function* (
-      value: string,
-    ) {
-      const missing: Array<string> = [];
-      let existing = path.resolve(value);
-      while (!(yield* fileSystem.exists(existing).pipe(Effect.orElseSucceed(() => false)))) {
-        const parent = path.dirname(existing);
-        if (parent === existing) return null;
-        missing.unshift(path.basename(existing));
-        existing = parent;
-      }
-      const real = yield* realPathOrNull(existing);
-      return real === null ? null : path.join(real, ...missing);
-    });
 
     // The skill's own file, resolved through any links, and only when it is a regular file.
     const locateSkillFile = Effect.fn("ActivePrompts.locateSkillFile")(function* (
@@ -730,7 +739,8 @@ export const layer = Layer.effect(
       const marked = activePromptManagedSkillKind(skill);
       if (marked !== undefined) return marked;
       const roots = yield* managedSkillRoots(cwd);
-      const atRoot = managedKindAtPath(roots, file.file, file.real);
+      const real = { path: file.real, missing: 0 };
+      const atRoot = yield* managedKindAtPath(roots, file.file, real);
       if (atRoot !== undefined || Option.isNone(providerRegistry)) return atRoot;
 
       const registry = providerRegistry.value;
@@ -751,14 +761,13 @@ export const layer = Layer.effect(
         }
       }
 
-      const identityPath = (value: string) => {
+      const lexicalIdentityPath = (value: string) => {
         const normalized = path.normalize(value);
-        return ignorePathCase ? normalized.toLowerCase() : normalized;
+        return ignoreMissingPathCase ? normalized.toLowerCase() : normalized;
       };
-      const real = identityPath(file.real);
       const skillKey = activePromptSkillKey(skill.name);
       let managed: ActivePromptManagedSkillKind | undefined;
-      // Other listings are checked in memory. Only the catalog resolves their aliases on disk.
+      // Only a listing already known to share this file can trigger a managed root check.
       for (const list of held) {
         for (const candidate of list) {
           if (!path.isAbsolute(candidate.path)) continue;
@@ -767,8 +776,12 @@ export const layer = Layer.effect(
             copyIdentities.get(candidate) ?? resolvedCopyLocators.get(path.resolve(candidate.path));
           if (candidateKind === undefined && resolved === undefined) continue;
           const identity = resolved ?? activePromptLexicalCopyId(candidate.path);
+          const copyPath = identity.slice("file:".length);
           const matches =
-            identity.startsWith("file:") && identityPath(identity.slice("file:".length)) === real;
+            identity.startsWith("file:") &&
+            (resolved === undefined
+              ? lexicalIdentityPath(copyPath) === lexicalIdentityPath(file.real)
+              : copyPath === file.real);
           // An unresolved managed copy of the same name may be an alias. A full cache
           // can also have evicted aliases listed under a different name.
           const uncertain =
@@ -777,7 +790,7 @@ export const layer = Layer.effect(
             (resolvedCopyLocators.size >= MAX_RESOLVED_COPY_LOCATORS ||
               activePromptSkillKey(candidate.name) === skillKey);
           if (!matches && !uncertain) continue;
-          const kind = candidateKind ?? managedKindAtPath(roots, candidate.path, file.real);
+          const kind = candidateKind ?? (yield* managedKindAtPath(roots, candidate.path, real));
           if (kind === "plugin") return kind;
           if (kind !== undefined) managed = kind;
         }
@@ -1154,7 +1167,8 @@ export const layer = Layer.effect(
               : Option.isSome(homeDirectory)
                 ? path.join(homeDirectory.value, roots.user)
                 : null;
-        const ownRoot = root !== null && (yield* realPathThroughExisting(root)) === skillsFolder;
+        const ownRoot =
+          root !== null && (yield* realPathThroughExisting(path, root))?.path === skillsFolder;
         if (ownRoot) personal.add(provider.instanceId);
         if (listed || ownRoot) listing.add(provider.instanceId);
       }
@@ -1252,10 +1266,7 @@ export const layer = Layer.effect(
       if (!input.roots.some((root) => isWithinRoot(path, input.real, root.real))) {
         return "resolves outside this project and your personal folders";
       }
-      if (
-        stateDirectory !== null &&
-        isWithinRoot(path, input.real, stateDirectory, ignorePathCase)
-      ) {
+      if (stateDirectory !== null && isWithinExactRoot(path, input.real, stateDirectory)) {
         return "is managed by T3 Code";
       }
       if (yield* isInternalPath(input.real)) return "is managed by T3 Code";
@@ -1797,14 +1808,14 @@ export const layer = Layer.effect(
         const base = creationRoots.claudeConfig
           ? yield* claudeConfigDirectory(input.instanceId, workspace?.lexical ?? null)
           : home;
-        const realBase = yield* realPathThroughExisting(base);
+        const realBase = yield* realPathThroughExisting(path, base);
         if (realBase === null) {
           return yield* new ActivePromptSkillError({
             code: "io_error",
             detail: `'${base}' is unavailable on this server.`,
           });
         }
-        root = { lexical: path.resolve(base), real: realBase };
+        root = { lexical: path.resolve(base), real: realBase.path };
         skillsDirectory = creationRoots.claudeConfig
           ? path.join(base, "skills")
           : path.join(home, creationRoots.user);
@@ -1826,13 +1837,19 @@ export const layer = Layer.effect(
       // A linked folder on the way could place the skill elsewhere; check before and after creating it.
       const managedRoots = yield* managedSkillRoots(input.cwd);
       const outsideRoot = Effect.fnUntraced(function* (directory: string) {
-        const real = yield* realPathThroughExisting(directory);
+        const real = yield* realPathThroughExisting(path, directory);
         return (
           real === null ||
-          !isWithinRoot(path, real, root.real) ||
-          managedKindAtPath(managedRoots, directory, real) !== undefined ||
-          (stateDirectory !== null && isWithinRoot(path, real, stateDirectory, ignorePathCase)) ||
-          (yield* isInternalPath(real))
+          !isWithinRoot(path, real.path, root.real) ||
+          (yield* managedKindAtPath(managedRoots, directory, real)) !== undefined ||
+          (stateDirectory !== null &&
+            isWithinResolvedRoot(
+              path,
+              real,
+              { path: stateDirectory, missing: 0 },
+              ignoreMissingPathCase,
+            )) ||
+          (yield* isInternalPath(real.path))
         );
       });
       const refuseLocation = new ActivePromptSkillError({
@@ -1859,7 +1876,7 @@ export const layer = Layer.effect(
       yield* refreshAfterMutation({
         instanceId: input.instanceId,
         cwd: input.cwd,
-        changedFile: (yield* realPathThroughExisting(targetFile)) ?? targetFile,
+        changedFile: (yield* realPathThroughExisting(path, targetFile))?.path ?? targetFile,
         workspace,
       });
       const discovered = yield* resolveExistingSkill({

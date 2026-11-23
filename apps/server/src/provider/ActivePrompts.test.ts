@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Tests simulate native case-distinct paths.
+import * as NodeFSP from "node:fs/promises";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -29,6 +31,7 @@ import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
 import { renderActivePromptsBlock } from "@t3tools/provider-core/server/activePrompts";
 
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -55,6 +58,8 @@ import {
   upsertProviderWorkspaceSnapshot,
 } from "./ProviderRegistry.ts";
 import { ProjectService } from "../project/ProjectService.ts";
+
+vi.mock("node:fs/promises", { spy: true });
 
 const instanceId = ProviderInstanceId.make("claudeAgent");
 const threadId = ThreadId.make("thread:active-prompts");
@@ -2417,6 +2422,62 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           );
         }).pipe(Effect.provide(layer));
       }),
+  );
+
+  it.effect("keeps case-distinct native skill roots editable", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-case-distinct-skill-" }),
+      );
+      const managedRoot = path.join(root, ".system");
+      const skill = yield* writeSkill(path.join(root, ".SYSTEM"), "rule", "Personal.");
+      const { realpath } = yield* Effect.promise(() =>
+        vi.importActual<typeof NodeFSP>("node:fs/promises"),
+      );
+      using _native = vi
+        .spyOn(NodeFSP, "realpath")
+        .mockImplementation((async (target: string) =>
+          target === managedRoot ? managedRoot : realpath(target)) as typeof NodeFSP.realpath);
+      const provider = withSnapshot(providerOf("cursor", {}), root, [
+        { name: "rule", path: skill.file, enabled: true },
+      ]);
+      const fixture = registryFixture({
+        discovering: ["cursor"],
+        providers: [provider],
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const catalog = yield* service.listSkills({ cwd: root });
+        const read = yield* service.readSkill({
+          instanceId: provider.instanceId,
+          cwd: root,
+          skillName: "rule",
+        });
+        assert.deepEqual(
+          [catalog.skills[0]?.copies[0]?.managed, read.managed, read.editable],
+          [undefined, undefined, true],
+        );
+      }).pipe(
+        Effect.provide(
+          layerFixture(
+            fixture,
+            Layer.mergeAll(
+              Layer.succeed(HostProcess.HomeDirectory, root),
+              Layer.succeed(HostProcess.Environment, { HOME: root }),
+              Layer.succeed(HostProcess.Platform, "darwin"),
+              Layer.mock(KnownWorkspaces)({
+                contains: (real) => Effect.succeed(real === root),
+              }),
+              layerInstances(["cursor"], () =>
+                Effect.succeed([{ directory: managedRoot, kind: "builtIn" }]),
+              ),
+            ),
+          ),
+        ),
+      );
+    }),
   );
 
   it.effect.each(["file", "link"] as const)(
