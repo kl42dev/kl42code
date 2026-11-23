@@ -48,7 +48,7 @@ type Owner = { readonly userId: string };
 type Destination = Owner & { readonly teamId: string };
 type Confirmation = { readonly confirmation: string };
 type LibraryRead =
-  | { readonly collection: "packages" | "projects" }
+  | { readonly collection: "packages" | "projects" | "transfer_preview" }
   | { readonly collection: "revisions"; readonly packageId: LibraryPackageId }
   | { readonly packageId: LibraryPackageId; readonly revisionId: LibraryRevisionId };
 type Failure =
@@ -162,6 +162,18 @@ const make = Effect.gen(function* () {
     return yield* withOwner(token, userId, "share", (_actor, library) => Effect.succeed(library));
   });
 
+  const recordRead = Effect.fn("relay.closedLibraries.recordRead")(
+    (actor: LockedAccount, userId: string, details: LibraryRead) =>
+      appendAuditEvent(db, {
+        actor,
+        action: "revisionId" in details ? "library.pull" : "library.inspect",
+        targetType: "closed_library",
+        targetId: userId,
+        details,
+      }),
+    persisted("closedLibrariesRecordRead"),
+  );
+
   const readLibrary = Effect.fn("relay.closedLibraries.readLibrary")(function* <A, E, R>(
     token: Bearer,
     userId: string,
@@ -171,13 +183,9 @@ const make = Effect.gen(function* () {
     return yield* withOwner(token, userId, "share", (actor, library, namespace) =>
       read(namespace).pipe(
         Effect.tap(() =>
-          appendAuditEvent(db, {
-            actor,
-            action: "revisionId" in details ? "library.pull" : "library.inspect",
-            targetType: "closed_library",
-            targetId: library.userId,
-            details,
-          }).pipe(persisted("closedLibrariesRecordRead")),
+          library.disposition === "kept" || "revisionId" in details
+            ? recordRead(actor, library.userId, details)
+            : Effect.void,
         ),
       ),
     );
@@ -393,6 +401,7 @@ const make = Effect.gen(function* () {
         yield* requireKept(library);
         const team = yield* requireDestination(actor, teamId);
         const { preview } = yield* getTransferPlan(actor, library, namespace, team);
+        yield* recordRead(actor, library.userId, { collection: "transfer_preview" });
         return preview;
       }),
     );

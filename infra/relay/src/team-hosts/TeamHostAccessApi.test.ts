@@ -1491,6 +1491,16 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
       });
       const path = issuePath(enrollmentId);
       const device = dpop(path, alice.token);
+      yield* sql`
+        ALTER TABLE ws_connect_audit_events ADD CONSTRAINT reject_legacy_assertion_audit
+        CHECK (action <> 'host.assertion_issue') NOT VALID
+      `;
+      yield* expectCode(
+        yield* call("POST", path, alice.token, { environmentId }, device.proof),
+        500,
+        "team_host_internal",
+      );
+      yield* sql`ALTER TABLE ws_connect_audit_events DROP CONSTRAINT reject_legacy_assertion_audit`;
       const issued = yield* api.issueAssertion({
         headers: { ...alice.headers, dpop: device.proof },
         params: { enrollmentId },
@@ -1508,6 +1518,20 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
         profile: "viewer",
         cnf: { jkt: device.thumbprint },
       });
+      expect(
+        yield* sql`
+        SELECT actor_id, target_type, target_id, team_id, details
+        FROM ws_connect_audit_events WHERE action = 'host.assertion_issue'
+      `,
+      ).toEqual([
+        {
+          actor_id: aliceId,
+          target_type: "host_grant",
+          target_id: grantId,
+          team_id: teamId,
+          details: { enrollmentId, after: { version: 4, profile: "viewer" } },
+        },
+      ]);
       yield* expectCode(
         yield* call("POST", path, bob.token, { environmentId }, dpop(path, bob.token).proof),
         401,
@@ -1551,6 +1575,12 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
           payload: { expectedRevision: 2 },
         }),
       ).toMatchObject({ status: "disabled", revision: 3 });
+      expect(
+        yield* sql`
+        SELECT team_id FROM ws_connect_audit_events
+        WHERE action = 'host.disable' AND target_id = ${pending.started.enrollmentId}
+      `,
+      ).toEqual([{ team_id: null }]);
 
       const otherTeam = NodeCrypto.randomUUID();
       yield* sql`INSERT INTO ws_connect_teams (id, name) VALUES (${otherTeam}, 'Other Team')`;

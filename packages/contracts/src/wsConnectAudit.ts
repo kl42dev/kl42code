@@ -122,7 +122,9 @@ export const WsConnectAuditDetails = Schema.Struct({
   accountId: Schema.optionalKey(WsConnectUserId),
   invitationPurpose: Schema.optionalKey(WsConnectInvitationPurpose),
   enrollmentId: Schema.optionalKey(Schema.String),
-  collection: Schema.optionalKey(Schema.Literals(["packages", "revisions", "projects"])),
+  collection: Schema.optionalKey(
+    Schema.Literals(["packages", "revisions", "projects", "transfer_preview"]),
+  ),
   packageId: Schema.optionalKey(Schema.String),
   revisionId: Schema.optionalKey(LibraryRevisionId),
   projectId: Schema.optionalKey(Schema.String),
