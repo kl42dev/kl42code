@@ -27,6 +27,7 @@ const MAX_HEAD_MARKERS = 32;
 const MAX_USAGE_ROWS = 16;
 type Block = PiDurableHistoryEntry["blocks"][number];
 type HistoryRow = PiDurableHistoryPage["rows"][number];
+type ModelMessage = NonNullable<EntryRecord["model"]>[number];
 type Usage = UsageState["models"][string];
 
 export const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
@@ -42,6 +43,11 @@ export function usageCounters(usage: Usage): PiDurableUsageCounters {
     ...(usage.reasoning === undefined ? {} : { reasoning: usage.reasoning }),
     ...(Number.isFinite(cost) && cost > 0 ? { estimatedCost: cost } : {}),
   };
+}
+
+function modelBlocks(message: ModelMessage | undefined) {
+  const content = message?.role !== "system" ? message?.content : undefined;
+  return typeof content === "string" ? [{ type: "text" as const, text: content }] : (content ?? []);
 }
 
 export function historyEntry(
@@ -101,10 +107,7 @@ export function historyEntry(
     return value.slice(0, limit);
   }
 
-  const content = message?.role !== "system" ? message?.content : undefined;
-  for (const block of typeof content === "string"
-    ? [{ type: "text" as const, text: content }]
-    : (content ?? [])) {
+  for (const block of modelBlocks(message)) {
     let shown: Block | undefined;
     switch (block.type) {
       case "text":
@@ -137,17 +140,23 @@ export function historyEntry(
   return truncated ? { ...row, truncated: true } : row;
 }
 
-function searchText(entry: PiDurableHistoryEntry) {
-  return entry.blocks
-    .map((block) =>
-      block.type === "text" ? block.text : block.type === "tool-call" ? block.name : "",
-    )
-    .filter(Boolean)
-    .join("\n");
+function searchableContent(entry: EntryRecord) {
+  const message = entry.model?.[0];
+  const fragments: string[] = [];
+  const toolCalls: string[] = [];
+  for (const block of modelBlocks(message)) {
+    if (block.type === "text" && block.text !== "") fragments.push(block.text);
+    if (block.type === "toolCall") {
+      toolCalls.push(block.name.toLowerCase());
+      if (block.name !== "") fragments.push(block.name);
+    }
+  }
+  const toolResult = message?.role === "toolResult" ? message.toolName.toLowerCase() : undefined;
+  return { text: fragments.join("\n"), toolCalls, toolResult };
 }
 
-function snippet(text: string, term: string | undefined) {
-  const start = term === undefined ? 0 : Math.max(0, text.toLowerCase().indexOf(term) - 96);
+function snippet(text: string, matchIndex: number) {
+  const start = Math.max(0, matchIndex - 96);
   const prefix = start > 0 ? "…" : "";
   const slice = text.slice(start, start + 360 - prefix.length);
   return prefix + (start + slice.length < text.length ? slice.slice(0, -1) + "…" : slice);
@@ -207,20 +216,18 @@ export async function pageHistory(
   for (const item of raw.items) {
     const entry = historyEntry(item, searching);
     if (entry !== undefined) {
-      const tools = entry.blocks.flatMap((block) =>
-        block.type === "tool-call" ? [block.name.toLowerCase()] : [],
-      );
-      if (entry.toolResult) tools.push(entry.toolResult.name.toLowerCase());
-      const text = searching ? searchText(entry) : "";
+      const content = searching ? searchableContent(item) : undefined;
+      const text = content?.text ?? "";
+      const normalized = terms.length ? text.toLowerCase() : "";
       const matchesKind =
         query.kind === undefined ||
         (query.kind === "tool-call"
-          ? entry.kind === "assistant" && tools.length > 0
+          ? entry.kind === "assistant" && (content?.toolCalls.length ?? 0) > 0
           : entry.kind === query.kind);
       if (
         matchesKind &&
-        (tool === undefined || tools.includes(tool)) &&
-        terms.every((term) => text.toLowerCase().includes(term))
+        (tool === undefined || content?.toolResult === tool || content?.toolCalls.includes(tool)) &&
+        terms.every((term) => normalized.includes(term))
       ) {
         const classification =
           activeFrom === undefined || item.id >= activeFrom
@@ -233,7 +240,9 @@ export async function pageHistory(
         const row = {
           entry,
           context: classification,
-          ...(searching ? { snippet: snippet(text, terms[0]) } : {}),
+          ...(searching
+            ? { snippet: snippet(text, terms[0] === undefined ? 0 : normalized.indexOf(terms[0])) }
+            : {}),
         } satisfies HistoryRow;
         const added = jsonBytes(row) + 1;
         if (rows.length >= (query.limit ?? 12) || bytes + added > PAGE_BYTES) break;

@@ -117,7 +117,10 @@ live("returns bounded entries and committed usage without restarting a settled s
     try {
       const { binding } = await sessions.create(fixtureStorageId);
       await sessions.configure(binding, runtime.model);
-      const receipt = await sessions.submit(binding, { ...fixtureInput, text: '"'.repeat(16_000) });
+      const receipt = await sessions.submit(binding, {
+        ...fixtureInput,
+        text: '"'.repeat(16_000) + " FINAL NEEDLE",
+      });
       await sessions.withSession(binding, async ({ conversation, harness, context }) => {
         await (await harness.submission(receipt.id as SubmissionId, context))?.wait(context);
         await conversation.waitForIdle(context);
@@ -130,6 +133,17 @@ live("returns bounded entries and committed usage without restarting a settled s
         { entry: { kind: "user", truncated: true } },
       ]);
       expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(32 * 1024);
+      const search = await sessions.withSession(binding, (session) =>
+        pageHistory(session, { text: "final needle" }),
+      );
+      expect(search.rows).toEqual([
+        {
+          context: "active",
+          entry: page.rows[1]?.entry,
+          snippet: expect.stringMatching(/^….+FINAL NEEDLE$/),
+        },
+      ]);
+      expect(search.rows[0]?.snippet?.length).toBeLessThanOrEqual(360);
       const usage = await sessions.withSession(binding, (session) =>
         readUsage(session, "conversation"),
       );
