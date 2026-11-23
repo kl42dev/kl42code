@@ -102,7 +102,9 @@ function makeTestAdapter(input: {
   readonly responseByThreadId?: Readonly<Record<string, Readonly<Record<number, string>>>>;
   readonly capturedTurns: Ref.Ref<ReadonlyArray<CapturedTurn>>;
   readonly injectedHistory?: Ref.Ref<ReadonlyArray<unknown>>;
-  readonly prepareStartTurn?: ProviderAdapter.ProviderAdapterV2SessionRuntime["prepareStartTurn"];
+  readonly prepareStartTurn?:
+    | ProviderAdapter.ProviderAdapterV2SessionRuntime["prepareStartTurn"]
+    | false;
   readonly failStartOnce?: Ref.Ref<boolean>;
   readonly refusalCause?: (turn: ProviderAdapter.ProviderAdapterV2TurnInput) => unknown;
   readonly failInjectionOnce?: Ref.Ref<boolean>;
@@ -276,10 +278,10 @@ function makeTestAdapter(input: {
                       }),
                     ),
                   ),
+                ...(input.prepareStartTurn === false
+                  ? {}
+                  : { prepareStartTurn: input.prepareStartTurn ?? Effect.succeed }),
               }),
-          ...(input.prepareStartTurn === undefined
-            ? {}
-            : { prepareStartTurn: input.prepareStartTurn }),
           compactThread: (turnInput) => runtime.startTurn(turnInput),
           startTurn: (turnInput) =>
             Effect.gen(function* () {
@@ -2852,16 +2854,18 @@ describe("orchestration v2 provider switching", () => {
           failResumeOnce,
           nativeThreadGeneration: generation,
           ...(inject === true ? { injectedHistory } : {}),
-          ...(inject === true && (image === undefined || preparesImages === true)
+          ...(inject === true && image === "carried"
             ? {
-                prepareStartTurn: (turn: ProviderAdapter.ProviderAdapterV2TurnInput) =>
-                  image === "carried" &&
-                  turn.runOrdinal === 3 &&
-                  turn.message.attachments.some(
-                    (attachment) => attachment.mimeType === "image/svg+xml",
-                  )
-                    ? Effect.fail(unsupportedImage)
-                    : Effect.succeed(turn),
+                prepareStartTurn:
+                  preparesImages === true
+                    ? (turn: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+                        turn.runOrdinal === 3 &&
+                        turn.message.attachments.some(
+                          (attachment) => attachment.mimeType === "image/svg+xml",
+                        )
+                          ? Effect.fail(unsupportedImage)
+                          : Effect.succeed(turn)
+                    : false,
               }
             : {}),
         }),

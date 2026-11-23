@@ -8355,18 +8355,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const images = yield* readCodexImages(turnInput.message.attachments);
             return { ...turnInput, [preparedCodexImages]: images };
           }),
-          startTurn: (
-            input: ProviderAdapter.ProviderAdapterV2TurnInput & {
-              readonly [preparedCodexImages]?: CodexPromptImages;
-            },
-          ) => {
-            const { [preparedCodexImages]: images, ...turnInput } = input;
-            const continuation =
-              turnInput.restartContinuationOfRunId !== undefined || turnInput.resume === true;
-            const goalCommand = !continuation ? parseGoalCommand(turnInput.message) : null;
-            if (goalCommand !== null) return runGoalCommand(turnInput, goalCommand);
-            const nativeThreadId = turnInput.providerThread.nativeThreadRef?.nativeId;
-            return Effect.gen(function* () {
+          startTurn: Effect.fn("CodexAdapterV2.startTurn")(
+            function* (
+              input: ProviderAdapter.ProviderAdapterV2TurnInput & {
+                readonly [preparedCodexImages]?: CodexPromptImages;
+              },
+            ) {
+              const { [preparedCodexImages]: images, ...turnInput } = input;
+              const continuation =
+                turnInput.restartContinuationOfRunId !== undefined || turnInput.resume === true;
+              const goalCommand = !continuation ? parseGoalCommand(turnInput.message) : null;
+              if (goalCommand !== null) return yield* runGoalCommand(turnInput, goalCommand);
+              const nativeThreadId = turnInput.providerThread.nativeThreadRef?.nativeId;
               if (
                 !continuation &&
                 nativeThreadId != null &&
@@ -8385,19 +8385,22 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 yield* applyThreadName(nativeThreadId, turnInput.appThread.title);
               }
               yield* startNativeTurn(turnInput, codexInput);
-            }).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterTurnStartError({
-                    driver: CODEX_PROVIDER,
-                    threadId: turnInput.threadId,
-                    providerThreadId: turnInput.providerThread.id,
-                    runId: turnInput.runId,
-                    cause,
-                  }),
+            },
+            (effect, turnInput) =>
+              effect.pipe(
+                Effect.mapError((cause) =>
+                  cause._tag === "ProviderAdapterTurnStartError"
+                    ? cause
+                    : new ProviderAdapter.ProviderAdapterTurnStartError({
+                        driver: CODEX_PROVIDER,
+                        threadId: turnInput.threadId,
+                        providerThreadId: turnInput.providerThread.id,
+                        runId: turnInput.runId,
+                        cause,
+                      }),
+                ),
               ),
-            );
-          },
+          ),
           steerTurn: Effect.fn("CodexAdapterV2.steerTurn")(
             function* (turnInput) {
               const threadId = yield* getNativeThreadId(turnInput.providerThread);
