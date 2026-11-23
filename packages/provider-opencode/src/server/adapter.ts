@@ -2896,7 +2896,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             dispatchIfCurrent: (dispatch) =>
               eventPermit.withPermit(
                 Effect.suspend(() =>
-                  state.wake === wake && !wake.cancelling
+                  state.wake === wake && !wake.cancelling && nativeStreamFailure === null
                     ? Effect.asSome(dispatch)
                     : Effect.succeedNone,
                 ),

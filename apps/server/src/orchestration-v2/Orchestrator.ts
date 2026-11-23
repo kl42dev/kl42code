@@ -2603,7 +2603,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (Option.isNone(adapter) || adapter.value.driver !== providerThread.driver)
         return undefined;
       if (!(yield* providerSessions.isLive(session.id, source.generation))) return undefined;
-      return { id: session.id, generation: source.generation, model: session.model };
+      return { ...session, generation: source.generation };
     },
   );
 

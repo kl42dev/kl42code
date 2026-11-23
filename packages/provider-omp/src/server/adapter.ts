@@ -645,7 +645,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         Effect.gen(function* () {
           closed = true;
           sessionEntity = { ...sessionEntity, extensionStatuses: [] };
-          releasedWake ??= pendingWake;
+          releasedWake = pendingWake;
           pendingWake = null;
           if (extensionStatusReset !== null)
             yield* Deferred.fail(
@@ -3240,7 +3240,6 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                   rollbackBarrier,
                   protocolError("Omp transport closed during rollback"),
                 );
-              releasedWake ??= pendingWake;
               pendingWake = null;
               const interrupted = state?.activeTurn?.interrupted === true;
               if (state?.activeTurn != null) {
