@@ -10545,7 +10545,7 @@ describe("AcpAdapterV2", () => {
             ...started.initializeResult,
             agentCapabilities: {
               ...started.initializeResult.agentCapabilities,
-              promptCapabilities: { image: true },
+              promptCapabilities: { image: started.sessionId !== "mock-session-2" },
             },
           },
         });
@@ -10583,7 +10583,7 @@ describe("AcpAdapterV2", () => {
                 setConfigOption: (id, value) =>
                   record(`option:${id}=${String(value)}`).pipe(Effect.as({ configOptions: [] })),
                 setSessionModel: (id) => record(`model:${id}`),
-                setMode: (id) => record(`mode:${id}`),
+                setMode: (id) => record(`mode:${id}`).pipe(Effect.as({})),
                 prompt: (payload) =>
                   Effect.gen(function* () {
                     nativeCalls.push(
@@ -10707,13 +10707,15 @@ describe("AcpAdapterV2", () => {
               ...rejected,
               message: {
                 ...rejected.message,
-                attachments: [{ ...image, name: "attachment.svg", mimeType: "image/svg+xml" }],
+                attachments: activates
+                  ? [image]
+                  : [{ ...image, name: "attachment.svg", mimeType: "image/svg+xml" }],
               },
             })
             .pipe(Effect.flip);
           assert.match(
             knownProviderFailureMessage(failure) ?? "",
-            /image format|image attachments.*not supported/i,
+            activates ? /image attachments.*not supported/i : /image format/i,
           );
           refusedCalls = nativeCalls.slice();
           if (activates) {
