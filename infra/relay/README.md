@@ -135,6 +135,11 @@ grants after restoration under the existing workflow. The API paths and schemas 
 [WS Connect contract](../../packages/contracts/src/wsConnectAuth.ts) and the
 [Team Host relay contract](../../packages/contracts/src/teamHostRelay.ts).
 
+Installation administrators can read the retained action record at `GET /v1/ws-connect/admin/audit`.
+Administrators of an active team can read that team's record at `GET /v1/ws-connect/teams/:teamId/audit`.
+The record expires after 365 days. Relay startup and successful sign-ins remove expired rows in
+batches. See the [action record contract](../../packages/contracts/src/wsConnectAudit.ts).
+
 Enter the relay's HTTPS origin under **Settings → Connections → WS Connect** in the web, desktop,
 or mobile client. Operators can also supply a default using `T3CODE_WS_CONNECT_URL`.
 [Configure WS Connect clients](../../docs/operations/connect-setup.md#self-hosted-ws-connect-clients)

@@ -20,5 +20,7 @@ export const wsConnectAuditEvents = pgTable(
   (table) => [
     index("ws_connect_audit_occurred_at").on(table.occurredAt, table.id),
     index("ws_connect_audit_team_occurred_at").on(table.teamId, table.occurredAt, table.id),
+    index("ws_connect_audit_action_occurred_at").on(table.action, table.occurredAt, table.id),
+    index("ws_connect_audit_target_occurred_at").on(table.targetId, table.occurredAt, table.id),
   ],
 );

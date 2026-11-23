@@ -4,16 +4,19 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as RelayDb from "../db.ts";
 import * as Database from "./Database.ts";
 import { makeSelfHostedRoutes } from "./http.ts";
 import * as LocalAuth from "./LocalAuth.ts";
+import { activateTestUser } from "./testAccounts.ts";
 import { layerNativeTeamDatabase, layerTestDatabase } from "./testDatabase.ts";
 
 const installationPath = "/v1/ws-connect/admin/audit";
@@ -29,6 +32,8 @@ const closed = id(7);
 const teamA = id(10);
 const teamB = id(11);
 const archived = id(12);
+
+const token = (actor: string) => actor.replaceAll("-", "").padStart(43, "a");
 
 const realPostgres = process.env["TEAM_HOST_TEST_POSTGRES_PORT"] !== undefined;
 const withDatabase = Effect.provide(
@@ -53,7 +58,6 @@ const fixture = Effect.fn("AuditReaderTest.fixture")(function* () {
       (${disabled}, 'disabled-account', 'member', false, 'active', 'fixture', NULL, NULL),
       (${closed}, 'closed-account', 'member', false, 'closed', NULL, '2026-01-01', 'kept')
   `;
-  const token = (actor: string) => actor.replaceAll("-", "").padStart(43, "a");
   for (const actor of [installationAdmin, adminA, adminB, memberA, pending, disabled, closed]) {
     yield* sql`
       INSERT INTO ws_connect_sessions (user_id, token_digest, expires_at)
@@ -382,6 +386,74 @@ describe("WS Connect audit reads", () => {
         }
         expect((yield* send(`${teamPath(teamA)}?teamId=${teamB}`, adminA)).status).toBe(400);
       }).pipe(withDatabase),
+  );
+
+  it.effect(
+    "keeps the 365-day boundary and prunes expired audit rows in bounded batches after sign-in",
+    () =>
+      TestClock.setTime(Date.parse("2026-11-23T00:00:00.000Z")).pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            const { send, append, sql } = yield* fixture();
+            const auth = yield* LocalAuth.LocalAuth;
+            const credentials = {
+              username: "retention-user",
+              password: Redacted.make("fixture passphrase"),
+            };
+            yield* activateTestUser(auth, Redacted.make(token(installationAdmin)), credentials);
+
+            yield* sql`
+        INSERT INTO ws_connect_audit_events (occurred_at, actor_name, action, target_type, target_id, details)
+        SELECT '2025-11-22T23:59:59.999999Z', 'local operator', 'account.close', 'account', ${closed}, '{}'
+        FROM generate_series(1, 4097)
+      `;
+            yield* append("account.close", "account", closed, {
+              eventId: id(30),
+              occurredAt: "2025-11-23T00:00:00.000000Z",
+            });
+            yield* append("team.archive", "team", archived, {
+              teamId: archived,
+              eventId: id(31),
+              occurredAt: "2025-11-23T00:00:00.000001Z",
+            });
+            const path = `${installationPath}?from=2025-01-01T00:00:00Z&action=account.close`;
+            expect(yield* page(yield* send(path, installationAdmin))).toMatchObject({
+              events: [{ id: id(30) }],
+              nextCursor: null,
+            });
+
+            const expired = sql`
+        SELECT count(*)::integer AS count FROM ws_connect_audit_events
+        WHERE occurred_at < '2025-11-23T00:00:00.000000Z'
+      `;
+            expect(yield* expired).toEqual([{ count: 4097 }]);
+            yield* sql`CREATE TABLE audit_prune_batches (rows_removed integer NOT NULL)`;
+            yield* sql`
+        CREATE FUNCTION record_audit_prune_batch() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          INSERT INTO audit_prune_batches SELECT count(*)::integer FROM deleted;
+          RETURN NULL;
+        END
+        $$
+      `;
+            yield* sql`
+        CREATE TRIGGER record_audit_prune_batch
+        AFTER DELETE ON ws_connect_audit_events
+        REFERENCING OLD TABLE AS deleted FOR EACH STATEMENT EXECUTE FUNCTION record_audit_prune_batch()
+      `;
+            yield* auth.login(credentials);
+            expect(
+              yield* sql`SELECT rows_removed FROM audit_prune_batches ORDER BY rows_removed`,
+            ).toEqual([{ rows_removed: 1 }, { rows_removed: 4096 }]);
+            expect(yield* expired).toEqual([{ count: 0 }]);
+            expect(
+              yield* sql`
+        SELECT id FROM ws_connect_audit_events WHERE id IN (${id(30)}, ${id(31)}) ORDER BY id
+      `,
+            ).toEqual([{ id: id(30) }, { id: id(31) }]);
+          }).pipe(withDatabase),
+        ),
+      ),
   );
 
   if (realPostgres) {

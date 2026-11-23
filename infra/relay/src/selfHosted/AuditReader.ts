@@ -17,6 +17,7 @@ import * as RelayDb from "../db.ts";
 import { wsConnectAuditEvents as audit } from "../persistence/wsConnectAuditSchema.ts";
 import { requireInstallationAdmin } from "./AdminGuard.ts";
 import { readAuditDetails, readTransferReceipt, teamAuditActions } from "./auditReadPolicy.ts";
+import { auditRetentionCutoff } from "./AuditRecord.ts";
 import { type Failure, LocalAuthError, persisted } from "./AuthErrors.ts";
 import * as LocalAuth from "./LocalAuth.ts";
 import * as Teams from "./Teams.ts";
@@ -108,6 +109,7 @@ const make = Effect.gen(function* () {
         return yield* new LocalAuthError({ code: "invalid_input" });
       }
       const filterTeamId = teamId ?? query.teamId;
+      const cutoff = yield* auditRetentionCutoff;
       const rows = yield* db
         .select({
           id: audit.id,
@@ -123,6 +125,7 @@ const make = Effect.gen(function* () {
         .from(audit)
         .where(
           and(
+            sql`${audit.occurredAt} >= ${cutoff}::timestamptz`,
             filterTeamId === undefined ? undefined : eq(audit.teamId, filterTeamId),
             from === undefined ? undefined : sql`${audit.occurredAt} >= ${from}::timestamptz`,
             to === undefined ? undefined : sql`${audit.occurredAt} < ${to}::timestamptz`,
