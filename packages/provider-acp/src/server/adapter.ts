@@ -381,6 +381,8 @@ interface AcpPromptOutcomeFailure {
 
 export interface AcpAdapterV2Flavor {
   readonly buildAttachmentPrompt?: (input: {
+    /** Omitted when preparing an image-bearing turn before formatting its text. */
+    readonly text?: string;
     readonly attachments: ReadonlyArray<ChatAttachment>;
     readonly resolveAttachmentPath: (attachment: ChatAttachment) => string | null;
     readonly promptCapabilities: EffectAcpSchema.AgentCapabilities["promptCapabilities"];
@@ -8882,6 +8884,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
 
         const promptAttachmentBlocks = Effect.fnUntraced(function* (
           attachments: ReadonlyArray<ChatAttachment>,
+          messageText?: string,
         ) {
           const setup = yield* Ref.get(activeSessionSetup);
           const promptCapabilities = setup?.initializeResult.agentCapabilities?.promptCapabilities;
@@ -8908,6 +8911,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
           return yield* flavor
             .buildAttachmentPrompt({
+              ...(messageText === undefined ? {} : { text: messageText }),
               attachments,
               resolveAttachmentPath: host.resolveAttachmentPath,
               promptCapabilities,
@@ -8959,7 +8963,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           });
           const isNativeSlashCommand = userText.trimStart().startsWith("/");
           const attachmentBlocks =
-            preparedAttachments ?? (yield* promptAttachmentBlocks(turnInput.message.attachments));
+            preparedAttachments ??
+            (yield* promptAttachmentBlocks(turnInput.message.attachments, messageText));
           // Read delivery state after the awaits above, so a compaction that lands
           // while the prompt is prepared still resends the notes in this prompt.
           const previousInstructionState = (yield* Ref.get(promptInstructionStates)).get(sessionId);
@@ -9690,7 +9695,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             resolveAttachmentPath: host.resolveAttachmentPath,
             resolveExtractedTextPath: host.resolveExtractedTextPath,
           });
-          const attachmentBlocks = yield* promptAttachmentBlocks(turnInput.message.attachments);
+          const attachmentBlocks = yield* promptAttachmentBlocks(
+            turnInput.message.attachments,
+            text,
+          );
           const [dispatched, context] = yield* runtimeTransitionPermit.withPermit(
             Effect.gen(function* () {
               const context = yield* Ref.get(activeTurn);
@@ -10091,7 +10099,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 runtime,
                 context.nativeThreadId,
                 text,
-                yield* promptAttachmentBlocks(turnInput.message.attachments),
+                yield* promptAttachmentBlocks(turnInput.message.attachments, text),
               );
               if (steerId === undefined) return;
               const injected = steerInjection(steerId);

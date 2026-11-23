@@ -222,13 +222,14 @@ export function makeAntigravityAcpAdapterFlavor(
     mcpOverHttp: true,
     sessionCarriesPullRequestLinking: antigravityAppendsSystemPrompt,
     makeRuntime,
-    buildAttachmentPrompt: ({ attachments, resolveAttachmentPath, promptCapabilities }) =>
+    buildAttachmentPrompt: ({ text, attachments, resolveAttachmentPath, promptCapabilities }) =>
       buildAntigravityPrompt({
-        input: "",
+        input: text ?? "",
         attachments,
         resolveAttachmentPath,
         promptCapabilities,
       }).pipe(
+        Effect.map((blocks) => (text?.trim() ? blocks.slice(1) : blocks)),
         Effect.provideService(FileSystem.FileSystem, options.fileSystem),
         Effect.provideService(Path.Path, options.path),
       ),
