@@ -123,8 +123,11 @@ Accounts can list active sessions at `/v1/ws-connect/auth/sessions` and revoke t
 `POST /v1/ws-connect/auth/logout-all`.
 Revoking sessions by any of these routes, by disabling or by closing an account ends relay access
 and Team Host renewals at once. A Team Host session already issued stays valid on that host until
-its lease expires, at most five minutes later. Detaching the team's approval on the host revokes
-its sessions sooner.
+its lease expires, at most five minutes after the assertion was signed. A scoped lease also ends
+by the authorizing relay session's original expiry. After relay-only revocation, an already-signed
+scoped assertion can still be exchanged on the host during its 60-second redemption window while
+the host approval and lease remain valid. Detaching the team's approval on the host rejects those
+exchanges and revokes its sessions.
 
 Installation administrators create, archive and restore teams. Team administrators manage their
 team's name, roster and roles. The relay requires an enabled administrator for the installation
