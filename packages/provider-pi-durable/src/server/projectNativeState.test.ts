@@ -1,0 +1,498 @@
+import { expect, it } from "@effect/vitest";
+import {
+  MessageId,
+  NodeId,
+  ProjectId,
+  RunAttemptId,
+  RunId,
+  ThreadId,
+  type OrchestrationV2AppThread,
+} from "@t3tools/contracts";
+import type {
+  PiDurableFeedBody,
+  PiDurableFeedFrame,
+  PiDurableHistoryEntry,
+  PiDurableLiveView,
+} from "@t3tools/contracts/piDurableHost";
+import * as DateTime from "effect/DateTime";
+
+import {
+  makeProviderFailure,
+  makeProviderRetryTurnItem,
+} from "../../../provider-core/src/server/failure.ts";
+import { derive } from "../../../provider-core/src/server/IdAllocator.ts";
+import { makeSubagentChildThread } from "../../../provider-core/src/server/subagentProjection.ts";
+import { fixtureStorageId, nativeFixtureInstanceId } from "../testkit/nativeFixture.ts";
+import { PI_DURABLE_DRIVER, nativeBindingId, nativeTurn, nativeRef } from "./nativeIds.ts";
+import { makeNativeStateProjector } from "./projectNativeState.ts";
+
+const at = DateTime.makeUnsafe("2026-01-01T00:00:00Z");
+const binding = { storageId: fixtureStorageId, conversationId: 1 };
+const epoch = "00000000-0000-4000-8000-000000000001";
+const threadId = ThreadId.make("fixture-thread");
+const modelSelection = { instanceId: nativeFixtureInstanceId, model: "offline" };
+const ids = { driver: PI_DURABLE_DRIVER, providerInstanceId: nativeFixtureInstanceId };
+const providerThreadId = derive.providerThread({
+  ...ids,
+  nativeThreadId: nativeBindingId(binding),
+});
+const appThread: OrchestrationV2AppThread = {
+  id: threadId,
+  projectId: ProjectId.make("fixture-project"),
+  createdBy: "user",
+  creationSource: "server",
+  title: "Fixture",
+  providerInstanceId: nativeFixtureInstanceId,
+  modelSelection,
+  runtimeMode: "full-access",
+  interactionMode: "default",
+  branch: null,
+  worktreePath: null,
+  activeProviderThreadId: providerThreadId,
+  lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+  forkedFrom: null,
+  createdAt: at,
+  updatedAt: at,
+  archivedAt: null,
+  settledOverride: null,
+  settledAt: null,
+  lastVisitedAt: null,
+  deletedAt: null,
+};
+const runId = RunId.make("fixture-run");
+const attemptId = RunAttemptId.make("fixture-attempt");
+const deliveryId = "fixture-delivery";
+const nativeThreadRef = nativeRef(nativeBindingId(binding));
+const turn = nativeTurn(
+  {
+    instanceId: nativeFixtureInstanceId,
+    binding,
+    runId,
+    attemptId,
+    deliveryId,
+  },
+  derive,
+);
+const admitted = {
+  id: 7,
+  status: "placed" as const,
+  entry: 8,
+  afterEntry: 5,
+  mode: "start" as const,
+  identity: {
+    deliveryId,
+    runId,
+    attemptId,
+    providerTurnId: turn.id,
+    messageId: MessageId.make("fixture-user-message"),
+  },
+};
+
+const services = {
+  derive,
+  makeProviderFailure,
+  makeProviderRetryTurnItem,
+  makeSubagentChildThread,
+};
+const empty: PiDurableLiveView = { tools: [], compactions: [], inbox: [], truncated: false };
+const done = { id: 7, status: "done" as const, answer: 15 };
+const entry = (
+  id: number,
+  kind: PiDurableHistoryEntry["kind"],
+  blocks: PiDurableHistoryEntry["blocks"],
+  details: Partial<PiDurableHistoryEntry> = {},
+): PiDurableHistoryEntry => ({ id, kind, conversationId: 1, blocks, ...details });
+const text = (value: string) => ({ type: "text" as const, text: value });
+const thinking = (value: string) => ({ type: "thinking" as const, text: value });
+const tool = {
+  type: "tool-call" as const,
+  id: "call-a",
+  name: "bash",
+  arguments: '{"command":"fixture"}',
+};
+const rows = [
+  entry(8, "user", [text("Fixture input")], { identity: admitted.identity }),
+  entry(9, "assistant", [text("Discarded attempt")], {
+    stopReason: "error",
+    usage: { input: 3, output: 1, cacheRead: 2, cacheWrite: 1, totalTokens: 7 },
+  }),
+  entry(11, "assistant", [thinking("Fixture reasoning"), tool], { stopReason: "toolUse" }),
+  entry(13, "tool-result", [text("Fixture interrupted output")], {
+    taskId: 12,
+    toolResult: { id: "call-a", name: "bash", isError: true, diagnostics: ["interrupted"] },
+  }),
+  entry(15, "assistant", [text("Fixture final answer")], {
+    stopReason: "stop",
+    usage: { input: 4, output: 5, cacheRead: 3, cacheWrite: 2, reasoning: 2, totalTokens: 14 },
+  }),
+];
+
+function setup() {
+  const projector = makeNativeStateProjector(
+    {
+      appThread,
+      providerThread: {
+        id: providerThreadId,
+        ...ids,
+        providerSessionId: null,
+        appThreadId: threadId,
+        ownerNodeId: null,
+        nativeThreadRef,
+        nativeConversationHeadRef: null,
+        status: "idle",
+        firstRunOrdinal: null,
+        lastRunOrdinal: null,
+        handoffIds: [],
+        forkedFrom: null,
+        createdAt: at,
+        updatedAt: at,
+      },
+      binding,
+      identity: admitted.identity,
+      rootNodeId: NodeId.make("fixture-root"),
+      nativeTurnId: turn.nativeTurnId,
+      runOrdinal: 1,
+      providerTurnOrdinal: 1,
+      modelSelection,
+      startedAt: at,
+    },
+    services,
+  );
+  let sequence = 0;
+  function frame(body: PiDurableFeedBody, conversationId = 1): PiDurableFeedFrame {
+    return {
+      kind: "feed",
+      binding: { ...binding, conversationId },
+      subscriptionId: "fixture-subscription",
+      cursor: { epoch, sequence: ++sequence },
+      committedEntry: 15,
+      body,
+    };
+  }
+  return { projector, frame };
+}
+
+it("projects the same answer, reasoning, tools and usage from folded and streaming views", () => {
+  function replay(streaming: boolean) {
+    const { projector, frame } = setup();
+    const events = [...projector.admit(admitted, at)];
+    const push = (body: PiDurableFeedBody) => events.push(...projector.apply(frame(body), at));
+    if (streaming) {
+      push({
+        type: "view",
+        view: { ...empty, generation: { attempt: 1, blocks: [text("Discarded")] } },
+      });
+    }
+    push({ type: "entries", entries: rows.slice(0, 2) });
+    if (streaming) {
+      push({
+        type: "view",
+        view: { ...empty, generation: { attempt: 2, retryAt: 1767225600100, blocks: [] } },
+      });
+      push({
+        type: "view",
+        view: { ...empty, generation: { attempt: 2, blocks: [thinking("Fixture")] } },
+      });
+    }
+    push({ type: "entries", entries: rows.slice(2, 3) });
+    if (streaming) {
+      push({
+        type: "view",
+        view: {
+          ...empty,
+          tools: [
+            { callId: "call-a", taskId: 12, name: "bash", status: "running", output: "Fixture" },
+          ],
+        },
+      });
+      push({
+        type: "view",
+        view: {
+          ...empty,
+          tools: [
+            {
+              callId: "call-a",
+              taskId: 12,
+              name: "bash",
+              status: "running",
+              output: "Fixture interrupted",
+            },
+          ],
+        },
+      });
+      push({
+        type: "view",
+        view: {
+          ...empty,
+          tools: [
+            { callId: "call-a", taskId: 12, name: "bash", status: "running", output: "Rewritten" },
+          ],
+        },
+      });
+      push({
+        type: "view",
+        view: { ...empty, generation: { attempt: 1, blocks: [text("Fixture final")] } },
+      });
+    }
+    push({ type: "entries", entries: rows.slice(3) });
+    push({ type: "commit", receipts: [done], tasks: [], children: [] });
+    expect(events.some((event) => event.type === "turn.terminal")).toBe(false);
+    const final = projector.settle(at);
+    events.push(...final);
+    expect(final.at(-1)).toMatchObject({ type: "turn.terminal", status: "completed" });
+    expect(projector.settle(at)).toEqual([]);
+    expect(projector.apply(frame({ type: "entries", entries: rows }), at)).toEqual([]);
+    const items = new Map(
+      events.flatMap((event) =>
+        event.type === "turn_item.updated" ? [[event.turnItem.id, event.turnItem] as const] : [],
+      ),
+    );
+    return {
+      events,
+      items: [...items.values()]
+        .filter((item) => item.type !== "error")
+        .toSorted((a, b) => a.ordinal - b.ordinal),
+    };
+  }
+  const streamed = replay(true);
+  const folded = replay(false);
+  expect(streamed.items).toEqual(folded.items);
+  expect(
+    folded.items.filter((item) => item.type === "assistant_message" && item.text),
+  ).toMatchObject([{ text: "Fixture final answer", status: "completed" }]);
+  expect(folded.items.find((item) => item.type === "reasoning" && item.text)).toMatchObject({
+    text: "Fixture reasoning",
+    status: "completed",
+  });
+  expect(folded.items.find((item) => item.type === "command_execution")).toMatchObject({
+    status: "interrupted",
+    output: "Fixture interrupted output",
+    input: "fixture",
+  });
+  expect(streamed.events.filter((event) => event.type === "command_output.delta")).toMatchObject([
+    { chunk: " interrupted" },
+  ]);
+  expect(
+    streamed.events.find(
+      (event) =>
+        event.type === "turn_item.updated" &&
+        event.turnItem.type === "command_execution" &&
+        event.turnItem.output === "Rewritten",
+    ),
+  ).toBeDefined();
+  expect(
+    streamed.events.filter(
+      (event) => event.type === "turn_item.updated" && event.turnItem.type === "error",
+    ),
+  ).toMatchObject([
+    { turnItem: { status: "running", retry: { attempt: 2 } } },
+    { turnItem: { status: "completed" } },
+  ]);
+  expect(folded.events.findLast((event) => event.type === "provider_turn.updated")).toMatchObject({
+    providerTurn: {
+      id: turn.id,
+      status: "completed",
+      turnTokenUsage: {
+        inputTokens: 15,
+        outputTokens: 6,
+        cachedInputTokens: 5,
+        cacheCreationTokens: 3,
+      },
+    },
+  });
+  expect(
+    folded.events.some(
+      (event) => event.type === "message.updated" && event.message.role === "user",
+    ),
+  ).toBe(false);
+});
+
+it.each([
+  { outcome: "completed", status: "completed", summary: undefined },
+  { outcome: "failed", status: "failed", summary: undefined },
+  { outcome: "completed", status: "completed", summary: 17 },
+  { outcome: "completed", status: "cancelled", summary: undefined, stale: true },
+] as const)(
+  "settles compaction from its result rather than from a vanished slot ($status)",
+  ({ outcome, status, summary, ...details }) => {
+    const { projector, frame } = setup();
+    projector.admit(admitted, at);
+    const started = projector.apply(
+      frame({
+        type: "view",
+        view: { ...empty, compactions: [{ taskId: 20, trigger: "manual", attempt: 1 }] },
+      }),
+      at,
+    );
+    expect(started).toMatchObject([{ turnItem: { type: "compaction", status: "running" } }]);
+    expect(projector.apply(frame({ type: "view", view: empty }), at)).toEqual([]);
+    const stale = "stale" in details;
+    const entries =
+      summary === undefined
+        ? []
+        : projector.apply(
+            frame({
+              type: "entries",
+              entries: [entry(summary, "compaction", [text("Fixture summary")], { taskId: 20 })],
+            }),
+            at,
+          );
+    const terminal = projector.apply(
+      frame({
+        type: "commit",
+        children: [],
+        tasks: [
+          {
+            id: 20,
+            kind: "pi.compaction",
+            status: outcome,
+            ...(summary === undefined ? {} : { entry: summary }),
+            ...(stale ? { submission: 21 } : {}),
+          },
+        ],
+        receipts: stale ? [{ id: 21, status: "unanswered", reason: "stale" }] : [],
+      }),
+      at,
+    );
+    const item = [...entries, ...terminal].findLast((event) => event.type === "turn_item.updated");
+    expect(item).toMatchObject({ turnItem: { type: "compaction", status } });
+    if (started[0]?.type === "turn_item.updated" && item?.type === "turn_item.updated") {
+      expect(item.turnItem.id).toBe(started[0].turnItem.id);
+    }
+    if (stale)
+      expect(terminal.some((event) => event.type === "provider_thread.updated")).toBe(false);
+  },
+);
+
+it("keeps the consumer alive for an owned child and clears it after the child's final projection", () => {
+  const { projector, frame } = setup();
+  projector.admit(admitted, at);
+  const started = projector.apply(
+    frame({
+      type: "commit",
+      children: [{ conversationId: 18, taskId: 19 }],
+      tasks: [],
+      receipts: [],
+    }),
+    at,
+  );
+  expect(started).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ type: "background_work.updated", pending: true }),
+      expect.objectContaining({
+        type: "subagent.updated",
+        subagent: expect.objectContaining({ status: "running" }),
+      }),
+      expect.objectContaining({ type: "app_thread.created" }),
+    ]),
+  );
+  projector.apply(frame({ type: "entries", entries: [rows[4]!] }), at);
+  projector.apply(frame({ type: "commit", receipts: [done], tasks: [], children: [] }), at);
+  expect(projector.settle(at).at(-1)).toMatchObject({ type: "turn.terminal", status: "completed" });
+  const output = projector.apply(
+    frame(
+      {
+        type: "entries",
+        entries: [entry(22, "assistant", [text("Fixture child answer")], { conversationId: 18 })],
+      },
+      18,
+    ),
+    at,
+  );
+  expect(output.find((event) => event.type === "message.updated")).toMatchObject({
+    message: { runId: null, text: "Fixture child answer" },
+  });
+  const finished = projector.finishChild(18, "completed", at);
+  expect(finished.find((event) => event.type === "subagent.updated")).toMatchObject({
+    subagent: { status: "completed", result: "Fixture child answer" },
+  });
+  expect(finished.at(-1)).toMatchObject({ type: "background_work.updated", pending: false });
+});
+
+it("reconciles an epoch reset without changing committed item identities or accepting old frames", () => {
+  const { projector, frame } = setup();
+  projector.admit(admitted, at);
+  const partial = projector
+    .apply(
+      frame({
+        type: "view",
+        view: { ...empty, generation: { attempt: 1, blocks: [text("Lost partial")] } },
+      }),
+      at,
+    )
+    .find((event) => event.type === "message.updated");
+  expect(
+    projector.reset(
+      binding,
+      { epoch: "00000000-0000-4000-8000-000000000002", sequence: 1 },
+      empty,
+      at,
+    ),
+  ).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        type: "message.updated",
+        message: expect.objectContaining({ streaming: false, text: "" }),
+      }),
+    ]),
+  );
+  expect(projector.apply(frame({ type: "entries", entries: rows }), at)).toEqual([]);
+  const committed = projector
+    .entries(binding, [entry(15, "assistant", [text("Recovered fixture answer")])], at)
+    .find((event) => event.type === "message.updated");
+  if (partial?.type !== "message.updated" || committed?.type !== "message.updated")
+    throw new Error("Expected answer events");
+  expect(committed.message.id).toBe(partial.message.id);
+});
+
+it("settles a manual compaction without a summary and leaves the context unchanged", () => {
+  const { projector, frame } = setup();
+  projector.admitMaintenance(20, 5, at);
+  const result = projector.apply(
+    frame({
+      type: "commit",
+      children: [],
+      receipts: [],
+      tasks: [{ id: 20, kind: "pi.compaction", status: "completed" }],
+    }),
+    at,
+  );
+  expect(result).toMatchObject([{ turnItem: { type: "compaction", status: "completed" } }]);
+  expect(result.find((event) => event.type === "provider_thread.updated")).toBeUndefined();
+  expect(projector.settle(at).at(-1)).toMatchObject({ type: "turn.terminal", status: "completed" });
+});
+
+it("projects an identified bridge wait through acknowledgement without opening approvals for sleeping tasks", () => {
+  const { projector, frame } = setup();
+  projector.admit(admitted, at);
+  expect(
+    projector.apply(
+      frame({
+        type: "tasks",
+        graph: {
+          tasks: [
+            {
+              id: 29,
+              kind: "fixture.sleep",
+              status: "sleeping",
+              background: false,
+              abortRequested: false,
+            },
+          ],
+          truncated: false,
+        },
+      }),
+      at,
+    ),
+  ).toEqual([]);
+  const signal = { taskId: 29, signalKey: "fixture-approval", kind: "command" as const };
+  const [pending] = projector.approval({ ...signal, status: "pending" }, at);
+  const [resolved] = projector.approval({ ...signal, status: "resolved" }, at);
+  expect(pending).toMatchObject({ runtimeRequest: { status: "pending" } });
+  expect(resolved).toMatchObject({ runtimeRequest: { status: "resolved" } });
+  if (pending?.type !== "runtime_request.updated" || resolved?.type !== "runtime_request.updated") {
+    throw new Error("Expected runtime requests");
+  }
+  expect(resolved.runtimeRequest.id).toBe(pending.runtimeRequest.id);
+  expect(projector.approval({ ...signal, status: "pending" }, at)).toEqual([]);
+});

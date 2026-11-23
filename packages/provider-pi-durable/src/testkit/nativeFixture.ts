@@ -65,13 +65,15 @@ export async function offlineRuntime(
   };
 }
 
+export const nativeFixtureInstanceId = ProviderInstanceId.make("pi-durable-fixture");
+
 export function nativeHome() {
   const baseDir = NodeFS.mkdtempSync(NodePath.join(NodeFS.realpathSync("/tmp"), "pd-s-"));
   const stateDir = NodePath.join(baseDir, "userdata");
   NodeFS.mkdirSync(stateDir, { mode: 0o700 });
   const input: HostLaunchInput = {
     paths: { baseDir, stateDir },
-    instanceId: ProviderInstanceId.make("pi-durable-fixture"),
+    instanceId: nativeFixtureInstanceId,
     runtime: {
       pin: { id: "fixture-1", digest: "a".repeat(64) },
       piDurableVersion: "1.6.0",

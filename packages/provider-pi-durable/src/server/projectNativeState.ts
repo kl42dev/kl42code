@@ -1,0 +1,1175 @@
+import {
+  MessageId,
+  RunAttemptId,
+  RunId,
+  RuntimeRequestId,
+  type ModelSelection,
+  type NodeId,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2ExecutionNode,
+  type OrchestrationV2ProviderRetry,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2ProviderTurn,
+  type OrchestrationV2RuntimeRequest,
+  type OrchestrationV2Subagent,
+  type OrchestrationV2TurnItem,
+  type ThreadId,
+} from "@t3tools/contracts";
+import type {
+  PiDurableBinding,
+  PiDurableDeliveryIdentity,
+  PiDurableFeedBody,
+  PiDurableFeedCursor,
+  PiDurableFeedFrame,
+  PiDurableHistoryEntry,
+  PiDurableLiveView,
+  PiDurableSessionResult,
+  PiDurableUsageCounters,
+} from "@t3tools/contracts/piDurableHost";
+import * as DateTime from "effect/DateTime";
+
+import type { IdAllocatorV2Derive } from "../../../provider-core/src/server/IdAllocator.ts";
+import type { ProviderAdapterV2Event } from "../../../provider-core/src/server/ProviderAdapter.ts";
+import type {
+  makeProviderFailure,
+  makeProviderRetryTurnItem,
+} from "../../../provider-core/src/server/failure.ts";
+import type { makeSubagentChildThread } from "../../../provider-core/src/server/subagentProjection.ts";
+import {
+  PI_DURABLE_DRIVER as driver,
+  nativeBindingId,
+  nativeItemKey,
+  nativeRef,
+} from "./nativeIds.ts";
+
+type Event = ProviderAdapterV2Event;
+type Commit = Extract<PiDurableFeedBody, { type: "commit" }>;
+type Receipt = Commit["receipts"][number];
+type Admission = Extract<PiDurableSessionResult, { method: "submit" }>["receipt"];
+type ToolSlot = PiDurableLiveView["tools"][number];
+type Channel = "text" | "thinking";
+type ChildStatus = "completed" | "failed" | "interrupted" | "cancelled";
+
+export interface NativeProjectionServices {
+  readonly derive: IdAllocatorV2Derive;
+  readonly makeProviderFailure: typeof makeProviderFailure;
+  readonly makeProviderRetryTurnItem: typeof makeProviderRetryTurnItem;
+  readonly makeSubagentChildThread: typeof makeSubagentChildThread;
+}
+
+interface ProjectionInput {
+  readonly appThread: OrchestrationV2AppThread;
+  readonly providerThread: OrchestrationV2ProviderThread;
+  readonly binding: PiDurableBinding;
+  readonly identity: PiDurableDeliveryIdentity;
+  readonly rootNodeId: NodeId;
+  readonly nativeTurnId: string;
+  readonly runOrdinal: number;
+  readonly providerTurnOrdinal: number;
+  readonly modelSelection: ModelSelection;
+  readonly startedAt: DateTime.Utc;
+}
+
+interface Tool {
+  key: string;
+  index: number;
+  name: string;
+  args?: string;
+  taskId?: number;
+  parentTaskId?: number;
+  output?: string;
+  status: OrchestrationV2TurnItem["status"];
+}
+
+interface Conversation {
+  id: number;
+  threadId: ThreadId;
+  runId: RunId | null;
+  thread: OrchestrationV2ProviderThread;
+  turn: OrchestrationV2ProviderTurn;
+  cursor?: PiDurableFeedCursor;
+  lastEntry: number;
+  position: number;
+  committedText: string | null;
+  partials: Map<Channel, string>;
+  attempt?: number | undefined;
+  currentCalls: Map<string, Tool>;
+  callsByTask: Map<number, Tool>;
+  compactions: Map<number, { index: number; status: OrchestrationV2TurnItem["status"] }>;
+  summaries: Map<number, PiDurableHistoryEntry>;
+  active: boolean;
+  appThread: OrchestrationV2AppThread;
+}
+
+interface Child {
+  conversation: Conversation;
+  owner: number;
+  node: OrchestrationV2ExecutionNode;
+  subagent: OrchestrationV2Subagent;
+}
+
+const terminalReceipt = (receipt: Receipt) =>
+  receipt.status === "done" || receipt.status === "unanswered";
+const sameIdentity = (left: PiDurableDeliveryIdentity, right: PiDurableDeliveryIdentity) =>
+  left.deliveryId === right.deliveryId &&
+  left.runId === right.runId &&
+  left.attemptId === right.attemptId &&
+  left.providerTurnId === right.providerTurnId &&
+  left.messageId === right.messageId;
+const sameTurn = (left: PiDurableDeliveryIdentity, right: PiDurableDeliveryIdentity) =>
+  left.runId === right.runId &&
+  left.attemptId === right.attemptId &&
+  left.providerTurnId === right.providerTurnId;
+
+function textOf(blocks: PiDurableHistoryEntry["blocks"], channel: Channel = "text") {
+  return blocks.flatMap((block) => (block.type === channel ? [block.text] : [])).join("");
+}
+
+function parsedArguments(raw: string | undefined): unknown {
+  if (raw === undefined) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function commandArguments(raw: string | undefined) {
+  const args = parsedArguments(raw);
+  const command =
+    args !== null && typeof args === "object" ? Reflect.get(args, "command") : undefined;
+  return typeof command === "string" ? command : (raw ?? "");
+}
+
+function createConversation(
+  id: number,
+  appThread: OrchestrationV2AppThread,
+  thread: OrchestrationV2ProviderThread,
+  turn: OrchestrationV2ProviderTurn,
+  runId: RunId | null,
+): Conversation {
+  return {
+    id,
+    appThread,
+    threadId: appThread.id,
+    runId,
+    thread,
+    turn,
+    lastEntry: 0,
+    position: 0,
+    committedText: null,
+    partials: new Map(),
+    currentCalls: new Map(),
+    callsByTask: new Map(),
+    compactions: new Map(),
+    summaries: new Map(),
+    active: true,
+  };
+}
+
+function workStatus(status: string): ChildStatus {
+  switch (status) {
+    case "completed":
+      return "completed";
+    case "aborted":
+      return "interrupted";
+    case "cancelled":
+      return "cancelled";
+    default:
+      return "failed";
+  }
+}
+
+/** Projects one admitted T3 turn and its owned conversations. Entry and feed cursors are independent. */
+export function makeNativeStateProjector(
+  input: ProjectionInput,
+  services: NativeProjectionServices,
+) {
+  const { derive, makeProviderFailure, makeProviderRetryTurnItem, makeSubagentChildThread } =
+    services;
+  const { identity, nativeTurnId, startedAt } = input;
+  const root = createConversation(
+    input.binding.conversationId,
+    input.appThread,
+    input.providerThread,
+    {
+      id: derive.providerTurn({ driver, nativeTurnId }),
+      providerThreadId: input.providerThread.id,
+      nodeId: input.rootNodeId,
+      runAttemptId: RunAttemptId.make(identity.attemptId),
+      nativeTurnRef: nativeRef(nativeTurnId),
+      ...(input.providerThread.nativeThreadRef === null
+        ? {}
+        : { nativeThreadRef: input.providerThread.nativeThreadRef }),
+      ordinal: input.providerTurnOrdinal,
+      status: "running",
+      startedAt,
+      completedAt: null,
+    },
+    RunId.make(identity.runId),
+  );
+  const children = new Map<number, Child>();
+  const steers = new Map<
+    number,
+    {
+      identity: PiDurableDeliveryIdentity;
+      receipt: Receipt;
+      projected?: "pending" | "completed" | "cancelled";
+    }
+  >();
+  const compactionWrites = new Map<number, number>();
+  const requests = new Map<string, OrchestrationV2RuntimeRequest>();
+  let accepted = false;
+  let rootReceipt: Receipt | undefined;
+  let manualTask: number | undefined;
+  let manualOutcome: ChildStatus | undefined;
+  let pendingChildren = 0;
+  let latestUsage: PiDurableUsageCounters | undefined;
+  let usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
+  let reasoningKnown = false;
+  let retry:
+    | { retry: OrchestrationV2ProviderRetry; at: DateTime.Utc; ordinal: number; waiting: boolean }
+    | undefined;
+  let failureReason: { taskId: number; reason: string } | undefined;
+  let lastRunTask: number | undefined;
+
+  const key = (conversation: Conversation, ...parts: ReadonlyArray<string | number>) =>
+    nativeItemKey(nativeTurnId, conversation.id, ...parts);
+  const ordinal = (position: number, index: number) =>
+    input.providerTurnOrdinal * 100 + position * 32 + index;
+
+  function itemBase(
+    conversation: Conversation,
+    nativeItemId: string,
+    itemOrdinal: number,
+    status: OrchestrationV2TurnItem["status"],
+    now: DateTime.Utc,
+  ) {
+    return {
+      id: derive.turnItemFromProviderItem({ driver, nativeItemId }),
+      threadId: conversation.threadId,
+      runId: conversation.runId,
+      nodeId: conversation.turn.nodeId,
+      providerThreadId: conversation.thread.id,
+      providerTurnId: conversation.turn.id,
+      nativeItemRef: nativeRef(nativeItemId),
+      parentItemId: null,
+      ordinal: itemOrdinal,
+      status,
+      title: null,
+      startedAt,
+      completedAt:
+        status === "running" || status === "waiting" || status === "pending" ? null : now,
+      updatedAt: now,
+    };
+  }
+
+  function textEvents(
+    conversation: Conversation,
+    channel: Channel,
+    text: string,
+    status: "running" | "completed" | "cancelled",
+    now: DateTime.Utc,
+  ): Event[] {
+    const nativeItemId = key(conversation, "assistant", conversation.position, channel);
+    const base = itemBase(
+      conversation,
+      nativeItemId,
+      ordinal(conversation.position, channel === "thinking" ? 1 : 2),
+      status,
+      now,
+    );
+    const streaming = status === "running";
+    if (channel === "thinking") {
+      return [
+        {
+          type: "turn_item.updated",
+          driver,
+          turnItem: { ...base, type: "reasoning", text, streaming },
+        },
+      ];
+    }
+    const messageId = derive.messageFromProviderItem({ driver, nativeItemId });
+    return [
+      {
+        type: "turn_item.updated",
+        driver,
+        turnItem: { ...base, type: "assistant_message", messageId, text, streaming },
+      },
+      {
+        type: "message.updated",
+        driver,
+        message: {
+          id: messageId,
+          threadId: conversation.threadId,
+          runId: conversation.runId,
+          nodeId: conversation.turn.nodeId,
+          role: "assistant",
+          text,
+          attachments: [],
+          streaming,
+          createdBy: "agent",
+          creationSource: "provider",
+          createdAt: startedAt,
+          updatedAt: now,
+        },
+      },
+    ];
+  }
+
+  function reconcileText(
+    conversation: Conversation,
+    blocks: PiDurableHistoryEntry["blocks"],
+    now: DateTime.Utc,
+    streaming: boolean,
+    discarded = false,
+  ) {
+    const events: Event[] = [];
+    for (const channel of ["thinking", "text"] as const) {
+      const text = discarded ? "" : textOf(blocks, channel);
+      const previous = conversation.partials.get(channel);
+      if (text !== "" && (!streaming || text !== previous)) {
+        if (streaming) conversation.partials.set(channel, text);
+        events.push(
+          ...textEvents(conversation, channel, text, streaming ? "running" : "completed", now),
+        );
+      } else if (text === "" && (previous !== undefined || discarded)) {
+        conversation.partials.delete(channel);
+        events.push(...textEvents(conversation, channel, "", "cancelled", now));
+      }
+    }
+    if (!streaming) conversation.partials.clear();
+    return events;
+  }
+
+  const commandTool = (tool: Tool) => tool.name === "bash" || tool.name === "powershell";
+
+  function toolEvent(
+    conversation: Conversation,
+    tool: Tool,
+    now: DateTime.Utc,
+    result?: PiDurableHistoryEntry["toolResult"],
+  ): Event {
+    const parentKey =
+      tool.parentTaskId === undefined
+        ? undefined
+        : conversation.callsByTask.get(tool.parentTaskId)?.key;
+    const base = {
+      ...itemBase(conversation, tool.key, tool.index, tool.status, now),
+      title: tool.name || null,
+      parentItemId:
+        parentKey === undefined
+          ? null
+          : derive.turnItemFromProviderItem({ driver, nativeItemId: parentKey }),
+    };
+    if (commandTool(tool)) {
+      return {
+        type: "turn_item.updated",
+        driver,
+        turnItem: {
+          ...base,
+          type: "command_execution",
+          input: commandArguments(tool.args),
+          ...(tool.output === undefined ? {} : { output: tool.output }),
+          ...(result?.isError ? { outputIndicatesFailure: true } : {}),
+        },
+      };
+    }
+    return {
+      type: "turn_item.updated",
+      driver,
+      turnItem: {
+        ...base,
+        type: "dynamic_tool",
+        toolName: tool.name.trim() || null,
+        input: parsedArguments(tool.args),
+        ...(result?.diagnostics.length
+          ? { output: { text: tool.output ?? "", diagnostics: result.diagnostics } }
+          : tool.output === undefined
+            ? {}
+            : { output: tool.output }),
+      },
+    };
+  }
+
+  function registerCall(
+    conversation: Conversation,
+    block: Extract<PiDurableHistoryEntry["blocks"][number], { type: "tool-call" }>,
+    index: number,
+  ) {
+    const tool: Tool = {
+      key: key(conversation, "call", conversation.position, block.id),
+      index: ordinal(conversation.position, index + 3),
+      name: block.name,
+      ...(block.arguments === undefined ? {} : { args: block.arguments }),
+      status: "pending",
+    };
+    conversation.currentCalls.set(block.id, tool);
+    return tool;
+  }
+
+  function updateTool(conversation: Conversation, slot: ToolSlot, now: DateTime.Utc): Event[] {
+    const nested = slot.parentTaskId !== undefined && slot.taskId !== undefined;
+    const previous =
+      slot.taskId === undefined ? undefined : conversation.callsByTask.get(slot.taskId);
+    const found = previous ?? (!nested ? conversation.currentCalls.get(slot.callId) : undefined);
+    if (slot.status === "done" || (!nested && found === undefined)) return [];
+    const status =
+      slot.status === "pending"
+        ? "pending"
+        : slot.status === "waiting" || slot.status === "sleeping"
+          ? "waiting"
+          : "running";
+    const next: Tool = {
+      ...(found ?? {
+        key: key(conversation, "nested-tool", slot.parentTaskId!, slot.taskId!),
+        index: ordinal(conversation.position, 20),
+        name: slot.name,
+      }),
+      status,
+      ...(slot.taskId === undefined ? {} : { taskId: slot.taskId }),
+      ...(slot.parentTaskId === undefined ? {} : { parentTaskId: slot.parentTaskId }),
+      ...(slot.output === undefined ? {} : { output: slot.output }),
+    };
+    if (slot.taskId !== undefined) conversation.callsByTask.set(slot.taskId, next);
+    if (!nested) conversation.currentCalls.set(slot.callId, next);
+    if (found?.output === next.output && found?.status === status) return [];
+    if (
+      commandTool(next) &&
+      found?.status === status &&
+      found.output !== undefined &&
+      next.output?.startsWith(found.output)
+    ) {
+      return [
+        {
+          type: "command_output.delta",
+          driver,
+          threadId: conversation.threadId,
+          itemId: derive.turnItemFromProviderItem({ driver, nativeItemId: next.key }),
+          chunk: next.output.slice(found.output.length),
+        },
+      ];
+    }
+    return [toolEvent(conversation, next, now)];
+  }
+
+  function closeCalls(
+    conversation: Conversation,
+    status: "interrupted" | "cancelled",
+    now: DateTime.Utc,
+  ) {
+    const calls = new Map(
+      [...conversation.currentCalls.values(), ...conversation.callsByTask.values()].map((tool) => [
+        tool.key,
+        tool,
+      ]),
+    );
+    conversation.currentCalls.clear();
+    conversation.callsByTask.clear();
+    return [...calls.values()].map((tool) => toolEvent(conversation, { ...tool, status }, now));
+  }
+
+  function recordUsage(counters: PiDurableUsageCounters) {
+    latestUsage = counters;
+    usage.input += Math.trunc(counters.input + counters.cacheRead + counters.cacheWrite);
+    usage.output += Math.trunc(counters.output);
+    usage.cacheRead += Math.trunc(counters.cacheRead);
+    usage.cacheWrite += Math.trunc(counters.cacheWrite);
+    if (counters.reasoning !== undefined) {
+      reasoningKnown = true;
+      usage.reasoning += Math.trunc(Math.min(counters.output, counters.reasoning));
+    }
+  }
+
+  function providerTurn(
+    conversation: Conversation,
+    status: OrchestrationV2ProviderTurn["status"],
+    now: DateTime.Utc,
+  ): Event {
+    const ended = status !== "running" && status !== "pending";
+    const counters = conversation === root ? latestUsage : undefined;
+    conversation.turn = {
+      ...conversation.turn,
+      status,
+      completedAt: ended ? now : null,
+      ...(counters === undefined
+        ? {}
+        : {
+            turnTokenUsage: {
+              usageScope: "main_agent",
+              usageStatus:
+                children.size === 0 && root.compactions.size === 0 ? "complete" : "partial",
+              hasSubagents: children.size > 0,
+              inputTokens: usage.input,
+              outputTokens: usage.output,
+              cachedInputTokens: usage.cacheRead,
+              cacheCreationTokens: usage.cacheWrite,
+              ...(reasoningKnown ? { reasoningTokens: usage.reasoning } : {}),
+            },
+          }),
+    };
+    return {
+      type: "provider_turn.updated",
+      driver,
+      threadId: conversation.threadId,
+      providerTurn: conversation.turn,
+    };
+  }
+
+  function updateThread(
+    conversation: Conversation,
+    patch: Partial<OrchestrationV2ProviderThread>,
+    now: DateTime.Utc,
+  ): Event {
+    conversation.thread = { ...conversation.thread, ...patch, updatedAt: now };
+    return { type: "provider_thread.updated", driver, providerThread: conversation.thread };
+  }
+
+  function compaction(
+    conversation: Conversation,
+    task: number | undefined,
+    status: OrchestrationV2TurnItem["status"],
+    now: DateTime.Utc,
+    summary?: PiDurableHistoryEntry,
+  ) {
+    const previous = task === undefined ? undefined : conversation.compactions.get(task);
+    if (previous?.status === status) return [];
+    const index = previous?.index ?? ordinal(conversation.position, 22);
+    if (task !== undefined) conversation.compactions.set(task, { index, status });
+    const events: Event[] = [
+      {
+        type: "turn_item.updated",
+        driver,
+        turnItem: {
+          ...itemBase(
+            conversation,
+            key(
+              conversation,
+              "compaction",
+              task === undefined ? "entry" : "task",
+              task ?? summary!.id,
+            ),
+            index,
+            status,
+            now,
+          ),
+          type: "compaction",
+          driver,
+          ...(summary === undefined ? {} : { summary: textOf(summary.blocks) }),
+        },
+      },
+    ];
+    if (summary !== undefined && status === "completed") {
+      events.push(
+        updateThread(
+          conversation,
+          {
+            nativeConversationHeadRef: nativeRef(
+              `${nativeBindingId({ ...input.binding, conversationId: conversation.id })}:${summary.id}`,
+            ),
+            contextUsage: null,
+          },
+          now,
+        ),
+      );
+    }
+    if (conversation === root && task === manualTask && status !== "running")
+      manualOutcome = status as ChildStatus;
+    return events;
+  }
+
+  function showRetry(
+    status: "running" | ChildStatus,
+    now: DateTime.Utc,
+    code = "model_error",
+  ): Event[] {
+    if (retry === undefined) return [];
+    retry.waiting = status === "running";
+    return [
+      {
+        type: "turn_item.updated",
+        driver,
+        turnItem: makeProviderRetryTurnItem({
+          driver,
+          threadId: root.threadId,
+          runId: root.runId,
+          nodeId: root.turn.nodeId,
+          providerThreadId: root.thread.id,
+          providerTurnId: root.turn.id,
+          itemOrdinal: retry.ordinal,
+          failure: makeProviderFailure({ class: "provider_error", code }),
+          retry: retry.retry,
+          status,
+          startedAt: retry.at,
+          updatedAt: now,
+        }),
+      },
+    ];
+  }
+
+  function applyEntries(
+    conversation: Conversation,
+    entries: ReadonlyArray<PiDurableHistoryEntry>,
+    now: DateTime.Utc,
+  ) {
+    const events: Event[] = [];
+    for (const entry of entries) {
+      if (entry.id <= conversation.lastEntry || entry.conversationId !== conversation.id) continue;
+      conversation.lastEntry = entry.id;
+      switch (entry.kind) {
+        case "assistant": {
+          const discarded = entry.stopReason === "error" || entry.stopReason === "aborted";
+          events.push(...reconcileText(conversation, entry.blocks, now, false, discarded));
+          if (!discarded) {
+            const text = textOf(entry.blocks);
+            if (text !== "") conversation.committedText = text;
+            for (const [index, block] of entry.blocks.entries()) {
+              if (block.type === "tool-call") {
+                events.push(toolEvent(conversation, registerCall(conversation, block, index), now));
+              }
+            }
+          }
+          conversation.position++;
+          conversation.attempt = undefined;
+          if (conversation === root && entry.usage !== undefined) {
+            recordUsage(entry.usage);
+            events.push(providerTurn(root, "running", now));
+          }
+          break;
+        }
+        case "tool-result": {
+          const result = entry.toolResult;
+          if (result === undefined) break;
+          const tool =
+            (entry.taskId === undefined ? undefined : conversation.callsByTask.get(entry.taskId)) ??
+            conversation.currentCalls.get(result.id);
+          const settled: Tool = {
+            ...(tool ?? {
+              key: key(conversation, "result", entry.id),
+              index: ordinal(conversation.position, 20),
+              name: result.name,
+            }),
+            status: result.diagnostics.includes("interrupted")
+              ? "interrupted"
+              : result.isError
+                ? "failed"
+                : "completed",
+            output: textOf(entry.blocks),
+          };
+          events.push(toolEvent(conversation, settled, now, result));
+          if (tool?.taskId !== undefined) conversation.callsByTask.delete(tool.taskId);
+          conversation.currentCalls.delete(result.id);
+          break;
+        }
+        case "compaction":
+          if (entry.taskId !== undefined)
+            events.push(...compaction(conversation, entry.taskId, "completed", now, entry));
+          else conversation.summaries.set(entry.id, entry);
+          break;
+        case "user":
+        case "reset":
+          break;
+      }
+    }
+    return events;
+  }
+
+  function applyView(conversation: Conversation, view: PiDurableLiveView, now: DateTime.Utc) {
+    const generation = view.generation;
+    const events: Event[] = [];
+    if (conversation === root) {
+      if (
+        view.run !== undefined &&
+        view.run.inputs.some((id) => id === rootReceipt?.id || steers.has(id))
+      ) {
+        lastRunTask = view.run.taskId;
+      }
+      if (view.failure?.taskId === lastRunTask) failureReason = view.failure;
+      if (generation?.retryAt !== undefined) {
+        const delay = Math.max(0, Math.trunc(generation.retryAt - DateTime.toEpochMillis(now)));
+        if (!retry?.waiting || retry.retry.attempt !== generation.attempt) {
+          retry = {
+            retry: { attempt: generation.attempt, maxAttempts: null, retryDelayMs: delay },
+            at: now,
+            ordinal: ordinal(root.position, 23),
+            waiting: true,
+          };
+          events.push(...showRetry("running", now));
+        }
+      } else if (retry?.waiting && generation !== undefined) {
+        events.push(...showRetry("completed", now));
+      }
+    }
+    const blocks = generation?.blocks ?? [];
+    conversation.attempt = generation?.attempt;
+    events.push(...reconcileText(conversation, blocks, now, true));
+    for (const tool of view.tools) events.push(...updateTool(conversation, tool, now));
+    for (const slot of view.compactions)
+      events.push(...compaction(conversation, slot.taskId, "running", now));
+    return events;
+  }
+
+  function updateReceipt(receipt: Receipt): Event[] {
+    if (receipt.id === rootReceipt?.id) {
+      if (!terminalReceipt(rootReceipt)) rootReceipt = receipt;
+      return [];
+    }
+    const steer = steers.get(receipt.id);
+    if (steer === undefined || (terminalReceipt(steer.receipt) && steer.projected !== undefined))
+      return [];
+    steer.receipt = receipt;
+    const status =
+      receipt.entry !== undefined || receipt.status === "placed" || receipt.status === "done"
+        ? "completed"
+        : receipt.status === "unanswered"
+          ? "cancelled"
+          : "pending";
+    if (status === steer.projected) return [];
+    steer.projected = status;
+    return [
+      {
+        type: "steer.updated",
+        driver,
+        threadId: root.threadId,
+        runId: RunId.make(identity.runId),
+        messageId: MessageId.make(steer.identity.messageId),
+        status,
+      },
+    ];
+  }
+
+  function background(pending: boolean): Event {
+    return { type: "background_work.updated", driver, providerTurnId: root.turn.id, pending };
+  }
+
+  function addChild(
+    parent: Conversation,
+    childId: number,
+    task: number,
+    now: DateTime.Utc,
+  ): Event[] {
+    if (children.has(childId) || childId === root.id) return [];
+    const childNativeId = nativeBindingId({ ...input.binding, conversationId: childId });
+    const childIdentity = {
+      driver,
+      providerInstanceId: input.providerThread.providerInstanceId,
+      nativeThreadId: childNativeId,
+    };
+    const childThreadId = derive.subagentThread(childIdentity);
+    const childProviderThreadId = derive.providerThread(childIdentity);
+    const nativeItemId = key(parent, "child", childId, task);
+    const nodeId = derive.nodeFromProviderItem({ driver, nativeItemId });
+    const childTurnKey = key(parent, "child-turn", childId, task);
+    const childTurnId = derive.providerTurn({ driver, nativeTurnId: childTurnKey });
+    const childRootId = derive.nodeFromProviderItem({ driver, nativeItemId: childTurnKey });
+    const appThread = makeSubagentChildThread({
+      parentThread: parent.appThread,
+      childThreadId,
+      parentNodeId: nodeId,
+      activeProviderThreadId: childProviderThreadId,
+      providerInstanceId: childIdentity.providerInstanceId,
+      modelSelection: input.modelSelection,
+      title: parent.appThread.title,
+      now,
+      createdBy: "agent",
+      creationSource: "provider",
+    });
+    const providerThread: OrchestrationV2ProviderThread = {
+      ...input.providerThread,
+      id: childProviderThreadId,
+      ownerNodeId: nodeId,
+      appThreadId: childThreadId,
+      nativeThreadRef: nativeRef(childNativeId),
+      nativeConversationHeadRef: null,
+      firstRunOrdinal: null,
+      lastRunOrdinal: null,
+      handoffIds: [],
+      forkedFrom: null,
+      pendingBackgroundTasks: [],
+      contextUsage: null,
+      status: "active",
+      createdAt: now,
+      updatedAt: now,
+    };
+    const node: OrchestrationV2ExecutionNode = {
+      id: nodeId,
+      threadId: parent.threadId,
+      runId: parent.runId,
+      parentNodeId: parent.turn.nodeId,
+      rootNodeId: parent.turn.nodeId,
+      kind: "subagent",
+      status: "running",
+      countsForRun: false,
+      providerThreadId: childProviderThreadId,
+      providerTurnId: parent.turn.id,
+      nativeItemRef: nativeRef(nativeItemId),
+      runtimeRequestId: null,
+      checkpointScopeId: null,
+      startedAt: now,
+      completedAt: null,
+    };
+    const subagent: OrchestrationV2Subagent = {
+      id: nodeId,
+      threadId: parent.threadId,
+      runId: parent.runId,
+      parentNodeId: parent.turn.nodeId,
+      origin: "provider_native",
+      createdBy: "agent",
+      driver,
+      providerInstanceId: childIdentity.providerInstanceId,
+      providerThreadId: childProviderThreadId,
+      childThreadId,
+      nativeTaskRef: nativeRef(nativeItemId),
+      prompt: "",
+      title: null,
+      model: null,
+      status: "running",
+      result: null,
+      startedAt: now,
+      completedAt: null,
+      updatedAt: now,
+    };
+    const conversation = createConversation(
+      childId,
+      appThread,
+      providerThread,
+      {
+        id: childTurnId,
+        providerThreadId: childProviderThreadId,
+        nodeId: childRootId,
+        runAttemptId: null,
+        nativeTurnRef: nativeRef(childTurnKey),
+        nativeThreadRef: nativeRef(childNativeId),
+        ordinal: 1,
+        status: "running",
+        startedAt: now,
+        completedAt: null,
+      },
+      null,
+    );
+    children.set(childId, { conversation, owner: task, node, subagent });
+    const childRoot: OrchestrationV2ExecutionNode = {
+      ...node,
+      id: childRootId,
+      threadId: childThreadId,
+      runId: null,
+      parentNodeId: null,
+      rootNodeId: childRootId,
+      kind: "root_turn",
+      nativeItemRef: nativeRef(childTurnKey),
+      providerTurnId: childTurnId,
+    };
+    return [
+      ...(pendingChildren++ === 0 ? [background(true)] : []),
+      { type: "app_thread.created", driver, appThread, createOnly: true },
+      { type: "provider_thread.updated", driver, providerThread },
+      { type: "node.updated", driver, node },
+      { type: "subagent.updated", driver, subagent },
+      { type: "node.updated", driver, node: childRoot },
+      providerTurn(conversation, "running", now),
+    ];
+  }
+
+  function applyCommit(conversation: Conversation, body: Commit, now: DateTime.Utc) {
+    const events: Event[] = [];
+    for (const child of body.children)
+      events.push(...addChild(conversation, child.conversationId, child.taskId, now));
+    for (const task of body.tasks) {
+      if (task.kind === "pi.compaction") {
+        if (task.submission !== undefined) compactionWrites.set(task.submission, task.id);
+        else if (task.entry !== undefined) {
+          const summary = conversation.summaries.get(task.entry);
+          if (summary !== undefined) {
+            events.push(...compaction(conversation, task.id, "completed", now, summary));
+            conversation.summaries.delete(task.entry);
+          }
+        } else if (
+          task.status !== "completed" ||
+          conversation.compactions.has(task.id) ||
+          task.id === manualTask
+        ) {
+          events.push(...compaction(conversation, task.id, workStatus(task.status), now));
+        }
+      } else if (task.kind === "pi.tool" && task.entry === undefined) {
+        const tool = conversation.callsByTask.get(task.id);
+        if (tool?.parentTaskId !== undefined) {
+          conversation.callsByTask.delete(task.id);
+          events.push(toolEvent(conversation, { ...tool, status: workStatus(task.status) }, now));
+        }
+      }
+    }
+    for (const receipt of body.receipts) {
+      if (conversation === root) events.push(...updateReceipt(receipt));
+      const task = compactionWrites.get(receipt.id);
+      if (task === undefined || !terminalReceipt(receipt)) continue;
+      const summary =
+        receipt.entry === undefined ? undefined : conversation.summaries.get(receipt.entry);
+      events.push(
+        ...compaction(
+          conversation,
+          task,
+          receipt.status === "done" && receipt.entry !== undefined ? "completed" : "cancelled",
+          now,
+          summary,
+        ),
+      );
+      compactionWrites.delete(receipt.id);
+      if (summary !== undefined) conversation.summaries.delete(summary.id);
+    }
+    return events;
+  }
+
+  function getConversation(binding: PiDurableBinding) {
+    if (!accepted || binding.storageId !== input.binding.storageId) return undefined;
+    const conversation =
+      binding.conversationId === root.id
+        ? root
+        : children.get(binding.conversationId)?.conversation;
+    return conversation?.active ? conversation : undefined;
+  }
+
+  function finishChild(id: number, status: ChildStatus, now: DateTime.Utc): Event[] {
+    const child = children.get(id);
+    if (child === undefined || !child.conversation.active) return [];
+    const { conversation, node, subagent } = child;
+    conversation.active = false;
+    return [
+      ...reconcileText(conversation, [], now, false),
+      ...closeCalls(conversation, "cancelled", now),
+      providerTurn(conversation, status, now),
+      updateThread(conversation, { status: "idle" }, now),
+      {
+        type: "node.updated",
+        driver,
+        node: {
+          ...node,
+          id: conversation.turn.nodeId,
+          kind: "root_turn",
+          threadId: conversation.threadId,
+          providerTurnId: conversation.turn.id,
+          parentNodeId: null,
+          runId: null,
+          rootNodeId: conversation.turn.nodeId,
+          status,
+          completedAt: now,
+        },
+      },
+      { type: "node.updated", driver, node: { ...node, status, completedAt: now } },
+      {
+        type: "subagent.updated",
+        driver,
+        subagent: {
+          ...subagent,
+          status,
+          result: conversation.committedText,
+          completedAt: now,
+          updatedAt: now,
+        },
+      },
+      ...(--pendingChildren === 0 ? [background(false)] : []),
+    ];
+  }
+
+  function accept(afterEntry: number, now: DateTime.Utc): Event[] {
+    if (accepted) return [];
+    accepted = true;
+    root.lastEntry = afterEntry;
+    return [providerTurn(root, "running", now)];
+  }
+
+  return {
+    get accepted() {
+      return accepted;
+    },
+    get terminal() {
+      return !root.active;
+    },
+    get pendingChildren() {
+      return pendingChildren > 0;
+    },
+    get childOwners() {
+      return [...children.values()]
+        .filter(({ conversation }) => conversation.active)
+        .map(({ conversation, owner }) => ({ conversationId: conversation.id, owner }));
+    },
+    get turnId() {
+      return root.turn.id;
+    },
+    get receipt() {
+      return rootReceipt;
+    },
+    get awaitingSteers() {
+      return [...steers.values()]
+        .filter(({ receipt }) => !terminalReceipt(receipt))
+        .map(({ identity }) => identity);
+    },
+    admit(receipt: Admission, now: DateTime.Utc): Event[] {
+      if (receipt.mode === "start") {
+        if (!sameIdentity(receipt.identity, identity)) return [];
+        rootReceipt ??= receipt;
+        updateReceipt(receipt);
+        return accept(receipt.afterEntry, now);
+      }
+      if (!accepted || !root.active || !sameTurn(receipt.identity, identity)) return [];
+      if (!steers.has(receipt.id)) steers.set(receipt.id, { identity: receipt.identity, receipt });
+      return updateReceipt(receipt);
+    },
+    admitMaintenance(taskId: number, afterEntry: number, now: DateTime.Utc): Event[] {
+      manualTask ??= taskId;
+      return accept(afterEntry, now);
+    },
+    entries(
+      binding: PiDurableBinding,
+      entries: ReadonlyArray<PiDurableHistoryEntry>,
+      now: DateTime.Utc,
+    ): Event[] {
+      const conversation = getConversation(binding);
+      return conversation === undefined ? [] : applyEntries(conversation, entries, now);
+    },
+    reset(
+      binding: PiDurableBinding,
+      cursor: PiDurableFeedCursor,
+      view: PiDurableLiveView,
+      now: DateTime.Utc,
+    ): Event[] {
+      const conversation = getConversation(binding);
+      if (conversation === undefined) return [];
+      conversation.cursor = cursor;
+      return applyView(conversation, view, now);
+    },
+    apply(frame: PiDurableFeedFrame, now: DateTime.Utc): Event[] {
+      if (frame.kind !== "feed") return [];
+      const conversation = getConversation(frame.binding);
+      if (conversation === undefined) return [];
+      const previous = conversation.cursor;
+      if (
+        previous !== undefined &&
+        (previous.epoch !== frame.cursor.epoch || previous.sequence >= frame.cursor.sequence)
+      )
+        return [];
+      conversation.cursor = frame.cursor;
+      const body = frame.body;
+      switch (body.type) {
+        case "entries":
+          return applyEntries(conversation, body.entries, now);
+        case "view":
+          return applyView(conversation, body.view, now);
+        case "commit":
+          return applyCommit(conversation, body, now);
+        case "tasks":
+          return body.graph.tasks.flatMap((task) =>
+            (task.children ?? []).flatMap((id) => addChild(conversation, id, task.id, now)),
+          );
+      }
+    },
+    // Only a typed bridge signal can produce an approval. A sleeping task is insufficient.
+    approval(
+      signal: {
+        taskId: number;
+        signalKey: string;
+        kind: OrchestrationV2RuntimeRequest["kind"];
+        status: OrchestrationV2RuntimeRequest["status"];
+      },
+      now: DateTime.Utc,
+    ): Event[] {
+      if (!accepted || !root.active) return [];
+      const nativeId = key(root, "signal", signal.taskId, signal.signalKey);
+      const previous = requests.get(nativeId);
+      if (
+        previous?.status === signal.status ||
+        (previous !== undefined && previous.status !== "pending")
+      )
+        return [];
+      const request: OrchestrationV2RuntimeRequest = {
+        id: RuntimeRequestId.make(nativeId),
+        nodeId: derive.nodeFromProviderItem({ driver, nativeItemId: nativeId }),
+        providerTurnId: root.turn.id,
+        nativeRequestRef: nativeRef(nativeId),
+        kind: signal.kind,
+        status: signal.status,
+        responseCapability: { type: "not_resumable", reason: makeProviderFailure({}).message },
+        createdAt: previous?.createdAt ?? now,
+        resolvedAt: signal.status === "pending" ? null : now,
+      };
+      requests.set(nativeId, request);
+      return [
+        {
+          type: "runtime_request.updated",
+          driver,
+          threadId: root.threadId,
+          runtimeRequest: request,
+        },
+      ];
+    },
+    finishChild,
+    // Caller must establish quiescence and drain entries through the receipt barrier.
+    settle(now: DateTime.Utc): Event[] {
+      if (
+        !accepted ||
+        !root.active ||
+        [...steers.values()].some(({ receipt }) => !terminalReceipt(receipt))
+      )
+        return [];
+      const receipt =
+        [...steers.values()].findLast(({ receipt }) => receipt.entry !== undefined)?.receipt ??
+        rootReceipt;
+      if (
+        manualTask === undefined &&
+        (receipt === undefined ||
+          !terminalReceipt(receipt) ||
+          (receipt.answer ?? 0) > root.lastEntry)
+      )
+        return [];
+      const reason = receipt?.reason ?? failureReason?.reason;
+      const status =
+        manualTask !== undefined
+          ? manualOutcome
+          : receipt?.status === "done" && receipt.answer !== undefined
+            ? "completed"
+            : reason === "aborted" || reason === "interrupted"
+              ? "interrupted"
+              : reason === "reset" || reason === "superseded"
+                ? "cancelled"
+                : "failed";
+      if (status === undefined) return [];
+      root.active = false;
+      const threadDisposition =
+        reason === "orphaned" || reason === "faulted" ? "broken" : "reusable";
+      const events: Event[] = [
+        ...reconcileText(root, [], now, false),
+        ...closeCalls(root, status === "interrupted" ? "interrupted" : "cancelled", now),
+      ];
+      for (const summary of root.summaries.values())
+        events.push(...compaction(root, undefined, "completed", now, summary));
+      root.summaries.clear();
+      if (retry?.waiting || (status === "failed" && retry !== undefined))
+        events.push(...showRetry(status, now, reason));
+      events.push(providerTurn(root, status, now));
+      const terminalScope = {
+        type: "turn.terminal" as const,
+        driver,
+        providerThreadId: root.thread.id,
+        providerTurnId: root.turn.id,
+        runOrdinal: input.runOrdinal,
+        threadDisposition,
+      } as const;
+      if (status === "failed") {
+        return [
+          ...events,
+          {
+            ...terminalScope,
+            status,
+            failure: makeProviderFailure({
+              class: reason === "no_model" ? "validation_error" : "provider_error",
+              ...(reason === undefined ? {} : { code: reason }),
+            }),
+            failureItemOrdinal: retry?.ordinal ?? ordinal(root.position, 24),
+            ...(retry === undefined ? {} : { retry: retry.retry, retryStartedAt: retry.at }),
+            ...(pendingChildren === 0 ? {} : { childTurnsContinue: true }),
+          },
+        ];
+      }
+      return [...events, { ...terminalScope, status, failure: null }];
+    },
+  };
+}
