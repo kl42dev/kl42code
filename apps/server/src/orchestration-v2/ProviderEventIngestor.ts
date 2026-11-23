@@ -40,7 +40,12 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { makeProviderFailureTurnItem } from "@t3tools/provider-core/server/failure";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
-import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
+import {
+  stripProviderFailureImageBytes,
+  stripProviderSessionImageBytes,
+  stripRuntimeRequestImageBytes,
+  stripUnservedProviderTurnItemImageBytes,
+} from "./toolOutputImageBytes.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
 
 export class ProviderEventNormalizeError extends Schema.TaggedError<ProviderEventNormalizeError>()(
@@ -501,7 +506,7 @@ export const layer: Layer.Layer<
               return [
                 yield* makeDomainEvent(input, {
                   type: "provider-session.updated",
-                  payload: input.event.providerSession,
+                  payload: stripProviderSessionImageBytes(input.event.providerSession),
                 }),
               ];
             case "provider_thread.updated": {
@@ -580,7 +585,7 @@ export const layer: Layer.Layer<
                   type: "turn-item.updated",
                   threadId: input.event.turnItem.threadId,
                   payload: boundFileChangeForStorage(
-                    stripUnservedToolOutputImageBytes(input.event.turnItem),
+                    stripUnservedProviderTurnItemImageBytes(input.event.turnItem),
                   ),
                   runId: input.event.turnItem.runId,
                   nodeId: input.event.turnItem.nodeId,
@@ -591,7 +596,7 @@ export const layer: Layer.Layer<
                 yield* makeDomainEvent(input, {
                   type: "runtime-request.updated",
                   ...(input.event.threadId === undefined ? {} : { threadId: input.event.threadId }),
-                  payload: input.event.runtimeRequest,
+                  payload: stripRuntimeRequestImageBytes(input.event.runtimeRequest),
                   nodeId: input.event.runtimeRequest.nodeId,
                 }),
               ];
@@ -712,7 +717,7 @@ export const layer: Layer.Layer<
                     providerThreadId: input.event.providerThreadId,
                     providerTurnId: input.event.providerTurnId,
                     itemOrdinal: input.event.failureItemOrdinal,
-                    failure,
+                    failure: stripProviderFailureImageBytes(failure),
                     ...(input.event.retry === undefined ? {} : { retry: input.event.retry }),
                     ...(input.event.retryStartedAt === undefined
                       ? {}

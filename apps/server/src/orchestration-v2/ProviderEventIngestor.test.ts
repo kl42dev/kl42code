@@ -2,6 +2,7 @@ import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  ChatAttachmentId,
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
@@ -1580,6 +1581,7 @@ layer("ProviderEventIngestorV2", (it) => {
       const now = yield* DateTime.now;
       const retryStartedAt = DateTime.makeUnsafe(DateTime.toEpochMillis(now) - 5_000);
       const eventSink = yield* EventSink.EventSinkV2;
+      const eventStore = yield* EventStore.EventStoreV2;
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
       const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -1611,7 +1613,8 @@ layer("ProviderEventIngestorV2", (it) => {
           failureItemOrdinal: 102,
           status: "failed",
           failure: makeProviderFailure({
-            message: "Invalid reasoning effort.",
+            message:
+              "Invalid reasoning effort. Provider returned data:image/png;base64,dGVybWluYWw=",
             code: "invalid_request",
             class: "validation_error",
           }),
@@ -1632,11 +1635,18 @@ layer("ProviderEventIngestorV2", (it) => {
 
       assert.equal(stored.length, 1);
       assert.equal(stored[0]?.event.type, "turn-item.updated");
+      const reloaded = yield* eventStore
+        .read({ threadId: threadEvent.threadId, eventType: "turn-item.updated" })
+        .pipe(Stream.runCollect);
+      assert.isFalse(JSON.stringify(reloaded).includes("dGVybWluYWw="));
       assert.equal(errorItems.length, 1);
       const errorItem = errorItems[0]?.item;
       assert.equal(errorItem?.type, "error");
       if (errorItem?.type !== "error") return;
-      assert.equal(errorItem.failure.message, "Invalid reasoning effort.");
+      assert.equal(
+        errorItem.failure.message,
+        "Invalid reasoning effort. Provider returned [image omitted]",
+      );
       assert.equal(errorItem.failure.code, "invalid_request");
       assert.deepEqual(errorItem.retry, {
         attempt: 3,
@@ -1651,7 +1661,7 @@ layer("ProviderEventIngestorV2", (it) => {
     }),
   );
 
-  it.effect("stores tool image bytes only where a tool-output-image asset serves them", () =>
+  it.effect("persists provider tool media only in served previews", () =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
       const eventSink = yield* EventSink.EventSinkV2;
@@ -1666,35 +1676,40 @@ layer("ProviderEventIngestorV2", (it) => {
       });
       const readBase64 = Buffer.alloc(30_000, 7).toString("base64");
       const screenshotBase64 = Buffer.alloc(20_000, 9).toString("base64");
-      const toolItem = (
-        id: string,
-        ordinal: number,
-        toolName: string,
-        output: unknown,
-      ): OrchestrationV2TurnItem => ({
-        id: TurnItemId.make(id),
-        threadId: threadEvent.threadId,
-        runId: null,
-        nodeId: null,
-        providerThreadId: null,
-        providerTurnId: null,
-        nativeItemRef: null,
-        parentItemId: null,
-        ordinal,
-        status: "completed",
-        title: toolName,
-        startedAt: now,
-        completedAt: now,
-        updatedAt: now,
-        type: "dynamic_tool",
-        toolName,
-        input: {},
-        output,
-      });
-      const read = toolItem("turn-item:read-image", 1, "Read", {
-        type: "image",
-        file: { base64: readBase64, type: "image/png", originalSize: 30_000 },
-      });
+      const commandBase64 = "Y29tbWFuZA==";
+      const requestBase64 = "cmVxdWVzdA==";
+      const itemBase = (id: string, ordinal: number, title: string) =>
+        ({
+          id: TurnItemId.make(id),
+          threadId: threadEvent.threadId,
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal,
+          status: "completed",
+          title,
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+        }) as const;
+      const toolItem = (id: string, ordinal: number, toolName: string, output: unknown) =>
+        ({
+          ...itemBase(id, ordinal, toolName),
+          type: "dynamic_tool",
+          toolName,
+          input: {},
+          output,
+        }) satisfies OrchestrationV2TurnItem;
+      const read = {
+        ...toolItem("turn-item:read-image", 1, "Read", {
+          type: "image",
+          file: { base64: readBase64, type: "image/png", originalSize: 30_000 },
+        }),
+        viewedImagePath: "/workspace/read-image.png",
+      };
       const screenshot = toolItem("turn-item:screenshot", 2, "mcp__t3-code__device_screenshot", {
         content: [
           {
@@ -1703,41 +1718,189 @@ layer("ProviderEventIngestorV2", (it) => {
           },
         ],
       });
+      const command = {
+        ...itemBase("turn-item:command", 3, "terminal"),
+        type: "command_execution",
+        input: "capture --format png",
+        output: `capture failed: data:image/png;base64,${commandBase64}\n`,
+        exitCode: 1,
+      } satisfies OrchestrationV2TurnItem;
+      const request: OrchestrationV2RuntimeRequest = {
+        id: RuntimeRequestId.make("request:tool-image"),
+        nodeId: NodeId.make("node:tool-image"),
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind: "user_input",
+        status: "resolved",
+        responseCapability: {
+          type: "not_resumable",
+          reason: `Provider closed the request (data:image/png;base64,${requestBase64}).`,
+        },
+        createdAt: now,
+        resolvedAt: now,
+        answers: {
+          toolReply: { type: "image", data: "AA==", mimeType: "image/png" },
+          userChoice: ["Keep the report"],
+        },
+      };
+      const legacy = toolItem("turn-item:legacy-media", 4, "Read", {
+        rawOutput: { type: "image", data: "bGVnYWN5", mimeType: "image/png" },
+      });
 
-      yield* eventSink.write({ events: [threadEvent] });
-      for (const turnItem of [read, screenshot]) {
-        yield* ingestor.ingestNormalized({
+      const threadId = threadEvent.threadId;
+      yield* eventSink.write({
+        events: [
+          threadEvent,
+          {
+            id: yield* idAllocator.allocate.event({ threadId }),
+            threadId,
+            type: "turn-item.updated",
+            payload: legacy,
+            occurredAt: now,
+          },
+        ],
+      });
+      const ingest = (event: ProviderAdapter.ProviderAdapterV2Event) =>
+        ingestor.ingestNormalized({
           providerSessionId,
           providerInstanceId: modelSelection.instanceId,
-          threadId: threadEvent.threadId,
-          event: { type: "turn_item.updated", driver: CODEX_DRIVER, turnItem },
+          threadId,
+          event,
         });
+      for (const turnItem of [read, screenshot, command]) {
+        yield* ingest({ type: "turn_item.updated", driver: CODEX_DRIVER, turnItem });
       }
+      yield* ingest({
+        type: "runtime_request.updated",
+        driver: CODEX_DRIVER,
+        runtimeRequest: request,
+      });
 
-      const storedEvents = yield* eventStore
-        .read({ threadId: threadEvent.threadId, eventType: "turn-item.updated" })
-        .pipe(Stream.runCollect);
+      const storedEvents = yield* eventStore.read({ threadId }).pipe(Stream.runCollect);
       const storedJson = JSON.stringify(Array.from(storedEvents, (stored) => stored.event));
-      const projectedRead = yield* projectionStore.getTurnItem({
-        threadId: threadEvent.threadId,
-        itemId: read.id,
-      });
-      const projectedScreenshot = yield* projectionStore.getTurnItem({
-        threadId: threadEvent.threadId,
-        itemId: screenshot.id,
-      });
+      const getItem = (itemId: TurnItemId) => projectionStore.getTurnItem({ threadId, itemId });
+      const projectedRead = yield* getItem(read.id);
+      const projectedScreenshot = yield* getItem(screenshot.id);
+      const projectedCommand = yield* getItem(command.id);
+      const projectedLegacy = yield* getItem(legacy.id);
+      const { runtimeRequests } = yield* projectionStore.getThreadRecords(threadId, [
+        "runtimeRequests",
+      ]);
 
-      assert.equal(storedJson.includes(readBase64), false);
       assert.equal(storedJson.includes(screenshotBase64), true);
+      assert.isTrue(storedJson.includes("bGVnYWN5"));
+      assert.deepEqual(
+        projectedLegacy?.type === "dynamic_tool" ? projectedLegacy.output : null,
+        legacy.output,
+      );
+      assert.deepEqual(
+        [readBase64, commandBase64, requestBase64].map((body) => storedJson.includes(body)),
+        [false, false, false],
+      );
       assert.deepEqual(projectedRead?.type === "dynamic_tool" ? projectedRead.output : null, {
         type: "image",
         file: { type: "image/png", originalSize: 30_000, sizeBytes: 30_000 },
       });
+      assert.include(projectedRead, { viewedImagePath: read.viewedImagePath });
       assert.deepEqual(
         toolOutputImages(
           projectedScreenshot?.type === "dynamic_tool" ? projectedScreenshot.output : null,
         ),
         [{ mimeType: "image/png", data: screenshotBase64 }],
+      );
+      assert.include(projectedCommand, {
+        type: "command_execution",
+        input: command.input,
+        output: "capture failed: [image omitted]\n",
+        exitCode: command.exitCode,
+      });
+      assert.deepEqual(
+        runtimeRequests.find((entry) => entry.id === request.id),
+        {
+          ...request,
+          responseCapability: {
+            type: "not_resumable",
+            reason: "Provider closed the request ([image omitted]).",
+          },
+          answers: {
+            toolReply: { type: "image", mimeType: "image/png", sizeBytes: 1 },
+            userChoice: ["Keep the report"],
+          },
+        },
+      );
+    }),
+  );
+
+  it.effect("round-trips message code and SnapShot metadata with only attachment references", () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const eventStore = yield* EventStore.EventStoreV2;
+      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const threadEvent = yield* threadCreatedEvent(now);
+      const threadId = threadEvent.threadId;
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      const attachment = {
+        id: ChatAttachmentId.make("snap-shot-preview"),
+        type: "image",
+        name: "SnapShot.png",
+        mimeType: "image/png",
+        sizeBytes: 25,
+        source: {
+          kind: "snap-shot",
+          capturedAt: DateTime.formatIso(now),
+          appName: "Sample App",
+          windowTitle: "Sample Window",
+          accessibleText: "Save and close",
+          appIconDataUrl: "data:image/png;base64,aWNvbg==",
+        },
+      } as const;
+      const message = {
+        createdBy: "user",
+        creationSource: "provider",
+        id: MessageId.make("message:literal-data-url"),
+        threadId,
+        runId: null,
+        nodeId: null,
+        role: "user",
+        text: "\nHere is the example.\r\n\r\n```text\r\ndata:image/png;base64,Y29kZQ==\r\n```\r\n",
+        attachments: [attachment],
+        streaming: false,
+        createdAt: now,
+        updatedAt: now,
+      } as const;
+      const attachmentWithBody = {
+        ...attachment,
+        dataUrl: "data:image/png;base64,dXBsb2Fk",
+        data: "YXR0YWNobWVudA==",
+        source: { ...attachment.source, blob: "c25hcHNob3Q=" },
+      };
+
+      yield* eventSink.write({ events: [threadEvent] });
+      yield* ingestor.ingestNormalized({
+        providerSessionId,
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+        event: {
+          type: "message.updated",
+          driver: CODEX_DRIVER,
+          message: { ...message, attachments: [attachmentWithBody] },
+        },
+      });
+      const stored = yield* eventStore
+        .read({ threadId, eventType: "message.updated" })
+        .pipe(Stream.runCollect);
+      const event = stored[0]?.event;
+      const projection = yield* projectionStore.getThreadProjection(threadId);
+      assert.deepEqual(event?.type === "message.updated" ? event.payload : undefined, message);
+      assert.deepEqual(
+        projection.messages.find((entry) => entry.id === message.id),
+        message,
       );
     }),
   );

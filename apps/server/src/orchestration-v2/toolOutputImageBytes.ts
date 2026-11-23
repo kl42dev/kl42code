@@ -1,73 +1,125 @@
-import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+import type {
+  OrchestrationV2ProviderFailure,
+  OrchestrationV2ProviderSession,
+  OrchestrationV2RuntimeRequest,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts";
 import {
   MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
+  MAX_TOOL_OUTPUT_IMAGES,
   readToolOutputImage,
-  toolOutputImageBlocks,
 } from "@t3tools/shared/toolOutput";
 
-const IMAGE_MIME_KEYS = ["mimeType", "mime_type", "media_type", "type"] as const;
+const IMAGE_MIME_KEYS = [
+  "mimeType",
+  "mime_type",
+  "media_type",
+  "mediaType",
+  "mime",
+  "type",
+] as const;
 const IMAGE_BODY_KEYS = new Set(["data", "blob", "base64"]);
 const MAX_DEPTH = 32;
-const MIN_BODY_LENGTH = 64;
+const MAX_NODES = 8_192;
+const MAX_BYTES = 16 * 1024 * 1024;
 const BASE64_BODY = /^[A-Za-z0-9+/_-]+={0,2}$/;
+const PREVIEW_BASE64_BODY = /^[A-Za-z0-9+/_=\s-]*$/;
+const IMAGE_DATA_URL =
+  /\bdata:image\/[\w!#$&^.+-]+(?:;[^\s,;'"<>\x60()[\]{}\\]+)*,[^\s'"<>\x60()[\]{}\\]*[^\s.,;:!?'"<>\x60()[\]{}\\]/gi;
+
+const IMAGE_OMITTED = "[image omitted]";
+const DATA_OMITTED = "[data omitted]";
+const DROP_IMAGE_BODY = Symbol("drop image body");
 
 type UnknownRecord = Record<string, unknown>;
+
+interface InspectionBudget {
+  remainingNodes: number;
+  remainingBytes: number;
+}
+
+function inspectionBudget(): InspectionBudget {
+  return { remainingNodes: MAX_NODES, remainingBytes: MAX_BYTES };
+}
+
+function isRecord(value: unknown): value is UnknownRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
 
 function hasImageMime(record: UnknownRecord): boolean {
   return IMAGE_MIME_KEYS.some((key) => {
     const mime = record[key];
-    return typeof mime === "string" && mime.toLowerCase().startsWith("image/");
+    return typeof mime === "string" && mime.slice(0, "image/".length).toLowerCase() === "image/";
   });
 }
 
-function isImageBody(record: UnknownRecord, key: string | undefined): boolean {
-  if (record.type === "image" || key === "image") return true;
-  if (!hasImageMime(record)) return false;
-  return (
-    record.type === undefined ||
-    record.type === "base64" ||
-    (typeof record.type === "string" && record.type.toLowerCase().startsWith("image/"))
+function base64BodySize(value: string): number | undefined {
+  const length = value.length - (value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0);
+  const remainder = length % 4;
+  // Short URL-safe identifiers can look like a body but fail the final sextet's padding bits.
+  if (
+    value.length < 64 &&
+    (length < 2 ||
+      remainder === 1 ||
+      (length < value.length && value.length % 4 !== 0) ||
+      (remainder === 2 && !"AQgw".includes(value.charAt(length - 1))) ||
+      (remainder === 3 && !"AEIMQUYcgkosw048".includes(value.charAt(length - 1))))
+  ) {
+    return undefined;
+  }
+  return BASE64_BODY.test(value) ? Math.floor((length * 3) / 4) : undefined;
+}
+
+function spendText(value: string, budget: InspectionBudget): boolean {
+  if (value.length > budget.remainingBytes) return false;
+  const bytes = Buffer.byteLength(value);
+  const fits = bytes <= budget.remainingBytes;
+  budget.remainingBytes = Math.max(0, budget.remainingBytes - bytes);
+  return fits;
+}
+
+function stripImageDataUrls(value: string): string {
+  return value.replace(IMAGE_DATA_URL, (url) =>
+    url.length < IMAGE_OMITTED.length ? "[image]" : IMAGE_OMITTED,
   );
 }
 
-function isBase64Body(value: unknown): value is string {
-  return typeof value === "string" && value.length >= MIN_BODY_LENGTH && BASE64_BODY.test(value);
+export function stripProviderMediaText(value: string): string {
+  return value.length <= MAX_BYTES && Buffer.byteLength(value) <= MAX_BYTES
+    ? stripImageDataUrls(value)
+    : DATA_OMITTED;
 }
 
-function base64DecodedLength(encoded: string): number {
-  let length = encoded.length;
-  while (length > 0 && encoded.charCodeAt(length - 1) === 0x3d) {
-    length -= 1;
-  }
-  return Math.floor((length * 3) / 4);
-}
+type ServedBody = "data" | "source";
 
-interface StripContext {
-  readonly output: unknown;
-  served: ReadonlyArray<unknown> | undefined;
-}
-
-function isServed(context: StripContext, record: UnknownRecord): boolean {
-  context.served ??= toolOutputImageBlocks(context.output);
-  if (!context.served.includes(record)) return false;
-  const data = readToolOutputImage(record)?.data;
-  return data === undefined || data.length <= MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH;
+interface RecordOptions {
+  readonly servedBody?: ServedBody;
+  readonly content?: ReadonlyArray<unknown>;
 }
 
 function strip(
   value: unknown,
-  key: string | undefined,
-  context: StripContext,
+  budget: InspectionBudget,
   depth: number,
+  key?: string,
+  options?: RecordOptions,
 ): unknown {
-  if (depth > MAX_DEPTH || typeof value !== "object" || value === null) {
-    return value;
+  budget.remainingNodes -= 1;
+  if (depth > MAX_DEPTH || budget.remainingNodes < 0) {
+    if (Array.isArray(value)) return [];
+    if (isRecord(value)) return options?.content === undefined ? {} : { content: options.content };
+    return DATA_OMITTED;
+  }
+  if (typeof value === "string") {
+    return spendText(value, budget) ? stripImageDataUrls(value) : DATA_OMITTED;
   }
   if (Array.isArray(value)) {
+    if (value.length > budget.remainingNodes) return [];
     let next: Array<unknown> | undefined;
     for (let index = 0; index < value.length; index += 1) {
+      if (budget.remainingNodes <= 0) return [];
       const entry = value[index];
-      const stripped = strip(entry, undefined, context, depth + 1);
+      const stripped = strip(entry, budget, depth + 1);
       if (stripped !== entry) {
         next ??= value.slice();
         next[index] = stripped;
@@ -75,40 +127,224 @@ function strip(
     }
     return next ?? value;
   }
-  const record = value as UnknownRecord;
-  if (record.type === "image" && isServed(context, record)) return record;
-  const imageBody = isImageBody(record, key);
-  let next: UnknownRecord | undefined;
-  let removedBody: string | undefined;
-  for (const entryKey in record) {
-    if (!Object.hasOwn(record, entryKey)) continue;
-    const entry = record[entryKey];
-    if (imageBody && IMAGE_BODY_KEYS.has(entryKey) && isBase64Body(entry)) {
-      next ??= { ...record };
-      delete next[entryKey];
-      removedBody = entry;
+  if (!isRecord(value)) return value;
+
+  const media = hasImageMime(value);
+  const imageBody =
+    media ||
+    key === "image" ||
+    value.type === "image" ||
+    value.type === "input_image" ||
+    value.type === "output_image";
+  let edits: UnknownRecord | undefined;
+  let sizeBytes: number | undefined;
+  for (const entryKey in value) {
+    if (!Object.hasOwn(value, entryKey)) continue;
+    if (
+      budget.remainingNodes <= 0 ||
+      !spendText(entryKey, budget) ||
+      stripImageDataUrls(entryKey) !== entryKey
+    ) {
+      return options?.content === undefined ? {} : { content: options.content };
+    }
+    const entry = value[entryKey];
+    let stripped: unknown;
+    if (entryKey === "content" && options?.content !== undefined) {
+      stripped = options.content;
+    } else if (entryKey === "data" && options?.servedBody === "data") {
+      budget.remainingNodes -= 1;
       continue;
+    } else if (
+      imageBody &&
+      IMAGE_BODY_KEYS.has(entryKey) &&
+      entry !== null &&
+      typeof entry === "object"
+    ) {
+      budget.remainingNodes -= 1;
+      stripped = DROP_IMAGE_BODY;
+    } else if (imageBody && IMAGE_BODY_KEYS.has(entryKey) && typeof entry === "string") {
+      budget.remainingNodes -= 1;
+      const inspected = spendText(entry, budget);
+      const bytes = inspected ? base64BodySize(entry) : undefined;
+      const svg = inspected && media && /^\s*(?:<svg\b|<\?xml\b)/i.test(entry);
+      if (
+        !inspected ||
+        bytes !== undefined ||
+        svg ||
+        value.type === "base64" ||
+        entryKey === "base64" ||
+        (media && PREVIEW_BASE64_BODY.test(entry))
+      ) {
+        if (bytes !== undefined) sizeBytes = bytes;
+        else if (svg) sizeBytes = Buffer.byteLength(entry);
+        stripped = DROP_IMAGE_BODY;
+      } else {
+        stripped = stripImageDataUrls(entry);
+      }
+    } else {
+      const childKey =
+        imageBody && (entryKey === "source" || entryKey === "file") ? "image" : entryKey;
+      const childOptions =
+        entryKey === "source" && options?.servedBody === "source"
+          ? { servedBody: "data" as const }
+          : undefined;
+      stripped = strip(entry, budget, depth + 1, childKey, childOptions);
     }
-    const stripped = strip(entry, entryKey, context, depth + 1);
     if (stripped !== entry) {
-      next ??= { ...record };
-      next[entryKey] = stripped;
+      edits ??= Object.create(null) as UnknownRecord;
+      edits[entryKey] = stripped;
     }
   }
-  if (next !== undefined && removedBody !== undefined) {
-    next.sizeBytes = base64DecodedLength(removedBody);
+  if (edits === undefined) return value;
+  const next = { ...value, ...edits };
+  for (const bodyKey of IMAGE_BODY_KEYS) {
+    if (next[bodyKey] === DROP_IMAGE_BODY) delete next[bodyKey];
   }
-  return next ?? record;
+  if (sizeBytes !== undefined) next.sizeBytes = sizeBytes;
+  return next;
 }
 
-/** Image bytes are stored twice; retain only size-limited toolOutputImageBlocks that are served.
- * Read-file previews use viewedImagePath, and context handoffs skip tools. */
-export function stripUnservedToolOutputImageBytes(
+function readPreviewImage(block: unknown) {
+  if (!isRecord(block) || block.type !== "image") return null;
+  const mimeType = isRecord(block.source) ? block.source.media_type : block.mimeType;
+  return typeof mimeType === "string" && mimeType.length <= 32 ? readToolOutputImage(block) : null;
+}
+
+function stripPreviewBlock(
+  block: unknown,
+  budget: InspectionBudget,
+  depth: number,
+  image: NonNullable<ReturnType<typeof readToolOutputImage>>,
+) {
+  const body = image.data;
+  const data =
+    body !== undefined &&
+    body.length <= MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH &&
+    PREVIEW_BASE64_BODY.test(body)
+      ? body
+      : undefined;
+  const cleaned = strip(
+    block,
+    budget,
+    depth,
+    undefined,
+    data === undefined
+      ? undefined
+      : { servedBody: isRecord(block) && isRecord(block.source) ? "source" : "data" },
+  );
+  const preview = readPreviewImage(cleaned);
+  if (preview?.mimeType === image.mimeType && preview.data === data) return cleaned;
+  return { type: "image", mimeType: image.mimeType, ...(data === undefined ? {} : { data }) };
+}
+
+function stripPreviewBlocks(
+  blocks: ReadonlyArray<unknown>,
+  budget: InspectionBudget,
+  depth: number,
+): ReadonlyArray<unknown> {
+  const limit = Math.min(blocks.length, MAX_NODES);
+  let next: Array<unknown> | undefined = blocks.length > limit ? blocks.slice(0, limit) : undefined;
+  let slots = MAX_TOOL_OUTPUT_IMAGES;
+  for (let index = 0; index < limit; index += 1) {
+    const block = blocks[index];
+    const image = slots > 0 ? readPreviewImage(block) : null;
+    if (image !== null) slots -= 1;
+    const cleaned =
+      image === null ? strip(block, budget, depth) : stripPreviewBlock(block, budget, depth, image);
+    if (cleaned !== block) {
+      next ??= blocks.slice();
+      next[index] = cleaned;
+    }
+  }
+  if (blocks.length > limit) next?.push(DATA_OMITTED);
+  return next ?? blocks;
+}
+
+function stripToolOutput(output: unknown): unknown {
+  const budget = inspectionBudget();
+  if (Array.isArray(output)) return stripPreviewBlocks(output, budget, 1);
+  if (isRecord(output) && Array.isArray(output.content)) {
+    // Reserve preview indices before inspecting possibly oversized structured output.
+    const content = stripPreviewBlocks(output.content, budget, 2);
+    return strip(output, budget, 0, undefined, { content });
+  }
+  const image = readPreviewImage(output);
+  return image === null ? strip(output, budget, 0) : stripPreviewBlock(output, budget, 0, image);
+}
+
+export function stripProviderFailureImageBytes(
+  failure: OrchestrationV2ProviderFailure,
+): OrchestrationV2ProviderFailure {
+  const message = stripProviderMediaText(failure.message);
+  const code = failure.code === null ? null : stripProviderMediaText(failure.code);
+  return message === failure.message && code === failure.code
+    ? failure
+    : { ...failure, message, code };
+}
+
+export function stripProviderSessionImageBytes(
+  session: OrchestrationV2ProviderSession,
+): OrchestrationV2ProviderSession {
+  if (session.lastError === null) return session;
+  const lastError = stripProviderMediaText(session.lastError);
+  return lastError === session.lastError ? session : { ...session, lastError };
+}
+
+export function stripRuntimeRequestImageBytes(
+  request: OrchestrationV2RuntimeRequest,
+): OrchestrationV2RuntimeRequest {
+  const { responseCapability, feedback, answers } = request;
+  let capability = responseCapability;
+  if (responseCapability.type === "not_resumable") {
+    const reason = stripProviderMediaText(responseCapability.reason);
+    if (reason !== responseCapability.reason) capability = { ...responseCapability, reason };
+  }
+  const cleanFeedback = feedback === undefined ? undefined : stripProviderMediaText(feedback);
+  const cleanAnswers = answers === undefined ? undefined : strip(answers, inspectionBudget(), 0);
+  return capability === responseCapability && cleanFeedback === feedback && cleanAnswers === answers
+    ? request
+    : {
+        ...request,
+        responseCapability: capability,
+        ...(cleanFeedback === undefined ? {} : { feedback: cleanFeedback }),
+        ...(answers === undefined ? {} : { answers: isRecord(cleanAnswers) ? cleanAnswers : {} }),
+      };
+}
+
+export function stripUnservedProviderTurnItemImageBytes(
   item: OrchestrationV2TurnItem,
 ): OrchestrationV2TurnItem {
-  if (item.type !== "dynamic_tool" || typeof item.output !== "object" || item.output === null) {
-    return item;
+  switch (item.type) {
+    case "dynamic_tool": {
+      const input = strip(item.input, inspectionBudget(), 0);
+      const output = stripToolOutput(item.output);
+      const title = item.title === null ? null : stripProviderMediaText(item.title);
+      return input === item.input && output === item.output && title === item.title
+        ? item
+        : { ...item, input, output, title };
+    }
+    case "command_execution": {
+      const input = stripProviderMediaText(item.input);
+      const output = item.output === undefined ? undefined : stripProviderMediaText(item.output);
+      const title = item.title === null ? null : stripProviderMediaText(item.title);
+      return input === item.input && output === item.output && title === item.title
+        ? item
+        : { ...item, input, output, title };
+    }
+    case "approval_request": {
+      const prompt = item.prompt === undefined ? undefined : stripProviderMediaText(item.prompt);
+      const reason = item.reason === undefined ? undefined : stripProviderMediaText(item.reason);
+      return prompt === item.prompt && reason === item.reason ? item : { ...item, prompt, reason };
+    }
+    case "error": {
+      const failure = stripProviderFailureImageBytes(item.failure);
+      return failure === item.failure ? item : { ...item, failure };
+    }
+    case "system_notice": {
+      const message = stripProviderMediaText(item.message);
+      return message === item.message ? item : { ...item, message };
+    }
+    default:
+      return item;
   }
-  const output = strip(item.output, undefined, { output: item.output, served: undefined }, 0);
-  return output === item.output ? item : { ...item, output };
 }

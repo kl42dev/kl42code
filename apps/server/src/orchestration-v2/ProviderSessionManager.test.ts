@@ -5754,6 +5754,7 @@ it.effect(
       const state = yield* Ref.make(emptyState);
       const effect = Effect.gen(function* () {
         const eventSink = yield* EventSink.EventSinkV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
         const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
         const now = yield* DateTime.now;
@@ -5831,9 +5832,14 @@ it.effect(
           providerSession: {
             ...failed.runtime.providerSession,
             status: "error",
-            lastError: "Reusable turn failure",
+            lastError: "Reusable turn failure: data:image/png;base64,c2Vzc2lvbg==",
           },
         });
+        const { providerSessions } = yield* projectionStore.getThreadRecords(
+          ThreadId.make("idle-failed-runtime"),
+          ["providerSessions"],
+        );
+        assert.equal(providerSessions.at(-1)?.lastError, "Reusable turn failure: [image omitted]");
         const afterSessionError = {
           reusableThread: yield* countRawResumes(failed),
           siblingThread: yield* countRawResumes(sibling),

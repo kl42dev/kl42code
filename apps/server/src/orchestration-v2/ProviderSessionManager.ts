@@ -79,6 +79,7 @@ import {
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { stripProviderSessionImageBytes } from "./toolOutputImageBytes.ts";
 import { makePersistIdleNativeIdentity } from "./wsIdleNativeIdentity.ts";
 
 const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
@@ -829,6 +830,7 @@ export const layerWithOptions = (
         readonly payload: OrchestrationV2ProviderSession;
       }) {
         const now = yield* DateTime.now;
+        const payload = stripProviderSessionImageBytes(input.payload);
         const events = yield* Effect.forEach(input.threadIds, (threadId) =>
           Effect.gen(function* () {
             return {
@@ -841,7 +843,7 @@ export const layerWithOptions = (
               driver: input.runtime.driver,
               providerInstanceId: input.runtime.instanceId,
               occurredAt: now,
-              payload: input.payload,
+              payload,
             } satisfies OrchestrationV2DomainEvent;
           }),
         );

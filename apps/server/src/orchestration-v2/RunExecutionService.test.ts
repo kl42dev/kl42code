@@ -3167,9 +3167,14 @@ it.effect.each([
     expected: "preCompact hook (project): Save a checkpoint.",
   },
   {
+    providerReason: "Hook blocked with result data:image/png;base64,aG9vaw==.",
+    requestReason: undefined,
+    expected: "Hook blocked with result [image omitted].",
+  },
+  {
     providerReason: "preCompact hook (project): Save a checkpoint.",
-    requestReason: "Stopped by the user",
-    expected: "Stopped by the user",
+    requestReason: 'Stopped by the user after finding "data:image/png;base64,AA==".',
+    expected: 'Stopped by the user after finding "data:image/png;base64,AA==".',
   },
 ])(
   "emits run_interrupt_result with $expected when finalizing the active attempt",
@@ -3198,17 +3203,21 @@ it.effect.each([
     }),
 );
 
-it.effect("keeps a provider's stop reason on a completed run", () =>
+it.effect("keeps a provider's stop reason on a completed run without its inline image", () =>
   Effect.gen(function* () {
     const reason = "sessionStart hook (user): Plugin guard blocked this session.";
     const { written } = yield* captureRootRunTermination({
       key: "completed-stop-reason",
       shouldFinalizeRun: () => Effect.succeed(true),
-      events: (ids) => Stream.make({ ...rootTerminalEvent(ids, "completed"), reason }),
+      events: (ids) =>
+        Stream.make({
+          ...rootTerminalEvent(ids, "completed"),
+          reason: `${reason} Result: data:image/png;base64,aG9vaw==.`,
+        }),
     });
     assert.deepEqual(
       written.map((item) => (item.type === "system_notice" ? item.message : item.type)),
-      [reason],
+      [`${reason} Result: [image omitted].`],
     );
   }),
 );
@@ -3302,6 +3311,21 @@ it.effect("records a provider's input rejection at turn start in the terminal er
     assert.deepEqual(observed, ["run:failed", "pull-requests-refreshed"]);
     const error = written.find((item) => item.type === "error");
     assert.include(error?.failure.message ?? "", rejection);
+  }),
+);
+
+it.effect("omits an inline image from a locally finalized failure code", () =>
+  Effect.gen(function* () {
+    const { written, observed } = yield* captureRootRunTermination({
+      key: "start-failure:inline-image",
+      shouldFinalizeRun: () => Effect.succeed(true),
+      events: () => Stream.never,
+      afterStart: (closed) => Deferred.succeed(closed, undefined),
+      startTurn: () => Effect.die({ code: "data:image/png;base64,c3RhcnQ=" }),
+    });
+    assert.deepEqual(observed, ["run:failed", "pull-requests-refreshed"]);
+    const error = written.find((item) => item.type === "error");
+    assert.equal(error?.failure.code, "[image omitted]");
   }),
 );
 

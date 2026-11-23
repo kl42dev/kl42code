@@ -1,4 +1,10 @@
-import { NodeId, ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@t3tools/contracts";
+import {
+  NodeId,
+  RuntimeRequestId,
+  ThreadId,
+  TurnItemId,
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts";
 import {
   MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
   MAX_TOOL_OUTPUT_IMAGES,
@@ -7,7 +13,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
+import { stripUnservedProviderTurnItemImageBytes } from "./toolOutputImageBytes.ts";
 
 const PNG_BYTES = 3_000;
 const PNG_BASE64 = Buffer.alloc(PNG_BYTES, 7).toString("base64");
@@ -32,7 +38,10 @@ const itemBase = {
   updatedAt: now,
 } as const;
 
-function toolItem(output: unknown, toolName = "Read"): OrchestrationV2TurnItem {
+function toolItem(
+  output: unknown,
+  toolName = "Read",
+): Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }> {
   return {
     ...itemBase,
     type: "dynamic_tool",
@@ -46,7 +55,7 @@ function outputOf(item: OrchestrationV2TurnItem): unknown {
   return item.type === "dynamic_tool" ? item.output : undefined;
 }
 
-describe("stripUnservedToolOutputImageBytes", () => {
+describe("stripUnservedProviderTurnItemImageBytes", () => {
   it("replaces the base64 of Claude's structured Read result with its measured size", () => {
     const item = toolItem({
       type: "image",
@@ -58,7 +67,7 @@ describe("stripUnservedToolOutputImageBytes", () => {
       },
     });
 
-    expect(outputOf(stripUnservedToolOutputImageBytes(item))).toEqual({
+    expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
       type: "image",
       file: {
         type: "image/png",
@@ -78,7 +87,7 @@ describe("stripUnservedToolOutputImageBytes", () => {
       },
     });
 
-    expect(outputOf(stripUnservedToolOutputImageBytes(item))).toEqual({
+    expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
       rawOutput: {
         type: "ReadFile",
         ImageContent: { mime_type: "image/png", sizeBytes: PNG_BYTES },
@@ -96,15 +105,16 @@ describe("stripUnservedToolOutputImageBytes", () => {
       content: [{ text: { text: "captured" } }, { image: { data: PNG_BASE64 } }],
     });
 
-    expect(outputOf(stripUnservedToolOutputImageBytes(item))).toEqual({
+    expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
       content: [{ text: { text: "captured" } }, { image: { sizeBytes: PNG_BYTES } }],
     });
   });
 
   it("keeps the screenshots a tool-output-image asset serves", () => {
+    const wrappedBase64 = `${PNG_BASE64.slice(0, 80)}\n${PNG_BASE64.slice(80)}`;
     const claudeImage = {
       type: "image",
-      source: { type: "base64", media_type: "image/png", data: PNG_BASE64 },
+      source: { type: "base64", media_type: "image/png", data: wrappedBase64 },
     };
     const mcpImage = { type: "image", data: PADDED_BASE64, mimeType: "image/jpeg" };
     const item = toolItem(
@@ -112,11 +122,11 @@ describe("stripUnservedToolOutputImageBytes", () => {
       "mcp__t3-code__device_screenshot",
     );
 
-    const stripped = stripUnservedToolOutputImageBytes(item);
+    const stripped = stripUnservedProviderTurnItemImageBytes(item);
 
     expect(stripped).toBe(item);
     expect(toolOutputImages(outputOf(stripped))).toEqual([
-      { mimeType: "image/png", data: PNG_BASE64 },
+      { mimeType: "image/png", data: wrappedBase64 },
       { mimeType: "image/jpeg", data: PADDED_BASE64 },
     ]);
   });
@@ -128,7 +138,7 @@ describe("stripUnservedToolOutputImageBytes", () => {
       mimeType: "image/png",
     }));
 
-    const output = outputOf(stripUnservedToolOutputImageBytes(toolItem(images)));
+    const output = outputOf(stripUnservedProviderTurnItemImageBytes(toolItem(images)));
 
     expect(Array.isArray(output) ? output.slice(0, MAX_TOOL_OUTPUT_IMAGES) : null).toEqual(
       images.slice(0, MAX_TOOL_OUTPUT_IMAGES),
@@ -149,7 +159,7 @@ describe("stripUnservedToolOutputImageBytes", () => {
       ],
     });
 
-    const output = outputOf(stripUnservedToolOutputImageBytes(item)) as {
+    const output = outputOf(stripUnservedProviderTurnItemImageBytes(item)) as {
       content: ReadonlyArray<unknown>;
     };
 
@@ -167,23 +177,129 @@ describe("stripUnservedToolOutputImageBytes", () => {
     expect(output.content[1]).toBe(servable);
   });
 
-  it("keeps image fields whose value is not a base64 body", () => {
+  it("keeps non-image values in tool output", () => {
     const item = toolItem({
       nested: {
         byId: { type: "image", data: "asset-id-42" },
-        svg: {
-          mimeType: "image/svg+xml",
-          data: `<svg xmlns='http://www.w3.org/2000/svg'>${"<circle r='4'/>".repeat(8)}</svg>`,
-        },
-        dataUrl: { type: "image", data: `data:image/png;base64,${PNG_BASE64}` },
         remote: { type: "image", source: { type: "url", url: "https://example.test/shot.png" } },
-        tiny: { type: "image", data: "AA==", mimeType: "image/png" },
         notImage: { mimeType: "application/pdf", data: PNG_BASE64 },
       },
     });
 
-    expect(stripUnservedToolOutputImageBytes(item)).toBe(item);
+    expect(stripUnservedProviderTurnItemImageBytes(item)).toBe(item);
   });
+
+  it("strips short typed image bodies and recognizable image URLs in strings", () => {
+    const input = {
+      image: { type: "image", data: "AA==", mimeType: "image/png" },
+      command: 'echo "data:image/svg+xml,%3Csvg%2F%3E"',
+    };
+    const item = {
+      ...toolItem("Result: DATA:IMAGE/PNG;base64,Ag== (captured)"),
+      input,
+    };
+
+    expect(stripUnservedProviderTurnItemImageBytes(item)).toMatchObject({
+      input: {
+        image: { type: "image", mimeType: "image/png", sizeBytes: 1 },
+        command: 'echo "[image omitted]"',
+      },
+      output: "Result: [image omitted] (captured)",
+    });
+    expect(stripUnservedProviderTurnItemImageBytes(item)).not.toHaveProperty("input.image.data");
+  });
+
+  it("drops typed byte arrays and raw SVG bodies with their media metadata intact", () => {
+    const svg = "<svg xmlns='http://www.w3.org/2000/svg'/>";
+    const item = toolItem({
+      bitmap: { type: "image", mimeType: "image/png", blob: [137, 80, 78, 71] },
+      vector: { mimeType: "image/svg+xml", data: svg },
+    });
+
+    expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
+      bitmap: { type: "image", mimeType: "image/png" },
+      vector: { mimeType: "image/svg+xml", sizeBytes: svg.length },
+    });
+  });
+
+  it("strips image bytes echoed in a command approval prompt", () => {
+    const item = {
+      ...itemBase,
+      type: "approval_request",
+      requestId: RuntimeRequestId.make("request:command-approval"),
+      requestKind: "command",
+      prompt: 'Run capture with "data:image/png;base64,AA=="?',
+    } satisfies OrchestrationV2TurnItem;
+
+    expect(stripUnservedProviderTurnItemImageBytes(item)).toEqual({
+      ...item,
+      prompt: 'Run capture with "[image omitted]"?',
+    });
+  });
+
+  it("removes a body copied into other fields of a preview block or nested output", () => {
+    const preview = {
+      type: "image",
+      data: "BA==",
+      source: { type: "base64", media_type: "image/png", data: "AA==" },
+    };
+    const output = outputOf(
+      stripUnservedProviderTurnItemImageBytes(
+        toolItem({
+          content: [preview],
+          structuredContent: preview,
+        }),
+      ),
+    );
+
+    expect(toolOutputImages(output)).toEqual([{ mimeType: "image/png", data: "AA==" }]);
+    expect(output).toEqual({
+      content: [{ type: "image", sizeBytes: 1, source: preview.source }],
+      structuredContent: {
+        type: "image",
+        sizeBytes: 1,
+        source: { type: "base64", media_type: "image/png", sizeBytes: 1 },
+      },
+    });
+  });
+
+  it.each([
+    [
+      "depth",
+      Array.from({ length: 40 }).reduce<unknown>((child) => ({ child }), {
+        type: "image",
+        mimeType: "image/png",
+        data: "DEPTHCANARY==",
+      }),
+    ],
+    [
+      "nodes",
+      [...Array.from({ length: 20_000 }, () => null), "data:image/png;base64,NODECANARY=="],
+    ],
+    ["bytes", `${"☃".repeat(6 * 1024 * 1024)}data:image/png;base64,BYTECANARY==`],
+  ])(
+    "omits uninspected data on %s overflow without renumbering previews",
+    (_limit, uninspected) => {
+      const output = outputOf(
+        stripUnservedProviderTurnItemImageBytes(
+          toolItem({
+            content: [
+              { type: "text", text: uninspected },
+              { type: "image", mimeType: "image/png" },
+              { type: "image", mimeType: "image/jpeg", data: "Aw==" },
+            ],
+          }),
+        ),
+      );
+      const stored = JSON.stringify(output);
+
+      expect(/CANARY|☃/.test(stored)).toBe(false);
+      expect(toolOutputImages(output)).toEqual([
+        { mimeType: "image/png" },
+        { mimeType: "image/jpeg", data: "Aw==" },
+      ]);
+    },
+  );
 
   // regression: #16652 stop storing tool image bytes no client reads
   it("measures the size instead of trusting one the provider supplied", () => {
@@ -192,7 +308,7 @@ describe("stripUnservedToolOutputImageBytes", () => {
       file: { base64: PNG_BASE64, type: "image/png", sizeBytes: 0 },
     });
 
-    expect(outputOf(stripUnservedToolOutputImageBytes(item))).toEqual({
+    expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
       type: "image",
       file: { type: "image/png", sizeBytes: PNG_BYTES },
     });
@@ -207,7 +323,7 @@ describe("stripUnservedToolOutputImageBytes", () => {
     const item = toolItem(output);
     const snapshot = structuredClone(output);
 
-    const stripped = outputOf(stripUnservedToolOutputImageBytes(item)) as typeof output;
+    const stripped = outputOf(stripUnservedProviderTurnItemImageBytes(item)) as typeof output;
 
     expect(outputOf(item)).toEqual(snapshot);
     expect(stripped.result[0]).toBe(untouched);

@@ -59,6 +59,7 @@ import {
 } from "@t3tools/provider-core/server/failure";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import { stripProviderFailureImageBytes, stripProviderMediaText } from "./toolOutputImageBytes.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import { userFacingDatabaseErrorMessage } from "./UserFacingErrors.ts";
 
@@ -800,7 +801,10 @@ export const layer: Layer.Layer<
           input.terminal.status === "interrupted"
             ? ((input.loadRunInterruptReason === undefined
                 ? undefined
-                : yield* input.loadRunInterruptReason()) ?? input.terminal.reason)
+                : yield* input.loadRunInterruptReason()) ??
+              (input.terminal.reason === undefined
+                ? undefined
+                : stripProviderMediaText(input.terminal.reason)))
             : undefined;
         const open = input.openRunOwnedSubagents ?? emptyOpenRunOwnedSubagentProjection();
         const hasOpenSubagentProjection =
@@ -951,7 +955,7 @@ export const layer: Layer.Layer<
                       updatedAt: completedAt,
                       type: "system_notice" as const,
                       level: "warning" as const,
-                      message: input.terminal.reason,
+                      message: stripProviderMediaText(input.terminal.reason),
                     },
                   },
                 ]
@@ -974,7 +978,7 @@ export const layer: Layer.Layer<
                       providerThreadId: input.terminal.providerThreadId,
                       providerTurnId: input.terminal.providerTurnId,
                       itemOrdinal: input.terminal.failureItemOrdinal,
-                      failure: input.terminal.failure,
+                      failure: stripProviderFailureImageBytes(input.terminal.failure),
                       occurredAt: completedAt,
                     }),
                   },
