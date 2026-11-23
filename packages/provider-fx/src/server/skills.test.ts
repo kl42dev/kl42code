@@ -52,6 +52,16 @@ describe("discoverFxSkills", () => {
           "home-claude",
         ],
       );
+
+      yield* writeSkill(path.join(workspace, ".fx/skills"), "home-claude");
+      const personal = yield* discoverFxSkills({ environment: { HOME: home } });
+      assert.deepEqual(
+        personal.map(({ name, path: file }) => [name, file]),
+        [
+          ["home-fx", path.join(home, ".fx/skills/home-fx/SKILL.md")],
+          ["home-claude", path.join(home, ".claude/skills/home-claude/SKILL.md")],
+        ],
+      );
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 

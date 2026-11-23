@@ -1082,6 +1082,30 @@ describe("environment skill catalog", () => {
     ]);
   });
 
+  it("keeps unscoped provider health skills out of the machine catalog while it loads", () => {
+    const launchSkills = [
+      {
+        name: "launch-project",
+        path: "/repo/.opencode/skills/launch-project/SKILL.md",
+        enabled: true,
+      },
+      {
+        name: "known-project",
+        path: "/repo/.opencode/skills/known-project/SKILL.md",
+        enabled: true,
+        scope: "project",
+      },
+      {
+        name: "personal",
+        path: "/home/me/.config/opencode/skills/personal/SKILL.md",
+        enabled: true,
+        scope: "user",
+      },
+    ];
+    const initial = localActivePromptCatalog([{ ...provider, skills: launchSkills }], null);
+    expect(initial.skills.map(({ name }) => name)).toEqual(["personal"]);
+  });
+
   it("hides file mutations for managed skills even when an older preview offers them", () => {
     const oldPreview = { editable: true, deletable: true };
     expect(activePromptSkillFileActions({ managed: "plugin" }, oldPreview, true)).toEqual({
@@ -1133,20 +1157,26 @@ describe("environment skill catalog", () => {
 
   it("keeps held rows and only rechecks a settling catalog while the manager is open", async () => {
     vi.useFakeTimers();
-    const plugin = { name: "plugin", path: "/home/me/.codex/plugin/SKILL.md", enabled: true };
+    const plugin = {
+      name: "plugin",
+      path: "/home/me/.codex/plugin/SKILL.md",
+      enabled: true,
+      scope: "user",
+    };
+    const scopedProvider = { ...provider, skills: [{ ...provider.skills[0]!, scope: "user" }] };
     const claudeProvider = { ...provider, instanceId: claude, skills: [] };
     const providers = Atom.make<ReadonlyArray<ServerProvider>>([
       { ...provider, skills: [plugin] },
       { ...claudeProvider, skills: [{ ...plugin, name: "removed" }] },
     ]);
     const partial = {
-      ...localActivePromptCatalog([provider, claudeProvider], null),
+      ...localActivePromptCatalog([scopedProvider, claudeProvider], null),
       instances: [
         { instanceId: codex, status: "pending" as const, retryAfterMs: 2_000 },
         { instanceId: claude, status: "ready" as const },
       ],
     };
-    const ready = localActivePromptCatalog([provider, claudeProvider], null);
+    const ready = localActivePromptCatalog([scopedProvider, claudeProvider], null);
     const answers = [
       partial,
       {

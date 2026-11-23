@@ -188,6 +188,16 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
         ),
       );
 
+    const readSkills = (cwd?: string) =>
+      !effectiveConfig.enabled
+        ? snapshot.getSnapshot
+        : Effect.all([
+            snapshot.getSnapshot,
+            discoverFxSkills({ cwd, environment: processEnv }).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+            ),
+          ]).pipe(Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills })));
     return {
       instanceId,
       driverKind: FX_DRIVER_KIND,
@@ -196,17 +206,8 @@ export const FxDriver: ProviderDriver<FxSettings, FxDriverEnv> = {
       accentColor,
       enabled,
       snapshot,
-      machineSkillsFromWorkspace: true,
-      snapshotForCwd: (cwd) =>
-        !effectiveConfig.enabled
-          ? snapshot.getSnapshot
-          : Effect.all([
-              snapshot.getSnapshot,
-              discoverFxSkills({ cwd, environment: processEnv }).pipe(
-                Effect.provideService(FileSystem.FileSystem, fileSystem),
-                Effect.provideService(Path.Path, path),
-              ),
-            ]).pipe(Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills }))),
+      machineSkillDiscovery: () => readSkills(),
+      snapshotForCwd: readSkills,
       personalSkillRoots: Effect.sync(() => fxPersonalSkillRoots(path, processEnv)),
       orchestrationAdapter,
       textGeneration: unsupportedTextGeneration,

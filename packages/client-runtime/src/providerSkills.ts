@@ -672,10 +672,15 @@ export function localActivePromptCatalog(
         const snapshot = cwd === null ? undefined : resolveProviderWorkspaceSnapshot(provider, cwd);
         const read =
           cwd === null || (snapshot !== undefined && !isProviderWorkspaceSnapshotPending(snapshot));
+        const skills = snapshot?.skills ?? provider.skills;
         return {
           instanceId: provider.instanceId,
           status: read ? ("ready" as const) : ("pending" as const),
-          skills: snapshot?.skills ?? provider.skills,
+          // Health probes can include unscoped skills from the server's launch folder.
+          skills:
+            cwd === null
+              ? skills.filter((skill) => observedSkillScope(skill.scope) === "environment")
+              : skills,
         };
       }),
     cwd,

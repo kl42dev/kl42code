@@ -1385,7 +1385,8 @@ export const layer = Layer.effect(
         Option.isSome(instanceRegistry) &&
         (yield* instanceRegistry.value.listInstances).some(
           (instance) =>
-            instance.instanceId === input.instanceId && instance.machineSkillsFromWorkspace,
+            instance.instanceId === input.instanceId &&
+            instance.machineSkillDiscovery !== undefined,
         );
       if (machineRegistry !== undefined && usesFolderDiscovery) {
         yield* machineRegistry.refreshMachineSkills(input.instanceId, false, false);
@@ -1577,7 +1578,7 @@ export const layer = Layer.effect(
         cwd === null && Option.isSome(instanceRegistry)
           ? new Set(
               (yield* instanceRegistry.value.listInstances)
-                .filter((instance) => instance.machineSkillsFromWorkspace)
+                .filter((instance) => instance.machineSkillDiscovery !== undefined)
                 .map((instance) => instance.instanceId),
             )
           : undefined;

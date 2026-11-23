@@ -531,10 +531,10 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
   });
 
   const snapshotForCwd = Effect.fn("AntigravityProvider.snapshotForCwd")(function* (
-    cwd: string,
+    cwd: string | undefined,
     skills?: ServerProvider["skills"],
   ) {
-    if (skills) {
+    if (cwd !== undefined && skills) {
       discoveredSkills.set(cwd, skills);
       yield* SubscriptionRef.update(metadata, (state) =>
         state.draft.workspaceSnapshots?.some((entry) => entry.cwd === cwd)
@@ -551,6 +551,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       );
     }
     const snapshot = yield* getSnapshot;
+    if (cwd === undefined) return { ...snapshot, skills: skills ?? snapshot.skills };
     const workspace = snapshot.workspaceSnapshots?.find((entry) => entry.cwd === cwd);
     const resolvedSkills = skills ?? workspace?.skills ?? discoveredSkills.get(cwd) ?? [];
     return workspace

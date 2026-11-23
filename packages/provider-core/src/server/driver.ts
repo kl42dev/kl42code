@@ -65,8 +65,10 @@ export interface ProviderInstance {
   readonly snapshotForCwd?: (
     cwd: string,
   ) => Effect.Effect<ProviderWorkspaceSnapshot, ProviderDriverError>;
-  /** The health snapshot lacks a complete skill list. Use folder discovery for the machine catalog too. */
-  readonly machineSkillsFromWorkspace?: true;
+  /** Use a dedicated machine read when the health snapshot cannot supply a personal skill list. */
+  readonly machineSkillDiscovery?:
+    | "neutral-directory"
+    | (() => Effect.Effect<ProviderWorkspaceSnapshot, ProviderDriverError>);
   readonly capabilityInventoryForCwd?: (cwd: string) => Effect.Effect<ProviderCapabilityInventory>;
   /**
    * Cwds whose workspace skills may have changed. The registry rescans only cwds already

@@ -40,6 +40,7 @@ import {
   cursorPersonalSkillRoots,
   discoverCursorSkills,
 } from "@t3tools/provider-cursor/server/skills";
+import { discoverAntigravitySkills } from "./Drivers/AntigravitySkills.ts";
 import { discoverClaudeSkills } from "./Drivers/ClaudeSkills.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
@@ -1787,6 +1788,146 @@ const withSnapshot = (
 });
 
 it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
+  it.effect.each([
+    {
+      driver: "antigravity",
+      project: ".gemini/skills",
+      personal: ".gemini/antigravity-cli/skills",
+    },
+    { driver: "codex", project: ".agents/skills", personal: ".codex/skills" },
+    { driver: "cursor", project: ".cursor/skills", personal: ".cursor/skills" },
+    { driver: "fx", project: ".fx/skills", personal: ".claude/skills" },
+    { driver: "grok", project: ".grok/skills", personal: ".grok/skills" },
+    { driver: "opencode", project: ".opencode/skills", personal: ".config/opencode/skills" },
+    { driver: "omp", project: ".omp/skills", personal: ".omp/skills" },
+  ])("separates the $driver machine catalog from the server's launch project", (roots) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-machine-catalog-" }),
+      );
+      const cwd = path.join(root, "launch-project");
+      const home = path.join(root, "home");
+      const frontmatter = (name: string) => `---\nname: ${name}\n---\n`;
+      const personal = yield* writeSkill(
+        path.join(home, roots.personal),
+        "shared",
+        frontmatter("shared"),
+      );
+      const project = yield* writeSkill(
+        path.join(cwd, roots.project),
+        "shared",
+        frontmatter("shared"),
+      );
+      const projectOnly = yield* writeSkill(
+        path.join(cwd, roots.project),
+        "project-only",
+        frontmatter("project-only"),
+      );
+      const nativeSkill = (name: string, file: string, scope: "user" | "project") => ({
+        name,
+        path: file,
+        enabled: true,
+        ...(roots.driver === "opencode" ? {} : { scope }),
+      });
+      const launchSkills = [
+        nativeSkill("shared", project.file, "project"),
+        nativeSkill("project-only", projectOnly.file, "project"),
+      ];
+      const base = providerOf(roots.driver, { skills: launchSkills });
+      const read = (directory?: string) =>
+        Effect.gen(function* () {
+          const skills =
+            roots.driver === "cursor"
+              ? yield* discoverCursorSkills(directory, { HOME: home })
+              : roots.driver === "antigravity"
+                ? yield* discoverAntigravitySkills({
+                    cwd: directory,
+                    userHome: home,
+                    profileDirectory: home,
+                  }).pipe(Effect.orDie)
+                : directory === cwd
+                  ? launchSkills
+                  : [nativeSkill("shared", personal.file, "user")];
+          return { ...base, skills };
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+          Effect.provideService(HostProcess.HomeDirectory, home),
+        );
+      const instance: ProviderInstance = {
+        instanceId: base.instanceId,
+        driverKind: base.driver,
+        continuationIdentity: { driverKind: base.driver, continuationKey: base.instanceId },
+        displayName: undefined,
+        enabled: true,
+        machineSkillDiscovery:
+          roots.driver === "antigravity" || roots.driver === "cursor"
+            ? () => read()
+            : "neutral-directory",
+        snapshotForCwd: read,
+        snapshot: {
+          resolveMaintenance: () =>
+            Effect.succeed(
+              makeManualOnlyProviderMaintenanceCapabilities({
+                provider: base.driver,
+                packageName: null,
+              }),
+            ),
+          getSnapshot: Effect.succeed(base),
+          refresh: Effect.succeed(base),
+          streamChanges: Stream.empty,
+          applyUsageLimits: () => Effect.void,
+        },
+        orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+        textGeneration: {} as ProviderInstance["textGeneration"],
+      };
+      const registryLayer = layerProviderRegistry.pipe(
+        Layer.provideMerge(
+          Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+            getInstance: () => Effect.succeed(instance),
+            listInstances: Effect.succeed([instance]),
+            listUnavailable: Effect.succeed([]),
+            subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+          }),
+        ),
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator)({}),
+            ServerConfig.layerTest(cwd, path.join(root, "t3-home")),
+            ModelManifest.layerTest,
+            ProviderLatestVersions.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ActivePrompts.ActivePrompts;
+        const folder = yield* service.listSkills({ cwd });
+        assert.equal(
+          folder.skills.find(({ name }) => name === "shared")?.copies[0]?.path,
+          project.file,
+        );
+        const machine = yield* service.listSkills({ cwd: null });
+        assert.deepEqual(
+          machine.skills.flatMap(({ name, copies }) =>
+            copies.map(({ path, scope }) => [name, path, scope]),
+          ),
+          [["shared", personal.file, "personal"]],
+        );
+        assert.deepEqual(yield* service.listSkills({ cwd }), folder);
+      }).pipe(
+        Effect.provide(
+          ActivePrompts.layer.pipe(
+            Layer.provide(registryLayer),
+            Layer.provide(Layer.mergeAll(ServerSettings.layerTest({}), layerUnusedStores)),
+          ),
+        ),
+      );
+    }),
+  );
+
   it.effect("rechecks a cold Codex catalog that lists only local skills for three minutes", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -1848,7 +1989,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       const instances: ReadonlyArray<ProviderInstance> = [
         {
           ...fixtureInstance(base),
-          machineSkillsFromWorkspace: true,
+          machineSkillDiscovery: "neutral-directory",
           workspaceSkillChanges: Stream.fromPubSub(nativeChanges),
           snapshotForCwd: (cwd) =>
             Effect.gen(function* () {
@@ -2369,7 +2510,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           },
           displayName: undefined,
           enabled: true,
-          ...(kind === "machine" ? { machineSkillsFromWorkspace: true as const } : {}),
+          ...(kind === "machine" ? { machineSkillDiscovery: "neutral-directory" as const } : {}),
           snapshot: {
             resolveMaintenance: () =>
               Effect.succeed(
@@ -2435,9 +2576,17 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           }
           assert.deepEqual(
             pending.skills.map((skill) => skill.name),
-            ["early"],
+            kind === "machine" ? [] : ["early"],
           );
-          if (kind !== "enrichment") assert.equal(yield* Deferred.await(started), folder);
+          if (kind !== "enrichment") {
+            const directory = yield* Deferred.await(started);
+            if (kind === "machine") {
+              assert.notEqual(directory, folder);
+              assert.deepEqual(yield* fs.readDirectory(directory), []);
+            } else {
+              assert.equal(directory, folder);
+            }
+          }
 
           const followUp = yield* Effect.forkChild(
             service.listSkills({ cwd, waitForPending: true }),

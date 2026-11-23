@@ -1,4 +1,5 @@
 import { assert, it } from "@effect/vitest";
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import * as Clock from "effect/Clock";
 import * as Option from "effect/Option";
 import * as Cause from "effect/Cause";
@@ -9,6 +10,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Scope from "effect/Scope";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
@@ -33,6 +35,7 @@ function makeFakeCodexAppServers(
 ) {
   const helpers: Array<{
     readonly codexHome: unknown;
+    readonly cwd: string | undefined;
     readonly crash: Effect.Effect<void>;
     readonly skillsChanged: Effect.Effect<void>;
     readonly requests: Array<unknown>;
@@ -64,6 +67,7 @@ function makeFakeCodexAppServers(
       );
       const helper = {
         codexHome: command._tag === "StandardCommand" ? command.options.env?.CODEX_HOME : undefined,
+        cwd: command._tag === "StandardCommand" ? command.options.cwd : undefined,
         crash,
         skillsChanged: Queue.offer(
           output,
@@ -173,11 +177,12 @@ it.effect("waits for a cold Codex helper's plugin startup before reading workspa
       (yield* Fiber.join(read)).skills.map((skill) => skill.name),
       ["skill-in-/repo"],
     );
-  }),
+  }).pipe(Effect.provide(NodeFileSystem.layer)),
 );
 
 it.effect("reuses one Codex skills helper per launch until it idles out", () =>
   Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
     const { helpers, spawner } = makeFakeCodexAppServers();
     const providerScope = yield* Scope.make();
     const probe = yield* makeCodexSkillsProbe().pipe(
@@ -192,6 +197,7 @@ it.effect("reuses one Codex skills helper per launch until it idles out", () =>
     assert.deepStrictEqual(yield* read("/alpha"), ["skill-in-/alpha"]);
     assert.deepStrictEqual(yield* read("/beta"), ["skill-in-/beta"]);
     assert.strictEqual(helpers.length, 1);
+    assert.deepEqual(yield* fs.readDirectory(helpers[0]!.cwd!), []);
     assert.deepStrictEqual(helpers[0]!.requests, [
       { cwds: ["/alpha"], forceReload: true },
       { cwds: ["/beta"], forceReload: true },
@@ -217,7 +223,10 @@ it.effect("reuses one Codex skills helper per launch until it idles out", () =>
 
     yield* Scope.close(providerScope, Exit.void);
     assert.strictEqual(helpers[3]!.closed, true);
-  }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+  }).pipe(
+    Effect.provide(NodeFileSystem.layer),
+    Effect.provideService(HostProcess.Platform, "linux"),
+  ),
 );
 
 it.effect(
@@ -284,7 +293,7 @@ it.effect(
       });
       yield* helpers[1]!.skillsChanged;
       assert.isTrue(Option.isSome(yield* Fiber.join(changed)));
-    }),
+    }).pipe(Effect.provide(NodeFileSystem.layer)),
 );
 
 it("maps current Codex model capability fields", () => {

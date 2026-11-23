@@ -311,7 +311,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     orchestrationAdapter,
     textGeneration,
     auth: runtime.auth.controller,
-    machineSkillsFromWorkspace: true,
+    machineSkillDiscovery: "neutral-directory",
     workspaceSkillChanges: probeSkills.changes,
     managedSkillRoots: () => Effect.succeed(codexManagedSkillRoots(path, runtime.homeLayout)),
     snapshotForCwd: (cwd: string) =>

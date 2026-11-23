@@ -436,7 +436,7 @@ export const CodexDriver: ProviderDriver<
       snapshot,
       snapshotForCwd,
       workspaceSkillChanges: probeSkills.changes,
-      machineSkillsFromWorkspace: true,
+      machineSkillDiscovery: "neutral-directory",
       managedSkillRoots: () => Effect.succeed(codexManagedSkillRoots(pathService, homeLayout)),
       consumeResetCredit,
       capabilityInventoryForCwd: orchestrationAdapter.readCapabilityInventory!,

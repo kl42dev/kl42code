@@ -219,7 +219,7 @@ const SKILL_CATALOG_SETTLE_MS = 195_000;
 const SKILL_CATALOG_BACKOFF_MS = [2_000, 5_000, 10_000, 20_000] as const;
 
 interface SettlingSkillCatalog {
-  readonly scanCwd: string;
+  readonly scanCwd: string | null;
   readonly startedAt: number;
   readonly retryAt: number;
 }
@@ -251,7 +251,7 @@ export function workspaceSnapshotSkillsSettleAt(
 }
 
 interface WorkspaceRefresh {
-  readonly scanCwd: string;
+  readonly scanCwd: string | null;
   readonly completion: Deferred.Deferred<void>;
 }
 
@@ -281,14 +281,13 @@ function dropProviderWorkspaceSnapshot(provider: ServerProvider, cwd: string): S
     : provider;
 }
 
-export function upsertProviderWorkspaceSnapshot(
-  provider: ServerProvider,
+function makeWorkspaceSnapshot(
+  previousSnapshot: ServerProviderWorkspaceSnapshot | undefined,
   cwd: string,
   scopedSnapshot: ProviderWorkspaceSnapshot,
   scanCwd = cwd,
   skillsSettleAt?: number,
-): ServerProvider {
-  const previousSnapshot = provider.workspaceSnapshots?.find((snapshot) => snapshot.cwd === cwd);
+): WorkspaceSnapshotWithSource {
   const optionDescriptors = scopedSnapshot.optionDescriptors ?? previousSnapshot?.optionDescriptors;
   const models = scopedSnapshot.workspaceModelsPending
     ? previousSnapshot?.models
@@ -299,7 +298,7 @@ export function upsertProviderWorkspaceSnapshot(
     workspaceSnapshotScanDirectory(previousSnapshot) === scanCwd
       ? previousSnapshot.skills
       : undefined;
-  const workspaceSnapshot = {
+  return {
     cwd,
     ...(scanCwd === cwd ? {} : { [workspaceScanSource]: scanCwd }),
     ...(skillsSettleAt === undefined ? {} : { [workspaceSkillsSettleAt]: skillsSettleAt }),
@@ -317,7 +316,24 @@ export function upsertProviderWorkspaceSnapshot(
     ...(optionDescriptors === undefined ? {} : { optionDescriptors }),
     ...(models === undefined ? {} : { models }),
     ...(scopedSnapshot.workspaceModelsPending ? { modelsPending: true } : {}),
-  } satisfies WorkspaceSnapshotWithSource;
+  };
+}
+
+export function upsertProviderWorkspaceSnapshot(
+  provider: ServerProvider,
+  cwd: string,
+  scopedSnapshot: ProviderWorkspaceSnapshot,
+  scanCwd = cwd,
+  skillsSettleAt?: number,
+): ServerProvider {
+  const previousSnapshot = provider.workspaceSnapshots?.find((snapshot) => snapshot.cwd === cwd);
+  const workspaceSnapshot = makeWorkspaceSnapshot(
+    previousSnapshot,
+    cwd,
+    scopedSnapshot,
+    scanCwd,
+    skillsSettleAt,
+  );
   return {
     ...provider,
     workspaceSnapshots: [
@@ -678,8 +694,15 @@ export const layer = Layer.effect(
       bootProviders.map((provider) => classifyCompatibility(provider, initialManifest)),
     );
     const workspaceRefreshesRef = yield* Ref.make<
-      ReadonlyMap<ProviderInstance, ReadonlyMap<string, WorkspaceRefresh>>
+      ReadonlyMap<ProviderInstance, ReadonlyMap<string | null, WorkspaceRefresh>>
     >(new Map());
+    // A machine read shares scan coordination, but its inventory is never a project's snapshot.
+    const machineSkillSnapshots = new WeakMap<ProviderInstance, WorkspaceSnapshotWithSource>();
+    const neutralSkillDirectory = yield* Effect.cached(
+      fileSystem
+        .makeTempDirectoryScoped({ prefix: "t3-machine-skills-" })
+        .pipe(Effect.flatMap(fileSystem.realPath), Scope.provide(serviceScope)),
+    );
     // Machine refreshes and their failures belong to the current driver object, even across a rebuild.
     const machineRefreshes = new WeakMap<ProviderInstance, Deferred.Deferred<void>>();
     const machineSkillFailures = new WeakSet<ProviderInstance>();
@@ -687,16 +710,20 @@ export const layer = Layer.effect(
     const workspaceScanFailuresRef = yield* Ref.make<ReadonlySet<string>>(new Set());
     const settlingSkillCatalogs = new WeakMap<
       ProviderInstance,
-      Map<string, SettlingSkillCatalog>
+      Map<string | null, SettlingSkillCatalog>
     >();
-    const settlingFor = (instance: ProviderInstance, cwd: string, scanCwd: string) => {
+    const settlingFor = (
+      instance: ProviderInstance,
+      cwd: string | null,
+      scanCwd: string | null,
+    ) => {
       const settling = settlingSkillCatalogs.get(instance)?.get(cwd);
       return settling?.scanCwd === scanCwd ? settling : undefined;
     };
     const setSkillCatalogSettling = (
       instance: ProviderInstance,
-      cwd: string,
-      scanCwd: string,
+      cwd: string | null,
+      scanCwd: string | null,
       checkedAt: number,
       snapshot: ProviderWorkspaceSnapshot | undefined,
     ) => {
@@ -713,7 +740,7 @@ export const layer = Layer.effect(
       if (startedAt === undefined || checkedAt >= startedAt + SKILL_CATALOG_SETTLE_MS) {
         return undefined;
       }
-      const updated = catalogs ?? new Map<string, SettlingSkillCatalog>();
+      const updated = catalogs ?? new Map<string | null, SettlingSkillCatalog>();
       const settling = { scanCwd, startedAt, retryAt: nextSkillCatalogRetry(startedAt, checkedAt) };
       updated.set(cwd, settling);
       if (updated.size > MAX_WORKSPACE_SNAPSHOTS_PER_PROVIDER) {
@@ -723,11 +750,11 @@ export const layer = Layer.effect(
       settlingSkillCatalogs.set(instance, updated);
       return settling;
     };
-    const scanFailureKey = (instanceId: ProviderInstanceId, cwd: string) =>
+    const scanFailureKey = (instanceId: ProviderInstanceId, cwd: string | null) =>
       JSON.stringify([instanceId, cwd]);
     const setScanFailure = (
       instanceId: ProviderInstanceId,
-      cwd: string,
+      cwd: string | null,
       failed: boolean,
       ownsScan: () => boolean,
     ) =>
@@ -841,6 +868,9 @@ export const layer = Layer.effect(
               (skillRead?.unread || (skillRead?.pending && provider.skills.length === 0))
                 ? { ...provider, skills: previous.skills }
                 : provider;
+            if (skillRead && previous && !Equal.equals(next.skills, previous.skills)) {
+              machineSkillSnapshots.delete(skillRead.instance);
+            }
             updatedKeys.add(key);
             const merged = options?.replace === true ? next : mergeProviderSnapshot(previous, next);
             mergedProviders.set(
@@ -1391,10 +1421,10 @@ export const layer = Layer.effect(
         ? instanceToRefresh(instanceId)
         : instanceRegistry.getInstance(instanceId);
       if (!instance) return;
-      if (instance.machineSkillsFromWorkspace && instance.snapshotForCwd) {
+      if (instance.machineSkillDiscovery !== undefined) {
         yield* refreshWorkspaceSnapshot({
           instanceId,
-          cwd: config.cwd,
+          cwd: null,
           skillsOnly: true,
           checkSettling,
           ...(refresh ? { fresh: true, keepOtherInstances: true } : {}),
@@ -1473,7 +1503,7 @@ export const layer = Layer.effect(
 
     const refreshWorkspaceSnapshot = Effect.fn("refreshWorkspaceSnapshot")(function* (input: {
       readonly instanceId: ProviderInstanceId;
-      readonly cwd: string;
+      readonly cwd: string | null;
       readonly scanCwd?: string;
       readonly fresh?: boolean;
       readonly skillsOnly?: true;
@@ -1482,8 +1512,12 @@ export const layer = Layer.effect(
       // Set by an instance's own report that its workspace skills changed.
       readonly rescan?: ProviderInstance;
     }) {
+      const { cwd } = input;
+      const instance = yield* instanceRegistry.getInstance(input.instanceId);
       const workspaceSnapshotOf = (candidate: ServerProvider | undefined) =>
-        candidate?.workspaceSnapshots?.find((s) => s.cwd === input.cwd);
+        cwd === null
+          ? instance && machineSkillSnapshots.get(instance)
+          : candidate?.workspaceSnapshots?.find((s) => s.cwd === cwd);
       // What clients saw before the awaited scan, which may already have published the change.
       const heldBeforeWait = input.rescan
         ? workspaceSnapshotOf(
@@ -1498,16 +1532,16 @@ export const layer = Layer.effect(
         ? (yield* Ref.get(workspaceRefreshesRef)).get(input.rescan)?.get(input.cwd)
         : undefined;
       if (runningScan) yield* Deferred.await(runningScan.completion);
-      if (input.fresh && !input.keepOtherInstances) {
+      if (cwd !== null && input.fresh && !input.keepOtherInstances) {
         // Other instances reading this checkout hold, or are scanning, a list from before the
         // change: their scans may not publish, and their clients must fetch again.
         const released = yield* Ref.modify(workspaceRefreshesRef, (refreshes) => {
           const ids = new Set<ProviderInstanceId>();
           const next = new Map(refreshes);
           for (const [instance, cwds] of refreshes) {
-            if (instance.instanceId === input.instanceId || !cwds.has(input.cwd)) continue;
+            if (instance.instanceId === input.instanceId || !cwds.has(cwd)) continue;
             const kept = new Map(cwds);
-            kept.delete(input.cwd);
+            kept.delete(cwd);
             if (kept.size) next.set(instance, kept);
             else next.delete(instance);
             ids.add(instance.instanceId);
@@ -1519,23 +1553,28 @@ export const layer = Layer.effect(
           providers.map((candidate) =>
             candidate.instanceId !== input.instanceId &&
             (released.has(candidate.instanceId) ||
-              candidate.workspaceSnapshots?.some((snapshot) => snapshot.cwd === input.cwd))
-              ? stampWorkspaceRescan(
-                  dropProviderWorkspaceSnapshot(candidate, input.cwd),
-                  invalidatedAt,
-                )
+              candidate.workspaceSnapshots?.some((snapshot) => snapshot.cwd === cwd))
+              ? stampWorkspaceRescan(dropProviderWorkspaceSnapshot(candidate, cwd), invalidatedAt)
               : candidate,
           ),
         );
       }
       const providers = yield* Ref.get(providersRef);
       const provider = providers.find((candidate) => candidate.instanceId === input.instanceId);
-      if (!provider?.enabled) return providers;
-      const instance = yield* instanceRegistry.getInstance(input.instanceId);
-      const snapshotForCwd = instance?.snapshotForCwd;
-      if (!instance || !snapshotForCwd) return providers;
+      if (!provider?.enabled || instance === undefined) return providers;
+      const snapshotForCwd = instance.snapshotForCwd;
+      const machineDiscovery = instance.machineSkillDiscovery;
       const heldSnapshot = workspaceSnapshotOf(provider);
-      const scanCwd = input.scanCwd ?? input.cwd;
+      const scanCwd = cwd === null ? null : (input.scanCwd ?? cwd);
+      const readSnapshot =
+        scanCwd !== null
+          ? snapshotForCwd && Effect.suspend(() => snapshotForCwd(scanCwd))
+          : typeof machineDiscovery === "function"
+            ? Effect.suspend(machineDiscovery)
+            : machineDiscovery === "neutral-directory" && snapshotForCwd
+              ? neutralSkillDirectory.pipe(Effect.flatMap(snapshotForCwd))
+              : undefined;
+      if (readSnapshot === undefined) return providers;
       const inFlight = Ref.getUnsafe(workspaceRefreshesRef).get(instance)?.get(input.cwd);
       const now = yield* DateTime.now;
       const nowMs = DateTime.toEpochMillis(now);
@@ -1547,7 +1586,7 @@ export const layer = Layer.effect(
         !input.rescan &&
         (inFlight === undefined || (!input.skillsOnly && inFlight.scanCwd === scanCwd)) &&
         heldSnapshot &&
-        workspaceSnapshotScanDirectory(heldSnapshot) === scanCwd &&
+        (scanCwd === null || workspaceSnapshotScanDirectory(heldSnapshot) === scanCwd) &&
         (settling
           ? nowMs < settling.retryAt
           : (input.skillsOnly
@@ -1580,10 +1619,7 @@ export const layer = Layer.effect(
         : Effect.succeed(heldSnapshot);
       const runScan = refreshMachineSnapshot.pipe(
         Effect.flatMap((scanBase) =>
-          Effect.map(snapshotForCwd(scanCwd), (scopedSnapshot) => ({
-            scanBase,
-            scopedSnapshot,
-          })),
+          Effect.map(readSnapshot, (scopedSnapshot) => ({ scanBase, scopedSnapshot })),
         ),
         Effect.tap(({ scopedSnapshot }) =>
           setScanFailure(
@@ -1626,30 +1662,48 @@ export const layer = Layer.effect(
                     nowMs,
                     scopedSnapshot,
                   );
-                  const scanned = upsertProviderWorkspaceSnapshot(
-                    candidate,
-                    input.cwd,
-                    {
-                      ...scopedSnapshot,
-                      checkedAt: scannedAt,
-                      // Without driver command discovery, retain previous commands after failed health checks and retry.
-                      slashCommandsPending:
-                        scopedSnapshot.slashCommandsPending ?? scopedSnapshot.status === "error",
-                    },
-                    scanCwd,
+                  // Without driver command discovery, retain previous commands after failed health checks and retry.
+                  const read = {
+                    ...scopedSnapshot,
+                    checkedAt: scannedAt,
+                    slashCommandsPending:
+                      scopedSnapshot.slashCommandsPending ?? scopedSnapshot.status === "error",
+                  };
+                  const settleAt =
                     nextSettling === undefined
                       ? undefined
-                      : nextSettling.startedAt + SKILL_CATALOG_SETTLE_MS,
-                  );
+                      : nextSettling.startedAt + SKILL_CATALOG_SETTLE_MS;
+                  let scanned = candidate;
+                  if (cwd === null) {
+                    machineSkillSnapshots.set(
+                      instance,
+                      makeWorkspaceSnapshot(scanBase, "", {
+                        ...read,
+                        skills: read.skills.filter(
+                          (skill) => activePromptCatalogCopyScope(skill, null) !== "project",
+                        ),
+                      }),
+                    );
+                  } else {
+                    scanned = upsertProviderWorkspaceSnapshot(
+                      candidate,
+                      cwd,
+                      read,
+                      scanCwd ?? cwd,
+                      settleAt,
+                    );
+                  }
                   // Clients keep fetched snapshots, so a changed rescan, or a fresh scan after a
                   // skill was created, edited or deleted, must tell them to fetch again.
                   const rescanned = workspaceSnapshotOf(scanned);
                   const held = heldBeforeWait ?? (input.fresh ? heldSnapshot : scanBase);
                   const sourceChanged =
-                    held !== undefined && workspaceSnapshotScanDirectory(held) !== scanCwd;
+                    scanCwd !== null &&
+                    held !== undefined &&
+                    workspaceSnapshotScanDirectory(held) !== scanCwd;
                   const contentsChanged =
                     !Equal.equals(rescanned?.skills, held?.skills) ||
-                    !Equal.equals(rescanned?.slashCommands, held?.slashCommands);
+                    (cwd !== null && !Equal.equals(rescanned?.slashCommands, held?.slashCommands));
                   const settlingChanged =
                     (previousSettling !== undefined || nextSettling !== undefined) &&
                     ((previousSettling === undefined) !== (nextSettling === undefined) ||
@@ -1707,7 +1761,7 @@ export const layer = Layer.effect(
       function* (input: {
         readonly instanceId: ProviderInstanceId;
         readonly instance: ProviderInstance;
-        readonly cwd: string;
+        readonly cwd: string | null;
         readonly scanCwd?: string;
       }): Effect.fn.Return<WorkspaceSkillInventory> {
         // Claims first: a scan publishes before it releases its claim.
@@ -1717,9 +1771,12 @@ export const layer = Layer.effect(
         const failed = (yield* Ref.get(workspaceScanFailuresRef)).has(
           scanFailureKey(input.instanceId, input.cwd),
         );
-        const snapshot = (yield* Ref.get(providersRef))
-          .find((candidate) => candidate.instanceId === input.instanceId)
-          ?.workspaceSnapshots?.find((candidate) => candidate.cwd === input.cwd);
+        const snapshot =
+          input.cwd === null
+            ? machineSkillSnapshots.get(input.instance)
+            : (yield* Ref.get(providersRef))
+                .find((candidate) => candidate.instanceId === input.instanceId)
+                ?.workspaceSnapshots?.find((candidate) => candidate.cwd === input.cwd);
         const outcome = scanning
           ? "scanning"
           : snapshot === undefined || isProviderSkillListPending(snapshot)
@@ -1757,19 +1814,17 @@ export const layer = Layer.effect(
           (candidate) => candidate.instanceId === instanceId,
         );
         const machineSkills = provider?.skills ?? [];
-        if (instance?.machineSkillsFromWorkspace && instance.snapshotForCwd) {
+        if (instance?.machineSkillDiscovery !== undefined) {
           const inventory = yield* folderSkillInventory({
             instanceId,
             instance,
-            cwd: config.cwd,
-            scanCwd: config.cwd,
+            cwd: null,
           });
           if (inventory.outcome === "unsupported") return inventory;
           return {
             ...inventory,
-            machineSkills: (inventory.snapshot?.skills ?? machineSkills).filter(
-              (skill) => activePromptCatalogCopyScope(skill, null) !== "project",
-            ),
+            snapshot: undefined,
+            machineSkills: inventory.snapshot?.skills ?? [],
           };
         }
         const inventory = { snapshot: undefined, machineSkills };
@@ -1808,8 +1863,15 @@ export const layer = Layer.effect(
     const invalidateWorkspaceCatalogs = Effect.fn("ProviderRegistry.invalidateWorkspaceCatalogs")(
       function* (instanceIds: ReadonlySet<ProviderInstanceId>) {
         if (instanceIds.size === 0) return;
+        const instances = yield* instanceRegistry.listInstances;
         // Scans in flight may have read the folder before the change, so they may not publish.
         yield* Ref.update(workspaceRefreshesRef, (refreshes) => {
+          for (const instance of instances) {
+            if (instanceIds.has(instance.instanceId)) {
+              machineSkillSnapshots.delete(instance);
+              settlingSkillCatalogs.get(instance)?.delete(null);
+            }
+          }
           const next = new Map(refreshes);
           for (const instance of refreshes.keys()) {
             if (instanceIds.has(instance.instanceId)) next.delete(instance);

@@ -889,6 +889,7 @@ const CODEX_SKILLS_HELPER_IDLE_TTL = "30 seconds";
 export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* (
   withAccess?: ProviderAuthController["withAccess"],
 ) {
+  const fileSystem = yield* FileSystem.FileSystem;
   const changes = yield* Queue.sliding<void, Cause.Done>(1);
   yield* Effect.addFinalizer(() => Queue.end(changes));
   const helpers = yield* RcMap.make({
@@ -899,9 +900,10 @@ export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* 
       readonly environment: NodeJS.ProcessEnv;
     }) {
       const startedAt = yield* Clock.currentTimeMillis;
+      const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-codex-skill-probe-" });
       const open = withCodexAppServerClient({
         ...launch,
-        cwd: process.cwd(),
+        cwd,
         onSkillsChanged: Queue.offer(changes, undefined).pipe(Effect.asVoid),
       });
       const { client, pid } = yield* withAccess ? withAccess(open) : open;

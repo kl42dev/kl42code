@@ -293,6 +293,28 @@ export const CursorDriver: ProviderDriver<
       ),
     );
 
+    const readSkills = (cwd?: string) =>
+      !effectiveConfig.enabled
+        ? snapshot.getSnapshot
+        : Effect.all([
+            snapshot.getSnapshot,
+            probeCursorSkills(cwd, processEnv).pipe(
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, path),
+              Effect.mapError(
+                (cause) =>
+                  new ProviderDriverError({
+                    driver: DRIVER_KIND,
+                    instanceId,
+                    detail:
+                      cwd === undefined
+                        ? "Failed to discover personal Cursor skills"
+                        : `Failed to discover Cursor skills for '${cwd}'`,
+                    cause,
+                  }),
+              ),
+            ),
+          ]).pipe(Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills })));
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -302,26 +324,8 @@ export const CursorDriver: ProviderDriver<
       enabled,
       auth: auth.controller,
       snapshot,
-      machineSkillsFromWorkspace: true,
-      snapshotForCwd: (cwd) =>
-        !effectiveConfig.enabled
-          ? snapshot.getSnapshot
-          : Effect.all([
-              snapshot.getSnapshot,
-              probeCursorSkills(cwd, processEnv).pipe(
-                Effect.provideService(FileSystem.FileSystem, fileSystem),
-                Effect.provideService(Path.Path, path),
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderDriverError({
-                      driver: DRIVER_KIND,
-                      instanceId,
-                      detail: `Failed to discover Cursor skills for '${cwd}'`,
-                      cause,
-                    }),
-                ),
-              ),
-            ]).pipe(Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills }))),
+      machineSkillDiscovery: () => readSkills(),
+      snapshotForCwd: readSkills,
       personalSkillRoots: cursorPersonalSkillRoots(processEnv).pipe(
         Effect.provideService(Path.Path, path),
       ),

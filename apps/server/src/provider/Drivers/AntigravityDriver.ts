@@ -685,6 +685,23 @@ export const AntigravityDriver: ProviderDriver<
       ),
     );
 
+    const readSkills = (cwd?: string) =>
+      !enabled
+        ? provider.snapshot.getSnapshot
+        : discoverAntigravitySkills({ cwd, userHome, profileDirectory }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.flatMap((skills) => provider.snapshotForCwd(cwd, skills)),
+            Effect.mapError(
+              (cause) =>
+                new ProviderDriverError({
+                  driver: DRIVER,
+                  instanceId,
+                  detail: "Could not read Antigravity skills.",
+                  cause,
+                }),
+            ),
+          );
     return {
       instanceId,
       driverKind: DRIVER,
@@ -693,25 +710,9 @@ export const AntigravityDriver: ProviderDriver<
       accentColor,
       enabled,
       snapshot: provider.snapshot,
-      machineSkillsFromWorkspace: true,
+      machineSkillDiscovery: () => readSkills(),
       managedSkillRoots: () => Effect.succeed([antigravityPluginSkillRoot(path, profileDirectory)]),
-      snapshotForCwd: (cwd) =>
-        !enabled
-          ? provider.snapshot.getSnapshot
-          : discoverAntigravitySkills({ cwd, userHome, profileDirectory }).pipe(
-              Effect.provideService(FileSystem.FileSystem, fileSystem),
-              Effect.provideService(Path.Path, path),
-              Effect.flatMap((skills) => provider.snapshotForCwd(cwd, skills)),
-              Effect.mapError(
-                (cause) =>
-                  new ProviderDriverError({
-                    driver: DRIVER,
-                    instanceId,
-                    detail: "Could not read Antigravity workspace skills.",
-                    cause,
-                  }),
-              ),
-            ),
+      snapshotForCwd: readSkills,
       orchestrationAdapter,
       textGeneration,
       auth: authFlow.controller,
