@@ -6,6 +6,11 @@ import {
   ProjectId,
   ThreadId,
 } from "@t3tools/contracts";
+import {
+  deriveLogicalProjectKeyFromSettings,
+  selectProjectGroupingSettings,
+} from "@t3tools/client-runtime/state/project-grouping";
+import { useUiStateStore } from "../uiStateStore";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
@@ -319,5 +324,67 @@ describe("Sidebar Code / Chat mode", () => {
     await expect
       .element(screen.getByRole("button", { name: "Primary chat environment: MacBook" }))
       .toBeVisible();
+  });
+
+  it("reveals a chat without widening Code's project scope", async () => {
+    using cleanup = new DisposableStack();
+    const previousSettings = getClientSettings();
+    const previousScope = useUiStateStore.getState().sidebarProjectScopeKeys;
+    cleanup.defer(() => {
+      __resetWindowSidebarModeForTests();
+      __setClientSettingsForTests(previousSettings);
+      useUiStateStore.getState().setSidebarProjectScopeKeys(previousScope);
+    });
+    __resetWindowSidebarModeForTests();
+    __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, sidebarMode: "code" });
+    const repository = makeProject(ENV_A, "repo-a", "/a/repo");
+    const scratch = makeProject(ENV_A, "scratch-a", "/a/scratch", true);
+    const config = makeConfig(true, "/a/scratch");
+    const scope = deriveLogicalProjectKeyFromSettings(
+      repository,
+      selectProjectGroupingSettings(DEFAULT_CLIENT_SETTINGS),
+    );
+    useUiStateStore.getState().setSidebarProjectScopeKeys([scope]);
+    const chat = makeThreadFixture({
+      id: ThreadId.make("chat-open"),
+      environmentId: ENV_A,
+      projectId: scratch.id,
+      title: "The open conversation",
+    });
+    vi.mocked(useProjects).mockReturnValue([repository, scratch]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([chat]);
+    vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(ENV_A);
+    vi.mocked(useConnectedEnvironmentIds).mockReturnValue([ENV_A]);
+    vi.mocked(useEnvironmentIdentities).mockReturnValue([
+      { environmentId: ENV_A, label: "MacBook" },
+    ]);
+    vi.mocked(useEnvironments).mockReturnValue({
+      environments: [makeEnvPresentation(ENV_A, "MacBook", "connected", config)],
+      isReady: true,
+    } as ReturnType<typeof useEnvironments>);
+    vi.mocked(useServerConfigs).mockReturnValue(new Map([[ENV_A, config]]));
+    const routeReveal = { observedKey: null, pendingKey: null };
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={routeReveal} />
+      </SidebarProvider>,
+    );
+    await expect
+      .element(screen.getByRole("combobox", { name: "Search threads" }))
+      .toBeInTheDocument();
+
+    vi.mocked(useThreadRouteTarget).mockReturnValue({
+      kind: "server",
+      threadRef: { environmentId: ENV_A, threadId: chat.id },
+    });
+    await screen.rerender(
+      <SidebarProvider>
+        <Sidebar routeReveal={routeReveal} />
+      </SidebarProvider>,
+    );
+
+    await expect.element(screen.getByText(chat.title, { exact: true })).toBeInTheDocument();
+    expect(useUiStateStore.getState().sidebarProjectScopeKeys).toEqual([scope]);
   });
 });
