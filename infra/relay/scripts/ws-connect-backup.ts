@@ -20,11 +20,17 @@ const members = ["database.pgdump", "signing-key.pem", "config.env"] as const;
 const hashPattern = /^[a-f0-9]{64}$/u;
 const countPattern = /^(?:0|[1-9][0-9]*)$/u;
 const maxKeyBytes = 16 * 1024;
+const teamsMigration = "20261122202431_ws_connect_teams";
 
 type RowCount = readonly [schema: string, table: string, count: string];
 interface DatabaseMetadata {
   readonly migrationHashes: ReadonlyArray<string>;
   readonly rowCounts: ReadonlyArray<RowCount>;
+}
+
+interface LegacyTeam {
+  readonly id: string;
+  readonly migrationHash: string;
 }
 
 interface ArchivePostgresVersions {
@@ -153,8 +159,12 @@ async function sha256(path: string) {
   return hash.digest("hex");
 }
 
-function rowKey([schema, table]: RowCount) {
+function rowKey([schema, table]: readonly [schema: string, table: string, count?: string]) {
   return JSON.stringify([schema, table]);
+}
+
+function isLegacyTeamTable([schema, table]: RowCount) {
+  return schema === "public" && table === "ws_team_host_team";
 }
 
 function databaseMetadata(migrationHashes: unknown, rowCounts: unknown): DatabaseMetadata {
@@ -498,16 +508,25 @@ async function backup(directory: string) {
   );
 }
 
-async function verifyDumpMigrations(dump: string, expected: ReadonlyArray<string>) {
+function readMigrationHashes() {
   const migrations = NodePath.join(relayRoot, "migrations", "postgres");
-  const known = new Set(
-    NodeFS.readdirSync(migrations).flatMap((name) => {
-      const sql = NodePath.join(migrations, name, "migration.sql");
-      return NodeFS.existsSync(sql)
-        ? [NodeCrypto.createHash("sha256").update(NodeFS.readFileSync(sql, "utf8")).digest("hex")]
-        : [];
-    }),
-  );
+  const hashes = new Map<string, string>();
+  for (const name of NodeFS.readdirSync(migrations)) {
+    const sql = NodePath.join(migrations, name, "migration.sql");
+    if (!NodeFS.existsSync(sql)) continue;
+    const hash = NodeCrypto.createHash("sha256")
+      .update(NodeFS.readFileSync(sql, "utf8"))
+      .digest("hex");
+    hashes.set(name, hash);
+  }
+  return hashes;
+}
+
+async function verifyDumpMigrations(
+  dump: string,
+  expected: ReadonlyArray<string>,
+  known: ReadonlySet<string>,
+) {
   requireBackup(
     expected.every((hash) => known.has(hash)),
     "The backup contains an unknown relay migration. Use matching or newer relay code.",
@@ -545,20 +564,42 @@ async function verifyDumpMigrations(dump: string, expected: ReadonlyArray<string
   );
 }
 
-async function verifyCounts(env: NodeJS.ProcessEnv, expected: DatabaseMetadata, migrated: boolean) {
+async function verifyCounts(
+  env: NodeJS.ProcessEnv,
+  expected: DatabaseMetadata,
+  migrated: boolean,
+  legacyTeam?: LegacyTeam,
+) {
   const actual = parseMetadata(
     await psql(env, metadataSql, "Could not read restored table row counts."),
   );
   const counts = new Map(actual.rowCounts.map((row) => [rowKey(row), row[2]]));
-  const matchingCounts = expected.rowCounts.every(
-    (row) =>
-      (migrated && row[0] === "drizzle" && row[1] === "__drizzle_migrations") ||
-      counts.get(rowKey(row)) === row[2],
-  );
+  const matchingCounts = expected.rowCounts.every((row) => {
+    if (migrated && row[0] === "drizzle" && row[1] === "__drizzle_migrations") return true;
+    if (legacyTeam !== undefined && isLegacyTeamTable(row)) {
+      return (
+        !counts.has(rowKey(row)) && counts.get(rowKey(["public", "ws_connect_teams"])) === row[2]
+      );
+    }
+    return counts.get(rowKey(row)) === row[2];
+  });
   requireBackup(
     matchingCounts && (migrated || counts.size === expected.rowCounts.length),
     "Restored table row counts differ from the manifest.",
   );
+  if (legacyTeam !== undefined) {
+    const failure = "The Teams migration did not preserve the legacy team.";
+    requireBackup(
+      actual.migrationHashes.includes(legacyTeam.migrationHash) && legacyTeam.id !== "",
+      failure,
+    );
+    const actualId = await psql(
+      env,
+      "SELECT id FROM public.ws_connect_teams WHERE legacy_default;\n",
+      failure,
+    );
+    requireBackup(actualId === legacyTeam.id, failure);
+  }
 }
 
 function checkKeyTarget(target: string, force: boolean) {
@@ -576,7 +617,8 @@ async function restore(directory: string, stagedKey: string, force: boolean, pur
   try {
     const manifest = await verifyArchive(directory);
     const dump = NodePath.join(directory, "database.pgdump");
-    await verifyDumpMigrations(dump, manifest.migrationHashes);
+    const migrationHashes = readMigrationHashes();
+    await verifyDumpMigrations(dump, manifest.migrationHashes, new Set(migrationHashes.values()));
     requireBackup(NodePath.isAbsolute(targetKey), `Set ${keyVariable} to an absolute path.`);
     checkKeyTarget(targetKey, force);
     const env = databaseEnvironment();
@@ -621,12 +663,26 @@ async function restore(directory: string, stagedKey: string, force: boolean, pur
     );
     databaseRestored = true;
     await verifyCounts(env, manifest, false);
+    const teamsMigrationHash = migrationHashes.get(teamsMigration);
+    const legacyTeam =
+      teamsMigrationHash !== undefined &&
+      !manifest.migrationHashes.includes(teamsMigrationHash) &&
+      manifest.rowCounts.some(isLegacyTeamTable)
+        ? {
+            id: await psql(
+              env,
+              "SELECT team_id FROM public.ws_team_host_team;\n",
+              "Could not read the legacy team in the restored database.",
+            ),
+            migrationHash: teamsMigrationHash,
+          }
+        : undefined;
     await run(
       process.execPath,
       [NodePath.join(relayRoot, "src", "selfHosted", "main.ts"), "migrate"],
       "Relay database migration failed.",
     );
-    await verifyCounts(env, manifest, true);
+    await verifyCounts(env, manifest, true, legacyTeam);
     if (purge) {
       await psql(
         env,

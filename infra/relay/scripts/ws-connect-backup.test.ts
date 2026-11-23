@@ -7,11 +7,14 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
 import { expect, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 
 import * as RelayDb from "../src/db.ts";
 import * as Database from "../src/selfHosted/Database.ts";
+import { lastSingleTeamMigration, migrateBeforeTeams } from "../src/selfHosted/testDatabase.ts";
 import { verifyBackupMembers } from "./ws-connect-backup.ts";
 
 const backupScript = NodeURL.fileURLToPath(new URL("./ws-connect-backup.sh", import.meta.url));
@@ -293,20 +296,58 @@ fi
   }
 });
 
-it.for([true, false])("leaves the target key untouched on count mismatch (force=%s)", (force) => {
+it.for([
+  {
+    name: "leaves the target key untouched on count mismatch before migration (force=true)",
+    force: true,
+    mismatch: "before",
+  },
+  {
+    name: "leaves the target key untouched on count mismatch before migration (force=false)",
+    force: false,
+    mismatch: "before",
+  },
+  { name: "restores a pre-Teams archive after the legacy team moves", force: false, legacy: true },
+  {
+    name: "leaves the target key untouched if migration changes the legacy team's ID",
+    force: true,
+    legacy: true,
+    mismatch: "team-id",
+  },
+  {
+    name: "leaves the target key untouched if a current archive loses an audit row",
+    force: true,
+    mismatch: "audit-count",
+  },
+])("$name", ({ force, legacy, mismatch }) => {
   const directory = NodeFS.mkdtempSync(NodePath.join("/tmp", "ws-connect-restore-order-"));
   try {
-    const migration = NodeCrypto.createHash("sha256")
-      .update(
-        NodeFS.readFileSync(
-          new URL(
-            "../migrations/postgres/20261120120000_ws_connect_auth/migration.sql",
-            import.meta.url,
-          ),
-        ),
-      )
-      .digest("hex");
-    makeBackupMembers(directory, migration);
+    const migrations = new URL("../migrations/", import.meta.url);
+    const migrationHash = (name: string) =>
+      NodeCrypto.createHash("sha256")
+        .update(NodeFS.readFileSync(new URL("postgres/" + name + "/migration.sql", migrations)))
+        .digest("hex");
+    const migration = migrationHash(
+      legacy ? lastSingleTeamMigration : "20261123021556_ws_connect_audit_reads",
+    );
+    const { manifest, manifestFile } = makeBackupMembers(directory, migration);
+    const sourceRow = legacy
+      ? ["public", "ws_team_host_team", "1"]
+      : ["public", "ws_connect_audit_events", "1"];
+    const rowCounts = [...manifest.rowCounts, sourceRow];
+    NodeFS.writeFileSync(manifestFile, JSON.stringify({ ...manifest, rowCounts }));
+
+    // Keep the real restore helper and replace only its external database commands.
+    const helper = NodePath.join(directory, "scripts", "ws-connect-backup.ts");
+    const migrate = NodePath.join(directory, "src", "selfHosted", "main.ts");
+    NodeFS.mkdirSync(NodePath.dirname(helper), { recursive: true });
+    NodeFS.mkdirSync(NodePath.dirname(migrate), { recursive: true });
+    NodeFS.copyFileSync(backupHelper, helper);
+    NodeFS.symlinkSync(NodeURL.fileURLToPath(migrations), NodePath.join(directory, "migrations"));
+    NodeFS.writeFileSync(
+      migrate,
+      'import { writeFileSync } from "node:fs";\nwriteFileSync(process.env.FIXTURE_MIGRATED, "");\n',
+    );
     const key = NodePath.join(directory, "target.pem");
     if (force) makeKey(key);
     const originalKey = force ? NodeFS.readFileSync(key) : undefined;
@@ -335,29 +376,67 @@ fi
 sql=$(cat)
 case "$sql" in
   *server_version_num*) printf '18\\n'; exit 0 ;;
+  *"FROM public.ws_team_host_team;"*) printf '%s\\n' "$FIXTURE_LEGACY_TEAM"; exit 0 ;;
+  *"FROM public.ws_connect_teams WHERE legacy_default;"*) printf '%s\\n' "$FIXTURE_DEFAULT_TEAM"; exit 0 ;;
 esac
-if [ -f "$FIXTURE_RESTORED" ]; then
-  printf '["%s"]\\n["drizzle","__drizzle_migrations","2"]\\n' "$FIXTURE_MIGRATION"
+if [ -f "$FIXTURE_MIGRATED" ]; then
+  printf '%s\\n' "$FIXTURE_AFTER"
+elif [ -f "$FIXTURE_RESTORED" ]; then
+  printf '%s\\n' "$FIXTURE_BEFORE"
 else
   printf 'f|f\\n'
 fi
 `,
       { mode: 0o700 },
     );
+    const teamId = "00000000-0000-4000-a000-000000000010";
+    const before =
+      mismatch === "before" ? [["drizzle", "__drizzle_migrations", "2"], sourceRow] : rowCounts;
+    const afterHashes = legacy
+      ? [migration, migrationHash("20261122202431_ws_connect_teams")]
+      : [migration];
+    const afterRow = legacy
+      ? ["public", "ws_connect_teams", "1"]
+      : ["public", "ws_connect_audit_events", mismatch === "audit-count" ? "0" : "1"];
     const result = command(
       process.execPath,
-      [backupHelper, "restore", directory, NodePath.join(directory, "staged.pem"), String(force)],
+      [helper, "restore", directory, NodePath.join(directory, "staged.pem"), String(force)],
       {
         ...fixtureEnv,
         PATH: `${directory}${NodePath.delimiter}${fixtureEnv.PATH}`,
         FIXTURE_MIGRATION: migration,
         FIXTURE_RESTORED: NodePath.join(directory, "restored"),
+        FIXTURE_MIGRATED: NodePath.join(directory, "migrated"),
+        FIXTURE_BEFORE: [[migration], ...before].map((row) => JSON.stringify(row)).join("\n"),
+        FIXTURE_AFTER: [
+          afterHashes,
+          ["drizzle", "__drizzle_migrations", String(afterHashes.length)],
+          afterRow,
+        ]
+          .map((row) => JSON.stringify(row))
+          .join("\n"),
+        FIXTURE_LEGACY_TEAM: teamId,
+        FIXTURE_DEFAULT_TEAM:
+          mismatch === "team-id" ? "00000000-0000-4000-a000-000000000011" : teamId,
         WS_CONNECT_DATABASE_URL: "postgresql://relay_fixture@127.0.0.1/fixture",
         WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: key,
       },
     );
+    if (mismatch === undefined) {
+      expect(result.status, result.stderr).toBe(0);
+      expect(
+        NodeFS.readFileSync(key).equals(
+          NodeFS.readFileSync(NodePath.join(directory, "signing-key.pem")),
+        ),
+      ).toBe(true);
+      return;
+    }
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain("Restored table row counts differ");
+    expect(result.stderr).toContain(
+      mismatch === "team-id"
+        ? "The Teams migration did not preserve the legacy team."
+        : "Restored table row counts differ",
+    );
     if (originalKey) expect(NodeFS.readFileSync(key).equals(originalKey)).toBe(true);
     else expect(NodeFS.existsSync(key)).toBe(false);
     expect(result.stderr).toContain("The target signing key was left untouched.");
@@ -502,7 +581,13 @@ const invalidFixture =
     Number(fixturePort) < 1 ||
     Number(fixturePort) > 65535 ||
     !fixturePassword);
-const postgresCases = (["recipient", "passphrase"] as const).map((mode) => {
+const postgresCases = (
+  [
+    { mode: "recipient", schema: "current" },
+    { mode: "passphrase", schema: "current" },
+    { mode: "recipient", schema: "pre-Teams" },
+  ] as const
+).map(({ mode, schema }) => {
   const required = ["age", "psql", "pg_dump", "pg_restore"];
   if (fixturePort === undefined) required.push("postgres", "initdb");
   required.push(mode === "recipient" ? "age-keygen" : "expect");
@@ -512,15 +597,13 @@ const postgresCases = (["recipient", "passphrase"] as const).map((mode) => {
     : missing.length > 0
       ? `Disposable WS Connect backup integration requires ${missing.join(", ")}.`
       : undefined;
-  return { mode, reason };
+  return { mode, schema, reason };
 });
 const unavailable = postgresCases.filter(({ reason }) => reason !== undefined);
-const available = postgresCases
-  .filter(({ reason }) => reason === undefined)
-  .map(({ mode }) => mode);
+const available = postgresCases.filter(({ reason }) => reason === undefined);
 if (unavailable.length > 0) {
   it.for(unavailable)(
-    "backs up, verifies and restores a disposable relay database using $mode encryption",
+    "backs up, verifies and restores a disposable $schema relay database using $mode encryption",
     ({ reason }, context) => {
       if (
         invalidFixture ||
@@ -537,8 +620,8 @@ if (unavailable.length > 0) {
 
 if (available.length > 0) {
   it.live.each(available)(
-    "backs up, verifies and restores a disposable relay database using %s encryption",
-    (mode) =>
+    "backs up, verifies and restores a disposable $schema relay database using $mode encryption",
+    ({ mode, schema }) =>
       Effect.gen(function* () {
         const directory = yield* Effect.acquireRelease(
           Effect.sync(() => NodeFS.mkdtempSync(NodePath.join("/tmp", "ws-connect-backup-"))),
@@ -617,15 +700,48 @@ if (available.length > 0) {
           WS_CONNECT_DATABASE_URL: databaseUrl(restoredDatabase),
           WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: targetKey,
         };
-        output(
-          command(
-            process.execPath,
-            [relayCli, "bootstrap-admin", "test-admin", "--password-stdin"],
-            sourceEnv,
-            NodeCrypto.randomBytes(24).toString("hex") + "\n",
-          ),
-          "bootstrap fixture admin",
-        );
+        if (schema === "pre-Teams") {
+          yield* migrateBeforeTeams.pipe(
+            Effect.provide(
+              Layer.merge(
+                Database.layer(Redacted.make(sourceEnv.WS_CONNECT_DATABASE_URL)),
+                NodeServices.layer,
+              ),
+            ),
+          );
+          sql(
+            sourceDatabase,
+            `
+            INSERT INTO ws_connect_users (user_id, username, role, password_hash)
+            VALUES (gen_random_uuid(), 'test-admin', 'admin', 'fixture-hash');
+            INSERT INTO ws_team_host_enrollments
+              (enrollment_id, environment_id, revision, current, status, initiating_account_id,
+                challenge_id, challenge_issued_at, challenge_expires_at, relay_issuer,
+                relay_key_thumbprint, enrollment, acceptance_digest)
+            SELECT 'fixture-host', 'fixture-environment', 1, true, 'active', user_id::text,
+              'fixture-challenge', 1, 301, 'https://relay.example.test', 'fixture-thumbprint',
+              '{}'::jsonb, 'fixture-digest' FROM ws_connect_users;
+            INSERT INTO ws_team_host_grants
+              (enrollment_id, account_id, grant_id, version, enabled, profile)
+            SELECT 'fixture-host', user_id::text, 'fixture-grant', 1, true, 'viewer'
+            FROM ws_connect_users;
+            `,
+          );
+        } else {
+          output(
+            command(
+              process.execPath,
+              [relayCli, "bootstrap-admin", "test-admin", "--password-stdin"],
+              sourceEnv,
+              NodeCrypto.randomBytes(24).toString("hex") + "\n",
+            ),
+            "bootstrap fixture admin",
+          );
+        }
+        const legacyTeamId =
+          schema === "pre-Teams"
+            ? sql(sourceDatabase, "SELECT team_id FROM ws_team_host_team")
+            : undefined;
         sql(
           sourceDatabase,
           `
@@ -674,7 +790,7 @@ if (available.length > 0) {
         const restore = (env = targetEnv, ...options: string[]) =>
           command(backupScript, ["restore", archive, ...decryption, ...options], env);
 
-        if (mode === "recipient") {
+        if (mode === "recipient" && schema === "current") {
           const decrypted = NodeChildProcess.spawnSync(
             "age",
             ["--decrypt", "--identity", decryption[1]!, "--", archive],
@@ -690,6 +806,14 @@ if (available.length > 0) {
           expect(archiveManifest).toMatchObject({
             formatVersion: 1,
             postgres: { serverMajor, pgDumpMajor: serverMajor },
+            rowCounts: expect.arrayContaining([
+              ["public", "ws_connect_teams", "1"],
+              ["public", "ws_connect_team_members", "1"],
+              ["public", "ws_connect_audit_events", "1"],
+              ["public", "ws_connect_invitations", "0"],
+              ["public", "ws_team_host_enrollment_teams", "0"],
+              ["public", "ws_team_host_link_challenges", "0"],
+            ]),
           });
 
           const nonempty = restore({
@@ -750,6 +874,29 @@ if (available.length > 0) {
         expect(sql(restoredDatabase, "SELECT count(*) FROM ws_connect_sessions")).toBe(
           mode === "passphrase" ? "0" : "1",
         );
+        expect(sql(restoredDatabase, "SELECT action FROM ws_connect_audit_events")).toBe(
+          schema === "current" ? "account.bootstrap" : "",
+        );
+        if (legacyTeamId !== undefined) {
+          expect(
+            sql(restoredDatabase, "SELECT id FROM ws_connect_teams WHERE legacy_default"),
+          ).toBe(legacyTeamId);
+          expect(
+            sql(restoredDatabase, "SELECT to_regclass('public.ws_team_host_team') IS NULL"),
+          ).toBe("t");
+          expect(sql(restoredDatabase, "SELECT team_id FROM ws_connect_team_members")).toBe(
+            legacyTeamId,
+          );
+          expect(sql(restoredDatabase, "SELECT anchor_team_id FROM ws_team_host_enrollments")).toBe(
+            legacyTeamId,
+          );
+          expect(sql(restoredDatabase, "SELECT team_id FROM ws_team_host_enrollment_teams")).toBe(
+            legacyTeamId,
+          );
+          expect(sql(restoredDatabase, "SELECT team_id FROM ws_team_host_grants")).toBe(
+            legacyTeamId,
+          );
+        }
         expect(NodeFS.readFileSync(targetKey).equals(NodeFS.readFileSync(sourceKey))).toBe(true);
       }),
   );

@@ -7,8 +7,9 @@ credentials separately, where a maintainer can retrieve them if that host is los
 ## WS Connect relay
 
 The archive contains the entire dedicated PostgreSQL database, including accounts,
-password hashes, sessions, Library registry data, Team Host enrollments and grants,
-and the migration ledger. It also contains the Ed25519 Team Host signing key,
+password hashes, sessions, teams, memberships, invitations, Library registry data,
+Team Host enrollments, grants, approval challenges, audit events, and the migration
+ledger. It also contains the Ed25519 Team Host signing key,
 the configured issuer, listener, and trusted proxy settings, and a manifest
 with table counts and checksums. Provision database
 roles and credentials, TLS and proxy configuration, DNS, and filesystem paths
@@ -95,9 +96,11 @@ unavailable, use the backup host's version records to choose the PostgreSQL majo
    ```
 
    Add `--force` to replace an existing regular signing-key file. The database
-   must still be empty. Restore imports the dump in one transaction, checks
-   table counts, applies known pending migrations, checks counts again,
-   optionally purges sessions, and installs the archived key last.
+   must still be empty. Restore imports the dump in one transaction and checks its
+   table counts against the archive manifest. It applies known pending migrations
+   and verifies the resulting counts before any session purge and key installation.
+   When a restore applies the Teams migration to a single-team archive, it checks
+   that the original team ID is now the default team ID.
 
 4. Apply the settings printed on success. Preserve the archived issuer and
    configure the listener and trusted proxy for the destination host. Check
