@@ -1,8 +1,9 @@
 import {
   formatTeamHostTeamLabel,
+  teamHostPhaseText,
   type TeamHostDirectoryView,
 } from "@t3tools/client-runtime/relay/team-host-settings";
-import { useGT } from "gt-react";
+import { useGT, useMessages } from "gt-react";
 
 import { Button } from "../ui/button";
 
@@ -89,21 +90,7 @@ function TeamHostRow({
 }) {
   const gt = useGT();
   const { phase, activeProfile, assignedProfile, key } = row;
-  const states = {
-    available: gt("Disconnected"),
-    connecting: gt("Connecting…"),
-    connected: gt("Connected"),
-    offline: gt("This device is offline."),
-    retrying: gt("Cannot reach the host. Check your LAN or NetBird connection."),
-    denied: gt("Team access was denied. Refresh your grants or contact an administrator."),
-    "proof-invalid": gt(
-      "Device proof was rejected. Refresh team servers and reconnect to try again.",
-    ),
-    "relay-internal": gt(
-      "The relay reported an internal error. Refresh team servers and try again.",
-    ),
-    unavailable: gt("The host could not be verified or reached. Check the approved HTTPS route."),
-  };
+  const m = useMessages();
   const profile = activeProfile ?? assignedProfile;
   const label = profile === "viewer" ? gt("Viewer · Read only") : gt("Trusted Operator");
   const canAttempt = phase !== "connected" && phase !== "connecting" && phase !== "offline";
@@ -115,7 +102,8 @@ function TeamHostRow({
           {row.origin ?? row.origins.join(" · ")}
         </p>
         <p role="status" className="text-xs text-muted-foreground">
-          {activeProfile ? label : gt("Assigned {profile}", { profile: label })} · {states[phase]}
+          {activeProfile ? label : gt("Assigned {profile}", { profile: label })} ·{" "}
+          {teamHostPhaseText(phase, m)}
         </p>
       </div>
       <div className="flex flex-wrap gap-2">

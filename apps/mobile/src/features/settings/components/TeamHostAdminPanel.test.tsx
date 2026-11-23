@@ -8,6 +8,7 @@ import {
   TEAM_HOST_PERMISSIONS,
   teamHostLinkVisibilityNotice,
 } from "@t3tools/contracts/teamHostAccess";
+import * as nativeTranslations from "gt-react-native";
 import type { ReactNode } from "react";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -297,6 +298,7 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
           teamId: teamB,
           teamName: "Beta",
           approvalId: "approval-b-1",
+          phase: "proof-invalid",
         },
       ],
       refresh: () => {},
@@ -305,9 +307,30 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
       open: () => {},
     };
 
+    const resolved: string[] = [];
+    const record = <Value,>(value: Value): Value => {
+      if (typeof value === "string") resolved.push(value);
+      return value;
+    };
+    using _gt = vi
+      .spyOn(nativeTranslations, "useGT")
+      .mockReturnValue((message, options) =>
+        record(nativeTranslations.gtFallback(message, options)),
+      );
+    using _messages = vi
+      .spyOn(nativeTranslations, "useMessages")
+      .mockReturnValue((message, options) =>
+        record(nativeTranslations.mFallback(message, options)),
+      );
     act(() => root.render(<TeamHostRows view={multiView} />));
     expect(container.textContent).toContain("\u2068Alpha\u2069 (11111111)");
     expect(container.textContent).toContain("\u2068Beta\u2069 (22222222)");
+    const proofInvalid =
+      "Device proof was rejected. Refresh team servers and reconnect to try again.";
+    const relayInternal =
+      "The relay reported an internal error. Refresh team servers and try again.";
+    const statuses = new Set(["Disconnected", proofInvalid, relayInternal]);
+    expect(resolved.filter((value) => statuses.has(value))).toEqual(["Disconnected", proofInvalid]);
 
     const singleView: TeamHostDirectoryView = {
       ...multiView,

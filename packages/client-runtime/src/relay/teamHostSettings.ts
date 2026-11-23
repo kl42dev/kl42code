@@ -38,7 +38,7 @@ import {
 } from "./teamHostWorkspace.ts";
 
 export type { TeamHostWorkspaceView } from "./teamHostWorkspace.ts";
-export { formatTeamHostTeamLabel } from "./teamHostLabels.ts";
+export { formatTeamHostTeamLabel, teamHostPhaseText } from "./teamHostLabels.ts";
 
 type AccountSession = Extract<ManagedRelaySession, { readonly kind: "ws-connect" }>;
 interface TeamHostDirectoryRow {
