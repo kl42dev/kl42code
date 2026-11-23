@@ -55,7 +55,7 @@ import {
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import type { ProviderSnapshotSource } from "./builtInProviderCatalog.ts";
 import * as PiDurableHostLifecycle from "./PiDurableHostLifecycle.ts";
-import { emptyManagedHost, PI_DURABLE_DRIVER } from "@t3tools/provider-pi-durable/server";
+import { PI_DURABLE_DRIVER } from "@t3tools/provider-pi-durable/server";
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
 
 export type ProviderMaintenanceActionKind = "update";
@@ -1455,9 +1455,7 @@ export const layer = Layer.effect(
         if (provider.driver !== PI_DURABLE_DRIVER) return provider;
         const host = hosts.get(provider.instanceId);
         if (host === undefined || (host.phase === "stopped" && provider.managedHost !== undefined))
-          return provider.managedHost === undefined
-            ? { ...provider, managedHost: emptyManagedHost("invalid-configuration") }
-            : provider;
+          return provider;
         const admissionClosed = host.phase === "recovery-required" || host.phase === "stopping";
         return {
           ...provider,

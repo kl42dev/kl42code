@@ -1,5 +1,6 @@
 import {
   providerInstanceConfigEnabledFlag,
+  type ManagedProviderHostReason,
   ProviderInstanceId,
   type ProviderInstanceConfig,
   type ProviderInstanceConfigMap,
@@ -30,6 +31,7 @@ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretReso
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
+import { emptyManagedHost, isPiDurableDriver } from "@t3tools/provider-pi-durable/server";
 
 export class ProviderInstanceRegistry extends Context.Service<
   ProviderInstanceRegistry,
@@ -229,30 +231,31 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     deferSecrets,
     carriedSecrets,
   } = input;
+  const unavailableSnapshot = (reason: string, hostReason?: ManagedProviderHostReason) =>
+    buildUnavailableProviderSnapshot({
+      driverKind: entry.driver,
+      instanceId,
+      displayName: entry.displayName,
+      accentColor: entry.accentColor,
+      reason,
+      ...(isPiDurableDriver(entry.driver)
+        ? { managedHost: { ...emptyManagedHost(hostReason), phase: "unavailable" } }
+        : {}),
+    });
   const blocked = input.blockedReason(entry.driver);
   if (blocked !== undefined) {
     return {
       kind: "unavailable" as const,
-      snapshot: yield* buildUnavailableProviderSnapshot({
-        driverKind: entry.driver,
-        instanceId,
-        displayName: entry.displayName,
-        accentColor: entry.accentColor,
-        reason: blocked,
-      }),
+      snapshot: yield* unavailableSnapshot(blocked, "policy-denied"),
     };
   }
   const driver = driversById.get(entry.driver);
   if (!driver) {
     return {
       kind: "unavailable" as const,
-      snapshot: yield* buildUnavailableProviderSnapshot({
-        driverKind: entry.driver,
-        instanceId,
-        displayName: entry.displayName,
-        accentColor: entry.accentColor,
-        reason: `Driver '${entry.driver}' is not registered in this build.`,
-      }),
+      snapshot: yield* unavailableSnapshot(
+        `Driver '${entry.driver}' is not registered in this build.`,
+      ),
     };
   }
 
@@ -268,13 +271,10 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     });
     return {
       kind: "unavailable" as const,
-      snapshot: yield* buildUnavailableProviderSnapshot({
-        driverKind: entry.driver,
-        instanceId,
-        displayName: entry.displayName,
-        accentColor: entry.accentColor,
-        reason: `Invalid config for instance '${rawInstanceId}': ${detail}`,
-      }),
+      snapshot: yield* unavailableSnapshot(
+        `Invalid config for instance '${rawInstanceId}': ${detail}`,
+        "invalid-configuration",
+      ),
     };
   }
 
@@ -283,13 +283,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   if (deferSecrets && enabled && secretReferencesOf(driversById, entry).length > 0) {
     return {
       kind: "unavailable" as const,
-      snapshot: yield* buildUnavailableProviderSnapshot({
-        driverKind: entry.driver,
-        instanceId,
-        displayName: entry.displayName,
-        accentColor: entry.accentColor,
-        reason: "Reading secrets…",
-      }),
+      snapshot: yield* unavailableSnapshot("Reading secrets…"),
     };
   }
   const { secrets, unreadable } = carriedSecrets
@@ -306,13 +300,10 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     return {
       kind: "unavailable" as const,
       secretsUnreadable: true as const,
-      snapshot: yield* buildUnavailableProviderSnapshot({
-        driverKind: entry.driver,
-        instanceId,
-        displayName: entry.displayName,
-        accentColor: entry.accentColor,
-        reason: `Could not read ${unreadable.join(", ")} from its secret provider. Unlock it, then refresh.`,
-      }),
+      snapshot: yield* unavailableSnapshot(
+        `Could not read ${unreadable.join(", ")} from its secret provider. Unlock it, then refresh.`,
+        "credential-unavailable",
+      ),
     };
   }
 
@@ -340,13 +331,9 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     yield* Scope.close(childScope, Exit.void).pipe(Effect.ignore);
     return {
       kind: "unavailable" as const,
-      snapshot: yield* buildUnavailableProviderSnapshot({
-        driverKind: entry.driver,
-        instanceId,
-        displayName: entry.displayName,
-        accentColor: entry.accentColor,
-        reason: `Driver '${entry.driver}' failed to create instance: ${createResult.failure.detail}`,
-      }),
+      snapshot: yield* unavailableSnapshot(
+        `Driver '${entry.driver}' failed to create instance: ${createResult.failure.detail}`,
+      ),
     };
   }
 

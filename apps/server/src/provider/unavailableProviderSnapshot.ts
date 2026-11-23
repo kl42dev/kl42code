@@ -1,4 +1,5 @@
 import {
+  type ManagedProviderHost,
   ProviderDriverKind,
   type ProviderInstanceId,
   type ServerProvider,
@@ -14,6 +15,7 @@ export interface UnavailableProviderSnapshotInput {
   readonly displayName?: string | undefined;
   readonly accentColor?: string | undefined;
   readonly reason: string;
+  readonly managedHost?: ManagedProviderHost;
   readonly checkedAt?: string;
 }
 
@@ -51,5 +53,6 @@ export const buildUnavailableProviderSnapshot = Effect.fn(
         : input.driverKind,
     availability: "unavailable",
     unavailableReason: input.reason,
+    ...(input.managedHost === undefined ? {} : { managedHost: input.managedHost }),
   };
 });
