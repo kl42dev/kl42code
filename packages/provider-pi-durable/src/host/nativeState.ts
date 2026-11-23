@@ -228,8 +228,10 @@ export async function makeNativeFeed(
   }
 
   async function invalidate(through: number) {
+    const receipts = await restoreReceipts(session);
+    if (closed || failed) return;
     recent.clear();
-    setRecent(await restoreReceipts(session), through);
+    setRecent(receipts, through);
     ring.length = 0;
     ringBytes = 0;
     head = floor = { cursor: allocate(), committedEntry: through };
@@ -311,8 +313,9 @@ export async function makeNativeFeed(
   }
 
   function wake() {
+    if (closed || failed) return;
     dirty = true;
-    if (!mounted || closed || failed || running !== undefined) return;
+    if (!mounted || running !== undefined) return;
     running = Promise.resolve()
       .then(drain)
       .catch(fail)
@@ -375,12 +378,16 @@ export async function makeNativeFeed(
   });
 
   async function close() {
-    await running;
     closed = true;
+    dirty = false;
     commits.detach();
     unwatchGraph();
     pulse();
-    await watch.stop();
+    try {
+      await watch.stop();
+    } finally {
+      await running;
+    }
   }
 
   try {

@@ -1,6 +1,7 @@
 import { CompactionTask } from "@earendil-works/pi-durable";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import { vi } from "vite-plus/test";
 import { V1_OFFER } from "../protocol/management.ts";
 import { hostSupported, resolveHostPaths } from "../paths.ts";
 import { connectHost, type HostClient } from "../server/hostClient.ts";
@@ -13,6 +14,7 @@ import {
 } from "../testkit/nativeFixture.ts";
 import { pageHistory } from "./history.ts";
 import { serveHost } from "./main.ts";
+import { makeNativeFeed } from "./nativeState.ts";
 import { acquireHostOwnership } from "./ownership.ts";
 import { makeNativeSessions } from "./sessions.ts";
 
@@ -42,6 +44,64 @@ function capture(client: HostClient) {
     stop,
   };
 }
+
+live("closes a feed only after its active drain finishes without starting another read", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const owner = acquireHostOwnership(home.input, V1_OFFER);
+    const sessions = makeNativeSessions(owner, await offlineRuntime([]));
+    try {
+      const { binding } = await sessions.create(fixtureStorageId);
+      await sessions.withSession(binding, async (session) => {
+        const { conversation, context } = session;
+        const entered = Promise.withResolvers<void>();
+        const proceed = Promise.withResolvers<void>();
+        const events: string[] = [];
+        let sequence = 0;
+        const readEntries = conversation.entries.bind(conversation);
+        using _entries = vi.spyOn(conversation, "entries").mockImplementation(async (...args) => {
+          entered.resolve();
+          await proceed.promise;
+          const entries = await readEntries(...args);
+          events.push("read finished");
+          return entries;
+        });
+        const feed = await makeNativeFeed(
+          session,
+          { value: () => ({ tasks: {} }), subscribe: () => () => {} },
+          () => ({ epoch: owner.record.epoch, sequence: ++sequence }),
+        );
+        const append = (text: string) =>
+          conversation.commit(
+            (tx) =>
+              tx.appendEntry(conversation.id, {
+                kind: "pi.user",
+                model: [{ role: "user", content: text, timestamp: 0 }],
+              }),
+            context,
+          );
+        let closed: Promise<void> | undefined;
+        try {
+          await append("First fixture entry.");
+          await entered.promise;
+          closed = feed.close().then(() => {
+            events.push("feed closed");
+          });
+          await append("Second fixture entry.");
+          proceed.resolve();
+          await closed;
+          expect(events).toEqual(["read finished", "feed closed"]);
+        } finally {
+          proceed.resolve();
+          await (closed ?? feed.close());
+        }
+      });
+    } finally {
+      await sessions.interruptAndClose();
+      owner.release();
+    }
+  }),
+);
 
 live(
   "replays a live turn after detach and reports its receipt after committed answer entries",
