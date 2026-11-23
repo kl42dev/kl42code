@@ -439,6 +439,9 @@ function createUpstreamMessagesDecoder(
             if (open.kind !== "tool_use" || typeof delta.partial_json !== "string") {
               return fail({ code: "invalid-upstream-response" });
             }
+            if (delta.partial_json.length === 0) {
+              return { events: [], done: false };
+            }
             open.argumentsBytes += Buffer.byteLength(delta.partial_json, "utf8");
             if (open.argumentsBytes > maxToolArgumentsBytes) {
               return fail({ code: "invalid-upstream-response" });

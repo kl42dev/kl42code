@@ -1572,6 +1572,11 @@ describe("upstreamMessages", () => {
               index: 0,
               delta: { type: "input_json_delta", partial_json: "" },
             },
+            {
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "input_json_delta", partial_json: "" },
+            },
             { type: "content_block_stop", index: 0 },
             { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: {} },
             { type: "message_stop" },
@@ -1615,21 +1620,12 @@ describe("upstreamMessages", () => {
           ),
         ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
 
-        expect(events.at(-1), scenario.name).toEqual({
-          type: "completed",
-          stopReason: "tool-calls",
-        });
-        expect(
-          events.filter((e) => e.type === "block-end" && e.index === 0),
-          scenario.name,
-        ).toHaveLength(1);
-        expect(
-          events
-            .filter((e) => e.type === "tool-arguments-delta" && e.index === 0)
-            .map((e) => (e.type === "tool-arguments-delta" ? e.partialJson : ""))
-            .join(""),
-          scenario.name,
-        ).toBe("{}");
+        expect(events, scenario.name).toEqual([
+          { type: "tool-call-start", index: 0, callId: "call_1", name: "fixture_echo" },
+          { type: "tool-arguments-delta", index: 0, partialJson: "{}" },
+          { type: "block-end", index: 0 },
+          { type: "completed", stopReason: "tool-calls" },
+        ]);
       }
     }),
   );
