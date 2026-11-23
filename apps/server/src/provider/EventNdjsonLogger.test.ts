@@ -413,6 +413,10 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
         const claudeCanary = "iVBORw0KGgoCLAUDECANARY5678==";
         const jsonCanary = "iVBORw0KGgoJSONCANARY9012==";
         const canonicalCanary = "iVBORw0KGgoCANONCANARY3456==";
+        const generatedCanary = "iVBORw0KGgoGENERATEDCANARY00==";
+        const responseGeneratedCanary = "iVBORw0KGgoRESPGENCANARY11==";
+        const museCanary = "iVBORw0KGgoMUSECANARY223344==";
+        const cursorGeneratedCanary = "iVBORw0KGgoCURSORCANARY5566==";
         const opaqueCanary = "OPAQUEMEDIACANARY7890";
         const malformedJsonCanary = "MALFORMEDJSONCANARY1122";
         const deepCanary = "iVBORw0KGgoOVERDEPTHCANARY3344==";
@@ -427,6 +431,37 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
               type: "image",
               source: { type: "base64", media_type: "image/jpeg", data: claudeCanary },
             },
+            generatedItem: {
+              type: "imageGeneration",
+              id: "gen-1",
+              status: "completed",
+              result: generatedCanary,
+              revisedPrompt: "A synthetic logo",
+              savedPath: "/tmp/gen-1.png",
+            },
+            responseGeneratedItem: {
+              type: "image_generation_call",
+              id: "resp-gen-1",
+              status: "completed",
+              result: responseGeneratedCanary,
+              revised_prompt: "A synthetic response logo",
+            },
+            museImage: {
+              type: "image",
+              mediaType: "image/png",
+              base64Data: museCanary,
+            },
+            cursorGenerateImage: {
+              type: "generateImage",
+              args: { description: "draw icon", filePath: "/tmp/cursor-gen.png" },
+              result: {
+                status: "success",
+                value: {
+                  filePath: "/tmp/cursor-gen.png",
+                  imageData: cursorGeneratedCanary,
+                },
+              },
+            },
             embeddedJson: JSON.stringify({
               status: "ok",
               block: { type: "image", mimeType: "image/webp", data: jsonCanary },
@@ -440,6 +475,10 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
         assert.notInclude(boundedJson, directCanary);
         assert.notInclude(boundedJson, claudeCanary);
         assert.notInclude(boundedJson, jsonCanary);
+        assert.notInclude(boundedJson, generatedCanary);
+        assert.notInclude(boundedJson, responseGeneratedCanary);
+        assert.notInclude(boundedJson, museCanary);
+        assert.notInclude(boundedJson, cursorGeneratedCanary);
         assert.nestedPropertyVal(bounded, "params.text", "inspect screenshot");
         assert.nestedPropertyVal(bounded, "params.direct.omittedMedia", true);
         assert.nestedPropertyVal(bounded, "params.direct.mimeType", "image/png");
@@ -448,6 +487,29 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
         );
         assert.nestedPropertyVal(bounded, "params.claude.source.omittedMedia", true);
         assert.nestedPropertyVal(bounded, "params.claude.source.mimeType", "image/jpeg");
+        assert.nestedPropertyVal(bounded, "params.generatedItem.id", "gen-1");
+        assert.nestedPropertyVal(bounded, "params.generatedItem.status", "completed");
+        assert.nestedPropertyVal(bounded, "params.generatedItem.savedPath", "/tmp/gen-1.png");
+        assert.nestedPropertyVal(bounded, "params.generatedItem.omittedMedia", true);
+        assert.isNumber(
+          (bounded as { params: { generatedItem: { approxBytes?: unknown } } }).params.generatedItem
+            .approxBytes,
+        );
+        assert.nestedPropertyVal(bounded, "params.responseGeneratedItem.id", "resp-gen-1");
+        assert.nestedPropertyVal(bounded, "params.responseGeneratedItem.status", "completed");
+        assert.nestedPropertyVal(bounded, "params.responseGeneratedItem.omittedMedia", true);
+        assert.nestedPropertyVal(bounded, "params.museImage.omittedMedia", true);
+        assert.nestedPropertyVal(bounded, "params.museImage.mimeType", "image/png");
+        assert.nestedPropertyVal(
+          bounded,
+          "params.cursorGenerateImage.result.value.filePath",
+          "/tmp/cursor-gen.png",
+        );
+        assert.nestedPropertyVal(
+          bounded,
+          "params.cursorGenerateImage.result.value.omittedMedia",
+          true,
+        );
         assert.nestedPropertyVal(bounded, "params.rawBytes.omittedMedia", true);
         assert.nestedPropertyVal(bounded, "params.rawBytes.approxBytes", rawBytes.byteLength);
         assert.deepEqual(boundProviderEventForLogging(bounded), bounded);

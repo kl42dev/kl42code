@@ -820,6 +820,7 @@ describe("CodexAdapterV2 native protocol logging", () => {
 
       const imageUrlCanary = "iVBORw0KGgoCODEXURLCANARY==";
       const nestedImageCanary = "iVBORw0KGgoCODEXNESTEDCANARY==";
+      const generatedImageCanary = "iVBORw0KGgoCODEXGENERATEDCANARY==";
       yield* protocolLogger({
         direction: "incoming",
         stage: "decoded",
@@ -840,13 +841,33 @@ describe("CodexAdapterV2 native protocol logging", () => {
       });
       yield* protocolLogger({
         direction: "incoming",
+        stage: "decoded",
+        payload: {
+          method: "item/completed",
+          params: {
+            threadId: "native-1",
+            turnId: "turn-1",
+            item: {
+              type: "imageGeneration",
+              id: "img-gen-1",
+              status: "completed",
+              result: generatedImageCanary,
+              revisedPrompt: "A synthetic generated image",
+              savedPath: "/tmp/img-gen-1.png",
+            },
+          },
+        },
+      });
+      yield* protocolLogger({
+        direction: "incoming",
         stage: "raw",
         payload:
           '{"method":"thread/event","params":{"http_headers":{"Authorization":"Bearer secret-codex-token"}}}\n',
       });
 
-      assert.equal(writes.length, 1);
+      assert.equal(writes.length, 2);
       assert.equal(writes[0]?.threadId, threadId);
+      assert.equal(writes[1]?.threadId, threadId);
       const serializedWrite = JSON.stringify(writes[0]?.event);
       assert.notInclude(serializedWrite, "secret-codex-token");
       assert.notInclude(serializedWrite, "secret-nested-token");
@@ -875,6 +896,18 @@ describe("CodexAdapterV2 native protocol logging", () => {
       assert.propertyVal(nestedParsed, "Authorization", "[REDACTED]");
       assert.nestedPropertyVal(nestedParsed, "image.omittedMedia", true);
       assert.nestedPropertyVal(nestedParsed, "image.mimeType", "image/png");
+
+      const serializedGeneratedWrite = JSON.stringify(writes[1]?.event);
+      assert.notInclude(serializedGeneratedWrite, generatedImageCanary);
+      assert.nestedPropertyVal(writes[1]?.event, "event.payload.method", "item/completed");
+      assert.nestedPropertyVal(writes[1]?.event, "event.payload.params.item.id", "img-gen-1");
+      assert.nestedPropertyVal(writes[1]?.event, "event.payload.params.item.status", "completed");
+      assert.nestedPropertyVal(
+        writes[1]?.event,
+        "event.payload.params.item.savedPath",
+        "/tmp/img-gen-1.png",
+      );
+      assert.nestedPropertyVal(writes[1]?.event, "event.payload.params.item.omittedMedia", true);
     }),
   );
 });
