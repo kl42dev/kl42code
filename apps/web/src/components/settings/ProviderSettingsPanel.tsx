@@ -20,18 +20,26 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   defaultInstanceIdForDriver,
+  isModelGatewayInstanceId,
+  MODEL_GATEWAY_DRIVER,
   type EnvironmentId,
   type AcpRegistryUrlAuthAction,
   PROVIDER_DISPLAY_NAMES,
   ProviderDriverKind,
   type ProjectId,
   type ProviderInstanceConfig,
-  type ProviderInstanceId,
+  ProviderInstanceId,
   type ServerProvider,
   resolveEnvironmentMachineKind,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
 } from "@t3tools/contracts";
+import {
+  gatewayPresetRows,
+  gatewayPresetStatusMessage,
+  modelGatewaySettingsAccess,
+  type GatewayPresetRow,
+} from "@t3tools/client-runtime/model-gateway-settings";
 import { DEFAULT_UNIFIED_SETTINGS, type UnifiedSettings } from "@t3tools/contracts/settings";
 import {
   getBackgroundActivityPresetSettings,
@@ -100,7 +108,9 @@ import { AddProviderInstanceDialog } from "./AddProviderInstanceDialog";
 import { useManagedPolicy } from "~/state/managedPolicy";
 import { ExpandableText } from "./ExpandableText";
 import { IntervalSecondsField } from "./IntervalSecondsField";
-import { ProviderInstanceCard } from "./ProviderInstanceCard";
+import { ProviderInstanceCard, ProviderInstanceListRow } from "./ProviderInstanceCard";
+import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
+import { ModelGatewayPresetDetails, ModelGatewayPresetSection } from "./ModelGatewayPresetSection";
 import { useSecretSources } from "./SecretSourceInput";
 import { TextGeneratorsSettings } from "./TextGeneratorsSettings";
 import { UsageProviderSettings } from "./UsageProviderSettings";
@@ -577,6 +587,7 @@ export function EnvironmentProviderSettings({
 }) {
   const searchableSetting = useSearchableSetting();
   const gt = useGT();
+  const m = useMessages();
   const settings = useEnvironmentSettings(environmentId);
   const managedPolicy = useManagedPolicy(environmentId);
   // A policy that allows no provider leaves nothing to add.
@@ -589,6 +600,22 @@ export function EnvironmentProviderSettings({
   const toggleModelFavorite = useToggleEnvironmentModelFavorite(environmentId);
   const persistProviderInstance = usePersistEnvironmentProviderInstanceMutation(environmentId);
   const serverProviders = useAtomValue(providersIgnoringCheckedAtAtom(environmentId));
+  const supportsGatewayPresets = useAtomValue(
+    serverEnvironment.configValueAtom(environmentId),
+    (config) => config?.environment.capabilities.modelGatewayPresets === true,
+  );
+  const canConfigureGateway = useAtomValue(
+    serverEnvironment.configureModelGateway.permissionAtom(environmentId),
+  );
+  const gatewayTarget = {
+    environmentId,
+    environmentLabel,
+    access: modelGatewaySettingsAccess(
+      { modelGatewayPresets: supportsGatewayPresets },
+      canConfigureGateway && !readOnly,
+    ),
+  };
+  const gatewayPresets = gatewayPresetRows(settings.providerInstances, serverProviders);
   // Hide overrides on older servers that silently ignore providerInstances patches.
   const supportsProjectProviderOverrides = useAtomValue(
     serverEnvironment.configValueAtom(environmentId),
@@ -608,7 +635,7 @@ export function EnvironmentProviderSettings({
     reportFailure: false,
   });
   const [isRefreshingProviders, setIsRefreshingProviders] = useState(false);
-  const [isAddInstanceDialogOpen, setIsAddInstanceDialogOpen] = useState(false);
+  const [addInstanceFlow, setAddInstanceFlow] = useState<"provider" | "gateway" | null>(null);
   const [selectedInstanceId, setSelectedInstanceId] = useState<ProviderInstanceId | null>(
     targetInstanceId ?? null,
   );
@@ -741,6 +768,7 @@ export function EnvironmentProviderSettings({
     readonly driver: ProviderDriverKind;
     readonly isDefault: boolean;
     readonly isDirty?: boolean;
+    readonly gatewayPreset?: GatewayPresetRow;
   }
 
   const instancesByDriver = new Map<
@@ -748,6 +776,11 @@ export function EnvironmentProviderSettings({
     Array<[ProviderInstanceId, ProviderInstanceConfig]>
   >();
   for (const [rawId, instance] of Object.entries(settings.providerInstances ?? {})) {
+    if (
+      instance.driver === MODEL_GATEWAY_DRIVER ||
+      isModelGatewayInstanceId(ProviderInstanceId.make(rawId))
+    )
+      continue;
     const driver = instance.driver;
     const list = instancesByDriver.get(driver) ?? [];
     list.push([rawId as ProviderInstanceId, instance]);
@@ -807,6 +840,15 @@ export function EnvironmentProviderSettings({
         isDefault: defaultSlotIdsBySource.has(String(id)),
       });
     }
+  }
+  for (const preset of gatewayPresets) {
+    rows.push({
+      instanceId: preset.instanceId,
+      explicitInstance: undefined,
+      driver: ProviderDriverKind.make(preset.harness),
+      isDefault: false,
+      gatewayPreset: preset,
+    });
   }
 
   const targetInstanceMissing =
@@ -980,6 +1022,34 @@ export function EnvironmentProviderSettings({
 
   const representativeProjectId = projectIds[0];
   const renderProviderInstance = (row: InstanceRow, mode: "list" | "editor") => {
+    if (row.gatewayPreset) {
+      const preset = row.gatewayPreset;
+      return mode === "editor" ? (
+        <ModelGatewayPresetDetails
+          key={preset.instanceId}
+          target={gatewayTarget}
+          preset={preset}
+          presets={gatewayPresets}
+        />
+      ) : (
+        <ProviderInstanceListRow
+          key={preset.instanceId}
+          displayName={preset.label}
+          enabled={preset.enabled}
+          selected={selectedRow?.instanceId === preset.instanceId}
+          onSelect={() => setSelectedInstanceId(preset.instanceId)}
+          icon={
+            <ProviderInstanceIcon
+              driverKind={row.driver}
+              displayName={preset.label}
+              showBadge={false}
+              className="size-5"
+            />
+          }
+          status={m(gatewayPresetStatusMessage(preset))}
+        />
+      );
+    }
     const showProjectOverride =
       representativeProjectId !== undefined && supportsProjectProviderOverrides;
     return (
@@ -1035,7 +1105,7 @@ export function EnvironmentProviderSettings({
                   <Button
                     size="icon-xs"
                     variant="ghost-muted"
-                    onClick={() => setIsAddInstanceDialogOpen(true)}
+                    onClick={() => setAddInstanceFlow("provider")}
                     aria-label={gt("Add provider")}
                   >
                     <PlusIcon />
@@ -1116,7 +1186,7 @@ export function EnvironmentProviderSettings({
                   <button
                     type="button"
                     className="flex w-full cursor-pointer items-center gap-3 px-3 py-3 text-left text-sm text-muted-foreground transition-colors outline-none hover:bg-muted/25 hover:text-foreground focus-visible:bg-muted/25 focus-visible:text-foreground sm:px-4"
-                    onClick={() => setIsAddInstanceDialogOpen(true)}
+                    onClick={() => setAddInstanceFlow("provider")}
                   >
                     <PlusIcon className="size-4 shrink-0" />
                     <T>Add provider</T>
@@ -1144,6 +1214,11 @@ export function EnvironmentProviderSettings({
           </div>
         </SettingsGroup>
       </SettingsSection>
+
+      <ModelGatewayPresetSection
+        target={gatewayTarget}
+        onAdd={() => setAddInstanceFlow("gateway")}
+      />
 
       <UsageProviderSettings
         key={environmentId}
@@ -1239,13 +1314,16 @@ export function EnvironmentProviderSettings({
         <CompactIdleThreadsRow />
       </SettingsSection>
 
-      {isAddInstanceDialogOpen && !readOnly ? (
+      {addInstanceFlow !== null && !readOnly ? (
         <AddProviderInstanceDialog
           open
           environmentId={environmentId}
           environmentLabel={environmentLabel}
-          onOpenChange={setIsAddInstanceDialogOpen}
+          onOpenChange={(open) => {
+            if (!open) setAddInstanceFlow(null);
+          }}
           onCreated={setSelectedInstanceId}
+          initialGatewayPreset={addInstanceFlow === "gateway"}
         />
       ) : null}
     </>

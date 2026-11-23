@@ -1,0 +1,522 @@
+import {
+  addGatewayPresetLabel,
+  gatewayCapabilitiesMessage,
+  gatewayClearImpactMessage,
+  gatewayClearMessage,
+  gatewayEndpointLabel,
+  gatewayHarnessNames,
+  gatewayKeyLabel,
+  gatewayKeyMissingMessage,
+  gatewayKeyProtectionMessage,
+  gatewayKeySetMessage,
+  gatewayKeyStorageMessage,
+  gatewayLimitsMessage,
+  gatewayOptionalKeyMessage,
+  gatewayPresetStatusMessage,
+  gatewayPresetsTitle,
+  gatewayReadOnlyMessage,
+  gatewayRemoveMessage,
+  gatewayReplaceThenAddMessage,
+  gatewaySetupMutation,
+  gatewaySetupShowsKey,
+  gatewayUnsupportedMessage,
+  gatewayVendorKeyConfigured,
+  gatewayVendorNames,
+  gatewayVendors,
+  takeGatewayKey,
+  type GatewayHarness,
+  type GatewayPresetRow,
+  type GatewaySetupStep,
+  type ModelGatewaySettingsAccess,
+} from "@t3tools/client-runtime/model-gateway-settings";
+import type {
+  EnvironmentId,
+  GatewayMutation,
+  GatewayPreset,
+  ProviderInstanceId,
+} from "@t3tools/contracts";
+import { useGT, useMessages } from "gt-react";
+import { useRef, useState } from "react";
+import { useConfigureModelGateway } from "../../hooks/useSettings";
+import { Button } from "../ui/button";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { ProviderEndpointCredentialInput } from "./ProviderEndpointSection";
+import { SettingsRow, SettingsSection } from "./settingsLayout";
+
+interface Target {
+  readonly environmentId: EnvironmentId;
+  readonly environmentLabel: string;
+  readonly access: ModelGatewaySettingsAccess;
+}
+
+function usePresetWrite(environmentId: EnvironmentId) {
+  const configure = useConfigureModelGateway(environmentId);
+  const running = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const run = async (input: GatewayMutation) => {
+    if (running.current) return;
+    running.current = true;
+    setBusy(true);
+    setError(undefined);
+    const result = await configure(input);
+    running.current = false;
+    setBusy(false);
+    if (result.kind === "failure") setError(result.message);
+    return result;
+  };
+  return { busy, error, setError, run };
+}
+
+function GatewayKeyNotice({ environmentLabel }: Pick<Target, "environmentLabel">) {
+  const m = useMessages();
+  return (
+    <div className="space-y-1 text-sm text-muted-foreground [overflow-wrap:anywhere]">
+      <p>{m(gatewayKeyStorageMessage, { environment: environmentLabel })}</p>
+      <p>{m(gatewayKeyProtectionMessage)}</p>
+    </div>
+  );
+}
+
+export function ModelGatewayPresetSection({
+  target,
+  onAdd,
+}: {
+  readonly target: Target;
+  readonly onAdd?: () => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  return (
+    <SettingsSection title={m(gatewayPresetsTitle)}>
+      <SettingsRow
+        title={gt("Gateway presets on {environment}", { environment: target.environmentLabel })}
+        description={
+          target.access === "unsupported"
+            ? m(gatewayUnsupportedMessage)
+            : target.access === "read-only"
+              ? m(gatewayReadOnlyMessage)
+              : gt("Use Kimi and GLM coding plans with Codex or Claude Code.")
+        }
+        control={
+          target.access === "editable" && onAdd ? (
+            <Button size="sm" variant="outline" onClick={onAdd}>
+              {m(addGatewayPresetLabel)}
+            </Button>
+          ) : undefined
+        }
+      />
+    </SettingsSection>
+  );
+}
+
+export function ModelGatewayPresetDetails({
+  target,
+  preset,
+  presets,
+}: {
+  readonly target: Target;
+  readonly preset: GatewayPresetRow;
+  readonly presets: readonly GatewayPresetRow[];
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const keyConfigured = gatewayVendorKeyConfigured(presets, preset.vendor);
+  return (
+    <>
+      <SettingsSection title={preset.label} className="[overflow-wrap:anywhere]">
+        <SettingsRow
+          title={m(gatewayEndpointLabel)}
+          description={gt("Runs on {environment}", { environment: target.environmentLabel })}
+          status={m(gatewayPresetStatusMessage(preset))}
+        />
+        <SettingsRow title={m(gatewayCapabilitiesMessage)} description={m(gatewayLimitsMessage)} />
+        <SettingsRow
+          title={m(gatewayKeyLabel)}
+          description={
+            keyConfigured === true
+              ? m(gatewayKeySetMessage)
+              : keyConfigured === false
+                ? m(gatewayKeyMissingMessage)
+                : undefined
+          }
+        />
+        {target.access === "editable" ? (
+          <GatewayPresetActions
+            key={JSON.stringify([target.environmentId, preset.instanceId])}
+            target={target}
+            preset={preset}
+            presets={presets}
+            canClear={keyConfigured !== false}
+          />
+        ) : (
+          <SettingsRow
+            title={m(
+              target.access === "unsupported" ? gatewayUnsupportedMessage : gatewayReadOnlyMessage,
+            )}
+          />
+        )}
+      </SettingsSection>
+    </>
+  );
+}
+
+function GatewayPresetActions({
+  target,
+  preset,
+  presets,
+  canClear,
+}: {
+  readonly target: Target;
+  readonly preset: GatewayPresetRow;
+  readonly presets: readonly GatewayPresetRow[];
+  readonly canClear: boolean;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  const { error, setError, busy, run } = usePresetWrite(target.environmentId);
+  const [action, setAction] = useState<"key" | "clear" | "remove" | null>(null);
+  const keyInput = useRef<HTMLInputElement>(null);
+
+  function edit(next: typeof action) {
+    setError(undefined);
+    setAction(next);
+  }
+
+  async function submit(input: GatewayMutation) {
+    const result = await run(input);
+    if (result?.kind === "success") setAction(null);
+  }
+
+  function saveKey() {
+    const field = keyInput.current;
+    if (busy || !field) return;
+    const key = takeGatewayKey(
+      field.value,
+      () => {
+        field.value = "";
+      },
+      true,
+    );
+    if ("error" in key) setError(key.error);
+    else if (key.key !== undefined)
+      void submit({
+        operation: "replaceVendorKey",
+        vendor: preset.vendor,
+        key: key.key,
+      });
+  }
+
+  return (
+    <div className="space-y-3 px-3 py-3 sm:px-4">
+      {action === null ? (
+        <div className="flex flex-wrap gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            onClick={() =>
+              void submit({
+                operation: "setPresetEnabled",
+                instanceId: preset.instanceId,
+                enabled: !preset.enabled,
+              })
+            }
+          >
+            {preset.enabled ? gt("Disable preset") : gt("Enable preset")}
+          </Button>
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => edit("key")}>
+            {preset.status?.keyConfigured ? gt("Replace key") : gt("Add key")}
+          </Button>
+          {canClear ? (
+            <Button variant="outline" size="sm" disabled={busy} onClick={() => edit("clear")}>
+              {gt("Clear key")}
+            </Button>
+          ) : null}
+          <Button variant="outline" size="sm" disabled={busy} onClick={() => edit("remove")}>
+            {gt("Remove preset")}
+          </Button>
+        </div>
+      ) : action === "key" ? (
+        <form
+          className="space-y-3"
+          onSubmit={(event) => {
+            event.preventDefault();
+            saveKey();
+          }}
+        >
+          <GatewayKeyNotice environmentLabel={target.environmentLabel} />
+          <ProviderEndpointCredentialInput
+            nativeInput
+            ref={keyInput}
+            aria-label={m(gatewayKeyLabel)}
+            placeholder={m(gatewayKeyLabel)}
+            autoFocus
+            disabled={busy}
+          />
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => edit(null)}
+            >
+              {gt("Cancel")}
+            </Button>
+            <Button type="submit" size="sm" disabled={busy}>
+              {gt("Save key")}
+            </Button>
+          </div>
+        </form>
+      ) : (
+        <div className="space-y-2 text-sm [overflow-wrap:anywhere]">
+          <p className="font-medium">
+            {action === "clear"
+              ? m(gatewayClearMessage, {
+                  vendor: gatewayVendorNames[preset.vendor],
+                  environment: target.environmentLabel,
+                })
+              : gt("Remove {preset} from {environment}?", {
+                  preset: preset.label,
+                  environment: target.environmentLabel,
+                })}
+          </p>
+          <p className="text-muted-foreground">
+            {m(action === "clear" ? gatewayClearImpactMessage : gatewayRemoveMessage)}
+          </p>
+          {action === "clear" ? (
+            <ul className="list-inside list-disc text-muted-foreground">
+              {presets
+                .filter((row) => row.vendor === preset.vendor)
+                .map((row) => (
+                  <li key={row.instanceId}>{row.label}</li>
+                ))}
+            </ul>
+          ) : null}
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => edit(null)}>
+              {gt("Cancel")}
+            </Button>
+            <Button
+              size="sm"
+              variant="destructive"
+              disabled={busy}
+              onClick={() =>
+                void submit(
+                  action === "clear"
+                    ? { operation: "clearVendorKey", vendor: preset.vendor }
+                    : { operation: "removePreset", instanceId: preset.instanceId },
+                )
+              }
+            >
+              {action === "clear" ? gt("Clear key") : gt("Remove preset")}
+            </Button>
+          </div>
+        </div>
+      )}
+      {error ? (
+        <p role="alert" className="text-sm text-destructive">
+          {m(error)}
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+export function ModelGatewayPresetCreateForm(props: {
+  readonly target: Target;
+  readonly presets: readonly GatewayPresetRow[];
+  readonly harnesses: readonly GatewayHarness[];
+  readonly onCreated: (instanceId: ProviderInstanceId, harness: GatewayHarness) => void;
+}) {
+  const m = useMessages();
+  const gt = useGT();
+  if (props.target.access !== "editable" || props.harnesses.length === 0) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        {props.target.access === "editable"
+          ? gt("This environment's policy does not allow gateway presets.")
+          : m(
+              props.target.access === "unsupported"
+                ? gatewayUnsupportedMessage
+                : gatewayReadOnlyMessage,
+            )}
+      </p>
+    );
+  }
+  return <GatewayCreateFields key={props.target.environmentId} {...props} />;
+}
+
+function GatewayCreateFields({
+  target,
+  presets,
+  harnesses,
+  onCreated,
+}: Parameters<typeof ModelGatewayPresetCreateForm>[0]) {
+  const gt = useGT();
+  const m = useMessages();
+  const [chosenHarness, setHarness] = useState<GatewayHarness>();
+  const harness =
+    chosenHarness && harnesses.includes(chosenHarness) ? chosenHarness : harnesses[0]!;
+  const [vendor, setVendor] = useState<GatewayPreset>("kimi");
+  const [step, setStep] = useState<GatewaySetupStep>("create");
+  const keyInput = useRef<HTMLInputElement>(null);
+  const form = useRef<HTMLFormElement>(null);
+  const { busy, error, setError, run } = usePresetWrite(target.environmentId);
+  const keyConfigured = gatewayVendorKeyConfigured(presets, vendor);
+  const showKey = gatewaySetupShowsKey(step, keyConfigured);
+
+  function changeStep(next: typeof step) {
+    setError(undefined);
+    setStep(next);
+  }
+
+  async function save() {
+    if (busy) return;
+    const field = keyInput.current;
+    const key = takeGatewayKey(
+      field?.value ?? "",
+      () => {
+        if (field) field.value = "";
+      },
+      step === "replace",
+    );
+    if ("error" in key) {
+      setError(key.error);
+      return;
+    }
+    const mutation = gatewaySetupMutation(harness, vendor, step, key.key);
+    if (!mutation) return;
+    const result = await run(mutation);
+    if (form.current === null) return;
+    if (result?.kind === "failure" && result.reason === "key-already-configured") {
+      setStep("conflict");
+    } else if (result?.kind === "success") {
+      if (mutation.operation === "replaceVendorKey") setStep("reuse");
+      else if (result.value.instanceId) onCreated(result.value.instanceId, harness);
+    }
+  }
+
+  return (
+    <form
+      ref={form}
+      className="grid min-w-0 gap-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void save();
+      }}
+    >
+      <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+        <Select
+          value={harness}
+          disabled={busy}
+          onValueChange={(value) => {
+            const next = harnesses.find((entry) => entry === value);
+            if (!next || next === harness) return;
+            setHarness(next);
+            changeStep("create");
+          }}
+        >
+          <SelectTrigger aria-label={gt("Harness")}>
+            <SelectValue>{gatewayHarnessNames[harness]}</SelectValue>
+          </SelectTrigger>
+          <SelectPopup>
+            {harnesses.map((entry) => (
+              <SelectItem key={entry} value={entry}>
+                {gatewayHarnessNames[entry]}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+        <Select
+          value={vendor}
+          disabled={busy}
+          onValueChange={(value) => {
+            const next = gatewayVendors.find((entry) => entry === value);
+            if (!next || next === vendor) return;
+            setVendor(next);
+            changeStep("create");
+          }}
+        >
+          <SelectTrigger aria-label={gt("Vendor")}>
+            <SelectValue>{gatewayVendorNames[vendor]}</SelectValue>
+          </SelectTrigger>
+          <SelectPopup>
+            {gatewayVendors.map((entry) => (
+              <SelectItem key={entry} value={entry}>
+                {gatewayVendorNames[entry]}
+              </SelectItem>
+            ))}
+          </SelectPopup>
+        </Select>
+      </div>
+      <p className="text-sm text-muted-foreground">
+        {m(gatewayCapabilitiesMessage)} {m(gatewayLimitsMessage)}
+      </p>
+      <GatewayKeyNotice environmentLabel={target.environmentLabel} />
+      {keyConfigured === true ? <p className="text-sm">{m(gatewayKeySetMessage)}</p> : null}
+      {showKey ? (
+        <div className="space-y-2">
+          <ProviderEndpointCredentialInput
+            nativeInput
+            key={JSON.stringify([harness, vendor, step])}
+            ref={keyInput}
+            aria-label={m(gatewayKeyLabel)}
+            placeholder={m(gatewayKeyLabel)}
+            autoFocus={step === "replace"}
+            disabled={busy}
+          />
+          {step === "create" ? (
+            <p className="text-xs text-muted-foreground">{m(gatewayOptionalKeyMessage)}</p>
+          ) : null}
+        </div>
+      ) : null}
+      {step === "reuse" ? (
+        <p role="status" className="text-sm">
+          {m(gatewayReplaceThenAddMessage)}
+        </p>
+      ) : null}
+      {error ? (
+        <p role="alert" className="text-sm text-destructive">
+          {m(error)}
+        </p>
+      ) : null}
+      <div className="flex flex-wrap justify-end gap-2">
+        {step === "conflict" ? (
+          <>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => changeStep("replace")}
+            >
+              {gt("Replace key")}
+            </Button>
+            <Button type="submit" size="sm" disabled={busy}>
+              {gt("Use existing key")}
+            </Button>
+          </>
+        ) : (
+          <>
+            {step === "replace" ? (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={() => changeStep("conflict")}
+              >
+                {gt("Back")}
+              </Button>
+            ) : null}
+            <Button type="submit" size="sm" disabled={busy}>
+              {step === "replace" ? gt("Save replacement key") : m(addGatewayPresetLabel)}
+            </Button>
+          </>
+        )}
+      </div>
+    </form>
+  );
+}

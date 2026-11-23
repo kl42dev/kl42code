@@ -1,4 +1,5 @@
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
+import { isGatewayProvider } from "@t3tools/client-runtime/model-gateway-settings";
 import { T, useGT, Var } from "gt-react-native";
 import * as Dialog from "../../components/ui/Dialog";
 import {
@@ -8,11 +9,13 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   AuthProvidersManageScope,
+  type EnvironmentId,
   isManagedDriverAllowed,
   type ProviderAuthResponse,
   type ServerProvider,
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
+import { useIsFocused } from "@react-navigation/native";
 import { useRef, useState } from "react";
 import { Pressable, ScrollView, TextInput, useWindowDimensions, View } from "react-native";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
@@ -42,11 +45,17 @@ import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-en
 import { OmpProviderSettings } from "./OmpProviderSettings";
 import { ProviderEndpointSettings } from "./ProviderEndpointSettings";
 import { AgentConfigFolderSettings } from "./AgentConfigFolderSettings";
+import { ModelGatewayPresetSettings } from "./ModelGatewayPresetSettings";
 
 export function SettingsProviderAccountsRouteScreen() {
   const gt = useGT();
   const environmentMenu = useSettingsEnvironmentMenu();
   const { selectedTargets } = useSettingsEnvironmentFilter();
+  const focused = useIsFocused();
+  const [gatewayEditorEnvironment, setGatewayEditorEnvironment] = useState<EnvironmentId | null>(
+    null,
+  );
+  const scope = JSON.stringify(selectedTargets.map((target) => target.environmentId).sort());
   const permittedEnvironments = useEnvironmentsWithScope(selectedTargets, AuthProvidersManageScope);
   const providersByEnvironment = useAtomValue(environmentPresentations.providersByEnvironmentAtom);
   const insets = useSafeAreaInsets();
@@ -83,6 +92,13 @@ export function SettingsProviderAccountsRouteScreen() {
                   providers={managedProviders(environment, providersByEnvironment)}
                 />
               )}
+              <ModelGatewayPresetSettings
+                key={scope}
+                environment={environment}
+                providers={providersByEnvironment.get(environment.environmentId) ?? []}
+                editorActive={focused && gatewayEditorEnvironment === environment.environmentId}
+                onOpenEditor={() => setGatewayEditorEnvironment(environment.environmentId)}
+              />
             </SettingsSection>
           ))
         )}
@@ -167,8 +183,10 @@ function managedProviders(
   environment: SettingsTarget,
   providersByEnvironment: ReadonlyMap<string, ReadonlyArray<ServerProvider>>,
 ) {
-  return (providersByEnvironment.get(environment.environmentId) ?? []).filter((provider) =>
-    isManagedDriverAllowed(environment.serverConfig.managedPolicy, provider.driver),
+  return (providersByEnvironment.get(environment.environmentId) ?? []).filter(
+    (provider) =>
+      !isGatewayProvider(provider) &&
+      isManagedDriverAllowed(environment.serverConfig.managedPolicy, provider.driver),
   );
 }
 

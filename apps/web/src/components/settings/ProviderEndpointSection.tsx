@@ -17,10 +17,14 @@ import { useState } from "react";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
-import { Input } from "../ui/input";
+import { Input, type InputProps } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
+
+export function ProviderEndpointCredentialInput(props: Omit<InputProps, "type" | "autoComplete">) {
+  return <Input type="password" autoComplete="new-password" spellCheck={false} {...props} />;
+}
 
 export function ProviderEndpointSection({
   environmentId,
@@ -163,13 +167,11 @@ export function ProviderEndpointSection({
                   </SelectPopup>
                 </Select>
               ) : null}
-              <Input
+              <ProviderEndpointCredentialInput
                 aria-label={gt("New endpoint credential")}
                 placeholder={
                   saved.credentialSet ? gt("Replace credential") : gt("Enter credential")
                 }
-                type="password"
-                autoComplete="new-password"
                 value={draft.credential}
                 onChange={(event) => setDraft({ ...draft, credential: event.target.value })}
                 disabled={disabled}
