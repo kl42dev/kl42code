@@ -41,10 +41,9 @@ for (const variant of ["malformed", "wrong ID", "wrong session method"] as const
           send(value, flushed) {
             if (typeof value === "object" && value !== null && "kind" in value) {
               if (value.kind === "status" || value.kind === "session") caller = socket;
-              if (variant === "wrong session method" && value.kind === "error") {
+              if (variant === "wrong session method" && value.kind === "error" && "id" in value) {
                 value = { kind: "session-reply", id: value.id, result: { method: "release" } };
-              }
-              if (value.kind === "status-reply") {
+              } else if (value.kind === "status-reply") {
                 value =
                   variant === "wrong ID"
                     ? { ...value, id: "wrong-request" }
