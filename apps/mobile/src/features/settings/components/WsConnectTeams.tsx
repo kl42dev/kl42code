@@ -3,6 +3,7 @@ import {
   isWsConnectEligibleAdmin,
   isWsConnectLastEligibleAdmin,
   isWsConnectTeamAccessLost,
+  prependWsConnectTeamMember,
   wsConnectIssueText,
   type WsConnectSettingsResult,
   type WsConnectSettingsSession,
@@ -205,6 +206,7 @@ function TeamRow({
   readonly onAccessLost: () => void;
 }) {
   const gt = useGT();
+  const [appointedUsername, setAppointedUsername] = useState<string | null>(null);
   const archived = team.archivedAt !== null;
   const request = useWsConnectRequest();
   const disabled = busy || request.busy;
@@ -283,7 +285,10 @@ function TeamRow({
                 role: "admin",
                 recovery: true,
               });
-              if (result.status === "ok") onChanged();
+              if (result.status === "ok") {
+                setAppointedUsername(result.value.member.username);
+                onChanged();
+              }
               return result;
             }}
           />
@@ -293,6 +298,14 @@ function TeamRow({
         <Text className="text-xs text-foreground-muted">
           {gt("A team administrator can rename the team and manage its roster.")}
         </Text>
+      ) : null}
+      {appointedUsername ? (
+        <>
+          <TeamMemberAdded username={appointedUsername} team={team.name} />
+          <Text className="text-sm">
+            {appointedUsername} · {gt("Team administrator")}
+          </Text>
+        </>
       ) : null}
       <WsConnectIssueMessage issue={request.issue} />
     </WsConnectRow>
@@ -315,10 +328,12 @@ function TeamRoster({
   const gt = useGT();
   const m = useMessages();
   const [members, setMembers] = useState<readonly WsConnectTeamMember[] | null>(null);
+  const [addedUsername, setAddedUsername] = useState<string | null>(null);
   const { busy, issue, run } = useWsConnectRequest();
   const adminCount = members?.filter(isWsConnectEligibleAdmin).length ?? 0;
 
   async function load() {
+    setAddedUsername(null);
     const result = await run(() => settings.listTeamMembers(team.id));
     if (result.status === "ok") setMembers(result.value.members);
     if (isWsConnectTeamAccessLost(result)) onAccessLost();
@@ -328,7 +343,10 @@ function TeamRoster({
       return { status: "error", issue: { code: "alreadyTeamMember" } } as const;
     }
     const result = await settings.putTeamMember(team.id, id, { role: "member" });
-    if (result.status === "ok") setMembers((old) => [...(old ?? []), result.value.member]);
+    if (result.status === "ok") {
+      setMembers((old) => prependWsConnectTeamMember(old ?? [], result.value.member));
+      setAddedUsername(result.value.member.username);
+    }
     if (isWsConnectTeamAccessLost(result)) onAccessLost();
     return result;
   }
@@ -380,6 +398,7 @@ function TeamRoster({
         ) : null}
       </WsConnectActions>
       <WsConnectIssueMessage issue={issue} />
+      {addedUsername ? <TeamMemberAdded username={addedUsername} team={team.name} /> : null}
       {members ? (
         <WsConnectPagedList
           items={members}
@@ -428,5 +447,14 @@ function TeamRoster({
         />
       ) : null}
     </View>
+  );
+}
+
+function TeamMemberAdded({ username, team }: { readonly username: string; readonly team: string }) {
+  const gt = useGT();
+  return (
+    <Text role="status" accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
+      {gt("Added {username} to {team}.", { username, team })}
+    </Text>
   );
 }

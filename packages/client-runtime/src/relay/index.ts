@@ -24,6 +24,7 @@ export {
   isWsConnectEligibleAdmin,
   isWsConnectLastEligibleAdmin,
   isWsConnectTeamAccessLost,
+  prependWsConnectTeamMember,
   scheduleWsConnectWait,
   wsConnectCursorReset,
   wsConnectWaitSeconds,

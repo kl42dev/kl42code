@@ -12435,6 +12435,7 @@
   "2f2e9cfa77f3844a": "Make member",
   "8c36912200120ff1": "Make team administrator",
   "118ac617fe13e248": "Remove member",
+  "5de5872fbd939129": "Added {username} to {team}.",
   "eb61b42f989896b8": "{domains} и {last}",
   "fa338b04cd05c0cf": "{count, plural, one {{domains} и ещё {count}} few {{domains} и ещё {count}} many {{domains} и ещё {count}} other {{domains} и ещё {count}}}",
   "f37c0766ca212865": "Низкий",

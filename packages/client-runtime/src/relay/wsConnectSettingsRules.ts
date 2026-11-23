@@ -1,4 +1,4 @@
-import type { WsConnectAdminUser } from "@t3tools/contracts/wsConnectAuth";
+import type { WsConnectAdminUser, WsConnectTeamMember } from "@t3tools/contracts/wsConnectAuth";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 
@@ -16,6 +16,13 @@ export function isWsConnectLastEligibleAdmin(account: RoleAndStatus, eligibleAdm
 
 export function isWsConnectAdminPromotionBlocked({ role, enabled }: RoleAndStatus) {
   return role === "member" && !enabled;
+}
+
+export function prependWsConnectTeamMember(
+  members: readonly WsConnectTeamMember[],
+  added: WsConnectTeamMember,
+) {
+  return [added, ...members.filter(({ userId }) => userId !== added.userId)];
 }
 
 export function isWsConnectTeamAccessLost(result: WsConnectSettingsResult<unknown>) {

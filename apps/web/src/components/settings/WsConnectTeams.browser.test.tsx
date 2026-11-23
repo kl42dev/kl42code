@@ -4,6 +4,7 @@ import {
 } from "@t3tools/client-runtime/relay";
 import { AtomRegistry } from "effect/reactivity";
 import { expect, it } from "vite-plus/test";
+import { page } from "vite-plus/test/browser";
 
 import "~/index.css";
 
@@ -23,7 +24,10 @@ const team = {
 };
 const teamsPath = "/v1/ws-connect/teams";
 
-async function fixture(handle: (url: URL, method: string | undefined) => Response) {
+async function fixture(
+  handle: (url: URL, method: string | undefined) => Response,
+  role: "member" | "admin" = "member",
+) {
   const registry = AtomRegistry.make();
   const controller = createWsConnectSessionController({
     registry,
@@ -35,7 +39,7 @@ async function fixture(handle: (url: URL, method: string | undefined) => Respons
       }
       if (url.pathname.endsWith("/login")) {
         return Response.json({
-          account,
+          account: { ...account, role },
           expiresAt: "2099-09-15T00:00:00.000Z",
           accessToken: "T".repeat(43),
         });
@@ -167,4 +171,76 @@ it("drops a rejected action-record cursor so the next refresh starts from the fi
   await screen.getByRole("button", { name: "Refresh action record" }).click();
   await expect.element(screen.getByText("No actions match these filters.")).toBeVisible();
   expect(cursors).toEqual([null, "old-cursor", null]);
+});
+
+const rory = { userId: "5ab185c5-65ed-4b2e-af0f-827603e0703d", username: "rory", enabled: true };
+
+it("shows the name of an added member at the top of a roster longer than one page", async () => {
+  const members = [
+    { ...account, role: "admin", enabled: true },
+    ...Array.from({ length: 21 }, (_, index) => ({
+      userId: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+      username: `member-${index}`,
+      role: "member",
+      enabled: true,
+    })),
+  ];
+  const settings = await fixture(({ pathname }, method) => {
+    if (pathname === teamsPath) return Response.json({ teams: [{ ...team, role: "admin" }] });
+    if (pathname === `${teamsPath}/${team.id}/members`) return Response.json({ members });
+    if (method === "PUT" && pathname === `${teamsPath}/${team.id}/members/${rory.userId}`) {
+      return Response.json({ member: { ...rory, role: "member" } });
+    }
+    return new Response(null, { status: 404 });
+  });
+  // The teams panel does not use route data.
+  await using screen = await render(
+    <WsConnectTeams
+      settings={settings}
+      userId={account.userId}
+      installationAdmin={false}
+      auditAvailable
+    />,
+    { router: false },
+  );
+  await screen.getByRole("button", { name: "Manage roster" }).click();
+  await screen.getByRole("button", { name: "Load roster" }).click();
+  await expect.element(screen.getByRole("button", { name: "Load more" })).toBeVisible();
+  await screen.getByRole("button", { name: "Add member" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("textbox", { name: "Account ID" }).fill(rory.userId);
+  await dialog.getByRole("button", { name: "Add member" }).click();
+  await expect.element(dialog).not.toBeInTheDocument();
+
+  expect(screen.getByRole("status").query()?.textContent).toBe("Added rory to Research.");
+  const added = screen.getByRole("listitem").filter({ hasText: "rory · Member" }).element();
+  expect(added.parentElement?.firstElementChild).toBe(added);
+  await expect.element(screen.getByRole("button", { name: "Load more" })).toBeVisible();
+});
+
+it("shows the appointed administrator on the team row without requiring roster access", async () => {
+  const settings = await fixture(({ pathname }, method) => {
+    if (pathname === teamsPath) return Response.json({ teams: [] });
+    if (pathname === "/v1/ws-connect/admin/teams") return Response.json({ teams: [team] });
+    if (method === "PUT" && pathname === `${teamsPath}/${team.id}/members/${rory.userId}`) {
+      return Response.json({ member: { ...rory, role: "admin" } });
+    }
+    return new Response(null, { status: 404 });
+  }, "admin");
+  // The teams panel does not use route data.
+  await using screen = await render(
+    <WsConnectTeams settings={settings} userId={account.userId} installationAdmin auditAvailable />,
+    { router: false },
+  );
+  await screen.getByRole("button", { name: "Load installation teams" }).click();
+  await screen.getByRole("button", { name: "Appoint team administrator" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("textbox", { name: "Account ID" }).fill(rory.userId);
+  await dialog.getByRole("button", { name: "Appoint team administrator" }).click();
+  await expect.element(dialog).not.toBeInTheDocument();
+
+  expect(screen.getByRole("status").query()?.textContent).toBe("Added rory to Research.");
+  await expect
+    .element(screen.getByText("rory · Team administrator", { exact: true }))
+    .toBeVisible();
 });
