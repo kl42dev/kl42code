@@ -1277,4 +1277,74 @@ describe("upstreamMessages", () => {
       }
     }),
   );
+
+  it.live("does not emit the vendor credential to stderr under NODE_DEBUG=http,https,net,tls", () =>
+    Effect.gen(function* () {
+      const syntheticSecret = `gw_${NodeCrypto.randomBytes(16).toString("hex")}`;
+      let httpSawAuth = false;
+      const httpOrigin = yield* startHttpStub((req, res) => {
+        httpSawAuth = req.headers.authorization === `Bearer ${syntheticSecret}`;
+        writeSsePayloads(res, [
+          {
+            type: "message_start",
+            message: { id: "m_dbg", type: "message", role: "assistant", content: [], usage: {} },
+          },
+          { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: {} },
+          { type: "message_stop" },
+        ]);
+      });
+      const httpsOrigin = yield* startHttpsStub((_req, res) => {
+        res.writeHead(200).end();
+      });
+
+      const childScript = [
+        'import { text } from "node:stream/consumers";',
+        'import * as Effect from "effect/Effect";',
+        'import * as Redacted from "effect/Redacted";',
+        'import * as Result from "effect/Result";',
+        'import * as Stream from "effect/Stream";',
+        'import { GatewayUpstreamTestLoopbackOrigin } from "./src/gateway/upstreamHttp.ts";',
+        'import { callUpstreamMessages } from "./src/gateway/upstreamMessages.ts";',
+        "const { origin, secret } = JSON.parse(await text(process.stdin));",
+        'const req = { input: [{ role: "user", content: [{ type: "text", text: "Hello" }] }], tools: [] };',
+        'const res = await Effect.runPromise(callUpstreamMessages("glm-5.3", Redacted.make(secret), req).pipe(',
+        "  Effect.flatMap(Stream.runCollect),",
+        "  Effect.scoped,",
+        "  Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin),",
+        "  Effect.result,",
+        "));",
+        "console.log(JSON.stringify({ ok: Result.isSuccess(res), code: Result.isFailure(res) ? res.failure.code : undefined }));",
+      ].join("\n");
+
+      for (const [label, origin] of [
+        ["http", httpOrigin],
+        ["https", httpsOrigin],
+      ] as const) {
+        const child = spawnTestNodeChild(childScript, [], {
+          NODE_DEBUG: "http,https,net,tls",
+        });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+          stdout += chunk;
+        });
+        child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+          stderr += chunk;
+        });
+        child.stdin.end(JSON.stringify({ origin, secret: syntheticSecret }));
+
+        const exitCode = yield* Effect.promise(() => waitForChildClose(child));
+        const stderrContainsCredential = stderr.includes(syntheticSecret);
+        expect(exitCode, label).toBe(0);
+        expect(stderrContainsCredential, label).toBe(false);
+        const parsed = decodeJsonValue(stdout.trim());
+        if (label === "http") {
+          expect(parsed).toEqual({ ok: true });
+        } else {
+          expect(parsed).toEqual({ ok: false, code: "upstream-unavailable" });
+        }
+      }
+      expect(httpSawAuth).toBe(true);
+    }),
+  );
 });

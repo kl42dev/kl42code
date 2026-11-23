@@ -567,8 +567,8 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
       "content-type": "application/json",
       "content-length": String(bodyBytes.byteLength),
       accept: "text/event-stream",
-      [route.authHeader]: `${route.authScheme} ${key}`,
     };
+    const authHeaderValue = `${route.authScheme} ${key}`;
 
     const swallowError = () => {};
 
@@ -630,6 +630,8 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
                 onResponse,
               );
         outgoing = request;
+        // Set the vendor credential after request creation so Node's dial/debug options never carry it.
+        request.setHeader(route.authHeader, authHeaderValue);
         // Keep error listeners attached on the request and socket until close (including interrupt/timeout teardown).
         request.on("error", onError);
         request.on("socket", (socket) => {
