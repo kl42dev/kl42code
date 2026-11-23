@@ -1,5 +1,5 @@
 import { expect, it } from "@effect/vitest";
-import { MessageId, ProviderTurnId } from "@t3tools/contracts";
+import { ChatImageAttachment, MessageId, ProviderTurnId, type ThreadId } from "@t3tools/contracts";
 import type {
   PiDurableBinding,
   PiDurableFeedBody,
@@ -164,7 +164,12 @@ function fixture(
     }
   }
 
-  function complete(deliveryId: string, steerId?: string, send = true) {
+  function complete(
+    deliveryId: string,
+    steerId?: string,
+    send = true,
+    toolResults: ReadonlyArray<PiDurableHistoryEntry> = [],
+  ) {
     const receipt = receipts.get(deliveryId);
     if (receipt === undefined) throw new Error("Missing root receipt");
     const user = (receipt: Receipt): PiDurableHistoryEntry => ({
@@ -178,6 +183,7 @@ function fixture(
     rows.push(user(receipt));
     const steer = steerId === undefined ? undefined : receipts.get(steerId);
     if (steer !== undefined) rows.push(user(steer));
+    rows.push(...toolResults);
     const answer = rows.at(-1)!.id + 1;
     rows.push({
       id: answer,
@@ -415,6 +421,108 @@ it.effect.each(["same-epoch reconnect", "same-ID retry"] as const)(
       expect(Option.getOrThrow(yield* terminal(1))).toMatchObject({ status: "completed" });
       expect(commands.filter(({ method }) => method === "submit")).toHaveLength(1);
       expect(commands.filter(({ method }) => method === "lookup-admission")).toHaveLength(2);
+    }),
+);
+
+it.effect.each(["live feed", "history recovery", "owned child feed"] as const)(
+  "publishes a partial tool image staging result through %s",
+  (source) =>
+    Effect.gen(function* () {
+      const child = source === "owned child feed";
+      const childAttached = Promise.withResolvers<void>();
+      const { connect, complete, invalidate, publish, subscriptions } = fixture((command) => {
+        if (command.method === "subscribe" && command.body.binding.conversationId === 2) {
+          childAttached.resolve();
+        }
+      });
+      const attachment = ChatImageAttachment.make({
+        type: "image",
+        id: "staged-image",
+        name: "staged.png",
+        mimeType: "image/png",
+        sizeBytes: 24,
+      });
+      const attempts: Array<{ threadId: ThreadId; imageIndex: number }> = [];
+      const bindingExecution = {
+        cwd: "/fixture",
+        environment: {},
+        policy: { runtimeMode: "full-access", interactionMode: "default", fullAccessOptIn: true },
+      } as const;
+      const { runtime, input, turn } = yield* openFixtureSession(
+        connect,
+        {},
+        {
+          coding: {
+            prepareBinding: () => Effect.succeed(bindingExecution),
+            withModelConfig: (_peer, _policy, use) =>
+              use("65ec3842-90ca-4eea-9731-dff4d64a1b83", bindingExecution),
+            prepareAttachments: ({ text }) => Effect.succeed({ text, attachments: [] }),
+            stageInstructions: () => Effect.succeed("5823824b-e587-40ee-8988-18312b15758e"),
+            stageToolImage: async (_peer, { threadId, imageIndex }) => {
+              attempts.push({ threadId, imageIndex });
+              if (imageIndex === 0) throw new HostError({ code: "attachment-missing" });
+              return attachment;
+            },
+          },
+        },
+      );
+      const providerThread = yield* runtime.ensureThread(input);
+      const root = turn(providerThread);
+      yield* runtime.startTurn(root);
+      const toolResult = {
+        id: 2,
+        conversationId: child ? 2 : 1,
+        kind: "tool-result",
+        toolResult: { id: "read-1", name: "read", isError: false, diagnostics: [] },
+        blocks: [
+          { type: "text", text: "Tool result text." },
+          { type: "image", mimeType: "image/png", imageIndex: 0 },
+          { type: "image", mimeType: "image/png", imageIndex: 1 },
+        ],
+      } satisfies PiDurableHistoryEntry;
+      if (child) {
+        publish({
+          type: "tasks",
+          graph: {
+            tasks: [
+              {
+                id: 10,
+                kind: "fixture-child",
+                status: "running",
+                background: true,
+                abortRequested: false,
+                children: [2],
+              },
+            ],
+            truncated: false,
+          },
+        });
+        yield* Effect.promise(() => childAttached.promise);
+        publish({ type: "entries", entries: [toolResult] }, 2);
+      } else {
+        complete(root.deliveryRequestId!, undefined, source === "live feed", [toolResult]);
+        if (source === "history recovery") invalidate([...subscriptions.keys()][0]!);
+      }
+      const result = Option.getOrThrow(
+        yield* runtime.events.pipe(
+          Stream.filter((event) => event.type === "turn_item.updated"),
+          Stream.filter(({ turnItem }) => turnItem.type === "dynamic_tool"),
+          Stream.runHead,
+        ),
+      );
+      expect(result).toMatchObject({
+        turnItem: {
+          status: "completed",
+          output: {
+            text: "Tool result text.",
+            attachments: [attachment],
+            imageStagingFailures: [{ imageIndex: 0, code: "attachment-missing" }],
+          },
+        },
+      });
+      expect(attempts).toEqual(
+        [0, 1].map((imageIndex) => ({ threadId: result.turnItem.threadId, imageIndex })),
+      );
     }),
 );
 

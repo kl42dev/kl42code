@@ -38,6 +38,7 @@ import type {
   makeProviderRetryTurnItem,
 } from "../../../provider-core/src/server/failure.ts";
 import type { makeSubagentChildThread } from "../../../provider-core/src/server/subagentProjection.ts";
+import type { HostError } from "../protocol/management.ts";
 import {
   PI_DURABLE_DRIVER as driver,
   nativeBindingId,
@@ -49,7 +50,14 @@ type Event = ProviderAdapterV2Event;
 type Commit = Extract<PiDurableFeedBody, { type: "commit" }>;
 type Receipt = Commit["receipts"][number];
 type Admission = Extract<PiDurableSessionResult, { method: "submit" }>["receipt"];
-type EntryImages = ReadonlyMap<number, ReadonlyArray<ChatImageAttachment>>;
+export interface StagedToolImages {
+  readonly attachments: ReadonlyArray<ChatImageAttachment>;
+  readonly failures: ReadonlyArray<{
+    readonly imageIndex: number;
+    readonly code: HostError["code"];
+  }>;
+}
+type EntryImages = ReadonlyMap<number, StagedToolImages>;
 type ToolSlot = PiDurableLiveView["tools"][number];
 type Channel = "text" | "thinking";
 type ChildStatus = "completed" | "failed" | "interrupted" | "cancelled";
@@ -365,7 +373,7 @@ export function makeNativeStateProjector(
     tool: Tool,
     now: DateTime.Utc,
     result?: PiDurableHistoryEntry["toolResult"],
-    attachments?: ReadonlyArray<ChatImageAttachment>,
+    images?: StagedToolImages,
   ): Event {
     const parentKey =
       tool.parentTaskId === undefined
@@ -404,12 +412,13 @@ export function makeNativeStateProjector(
         type: "dynamic_tool",
         toolName: tool.name.trim() || null,
         input: parsedArguments(tool.args),
-        ...(result?.diagnostics.length || attachments !== undefined
+        ...(result?.diagnostics.length || images !== undefined
           ? {
               output: {
+                ...(images?.failures.length ? { imageStagingFailures: images.failures } : {}),
                 text: tool.output ?? "",
                 ...(result?.diagnostics.length ? { diagnostics: result.diagnostics } : {}),
-                ...(attachments === undefined ? {} : { attachments }),
+                ...(images?.attachments.length ? { attachments: images.attachments } : {}),
               },
             }
           : tool.output === undefined
@@ -1173,6 +1182,11 @@ export function makeNativeStateProjector(
     admitMaintenance(taskId: number, afterEntry: number, now: DateTime.Utc): Event[] {
       manualTask ??= taskId;
       return accept(afterEntry, now);
+    },
+    toolImageTarget(binding: PiDurableBinding) {
+      const conversation = getConversation(binding);
+      if (conversation === undefined) return;
+      return { threadId: conversation.threadId, lastEntry: conversation.lastEntry };
     },
     entries(
       binding: PiDurableBinding,

@@ -46,7 +46,11 @@ import {
   nativeTurn,
   parseNativeBindingId,
 } from "./nativeIds.ts";
-import { makeNativeStateProjector, type NativeProjectionServices } from "./projectNativeState.ts";
+import {
+  makeNativeStateProjector,
+  type NativeProjectionServices,
+  type StagedToolImages,
+} from "./projectNativeState.ts";
 
 const capabilities = {
   sessions: {
@@ -335,26 +339,44 @@ export const makePiDurableSessionRuntime = Object.assign(
       for (const row of rows) Queue.offerUnsafe(events, row);
     };
 
-    async function stageToolImages(feed: Feed, entries: ReadonlyArray<PiDurableHistoryEntry>) {
+    async function stageToolImages(
+      turn: PendingTurn,
+      feed: Feed,
+      entries: ReadonlyArray<PiDurableHistoryEntry>,
+    ) {
       if (coding === undefined) return;
-      let images: Map<number, ChatImageAttachment[]> | undefined;
+      const target = turn.projector.toolImageTarget(feed.binding);
+      if (target === undefined) return;
+      const after = Math.max(target.lastEntry, feed.committedEntry);
+      let images: Map<number, StagedToolImages> | undefined;
       for (const entry of entries) {
-        if (entry.kind !== "tool-result" || entry.id <= feed.committedEntry) continue;
+        if (
+          entry.kind !== "tool-result" ||
+          entry.id <= after ||
+          entry.conversationId !== feed.binding.conversationId
+        )
+          continue;
+        const attachments: ChatImageAttachment[] = [];
+        const failures: StagedToolImages["failures"][number][] = [];
         for (const block of entry.blocks) {
           if (block.type !== "image" || block.imageIndex === undefined) continue;
-          const attachment = await coding
-            .stageToolImage(feed.peer, {
-              threadId: open.threadId,
-              binding: feed.binding,
-              entryId: entry.id,
-              imageIndex: block.imageIndex,
-            })
-            .catch(() => undefined);
-          if (attachment === undefined) continue;
+          const { imageIndex } = block;
+          try {
+            attachments.push(
+              await coding.stageToolImage(feed.peer, {
+                threadId: target.threadId,
+                binding: feed.binding,
+                entryId: entry.id,
+                imageIndex,
+              }),
+            );
+          } catch (cause) {
+            failures.push({ imageIndex, code: hostError(cause).code });
+          }
+        }
+        if (attachments.length > 0 || failures.length > 0) {
           images ??= new Map();
-          const existing = images.get(entry.id);
-          if (existing === undefined) images.set(entry.id, [attachment]);
-          else existing.push(attachment);
+          images.set(entry.id, { attachments, failures });
         }
       }
       return images;
@@ -367,7 +389,12 @@ export const makePiDurableSessionRuntime = Object.assign(
       now: DateTime.Utc,
     ) {
       emit(
-        turn.projector.entries(feed.binding, entries, now, await stageToolImages(feed, entries)),
+        turn.projector.entries(
+          feed.binding,
+          entries,
+          now,
+          await stageToolImages(turn, feed, entries),
+        ),
       );
     }
 
@@ -628,7 +655,7 @@ export const makePiDurableSessionRuntime = Object.assign(
       const body = frame.body;
       const images =
         coding !== undefined && body.type === "entries"
-          ? yield* Effect.promise(() => stageToolImages(feed, body.entries))
+          ? yield* Effect.promise(() => stageToolImages(turn, feed, body.entries))
           : undefined;
       emit(turn.projector.apply(frame, now, images));
       feed.committedEntry = Math.max(feed.committedEntry, frame.committedEntry);

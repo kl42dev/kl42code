@@ -185,6 +185,9 @@ export function makeImageRuntime(stateDir: string) {
         throw new HostError({ code: "attachment-too-large" });
       }
       const bytes = Buffer.from(block.data, "base64");
+      if (bytes.length > PROVIDER_SEND_TURN_MAX_IMAGE_BYTES) {
+        throw new HostError({ code: "attachment-too-large" });
+      }
       if ((await imageTools()).detectSupportedImageMimeType(bytes) !== block.mimeType) {
         throw new HostError({ code: "attachment-unsupported" });
       }

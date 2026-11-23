@@ -28,6 +28,35 @@ const policy = {
   fullAccessOptIn: true,
 } as const;
 
+it.live.skipIf(!hostSupported)("stages tool images up to the exact decoded byte limit", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const limit = PROVIDER_SEND_TURN_MAX_IMAGE_BYTES;
+    const bytes = Buffer.alloc(limit + 2);
+    Buffer.from(png, "base64").copy(bytes);
+    const { stateDir } = home.input.paths;
+    const images = makeImageRuntime(stateDir);
+    const id = "thread-deadbeef-0123-4567-89ab-23456789abcd";
+    const stage = (size: number) =>
+      images.stageToolImage(
+        id,
+        { data: bytes.subarray(0, size).toString("base64"), mimeType: "image/png" },
+        () => {},
+      );
+    try {
+      await expect(stage(limit)).resolves.toMatchObject({ sizeBytes: limit });
+      for (const extra of [1, 2]) {
+        await expect.soft(stage(limit + extra)).rejects.toMatchObject({
+          code: "attachment-too-large",
+        });
+      }
+      expect(NodeFS.statSync(NodePath.join(stateDir, "attachments", `${id}.png`)).size).toBe(limit);
+    } finally {
+      await images.close();
+    }
+  }),
+);
+
 it.live.skipIf(!hostSupported)(
   "admits only verified images and projects attachment references for user and read-tool images",
   () =>
