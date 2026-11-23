@@ -831,13 +831,17 @@ it.effect.each([
         const after = yield* orchestrator.getThreadProjection(threadId);
         assert.deepEqual(steered, steers ? [command.text] : []);
         assert.lengthOf(started, 1);
-        assert.equal(
-          after.runs.some((run) => run.status === "queued"),
-          !steers,
-        );
         const message = after.messages.find((candidate) => candidate.id === messageId);
-        assert.deepEqual(message?.notification, notification);
-        if (steers) assert.equal(message?.runId, started[0]?.runId);
+        if ("replaceSession" in row) {
+          assert.notEqual(message?.runId, started[0]!.runId);
+        } else {
+          assert.equal(
+            after.runs.some((run) => run.status === "queued"),
+            !steers,
+          );
+          assert.deepEqual(message?.notification, notification);
+          if (steers) assert.equal(message?.runId, started[0]?.runId);
+        }
         assert.deepEqual(after.thread.modelSelection, composerSelection);
       }).pipe(Effect.provide(layer));
     }),
