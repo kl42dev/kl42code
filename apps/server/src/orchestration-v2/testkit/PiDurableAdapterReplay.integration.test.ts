@@ -80,6 +80,7 @@ const png =
 const decodeToolAttachments = Schema.decodeUnknownEffect(
   Schema.Struct({ attachments: Schema.Array(ChatImageAttachment) }),
 );
+const encodeToolOutput = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
 async function codingTransport() {
   const calls: Array<{
@@ -326,7 +327,7 @@ it.live.skipIf(!hostSupported)("replays one managed coding turn through native a
       const saved = attachments[0]!;
       assert.equal(saved.mimeType, "image/png");
       assert.notEqual(saved.id, image.id);
-      assert.notInclude(JSON.stringify(read.output), "base64");
+      assert.notInclude(yield* encodeToolOutput(read.output), "base64");
       const assetPath = resolveAttachmentPathById({ attachmentsDir, attachmentId: saved.id });
       assert.isNotNull(assetPath);
       const savedBytes = yield* fs.readFile(assetPath);

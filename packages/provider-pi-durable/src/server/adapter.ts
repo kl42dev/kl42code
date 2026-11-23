@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- storage and subscription IDs are generated locally.
 import * as NodeCrypto from "node:crypto";
 import {
+  ChatAttachment,
   MessageId,
   RunId,
   RunAttemptId,
@@ -219,6 +220,7 @@ interface RuntimeServices {
 }
 
 const validInput = Schema.is(PiDurableInput);
+const sameAttachments = Schema.toEquivalence(Schema.Array(ChatAttachment));
 const definiteRefusals = new Set<HostError["code"]>([
   "session-busy",
   "model-unavailable",
@@ -1075,8 +1077,7 @@ export const makePiDurableSessionRuntime = Object.assign(
             active.input.text !== input.text ||
             active.input.model?.provider !== model.provider ||
             active.input.model.modelId !== model.modelId ||
-            JSON.stringify(active.turn.message.attachments) !==
-              JSON.stringify(turn.message.attachments)
+            !sameAttachments(active.turn.message.attachments, turn.message.attachments)
           ) {
             return yield* new HostError({ code: "admission-conflict" });
           }
