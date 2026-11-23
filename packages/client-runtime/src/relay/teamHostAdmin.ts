@@ -1443,13 +1443,12 @@ export function createTeamHostAdminController(input: {
         if (current.enrollment) {
           throw new TeamHostAdminError({ reason: "staleVersion" });
         }
-        const scopedExpectedRevision =
-          existing?.status === "disabled" ? 0 : (existing?.revision ?? 0);
+        const expectedRevision = existing?.revision ?? 0;
         const challenge = await scope.relay(
           (headers) =>
             state.multiTeamSupported && team && relay.beginScoped
-              ? relay.beginScoped(headers, team.id, environmentId, scopedExpectedRevision)
-              : relay.begin(headers, environmentId, existing?.revision ?? 0),
+              ? relay.beginScoped(headers, team.id, environmentId, expectedRevision)
+              : relay.begin(headers, environmentId, expectedRevision),
           relay.isUnauthorized,
         );
         const claims = await scope.run(() =>

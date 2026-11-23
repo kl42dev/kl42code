@@ -1162,6 +1162,38 @@ describe("team host administration", () => {
     );
   });
 
+  it("re-enrolls a still-current legacy-disabled host after upgrading the relay", async () => {
+    const { registry, session, relay: baseRelay, host } = setup();
+    const disabled = { ...active, status: "disabled" as const, revision: 3 };
+    const beginScoped = vi.fn<NonNullable<TeamHostRelayAdmin["beginScoped"]>>(
+      async (headers, _teamId, environmentId, revision) => {
+        if (revision !== disabled.revision) throw { code: "team_host_conflict" };
+        const challenge = await baseRelay.begin(headers, environmentId, revision);
+        return { ...challenge, revision: revision + 1 };
+      },
+    );
+    const controller = createTeamHostAdminController({
+      registry,
+      session,
+      host: () => host,
+      relay: {
+        ...baseRelay,
+        capabilities: async () => ({ teamHostLinksV1: true }),
+        listMyTeams: async () => [
+          { id: teamId, name: "Alpha", archivedAt: null, legacyDefault: true, role: "admin" },
+        ],
+        listTeamDirectory: async () => ({ teamId, hosts: [], links: [] }),
+        listScopedEnrollments: async () => ({ teamId, enrollments: [disabled] }),
+        beginScoped,
+      },
+    });
+    await controller.refresh();
+    await controller.select(environmentId);
+    await controller.begin(origins.join("\n"), "viewer");
+    expect(beginScoped.mock.calls.map(([, , , revision]) => revision)).toEqual([3]);
+    expect(controller.getSnapshot().review?.enrollmentId).toBe(enrollmentId);
+  });
+
   it("verifies the link challenge signature against the enrolled relay key before display and refuses stale review confirmation", async () => {
     const enrolledSigner = await makeEd25519TestSigner();
     const wrongSigner = await makeEd25519TestSigner();
