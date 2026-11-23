@@ -893,25 +893,92 @@ describe("WS Connect upgraded settings", () => {
     ]);
   });
 
-  it("does not retry a rejected access refresh or end the session on a 403", async () => {
-    const { controller, fetch, registry, state } = fixture();
-    fetch
-      .mockResolvedValueOnce(capabilities())
-      .mockResolvedValueOnce(auth(admin, firstToken))
-      .mockResolvedValueOnce(Response.json({ code: "admin_required" }, { status: 403 }))
-      .mockResolvedValueOnce(Response.json({ code: "admin_required" }, { status: 403 }));
-    await controller.discoverSettings();
-    await controller.signIn(credentials);
+  it.each(["failed", "unchanged", "lost installation role"] as const)(
+    "announces only a confirmed installation role loss after a %s refresh",
+    async (outcome) => {
+      const { controller, fetch, registry, state } = fixture();
+      const entered = Promise.withResolvers<void>();
+      const verification = Promise.withResolvers<Response>();
+      const demoted = { ...admin, role: "member" } as const;
+      fetch
+        .mockResolvedValueOnce(capabilities())
+        .mockResolvedValueOnce(auth(admin, firstToken))
+        .mockResolvedValueOnce(Response.json({ code: "admin_required" }, { status: 403 }))
+        .mockImplementationOnce(() => {
+          entered.resolve();
+          return verification.promise;
+        });
+      await controller.discoverSettings();
+      await controller.signIn(credentials);
 
-    const settings = registry.get(wsConnectSettingsSessionAtom)!;
-    await settings.listUsers();
-    expect(state()).toMatchObject({ account: admin, notice: "accessChanged" });
-    expect(registry.get(wsConnectInstallationAdminAtom)).toBe(true);
-    expect(fetch.mock.calls.slice(2).map(([url]) => new URL(String(url)).pathname)).toEqual([
-      "/v1/ws-connect/admin/users",
-      "/v1/ws-connect/auth/session",
-    ]);
-  });
+      const refused = registry.get(wsConnectSettingsSessionAtom)!.listUsers();
+      await entered.promise;
+      const noticeWhileChecking = state().notice;
+      verification.resolve(
+        outcome === "failed"
+          ? Response.json({ code: "internal_error" }, { status: 503 })
+          : Response.json({ account: outcome === "unchanged" ? admin : demoted, expiresAt }),
+      );
+      await refused;
+      expect(noticeWhileChecking).toBeNull();
+      expect(state()).toMatchObject(
+        outcome === "lost installation role"
+          ? { account: demoted, notice: "accessChanged" }
+          : { account: admin, notice: null },
+      );
+      expect(registry.get(wsConnectInstallationAdminAtom)).toBe(
+        outcome !== "lost installation role",
+      );
+      expect(fetch.mock.calls.slice(2).map(([url]) => new URL(String(url)).pathname)).toEqual([
+        "/v1/ws-connect/admin/users",
+        "/v1/ws-connect/auth/session",
+      ]);
+    },
+  );
+
+  it.each(["failed", "unchanged", "lost team role", "lost membership"] as const)(
+    "announces only a confirmed team access loss after a %s refresh",
+    async (outcome) => {
+      const { controller, fetch, registry, state } = fixture();
+      const team = {
+        id: teamId,
+        name: "Research",
+        archivedAt: null,
+        legacyDefault: false,
+        role: "admin",
+      } as const;
+      const reply =
+        outcome === "failed"
+          ? Response.json({ code: "internal_error" }, { status: 503 })
+          : Response.json({
+              teams:
+                outcome === "lost membership"
+                  ? []
+                  : [{ ...team, role: outcome === "lost team role" ? "member" : "admin" }],
+            });
+      fetch
+        .mockResolvedValueOnce(capabilities())
+        .mockResolvedValueOnce(auth(member, firstToken))
+        .mockResolvedValueOnce(Response.json({ teams: [team] }))
+        .mockResolvedValueOnce(Response.json({ code: "team_admin_required" }, { status: 403 }))
+        .mockResolvedValueOnce(reply);
+      await controller.discoverSettings();
+      await controller.signIn(credentials);
+      const settings = registry.get(wsConnectSettingsSessionAtom)!;
+      expect(await settings.listMyTeams()).toMatchObject({ status: "ok" });
+      expect(await settings.listTeamMembers(team.id)).toMatchObject({ status: "error" });
+      expect(state()).toMatchObject({
+        account: member,
+        notice:
+          outcome === "lost team role" || outcome === "lost membership" ? "accessChanged" : null,
+      });
+      expect(fetch.mock.calls.slice(2).map(([url]) => new URL(String(url)).pathname)).toEqual([
+        "/v1/ws-connect/teams",
+        `/v1/ws-connect/teams/${team.id}/members`,
+        "/v1/ws-connect/teams",
+      ]);
+    },
+  );
 
   it("refreshes a stale Library transfer preview without replaying the write", async () => {
     const { controller, fetch, registry } = fixture();

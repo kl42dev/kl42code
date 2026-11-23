@@ -240,6 +240,11 @@ function AccountPanel({
               {gt("Sign out")}
             </Button>
           </div>
+          {state.notice === "accessChanged" ? (
+            <p role="status" className="text-sm text-muted-foreground">
+              {gt("Your access changed.")}
+            </p>
+          ) : null}
           <AccountForm
             busy={busy}
             submitLabel={gt("Change password")}
@@ -533,7 +538,6 @@ function AccountStatus({
     logoutFailed: gt("Signed out on this device. The server could not revoke this session."),
   };
   const notices = {
-    accessChanged: gt("Your access changed."),
     passwordChanged: gt("Password changed."),
     userCreated: gt("User created."),
     userStatusChanged: gt("User status updated."),
@@ -565,7 +569,7 @@ function AccountStatus({
       <div role="status" className="text-sm text-muted-foreground empty:hidden">
         {state.pending || state.restoreStatus === "checking"
           ? gt("Working…")
-          : state.notice
+          : state.notice && state.notice !== "accessChanged"
             ? notices[state.notice]
             : null}
       </div>

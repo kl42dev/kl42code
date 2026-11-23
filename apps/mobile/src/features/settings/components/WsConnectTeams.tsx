@@ -45,7 +45,6 @@ export function WsConnectTeams({
   const mine = useSyncExternalStore(settings.subscribeTeams, settings.getTeams);
   const [all, setAll] = useState<readonly WsConnectTeam[] | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [accessChanged, setAccessChanged] = useState(false);
   const request = useWsConnectRequest();
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Load team roles when WS Connect settings opens.
@@ -79,16 +78,10 @@ export function WsConnectTeams({
   }
 
   function handleAccessLost(teamId: string) {
-    setAccessChanged(true);
     setSelectedId((current) => (current === teamId ? null : current));
   }
 
-  const accessNotice = accessChanged ? (
-    <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
-      {gt("Your access changed.")}
-    </Text>
-  ) : null;
-  if (!showSection && !mine.issue) return accessNotice;
+  if (!showSection && !mine.issue) return null;
 
   return (
     <WsConnectSection
@@ -123,7 +116,6 @@ export function WsConnectTeams({
         </>
       }
     >
-      {accessNotice}
       <WsConnectIssueMessage issue={request.issue ?? mine.issue} />
       <WsConnectPagedList
         items={visibleTeams}

@@ -546,7 +546,7 @@ export function createTeamHostAdminController(input: {
     requireInstallationAdmin,
   });
   const listeners = new Set<() => void>();
-  let unsubscribeTeams: (() => void) | undefined;
+  let unsubscribeScope: (() => void) | undefined;
   let legacyTeamId: string | null = null;
   let observedHost: ReturnType<typeof readHost> | null = null;
   let scopeEpoch = 0;
@@ -694,29 +694,35 @@ export function createTeamHostAdminController(input: {
     update({ hostLinkReview: null });
   };
 
+  const deniedInstallationPage = {
+    installationHosts: null,
+    installationHostsNextCursor: null,
+    installationHostsError: null,
+    installationHostsDenied: true,
+  };
+
+  function forgetInstallationAuthority() {
+    installationAuthorityEpoch += 1;
+    for (const [id, cached] of teamCache) {
+      teamCache.set(id, { ...cached, enrollments: null, loadedAsInstallationAdmin: false });
+    }
+    review = null;
+    return {
+      ...deniedInstallationPage,
+      enrollments: null,
+      review: null,
+      isInstallationAdmin: false,
+    };
+  }
+
   async function refuseInstallationAccess(error: unknown, disableResult?: TeamHostDisableOutcome) {
     if (!isSessionCurrent()) return;
     const roleLost = readTeamHostRelayErrorCode(error) === "team_host_admin_required";
-    if (roleLost) {
-      installationAuthorityEpoch += 1;
-      for (const [id, cached] of teamCache) {
-        teamCache.set(id, { ...cached, enrollments: null, loadedAsInstallationAdmin: false });
-      }
-      review = null;
-    }
-    const verification = roleLost ? session.onInstallationAdminRefused?.() : undefined;
     update({
-      installationHosts: null,
-      installationHostsNextCursor: null,
-      installationHostsError: null,
-      installationHostsDenied: true,
-      ...(roleLost ? { enrollments: null, review: null, isInstallationAdmin: false } : {}),
+      ...(roleLost ? forgetInstallationAuthority() : deniedInstallationPage),
       ...(disableResult ? { disableResult } : { relayError: "permissionDenied" }),
     });
-    if (verification) {
-      await verification;
-      update({});
-    }
+    if (roleLost) await session.onInstallationAdminRefused?.();
   }
 
   const replaceEnrollment = (
@@ -1374,21 +1380,36 @@ export function createTeamHostAdminController(input: {
     subscribe: (listener: () => void) => {
       if (listeners.size === 0) {
         screenEpoch += 1;
-        if (relayData) {
-          unsubscribeTeams = registry.subscribe(wsConnectMyTeamsAtom, ({ value }) => {
-            if (value && state.multiTeamSupported && isSessionCurrent())
-              reconcileTeams(value.teams);
-          });
-          const { value } = registry.get(wsConnectMyTeamsAtom);
-          if (value && state.multiTeamSupported && isSessionCurrent()) reconcileTeams(value.teams);
-        }
+        const unsubscribeAdmin = registry.subscribe(
+          wsConnectInstallationAdminAtom,
+          (isAdmin) => {
+            if (isAdmin !== state.isInstallationAdmin && isSessionCurrent()) {
+              update(isAdmin ? {} : forgetInstallationAuthority());
+            }
+          },
+          { immediate: true },
+        );
+        const unsubscribeTeams =
+          relayData &&
+          registry.subscribe(
+            wsConnectMyTeamsAtom,
+            ({ value }) => {
+              if (value && state.multiTeamSupported && isSessionCurrent())
+                reconcileTeams(value.teams);
+            },
+            { immediate: true },
+          );
+        unsubscribeScope = () => {
+          unsubscribeTeams?.();
+          unsubscribeAdmin();
+        };
       }
       listeners.add(listener);
       return () => {
         if (!listeners.delete(listener) || listeners.size !== 0) return;
         screenEpoch += 1;
-        unsubscribeTeams?.();
-        unsubscribeTeams = undefined;
+        unsubscribeScope?.();
+        unsubscribeScope = undefined;
         if (!pendingLinkSecret && !hostLinkSecret) return;
         pendingLinkSecret = null;
         hostLinkSecret = null;

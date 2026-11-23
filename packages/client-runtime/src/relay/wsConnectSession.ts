@@ -422,6 +422,9 @@ export function createWsConnectSessionController({
       restoreStatus: null,
       ...(previousAccount === null ? { error: null } : {}),
       ...(account.role === "member" ? { users: null } : {}),
+      ...(previousAccount?.role === "admin" && account.role === "member"
+        ? { notice: "accessChanged" as const }
+        : {}),
     });
     if (previousAccount?.role !== account.role && binding) {
       bindSettingsSession(binding.client);
@@ -684,7 +687,6 @@ export function createWsConnectSessionController({
     if (scope === "installation") {
       if (!current) return Promise.resolve();
       update({
-        notice: "accessChanged",
         users: null,
         ...(installationAdminRefused ? { installationAdminRefused } : {}),
       });
@@ -692,9 +694,29 @@ export function createWsConnectSessionController({
     }
     if (!current) return Promise.resolve(null);
     if (refreshingTeamAccess?.token === token) return refreshingTeamAccess.request;
+    const previous = registry.get(wsConnectMyTeamsAtom).value?.teams ?? [];
+    const started = revision;
     relayStore.invalidateTeams();
     const request = relayStore
       .loadTeams(token)
+      .then((result) => {
+        if (revision === started && active?.token === token) {
+          const roles = new Map(
+            result.teams
+              .filter(({ archivedAt }) => archivedAt === null)
+              .map(({ id, role }) => [id, role]),
+          );
+          if (
+            previous.some(
+              ({ id, archivedAt, role }) =>
+                archivedAt === null &&
+                (!roles.has(id) || (role === "admin" && roles.get(id) !== "admin")),
+            )
+          )
+            update({ notice: "accessChanged" });
+        }
+        return result;
+      })
       .catch(() => null)
       .finally(() => {
         if (refreshingTeamAccess?.request === request) refreshingTeamAccess = undefined;

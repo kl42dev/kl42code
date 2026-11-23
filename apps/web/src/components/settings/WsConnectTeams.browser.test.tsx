@@ -170,7 +170,6 @@ it.each([
   await screen.getByRole("button", { name: "Manage roster" }).click();
   await screen.getByRole("button", { name: refusal.action }).click();
 
-  await expect.element(screen.getByRole("status")).toHaveTextContent("Your access changed.");
   await expect.element(screen.getByText("Research", { exact: true })).toBeVisible();
   for (const name of [
     "Hide roster",

@@ -255,6 +255,15 @@ function AccountPanel({
               onPress={() => void controller.signOut()}
             />
           </View>
+          {state.notice === "accessChanged" ? (
+            <Text
+              role="status"
+              accessibilityLiveRegion="polite"
+              className="text-sm text-foreground-muted"
+            >
+              {gt("Your access changed.")}
+            </Text>
+          ) : null}
           <AccountForm
             busy={busy}
             fields={["currentPassword", "newPassword"]}
@@ -509,7 +518,6 @@ function AccountStatus({
     logoutFailed: gt("Signed out on this device. The server could not revoke this session."),
   };
   const notices = {
-    accessChanged: gt("Your access changed."),
     passwordChanged: gt("Password changed."),
     userCreated: gt("User created."),
     userStatusChanged: gt("User status updated."),
@@ -525,7 +533,7 @@ function AccountStatus({
   const status =
     state.pending || state.restoreStatus === "checking"
       ? gt("Working…")
-      : state.notice
+      : state.notice && state.notice !== "accessChanged"
         ? notices[state.notice]
         : null;
   return (
