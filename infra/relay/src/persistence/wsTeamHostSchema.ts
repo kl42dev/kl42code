@@ -77,10 +77,47 @@ export const wsTeamHostEnrollmentTeams = pgTable(
       .notNull()
       .references(() => wsConnectTeams.id),
     approvalId: text("approval_id"),
+    approvalProfile: text("approval_profile").$type<TeamHostRelayProfile>(),
   },
   (table) => [
     primaryKey({ columns: [table.enrollmentId, table.teamId] }),
     index("ws_team_host_enrollment_teams_team").on(table.teamId),
+    check(
+      "ws_team_host_link_profile",
+      sql`${table.approvalProfile} IS NULL OR (${table.approvalId} IS NOT NULL
+        AND ${table.approvalProfile} IN ('viewer', 'trusted-operator'))`,
+    ),
+  ],
+);
+
+export const wsTeamHostLinkChallenges = pgTable(
+  "ws_team_host_link_challenges",
+  {
+    enrollmentId: text("enrollment_id")
+      .notNull()
+      .references(() => wsTeamHostEnrollments.enrollmentId),
+    teamId: uuid("team_id")
+      .notNull()
+      .references(() => wsConnectTeams.id),
+    teamName: text("team_name").notNull(),
+    initiatingAccountId: uuid("initiating_account_id").notNull(),
+    challengeId: text("challenge_id").notNull(),
+    approvalId: text("approval_id").notNull(),
+    issuedAt: bigint("issued_at", { mode: "number" }).notNull(),
+    expiresAt: bigint("expires_at", { mode: "number" }).notNull(),
+    profile: text("profile").notNull().$type<TeamHostRelayProfile>(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.enrollmentId, table.teamId] }),
+    index("ws_team_host_link_challenges_team").on(table.teamId),
+    check(
+      "ws_team_host_link_challenge_lifetime",
+      sql`${table.expiresAt} - ${table.issuedAt} BETWEEN 1 AND 300`,
+    ),
+    check(
+      "ws_team_host_link_challenge_profile",
+      sql`${table.profile} IN ('viewer', 'trusted-operator')`,
+    ),
   ],
 );
 

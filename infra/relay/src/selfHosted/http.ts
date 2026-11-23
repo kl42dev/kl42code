@@ -36,7 +36,6 @@ import {
 } from "@t3tools/contracts/wsConnectAuth";
 import * as ByteSize from "effect/ByteSize";
 import * as Clock from "effect/Clock";
-import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
@@ -45,7 +44,6 @@ import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-import * as Stream from "effect/Stream";
 import * as HttpIncomingMessage from "effect/http/HttpIncomingMessage";
 import * as HttpMiddleware from "effect/http/HttpMiddleware";
 import * as HttpRouter from "effect/http/HttpRouter";
@@ -67,11 +65,10 @@ import {
   mapAuthErrors,
   readBearer,
 } from "./httpAuth.ts";
+import { body, jsonDecoder, SHORT_BODY_DEADLINE } from "./httpBody.ts";
 import * as LocalAuth from "./LocalAuth.ts";
 import * as Teams from "./Teams.ts";
 
-const AUTH_BODY_LIMIT = 4 * 1024;
-const LOGIN_BODY_DEADLINE = "2 seconds";
 const LOGIN_BODY_READERS = 8;
 const LOGIN_WINDOW_MS = 60_000;
 const LOGIN_ATTEMPTS_PER_SOURCE = 8;
@@ -80,63 +77,14 @@ const MAX_BODY_SIZE = ByteSize.bytes(CONNECT_REGISTRY_LIMITS.requestBodyBytes);
 const NO_STORE = { "cache-control": "no-store" };
 const routerApi = HttpApi.make("RelayApi").add(RelayApi.groups.registry);
 
-const jsonDecoder = <S extends Schema.Decoder<unknown>>(schema: S) =>
-  Schema.decodeEffect(Schema.fromJsonString(schema), { onExcessProperty: "error" });
-
-const body = Effect.fn("wsConnect.http.identityBody")(
-  function* <A>(
-    decode: (input: string) => Effect.Effect<A, Schema.SchemaError>,
-    _timeout?: Duration.Input,
-  ) {
-    const request = yield* HttpServerRequest.HttpServerRequest;
-    if (Number(request.headers["content-length"]) > AUTH_BODY_LIMIT) {
-      return yield* new LocalAuth.LocalAuthError({ code: "request_too_large" });
-    }
-    if (!/^application\/json(?:\s*;|$)/i.test(request.headers["content-type"] ?? "")) {
-      return yield* new LocalAuth.LocalAuthError({ code: "invalid_input" });
-    }
-    const { bytes, used } = yield* Stream.runFoldEffect(
-      request.stream,
-      () => ({ bytes: new Uint8Array(AUTH_BODY_LIMIT), used: 0 }),
-      (state, chunk) => {
-        if (state.used + chunk.byteLength > AUTH_BODY_LIMIT) {
-          return Effect.fail(new LocalAuth.LocalAuthError({ code: "request_too_large" }));
-        }
-        state.bytes.set(chunk, state.used);
-        state.used += chunk.byteLength;
-        return Effect.succeed(state);
-      },
-    ).pipe(
-      Effect.catchTags({
-        HttpServerError: () => Effect.fail(new LocalAuth.LocalAuthError({ code: "invalid_input" })),
-      }),
-    );
-    const text = yield* Effect.try({
-      try: () => new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, used)),
-      catch: () => new LocalAuth.LocalAuthError({ code: "invalid_input" }),
-    });
-    bytes.fill(0);
-    return yield* decode(text).pipe(
-      Effect.mapError(() => new LocalAuth.LocalAuthError({ code: "invalid_input" })),
-    );
-  },
-  (read, _decode, duration = "10 seconds") =>
-    read.pipe(
-      Effect.timeoutOrElse({
-        duration,
-        orElse: () => Effect.fail(new LocalAuth.LocalAuthError({ code: "invalid_input" })),
-      }),
-    ),
-);
-
-const loginBody = body(jsonDecoder(WsConnectLoginRequest), LOGIN_BODY_DEADLINE);
+const loginBody = body(jsonDecoder(WsConnectLoginRequest), SHORT_BODY_DEADLINE);
 const changePasswordBody = body(jsonDecoder(WsConnectChangePasswordRequest));
 const setUserStatusBody = body(jsonDecoder(WsConnectSetUserStatusRequest));
-const updateUserBody = body(jsonDecoder(WsConnectUpdateUserRequest), LOGIN_BODY_DEADLINE);
-const issueInvitationBody = body(jsonDecoder(WsConnectIssueInvitationRequest), LOGIN_BODY_DEADLINE);
+const updateUserBody = body(jsonDecoder(WsConnectUpdateUserRequest), SHORT_BODY_DEADLINE);
+const issueInvitationBody = body(jsonDecoder(WsConnectIssueInvitationRequest), SHORT_BODY_DEADLINE);
 const completeActivationBody = body(
   jsonDecoder(WsConnectCompleteActivationRequest),
-  LOGIN_BODY_DEADLINE,
+  SHORT_BODY_DEADLINE,
 );
 
 const routeUserId = HttpRouter.schemaParams(Schema.Struct({ userId: WsConnectUserId })).pipe(
@@ -444,10 +392,10 @@ const teamMemberParams = HttpRouter.schemaParams(
   Schema.Struct({ teamId: WsConnectTeamId, userId: WsConnectUserId }),
 ).pipe(Effect.mapError(() => new LocalAuth.LocalAuthError({ code: "invalid_input" })));
 
-const createTeamBody = body(jsonDecoder(WsConnectCreateTeamRequest), LOGIN_BODY_DEADLINE);
-const renameTeamBody = body(jsonDecoder(WsConnectRenameTeamRequest), LOGIN_BODY_DEADLINE);
-const archiveTeamBody = body(jsonDecoder(WsConnectSetTeamArchiveRequest), LOGIN_BODY_DEADLINE);
-const putTeamMemberBody = body(jsonDecoder(WsConnectPutTeamMemberRequest), LOGIN_BODY_DEADLINE);
+const createTeamBody = body(jsonDecoder(WsConnectCreateTeamRequest), SHORT_BODY_DEADLINE);
+const renameTeamBody = body(jsonDecoder(WsConnectRenameTeamRequest), SHORT_BODY_DEADLINE);
+const archiveTeamBody = body(jsonDecoder(WsConnectSetTeamArchiveRequest), SHORT_BODY_DEADLINE);
+const putTeamMemberBody = body(jsonDecoder(WsConnectPutTeamMemberRequest), SHORT_BODY_DEADLINE);
 
 const layerTeamRoutes = HttpRouter.use(
   Effect.fnUntraced(function* (router) {
@@ -456,14 +404,6 @@ const layerTeamRoutes = HttpRouter.use(
     const authenticated = authenticatedRequest(auth);
     const authenticatedAdmin = authenticatedRequest(auth, true);
     const paths = WS_CONNECT_TEAM_PATHS;
-    yield* router.add(
-      "GET",
-      WS_CONNECT_CAPABILITIES_PATH,
-      HttpServerResponse.jsonUnsafe({
-        teamsV1: true,
-        accountAdminV2: true,
-      } satisfies WsConnectCapabilities),
-    );
     yield* router.add(
       "GET",
       paths.teams,
@@ -610,7 +550,7 @@ const layerClosedLibraryRoutes = ClosedLibraryApi.layer(
   Effect.flatMap(LocalAuth.LocalAuth, (auth) =>
     authenticatedRequest(auth, true).pipe(Effect.map(({ token }) => token)),
   ),
-  body(jsonDecoder(WsConnectClosedLibraryConfirmRequest), LOGIN_BODY_DEADLINE),
+  body(jsonDecoder(WsConnectClosedLibraryConfirmRequest), SHORT_BODY_DEADLINE),
 );
 
 const cors = HttpMiddleware.cors({
@@ -661,8 +601,20 @@ const layerHttpPolicy = HttpRouter.middleware(
 const layerNotFoundRoute = HttpRouter.add("*", "/*", HttpServerResponse.empty({ status: 404 }));
 const authForRequests = Layer.effect(LocalAuth.LocalAuth, LocalAuth.LocalAuth);
 
+const layerCapabilities = (teamHostLinks: boolean) =>
+  HttpRouter.add(
+    "GET",
+    WS_CONNECT_CAPABILITIES_PATH,
+    HttpServerResponse.jsonUnsafe({
+      teamsV1: true,
+      accountAdminV2: true,
+      ...(teamHostLinks && { teamHostLinksV1: true }),
+    } satisfies WsConnectCapabilities),
+  );
+
 export const makeSelfHostedRoutes = <A = never, E = never, R = never>(options?: {
   readonly additionalRoutes?: Layer.Layer<A, E, R>;
+  readonly teamHostRoutes?: Layer.Layer<A, E, R> | undefined;
   readonly trustedProxy?: NetAddress.IpAddress | undefined;
 }) =>
   Layer.mergeAll(
@@ -671,9 +623,11 @@ export const makeSelfHostedRoutes = <A = never, E = never, R = never>(options?: 
       layerClosedLibraryRoutes,
       layerIdentityRoutes,
       layerTeamRoutes,
+      layerCapabilities(options?.teamHostRoutes !== undefined),
       layerHealthRoute,
       layerNotFoundRoute,
       options?.additionalRoutes ?? Layer.empty,
+      options?.teamHostRoutes ?? Layer.empty,
     ).pipe(Layer.provide(layerRequestLimit)),
     layerPublicCredentialRoutes(options?.trustedProxy),
     layerHttpPolicy,

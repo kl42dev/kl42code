@@ -57,8 +57,12 @@ Additional teams on the same enrollment require explicit host-administrator appr
 relay challenge binding the enrollment, named team, ceiling (within the enrollment ceiling), and a
 one-use approval id. Extra links use a distinct v2 assertion type checked against the local approval
 id and ceiling, while older hosts keep accepting v1 anchor-team assertions and reject v2. Every
-linked team sees the same threads on that environment; detaching a link revokes only that team's
-sessions locally and keeps its approval id non-replayable.
+linked team sees the same threads on that environment. Each link has its own grants and a new
+approval clears those grants. Detaching on the relay stops issuance for that team. A signed
+assertion can still be exchanged during its 60-second redemption window while the host approval
+and lease remain valid. A scoped lease ends within five minutes and by the relay session's
+original expiry. Detaching on the host rejects those exchanges, revokes that team's sessions
+locally and keeps its approval id non-replayable.
 
 Viewer is the default enrollment ceiling and grants environment-wide project and thread viewing.
 An administrator who explicitly raises the ceiling to Trusted Operator can grant agent execution

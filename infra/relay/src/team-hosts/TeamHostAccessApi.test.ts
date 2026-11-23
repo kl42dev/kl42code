@@ -8,20 +8,31 @@ import * as PgClient from "@effect/sql-pg/PgClient";
 import { expect, it } from "@effect/vitest";
 import { EnvironmentId } from "@t3tools/contracts";
 import {
+  TEAM_HOST_LINK_APPROVAL_TYP,
+  TEAM_HOST_LINK_CHALLENGE_TYP,
+  TEAM_HOST_PERMISSIONS,
+  TEAM_HOST_SCOPED_ASSERTION_TYP,
+  TeamHostLinkChallengeClaims,
+  TeamHostScopedAssertionClaims,
+} from "@t3tools/contracts/teamHostAccess";
+import {
   TEAM_HOST_RELAY_PATH,
   TeamHostRelayApi,
+  TeamHostScopedRelayApi,
   type TeamHostRelayProfile,
   type TeamHostStartEnrollmentResponse,
 } from "@t3tools/contracts/teamHostRelay";
+import {
+  WS_CONNECT_AUTH_PATHS,
+  WS_CONNECT_CAPABILITIES_PATH,
+} from "@t3tools/contracts/wsConnectAuth";
 import {
   computeDpopAccessTokenHash,
   computeDpopJwkThumbprint,
   type DpopPublicJwk,
 } from "@t3tools/shared/dpop";
 import * as PgDrizzle from "drizzle-orm/effect-postgres";
-import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
-import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -31,7 +42,10 @@ import * as FileSystem from "effect/FileSystem";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -39,12 +53,14 @@ import * as Path from "effect/Path";
 import * as Reactivity from "effect/reactivity/Reactivity";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as Statement from "effect/sql/Statement";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import * as RelayDb from "../db.ts";
 import * as LocalAuth from "../selfHosted/LocalAuth.ts";
 import * as Teams from "../selfHosted/Teams.ts";
+import { makeSelfHostedRoutes } from "../selfHosted/http.ts";
 import { lastSingleTeamMigration } from "../selfHosted/testDatabase.ts";
 import { pgliteStream } from "../testUtils/pgliteStream.ts";
 import * as TeamHostAccessApi from "./TeamHostAccessApi.ts";
@@ -60,6 +76,8 @@ const aliceId = "00000000-0000-4000-a000-000000000002";
 const bobId = "00000000-0000-4000-a000-000000000003";
 const accessTokenDigest = (token: string) =>
   NodeCrypto.createHash("sha256").update(token).digest("hex");
+const decodeLinkChallenge = Schema.decodeUnknownEffect(TeamHostLinkChallengeClaims);
+const decodeScopedAssertion = Schema.decodeUnknownEffect(TeamHostScopedAssertionClaims);
 const decodeChallenge = Schema.decodeUnknownSync(TeamHostChallenge, { onExcessProperty: "error" });
 const decodeAssertion = Schema.decodeUnknownEffect(TeamHostAssertion, {
   onExcessProperty: "error",
@@ -137,12 +155,16 @@ const keyFile = Effect.fn("TeamHostFixture.keyFile")(function* () {
   return file;
 });
 
-const fixture = Effect.fn("TeamHostFixture.make")(function* (
-  beforeSign?: Effect.Effect<void>,
-  migrateHosts = false,
-) {
+type FixtureOptions = {
+  readonly beforeSign?: Effect.Effect<void>;
+  readonly beforeLinkVerification?: Effect.Effect<void>;
+  readonly migrateHosts?: boolean;
+  readonly withAccountRoutes?: boolean;
+};
+
+const fixture = Effect.fn("TeamHostFixture.make")(function* (options: FixtureOptions = {}) {
+  const { beforeSign = Effect.void, beforeLinkVerification = Effect.void, migrateHosts } = options;
   yield* TestClock.setTime(now * 1_000);
-  const clock = yield* Clock.Clock;
   const port = Option.getOrUndefined(
     yield* Config.option(Config.Number("TEAM_HOST_TEST_POSTGRES_PORT")),
   );
@@ -178,17 +200,8 @@ const fixture = Effect.fn("TeamHostFixture.make")(function* (
   yield* loadMigrations(sql, "upgrade");
 
   const routes =
-    beforeSign === undefined
-      ? TeamHostAccessApi.layerFromConfig.pipe(
-          Layer.provide(
-            ConfigProvider.layer(
-              ConfigProvider.fromUnknown({
-                WS_CONNECT_TEAM_HOST_ISSUER: issuer,
-                WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE: signingKeyFile,
-              }),
-            ),
-          ),
-        )
+    options.beforeSign === undefined && options.beforeLinkVerification === undefined
+      ? TeamHostAccessApi.layerConfigured(signingOptions)
       : TeamHostAccessApi.layer.pipe(
           Layer.provide(
             Layer.effect(
@@ -197,44 +210,59 @@ const fixture = Effect.fn("TeamHostFixture.make")(function* (
                 ...signer,
                 signAssertion: (claims) =>
                   beforeSign.pipe(Effect.andThen(signer.signAssertion(claims))),
+                signScopedAssertion: (claims) =>
+                  beforeSign.pipe(Effect.andThen(signer.signScopedAssertion(claims))),
+                verifyLinkApproval: (input) =>
+                  beforeLinkVerification.pipe(Effect.andThen(signer.verifyLinkApproval(input))),
               })),
             ).pipe(Layer.provide(TeamHostSigning.layer(signingOptions))),
           ),
         );
-  const app = yield* Effect.acquireRelease(
-    Effect.sync(() =>
-      HttpRouter.toWebHandler(
-        routes.pipe(
-          Layer.provide(Layer.succeed(RelayDb.RelayDb, db)),
-          Layer.provide(NodeHttpServer.layerHttpServices),
-          Layer.provide(
-            Layer.succeed(
-              HttpClient.HttpClient,
-              HttpClient.make(() => Effect.die("Fixture forbids outbound HTTP")),
-            ),
-          ),
+  const dbLayer = Layer.succeed(RelayDb.RelayDb, db);
+  const accountLayer = LocalAuth.layer.pipe(Layer.provide(dbLayer));
+  const httpRoutes = options.withAccountRoutes
+    ? makeSelfHostedRoutes({ teamHostRoutes: routes }).pipe(Layer.provide(accountLayer))
+    : routes;
+  const router = yield* HttpRouter.toHttpEffect(
+    httpRoutes.pipe(
+      Layer.provide(dbLayer),
+      Layer.provide(NodeHttpServer.layerHttpServices),
+      Layer.provide(
+        Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make(() => Effect.die("Fixture forbids outbound HTTP")),
         ),
-        { disableLogger: true },
       ),
     ),
-    (app) => Effect.promise(() => app.dispose()),
   );
-  const handle = (request: Request) => app.handler(request, Context.make(Clock.Clock, clock));
-  const client = yield* HttpApiClient.make(TeamHostRelayApi, { baseUrl: issuer }).pipe(
-    Effect.provideService(
-      HttpClient.HttpClient,
-      HttpClient.make((request) =>
-        HttpClientRequest.toWeb(request).pipe(
-          Effect.orDie,
-          Effect.flatMap((webRequest) => Effect.promise(() => handle(webRequest))),
-          Effect.map((response) => HttpClientResponse.fromWeb(request, response)),
-        ),
+  const handle = Effect.fn("TeamHostFixture.handle")(function* (request: Request) {
+    const reply = yield* Deferred.make<Response>();
+    yield* HttpEffect.toHandled(router, (_request, response) =>
+      Deferred.succeed(reply, HttpServerResponse.toWeb(response)),
+    ).pipe(
+      Effect.provideService(
+        HttpServerRequest.HttpServerRequest,
+        HttpServerRequest.fromWeb(request),
       ),
+    );
+    return yield* Deferred.await(reply);
+  });
+  const relayClient = HttpClient.make((request) =>
+    HttpClientRequest.toWeb(request).pipe(
+      Effect.orDie,
+      Effect.flatMap(handle),
+      Effect.map((response) => HttpClientResponse.fromWeb(request, response)),
     ),
+  );
+  const client = yield* HttpApiClient.make(TeamHostRelayApi, { baseUrl: issuer }).pipe(
+    Effect.provideService(HttpClient.HttpClient, relayClient),
+  );
+  const scopedClient = yield* HttpApiClient.make(TeamHostScopedRelayApi, { baseUrl: issuer }).pipe(
+    Effect.provideService(HttpClient.HttpClient, relayClient),
   );
 
   const call = (method: string, path: string, token: string, body?: unknown, proof?: string) =>
-    Effect.promise(() =>
+    Effect.suspend(() =>
       handle(
         new Request(`${issuer}${path}`, {
           method,
@@ -260,6 +288,7 @@ const fixture = Effect.fn("TeamHostFixture.make")(function* (
     realPostgres: port !== undefined,
     legacy,
     api: client.teamHosts,
+    scopedApi: scopedClient.scopedTeamHosts,
   };
 });
 
@@ -284,6 +313,13 @@ function signedPayload(token: Redacted.Redacted<string>, publicKey: string, typ:
   return JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as unknown;
 }
 
+const thumbprint = (publicKey: NodeCrypto.KeyObject) => {
+  const { crv, kty, x } = publicKey.export({ format: "jwk" });
+  return NodeCrypto.createHash("sha256")
+    .update(JSON.stringify({ crv, kty, x }))
+    .digest("base64url");
+};
+
 function hostAcceptance(
   started: TeamHostStartEnrollmentResponse,
   profile: TeamHostRelayProfile = "viewer",
@@ -306,17 +342,11 @@ function hostAcceptance(
       unknown
     >
   >,
+  host = NodeCrypto.generateKeyPairSync("ed25519"),
 ) {
   const challenge = decodeChallenge(
     signedPayload(started.challenge, started.relaySigningPublicKey, "t3-team-host-challenge+jwt"),
   );
-  const host = NodeCrypto.generateKeyPairSync("ed25519");
-  const thumbprint = (publicKey: NodeCrypto.KeyObject) => {
-    const { crv, kty, x } = publicKey.export({ format: "jwk" });
-    return NodeCrypto.createHash("sha256")
-      .update(JSON.stringify({ crv, kty, x }))
-      .digest("base64url");
-  };
   const reviewedHostKeyThumbprint = thumbprint(host.publicKey);
   const payload = {
     iss: `t3-env:${started.environmentId}`,
@@ -467,6 +497,120 @@ function dpop(
 }
 
 const issuePath = (enrollmentId: string) => `${TEAM_HOST_RELAY_PATH}/${enrollmentId}/assertions`;
+const scopedHosts = (teamId: string) => `/v1/ws-connect/teams/${teamId}/hosts`;
+
+const createLinkTeam = Effect.fn("TeamHostFixture.createLinkTeam")(function* (
+  sql: PgClient.PgClient,
+) {
+  const teamId = NodeCrypto.randomUUID();
+  const teamName = "Extra team";
+  yield* sql`INSERT INTO ws_connect_teams (id, name) VALUES (${teamId}, ${teamName})`;
+  yield* sql`
+    INSERT INTO ws_connect_team_members (team_id, user_id, role)
+    VALUES (${teamId}, ${bobId}, 'admin'), (${teamId}, ${aliceId}, 'member')
+  `;
+  return { teamId, teamName };
+});
+
+const linkFixture = Effect.fn("TeamHostFixture.link")(function* (options?: FixtureOptions) {
+  const setup = yield* fixture(options);
+  const { sql, api, admin, alice, call } = setup;
+  const host = NodeCrypto.generateKeyPairSync("ed25519");
+  const environmentId = EnvironmentId.make("linked-host");
+  const started = yield* api.startEnrollment({
+    headers: admin.headers,
+    payload: { environmentId, expectedRevision: 0 },
+  });
+  const enrollment = yield* api.completeEnrollment({
+    headers: admin.headers,
+    params: started,
+    payload: hostAcceptance(started, "trusted-operator", undefined, host),
+  });
+  const { teamId, teamName } = yield* createLinkTeam(sql);
+  const directoryPath = scopedHosts(teamId);
+  const hostPath = `${directoryPath}/${enrollment.enrollmentId}`;
+  const linkPath = `${hostPath}/link`;
+  const grantPath = `${hostPath}/grants/${aliceId}`;
+  const assertionPath = `${hostPath}/assertions`;
+  const beginLink = Effect.fn("TeamHostFixture.beginLink")(function* (
+    profile: TeamHostRelayProfile = "viewer",
+  ) {
+    const { challenge } = yield* setup.scopedApi.startLink({
+      headers: setup.bob.headers,
+      params: { teamId, enrollmentId: enrollment.enrollmentId },
+      payload: { profile },
+    });
+    return yield* decodeLinkChallenge(
+      signedPayload(challenge, started.relaySigningPublicKey, TEAM_HOST_LINK_CHALLENGE_TYP),
+    );
+  });
+  const hostProof = (
+    challenge: TeamHostLinkChallengeClaims,
+    overrides?: Readonly<Record<string, unknown>>,
+    privateKey = host.privateKey,
+    typ = TEAM_HOST_LINK_APPROVAL_TYP,
+  ) => {
+    const proof = compact(
+      { typ, alg: "EdDSA" },
+      {
+        iss: challenge.aud,
+        aud: challenge.iss,
+        sub: challenge.environmentId,
+        jti: challenge.approvalId,
+        iat: challenge.iat,
+        exp: challenge.exp,
+        challengeId: challenge.jti,
+        accountId: challenge.sub,
+        approvalId: challenge.approvalId,
+        environmentId: challenge.environmentId,
+        enrollmentId: challenge.enrollmentId,
+        teamId: challenge.teamId,
+        teamName: challenge.teamName,
+        profile: challenge.profile,
+        permissions: challenge.permissions,
+        relayKeyThumbprint: thumbprint(NodeCrypto.createPublicKey(started.relaySigningPublicKey)),
+        ...overrides,
+      },
+    );
+    return {
+      proof: `${proof}.${NodeCrypto.sign(null, Buffer.from(proof), privateKey).toString("base64url")}`,
+    };
+  };
+  const complete = (payload: ReturnType<typeof hostProof>) =>
+    call("POST", `${linkPath}/complete`, setup.bob.token, payload);
+  const approve = Effect.fn("TeamHostFixture.approve")(function* (profile?: TeamHostRelayProfile) {
+    const challenge = yield* beginLink(profile);
+    expect((yield* complete(hostProof(challenge))).status).toBe(200);
+    return challenge;
+  });
+  const grant = (approvalId: string, profile: TeamHostRelayProfile = "viewer") =>
+    setup.scopedApi.putGrant({
+      headers: setup.bob.headers,
+      params: { teamId, enrollmentId: enrollment.enrollmentId, accountId: aliceId },
+      payload: { expectedVersion: 0, expectedApprovalId: approvalId, enabled: true, profile },
+    });
+  return {
+    ...setup,
+    enrollment,
+    environmentId,
+    teamId,
+    teamName,
+    directoryPath,
+    hostPath,
+    linkPath,
+    grantPath,
+    assertionPath,
+    beginLink,
+    hostProof,
+    complete,
+    approve,
+    grant,
+    detach: () => call("DELETE", linkPath, setup.bob.token),
+    issue: (proof = dpop(assertionPath, alice.token).proof) =>
+      call("POST", assertionPath, alice.token, { environmentId }, proof),
+    started,
+  };
+});
 
 const expectCode = Effect.fn("TeamHostFixture.expectCode")(function* (
   response: Response,
@@ -479,7 +623,718 @@ const expectCode = Effect.fn("TeamHostFixture.expectCode")(function* (
   expect(body).toEqual({ code });
 });
 
+const realPostgresEnabled = process.env["TEAM_HOST_TEST_POSTGRES_PORT"] !== undefined;
+
 it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (it) => {
+  if (realPostgresEnabled) {
+    it.effect.each([
+      "approval against approval",
+      "approval against detach",
+      "issuance against detach",
+      "issuance against sign-out",
+    ] as const)("serializes %s on distinct PostgreSQL connections", (scenario) =>
+      Effect.gen(function* () {
+        const atDecision = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const hold = Deferred.succeed(atDecision, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+        );
+        const isApproval = scenario.startsWith("approval");
+        const signOut = scenario === "issuance against sign-out";
+        const competingApproval = scenario === "approval against approval";
+        const setup = yield* linkFixture({
+          withAccountRoutes: true,
+          ...(isApproval ? { beforeLinkVerification: hold } : { beforeSign: hold }),
+        });
+        const { sql, call, alice, enrollment, teamId } = setup;
+        const challenge = yield* setup.beginLink();
+        const hostProof = setup.hostProof(challenge);
+        if (!isApproval) {
+          expect((yield* setup.complete(hostProof)).status).toBe(200);
+          yield* setup.grant(challenge.approvalId);
+        }
+        const firstConnection = yield* Deferred.make<number>();
+        const secondConnection = yield* Deferred.make<number>();
+        const track = (
+          connection: Deferred.Deferred<number>,
+          matches: (query: string) => boolean,
+        ) =>
+          Effect.provideService(Statement.CurrentTransformer, (statement) => {
+            if (!matches(statement.compile()[0].toLowerCase())) return Effect.succeed(statement);
+            return sql<{ readonly pid: number }>`SELECT pg_backend_pid() AS pid`.pipe(
+              Effect.orDie,
+              Effect.flatMap(([backend]) =>
+                backend
+                  ? Deferred.succeed(connection, backend.pid)
+                  : Effect.die("Missing PostgreSQL backend"),
+              ),
+              Effect.as(statement),
+            );
+          });
+        const first = yield* (isApproval ? setup.complete(hostProof) : setup.issue()).pipe(
+          track(firstConnection, (query) =>
+            isApproval
+              ? query.includes("ws_team_host_enrollments") && query.includes("for update")
+              : query.startsWith('insert into "relay_dpop_proofs"'),
+          ),
+          Effect.forkScoped,
+        );
+        const second = yield* Effect.gen(function* () {
+          yield* Effect.raceFirst(
+            Deferred.await(atDecision),
+            Fiber.join(first).pipe(
+              Effect.andThen(Effect.die("First request did not reach its decision")),
+            ),
+          );
+          const competingRequest = signOut
+            ? call("POST", WS_CONNECT_AUTH_PATHS.logoutAll, alice.token)
+            : competingApproval
+              ? setup.complete(hostProof)
+              : setup.detach();
+          const second = yield* competingRequest.pipe(
+            track(
+              secondConnection,
+              (query) =>
+                query.includes(signOut ? "ws_connect_users" : "ws_team_host_enrollments") &&
+                query.includes(competingApproval ? "for share" : "for update"),
+            ),
+            Effect.forkScoped,
+          );
+          const pid = yield* Effect.raceFirst(
+            Deferred.await(secondConnection),
+            Fiber.join(second).pipe(
+              Effect.andThen(Effect.die("Second request did not reach its lock")),
+            ),
+          );
+          expect(pid).not.toBe(yield* Deferred.await(firstConnection));
+          const enrollmentId = enrollment.enrollmentId;
+          const competingLock = signOut
+            ? sql`SELECT 1 FROM ws_connect_users WHERE user_id = ${aliceId} FOR UPDATE NOWAIT`
+            : sql`SELECT 1 FROM ws_team_host_enrollments WHERE enrollment_id = ${enrollmentId} FOR UPDATE NOWAIT`;
+          expect(yield* Effect.result(competingLock)).toMatchObject({
+            failure: { reason: { cause: { code: "55P03" } } },
+          });
+          return second;
+        }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
+        expect((yield* Fiber.join(first)).status).toBe(200);
+        expect((yield* Fiber.join(second)).status).toBe(
+          signOut ? 204 : competingApproval ? 409 : 200,
+        );
+        const approvalRows = yield* sql`
+          SELECT approval_id FROM ws_team_host_enrollment_teams WHERE team_id = ${teamId}
+        `;
+        expect(approvalRows).toEqual(
+          signOut || competingApproval ? [{ approval_id: challenge.approvalId }] : [],
+        );
+        expect(
+          yield* sql`SELECT 1 FROM ws_team_host_link_challenges WHERE team_id = ${teamId}`,
+        ).toEqual([]);
+        expect(
+          yield* sql`
+          SELECT count(*)::int AS count FROM ws_connect_audit_events
+          WHERE action = 'host.link_approve' AND team_id = ${teamId}
+        `,
+        ).toEqual([{ count: 1 }]);
+        if (!competingApproval) {
+          yield* expectCode(
+            yield* setup.issue(),
+            signOut ? 401 : 403,
+            signOut ? "team_host_auth_invalid" : "team_host_grant_required",
+          );
+        }
+      }),
+    );
+
+    it.effect.each([
+      "approval after detach",
+      "issuance after detach",
+      "issuance after sign-out",
+    ] as const)("refuses an admitted %s when revocation wins during the body read", (scenario) =>
+      Effect.gen(function* () {
+        const setup = yield* linkFixture({ withAccountRoutes: true });
+        const { call, handle, alice, bob, sql, teamId, environmentId, assertionPath } = setup;
+        const isApproval = scenario === "approval after detach";
+        const signOut = scenario === "issuance after sign-out";
+        const challenge = yield* setup.beginLink();
+        if (!isApproval) {
+          expect((yield* setup.complete(setup.hostProof(challenge))).status).toBe(200);
+          yield* setup.grant(challenge.approvalId);
+        }
+        const reading = yield* Deferred.make<ReadableStreamDefaultController<Uint8Array>>();
+        const request: RequestInit & { duplex: "half" } = {
+          method: "POST",
+          headers: {
+            ...(isApproval ? bob.headers : alice.headers),
+            "content-type": "application/json",
+            ...(isApproval ? {} : { dpop: dpop(assertionPath, alice.token).proof }),
+          },
+          body: new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                Deferred.doneUnsafe(reading, Effect.succeed(controller));
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          duplex: "half",
+        };
+        const path = isApproval ? `${setup.linkPath}/complete` : assertionPath;
+        const write = yield* handle(new Request(`${issuer}${path}`, request)).pipe(
+          Effect.forkScoped,
+        );
+        const controller = yield* Effect.raceFirst(
+          Deferred.await(reading),
+          Fiber.join(write).pipe(
+            Effect.andThen(Effect.die("Request did not reach the body reader")),
+          ),
+        );
+        const revocation = yield* signOut
+          ? call("POST", WS_CONNECT_AUTH_PATHS.logoutAll, alice.token)
+          : setup.detach();
+        expect(revocation.status).toBe(signOut ? 204 : 200);
+        controller.enqueue(
+          new TextEncoder().encode(
+            JSON.stringify(isApproval ? setup.hostProof(challenge) : { environmentId }),
+          ),
+        );
+        controller.close();
+        const response = yield* Fiber.join(write);
+        if (isApproval) yield* expectCode(response, 409, "team_host_conflict");
+        else if (signOut) yield* expectCode(response, 401, "team_host_auth_invalid");
+        else yield* expectCode(response, 403, "team_host_grant_required");
+        expect(
+          yield* sql`
+            SELECT 1 FROM ws_connect_audit_events WHERE team_id = ${teamId}
+              AND action = ${isApproval ? "host.link_approve" : "host.assertion_issue"}
+          `,
+        ).toEqual([]);
+      }),
+    );
+  }
+
+  it.effect("issues only the selected link's grant with its approval and session deadline", () =>
+    Effect.gen(function* () {
+      const setup = yield* linkFixture();
+      const { api, admin, alice, bob, call, sql, environmentId, enrollment, started } = setup;
+      const anchorGrant = yield* api.putGrant({
+        headers: admin.headers,
+        params: { enrollmentId: enrollment.enrollmentId, accountId: aliceId },
+        payload: { expectedVersion: 0, enabled: true, profile: "trusted-operator" },
+      });
+      const challenge = yield* setup.beginLink();
+      expect(challenge).toMatchObject({
+        sub: bobId,
+        teamId: setup.teamId,
+        teamName: setup.teamName,
+        enrollmentId: enrollment.enrollmentId,
+        environmentId,
+        profile: "viewer",
+        permissions: TEAM_HOST_PERMISSIONS.viewer,
+        iat: now,
+        exp: now + 300,
+      });
+      yield* expectCode(yield* setup.issue(), 403, "team_host_grant_required");
+      expect((yield* setup.complete(setup.hostProof(challenge))).status).toBe(200);
+      yield* expectCode(yield* setup.issue(), 403, "team_host_grant_required");
+      const grantInput = {
+        expectedVersion: 0,
+        expectedApprovalId: challenge.approvalId,
+        enabled: true,
+      };
+      yield* expectCode(
+        yield* call("PUT", setup.grantPath, bob.token, {
+          ...grantInput,
+          profile: "trusted-operator",
+        }),
+        403,
+        "team_host_profile_forbidden",
+      );
+      const granted = yield* call("PUT", setup.grantPath, bob.token, grantInput);
+      expect(granted.status).toBe(200);
+      const extraGrant = (yield* Effect.promise(() => granted.json())) as {
+        readonly grantId: string;
+      };
+      expect(extraGrant.grantId).not.toBe(anchorGrant.grantId);
+      const directory = yield* call("GET", setup.directoryPath, alice.token);
+      expect(directory.status).toBe(200);
+      expect(yield* Effect.promise(() => directory.json())).toMatchObject({
+        teamId: setup.teamId,
+        hosts: [
+          { grantId: extraGrant.grantId, profile: "viewer", approvalId: challenge.approvalId },
+        ],
+      });
+      yield* sql`UPDATE ws_connect_sessions SET expires_at = ${expiresAt(now + 82)} WHERE user_id = ${aliceId}`;
+      const device = dpop(setup.assertionPath, alice.token);
+      const response = yield* setup.issue(device.proof);
+      expect(response.status).toBe(200);
+      const lease = (yield* Effect.promise(() => response.json())) as {
+        readonly assertion: string;
+        readonly leaseExpiresAt: string;
+      };
+      expect(lease.leaseExpiresAt).toBe(expiresAt(now + 82));
+      const claims = yield* decodeScopedAssertion(
+        signedPayload(
+          Redacted.make(lease.assertion),
+          started.relaySigningPublicKey,
+          TEAM_HOST_SCOPED_ASSERTION_TYP,
+        ),
+      );
+      expect(claims).toMatchObject({
+        exp: now + 82,
+        teamId: setup.teamId,
+        approvalId: challenge.approvalId,
+        sub: aliceId,
+        grantId: extraGrant.grantId,
+        grantVersion: 1,
+        profile: "viewer",
+        permissions: TEAM_HOST_PERMISSIONS.viewer,
+        cnf: { jkt: device.thumbprint },
+      });
+      const path = issuePath(enrollment.enrollmentId);
+      const anchor = yield* api.issueAssertion({
+        headers: { ...alice.headers, dpop: dpop(path, alice.token).proof },
+        params: enrollment,
+        payload: { environmentId },
+      });
+      expect(
+        yield* decodeAssertion(
+          signedPayload(anchor.assertion, started.relaySigningPublicKey, "t3-team-host+jwt"),
+        ),
+      ).toMatchObject({ teamId: started.teamId, grantId: anchorGrant.grantId, exp: now + 300 });
+    }),
+  );
+
+  it.effect("refuses mismatched or stale host proofs without storing an approval", () =>
+    Effect.gen(function* () {
+      const setup = yield* linkFixture();
+      const { admin, bob, call, sql, started } = setup;
+      const anchor = `${scopedHosts(started.teamId)}/${started.enrollmentId}/link`;
+      yield* expectCode(
+        yield* call("POST", anchor, admin.token, { profile: "viewer" }),
+        409,
+        "team_host_conflict",
+      );
+      const stale = yield* setup.beginLink();
+      const current = yield* setup.beginLink();
+      expect(current.approvalId).not.toBe(stale.approvalId);
+      expect(current.jti).not.toBe(stale.jti);
+      const wrongKey = NodeCrypto.generateKeyPairSync("ed25519").privateKey;
+      const invalid = [
+        setup.hostProof(stale),
+        setup.hostProof(current, undefined, wrongKey),
+        setup.hostProof(current, undefined, undefined, "t3-team-host-enrollment+jwt"),
+        ...[
+          { iss: "t3-env:other-host" },
+          { aud: "https://other-relay.example.test" },
+          { sub: "other-host" },
+          { environmentId: "other-host" },
+          { enrollmentId: "other-enrollment" },
+          { teamId: started.teamId },
+          { teamName: "Other name" },
+          { accountId: aliceId },
+          { approvalId: "other-approval" },
+          { jti: "other-proof-jti" },
+          { challengeId: "other-challenge-jti" },
+          { relayKeyThumbprint: "A".repeat(43) },
+          { iat: now + 31 },
+          { exp: now + 301 },
+          { permissions: TEAM_HOST_PERMISSIONS["trusted-operator"] },
+          { profile: "trusted-operator", permissions: TEAM_HOST_PERMISSIONS["trusted-operator"] },
+        ].map((claims) => setup.hostProof(current, claims)),
+      ];
+      for (const proof of invalid) {
+        yield* expectCode(yield* setup.complete(proof), 400, "team_host_link_proof_invalid");
+      }
+      const getApproval = sql`
+        SELECT approval_id, approval_profile FROM ws_team_host_enrollment_teams
+        WHERE team_id = ${setup.teamId}
+      `;
+      const auditActions = sql`
+        SELECT action, details FROM ws_connect_audit_events WHERE team_id = ${setup.teamId}
+        ORDER BY action
+      `;
+      expect(yield* getApproval).toEqual([]);
+      expect(yield* auditActions).toHaveLength(2);
+      yield* sql`UPDATE ws_connect_teams SET name = 'Renamed' WHERE id = ${setup.teamId}`;
+      yield* expectCode(
+        yield* setup.complete(setup.hostProof(current)),
+        400,
+        "team_host_link_proof_invalid",
+      );
+      const renamed = yield* setup.beginLink();
+      expect(renamed.teamName).toBe("Renamed");
+      yield* sql`ALTER TABLE ws_connect_audit_events ADD CONSTRAINT reject_approval CHECK (action <> 'host.link_approve')`;
+      yield* expectCode(yield* setup.complete(setup.hostProof(renamed)), 500, "team_host_internal");
+      expect(yield* getApproval).toEqual([]);
+      yield* sql`ALTER TABLE ws_connect_audit_events DROP CONSTRAINT reject_approval`;
+      expect((yield* setup.complete(setup.hostProof(renamed))).status).toBe(200);
+      expect(yield* getApproval).toEqual([
+        { approval_id: renamed.approvalId, approval_profile: "viewer" },
+      ]);
+      expect(yield* auditActions).toContainEqual({
+        action: "host.link_approve",
+        details: {
+          before: null,
+          after: { approvalId: renamed.approvalId, profile: "viewer" },
+          grantsRevoked: 0,
+        },
+      });
+      yield* expectCode(yield* setup.complete(setup.hostProof(renamed)), 409, "team_host_conflict");
+
+      const expiring = yield* setup.beginLink();
+      yield* TestClock.setTime(expiring.exp * 1_000);
+      yield* expectCode(
+        yield* call("POST", `${setup.linkPath}/complete`, bob.token, setup.hostProof(expiring)),
+        409,
+        "team_host_conflict",
+      );
+      expect(yield* getApproval).toEqual([
+        { approval_id: renamed.approvalId, approval_profile: "viewer" },
+      ]);
+    }),
+  );
+
+  it.effect("authorizes scoped writes before the bounded body read and hides other teams", () =>
+    Effect.gen(function* () {
+      const setup = yield* linkFixture({ withAccountRoutes: true });
+      const { admin, alice, bob, handle, call, sql, enrollment, teamId } = setup;
+      const discovery = yield* call("GET", WS_CONNECT_CAPABILITIES_PATH, "");
+      expect(discovery.status).toBe(200);
+      expect(yield* Effect.promise(() => discovery.json())).toMatchObject({
+        teamHostLinksV1: true,
+      });
+      const enabled = yield* setup.approve();
+      yield* setup.grant(enabled.approvalId);
+
+      const invalid = "A".repeat(43);
+      const unknownTeam = NodeCrypto.randomUUID();
+      const pendingId = NodeCrypto.randomUUID();
+      const closedId = NodeCrypto.randomUUID();
+      yield* sql`
+        INSERT INTO ws_connect_users (user_id, username, role, state, enabled, closed_at, library_disposition)
+        VALUES (${pendingId}, 'pending-fixture', 'member', 'pending', false, NULL, NULL),
+          (${closedId}, 'closed-fixture', 'member', 'closed', false, statement_timestamp(), 'kept')
+      `;
+      const roleError = "team_host_admin_required";
+      const hidden = "team_host_not_found";
+      const tokenError = "team_host_auth_invalid";
+      const enrollments = `${setup.directoryPath}/enrollments`;
+      const globalDisable = `/v1/ws-connect/admin/hosts/${enrollment.enrollmentId}/disable`;
+      const requests = [
+        ["POST", setup.linkPath, invalid, 401, tokenError],
+        ["POST", setup.linkPath, alice.token, 403, roleError],
+        ["POST", setup.linkPath, admin.token, 404, hidden],
+        [
+          "POST",
+          `${scopedHosts(unknownTeam)}/${enrollment.enrollmentId}/link`,
+          admin.token,
+          404,
+          hidden,
+        ],
+        ["POST", `${setup.linkPath}/complete`, alice.token, 403, roleError],
+        ["POST", `${setup.linkPath}/complete`, admin.token, 404, hidden],
+        ["POST", enrollments, bob.token, 403, roleError],
+        ["POST", `${enrollments}/${enrollment.enrollmentId}/complete`, bob.token, 403, roleError],
+        ["POST", globalDisable, bob.token, 403, roleError],
+        ["PUT", setup.grantPath, alice.token, 403, roleError],
+        ["PUT", `${setup.hostPath}/grants/${pendingId}`, bob.token, 404, hidden],
+        ["PUT", `${setup.hostPath}/grants/${closedId}`, bob.token, 404, hidden],
+        ["PUT", `${setup.hostPath}/grants/${adminId}`, bob.token, 404, hidden],
+        ["POST", setup.assertionPath, bob.token, 403, "team_host_grant_required"],
+        ["POST", setup.assertionPath, admin.token, 404, hidden],
+        ["POST", setup.assertionPath, alice.token, 401, "team_host_proof_invalid"],
+      ] as const;
+      for (const [method, path, token, status, code] of requests) {
+        let pulled = false;
+        const request: RequestInit & { duplex: "half" } = {
+          method,
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body: new ReadableStream<Uint8Array>(
+            {
+              pull(controller) {
+                pulled = true;
+                controller.enqueue(new Uint8Array([123]));
+                controller.close();
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          duplex: "half",
+        };
+        yield* expectCode(yield* handle(new Request(`${issuer}${path}`, request)), status, code);
+        expect(pulled).toBe(false);
+      }
+      for (const path of [
+        setup.directoryPath,
+        scopedHosts(unknownTeam),
+        `${setup.hostPath}/grants`,
+      ]) {
+        yield* expectCode(yield* call("GET", path, admin.token), 404, hidden);
+      }
+      yield* expectCode(yield* call("DELETE", setup.linkPath, admin.token), 404, hidden);
+      expect(
+        yield* setup.scopedApi.listHosts({
+          headers: bob.headers,
+          params: { teamId },
+        }),
+      ).toMatchObject({ hosts: [], links: [{ approvalId: enabled.approvalId }] });
+
+      const sendBody = (body: ReadableStream<Uint8Array>) => {
+        const request: RequestInit & { duplex: "half" } = {
+          method: "POST",
+          headers: { ...bob.headers, "content-type": "application/json" },
+          body,
+          duplex: "half",
+        };
+        return handle(new Request(`${issuer}${setup.linkPath}`, request));
+      };
+      const oversized = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new Uint8Array(4_097));
+          controller.close();
+        },
+      });
+      expect((yield* sendBody(oversized)).status).toBe(413);
+      const reading = yield* Deferred.make<void>();
+      const stalled = new ReadableStream<Uint8Array>(
+        {
+          pull() {
+            Deferred.doneUnsafe(reading, Effect.void);
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      const request = yield* sendBody(stalled).pipe(Effect.forkScoped);
+      yield* Deferred.await(reading);
+      yield* TestClock.adjust("2 seconds");
+      expect((yield* Fiber.join(request)).status).toBe(400);
+      expect(
+        yield* sql`SELECT 1 FROM ws_team_host_link_challenges WHERE team_id = ${teamId}`,
+      ).toEqual([]);
+    }),
+  );
+
+  it.effect("requires fresh grants after reapproval, detach, membership changes and archive", () =>
+    Effect.gen(function* () {
+      const setup = yield* linkFixture({ withAccountRoutes: true });
+      const { admin, alice, bob, api, call, enrollment, environmentId, teamId } = setup;
+      const enrollmentId = enrollment.enrollmentId;
+      const params = { enrollmentId, teamId };
+      const anchorPath = issuePath(enrollmentId);
+      const anchorIssue = () =>
+        call(
+          "POST",
+          anchorPath,
+          alice.token,
+          { environmentId },
+          dpop(anchorPath, alice.token).proof,
+        );
+      const assertNoGrant = (response: Response) =>
+        expectCode(response, 403, "team_host_grant_required");
+      yield* api.putGrant({
+        headers: admin.headers,
+        params: { enrollmentId, accountId: aliceId },
+        payload: { expectedVersion: 0, enabled: true },
+      });
+      const old = yield* setup.approve("trusted-operator");
+      yield* setup.grant(old.approvalId, "trusted-operator");
+      const fresh = yield* setup.approve("viewer");
+      expect(fresh.approvalId).not.toBe(old.approvalId);
+      yield* assertNoGrant(yield* setup.issue());
+      yield* expectCode(
+        yield* call("PUT", setup.grantPath, bob.token, {
+          expectedApprovalId: old.approvalId,
+          expectedVersion: 0,
+          enabled: true,
+        }),
+        409,
+        "team_host_conflict",
+      );
+      yield* setup.grant(fresh.approvalId);
+      yield* expectCode(
+        yield* call("POST", `${TEAM_HOST_RELAY_PATH}/${enrollmentId}/disable`, admin.token, {
+          expectedRevision: enrollment.revision,
+        }),
+        409,
+        "team_host_conflict",
+      );
+      const pending = yield* setup.beginLink();
+      const detach = yield* setup.detach();
+      expect(detach.status).toBe(200);
+      expect(yield* Effect.promise(() => detach.json())).toEqual({ ...params, detached: true });
+      const repeated = yield* setup.detach();
+      expect(yield* Effect.promise(() => repeated.json())).toEqual({ ...params, detached: false });
+      yield* expectCode(yield* setup.complete(setup.hostProof(pending)), 409, "team_host_conflict");
+      yield* assertNoGrant(yield* setup.issue());
+      expect((yield* anchorIssue()).status).toBe(200);
+
+      const approved = yield* setup.approve();
+      yield* setup.grant(approved.approvalId);
+      const memberPath = `/v1/ws-connect/teams/${teamId}/members/${aliceId}`;
+      expect((yield* call("DELETE", memberPath, bob.token)).status).toBe(204);
+      yield* expectCode(yield* setup.issue(), 404, "team_host_not_found");
+      expect((yield* anchorIssue()).status).toBe(200);
+      expect((yield* call("PUT", memberPath, bob.token, { role: "member" })).status).toBe(200);
+      const grants = yield* setup.scopedApi.listGrants({ headers: bob.headers, params });
+      expect(grants.grants).toMatchObject([{ enabled: false, version: 2 }]);
+      yield* assertNoGrant(yield* setup.issue());
+      yield* setup.scopedApi.putGrant({
+        headers: bob.headers,
+        params: { ...params, accountId: aliceId },
+        payload: { expectedApprovalId: approved.approvalId, expectedVersion: 2, enabled: true },
+      });
+
+      const duringArchive = yield* setup.beginLink();
+      const archivePath = `/v1/ws-connect/admin/teams/${teamId}`;
+      expect((yield* call("PATCH", archivePath, admin.token, { archived: true })).status).toBe(200);
+      yield* expectCode(yield* setup.issue(), 404, "team_host_not_found");
+      expect((yield* anchorIssue()).status).toBe(200);
+      expect((yield* call("PATCH", archivePath, admin.token, { archived: false })).status).toBe(
+        200,
+      );
+      yield* expectCode(
+        yield* setup.complete(setup.hostProof(duringArchive)),
+        409,
+        "team_host_conflict",
+      );
+      yield* assertNoGrant(yield* setup.issue());
+      expect(yield* setup.scopedApi.listHosts({ headers: bob.headers, params })).toEqual({
+        teamId,
+        hosts: [],
+        links: [],
+      });
+    }),
+  );
+
+  it.effect("stops scoped issuance when an account is disabled, signed out, or closed", () =>
+    Effect.gen(function* () {
+      const setup = yield* linkFixture({ withAccountRoutes: true });
+      const { admin, alice, call, sql, environmentId, assertionPath } = setup;
+      const approval = yield* setup.approve();
+      yield* setup.grant(approval.approvalId);
+      const bound = dpop(assertionPath, alice.token).proof;
+      for (const proof of [
+        dpop(issuePath(setup.enrollment.enrollmentId), alice.token).proof,
+        dpop(assertionPath, admin.token).proof,
+        dpop(assertionPath, alice.token, { omitHash: true }).proof,
+        dpop(assertionPath, alice.token, { iat: now - 301 }).proof,
+      ]) {
+        yield* expectCode(yield* setup.issue(proof), 401, "team_host_proof_invalid");
+      }
+      expect((yield* setup.issue(bound)).status).toBe(200);
+      yield* expectCode(yield* setup.issue(bound), 401, "team_host_proof_invalid");
+      yield* expectCode(
+        yield* call(
+          "POST",
+          assertionPath,
+          alice.token,
+          { environmentId: "other" },
+          dpop(assertionPath, alice.token).proof,
+        ),
+        403,
+        "team_host_grant_required",
+      );
+      const accountPath = `/v1/ws-connect/admin/users/${aliceId}`;
+      expect(
+        (yield* call("POST", `${accountPath}/status`, admin.token, { enabled: false })).status,
+      ).toBe(200);
+      yield* expectCode(yield* setup.issue(), 401, "team_host_auth_invalid");
+      expect(
+        (yield* call("POST", `${accountPath}/status`, admin.token, { enabled: true })).status,
+      ).toBe(200);
+      const newSession = Effect.fn("TeamHostFixture.newSession")(function* () {
+        const token = NodeCrypto.randomBytes(32).toString("base64url");
+        yield* sql`
+          INSERT INTO ws_connect_sessions (user_id, token_digest, expires_at)
+          VALUES (${aliceId}, ${accessTokenDigest(token)}, ${expiresAt(now + 3600)})
+        `;
+        return token;
+      });
+      const fresh = yield* newSession();
+      const issue = (token: string) =>
+        call("POST", assertionPath, token, { environmentId }, dpop(assertionPath, token).proof);
+      expect((yield* issue(fresh)).status).toBe(200);
+      expect((yield* call("POST", WS_CONNECT_AUTH_PATHS.logoutAll, fresh)).status).toBe(204);
+      yield* expectCode(yield* issue(fresh), 401, "team_host_auth_invalid");
+      const last = yield* newSession();
+      expect((yield* issue(last)).status).toBe(200);
+      expect((yield* call("DELETE", accountPath, admin.token)).status).toBe(200);
+      yield* expectCode(yield* issue(last), 401, "team_host_auth_invalid");
+      expect(yield* sql`SELECT 1 FROM ws_team_host_grants WHERE account_id = ${aliceId}`).toEqual(
+        [],
+      );
+    }),
+  );
+
+  it.effect(
+    "enrolls a nonlegacy anchor with v1 signing and provides a separate global disable",
+    () =>
+      Effect.gen(function* () {
+        const setup = yield* linkFixture();
+        const { api, scopedApi, admin, bob, alice, call, sql, teamId } = setup;
+        yield* sql`INSERT INTO ws_connect_team_members (team_id, user_id, role) VALUES (${teamId}, ${adminId}, 'member')`;
+        const started = yield* scopedApi.startEnrollment({
+          headers: admin.headers,
+          params: { teamId },
+          payload: { environmentId: EnvironmentId.make("scoped-anchor"), expectedRevision: 0 },
+        });
+        expect(started.teamId).toBe(teamId);
+        const current = yield* scopedApi.completeEnrollment({
+          headers: admin.headers,
+          params: { teamId, enrollmentId: started.enrollmentId },
+          payload: hostAcceptance(started),
+        });
+        const params = { teamId, enrollmentId: current.enrollmentId };
+        const grant = yield* scopedApi.putGrant({
+          headers: bob.headers,
+          params: { ...params, accountId: aliceId },
+          payload: { expectedApprovalId: null, expectedVersion: 0, enabled: true },
+        });
+        const legacy = yield* api.listEnrollments({ headers: admin.headers });
+        expect(legacy.enrollments.map((row) => row.enrollmentId)).toEqual([
+          setup.enrollment.enrollmentId,
+        ]);
+        expect(yield* scopedApi.listEnrollments({ headers: admin.headers, params })).toEqual({
+          teamId,
+          enrollments: [current],
+        });
+        const path = `${scopedHosts(teamId)}/${current.enrollmentId}/assertions`;
+        const { assertion } = yield* scopedApi.issueAssertion({
+          headers: { ...alice.headers, dpop: dpop(path, alice.token).proof },
+          params,
+          payload: { environmentId: current.environmentId },
+        });
+        expect(
+          yield* decodeAssertion(
+            signedPayload(assertion, started.relaySigningPublicKey, "t3-team-host+jwt"),
+          ),
+        ).toMatchObject({ teamId, grantId: grant.grantId });
+        yield* expectCode(
+          yield* call("DELETE", `${scopedHosts(teamId)}/${current.enrollmentId}/link`, bob.token),
+          409,
+          "team_host_conflict",
+        );
+
+        yield* sql`DELETE FROM ws_connect_team_members WHERE team_id = ${teamId} AND user_id = ${adminId}`;
+        const approval = yield* setup.approve();
+        yield* setup.grant(approval.approvalId);
+        expect(
+          yield* scopedApi.disableEnrollment({
+            headers: admin.headers,
+            params: setup.enrollment,
+            payload: { expectedRevision: setup.enrollment.revision },
+          }),
+        ).toEqual({
+          enrollmentId: setup.enrollment.enrollmentId,
+          revision: setup.enrollment.revision + 1,
+          status: "disabled",
+        });
+        yield* expectCode(yield* setup.issue(), 403, "team_host_grant_required");
+        expect(yield* scopedApi.listHosts({ headers: alice.headers, params })).toMatchObject({
+          hosts: [{ enrollmentId: current.enrollmentId, approvalId: null }],
+        });
+      }),
+  );
   it.effect("restores active, pending and disabled enrollments with grants revoked", () =>
     Effect.gen(function* () {
       const { admin, alice, api, call, db } = yield* fixture();
@@ -598,7 +1453,7 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
 
   it.effect("keeps signed legacy enrollments and grants usable after the team migration", () =>
     Effect.gen(function* () {
-      const { admin, alice, bob, api, call, sql, legacy } = yield* fixture(undefined, true);
+      const { admin, alice, bob, api, call, sql, legacy } = yield* fixture({ migrateHosts: true });
       if (!legacy) return yield* Effect.die("No migrated hosts in the fixture");
       const { active, pending, grantId } = legacy;
       const { teamId, enrollmentId, environmentId } = active.started;
@@ -859,9 +1714,7 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
             ),
             duplex: "half",
           };
-          const response = yield* Effect.promise(() =>
-            handle(new Request(`${issuer}${path}`, request)),
-          );
+          const response = yield* handle(new Request(`${issuer}${path}`, request));
           expect
             .soft([response.status, read], `${method} ${path} with expected ${code}`)
             .toEqual([status, false]);
@@ -1431,9 +2284,11 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
     Effect.gen(function* () {
       const reachedFence = yield* Deferred.make<void>();
       const release = yield* Deferred.make<void>();
-      const { admin, alice, api, call, sql, realPostgres } = yield* fixture(
-        Deferred.succeed(reachedFence, undefined).pipe(Effect.andThen(Deferred.await(release))),
-      );
+      const { admin, alice, api, call, sql, realPostgres } = yield* fixture({
+        beforeSign: Deferred.succeed(reachedFence, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+        ),
+      });
       const environmentId = EnvironmentId.make("fenced-env");
       const started = yield* api.startEnrollment({
         headers: admin.headers,

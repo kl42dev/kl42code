@@ -4,6 +4,7 @@ import * as HttpApiGroup from "effect/http-api/HttpApiGroup";
 import * as Schema from "effect/Schema";
 
 import { EnvironmentId, IsoDateTime } from "./baseSchemas.ts";
+import { WS_CONNECT_TEAM_PATHS, WsConnectTeamId, WsConnectTeamName } from "./wsConnectAuth.ts";
 
 export const TEAM_HOST_RELAY_PATH = "/v1/ws-connect/team-hosts";
 
@@ -73,11 +74,11 @@ const EnrollmentRecord = Schema.Struct({
 });
 export type TeamHostEnrollmentRecord = typeof EnrollmentRecord.Type;
 
-const StartEnrollmentRequest = Schema.Struct({
+export const TeamHostStartEnrollmentRequest = Schema.Struct({
   environmentId: EnvironmentId,
   expectedRevision: Precondition,
 });
-export type TeamHostStartEnrollmentRequest = typeof StartEnrollmentRequest.Type;
+export type TeamHostStartEnrollmentRequest = typeof TeamHostStartEnrollmentRequest.Type;
 
 const StartEnrollmentResponse = Schema.Struct({
   teamId: TeamHostOpaqueId,
@@ -91,14 +92,14 @@ const StartEnrollmentResponse = Schema.Struct({
 });
 export type TeamHostStartEnrollmentResponse = typeof StartEnrollmentResponse.Type;
 
-const CompleteEnrollmentRequest = Schema.Struct({
+export const TeamHostCompleteEnrollmentRequest = Schema.Struct({
   expectedRevision: Precondition,
   proof: Proof,
   reviewedHostKeyThumbprint: TeamHostKeyThumbprint,
   reviewedOrigins: TeamHostApprovedOrigins,
   reviewedProfile: TeamHostRelayProfile,
 });
-export type TeamHostCompleteEnrollmentRequest = typeof CompleteEnrollmentRequest.Type;
+export type TeamHostCompleteEnrollmentRequest = typeof TeamHostCompleteEnrollmentRequest.Type;
 
 const Grant = Schema.Struct({
   enrollmentId: TeamHostOpaqueId,
@@ -111,12 +112,12 @@ const Grant = Schema.Struct({
 });
 export type TeamHostGrant = typeof Grant.Type;
 
-const PutGrantRequest = Schema.Struct({
+export const TeamHostPutGrantRequest = Schema.Struct({
   expectedVersion: Precondition,
   enabled: Schema.Boolean,
   profile: Schema.optionalKey(TeamHostRelayProfile),
 });
-export type TeamHostPutGrantRequest = typeof PutGrantRequest.Type;
+export type TeamHostPutGrantRequest = typeof TeamHostPutGrantRequest.Type;
 
 const GrantedHost = Schema.Struct({
   environmentId: EnvironmentId,
@@ -131,10 +132,12 @@ export type TeamHostGrantedHost = typeof GrantedHost.Type;
 
 const AssertionResponse = Schema.Struct({ assertion: Proof, leaseExpiresAt: IsoDateTime });
 export type TeamHostAssertionResponse = typeof AssertionResponse.Type;
+export const TeamHostIssueAssertionRequest = Schema.Struct({ environmentId: EnvironmentId });
+export const TeamHostDisableEnrollmentRequest = Schema.Struct({ expectedRevision: Precondition });
 
 const errorResponses = [
   Schema.Struct({
-    code: Schema.Literal("team_host_enrollment_proof_invalid"),
+    code: Schema.Literals(["team_host_enrollment_proof_invalid", "team_host_link_proof_invalid"]),
   }).annotate({ httpApiStatus: 400 }),
   Schema.Struct({
     code: Schema.Literals(["team_host_auth_invalid", "team_host_proof_invalid"]),
@@ -168,7 +171,7 @@ const teamHosts = HttpApiGroup.make("teamHosts")
       ...common,
       params: enrollmentParams,
       headers: { ...bearerHeaders, dpop: Schema.optionalKey(Schema.String) },
-      payload: Schema.Struct({ environmentId: EnvironmentId }),
+      payload: TeamHostIssueAssertionRequest,
       success: AssertionResponse,
     }),
     HttpApiEndpoint.get("listEnrollments", `${TEAM_HOST_RELAY_PATH}/enrollments`, {
@@ -180,7 +183,7 @@ const teamHosts = HttpApiGroup.make("teamHosts")
     }),
     HttpApiEndpoint.post("startEnrollment", `${TEAM_HOST_RELAY_PATH}/enrollments`, {
       ...common,
-      payload: StartEnrollmentRequest,
+      payload: TeamHostStartEnrollmentRequest,
       success: StartEnrollmentResponse,
     }),
     HttpApiEndpoint.post(
@@ -189,14 +192,14 @@ const teamHosts = HttpApiGroup.make("teamHosts")
       {
         ...common,
         params: enrollmentParams,
-        payload: CompleteEnrollmentRequest,
+        payload: TeamHostCompleteEnrollmentRequest,
         success: EnrollmentRecord,
       },
     ),
     HttpApiEndpoint.post("disableEnrollment", `${TEAM_HOST_RELAY_PATH}/:enrollmentId/disable`, {
       ...common,
       params: enrollmentParams,
-      payload: Schema.Struct({ expectedRevision: Precondition }),
+      payload: TeamHostDisableEnrollmentRequest,
       success: EnrollmentRecord,
     }),
     HttpApiEndpoint.get("listGrants", `${TEAM_HOST_RELAY_PATH}/:enrollmentId/grants`, {
@@ -207,10 +210,140 @@ const teamHosts = HttpApiGroup.make("teamHosts")
     HttpApiEndpoint.put("putGrant", `${TEAM_HOST_RELAY_PATH}/:enrollmentId/grants/:accountId`, {
       ...common,
       params: { ...enrollmentParams, accountId: TeamHostOpaqueId },
-      payload: PutGrantRequest,
+      payload: TeamHostPutGrantRequest,
       success: Grant,
     }),
   )
   .annotate(HttpApi.PayloadParseOptions, { onExcessProperty: "error" });
 
 export const TeamHostRelayApi = HttpApi.make("TeamHostRelayApi").add(teamHosts);
+
+const hostsPath = `${WS_CONNECT_TEAM_PATHS.team}/hosts` as const;
+const hostPath = `${hostsPath}/:enrollmentId` as const;
+export const teamHostScopedAssertionPath = (teamId: string, enrollmentId: string) =>
+  `${WS_CONNECT_TEAM_PATHS.teams}/${encodeURIComponent(teamId)}/hosts/${encodeURIComponent(enrollmentId)}/assertions`;
+
+const teamParams = { teamId: WsConnectTeamId };
+const hostParams = { ...teamParams, ...enrollmentParams };
+const ApprovalId = Schema.NullOr(TeamHostOpaqueId);
+const ScopedGrant = Schema.Struct({
+  ...Grant.fields,
+  teamId: WsConnectTeamId,
+  approvalId: ApprovalId,
+});
+const ScopedHost = Schema.Struct({ ...GrantedHost.fields, approvalId: ApprovalId });
+const Link = Schema.Struct({
+  teamId: WsConnectTeamId,
+  environmentId: EnvironmentId,
+  enrollmentId: TeamHostOpaqueId,
+  approvalId: ApprovalId,
+  profile: TeamHostRelayProfile,
+  permissions: TeamHostRelayPermissions,
+});
+
+export const TeamHostStartLinkRequest = Schema.Struct({ profile: TeamHostRelayProfile });
+const StartLinkResponse = Schema.Struct({
+  ...Link.fields,
+  approvalId: TeamHostOpaqueId,
+  teamName: WsConnectTeamName,
+  challenge: Proof,
+  challengeExpiresAt: IsoDateTime,
+});
+export const TeamHostCompleteLinkRequest = Schema.Struct({ proof: Proof });
+const CompleteLinkResponse = Schema.Struct({ ...Link.fields, approvalId: TeamHostOpaqueId });
+const DetachLinkResponse = Schema.Struct({ ...hostParams, detached: Schema.Boolean });
+export const TeamHostPutScopedGrantRequest = Schema.Struct({
+  ...TeamHostPutGrantRequest.fields,
+  expectedApprovalId: ApprovalId,
+});
+const ScopedDirectory = Schema.Struct({
+  teamId: WsConnectTeamId,
+  hosts: Schema.Array(ScopedHost),
+  links: Schema.optionalKey(Schema.Array(Link)),
+});
+const DisabledHost = Schema.Struct({
+  enrollmentId: TeamHostOpaqueId,
+  revision: TeamHostRevision,
+  status: Schema.Literal("disabled"),
+});
+
+export type TeamHostStartLinkResponse = typeof StartLinkResponse.Type;
+export type TeamHostCompleteLinkResponse = typeof CompleteLinkResponse.Type;
+export type TeamHostDetachLinkResponse = typeof DetachLinkResponse.Type;
+export type TeamHostPutScopedGrantRequest = typeof TeamHostPutScopedGrantRequest.Type;
+export type TeamHostScopedDirectory = typeof ScopedDirectory.Type;
+export type TeamHostScopedGrant = typeof ScopedGrant.Type;
+export type TeamHostDisabledHost = typeof DisabledHost.Type;
+
+const scopedTeamHosts = HttpApiGroup.make("scopedTeamHosts")
+  .add(
+    HttpApiEndpoint.get("listHosts", hostsPath, {
+      ...common,
+      params: teamParams,
+      success: ScopedDirectory,
+    }),
+    HttpApiEndpoint.get("listEnrollments", `${hostsPath}/enrollments`, {
+      ...common,
+      params: teamParams,
+      success: Schema.Struct({
+        teamId: WsConnectTeamId,
+        enrollments: Schema.Array(EnrollmentRecord),
+      }),
+    }),
+    HttpApiEndpoint.post("startEnrollment", `${hostsPath}/enrollments`, {
+      ...common,
+      params: teamParams,
+      payload: TeamHostStartEnrollmentRequest,
+      success: StartEnrollmentResponse,
+    }),
+    HttpApiEndpoint.post("completeEnrollment", `${hostsPath}/enrollments/:enrollmentId/complete`, {
+      ...common,
+      params: hostParams,
+      payload: TeamHostCompleteEnrollmentRequest,
+      success: EnrollmentRecord,
+    }),
+    HttpApiEndpoint.post("startLink", `${hostPath}/link`, {
+      ...common,
+      params: hostParams,
+      payload: TeamHostStartLinkRequest,
+      success: StartLinkResponse,
+    }),
+    HttpApiEndpoint.post("completeLink", `${hostPath}/link/complete`, {
+      ...common,
+      params: hostParams,
+      payload: TeamHostCompleteLinkRequest,
+      success: CompleteLinkResponse,
+    }),
+    HttpApiEndpoint.delete("detachLink", `${hostPath}/link`, {
+      ...common,
+      params: hostParams,
+      success: DetachLinkResponse,
+    }),
+    HttpApiEndpoint.get("listGrants", `${hostPath}/grants`, {
+      ...common,
+      params: hostParams,
+      success: Schema.Struct({ approvalId: ApprovalId, grants: Schema.Array(ScopedGrant) }),
+    }),
+    HttpApiEndpoint.put("putGrant", `${hostPath}/grants/:accountId`, {
+      ...common,
+      params: { ...hostParams, accountId: TeamHostOpaqueId },
+      payload: TeamHostPutScopedGrantRequest,
+      success: ScopedGrant,
+    }),
+    HttpApiEndpoint.post("issueAssertion", `${hostPath}/assertions`, {
+      ...common,
+      params: hostParams,
+      headers: { ...bearerHeaders, dpop: Schema.optionalKey(Schema.String) },
+      payload: TeamHostIssueAssertionRequest,
+      success: AssertionResponse,
+    }),
+    HttpApiEndpoint.post("disableEnrollment", "/v1/ws-connect/admin/hosts/:enrollmentId/disable", {
+      ...common,
+      params: enrollmentParams,
+      payload: TeamHostDisableEnrollmentRequest,
+      success: DisabledHost,
+    }),
+  )
+  .annotate(HttpApi.PayloadParseOptions, { onExcessProperty: "error" });
+
+export const TeamHostScopedRelayApi = HttpApi.make("TeamHostScopedRelayApi").add(scopedTeamHosts);

@@ -426,6 +426,36 @@ describe("WS Connect administrator guard", () => {
               },
             },
           ]);
+
+          yield* sql`
+            INSERT INTO ws_team_host_link_challenges (
+              enrollment_id, team_id, team_name, initiating_account_id,
+              challenge_id, approval_id, issued_at, expires_at, profile
+            ) VALUES (
+              ${enrollment}, ${extra.id}, ${extra.name}, ${first.account.userId},
+              'fixture-link-challenge', 'fixture-link-approval', 1, 2, 'viewer'
+            )
+          `;
+          yield* teams.setArchived(first.accessToken, extra.id, true);
+          yield* teams.setArchived(first.accessToken, extra.id, false);
+          expect(yield* linkRows).toEqual([originalLinks[0]]);
+          expect(
+            yield* sql`SELECT 1 FROM ws_team_host_link_challenges WHERE team_id = ${extra.id}`,
+          ).toEqual([]);
+          expect(yield* grantRows).toEqual([{ grant_id: "kept-grant", enabled: true, version: 1 }]);
+          expect(
+            yield* sql`SELECT details FROM ws_connect_audit_events WHERE action = 'team.archive' AND team_id = ${extra.id}`,
+          ).toEqual([
+            {
+              details: {
+                before: { archivedAt: null },
+                after: { archivedAt: expect.any(String) },
+                grantsRevoked: 0,
+                linksRevoked: 1,
+                challengesRevoked: 1,
+              },
+            },
+          ]);
         }),
       ),
   );

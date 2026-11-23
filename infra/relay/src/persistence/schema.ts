@@ -304,4 +304,5 @@ export {
   wsTeamHostEnrollments,
   wsTeamHostEnrollmentTeams,
   wsTeamHostGrants,
+  wsTeamHostLinkChallenges,
 } from "./wsTeamHostSchema.ts";

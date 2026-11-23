@@ -8,12 +8,13 @@ const usersPath = "/v1/ws-connect/admin/users";
 const invitationsPath = "/v1/ws-connect/admin/invitations";
 const teamsPath = "/v1/ws-connect/teams";
 const adminTeamsPath = "/v1/ws-connect/admin/teams";
-const teamPath = `${teamsPath}/:teamId`;
+const teamPath = `${teamsPath}/:teamId` as const;
 
 export const WS_CONNECT_CAPABILITIES_PATH = "/v1/ws-connect/capabilities";
 export const WsConnectCapabilities = Schema.Struct({
   teamsV1: Schema.optionalKey(Schema.Boolean),
   accountAdminV2: Schema.optionalKey(Schema.Boolean),
+  teamHostLinksV1: Schema.optionalKey(Schema.Boolean),
 });
 export type WsConnectCapabilities = typeof WsConnectCapabilities.Type;
 

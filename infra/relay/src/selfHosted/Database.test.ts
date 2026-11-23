@@ -137,36 +137,35 @@ const seedAdminSession = Effect.fn("TeamsUpgradeFixture.seedAdminSession")(funct
 });
 
 describe("self-hosted teams migration", () => {
-  it.effect("refuses to migrate if the publisher migration is missing", () =>
-    Effect.gen(function* () {
-      const sql = yield* seedBaseline();
-      const before = yield* journal(sql);
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const missing = yield* path.fromFileUrl(
-        new URL(
-          "../../migrations/postgres/20261123001621_registry_publishers/migration.sql",
-          import.meta.url,
-        ),
-      );
-      const error = PlatformError.systemError({
-        _tag: "NotFound",
-        module: "FileSystem",
-        method: "access",
-        pathOrDescriptor: missing,
-      });
-      const fileSystem = FileSystem.make({
-        ...fs,
-        access: (name, options) =>
-          name === missing ? Effect.fail(error) : fs.access(name, options),
-      });
-      const result = yield* Database.migrate.pipe(
-        Effect.provideService(FileSystem.FileSystem, fileSystem),
-        Effect.result,
-      );
-      expect(result).toMatchObject({ _tag: "Failure", failure: error });
-      expect(yield* journal(sql)).toEqual(before);
-    }).pipe(Effect.provide(layerTestDatabase)),
+  it.effect.each(["20261123001621_registry_publishers", "20261123012526_team_host_link_approvals"])(
+    "refuses to migrate if %s is missing",
+    (migration) =>
+      Effect.gen(function* () {
+        const sql = yield* seedBaseline();
+        const before = yield* journal(sql);
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const missing = yield* path.fromFileUrl(
+          new URL(`../../migrations/postgres/${migration}/migration.sql`, import.meta.url),
+        );
+        const error = PlatformError.systemError({
+          _tag: "NotFound",
+          module: "FileSystem",
+          method: "access",
+          pathOrDescriptor: missing,
+        });
+        const fileSystem = FileSystem.make({
+          ...fs,
+          access: (name, options) =>
+            name === missing ? Effect.fail(error) : fs.access(name, options),
+        });
+        const result = yield* Database.migrate.pipe(
+          Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.result,
+        );
+        expect(result).toMatchObject({ _tag: "Failure", failure: error });
+        expect(yield* journal(sql)).toEqual(before);
+      }).pipe(Effect.provide(layerTestDatabase)),
   );
 
   it.effect("disables the statement timeout only while applying the migration", () =>
@@ -254,6 +253,9 @@ describe("self-hosted teams migration", () => {
           yield* sql`SELECT user_id FROM ${sql(table)} WHERE user_id IN (${oldNamespace}, ${newNamespace})`,
         ).toEqual([{ user_id: newNamespace }]);
       }
+      expect(
+        yield* sql`SELECT to_regclass('ws_team_host_link_challenges') IS NOT NULL AS present`,
+      ).toEqual([{ present: true }]);
       expect(yield* sql`SELECT to_regclass('ws_team_host_team') AS old_table`).toEqual([
         { old_table: null },
       ]);
@@ -265,6 +267,7 @@ describe("self-hosted teams migration", () => {
         "20261122223420_ws_connect_audit_events",
         "20261123000556_ws_connect_accounts",
         "20261123001621_registry_publishers",
+        "20261123012526_team_host_link_approvals",
       ]);
       yield* Database.migrate;
       expect(yield* journal(sql)).toEqual(afterJournal);

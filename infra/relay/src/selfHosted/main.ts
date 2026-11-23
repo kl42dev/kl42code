@@ -25,6 +25,7 @@ import * as HttpRouter from "effect/http/HttpRouter";
 import * as NetAddress from "effect/net/NetAddress";
 
 import * as TeamHostAccessApi from "../team-hosts/TeamHostAccessApi.ts";
+import * as TeamHostSigning from "../team-hosts/TeamHostSigning.ts";
 import * as Database from "./Database.ts";
 import { makeSelfHostedRoutes } from "./http.ts";
 import * as LocalAuth from "./LocalAuth.ts";
@@ -177,6 +178,17 @@ const serve = Effect.fn("wsConnect.cli.serve")(function* () {
     },
     { host, port },
   );
+  const teamHostSigning = yield* TeamHostSigning.config.pipe(
+    Effect.mapError(
+      (error) =>
+        new CommandError({
+          message:
+            error._tag === "TeamHostSigningConfigError"
+              ? error.message
+              : "WS Connect could not load Team Host signing configuration.",
+        }),
+    ),
+  );
   return yield* migrate.pipe(
     Effect.andThen(
       Effect.scoped(
@@ -190,7 +202,8 @@ const serve = Effect.fn("wsConnect.cli.serve")(function* () {
           return yield* Layer.launch(
             HttpRouter.serve(
               makeSelfHostedRoutes({
-                additionalRoutes: TeamHostAccessApi.layerFromConfig,
+                teamHostRoutes:
+                  teamHostSigning && TeamHostAccessApi.layerConfigured(teamHostSigning),
                 trustedProxy,
               }),
               { disableLogger: true },
