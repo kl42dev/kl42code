@@ -5,11 +5,16 @@ import { AtomRegistry } from "effect/reactivity";
 import { afterEach, beforeEach, vi } from "vite-plus/test";
 
 import { managedRelaySessionAtom } from "./managedRelayState.ts";
+import { WsConnectRequestError } from "./wsConnectHttp.ts";
+import { wsConnectSettingsIssue } from "./wsConnectSettings.ts";
+import { wsConnectIssueText } from "./wsConnectSettingsLabels.ts";
 import {
   createWsConnectSessionController,
   type WsConnectSessionStorage,
   wsConnectAccountAtom,
   wsConnectOriginAtom,
+  wsConnectSettingsCapabilitiesAtom,
+  wsConnectSettingsSessionAtom,
 } from "./wsConnectSession.ts";
 
 const origin = "https://connect.example.test";
@@ -56,6 +61,26 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers());
 
 describe("WS Connect account session", () => {
+  it("keeps the sign-in wait duration and allows sign-in after it ends", async () => {
+    const { controller, fetch, state } = fixture();
+    fetch
+      .mockResolvedValueOnce(
+        Response.json({ code: "rate_limited" }, { status: 429, headers: { "retry-after": "42" } }),
+      )
+      .mockResolvedValueOnce(auth(admin, firstToken));
+
+    await controller.signIn(credentials);
+    expect(state()).toMatchObject({ error: "rateLimited", retryAfterSeconds: 42 });
+    await controller.signIn(credentials);
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(42_000);
+    expect(state()).toMatchObject({ error: null, retryAfterSeconds: null });
+    await controller.signIn(credentials);
+    expect(state().account).toEqual(admin);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it.effect("ends the old account before activating a different relay", () =>
     Effect.gen(function* () {
       const next = "https://next.example.test";
@@ -591,5 +616,384 @@ describe("WS Connect account session", () => {
     await controller.signOut();
     expect(state()).toMatchObject({ account: null, error: "logoutFailed" });
     expect(storage.clear).toHaveBeenLastCalledWith(origin, firstToken);
+  });
+});
+
+describe("WS Connect upgraded settings", () => {
+  const capabilities = () => Response.json({ accountAdminV2: true, teamsV1: true, auditV1: true });
+  const password = "fixture-new-password";
+  const code = "C".repeat(43);
+  const ticket = "T".repeat(43);
+  const invitation = {
+    invitationId: "38f6e6df-5974-4f17-a645-1e576cff1cef",
+    userId: member.userId,
+    username: member.username,
+    purpose: "activate",
+    expiresAt,
+    redeemedAt: null,
+    ticketExpiresAt: null,
+  };
+  const teamId = "401b2509-bfdf-4a10-9634-3e897bc324f1";
+
+  it("hides and blocks both legacy account writes after discovering invitations", async () => {
+    const { controller, fetch, registry } = fixture();
+    fetch.mockResolvedValueOnce(capabilities()).mockResolvedValueOnce(auth(admin, firstToken));
+    expect(await controller.discoverSettings()).toEqual({
+      status: "ok",
+      value: { accountAdminV2: true, teamsV1: true, auditV1: true },
+    });
+    await controller.signIn({ ...credentials, deviceLabel: "Desktop app" });
+    await controller.createUser({ username: "member", password });
+    await controller.resetUserPassword(member.userId, { newPassword: password });
+
+    expect(registry.get(wsConnectSettingsCapabilitiesAtom).legacyWriteBlocked).toBe(true);
+    expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([
+      `${origin}/v1/ws-connect/capabilities`,
+      `${origin}/v1/ws-connect/auth/login`,
+    ]);
+    expect(JSON.parse(String(fetch.mock.calls[1]?.[1]?.body))).toHaveProperty(
+      "deviceLabel",
+      "Desktop app",
+    );
+  });
+
+  it("discovers the upgraded settings when a legacy write requires invitations", async () => {
+    const { controller, fetch, registry } = fixture();
+    fetch
+      .mockResolvedValueOnce(error(404))
+      .mockResolvedValueOnce(auth(admin, firstToken))
+      .mockResolvedValueOnce(Response.json({ code: "invitation_required" }, { status: 409 }))
+      .mockResolvedValueOnce(capabilities());
+
+    expect(await controller.discoverSettings()).toEqual({ status: "ok", value: {} });
+    await controller.signIn({ ...credentials, deviceLabel: "Desktop app" });
+    expect(JSON.parse(String(fetch.mock.calls[1]?.[1]?.body))).not.toHaveProperty("deviceLabel");
+    await controller.createUser({ username: "member", password });
+    expect(registry.get(wsConnectSettingsCapabilitiesAtom).legacyWriteBlocked).toBe(true);
+    expect(registry.get(wsConnectSettingsCapabilitiesAtom).value).toEqual({
+      accountAdminV2: true,
+      teamsV1: true,
+      auditV1: true,
+    });
+    await controller.resetUserPassword(member.userId, { newPassword: password });
+    expect(fetch.mock.calls.slice(2).map(([url]) => new URL(String(url)).pathname)).toEqual([
+      "/v1/ws-connect/admin/users",
+      "/v1/ws-connect/capabilities",
+    ]);
+  });
+
+  it("returns to legacy settings when discovery reports an older relay at the same address", async () => {
+    const { controller, fetch, registry } = fixture();
+    fetch
+      .mockResolvedValueOnce(capabilities())
+      .mockResolvedValueOnce(auth(admin, firstToken))
+      .mockResolvedValueOnce(error(404))
+      .mockResolvedValueOnce(
+        Response.json({ user: { ...member, enabled: true } }, { status: 201 }),
+      );
+    await controller.discoverSettings();
+    await controller.signIn(credentials);
+    await controller.discoverSettings();
+    await controller.createUser({ username: member.username, password });
+
+    expect(registry.get(wsConnectSettingsCapabilitiesAtom).value).toEqual({});
+    expect(fetch.mock.calls[3]?.[0]).toBe(`${origin}/v1/ws-connect/admin/users`);
+  });
+
+  it("only persists the completed session during invitation sign-in", async () => {
+    const save = vi.fn(async () => "saved" as const);
+    const { controller, fetch, state } = fixture({
+      load: async () => ({ status: "ready", token: null }),
+      save,
+      clear: async () => "saved",
+    });
+    fetch
+      .mockResolvedValueOnce(capabilities())
+      .mockResolvedValueOnce(Response.json({ purpose: "activate", ticket, expiresAt }))
+      .mockResolvedValueOnce(auth(member, secondToken));
+    await controller.discoverSettings();
+
+    expect(await controller.redeemInvitation(code)).toMatchObject({ status: "ok" });
+    expect(save).not.toHaveBeenCalled();
+    expect(await controller.completeActivation(ticket, { newPassword: password })).toMatchObject({
+      status: "ok",
+    });
+    expect(save.mock.calls).toEqual([[origin, secondToken]]);
+    expect(state().account).toEqual(member);
+    expect(
+      fetch.mock.calls
+        .slice(1)
+        .map(([url, init]) => [url, new Headers(init?.headers).get("authorization"), init?.body]),
+    ).toEqual([
+      [`${origin}/v1/ws-connect/auth/activation/redeem`, `Bearer ${code}`, undefined],
+      [
+        `${origin}/v1/ws-connect/auth/activation/complete`,
+        `Bearer ${ticket}`,
+        JSON.stringify({ newPassword: password }),
+      ],
+    ]);
+  });
+
+  it("reports the wait and does not distinguish rejected invitation credentials", async () => {
+    const { controller, fetch } = fixture();
+    fetch
+      .mockResolvedValueOnce(capabilities())
+      .mockResolvedValueOnce(Response.json({ code: "invalid_invitation" }, { status: 401 }))
+      .mockResolvedValueOnce(Response.json({ code: "invalid_activation_ticket" }, { status: 401 }))
+      .mockResolvedValueOnce(
+        Response.json({ code: "rate_limited" }, { status: 429, headers: { "retry-after": "42" } }),
+      );
+    await controller.discoverSettings();
+
+    const invalid = { status: "error", issue: { code: "invalidInvitation" } };
+    expect(await controller.redeemInvitation(code)).toEqual(invalid);
+    expect(await controller.completeActivation(ticket, { newPassword: password })).toEqual(invalid);
+    expect(await controller.redeemInvitation(code)).toEqual({
+      status: "error",
+      issue: { code: "rateLimited", retryAfterSeconds: 42 },
+    });
+  });
+
+  it("returns the issued code only to the caller and keeps it out of saved and shared state", async () => {
+    const save = vi.fn(async () => "saved" as const);
+    const { controller, fetch, state, registry } = fixture({
+      load: async () => ({ status: "ready", token: null }),
+      save,
+      clear: async () => "saved",
+    });
+    fetch
+      .mockResolvedValueOnce(capabilities())
+      .mockResolvedValueOnce(auth(admin, firstToken))
+      .mockResolvedValueOnce(Response.json({ invitation, code }, { status: 201 }));
+    await controller.discoverSettings();
+    await controller.signIn(credentials);
+    expect(
+      await registry
+        .get(wsConnectSettingsSessionAtom)
+        ?.issueInvitation({ purpose: "activate", username: "member" }),
+    ).toEqual({
+      status: "ok",
+      value: { invitation, code },
+    });
+    expect(JSON.stringify(state())).not.toContain(code);
+    expect(save.mock.calls).toEqual([[origin, firstToken]]);
+  });
+
+  it.each(["signOut", "signOutEverywhere", "setOrigin"] as const)(
+    "%s clears the settings session and discards late data and commands from it",
+    async (action) => {
+      const clear = vi.fn(async () => "saved" as const);
+      const { controller, fetch, registry } = fixture({
+        load: async () => ({ status: "ready", token: null }),
+        save: async () => "saved",
+        clear,
+      });
+      const late = Promise.withResolvers<Response>();
+      fetch
+        .mockResolvedValueOnce(capabilities())
+        .mockResolvedValueOnce(auth(admin, firstToken))
+        .mockReturnValueOnce(late.promise)
+        .mockResolvedValueOnce(new Response(null, { status: 204 }))
+        .mockResolvedValueOnce(auth(member, secondToken));
+      await controller.discoverSettings();
+      await controller.signIn(credentials);
+      const settings = registry.get(wsConnectSettingsSessionAtom)!;
+      const listing = settings.listInvitations();
+
+      if (action === "signOut") await controller.signOut();
+      if (action === "signOutEverywhere") await settings.signOutEverywhere();
+      if (action === "setOrigin") await controller.setOrigin("https://next.example.test");
+
+      expect(registry.get(wsConnectSettingsSessionAtom)).toBeNull();
+      expect(clear.mock.calls).toEqual([[origin, firstToken]]);
+      if (action === "signOutEverywhere") {
+        expect(fetch.mock.calls[3]?.[0]).toBe(`${origin}/v1/ws-connect/auth/logout-all`);
+      }
+      await controller.signIn({ ...credentials, username: "member" });
+      late.resolve(Response.json({ pendingUsers: [], invitations: [invitation] }));
+      expect(await listing).toEqual({ status: "stale" });
+      expect(await settings.revokeInvitation(invitation.invitationId)).toEqual({ status: "stale" });
+      expect(registry.get(wsConnectSettingsSessionAtom)?.key).not.toBe(settings.key);
+      expect(fetch.mock.calls).toHaveLength(5);
+    },
+  );
+
+  it("refreshes the account once when installation administration is refused", async () => {
+    const { controller, fetch, registry, state, relaySession } = fixture();
+    const demoted = { ...admin, role: "member" } as const;
+    fetch
+      .mockResolvedValueOnce(capabilities())
+      .mockResolvedValueOnce(auth(admin, firstToken))
+      .mockResolvedValueOnce(Response.json({ code: "admin_required" }, { status: 403 }))
+      .mockResolvedValueOnce(Response.json({ account: demoted, expiresAt }));
+    await controller.discoverSettings();
+    await controller.signIn(credentials);
+
+    const oldSettings = registry.get(wsConnectSettingsSessionAtom)!;
+    expect(await oldSettings.listUsers()).toEqual({
+      status: "error",
+      issue: { code: "accessDenied" },
+    });
+    expect(state()).toMatchObject({ account: demoted, notice: "accessChanged" });
+    expect(relaySession()).toMatchObject({ registryRole: "member" });
+    expect(registry.get(wsConnectSettingsSessionAtom)?.key).not.toBe(oldSettings.key);
+    expect(await oldSettings.listInvitations()).toEqual({ status: "stale" });
+    expect(fetch.mock.calls.slice(2).map(([url]) => new URL(String(url)).pathname)).toEqual([
+      "/v1/ws-connect/admin/users",
+      "/v1/ws-connect/auth/session",
+    ]);
+  });
+
+  it("does not retry a rejected access refresh or end the session on a 403", async () => {
+    const { controller, fetch, registry, state } = fixture();
+    fetch
+      .mockResolvedValueOnce(capabilities())
+      .mockResolvedValueOnce(auth(admin, firstToken))
+      .mockResolvedValueOnce(Response.json({ code: "admin_required" }, { status: 403 }))
+      .mockResolvedValueOnce(Response.json({ code: "admin_required" }, { status: 403 }));
+    await controller.discoverSettings();
+    await controller.signIn(credentials);
+
+    const settings = registry.get(wsConnectSettingsSessionAtom)!;
+    await settings.listUsers();
+    expect(state()).toMatchObject({ account: admin, notice: "accessChanged" });
+    expect(fetch.mock.calls.slice(2).map(([url]) => new URL(String(url)).pathname)).toEqual([
+      "/v1/ws-connect/admin/users",
+      "/v1/ws-connect/auth/session",
+    ]);
+  });
+
+  it("refreshes a stale Library transfer preview without replaying the write", async () => {
+    const { controller, fetch, registry } = fixture();
+    const confirmation = "P".repeat(43);
+    const preview = {
+      library: {
+        userId: member.userId,
+        username: member.username,
+        closedAt: expiresAt,
+        disposition: "kept",
+      },
+      visibility: { teamId, name: "Research", audience: "active_team_members", memberCount: 3 },
+      revisions: [],
+      projects: [],
+      placementsToUnlink: [],
+      confirmation,
+    };
+    fetch
+      .mockResolvedValueOnce(capabilities())
+      .mockResolvedValueOnce(auth(admin, firstToken))
+      .mockResolvedValueOnce(
+        Response.json({ code: "closed_library_preview_stale" }, { status: 409 }),
+      )
+      .mockResolvedValueOnce(Response.json(preview));
+    await controller.discoverSettings();
+    await controller.signIn(credentials);
+
+    const settings = registry.get(wsConnectSettingsSessionAtom)!;
+    expect(await settings.transferLibrary(member.userId, teamId, "O".repeat(43))).toEqual({
+      status: "ok",
+      value: { outcome: "reviewAgain", preview },
+    });
+    const path = `${origin}/v1/ws-connect/admin/closed-libraries/${member.userId}/transfer/${teamId}`;
+    expect(fetch.mock.calls.slice(2).map(([url, init]) => [url, init?.method])).toEqual([
+      [path, "POST"],
+      [`${path}/preview`, "GET"],
+    ]);
+  });
+
+  it("decodes a closed Library deletion preview with a count of links", async () => {
+    const { controller, fetch, registry } = fixture();
+    const preview = {
+      library: {
+        userId: member.userId,
+        username: member.username,
+        closedAt: expiresAt,
+        disposition: "kept",
+      },
+      revisions: 1,
+      projects: 2,
+      placementsToUnlink: 3,
+      confirmation: "P".repeat(43),
+    };
+    fetch
+      .mockResolvedValueOnce(capabilities())
+      .mockResolvedValueOnce(auth(admin, firstToken))
+      .mockResolvedValueOnce(Response.json(preview));
+    await controller.discoverSettings();
+    await controller.signIn(credentials);
+
+    const settings = registry.get(wsConnectSettingsSessionAtom)!;
+    expect(await settings.previewLibraryDelete(member.userId)).toEqual({
+      status: "ok",
+      value: preview,
+    });
+    expect(fetch.mock.calls[2]?.[0]).toBe(
+      `${origin}/v1/ws-connect/admin/closed-libraries/${member.userId}/delete-preview`,
+    );
+  });
+
+  it("scopes the action record route and cursor to the requested team and filters", async () => {
+    const { controller, fetch, registry } = fixture();
+    fetch
+      .mockResolvedValueOnce(capabilities())
+      .mockResolvedValueOnce(auth(member, secondToken))
+      .mockResolvedValueOnce(Response.json({ events: [], nextCursor: null }));
+    await controller.discoverSettings();
+    await controller.signIn({ ...credentials, username: member.username });
+    const settings = registry.get(wsConnectSettingsSessionAtom)!;
+    expect(await settings.listAudit(null, {})).toMatchObject({
+      status: "error",
+      issue: { code: "accessDenied" },
+    });
+    await settings.listAudit(teamId, {
+      cursor: "page_2",
+      action: "team.rename",
+      actorId: member.userId,
+    });
+    const url = new URL(String(fetch.mock.calls[2]?.[0]));
+    expect(url.pathname).toBe(`/v1/ws-connect/teams/${teamId}/audit`);
+    expect(Object.fromEntries(url.searchParams)).toEqual({
+      cursor: "page_2",
+      action: "team.rename",
+      actorId: member.userId,
+    });
+  });
+});
+
+describe("WS Connect refusal messages", () => {
+  it.each([
+    ["invalid_input", "invalidInput"],
+    ["request_too_large", "invalidInput"],
+    ["invalid_credentials", "invalidCredentials"],
+    ["invalid_session", "sessionExpired"],
+    ["invalid_invitation", "invalidInvitation"],
+    ["invalid_activation_ticket", "invalidInvitation"],
+    ["invitation_not_applicable", "invitationNotApplicable"],
+    ["invitation_required", "invitationRequired"],
+    ["admin_required", "accessDenied"],
+    ["user_not_found", "accountUnavailable"],
+    ["username_taken", "usernameTaken"],
+    ["admin_account_required", "resetRequiresMember"],
+    ["user_disabled", "accountDisabled"],
+    ["team_not_found", "teamUnavailable"],
+    ["team_admin_required", "teamAdminRequired"],
+    ["last_installation_admin", "lastInstallationAdmin"],
+    ["last_team_admin", "lastTeamAdmin"],
+    ["rate_limited", "rateLimited"],
+    ["internal_error", "unavailable"],
+    ["closed_libraries_unavailable", "closedLibrariesUnavailable"],
+    ["closed_library_not_found", "closedLibraryUnavailable"],
+    ["closed_library_disposed", "closedLibraryDisposed"],
+    ["closed_library_preview_stale", "closedLibraryPreviewStale"],
+    ["closed_library_project_collision", "closedLibraryProjectCollision"],
+    ["closed_library_revision_collision", "closedLibraryRevisionCollision"],
+    ["closed_library_unpublished_selection", "closedLibraryUnpublishedSelection"],
+    ["registry_space_forbidden", "libraryAccessDenied"],
+    ["registry_not_found", "libraryItemUnavailable"],
+    ["registry_limit_exceeded", "libraryLimitReached"],
+  ] as const)("maps %s to the safe message for %s", (code, expected) => {
+    const issue = wsConnectSettingsIssue(new WsConnectRequestError({ status: 409, code }));
+    expect(issue).toEqual({ code: expected });
+    expect(wsConnectIssueText(issue)).not.toContain(code);
   });
 });
