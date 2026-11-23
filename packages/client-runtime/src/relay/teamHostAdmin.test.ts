@@ -774,6 +774,7 @@ describe("team host administration", () => {
       session,
       host: () => host,
     });
+    const leave = controller.subscribe(() => {});
     await controller.refresh();
     await controller.select(environmentId);
     await controller.selectTeam(teamB);
@@ -839,6 +840,32 @@ describe("team host administration", () => {
       relay: "detached",
       host: "detached",
     });
+
+    await controller.startLink(enrollmentId, "trusted-operator");
+    const review = controller.getSnapshot().hostLinkReview!;
+    await controller.approveLinkOnHost({
+      approvalId: review.approvalId,
+      challengeId: review.challengeId,
+    });
+    expect(controller.readHostApprovalProof()).toBe("host-link-proof");
+    leave();
+    expect(controller.getSnapshot()).toMatchObject({ pendingLink: null, hostLinkReview: null });
+    expect(controller.readPendingLinkChallenge()).toBeNull();
+    expect(controller.readHostApprovalProof()).toBeNull();
+
+    const leaveAgain = controller.subscribe(() => {});
+    const entered = Promise.withResolvers<void>();
+    const fingerprint = Promise.withResolvers<string>();
+    vi.mocked(relay.keyFingerprint!).mockImplementationOnce(() => {
+      entered.resolve();
+      return fingerprint.promise;
+    });
+    const preparing = controller.startLink(enrollmentId, "trusted-operator");
+    await entered.promise;
+    leaveAgain();
+    fingerprint.resolve("relay-fingerprint");
+    await preparing;
+    expect(controller.getSnapshot()).toMatchObject({ pendingLink: null, hostLinkReview: null });
   });
 
   it("drops a late response from team A after switching to team B and rejects older hosts for extra links", async () => {
@@ -2162,6 +2189,7 @@ describe("team host administration", () => {
       session,
       host: () => baseHost,
     });
+    const leave = controller.subscribe(() => {});
     await controller.refresh();
 
     // Alpha is archived and absent from the active team picker, yet Host 1 is listed in installationHosts.
@@ -2203,6 +2231,7 @@ describe("team host administration", () => {
       environmentId,
       status: "disabled",
     });
+    leave();
   });
 
   it.each(["an accepted enrollment review", "the selected grants"] as const)(
@@ -2387,6 +2416,7 @@ describe("team host administration", () => {
       session: sessionWithClear,
       host: () => baseHost,
     });
+    const leave = controller.subscribe(() => {});
     await controller.refresh();
     expect(controller.getSnapshot().installationHosts?.[0]?.revision).toBe(2);
 
@@ -2462,6 +2492,7 @@ describe("team host administration", () => {
       host: () => listRefusalFixture.host,
     });
 
+    const leaveList = listRefusalController.subscribe(() => {});
     listFn.mockRejectedValueOnce({ code: "team_host_admin_required" });
     await listRefusalController.refresh();
     expect(listRefusalController.getSnapshot().installationHosts).toBeNull();
@@ -2497,6 +2528,8 @@ describe("team host administration", () => {
     expect(listFn.mock.calls[0]?.[1]).toEqual({ cursor: "stale-cursor" });
     expect(listFn.mock.calls[1]?.[1]).toEqual({});
     expect(listRefusalController.getSnapshot().installationHostsNextCursor).toBeNull();
+    leave();
+    leaveList();
   });
 
   it.each(["list", "disable"] as const)(
@@ -2635,6 +2668,64 @@ describe("team host administration", () => {
     },
   );
 
+  it.each([
+    "before sending the GET",
+    "with a GET in flight",
+    "with a refused GET in flight",
+  ] as const)(
+    "scopes installation reads to the administration screen when leaving %s",
+    async (when) => {
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const hostPage = {
+        hosts: [
+          {
+            environmentId,
+            enrollmentId,
+            status: "active" as const,
+            revision: 2,
+            anchorTeam: alphaAnchor,
+            links: [{ ...alphaAnchor, approvalId: null }],
+          },
+        ],
+        nextCursor: null,
+      };
+      const listInstallationHosts = vi.fn(async () => hostPage);
+      const listMyTeams = vi.fn(async () => [alphaTeam]);
+      if (when === "before sending the GET") {
+        listMyTeams.mockImplementationOnce(async () => {
+          entered.resolve();
+          await release.promise;
+          return [alphaTeam];
+        });
+      } else {
+        listInstallationHosts.mockImplementationOnce(async () => {
+          entered.resolve();
+          await release.promise;
+          if (when === "with a refused GET in flight") throw { code: "team_host_admin_required" };
+          return hostPage;
+        });
+      }
+      const { controller } = setupInstallation({ listMyTeams, listInstallationHosts });
+      const leave = controller.subscribe(() => {});
+      const refreshing = controller.refresh();
+      await entered.promise;
+      leave();
+      const leaveReopened = controller.subscribe(() => {});
+      release.resolve();
+      await refreshing;
+      if (when === "before sending the GET") expect(listInstallationHosts).not.toHaveBeenCalled();
+      expect(controller.getSnapshot()).toMatchObject({
+        installationHosts: null,
+        installationHostsDenied: false,
+        isInstallationAdmin: true,
+      });
+      await controller.refresh();
+      expect(controller.getSnapshot().installationHosts).toEqual(hostPage.hosts);
+      leaveReopened();
+    },
+  );
+
   it("never calls GET /v1/ws-connect/admin/hosts for a non-installation administrator or an older relay", async () => {
     const teamB = "22222222-2222-4222-8222-222222222222";
 
@@ -2675,6 +2766,7 @@ describe("team host administration", () => {
       session: teamAdminFixture.session,
       host: () => teamAdminFixture.host,
     });
+    const leaveMember = memberController.subscribe(() => {});
     await memberController.refresh();
     expect(listInstallationHostsForMember).not.toHaveBeenCalled();
     expect(memberController.getSnapshot().installationHosts).toBeNull();
@@ -2701,10 +2793,13 @@ describe("team host administration", () => {
       session: olderRelayFixture.session,
       host: () => olderRelayFixture.host,
     });
+    const leaveOldRelay = oldRelayController.subscribe(() => {});
     await oldRelayController.refresh();
     expect(listInstallationHostsForOldRelay).not.toHaveBeenCalled();
     expect(oldRelayController.getSnapshot().installationHosts).toBeNull();
     expect(oldRelayController.getSnapshot().multiTeamSupported).toBe(false);
     expect(olderRelayFixture.relay.list).toHaveBeenCalledOnce();
+    leaveMember();
+    leaveOldRelay();
   });
 });

@@ -587,6 +587,7 @@ export function createTeamHostAdminController(input: {
   let legacyTeamId: string | null = null;
   let observedHost: ReturnType<typeof readHost> | null = null;
   let scopeEpoch = 0;
+  let screenEpoch = 0;
   let installationAuthorityEpoch = 0;
   let loadId = 0;
   let mutating = false;
@@ -1011,17 +1012,24 @@ export function createTeamHostAdminController(input: {
     }
   }
 
-  async function loadInstallationHostsPage(epoch = scopeEpoch, cursor?: string) {
-    if (!isInstallationAdminNow() || state.installationHostsDenied || !relay.listInstallationHosts)
-      return;
+  async function loadInstallationHostsPage(epoch: number, screen: number, cursor?: string) {
     const authorityEpoch = installationAuthorityEpoch;
-    const current = () => epoch === scopeEpoch && authorityEpoch === installationAuthorityEpoch;
+    const current = () =>
+      screen === screenEpoch &&
+      listeners.size > 0 &&
+      epoch === scopeEpoch &&
+      authorityEpoch === installationAuthorityEpoch &&
+      isSessionCurrent() &&
+      isInstallationAdminNow();
+    const list = relay.listInstallationHosts;
+    if (!current() || state.installationHostsDenied || !list) return;
     try {
       const page = await relayScope.relay(
-        (headers) => relay.listInstallationHosts!(headers, cursor !== undefined ? { cursor } : {}),
-        relay.isUnauthorized,
+        async (headers) =>
+          current() ? list(headers, cursor === undefined ? {} : { cursor }) : null,
+        (error) => current() && relay.isUnauthorized(error),
       );
-      if (!current() || !isInstallationAdminNow()) return;
+      if (!page || !current()) return;
       update({
         installationHosts:
           cursor === undefined
@@ -1040,7 +1048,7 @@ export function createTeamHostAdminController(input: {
       }
       if (reason === "invalidRequest" && cursor !== undefined) {
         // Restart from the first page once when a pagination cursor is rejected.
-        await loadInstallationHostsPage(epoch);
+        await loadInstallationHostsPage(epoch, screen);
         return;
       }
       if (reason === "sessionExpired") {
@@ -1059,7 +1067,7 @@ export function createTeamHostAdminController(input: {
     }
   }
 
-  async function loadRelay(epoch = scopeEpoch) {
+  async function loadRelay(epoch: number, screen: number) {
     if (!state.installationHostsDenied || isInstallationAdminNow()) update({ relayError: null });
     try {
       const capabilities = relay.capabilities ? await relay.capabilities() : {};
@@ -1098,7 +1106,7 @@ export function createTeamHostAdminController(input: {
                 grantsApprovalId: null,
               }),
             );
-        await Promise.all([loadTeamWork, loadInstallationHostsPage(epoch)]);
+        await Promise.all([loadTeamWork, loadInstallationHostsPage(epoch, screen)]);
         return;
       }
 
@@ -1159,27 +1167,29 @@ export function createTeamHostAdminController(input: {
     }
   }
 
-  async function runLoad(action: (epoch: number) => Promise<void>) {
+  async function runLoad(action: (epoch: number, screen: number) => Promise<void>) {
     if (mutating || !isSessionCurrent()) return;
     const id = ++loadId;
     const epoch = scopeEpoch;
+    const screen = screenEpoch;
     update({ busy: true });
     try {
-      await action(epoch);
+      await action(epoch, screen);
     } finally {
       if (id === loadId && !mutating) update({ busy: false });
     }
   }
 
   async function run(
-    action: () => Promise<void>,
+    action: (screen: number) => Promise<void>,
     errorKey: "relayError" | "hostError" | "grantError" = "relayError",
   ) {
     if (mutating || !isSessionCurrent()) return;
     mutating = true;
+    const screen = screenEpoch;
     update({ busy: true, [errorKey]: null });
     try {
-      await action();
+      await action(screen);
     } catch (error) {
       const reason = describeError(error);
       if (reason === "reviewMismatch" || (reason === "scopeChanged" && !review?.acceptance))
@@ -1203,7 +1213,7 @@ export function createTeamHostAdminController(input: {
         (reason === "staleVersion" && (state.multiTeamSupported || errorKey === "hostError"));
       if (refreshBoth) {
         await Promise.all([
-          loadRelay(),
+          loadRelay(scopeEpoch, screen),
           state.environmentId !== null ? loadHost(state.environmentId) : Promise.resolve(),
         ]);
       } else if (
@@ -1213,9 +1223,9 @@ export function createTeamHostAdminController(input: {
         reason === "permissionDenied"
       ) {
         if (errorKey === "hostError" && state.environmentId !== null) {
-          await Promise.all([loadHost(state.environmentId), loadRelay()]);
+          await Promise.all([loadHost(state.environmentId), loadRelay(scopeEpoch, screen)]);
         } else {
-          await loadRelay();
+          await loadRelay(scopeEpoch, screen);
         }
       }
       if (
@@ -1245,6 +1255,7 @@ export function createTeamHostAdminController(input: {
   async function prepareHostLinkReview(
     challenge: Redacted.Redacted<string>,
     fromThisSession: boolean,
+    screen: number,
   ) {
     const environmentId = state.environmentId;
     const hostState = state.host;
@@ -1291,6 +1302,7 @@ export function createTeamHostAdminController(input: {
     const relayKeyThumbprint = relay.keyFingerprint
       ? await scope.run(() => relay.keyFingerprint!(trust.relaySigningPublicKey))
       : "";
+    if (screen !== screenEpoch) return;
     const visibility = teamHostLinkVisibilityNotice({
       teamId: claims.teamId,
       teamName: claims.teamName,
@@ -1331,11 +1343,19 @@ export function createTeamHostAdminController(input: {
   return {
     getSnapshot: () => state,
     subscribe: (listener: () => void) => {
+      if (listeners.size === 0) screenEpoch += 1;
       listeners.add(listener);
-      return () => listeners.delete(listener);
+      return () => {
+        if (!listeners.delete(listener) || listeners.size !== 0) return;
+        screenEpoch += 1;
+        if (!pendingLinkSecret && !hostLinkSecret) return;
+        pendingLinkSecret = null;
+        hostLinkSecret = null;
+        update({ pendingLink: null, hostLinkReview: null });
+      };
     },
     refresh: () =>
-      runLoad(async (epoch) => {
+      runLoad(async (epoch, screen) => {
         teamCache.clear();
         grantCache.clear();
         if (isInstallationAdminNow() || !state.installationHostsDenied) {
@@ -1347,12 +1367,12 @@ export function createTeamHostAdminController(input: {
         }
         if (review && !review.acceptance && !review.host.isCurrent()) expireReview();
         await Promise.all([
-          loadRelay(epoch),
+          loadRelay(epoch, screen),
           state.environmentId === null ? Promise.resolve() : loadHost(state.environmentId, epoch),
         ]);
       }),
     loadMoreInstallationHosts: () =>
-      runLoad(async (epoch) => {
+      runLoad(async (epoch, screen) => {
         if (
           !state.multiTeamSupported ||
           !isInstallationAdminNow() ||
@@ -1362,7 +1382,7 @@ export function createTeamHostAdminController(input: {
         ) {
           return;
         }
-        await loadInstallationHostsPage(epoch, state.installationHostsNextCursor);
+        await loadInstallationHostsPage(epoch, screen, state.installationHostsNextCursor);
       }),
     selectTeam: (teamId: string) =>
       runLoad(async () => {
@@ -1572,7 +1592,7 @@ export function createTeamHostAdminController(input: {
         });
       }, "hostError"),
     complete: (confirmedHostKeyThumbprint: string) =>
-      run(async () => {
+      run(async (screen) => {
         const pending = review;
         if (!pending?.acceptance) return;
         const { challenge, acceptance, approval, hostKeyThumbprint } = pending;
@@ -1614,7 +1634,7 @@ export function createTeamHostAdminController(input: {
             isInstallationAdminNow() &&
             !state.installationHostsDenied &&
             relay.listInstallationHosts
-              ? loadInstallationHostsPage(scopeEpoch)
+              ? loadInstallationHostsPage(scopeEpoch, screen)
               : Promise.resolve(),
           ]);
         } else {
@@ -1622,7 +1642,7 @@ export function createTeamHostAdminController(input: {
         }
       }),
     disable: (enrollmentId: string, revision: number) =>
-      run(async () => {
+      run(async (screen) => {
         if (state.multiTeamSupported && relay.disableGlobal) {
           const target =
             state.installationHosts?.find((item) => item.enrollmentId === enrollmentId) ??
@@ -1678,7 +1698,7 @@ export function createTeamHostAdminController(input: {
             }
             if (reason === "staleVersion") {
               await Promise.all([
-                loadRelay(),
+                loadRelay(scopeEpoch, screen),
                 state.environmentId !== null ? loadHost(state.environmentId) : Promise.resolve(),
               ]);
               update({
@@ -1692,7 +1712,7 @@ export function createTeamHostAdminController(input: {
               return;
             }
             if (reason === "notFound") {
-              await loadRelay();
+              await loadRelay(scopeEpoch, screen);
             }
             update({
               disableResult: {
@@ -1791,7 +1811,7 @@ export function createTeamHostAdminController(input: {
         }
       }, "hostError"),
     startLink: (enrollmentId: string, profile: TeamHostAdminProfile) =>
-      run(async () => {
+      run(async (screen) => {
         const trimmed = enrollmentId.trim();
         const team = selectedTeam();
         if (
@@ -1820,6 +1840,7 @@ export function createTeamHostAdminController(input: {
         const claims = await relayScope.run(() =>
           Effect.runPromise(readTeamHostLinkChallenge(started.challenge)),
         );
+        if (screen !== screenEpoch) return;
         if (
           started.teamId !== team.id ||
           started.enrollmentId !== trimmed ||
@@ -1869,21 +1890,21 @@ export function createTeamHostAdminController(input: {
           state.hostSupportsLinkApproval &&
           observedHost?.host.isCurrent()
         ) {
-          await prepareHostLinkReview(started.challenge, true);
+          await prepareHostLinkReview(started.challenge, true, screen);
         }
       }),
     reviewLinkChallenge: (rawChallenge: string) =>
-      run(async () => {
+      run(async (screen) => {
         const trimmed = rawChallenge.trim();
         if (!trimmed) {
           clearHostLinkReviewState();
           throw new TeamHostAdminError({ reason: "invalidChallenge" });
         }
         const challenge = Redacted.make(trimmed);
-        await prepareHostLinkReview(challenge, false);
+        await prepareHostLinkReview(challenge, false, screen);
       }, "hostError"),
     approveLinkOnHost: (confirmation: HostLinkApprovalConfirmation) =>
-      run(async () => {
+      run(async (screen) => {
         const pending = hostLinkSecret;
         if (
           !pending ||
@@ -1916,15 +1937,6 @@ export function createTeamHostAdminController(input: {
             pending.claims,
           ),
         );
-        hostLinkSecret = { ...pending, proof: result.proof };
-        if (
-          pendingLinkSecret &&
-          pendingLinkSecret.teamId === pending.teamId &&
-          pendingLinkSecret.enrollmentId === pending.enrollmentId &&
-          pendingLinkSecret.approvalId === pending.approvalId
-        ) {
-          pendingLinkSecret = { ...pendingLinkSecret, proof: result.proof };
-        }
         const previousHost = state.host;
         if (previousHost?.enrollment?.enrollmentId === pending.enrollmentId) {
           const nextLinks = [
@@ -1938,6 +1950,16 @@ export function createTeamHostAdminController(input: {
               links: nextLinks,
             },
           );
+        }
+        if (screen !== screenEpoch) return;
+        hostLinkSecret = { ...pending, proof: result.proof };
+        if (
+          pendingLinkSecret &&
+          pendingLinkSecret.teamId === pending.teamId &&
+          pendingLinkSecret.enrollmentId === pending.enrollmentId &&
+          pendingLinkSecret.approvalId === pending.approvalId
+        ) {
+          pendingLinkSecret = { ...pendingLinkSecret, proof: result.proof };
         }
         update({
           hostLinkReview: state.hostLinkReview && {
@@ -1955,7 +1977,7 @@ export function createTeamHostAdminController(input: {
         });
       }, "hostError"),
     completeLink: (rawProof?: string) =>
-      run(async () => {
+      run(async (screen) => {
         const pending = pendingLinkSecret;
         const team = selectedTeam();
         if (
@@ -2004,7 +2026,7 @@ export function createTeamHostAdminController(input: {
           isInstallationAdminNow() &&
           !state.installationHostsDenied &&
           relay.listInstallationHosts
-            ? loadInstallationHostsPage(scopeEpoch)
+            ? loadInstallationHostsPage(scopeEpoch, screen)
             : Promise.resolve(),
         ]);
       }),
@@ -2035,7 +2057,7 @@ export function createTeamHostAdminController(input: {
       teamName: string,
       explicitEnvironmentId?: EnvironmentId,
     ) =>
-      run(async () => {
+      run(async (screen) => {
         // Anchor links use whole-host disable/unlink, never extra-team detach.
         if (
           state.host?.enrollment?.enrollmentId === enrollmentId &&
@@ -2170,7 +2192,7 @@ export function createTeamHostAdminController(input: {
               !state.installationHostsDenied &&
               relay.listInstallationHosts
             ) {
-              await loadInstallationHostsPage(scopeEpoch);
+              await loadInstallationHostsPage(scopeEpoch, screen);
             }
           } catch (error) {
             relayStatus = "failed";
