@@ -53,6 +53,16 @@ const fixtureEntry = NodeURL.fileURLToPath(
   new URL("../../../../packages/provider-pi-durable/src/host/main.ts", import.meta.url),
 );
 
+const sourceRuntimeLayer = (executable: string, entry = fixtureEntry) =>
+  PiDurableHostLifecycle.layer.pipe(
+    Layer.provide(
+      Layer.succeed(PiDurableHostLifecycle.RuntimeAccess, {
+        stage: () => Promise.resolve({ executable, entry, runtime }),
+        verifyRetained: () => Promise.resolve(),
+      }),
+    ),
+  );
+
 const makeTestPaths = Effect.fn("PiDurableHostLifecycleTest.makeTestPaths")(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -149,6 +159,33 @@ it.effect.skipIf(!hostSupported)(
     }),
 );
 
+it.effect.skipIf(!hostSupported)(
+  "leaves a bare server usable when the product runtime is absent",
+  () =>
+    Effect.gen(function* () {
+      const paths = yield* makeTestPaths();
+      yield* Effect.gen(function* () {
+        const lifecycle = yield* PiDurableHostLifecycle.PiDurableHostLifecycle;
+        expect(yield* lifecycle.startOrAttach({ instanceId, enabled: false })).toBeUndefined();
+        const failure = yield* lifecycle
+          .startOrAttach({ instanceId, enabled: true })
+          .pipe(Effect.flip);
+        expect(failure).toMatchObject({
+          code: "runtime-unavailable",
+          runtimeUnavailableReason: "missing-resource",
+        });
+        expect(yield* lifecycle.status(instanceId)).toBeUndefined();
+      }).pipe(
+        Effect.provide(PiDurableHostLifecycle.layer),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          paths,
+        } as ProviderHost.ProviderHost["Service"]),
+        Effect.provideService(HostProcess.Platform, "darwin"),
+        Effect.provideService(HostProcess.Architecture, "arm64"),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 live("requires a shared independent scope to launch a managed Linux host", () =>
   Effect.gen(function* () {
     const paths = yield* makeTestPaths();
@@ -160,13 +197,12 @@ live("requires a shared independent scope to launch a managed Linux host", () =>
         .startOrAttach({
           instanceId,
           enabled: true,
-          staged: { executable, entry: fixtureEntry, runtime },
         })
         .pipe(Effect.flip);
       expect(failure.code).toBe("independent-scope-unavailable");
       expect(sharedOptions).toEqual([true]);
     }).pipe(
-      Effect.provide(PiDurableHostLifecycle.layer),
+      Effect.provide(sourceRuntimeLayer(executable)),
       Effect.provideService(ProviderHost.ProviderHost, {
         paths,
       } as ProviderHost.ProviderHost["Service"]),
@@ -205,14 +241,13 @@ live("attaches to a running Linux host without preparing a scope", () =>
       const attached = yield* lifecycle.startOrAttach({
         instanceId,
         enabled: true,
-        staged: { executable, entry: fixtureEntry, runtime },
       });
       expect(attached?.epoch).toBe(running?.epoch);
       expect(wraps).toBe(0);
       yield* lifecycle.stop(instanceId, attached!.epoch);
       expect(yield* Effect.promise(async () => fixture.childExit)).toMatchObject({ code: 0 });
     }).pipe(
-      Effect.provide(PiDurableHostLifecycle.layer),
+      Effect.provide(sourceRuntimeLayer(executable)),
       Effect.provideService(ProviderHost.ProviderHost, {
         paths,
       } as ProviderHost.ProviderHost["Service"]),
@@ -298,14 +333,14 @@ const makeNativeTestHost = Effect.fn("PiDurableHostLifecycleTest.makeNativeTestH
     paths,
   } as ProviderHost.ProviderHost["Service"]);
   const makeClient = Effect.fn("PiDurableHostLifecycleTest.makeClient")(function* () {
-    const context = yield* Layer.build(PiDurableHostLifecycle.layer.pipe(Layer.provide(hostLayer)));
+    const context = yield* Layer.build(
+      sourceRuntimeLayer(executable, entry).pipe(Layer.provide(hostLayer)),
+    );
     const lifecycle = yield* Effect.provide(PiDurableHostLifecycle.PiDurableHostLifecycle, context);
-    const staged = { executable, entry, runtime };
     const connect: Parameters<typeof openFixtureSession>[0] = (expectedEpoch) =>
       lifecycle.connectNative({
         enabled: true,
         instanceId,
-        staged,
         ...(expectedEpoch === undefined ? {} : { expectedEpoch }),
       });
     return connect;

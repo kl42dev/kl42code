@@ -29,16 +29,27 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 
+import { isPiDurableRuntimeUnavailable } from "../../../../packages/provider-pi-durable/runtime/unavailable.ts";
+import { ServerConfig } from "../config.ts";
 import { SERVICE_LAUNCHER_CONTEXT_ENV, SERVICE_UNIT_ENV } from "../cloud/serviceProtocol.ts";
 import type { ShutdownDisposition } from "../cloud/updateHandoff.ts";
+import {
+  resolveProductRuntimeResource,
+  type StagedPiDurableRuntime,
+  stagePiDurableRuntime,
+  verifyRetainedPiDurableRuntime,
+} from "./pinnedPiDurableRuntime.ts";
 
-interface StagedRuntime {
-  readonly executable: string;
-  readonly entry: string;
-  readonly runtime: PiDurableRuntime;
-}
+export const RuntimeAccess = Context.Reference<
+  | {
+      readonly stage: () => Promise<StagedPiDurableRuntime>;
+      readonly verifyRetained: (runtime: PiDurableRuntime) => Promise<void>;
+    }
+  | undefined
+>("t3/provider/PiDurableHostLifecycle/RuntimeAccess", { defaultValue: () => undefined });
 
 type Supervisor = ReturnType<typeof makeHostSupervisor>;
 
@@ -51,14 +62,12 @@ export class PiDurableHostLifecycle extends Context.Service<
     readonly startOrAttach: (input: {
       readonly instanceId: ProviderInstanceId;
       readonly enabled: boolean;
-      readonly staged: StagedRuntime;
       readonly offer?: PiDurableVersionOffer;
       readonly requireIdle?: boolean;
     }) => Effect.Effect<HostController | undefined, HostError>;
     readonly connectNative: (input: {
       readonly instanceId: ProviderInstanceId;
       readonly enabled: boolean;
-      readonly staged: StagedRuntime;
       readonly expectedEpoch?: string;
     }) => Effect.Effect<PiDurablePeer, HostError>;
     readonly status: (
@@ -94,6 +103,14 @@ function spawnHost(
   return { pid, exit };
 }
 
+function runtimeFailure(cause: unknown, fallback: "unreachable" | "launch-failed") {
+  if (isHostError(cause)) return cause;
+  if (isPiDurableRuntimeUnavailable(cause)) {
+    return new HostError({ code: "runtime-unavailable", runtimeUnavailableReason: cause.reason });
+  }
+  return new HostError({ code: fallback });
+}
+
 const make = Effect.gen(function* () {
   const { paths } = yield* ProviderHost.ProviderHost;
   const path = yield* Path.Path;
@@ -101,6 +118,20 @@ const make = Effect.gen(function* () {
   const agentScope = yield* AgentScope;
   const platform = yield* HostProcess.Platform;
   const environment = yield* HostProcess.Environment;
+  const target = `${platform}-${yield* HostProcess.Architecture}`;
+  const config = yield* Effect.serviceOption(ServerConfig);
+  const resource = resolveProductRuntimeResource({
+    isExecutable: yield* HostProcess.IsExecutable,
+    executablePath: yield* HostProcess.ExecutablePath,
+    bundleDir: import.meta.dirname,
+    desktopResourcesDir: Option.getOrUndefined(config)?.providerResourcesDir,
+  });
+  const runtimeAccess = (yield* RuntimeAccess) ?? {
+    stage: () => stagePiDurableRuntime(paths.baseDir, resource, target),
+    verifyRetained: async (runtime: PiDurableRuntime) => {
+      await verifyRetainedPiDurableRuntime(paths.baseDir, runtime, target);
+    },
+  };
   const requiresScope =
     platform === "linux" &&
     (environment[SERVICE_LAUNCHER_CONTEXT_ENV] !== undefined ||
@@ -129,7 +160,7 @@ const make = Effect.gen(function* () {
   }
 
   const launchHost = Effect.fn("PiDurableHostLifecycle.launchHost")(function* (
-    staged: StagedRuntime,
+    staged: StagedPiDurableRuntime,
     input: HostLaunchInput,
     signal: AbortSignal,
   ) {
@@ -155,13 +186,16 @@ const make = Effect.gen(function* () {
   const startOrAttach = Effect.fn("PiDurableHostLifecycle.startOrAttach")(function* ({
     instanceId,
     enabled,
-    staged,
     offer,
     requireIdle,
   }: Parameters<PiDurableHostLifecycle["Service"]["startOrAttach"]>[0]) {
     if (!enabled) return undefined;
     if (!hostSupported) return yield* new HostError({ code: "unsupported-platform" });
     if (closing) return yield* new HostError({ code: "stopping" });
+    const staged = yield* Effect.tryPromise({
+      try: runtimeAccess.stage,
+      catch: (cause) => runtimeFailure(cause, "launch-failed"),
+    });
     if (!path.isAbsolute(staged.executable) || !path.isAbsolute(staged.entry)) {
       return yield* new HostError({ code: "launch-failed" });
     }
@@ -173,6 +207,7 @@ const make = Effect.gen(function* () {
           {
             enabled,
             runtime: staged.runtime,
+            verifyRetainedRuntime: runtimeAccess.verifyRetained,
             ...(offer === undefined ? {} : { offer }),
             ...(requireIdle === undefined ? {} : { requireIdle }),
             ...(ownedEpoch === undefined ? {} : { ownedEpoch }),
@@ -188,14 +223,14 @@ const make = Effect.gen(function* () {
         void controller.closed.then(() => controllers.delete(controller));
         return controller;
       },
-      catch: (cause) => (isHostError(cause) ? cause : new HostError({ code: "launch-failed" })),
+      catch: (cause) => runtimeFailure(cause, "launch-failed"),
     });
   });
 
   const connectNative: PiDurableHostLifecycle["Service"]["connectNative"] = Effect.fn(
     "PiDurableHostLifecycle.connectNative",
   )(
-    function* ({ instanceId, enabled, staged, expectedEpoch }) {
+    function* ({ instanceId, enabled, expectedEpoch }) {
       if (!enabled || closing) return yield* new HostError({ code: "stopping" });
       const current = nativePeers.get(instanceId);
       const host = supervisor(instanceId);
@@ -220,17 +255,16 @@ const make = Effect.gen(function* () {
       const offer = PI_DURABLE_CODING_OFFER;
       const controller =
         expectedEpoch === undefined
-          ? yield* startOrAttach({ instanceId, enabled, staged, offer, requireIdle: true })
+          ? yield* startOrAttach({ instanceId, enabled, offer, requireIdle: true })
           : yield* Effect.tryPromise({
               try: () =>
                 host.attachExisting(
-                  staged.runtime.pin,
+                  runtimeAccess.verifyRetained,
                   offer,
                   expectedEpoch,
                   ownedEpochs.get(instanceId) === expectedEpoch ? "current" : "existing-work",
                 ),
-              catch: (cause) =>
-                isHostError(cause) ? cause : new HostError({ code: "unreachable" }),
+              catch: (cause) => runtimeFailure(cause, "unreachable"),
             });
       if (controller === undefined) return yield* new HostError({ code: "unreachable" });
       if (closing) {

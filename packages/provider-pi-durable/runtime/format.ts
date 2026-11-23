@@ -6,6 +6,7 @@ import * as NodePath from "node:path";
 import * as Schema from "effect/Schema";
 
 import pin from "./pin.json" with { type: "json" };
+import { isPiDurableRuntimeUnavailable, PiDurableRuntimeUnavailable } from "./unavailable.ts";
 
 export const RESOURCE_DIRECTORY = "pi-durable";
 export const MANIFEST_FILE = "manifest.json";
@@ -23,32 +24,6 @@ const Target = Schema.Literals(["darwin-arm64", "linux-x64"]);
 export type Target = typeof Target.Type;
 export const isTarget = Schema.is(Target);
 
-export class PiDurableRuntimeUnavailable extends Schema.TaggedError<
-  PiDurableRuntimeUnavailable,
-  { readonly brand: unique symbol }
->()("PiDurableRuntimeUnavailable", {
-  reason: Schema.Literals([
-    "unsupported-target",
-    "missing-resource",
-    "wrong-target",
-    "invalid-manifest",
-    "digest-mismatch",
-    "unsafe-path",
-    "file-closure-mismatch",
-    "unsupported-executable",
-    "incompatible-pin",
-    "corrupt-stage",
-    "staging-busy",
-    "stage-failed",
-  ]),
-}) {
-  override get message() {
-    return `Pi Durable runtime: ${this.reason}.`;
-  }
-}
-
-export const isPiDurableRuntimeUnavailable = Schema.is(PiDurableRuntimeUnavailable);
-
 const RuntimeFile = Schema.Struct({
   path: Schema.String,
   bytes: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
@@ -60,11 +35,14 @@ const Manifest = Schema.Struct({
   version: Schema.Literal(1),
   target: Target,
   sourceCommit: Schema.String.check(Schema.isPattern(/^[a-f0-9]{40}$/)),
-  nodeVersion: Schema.String,
+  nodeVersion: Schema.String.check(Schema.isPattern(/^\d+\.\d+\.\d+$/)),
   nodeInputSha256: Digest,
   protocol: Schema.Struct({
     management: Schema.Int,
-    data: Schema.Struct({ major: Schema.Int, minor: Schema.Int }),
+    data: Schema.Struct({
+      major: Schema.Int,
+      minor: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+    }),
     storage: Schema.Struct({ format: Schema.Int, writer: Schema.String }),
   }),
   libraries: Schema.Array(
@@ -78,6 +56,10 @@ const Manifest = Schema.Struct({
   files: Schema.Array(RuntimeFile),
 });
 export type Manifest = typeof Manifest.Type;
+
+export function encodeRuntimeManifest(manifest: Manifest) {
+  return Buffer.from(JSON.stringify(manifest, null, 2) + "\n");
+}
 
 const decodeManifest = Schema.decodeUnknownSync(Schema.fromJsonString(Manifest));
 const MAX_MANIFEST_BYTES = 16 * 1024 * 1024;
@@ -223,7 +205,12 @@ export async function captureRuntimeFiles(root: string, target: Target, staged =
 
 export async function verifyRuntimeTree(
   root: string,
-  input: { readonly target: Target; readonly expectedDigest?: string; readonly staged?: boolean },
+  input: {
+    readonly target: Target;
+    readonly expectedDigest?: string;
+    readonly staged?: boolean;
+    readonly retained?: boolean;
+  },
 ) {
   try {
     const info = await NodeFSP.lstat(root);
@@ -247,15 +234,18 @@ export async function verifyRuntimeTree(
       throw new PiDurableRuntimeUnavailable({ reason: "wrong-target" });
     }
     if (
-      manifest.nodeVersion !== pin.node ||
       manifest.protocol.management !== pin.protocol.management ||
       manifest.protocol.data.major !== pin.protocol.data.major ||
-      manifest.protocol.data.minor !== pin.protocol.data.minor ||
       manifest.protocol.storage.format !== pin.protocol.storage.format ||
       manifest.protocol.storage.writer !== pin.protocol.storage.writer ||
-      !Object.entries(pin.libraries).every(([name, version]) =>
-        manifest.libraries.some((library) => library.name === name && library.version === version),
-      )
+      (!input.retained &&
+        (manifest.nodeVersion !== pin.node ||
+          manifest.protocol.data.minor !== pin.protocol.data.minor ||
+          !Object.entries(pin.libraries).every(([name, version]) =>
+            manifest.libraries.some(
+              (library) => library.name === name && library.version === version,
+            ),
+          )))
     ) {
       throw new PiDurableRuntimeUnavailable({ reason: "incompatible-pin" });
     }

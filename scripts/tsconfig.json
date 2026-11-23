@@ -5,5 +5,9 @@
     "types": ["node"],
     "lib": ["ESNext", "esnext.disposable"]
   },
-  "include": ["**/*.ts", "../packages/provider-pi-durable/runtime/format.ts"]
+  "include": [
+    "**/*.ts",
+    "../packages/provider-pi-durable/runtime/format.ts",
+    "../packages/provider-pi-durable/runtime/unavailable.ts"
+  ]
 }

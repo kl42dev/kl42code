@@ -1,0 +1,274 @@
+// @effect-diagnostics nodeBuiltinImport:off -- no-follow filesystem reads and an OS-released SQLite lock protect the stage.
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+
+import type { PiDurableRuntime } from "@t3tools/contracts/piDurableHost";
+import {
+  HOST_FILE,
+  isMissing,
+  isTarget,
+  MANIFEST_FILE,
+  NODE_FILE,
+  readRuntimeMetadata,
+  RECEIPT_FILE,
+  RESOURCE_DIRECTORY,
+  type Manifest,
+  type Target,
+  verifyRuntimeTree,
+} from "../../../../packages/provider-pi-durable/runtime/format.ts";
+import {
+  isPiDurableRuntimeUnavailable,
+  PiDurableRuntimeUnavailable,
+} from "../../../../packages/provider-pi-durable/runtime/unavailable.ts";
+
+export interface RuntimeResource {
+  readonly directory: string;
+  readonly expectedDigest: string;
+}
+
+export interface StagedPiDurableRuntime {
+  readonly executable: string;
+  readonly entry: string;
+  readonly runtime: PiDurableRuntime;
+}
+
+function checkTarget(target: string): Target {
+  if (!isTarget(target)) throw new PiDurableRuntimeUnavailable({ reason: "unsupported-target" });
+  return target;
+}
+
+function isFileError(error: unknown, code: string) {
+  return error instanceof Error && "code" in error && error.code === code;
+}
+
+async function exists(path: string) {
+  return NodeFSP.lstat(path).then(
+    () => true,
+    (error: unknown) => {
+      if (isMissing(error)) return false;
+      throw error;
+    },
+  );
+}
+
+async function versionsDir(baseDir: string, create: boolean) {
+  let directory = await NodeFSP.realpath(baseDir);
+  for (const component of ["runtime", RESOURCE_DIRECTORY, "versions"]) {
+    directory = NodePath.join(directory, component);
+    if (create) {
+      await NodeFSP.mkdir(directory, { mode: 0o700 }).catch((error: unknown) => {
+        if (!isFileError(error, "EEXIST")) throw error;
+      });
+    }
+    const info = await NodeFSP.lstat(directory);
+    if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o022) !== 0) {
+      throw new PiDurableRuntimeUnavailable({ reason: "unsafe-path" });
+    }
+  }
+  return directory;
+}
+
+const stagingInProcess = new Set<string>();
+
+async function withStageLock<A>(versions: string, stage: () => Promise<A>) {
+  if (stagingInProcess.has(versions)) {
+    throw new PiDurableRuntimeUnavailable({ reason: "staging-busy" });
+  }
+  stagingInProcess.add(versions);
+  try {
+    const lock = await acquireStageLock(versions);
+    try {
+      return await stage();
+    } finally {
+      lock.close();
+    }
+  } finally {
+    stagingInProcess.delete(versions);
+  }
+}
+
+async function acquireStageLock(versions: string) {
+  const path = NodePath.join(NodePath.dirname(versions), "stage.sqlite");
+  // Close the check descriptor before acquiring SQLite's POSIX lock on the inode.
+  {
+    await using file = await NodeFSP.open(
+      path,
+      NodeFS.constants.O_CREAT |
+        NodeFS.constants.O_RDWR |
+        NodeFS.constants.O_NOFOLLOW |
+        NodeFS.constants.O_NONBLOCK,
+      0o600,
+    );
+    const info = await file.stat();
+    if (
+      !info.isFile() ||
+      info.uid !== process.getuid?.() ||
+      info.nlink !== 1 ||
+      (info.mode & 0o077) !== 0
+    ) {
+      throw new PiDurableRuntimeUnavailable({ reason: "unsafe-path" });
+    }
+  }
+
+  const lock = new NodeSqlite.DatabaseSync(path);
+  try {
+    if (lock.prepare("PRAGMA journal_mode").get()?.journal_mode !== "delete") {
+      throw new PiDurableRuntimeUnavailable({ reason: "unsafe-path" });
+    }
+    lock.exec("BEGIN EXCLUSIVE");
+    return lock;
+  } catch (error) {
+    lock.close();
+    if (error instanceof Error && "errcode" in error && error.errcode === 5) {
+      throw new PiDurableRuntimeUnavailable({ reason: "staging-busy" });
+    }
+    throw error;
+  }
+}
+
+function stageReceipt(digest: string) {
+  return JSON.stringify({ version: 1, manifestSha256: digest }) + "\n";
+}
+
+function describeStage(
+  directory: string,
+  digest: string,
+  manifest: Manifest,
+): StagedPiDurableRuntime {
+  return {
+    executable: NodePath.join(directory, NODE_FILE),
+    entry: NodePath.join(directory, HOST_FILE),
+    runtime: {
+      pin: { id: digest, digest },
+      piDurableVersion: manifest.protocol.storage.writer,
+      storage: manifest.protocol.storage,
+    },
+  };
+}
+
+async function verifyStage(directory: string, digest: string, target: Target, retained = false) {
+  try {
+    const { manifest } = await verifyRuntimeTree(directory, {
+      target,
+      expectedDigest: digest,
+      staged: true,
+      retained,
+    });
+    const receipt = await readRuntimeMetadata(NodePath.join(directory, RECEIPT_FILE));
+    if (receipt.toString("utf8") !== stageReceipt(digest)) {
+      throw new PiDurableRuntimeUnavailable({ reason: "corrupt-stage" });
+    }
+    return describeStage(directory, digest, manifest);
+  } catch (error) {
+    if (isPiDurableRuntimeUnavailable(error) && error.reason === "incompatible-pin") throw error;
+    throw new PiDurableRuntimeUnavailable({ reason: "corrupt-stage" });
+  }
+}
+
+async function stageRuntime(
+  baseDir: string,
+  resource: RuntimeResource | undefined,
+  target: string,
+) {
+  const supported = checkTarget(target);
+  if (!resource || !NodePath.isAbsolute(resource.directory)) {
+    throw new PiDurableRuntimeUnavailable({ reason: "missing-resource" });
+  }
+  const source = await verifyRuntimeTree(resource.directory, {
+    target: supported,
+    expectedDigest: resource.expectedDigest,
+  });
+
+  const versions = await versionsDir(baseDir, true);
+  // D1 retains every published pin. Future GC must account for live and uncertain hosts and storage pins.
+  const destination = NodePath.join(versions, source.digest);
+  if (await exists(destination)) return verifyStage(destination, source.digest, supported);
+
+  return withStageLock(versions, async () => {
+    if (await exists(destination)) return await verifyStage(destination, source.digest, supported);
+    const incoming = await NodeFSP.mkdtemp(NodePath.join(versions, ".incoming-"));
+    try {
+      for (const file of source.manifest.files) {
+        const path = NodePath.join(incoming, file.path);
+        await NodeFSP.mkdir(NodePath.dirname(path), { recursive: true });
+        await NodeFSP.copyFile(
+          NodePath.join(resource.directory, file.path),
+          path,
+          NodeFS.constants.COPYFILE_EXCL,
+        );
+        await NodeFSP.chmod(path, file.executable ? 0o500 : 0o400);
+      }
+      await NodeFSP.writeFile(NodePath.join(incoming, MANIFEST_FILE), source.raw, {
+        mode: 0o400,
+        flag: "wx",
+      });
+      await NodeFSP.writeFile(NodePath.join(incoming, RECEIPT_FILE), stageReceipt(source.digest), {
+        mode: 0o400,
+        flag: "wx",
+      });
+      await verifyStage(incoming, source.digest, supported);
+      await NodeFSP.rename(incoming, destination);
+      return describeStage(destination, source.digest, source.manifest);
+    } finally {
+      await NodeFSP.rm(incoming, { recursive: true, force: true });
+    }
+  });
+}
+
+export function stagePiDurableRuntime(
+  baseDir: string,
+  resource: RuntimeResource | undefined,
+  target: string,
+) {
+  return stageRuntime(baseDir, resource, target).catch((error: unknown) => {
+    if (isPiDurableRuntimeUnavailable(error)) throw error;
+    throw new PiDurableRuntimeUnavailable({
+      reason: isFileError(error, "ELOOP") ? "unsafe-path" : "stage-failed",
+    });
+  });
+}
+
+declare const __T3CODE_PI_DURABLE_MANIFEST_SHA256__: string | undefined;
+
+export function resolveProductRuntimeResource(input: {
+  readonly isExecutable: boolean;
+  readonly executablePath: string;
+  readonly bundleDir: string;
+  readonly desktopResourcesDir: string | undefined;
+}): RuntimeResource | undefined {
+  const expectedDigest =
+    typeof __T3CODE_PI_DURABLE_MANIFEST_SHA256__ === "undefined"
+      ? undefined
+      : __T3CODE_PI_DURABLE_MANIFEST_SHA256__;
+  if (!expectedDigest) return undefined;
+  const root =
+    input.desktopResourcesDir ??
+    (input.isExecutable ? NodePath.dirname(input.executablePath) : input.bundleDir);
+  return { directory: NodePath.join(root, RESOURCE_DIRECTORY), expectedDigest };
+}
+
+export async function verifyRetainedPiDurableRuntime(
+  baseDir: string,
+  runtime: PiDurableRuntime,
+  target: string,
+) {
+  const supported = checkTarget(target);
+  const { id, digest } = runtime.pin;
+  if (id !== digest || !/^[a-f0-9]{64}$/.test(digest)) {
+    throw new PiDurableRuntimeUnavailable({ reason: "incompatible-pin" });
+  }
+  const versions = await versionsDir(baseDir, false).catch(() => {
+    throw new PiDurableRuntimeUnavailable({ reason: "corrupt-stage" });
+  });
+  const staged = await verifyStage(NodePath.join(versions, digest), digest, supported, true);
+  if (
+    runtime.piDurableVersion !== staged.runtime.piDurableVersion ||
+    runtime.storage.format !== staged.runtime.storage.format ||
+    runtime.storage.writer !== staged.runtime.storage.writer
+  ) {
+    throw new PiDurableRuntimeUnavailable({ reason: "incompatible-pin" });
+  }
+  return staged;
+}
