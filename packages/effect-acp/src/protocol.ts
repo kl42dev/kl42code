@@ -364,18 +364,14 @@ function summarizeProtocolDebugEvent(
   }
   const record = payload as Record<string, unknown>;
   const method = structuralDebugMethod(record.method ?? record.tag);
-  const rawRequestId = record.requestId ?? record.id;
-  const requestId =
-    typeof rawRequestId === "number" ||
-    (typeof rawRequestId === "string" && rawRequestId.length > 0 && rawRequestId.length <= 128)
-      ? String(rawRequestId)
-      : undefined;
+  const requestId = record.requestId ?? record.id;
   const presentFields = ACP_PROTOCOL_MESSAGE_FIELDS.filter((field) => field in record);
   return {
     ...base,
     payloadKind: "object",
     ...(method !== undefined ? { method } : {}),
-    ...(requestId !== undefined ? { requestId } : {}),
+    ...(typeof requestId === "number" ? { requestId: String(requestId) } : {}),
+    ...(typeof requestId === "string" ? { requestIdType: "string" } : {}),
     ...(presentFields.length > 0 ? { presentFields } : {}),
     ...(event.stage === "decode_failed" && typeof record.operation === "string"
       ? { operation: record.operation }
