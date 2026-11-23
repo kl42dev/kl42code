@@ -17,6 +17,7 @@ import {
   WsConnectListMyTeamsResponse,
   WsConnectListTeamMembersResponse,
 } from "@t3tools/contracts/wsConnectAuth";
+import { importRelayPublicKey, verifyCompactRelaySignature } from "@t3tools/shared/relayJwt";
 import type * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
@@ -79,6 +80,18 @@ export const readTeamHostLinkChallenge = Effect.fn("teamHostAdmin.readLinkChalle
       ),
       Effect.mapError(() => new TeamHostAdminError({ reason: "invalidChallenge" })),
     ),
+);
+
+export const verifyTeamHostLinkChallenge = Effect.fn("teamHostAdmin.verifyLinkChallenge")(
+  function* (challenge: Redacted.Redacted<string>, relaySigningPublicKey: string) {
+    const key = yield* importRelayPublicKey(relaySigningPublicKey);
+    const valid = yield* verifyCompactRelaySignature(challenge, key, TEAM_HOST_LINK_CHALLENGE_TYP);
+    if (!valid) {
+      return yield* new TeamHostAdminError({ reason: "invalidChallenge" });
+    }
+    return yield* readTeamHostLinkChallenge(challenge);
+  },
+  Effect.mapError(() => new TeamHostAdminError({ reason: "invalidChallenge" })),
 );
 
 function makeTeamHostAdminRelayClient(origin: string) {

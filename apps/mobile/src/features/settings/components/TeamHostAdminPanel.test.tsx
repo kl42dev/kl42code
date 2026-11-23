@@ -164,6 +164,7 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
         teamId: teamB,
         teamName: "Beta",
         approvalId: "approval-b-1",
+        challengeId: "challenge-b-1",
         profile: "trusted-operator",
         challengeExpiresAt: "2026-11-23T12:00:00.000Z",
         visibility,
@@ -197,7 +198,10 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
     expect(container.textContent).toContain(visibility.summary);
     expect(buttons.get("Approve Beta on host")?.disabled).toBe(false);
     act(() => buttons.get("Approve Beta on host")?.onPress?.());
-    expect(controller.approveLinkOnHost).toHaveBeenCalledOnce();
+    expect(controller.approveLinkOnHost).toHaveBeenCalledExactlyOnceWith({
+      approvalId: "approval-b-1",
+      challengeId: "challenge-b-1",
+    });
   });
 
   it("disables team-admin controls for a member and shows partial detach alerts", () => {

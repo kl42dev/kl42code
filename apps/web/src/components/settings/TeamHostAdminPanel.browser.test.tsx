@@ -112,6 +112,7 @@ describe("TeamHostAdminPanel", () => {
         teamId: teamB,
         teamName: "Beta",
         approvalId: "approval-b-1",
+        challengeId: "challenge-b-1",
         profile: "trusted-operator",
         challengeExpiresAt: "2026-11-23T12:00:00.000Z",
         visibility,
@@ -147,7 +148,10 @@ describe("TeamHostAdminPanel", () => {
     const approveButton = screen.getByRole("button", { name: "Approve Beta on host" });
     await expect.element(approveButton).toBeEnabled();
     await userEvent.click(approveButton);
-    expect(controller.approveLinkOnHost).toHaveBeenCalledOnce();
+    expect(controller.approveLinkOnHost).toHaveBeenCalledExactlyOnceWith({
+      approvalId: "approval-b-1",
+      challengeId: "challenge-b-1",
+    });
   });
 
   it("disables team-admin controls for a non-administrator and surfaces partial detach alerts", async () => {

@@ -765,7 +765,12 @@ function HostLinkApprovalSection({
             <Button
               size="sm"
               disabled={busy || blocked}
-              onClick={() => void controller.approveLinkOnHost()}
+              onClick={() =>
+                void controller.approveLinkOnHost({
+                  approvalId: review.approvalId,
+                  challengeId: review.challengeId,
+                })
+              }
             >
               {gt("Approve {team} on host", { team: review.teamName })}
             </Button>

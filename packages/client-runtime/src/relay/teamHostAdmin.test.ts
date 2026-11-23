@@ -1,3 +1,4 @@
+import * as NodeCrypto from "node:crypto";
 import { EnvironmentId } from "@t3tools/contracts";
 import {
   TEAM_HOST_CHALLENGE_TYP,
@@ -486,6 +487,8 @@ describe("team host administration", () => {
       role: "member" as const,
       enabled: true,
     };
+    const relayKeys = NodeCrypto.generateKeyPairSync("ed25519");
+    const relayPublicPem = relayKeys.publicKey.export({ type: "spki", format: "pem" }) as string;
     const makeLinkChallenge = (approvalId: string, profile: "viewer" | "trusted-operator") => {
       const header = Buffer.from(
         JSON.stringify({ alg: "EdDSA", typ: TEAM_HOST_LINK_CHALLENGE_TYP }),
@@ -507,7 +510,12 @@ describe("team host administration", () => {
           permissions: TEAM_HOST_PERMISSIONS[profile],
         }),
       ).toString("base64url");
-      return Redacted.make(`${header}.${claims}.AA`);
+      const signature = NodeCrypto.sign(
+        null,
+        Buffer.from(`${header}.${claims}`),
+        relayKeys.privateKey,
+      ).toString("base64url");
+      return Redacted.make(`${header}.${claims}.${signature}`);
     };
 
     const { registry, session, relay: baseRelay, host: baseHost } = setup();
@@ -535,6 +543,7 @@ describe("team host administration", () => {
     const anchorEnrollment = {
       ...enrollment,
       teamId: teamA,
+      relaySigningPublicKey: relayPublicPem,
       profile: "trusted-operator" as const,
       permissions: TEAM_HOST_PERMISSIONS["trusted-operator"],
     };
@@ -681,7 +690,10 @@ describe("team host administration", () => {
     expect(pendingSnap.hostLinkReview?.visibility.sharedThreads).toBe(true);
     expect(controller.readPendingLinkChallenge()).toBeTruthy();
 
-    await controller.approveLinkOnHost();
+    await controller.approveLinkOnHost({
+      approvalId: pendingSnap.hostLinkReview!.approvalId,
+      challengeId: pendingSnap.hostLinkReview!.challengeId,
+    });
     expect(controller.getSnapshot().pendingLink?.hostApproved).toBe(true);
     expect(controller.readHostApprovalProof()).toBe("host-link-proof");
 
@@ -1126,5 +1138,176 @@ describe("team host administration", () => {
       environmentId,
       3,
     );
+  });
+
+  it("verifies the link challenge signature against the enrolled relay key before display and refuses stale review confirmation", async () => {
+    const enrolledKeys = NodeCrypto.generateKeyPairSync("ed25519");
+    const wrongKeys = NodeCrypto.generateKeyPairSync("ed25519");
+    const enrolledPublicPem = enrolledKeys.publicKey.export({
+      type: "spki",
+      format: "pem",
+    }) as string;
+    const signChallenge = (privateKey: NodeCrypto.KeyObject, claims: Record<string, unknown>) => {
+      const header = Buffer.from(
+        JSON.stringify({ alg: "EdDSA", typ: TEAM_HOST_LINK_CHALLENGE_TYP }),
+      ).toString("base64url");
+      const payload = Buffer.from(JSON.stringify(claims)).toString("base64url");
+      const signature = NodeCrypto.sign(
+        null,
+        Buffer.from(`${header}.${payload}`),
+        privateKey,
+      ).toString("base64url");
+      return `${header}.${payload}.${signature}`;
+    };
+
+    const teamA = "11111111-1111-4111-8111-111111111111";
+    const teamB = "22222222-2222-4222-8222-222222222222";
+    const teamC = "33333333-3333-4333-8333-333333333333";
+    const baseClaims = {
+      iss: enrollment.relayIssuer,
+      aud: teamHostEnvironmentAudience(environmentId),
+      iat: 1000,
+      exp: 1300,
+      sub: user.userId,
+      environmentId,
+      enrollmentId,
+      profile: "viewer" as const,
+      permissions: TEAM_HOST_PERMISSIONS.viewer,
+    };
+    const challengeA = signChallenge(enrolledKeys.privateKey, {
+      ...baseClaims,
+      jti: "challenge-a",
+      approvalId: "approval-a",
+      teamId: teamB,
+      teamName: "Beta",
+    });
+    const challengeB = signChallenge(enrolledKeys.privateKey, {
+      ...baseClaims,
+      jti: "challenge-b",
+      approvalId: "approval-b",
+      teamId: teamC,
+      teamName: "Gamma",
+    });
+    const forgedChallenge = signChallenge(wrongKeys.privateKey, {
+      ...baseClaims,
+      jti: "challenge-forged",
+      approvalId: "approval-forged",
+      teamId: teamB,
+      teamName: "Spoofed",
+    });
+    const [hA, , sA] = challengeA.split(".");
+    const tamperedPayload = Buffer.from(
+      JSON.stringify({
+        ...baseClaims,
+        jti: "challenge-a",
+        approvalId: "approval-a",
+        teamId: teamB,
+        teamName: "Tampered Name",
+      }),
+    ).toString("base64url");
+    const tamperedChallenge = `${hA}.${tamperedPayload}.${sA}`;
+
+    const { registry, session, relay: baseRelay, host: baseHost } = setup();
+    const relay: TeamHostRelayAdmin = {
+      ...baseRelay,
+      capabilities: vi.fn(async () => ({ teamsV1: true, teamHostLinksV1: true })),
+      listMyTeams: vi.fn(async () => [
+        { id: teamA, name: "Alpha", archivedAt: null, legacyDefault: true, role: "admin" as const },
+      ]),
+      listTeamMembers: vi.fn(async () => []),
+      listTeamDirectory: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        hosts: [],
+        links: [],
+      })),
+      listScopedEnrollments: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        enrollments: [active],
+      })),
+      listScopedGrants: vi.fn(async () => ({ approvalId: null, grants: [] })),
+      keyFingerprint: vi.fn(async () => "relay-fingerprint"),
+    };
+    const approveLink = vi.fn<NonNullable<TeamHostTrustedAdmin["approveLink"]>>(
+      async (_assertCurrent, request, _thumbprint, claims) => ({
+        link: {
+          enrollmentId: request.enrollmentId,
+          teamId: request.teamId,
+          teamName: request.teamName,
+          approvalId: claims.approvalId,
+          profile: request.profile,
+          permissions: TEAM_HOST_PERMISSIONS[request.profile],
+          approvedAt: DateTime.makeUnsafe("2026-11-23T00:00:00.000Z"),
+        },
+        proof: Redacted.make("host-proof-b"),
+        visibility: teamHostLinkVisibilityNotice({
+          teamId: request.teamId,
+          teamName: request.teamName,
+          profile: request.profile,
+        }),
+      }),
+    );
+    const host: TeamHostTrustedAdmin = {
+      ...baseHost,
+      supportsLinkApproval: true,
+      status: vi.fn(async () => ({
+        enrollment: {
+          ...enrollment,
+          teamId: teamA,
+          relaySigningPublicKey: enrolledPublicPem,
+        },
+        hostKeyThumbprint,
+        links: [],
+      })),
+      approveLink,
+    };
+
+    const controller = createTeamHostAdminController({
+      relay,
+      registry,
+      session,
+      host: () => host,
+    });
+    await controller.refresh();
+    await controller.select(environmentId);
+
+    // Forged signature must be rejected before showing claims.
+    await controller.reviewLinkChallenge(forgedChallenge);
+    expect(controller.getSnapshot().hostLinkReview).toBeNull();
+    expect(controller.getSnapshot().hostError).toBe("invalidChallenge");
+
+    // Tampered payload must also be rejected before showing claims.
+    await controller.reviewLinkChallenge(tamperedChallenge);
+    expect(controller.getSnapshot().hostLinkReview).toBeNull();
+    expect(controller.getSnapshot().hostError).toBe("invalidChallenge");
+
+    // Valid challenge A, then replaced by valid challenge B: stale confirm for A is refused.
+    await controller.reviewLinkChallenge(challengeA);
+    expect(controller.getSnapshot().hostLinkReview).toMatchObject({
+      approvalId: "approval-a",
+      challengeId: "challenge-a",
+      teamName: "Beta",
+    });
+
+    await controller.reviewLinkChallenge(challengeB);
+    expect(controller.getSnapshot().hostLinkReview).toMatchObject({
+      approvalId: "approval-b",
+      challengeId: "challenge-b",
+      teamName: "Gamma",
+    });
+
+    // Stale confirmation carrying review A's identity must not submit review B.
+    await controller.approveLinkOnHost({ approvalId: "approval-a", challengeId: "challenge-a" });
+    expect(approveLink).not.toHaveBeenCalled();
+    expect(controller.getSnapshot().hostError).toBe("scopeChanged");
+    expect(controller.getSnapshot().hostLinkReview).toMatchObject({
+      approvalId: "approval-b",
+      challengeId: "challenge-b",
+      approvedProofReady: false,
+    });
+
+    // Confirmation carrying review B's identity succeeds.
+    await controller.approveLinkOnHost({ approvalId: "approval-b", challengeId: "challenge-b" });
+    expect(approveLink).toHaveBeenCalledOnce();
+    expect(controller.getSnapshot().hostLinkReview?.approvedProofReady).toBe(true);
   });
 });

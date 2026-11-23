@@ -46,6 +46,7 @@ import {
   readTeamHostChallenge,
   readTeamHostLinkChallenge,
   readTeamHostRelayErrorCode,
+  verifyTeamHostLinkChallenge,
 } from "./teamHostAdminRelay.ts";
 import {
   createTeamHostAdminScope,
@@ -253,12 +254,18 @@ export interface PendingTeamLink {
   readonly hostApproved: boolean;
 }
 
+interface HostLinkApprovalConfirmation {
+  readonly approvalId: string;
+  readonly challengeId: string;
+}
+
 export interface HostLinkApprovalReview {
   readonly enrollmentId: string;
   readonly environmentId: EnvironmentId;
   readonly teamId: string;
   readonly teamName: string;
   readonly approvalId: string;
+  readonly challengeId: string;
   readonly profile: TeamHostAdminProfile;
   readonly challengeExpiresAt: string;
   readonly visibility: TeamHostSharedVisibilityNotice;
@@ -832,25 +839,36 @@ export function createTeamHostAdminController(input: {
 
   async function prepareHostLinkReview(
     challenge: Redacted.Redacted<string>,
-    claims: TeamHostLinkChallengeClaims,
     fromThisSession: boolean,
   ) {
     const environmentId = state.environmentId;
     const hostState = state.host;
     if (environmentId === null || !hostState?.enrollment) {
+      clearHostLinkReviewState();
       throw new TeamHostAdminError({ reason: "hostAdminRequired" });
     }
     const { host, scope } = readHost(environmentId);
     if (!host.supportsLinkApproval || !host.approveLink) {
+      clearHostLinkReviewState();
       throw new TeamHostAdminError({ reason: "unsupportedHost" });
+    }
+    const trust = hostState.enrollment;
+    let claims: TeamHostLinkChallengeClaims;
+    try {
+      claims = await scope.run(() =>
+        Effect.runPromise(verifyTeamHostLinkChallenge(challenge, trust.relaySigningPublicKey)),
+      );
+    } catch (error) {
+      clearHostLinkReviewState();
+      throw error;
     }
     if (
       !host.canApproveViewer ||
       (claims.profile === "trusted-operator" && !host.canApproveOperator)
     ) {
+      clearHostLinkReviewState();
       throw new TeamHostAdminError({ reason: "permissionDenied" });
     }
-    const trust = hostState.enrollment;
     if (
       claims.environmentId !== trust.environmentId ||
       claims.enrollmentId !== trust.enrollmentId ||
@@ -858,9 +876,11 @@ export function createTeamHostAdminController(input: {
       claims.aud !== teamHostEnvironmentAudience(trust.environmentId) ||
       claims.teamId === trust.teamId
     ) {
+      clearHostLinkReviewState();
       throw new TeamHostAdminError({ reason: "invalidChallenge" });
     }
     if (!teamHostAllowsProfile(trust.profile, claims.profile)) {
+      clearHostLinkReviewState();
       throw new TeamHostAdminError({ reason: "profileForbidden" });
     }
     const relayKeyThumbprint = relay.keyFingerprint
@@ -893,6 +913,7 @@ export function createTeamHostAdminController(input: {
         teamId: claims.teamId,
         teamName: claims.teamName,
         approvalId: claims.approvalId,
+        challengeId: claims.jti,
         profile: claims.profile,
         challengeExpiresAt,
         visibility,
@@ -1305,21 +1326,29 @@ export function createTeamHostAdminController(input: {
           state.hostSupportsLinkApproval &&
           observedHost?.host.isCurrent()
         ) {
-          await prepareHostLinkReview(started.challenge, claims, true);
+          await prepareHostLinkReview(started.challenge, true);
         }
       }),
     reviewLinkChallenge: (rawChallenge: string) =>
       run(async () => {
         const trimmed = rawChallenge.trim();
-        if (!trimmed) throw new TeamHostAdminError({ reason: "invalidChallenge" });
+        if (!trimmed) {
+          clearHostLinkReviewState();
+          throw new TeamHostAdminError({ reason: "invalidChallenge" });
+        }
         const challenge = Redacted.make(trimmed);
-        const claims = await Effect.runPromise(readTeamHostLinkChallenge(challenge));
-        await prepareHostLinkReview(challenge, claims, false);
+        await prepareHostLinkReview(challenge, false);
       }, "hostError"),
-    approveLinkOnHost: () =>
+    approveLinkOnHost: (confirmation: HostLinkApprovalConfirmation) =>
       run(async () => {
         const pending = hostLinkSecret;
-        if (!pending) throw new TeamHostAdminError({ reason: "scopeChanged" });
+        if (
+          !pending ||
+          pending.approvalId !== confirmation.approvalId ||
+          pending.claims.jti !== confirmation.challengeId
+        ) {
+          throw new TeamHostAdminError({ reason: "scopeChanged" });
+        }
         pending.scope.assertCurrent();
         if (!pending.host.supportsLinkApproval || !pending.host.approveLink) {
           throw new TeamHostAdminError({ reason: "unsupportedHost" });
