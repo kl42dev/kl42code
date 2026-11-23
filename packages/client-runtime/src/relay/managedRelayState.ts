@@ -14,6 +14,7 @@ import * as HttpClientError from "effect/http/HttpClientError";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import { findErrorTraceId } from "../errors/errorTrace.ts";
+import type { WsConnectRelayData } from "./wsConnectRelayStore.ts";
 import * as ManagedRelay from "./managedRelay.ts";
 import { relayProtectedErrorText } from "./errorPresentation.ts";
 
@@ -50,6 +51,7 @@ interface WsConnectManagedRelaySession {
     token: string,
     onExpired?: (expiry: WsConnectSessionExpiry) => void,
   ) => void;
+  readonly relayData?: WsConnectRelayData;
   readonly onInstallationAdminRefused?: () => Promise<void> | undefined;
 }
 

@@ -1,4 +1,8 @@
-import type { WsConnectAdminUser, WsConnectCapabilities } from "@t3tools/contracts/wsConnectAuth";
+import type {
+  WsConnectAdminUser,
+  WsConnectCapabilities,
+  WsConnectListMyTeamsResponse,
+} from "@t3tools/contracts/wsConnectAuth";
 
 import type { createWsConnectAuthClient } from "./wsConnectAuthClient.ts";
 import { isWsConnectRequestError, type WsConnectRequestError } from "./wsConnectHttp.ts";
@@ -94,6 +98,15 @@ type Invoke = <A>(
 export function createWsConnectSettingsSession(
   key: number,
   client: AuthClient,
+  teams: {
+    readonly getSnapshot: () => {
+      readonly value: WsConnectListMyTeamsResponse | null;
+      readonly issue: WsConnectSettingsIssue | null;
+    };
+    readonly subscribe: (listener: () => void) => () => void;
+    readonly load: (token: string, refresh?: boolean) => Promise<WsConnectListMyTeamsResponse>;
+    readonly refreshAfterMutation: () => Promise<void>;
+  },
   invoke: Invoke,
   onUser: (user: WsConnectAdminUser) => void | Promise<void>,
   onClose: (id: string) => void | Promise<void>,
@@ -159,14 +172,32 @@ export function createWsConnectSettingsSession(
     revokeInvitation: (id: string) => admin((token) => client.revokeInvitation(token, id)),
     listSessions: () => account(client.listSessions),
     signOutEverywhere: () => account(client.signOutEverywhere, onSignOutEverywhere),
-    listMyTeams: () => invoke("teamsV1", false, client.listMyTeams),
+    getTeams: teams.getSnapshot,
+    subscribeTeams: teams.subscribe,
+    listMyTeams: (refresh = false) =>
+      invoke("teamsV1", false, (token) => teams.load(token, refresh)),
     listAdminTeams: () => invoke("teamsV1", true, client.listAdminTeams),
     createTeam: (input: Parameters<AuthClient["createTeam"]>[1]) =>
-      invoke("teamsV1", true, (token) => client.createTeam(token, input)),
+      invoke(
+        "teamsV1",
+        true,
+        (token) => client.createTeam(token, input),
+        teams.refreshAfterMutation,
+      ),
     renameTeam: (id: string, name: string) =>
-      invoke("teamsV1", false, (token) => client.renameTeam(token, id, name)),
+      invoke(
+        "teamsV1",
+        false,
+        (token) => client.renameTeam(token, id, name),
+        teams.refreshAfterMutation,
+      ),
     setTeamArchived: (id: string, archived: boolean) =>
-      invoke("teamsV1", true, (token) => client.setTeamArchived(token, id, archived)),
+      invoke(
+        "teamsV1",
+        true,
+        (token) => client.setTeamArchived(token, id, archived),
+        teams.refreshAfterMutation,
+      ),
     listTeamMembers: (teamId: string) =>
       invoke("teamsV1", false, (token) => client.listTeamMembers(token, teamId)),
     putTeamMember: (
@@ -174,11 +205,19 @@ export function createWsConnectSettingsSession(
       userId: string,
       input: Parameters<AuthClient["putTeamMember"]>[3],
     ) =>
-      invoke("teamsV1", "recovery" in input && input.recovery === true, (token) =>
-        client.putTeamMember(token, teamId, userId, input),
+      invoke(
+        "teamsV1",
+        "recovery" in input && input.recovery === true,
+        (token) => client.putTeamMember(token, teamId, userId, input),
+        teams.refreshAfterMutation,
       ),
     removeTeamMember: (teamId: string, userId: string) =>
-      invoke("teamsV1", false, (token) => client.removeTeamMember(token, teamId, userId)),
+      invoke(
+        "teamsV1",
+        false,
+        (token) => client.removeTeamMember(token, teamId, userId),
+        teams.refreshAfterMutation,
+      ),
     listClosedLibraries: (cursor?: string) =>
       admin((token) => client.listClosedLibraries(token, cursor)),
     listClosedLibraryPackages: (userId: string, cursor?: string) =>

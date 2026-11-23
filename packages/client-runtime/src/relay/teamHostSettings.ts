@@ -28,6 +28,7 @@ import {
 } from "../connection/teamHostConnections.ts";
 import { createRuntimeCommand, runAtomCommand } from "../state/runtime.ts";
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
+import { wsConnectMyTeamsAtom } from "./wsConnectRelayStore.ts";
 import { formatWsConnectTeamLabel, wsConnectTeamLabels } from "./wsConnectTeamLabels.ts";
 import {
   sendTeamHostMessage,
@@ -207,7 +208,16 @@ export function createTeamHostSettings<R, E>(
     if (!session) return null;
     const query = get(list);
     const listing = AsyncResult.getOrElse(get(directory), () => null);
-    const targets = listing?.session === session ? listing.targets : [];
+    const teams = session.relayData ? get(wsConnectMyTeamsAtom).value?.teams : undefined;
+    const activeTeams =
+      teams &&
+      new Map(teams.filter(({ archivedAt }) => archivedAt === null).map((team) => [team.id, team]));
+    const targets =
+      listing?.session === session
+        ? listing.targets.filter(
+            (target) => !target.scoped || !activeTeams || activeTeams.has(target.teamId),
+          )
+        : [];
     const error =
       query._tag === "Failure" ? Option.getOrNull(Cause.findErrorOption(query.cause)) : null;
     const status: TeamHostDirectoryView["status"] =
@@ -222,7 +232,10 @@ export function createTeamHostSettings<R, E>(
             ? "unsupported"
             : "failed";
     const distinctTeams = new Set(targets.map((target) => target.teamId));
-    const multiTeam = distinctTeams.size > 1 || targets.some((target) => target.multiTeam === true);
+    const multiTeam =
+      activeTeams && targets.some(({ scoped }) => scoped)
+        ? activeTeams.size > 1
+        : distinctTeams.size > 1 || targets.some((target) => target.multiTeam === true);
     return {
       generation,
       status,
@@ -241,7 +254,7 @@ export function createTeamHostSettings<R, E>(
           key,
           target,
           teamId: target.teamId,
-          teamName: target.teamName ?? null,
+          teamName: activeTeams?.get(target.teamId)?.name ?? target.teamName ?? null,
           approvalId,
           enrollmentId: target.enrollmentId,
           label: connected?.route?.label ?? target.environmentId,
@@ -329,7 +342,10 @@ export function createTeamHostSettings<R, E>(
 
   return {
     view,
-    refresh: (registry: AtomRegistry.AtomRegistry) => registry.refresh(list),
+    refresh: (registry: AtomRegistry.AtomRegistry) => {
+      registry.get(sessionAtom)?.relayData?.invalidateDiscovery();
+      registry.refresh(list);
+    },
     connect: async (registry: AtomRegistry.AtomRegistry, target: TeamHostTarget) => {
       const key = teamHostScopeKey(target.teamId, target.enrollmentId);
       const approvalId = target.approvalId ?? null;
@@ -366,8 +382,12 @@ export function createTeamHostSettings<R, E>(
           pending: false,
           failure,
         });
-        if (failure.reason === "permission" || failure.reason === "authentication")
+        if (
+          (failure.reason === "permission" || failure.reason === "authentication") &&
+          !(row.target.scoped && session.relayData && failure.hop === "relay")
+        ) {
           registry.refresh(list);
+        }
       }
     },
     disconnect: async (registry: AtomRegistry.AtomRegistry, handle: TeamHostConnection) => {

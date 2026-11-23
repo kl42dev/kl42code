@@ -62,6 +62,7 @@ import {
   teamHostDetachOutcomeAtom,
   wsConnectAccountAtom,
   wsConnectInstallationAdminAtom,
+  wsConnectMyTeamsAtom,
 } from "./wsConnectSession.ts";
 
 export { teamHostScopeSessionAtom } from "./teamHostAdminScope.ts";
@@ -159,53 +160,6 @@ export function classifyLinkTargetSupport(input: {
     }
   }
   return "unknown";
-}
-
-export function probeTeamHostManagementAccess(
-  relay: Pick<TeamHostRelayAdmin, "capabilities" | "listMyTeams" | "isUnauthorized">,
-  session: Pick<
-    NonNullable<ReturnType<typeof readTeamHostAdminSession>>,
-    "readAccessToken" | "onUnauthorized"
-  >,
-  isInstallationAdmin: boolean,
-): Effect.Effect<{ readonly multiTeamSupported: boolean; readonly isTeamAdmin: boolean }> {
-  if (isInstallationAdmin) {
-    return Effect.succeed({ multiTeamSupported: true, isTeamAdmin: true });
-  }
-  return Effect.gen(function* () {
-    const capabilities = yield* Effect.promise(() =>
-      relay.capabilities ? relay.capabilities() : Promise.resolve({}),
-    ).pipe(Effect.orElseSucceed(() => ({}) as const));
-    if (!("teamHostLinksV1" in capabilities) || capabilities.teamHostLinksV1 !== true) {
-      return { multiTeamSupported: false, isTeamAdmin: false };
-    }
-    const token = yield* session.readAccessToken();
-    if (!token || !relay.listMyTeams) {
-      return { multiTeamSupported: true, isTeamAdmin: false };
-    }
-    const teams = yield* Effect.tryPromise({
-      try: () => relay.listMyTeams!({ authorization: `Bearer ${token}` }),
-      catch: (error) => {
-        if (relay.isUnauthorized(error)) session.onUnauthorized(token);
-        return new TeamHostAdminError({ reason: describeError(error) });
-      },
-    }).pipe(Effect.orElseSucceed(() => []));
-    return {
-      multiTeamSupported: true,
-      isTeamAdmin: teams.some((team) => team.archivedAt === null && team.role === "admin"),
-    };
-  });
-}
-
-export function canShowTeamHostManagement(input: {
-  readonly isInstallationAdmin: boolean;
-  readonly multiTeamSupported: boolean;
-  readonly isTeamAdmin: boolean;
-  readonly hasLinkCapableHost: boolean;
-}): boolean {
-  if (input.isInstallationAdmin) return true;
-  if (!input.multiTeamSupported) return false;
-  return input.isTeamAdmin || input.hasLinkCapableHost;
 }
 
 export function deriveTeamHostLinkPanelVisibility(input: {
@@ -585,12 +539,14 @@ export function createTeamHostAdminController(input: {
   readonly host: (environmentId: EnvironmentId) => TeamHostTrustedAdmin | null;
 }) {
   const { registry, session, relay } = input;
-  const supportsScopedDiscovery = relay.capabilities !== undefined;
+  const relayData = session.relayData;
+  const supportsScopedDiscovery = relayData !== undefined || relay.capabilities !== undefined;
   const requireInstallationAdmin = !supportsScopedDiscovery;
   const relayScope = createTeamHostAdminScope(registry, session, undefined, {
     requireInstallationAdmin,
   });
   const listeners = new Set<() => void>();
+  let unsubscribeTeams: (() => void) | undefined;
   let legacyTeamId: string | null = null;
   let observedHost: ReturnType<typeof readHost> | null = null;
   let scopeEpoch = 0;
@@ -895,6 +851,7 @@ export function createTeamHostAdminController(input: {
           grantCache.delete(key);
         }
         update({ grants: null, grantsApprovalId: null, grantError: reason });
+        await refreshTeamAccess(error);
       }
       return;
     }
@@ -1016,6 +973,7 @@ export function createTeamHostAdminController(input: {
         grantsApprovalId: null,
         relayError: reason,
       });
+      await refreshTeamAccess(error);
     }
   }
 
@@ -1079,36 +1037,81 @@ export function createTeamHostAdminController(input: {
     }
   }
 
-  async function loadRelay(epoch: number, screen: number): Promise<boolean> {
+  function reconcileTeams(myTeams: ReadonlyArray<WsConnectMyTeam>) {
+    const previous = selectedTeam();
+    const activeTeams = myTeams.filter(({ archivedAt }) => archivedAt === null);
+    const nextTeam =
+      activeTeams.find(({ id }) => id === state.selectedTeamId) ??
+      activeTeams.find(({ role }) => role === "admin") ??
+      activeTeams[0] ??
+      null;
+    const roles = new Map(activeTeams.map(({ id, role }) => [id, role]));
+    for (const [id, cached] of teamCache) {
+      if (roles.get(id) !== cached.loadedRole) {
+        teamCache.delete(id);
+        for (const key of grantCache.keys()) {
+          if (key.startsWith(`${encodeURIComponent(id)}/`)) grantCache.delete(key);
+        }
+      }
+    }
+    const selectionChanged =
+      previous && (previous.id !== nextTeam?.id || previous.role !== nextTeam.role);
+    if (selectionChanged) {
+      scopeEpoch += 1;
+      review = null;
+      pendingLinkSecret = null;
+      if (hostLinkSecret?.fromThisSession) hostLinkSecret = null;
+    }
+    update({
+      multiTeamSupported: true,
+      teams: activeTeams,
+      selectedTeamId: nextTeam?.id ?? null,
+      ...(selectionChanged
+        ? {
+            selectedEnrollmentId: null,
+            teamLinks: null,
+            teamMembers: null,
+            enrollments: null,
+            grants: null,
+            grantsApprovalId: null,
+            review: null,
+            pendingLink: null,
+            hostLinkReview: hostLinkSecret ? state.hostLinkReview : null,
+            selectionResetCount: state.selectionResetCount + 1,
+          }
+        : {}),
+    });
+    return nextTeam;
+  }
+
+  function refreshTeamAccess(error: unknown) {
+    const code = readTeamHostRelayErrorCode(error);
+    return isSessionCurrent() &&
+      (code === "team_host_admin_required" || code === "team_host_not_found")
+      ? relayData?.refreshTeamAccess()
+      : undefined;
+  }
+
+  async function loadRelay(epoch: number, screen: number, refreshData = false): Promise<boolean> {
     if (!state.installationHostsDenied || isInstallationAdminNow()) update({ relayError: null });
     try {
-      const capabilities = relay.capabilities ? await relay.capabilities() : {};
+      const capabilities: WsConnectCapabilities = await (relayData?.capabilities() ??
+        relay.capabilities?.() ??
+        {});
       if (epoch !== scopeEpoch) return false;
       const multiTeam =
         capabilities.teamHostLinksV1 === true &&
-        relay.listMyTeams !== undefined &&
+        (relayData !== undefined || relay.listMyTeams !== undefined) &&
         relay.listTeamDirectory !== undefined;
       if (multiTeam) {
-        const myTeams = await relayScope.relay(relay.listMyTeams!, relay.isUnauthorized);
-        if (epoch !== scopeEpoch) return false;
-        const activeTeams = myTeams.filter((team) => team.archivedAt === null);
-        const existingTeam = activeTeams.find((team) => team.id === state.selectedTeamId);
-        const nextTeam =
-          existingTeam ??
-          activeTeams.find((team) => team.role === "admin") ??
-          activeTeams[0] ??
-          null;
-        const activeTeamIds = new Set(activeTeams.map((team) => team.id));
-        for (const cachedTeamId of teamCache.keys()) {
-          if (!activeTeamIds.has(cachedTeamId)) teamCache.delete(cachedTeamId);
-        }
-        update({
-          multiTeamSupported: true,
-          teams: activeTeams,
-          selectedTeamId: nextTeam?.id ?? null,
-        });
+        const myTeams = relayData
+          ? (await relayData.listMyTeams(refreshData)).teams
+          : await relayScope.relay(relay.listMyTeams!, relay.isUnauthorized);
+        if (epoch !== scopeEpoch || !isSessionCurrent()) return false;
+        const nextTeam = reconcileTeams(myTeams);
+        const nextEpoch = scopeEpoch;
         const loadTeamWork = nextTeam
-          ? loadScopedTeam(nextTeam, epoch)
+          ? loadScopedTeam(nextTeam, nextEpoch)
           : Promise.resolve().then(() =>
               update({
                 teamLinks: null,
@@ -1120,7 +1123,7 @@ export function createTeamHostAdminController(input: {
             );
         const [, listReloaded] = await Promise.all([
           loadTeamWork,
-          loadInstallationHostsPage(epoch, screen),
+          loadInstallationHostsPage(nextEpoch, screen),
         ]);
         return listReloaded;
       }
@@ -1227,7 +1230,17 @@ export function createTeamHostAdminController(input: {
         reason === "reviewMismatch" ||
         reason === "profileForbidden" ||
         (reason === "staleVersion" && (state.multiTeamSupported || errorKey === "hostError"));
-      if (refreshBoth) {
+      const access =
+        errorKey === "hostError"
+          ? undefined
+          : state.multiTeamSupported
+            ? refreshTeamAccess(error)
+            : readTeamHostRelayErrorCode(error) === "team_host_admin_required"
+              ? session.onInstallationAdminRefused?.()
+              : undefined;
+      if (access) {
+        await access;
+      } else if (refreshBoth) {
         await Promise.all([
           loadRelay(scopeEpoch, screen),
           state.environmentId !== null ? loadHost(state.environmentId) : Promise.resolve(),
@@ -1359,11 +1372,23 @@ export function createTeamHostAdminController(input: {
   return {
     getSnapshot: () => state,
     subscribe: (listener: () => void) => {
-      if (listeners.size === 0) screenEpoch += 1;
+      if (listeners.size === 0) {
+        screenEpoch += 1;
+        if (relayData) {
+          unsubscribeTeams = registry.subscribe(wsConnectMyTeamsAtom, ({ value }) => {
+            if (value && state.multiTeamSupported && isSessionCurrent())
+              reconcileTeams(value.teams);
+          });
+          const { value } = registry.get(wsConnectMyTeamsAtom);
+          if (value && state.multiTeamSupported && isSessionCurrent()) reconcileTeams(value.teams);
+        }
+      }
       listeners.add(listener);
       return () => {
         if (!listeners.delete(listener) || listeners.size !== 0) return;
         screenEpoch += 1;
+        unsubscribeTeams?.();
+        unsubscribeTeams = undefined;
         if (!pendingLinkSecret && !hostLinkSecret) return;
         pendingLinkSecret = null;
         hostLinkSecret = null;
@@ -1383,7 +1408,7 @@ export function createTeamHostAdminController(input: {
         }
         if (review && !review.acceptance && !review.host.isCurrent()) expireReview();
         await Promise.all([
-          loadRelay(epoch, screen),
+          loadRelay(epoch, screen, state.teams !== null || state.enrollments !== null),
           state.environmentId === null ? Promise.resolve() : loadHost(state.environmentId, epoch),
         ]);
       }),
@@ -2215,6 +2240,7 @@ export function createTeamHostAdminController(input: {
           } catch (error) {
             relayStatus = "failed";
             relayError = describeError(error);
+            await refreshTeamAccess(error);
           }
         }
 

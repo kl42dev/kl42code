@@ -1,3 +1,5 @@
+import { isWsConnectRequestError, WsConnectRequestError } from "../relay/wsConnectHttp.ts";
+import { wsConnectMyTeamsAtom } from "../relay/wsConnectRelayStore.ts";
 import { formatWsConnectTeamLabel, wsConnectTeamLabels } from "../relay/wsConnectTeamLabels.ts";
 import {
   EnvironmentAuthorizationError,
@@ -316,7 +318,8 @@ function classifyConnectRegistryFailure(error: unknown): ConnectRegistryFailure 
   if (isInvalidRevision(error)) {
     return { kind: "invalid-revision", reason: error.reason, path: error.path ?? null };
   }
-  if (isAuthInvalid(error)) return { kind: "unauthorized" };
+  if (isAuthInvalid(error) || (isWsConnectRequestError(error) && error.status === 401))
+    return { kind: "unauthorized" };
   if (isRelayInternal(error)) return { kind: "offline" };
   if (isLibraryError(error)) return { kind: "library", reason: error.reason };
   if (isAuthorizationError(error)) return { kind: "access-denied" };
@@ -725,7 +728,6 @@ class ConnectRegistrySharedStore {
   private latestProbe: {
     readonly sequence: number;
     readonly capabilities: ConnectRegistryCapabilities;
-    readonly teams: ReadonlyArray<WsConnectMyTeam>;
   } | null = null;
   private readonly entries = new Map<string, SpaceSlot>();
   private readonly listeners = new Set<() => void>();
@@ -742,6 +744,26 @@ class ConnectRegistrySharedStore {
       },
       { immediate: true },
     );
+    registry.subscribe(wsConnectMyTeamsAtom, ({ value }) => {
+      const account = this.account;
+      const session = registry.get(managedRelaySessionAtom);
+      if (
+        !value ||
+        !account ||
+        account.origin === null ||
+        !this.isNamedTeamMode() ||
+        session?.kind !== "ws-connect" ||
+        !session.relayData ||
+        session.accountId !== account.id ||
+        session.registryOrigin !== account.origin ||
+        (session.registryLifetime ?? session) !== account.lifetime
+      )
+        return;
+      const teams = value.teams.filter(({ archivedAt }) => archivedAt === null);
+      if (!sameTeams(this.registry.get(registrySelectionAtom).teams, teams)) {
+        this.reconcileTeams(account, account.origin, this.latestProbe?.capabilities ?? null, teams);
+      }
+    });
   }
 
   private emit() {
@@ -947,6 +969,7 @@ class ConnectRegistrySharedStore {
         account,
         expectedOrigin: selection.origin,
         run: guard.run,
+        refresh: "access",
         ...(guard.initiatorPanelId !== undefined
           ? { initiatorPanelId: guard.initiatorPanelId }
           : {}),
@@ -1129,10 +1152,6 @@ class ConnectRegistrySharedStore {
       }
     }
 
-    if (this.latestProbe) {
-      this.latestProbe = { ...this.latestProbe, teams };
-    }
-
     const teamsUnchanged = sameTeams(selection.teams, teams);
     if (
       selection.origin !== origin ||
@@ -1164,15 +1183,23 @@ class ConnectRegistrySharedStore {
     readonly expectedOrigin: string | null;
     readonly run: ConnectRegistryWorkflowOptions["run"];
     readonly capabilities?: ConnectRegistryCapabilities;
+    readonly refresh?: "manual" | "access";
     readonly requestedSpace?: ConnectRegistryScope;
     readonly initiatorPanelId?: symbol;
   }): Promise<{ readonly ok: boolean; readonly teams: ReadonlyArray<WsConnectMyTeam> | null }> {
     if (!sameAccountIdentity(this.account, input.account)) {
       return Promise.resolve({ ok: false, teams: null });
     }
-    if (this.teamsInFlight) return this.teamsInFlight;
-
     const { account, expectedOrigin } = input;
+    const session = this.registry.get(managedRelaySessionAtom);
+    const relayData =
+      session?.kind === "ws-connect" && session.registryOrigin === expectedOrigin
+        ? session.relayData
+        : undefined;
+    const accessRefresh =
+      input.refresh === "access" && relayData ? relayData.refreshTeamAccess() : null;
+    if (this.teamsInFlight && !accessRefresh) return this.teamsInFlight;
+
     const epoch = this.teamsEpoch;
     const sequence = ++this.teamsSequence;
     const registry = this.registry;
@@ -1202,6 +1229,20 @@ class ConnectRegistrySharedStore {
               account.id,
               (_api, bearer, relayService) =>
                 Effect.gen(function* () {
+                  if (relayData) {
+                    if (accessRefresh) {
+                      const result = yield* Effect.promise(() => accessRefresh);
+                      if (!result) return yield* Effect.fail(new InputFailure({ kind: "offline" }));
+                      return result;
+                    }
+                    return yield* Effect.tryPromise({
+                      try: () => relayData.listMyTeams(input.refresh === "manual"),
+                      catch: (error) =>
+                        isWsConnectRequestError(error)
+                          ? error
+                          : new WsConnectRequestError({ status: "unavailable" }),
+                    });
+                  }
                   if (!relayService.listMyTeams) return yield* Effect.fail(CLIENT_MISSING);
                   return yield* relayService.listMyTeams({ headers: bearer });
                 }),
@@ -1388,8 +1429,7 @@ class ConnectRegistrySharedStore {
           const isLatest = latest === null || sequence > latest.sequence;
           const teamScopes = capabilities.teamScopes === true;
           if (isLatest) {
-            const existingTeams = teamScopes ? (latest?.teams ?? EMPTY_TEAMS) : EMPTY_TEAMS;
-            this.latestProbe = { sequence, capabilities, teams: existingTeams };
+            this.latestProbe = { sequence, capabilities };
             const selection = registry.get(registrySelectionAtom);
             if (!teamScopes) {
               this.teamsEpoch += 1;
@@ -1469,6 +1509,7 @@ class ConnectRegistrySharedStore {
               run: input.run,
               capabilities,
               requestedSpace: spaceKey,
+              ...(input.mode === "refresh" ? ({ refresh: "manual" } as const) : {}),
               ...(input.initiatorPanelId !== undefined
                 ? { initiatorPanelId: input.initiatorPanelId }
                 : {}),
@@ -2064,6 +2105,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         account: owner,
         expectedOrigin,
         run: options.run,
+        refresh: "manual",
         initiatorPanelId: panelId,
       });
     },

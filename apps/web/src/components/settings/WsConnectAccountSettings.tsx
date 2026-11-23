@@ -7,6 +7,7 @@ import {
   wsConnectAccountAtom,
   wsConnectAddressAtom,
   wsConnectInstallationAdminAtom,
+  wsConnectMyTeamsAtom,
   wsConnectOriginAtom,
   wsConnectSettingsCapabilitiesAtom,
   wsConnectSettingsSessionAtom,
@@ -43,12 +44,13 @@ export function WsConnectAccountSettings() {
   const address = useAtomValue(wsConnectAddressAtom);
   const origin = useAtomValue(wsConnectOriginAtom);
   const state = useAtomValue(wsConnectAccountAtom);
+  const accountId = state.account?.userId ?? null;
   const isInstallationAdmin = useAtomValue(wsConnectInstallationAdminAtom);
   const capabilities = useAtomValue(wsConnectSettingsCapabilitiesAtom);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Discover relay settings when this screen opens.
   useEffect(() => {
-    if (origin) void wsConnectController.discoverSettings();
-  }, [origin]);
+    if (origin) void wsConnectController.discoverSettings({ accountId });
+  }, [origin, accountId]);
   if (!isWsConnectAvailable()) return null;
 
   return (
@@ -215,6 +217,11 @@ function AccountPanel({
       : null;
   const invitations = capabilities?.accountAdminV2 === true;
   const settings = useAtomValue(wsConnectSettingsSessionAtom);
+  const teams = useAtomValue(wsConnectMyTeamsAtom).value?.teams;
+  const canManageTeamServers =
+    account?.role === "admin" ||
+    (capabilities?.teamHostLinksV1 === true &&
+      teams?.some(({ archivedAt, role }) => archivedAt === null && role === "admin"));
   const isInstallationAdmin = useAtomValue(wsConnectInstallationAdminAtom);
   const deviceLabel =
     typeof window !== "undefined" && window.desktopBridge ? gt("Desktop app") : gt("Web browser");
@@ -287,7 +294,7 @@ function AccountPanel({
               ) : null}
             </>
           ) : null}
-          {origin.startsWith("https:") ? (
+          {origin.startsWith("https:") && canManageTeamServers ? (
             <TeamHostManagement
               users={state.users}
               onLoadUsers={() => void controller.listUsers()}

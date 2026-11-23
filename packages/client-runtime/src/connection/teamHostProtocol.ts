@@ -46,6 +46,7 @@ import {
   ConnectionTransientError,
   type ConnectionAttemptError,
 } from "./model.ts";
+import { isWsConnectRequestError } from "../relay/wsConnectHttp.ts";
 import { TeamHostPlatform, withTeamHostHttp } from "./teamHostPlatform.ts";
 
 export type TeamHostMemberGrant = TeamHostGrantedHost;
@@ -184,6 +185,13 @@ const relayUnavailable = new ConnectionTransientError({
   detail: "The WS Connect relay could not be reached.",
   hop: "relay",
 });
+
+export function mapTeamHostDiscoveryError(error: unknown): ConnectionAttemptError {
+  if (!isWsConnectRequestError(error) || error.status === "unavailable") return relayUnavailable;
+  return error.status === "invalidResponse"
+    ? invalidResponse
+    : teamHostStatusError("relay", error.status);
+}
 
 const relayRequest = <A, E, R>(
   request: Effect.Effect<A, E, R>,

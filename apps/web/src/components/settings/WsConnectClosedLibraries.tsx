@@ -17,9 +17,8 @@ import type {
   WsConnectClosedLibraryTransferPreview,
 } from "@t3tools/contracts/connectRegistry";
 import type { LibraryPortableFile } from "@t3tools/contracts/libraryPortable";
-import type { WsConnectMyTeam } from "@t3tools/contracts/wsConnectAuth";
 import { T, Var, useGT, useMessages } from "gt-react";
-import { useRef, useState } from "react";
+import { useRef, useState, useSyncExternalStore } from "react";
 
 import { Button } from "../ui/button";
 import {
@@ -422,24 +421,30 @@ function LibraryDisposition({
 }) {
   const gt = useGT();
   const { busy, issue, run } = useWsConnectRequest();
-  const [teams, setTeams] = useState<readonly WsConnectMyTeam[] | null>(null);
-  const destinations = teams?.filter(({ role }) => role === "admin");
-  const labelFor = wsConnectTeamLabels(teams ?? []);
+  const [showDestinations, setShowDestinations] = useState(false);
+  const { value: membership } = useSyncExternalStore(settings.subscribeTeams, settings.getTeams);
+  const teams = membership?.teams ?? [];
+  const destinations = showDestinations
+    ? teams.filter(({ role, archivedAt }) => role === "admin" && archivedAt === null)
+    : null;
+  const labelFor = wsConnectTeamLabels(teams);
   const [review, setReview] = useState<Review | null>(null);
   const [changed, setChanged] = useState(false);
   const trigger = useRef<HTMLButtonElement | null>(null);
   const cancel = useRef<HTMLButtonElement>(null);
 
   const visibility = review?.kind === "transfer" ? review.plan.visibility : null;
+  const canConfirm =
+    visibility === null || destinations?.some(({ id }) => id === visibility.teamId) === true;
   const transferLabel = visibility
-    ? wsConnectTeamLabels([{ id: visibility.teamId, name: visibility.name }, ...(teams ?? [])])(
+    ? wsConnectTeamLabels([{ id: visibility.teamId, name: visibility.name }, ...teams])(
         visibility.teamId,
       )
     : null;
 
   async function loadTeams() {
-    const result = await run(settings.listMyTeams);
-    if (result.status === "ok") setTeams(result.value.teams);
+    const result = await run(() => settings.listMyTeams(showDestinations));
+    if (result.status === "ok") setShowDestinations(true);
   }
 
   async function preview(button: HTMLButtonElement, teamId?: string) {
@@ -458,7 +463,7 @@ function LibraryDisposition({
   }
 
   async function confirm() {
-    if (!review) return;
+    if (!review || !canConfirm) return;
     if (review.kind === "transfer") {
       const result = await run(() =>
         settings.transferLibrary(
@@ -570,7 +575,9 @@ function LibraryDisposition({
                   {gt("The Library changed. Review the updated preview before confirming.")}
                 </p>
               ) : null}
-              <WsConnectIssueMessage issue={issue} />
+              <WsConnectIssueMessage
+                issue={issue ?? (canConfirm ? null : { code: "libraryAccessDenied" })}
+              />
               {review.kind === "transfer" ? <TransferDetails plan={review.plan} /> : null}
               <p className="text-sm">
                 {gt("{count} project links will be removed. Copies on other devices are kept.", {
@@ -608,7 +615,7 @@ function LibraryDisposition({
               <Button
                 size="sm"
                 variant={review.kind === "transfer" ? "default" : "destructive"}
-                disabled={busy}
+                disabled={busy || !canConfirm}
                 onClick={() => void confirm()}
               >
                 {review.kind === "transfer" ? gt("Transfer Library") : gt("Delete permanently")}

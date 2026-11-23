@@ -1,3 +1,4 @@
+import type { WsConnectMyTeam } from "@t3tools/contracts/wsConnectAuth";
 import { EnvironmentId } from "@t3tools/contracts";
 import {
   TEAM_HOST_CHALLENGE_TYP,
@@ -31,12 +32,10 @@ import type { RpcSession } from "../rpc/session.ts";
 import { executeAtomQuery, squashAtomCommandFailure } from "../state/runtime.ts";
 import { managedRelaySessionAtom } from "./managedRelayState.ts";
 import {
-  canShowTeamHostManagement,
   classifyLinkTargetSupport,
   createTeamHostAdminController,
   createTeamHostRelayAdmin,
   createTeamHostTrustedAdmin,
-  probeTeamHostManagementAccess,
   TeamHostAdminError,
   type TeamHostRelayAdmin,
   type TeamHostTrustedAdmin,
@@ -74,7 +73,7 @@ async function makeEd25519TestSigner() {
 
 const user = { userId: "alice", role: "admin", username: "alice", enabled: true } as const;
 const environmentId = EnvironmentId.make("shared-host");
-const teamId = "team-1";
+const teamId = "11111111-1111-4111-8111-111111111111";
 const enrollmentId = "enrollment-1";
 const origins = ["https://lab.internal", "https://lab.netbird.cloud"];
 const challengeExpiresAt = "2026-11-20T14:00:00.000Z";
@@ -252,6 +251,19 @@ const alphaTeam = {
   legacyDefault: true,
   role: "admin",
 } as const;
+function serveTeams(
+  fetch: ReturnType<typeof vi.fn<typeof globalThis.fetch>>,
+  teams: readonly WsConnectMyTeam[],
+  session?: () => Promise<Response>,
+) {
+  fetch.mockImplementation(async (input) => {
+    const path = new URL(String(input)).pathname;
+    if (path.endsWith("/capabilities")) return Response.json({ teamHostLinksV1: true });
+    if (path.endsWith("/teams")) return Response.json({ teams });
+    if (path.endsWith("/auth/session") && session) return session();
+    return new Response(null, { status: 404 });
+  });
+}
 const alphaAnchor = { teamId, name: alphaTeam.name, archived: false };
 
 function setupInstallation(overrides: Partial<TeamHostRelayAdmin> = {}) {
@@ -1120,6 +1132,7 @@ describe("team host administration", () => {
     const { registry, relay, host } = setup();
     try {
       const { session, accountController, fetch } = await signInFixture(registry);
+      serveTeams(fetch, [alphaTeam]);
       const entered = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
       const controller = createTeamHostAdminController({
@@ -1955,64 +1968,6 @@ describe("team host administration", () => {
     expect(listScopedGrants).toHaveBeenCalledOnce();
   });
 
-  it.effect(
-    "hides Manage team servers on older relays for non-installation admins and reports 401 from the bootstrap role probe",
-    () =>
-      Effect.gen(function* () {
-        const onUnauthorized = vi.fn();
-        const session = {
-          readAccessToken: () => Effect.succeed("relay-token"),
-          onUnauthorized,
-        };
-
-        // Older relay (no teamHostLinksV1): member with a connected host must NOT see Manage team servers.
-        const oldRelayAccess = yield* probeTeamHostManagementAccess(
-          {
-            capabilities: async () => ({}),
-            listMyTeams: vi.fn(),
-            isUnauthorized: () => false,
-          },
-          session,
-          false,
-        );
-        expect(oldRelayAccess).toEqual({ multiTeamSupported: false, isTeamAdmin: false });
-        expect(
-          canShowTeamHostManagement({
-            isInstallationAdmin: false,
-            multiTeamSupported: oldRelayAccess.multiTeamSupported,
-            isTeamAdmin: oldRelayAccess.isTeamAdmin,
-            hasLinkCapableHost: true,
-          }),
-        ).toBe(false);
-        expect(
-          canShowTeamHostManagement({
-            isInstallationAdmin: true,
-            multiTeamSupported: false,
-            isTeamAdmin: false,
-            hasLinkCapableHost: false,
-          }),
-        ).toBe(true);
-
-        // Capable relay returning 401 during bootstrap role probe invokes onUnauthorized.
-        yield* probeTeamHostManagementAccess(
-          {
-            capabilities: async () => ({ teamHostLinksV1: true }),
-            listMyTeams: async () => {
-              throw { code: "team_host_auth_invalid" };
-            },
-            isUnauthorized: (error) =>
-              typeof error === "object" &&
-              error !== null &&
-              "code" in error &&
-              error.code === "team_host_auth_invalid",
-          },
-          session,
-          false,
-        );
-        expect(onUnauthorized).toHaveBeenCalledExactlyOnceWith("relay-token");
-      }),
-  );
-
   it("decodes GET /v1/ws-connect/admin/hosts with the contract schema and encodes cursor pagination in URL params", async () => {
     const teamA = "11111111-1111-4111-8111-111111111111";
     const teamB = "22222222-2222-4222-8222-222222222222";
@@ -2574,10 +2529,6 @@ describe("team host administration", () => {
         const { fetch, accountController, session } = await signInFixture(registry);
         const entered = Promise.withResolvers<void>();
         const verification = Promise.withResolvers<Response>();
-        fetch.mockImplementationOnce(() => {
-          entered.resolve();
-          return verification.promise;
-        });
         const alpha = {
           id: teamId,
           name: "Alpha",
@@ -2585,7 +2536,12 @@ describe("team host administration", () => {
           legacyDefault: true,
           role: "admin",
         } as const;
-        const beta = { ...alpha, id: "team-2", name: "Beta", legacyDefault: false };
+        const beta = {
+          ...alpha,
+          id: "22222222-2222-4222-8222-222222222222",
+          name: "Beta",
+          legacyDefault: false,
+        };
         const link = {
           teamId: beta.id,
           environmentId,
@@ -2614,6 +2570,10 @@ describe("team host administration", () => {
           NonNullable<TeamHostRelayAdmin["listScopedEnrollments"]>
         >(async (_headers, selectedTeamId) => ({ teamId: selectedTeamId, enrollments: [active] }));
         const disableGlobal = vi.fn<NonNullable<TeamHostRelayAdmin["disableGlobal"]>>();
+        serveTeams(fetch, [alpha, beta], () => {
+          entered.resolve();
+          return verification.promise;
+        });
         const controller = createTeamHostAdminController({
           registry,
           session,
@@ -2678,9 +2638,9 @@ describe("team host administration", () => {
         await controller.refresh();
         expect(controller.getSnapshot().isInstallationAdmin).toBe(false);
         expect(listInstallationHosts).toHaveBeenCalledTimes(route === "list" ? 2 : 1);
-        expect(fetch.mock.calls.slice(1).map(([url]) => new URL(String(url)).pathname)).toEqual([
-          "/v1/ws-connect/auth/session",
-        ]);
+        expect(
+          fetch.mock.calls.filter(([url]) => String(url).endsWith("/auth/session")),
+        ).toHaveLength(1);
         fetch.mockResolvedValueOnce(
           Response.json({ account: verifiedAccount, expiresAt: verifiedExpiry }),
         );

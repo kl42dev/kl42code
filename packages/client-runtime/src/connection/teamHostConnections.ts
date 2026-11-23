@@ -36,7 +36,11 @@ import {
   teamHostAccountChanged,
 } from "./teamHostAuthorization.ts";
 import { TeamHostPlatform, type TeamHostAccountSession } from "./teamHostPlatform.ts";
-import { TeamHostProtocol, type TeamHostMemberGrant } from "./teamHostProtocol.ts";
+import {
+  mapTeamHostDiscoveryError,
+  TeamHostProtocol,
+  type TeamHostMemberGrant,
+} from "./teamHostProtocol.ts";
 import { ConnectionWakeups } from "./wakeups.ts";
 
 export const teamHostScopeKey = (teamId: string, enrollmentId: string) =>
@@ -318,26 +322,34 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const bearer = yield* readBearer(owner);
           const onUnauthorized = rejectBearer(owner, bearer);
-          const capabilities = protocol.capabilities
-            ? yield* protocol.capabilities({ issuer: owner.issuer })
-            : {};
+          const relayData = currentSession(owner)?.relayData;
+          const capabilities = relayData
+            ? yield* Effect.tryPromise({
+                try: () => relayData.capabilities(),
+                catch: mapTeamHostDiscoveryError,
+              })
+            : protocol.capabilities
+              ? yield* protocol.capabilities({ issuer: owner.issuer })
+              : {};
           yield* checkAccount(owner);
           let entries: ReadonlyArray<ListedHostEntry>;
           let legacyTeamId: string | undefined;
           if (
             capabilities.teamHostLinksV1 === true &&
-            protocol.listMyTeams &&
+            (relayData || protocol.listMyTeams) &&
             protocol.listScoped
           ) {
             const listScoped = protocol.listScoped;
-            const myTeams = yield* protocol.listMyTeams({
-              issuer: owner.issuer,
-              bearer,
-              onUnauthorized,
-            });
+            const myTeams = relayData
+              ? (yield* Effect.tryPromise({
+                  try: () => relayData.listMyTeams(),
+                  catch: mapTeamHostDiscoveryError,
+                })).teams
+              : yield* protocol.listMyTeams!({ issuer: owner.issuer, bearer, onUnauthorized });
             yield* checkAccount(owner);
             const activeTeams = myTeams.filter((team) => team.archivedAt === null);
             const multiTeam = activeTeams.length > 1;
+            let accessRefused = false;
             const perTeam = yield* Effect.forEach(activeTeams, (team) => {
               const startedSeq = owner.generationSeq;
               return listScoped({
@@ -352,10 +364,17 @@ const make = Effect.gen(function* () {
                     error._tag === "ConnectionBlockedError" &&
                     error.hop === "relay" &&
                     (error.reason === "permission" || error.httpStatus === 404),
-                  () => Effect.succeed(null),
+                  () =>
+                    Effect.sync(() => {
+                      accessRefused = true;
+                      return null;
+                    }),
                 ),
               );
             });
+            if (accessRefused && relayData && currentSession(owner)?.relayData === relayData) {
+              yield* Effect.promise(relayData.refreshTeamAccess);
+            }
             const collected: Array<ListedHostEntry> = [];
             for (const item of perTeam) {
               if (item === null) continue;
@@ -518,38 +537,52 @@ const make = Effect.gen(function* () {
             readBearer: readBearer(owner),
             rejectBearer: (bearer) => rejectBearer(owner, bearer),
             deny: (error) =>
-              lock.withPermit(
-                Effect.gen(function* () {
-                  if (Deferred.isDoneUnsafe(closed)) return;
-                  if (
-                    error.hop === "device" ||
-                    (error.hop === "relay" &&
-                      error.reason === "authentication" &&
-                      error.failureCause !== "proof_invalid")
-                  ) {
-                    yield* closeAccount(owner, error);
-                    return;
-                  }
-                  if (
-                    error.hop === "relay" &&
-                    (error.reason === "permission" || error.httpStatus === 404)
-                  ) {
-                    owner.generationSeq += 1;
-                    owner.scopeInvalidatedAt.set(host.key, owner.generationSeq);
-                    owner.hosts.delete(host.key);
-                    const listing = yield* SubscriptionRef.get(directory);
-                    if (listing?.owner === owner) {
-                      yield* SubscriptionRef.set(directory, {
-                        owner,
-                        targets: listing.targets.filter(
-                          (item) => teamHostScopeKey(item.teamId, item.enrollmentId) !== host.key,
-                        ),
-                      });
+              lock
+                .withPermit(
+                  Effect.gen(function* () {
+                    if (Deferred.isDoneUnsafe(closed)) return;
+                    if (
+                      error.hop === "device" ||
+                      (error.hop === "relay" &&
+                        error.reason === "authentication" &&
+                        error.failureCause !== "proof_invalid")
+                    ) {
+                      yield* closeAccount(owner, error);
+                      return;
                     }
-                  }
-                  yield* closeHost(host, error);
-                }),
-              ),
+                    if (
+                      error.hop === "relay" &&
+                      (error.reason === "permission" || error.httpStatus === 404)
+                    ) {
+                      owner.generationSeq += 1;
+                      owner.scopeInvalidatedAt.set(host.key, owner.generationSeq);
+                      owner.hosts.delete(host.key);
+                      const listing = yield* SubscriptionRef.get(directory);
+                      if (listing?.owner === owner) {
+                        yield* SubscriptionRef.set(directory, {
+                          owner,
+                          targets: listing.targets.filter(
+                            (item) => teamHostScopeKey(item.teamId, item.enrollmentId) !== host.key,
+                          ),
+                        });
+                      }
+                    }
+                    yield* closeHost(host, error);
+                  }),
+                )
+                .pipe(
+                  Effect.tap(() =>
+                    Effect.suspend(() => {
+                      const refresh = currentSession(owner)?.relayData?.refreshTeamAccess;
+                      return host.scoped &&
+                        error.hop === "relay" &&
+                        (error.reason === "permission" || error.httpStatus === 404) &&
+                        refresh
+                        ? Effect.promise(refresh)
+                        : Effect.void;
+                    }),
+                  ),
+                ),
           }).pipe(
             Effect.provideService(HttpClient.HttpClient, http),
             Effect.map((target) => ({ target, profile: Option.none() })),

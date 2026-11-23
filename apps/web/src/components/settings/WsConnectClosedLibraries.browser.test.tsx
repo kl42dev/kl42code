@@ -8,7 +8,7 @@ import { page } from "vite-plus/test/browser";
 
 import "~/index.css";
 
-import { render } from "../../../test/render";
+import { act, render } from "../../../test/render";
 import { WsConnectClosedLibraries } from "./WsConnectClosedLibraries";
 
 const expiresAt = "2099-09-15T00:00:00.000Z";
@@ -28,6 +28,7 @@ const destinations = [
 async function fixture() {
   const registry = AtomRegistry.make();
   const requests: string[] = [];
+  let activeDestinations: ReadonlyArray<(typeof destinations)[number]> = destinations;
   const controller = createWsConnectSessionController({
     registry,
     origin: "https://relay.example.test",
@@ -53,7 +54,7 @@ async function fixture() {
       }
       if (path.endsWith("/teams")) {
         return Response.json({
-          teams: destinations.map((team) => ({
+          teams: activeDestinations.map((team) => ({
             ...team,
             role: "admin",
             archivedAt: null,
@@ -90,7 +91,13 @@ async function fixture() {
   });
   await controller.discoverSettings();
   await controller.signIn({ username: "admin", password: "fixture" });
-  return { requests, settings: registry.get(wsConnectSettingsSessionAtom)! };
+  return {
+    requests,
+    settings: registry.get(wsConnectSettingsSessionAtom)!,
+    removeDestination: (id: string) => {
+      activeDestinations = activeDestinations.filter((team) => team.id !== id);
+    },
+  };
 }
 
 it("shows the link count in a deletion preview without a placement list", async () => {
@@ -144,7 +151,7 @@ it("records no inspection until the first explicit look and shows the notice onl
 });
 
 it("distinguishes the destination teams in the transfer picker and confirmation", async () => {
-  const { requests, settings } = await fixture();
+  const { requests, settings, removeDestination } = await fixture();
   // This panel does not use route data.
   await using screen = await render(
     <WsConnectClosedLibraries settings={settings} teamsAvailable />,
@@ -169,4 +176,12 @@ it("distinguishes the destination teams in the transfer picker and confirmation"
   expect(requests.at(-1)).toBe(
     `${listPath}/${library.userId}/transfer/${destinations[0].id}/preview`,
   );
+
+  const transfer = dialog.getByRole("button", { name: "Transfer Library" });
+  await expect.element(transfer).toBeEnabled();
+  await act(async () => {
+    removeDestination(destinations[0].id);
+    await settings.listMyTeams(true);
+  });
+  await expect.element(transfer).toBeDisabled();
 });

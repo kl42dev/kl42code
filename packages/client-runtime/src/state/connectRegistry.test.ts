@@ -37,9 +37,11 @@ import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import { createManagedRelaySession, managedRelaySessionAtom } from "../relay/managedRelayState.ts";
+import { createTeamHostAdminController, type TeamHostRelayAdmin } from "../relay/teamHostAdmin.ts";
 import {
   createWsConnectSessionController,
   wsConnectOriginAtom,
+  wsConnectSettingsSessionAtom,
 } from "../relay/wsConnectSession.ts";
 import {
   connectRegistryStoreKey,
@@ -299,6 +301,166 @@ const teamRoutes = {
 };
 
 describe("createConnectRegistryWorkflow", () => {
+  it.effect.each([
+    "rename",
+    "Teams refusal",
+    "Closed Library transfer refusal",
+    "Library refusal",
+    "Team Host refusal",
+  ] as const)("shares the membership list after a %s", (action) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const origin = "https://relay.test";
+        const account = {
+          userId: "de77443d-b1c9-49a7-80cd-60a18e01c351",
+          username: "rowan",
+          role: action === "Closed Library transfer refusal" ? "admin" : "member",
+        };
+        const alpha: WsConnectMyTeam = {
+          id: "11111111-1111-4111-8111-111111111111",
+          name: "Alpha",
+          archivedAt: null,
+          legacyDefault: false,
+          role: "admin",
+        };
+        const beta: WsConnectMyTeam = {
+          ...alpha,
+          id: "22222222-2222-4222-8222-222222222222",
+          name: "Beta",
+        };
+        let teams = [beta, alpha];
+        let revoked = false;
+        const teamReads: string[] = [];
+        const list = (consumer: string) => {
+          teamReads.push(consumer);
+          return { teams };
+        };
+        const { workflow, registry, waitForActiveRuns, requests } = yield* harness({
+          ...readyRoutes,
+          "GET /v1/registry": () => json(200, { ...capabilities, teamScopes: true }),
+          [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, list("Library")),
+          [`POST ${publishRoute}`]: () =>
+            json(403, {
+              _tag: "ConnectRegistrySpaceForbiddenError",
+              code: "registry_space_forbidden",
+            }),
+        });
+        const controller = createWsConnectSessionController({
+          registry,
+          origin,
+          fetch: async (input, init) => {
+            const path = new URL(String(input)).pathname;
+            if (path.endsWith("/capabilities"))
+              return Response.json({ accountAdminV2: true, teamsV1: true, teamHostLinksV1: true });
+            if (path.endsWith("/login"))
+              return Response.json({
+                account,
+                accessToken: "T".repeat(43),
+                expiresAt: "2099-01-01T00:00:00.000Z",
+              });
+            if (path === WS_CONNECT_TEAM_PATHS.teams) return Response.json(list("Teams"));
+            if (path === `${WS_CONNECT_TEAM_PATHS.teams}/${alpha.id}` && init?.method === "PATCH") {
+              const renamed = { ...alpha, name: "Renamed" };
+              teams = [beta, renamed];
+              return Response.json({ team: renamed });
+            }
+            if (path.endsWith(`/transfer/${alpha.id}/preview`)) {
+              return Response.json({ code: "registry_space_forbidden" }, { status: 403 });
+            }
+            if (path.endsWith("/members"))
+              return Response.json({ code: "team_admin_required" }, { status: 403 });
+            return new Response(null, { status: 404 });
+          },
+        });
+        yield* Effect.promise(() => controller.discoverSettings());
+        yield* Effect.promise(() => controller.signIn({ username: "rowan", password: "fixture" }));
+        const settings = registry.get(wsConnectSettingsSessionAtom)!;
+        const session = registry.get(managedRelaySessionAtom);
+        if (session?.kind !== "ws-connect") throw new Error("Missing WS Connect fixture session");
+        const unused = () => {
+          throw new Error("Unexpected host operation");
+        };
+        const host = createTeamHostAdminController({
+          registry,
+          session,
+          host: () => null,
+          relay: {
+            origin,
+            capabilities: async () => ({ teamHostLinksV1: true }),
+            listMyTeams: async () => list("Team Host").teams,
+            listTeamDirectory: async (_headers, teamId) => {
+              if (revoked && teamId === alpha.id) throw { code: "team_host_admin_required" };
+              return { teamId, hosts: [], links: [] };
+            },
+            isUnauthorized: () => false,
+            list: unused,
+            begin: unused,
+            complete: unused,
+            disable: unused,
+            listGrants: unused,
+            setGrant: unused,
+          } satisfies TeamHostRelayAdmin,
+        });
+        const unsubscribe = host.subscribe(() => {});
+        yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
+        yield* Effect.promise(async () => {
+          await settings.listMyTeams();
+          await host.refresh();
+          await workflow.ensureLoaded(workflow.getSnapshot().scopeVersion);
+          await waitForActiveRuns();
+          expect(workflow.getSnapshot().teams.map(({ name }) => name)).toEqual(["Beta", "Alpha"]);
+          teamReads.length = 0;
+
+          if (action === "rename") {
+            expect(await settings.renameTeam(alpha.id, "Renamed")).toMatchObject({
+              status: "ok",
+            });
+          } else {
+            revoked = true;
+            teams = [beta];
+            if (action === "Teams refusal") {
+              expect(await settings.listTeamMembers(alpha.id)).toMatchObject({ status: "error" });
+            } else if (action === "Closed Library transfer refusal") {
+              expect(
+                await settings.previewLibraryTransfer(
+                  "9be433f8-7e02-4559-8d3e-2a92614318d4",
+                  alpha.id,
+                ),
+              ).toEqual({ status: "error", issue: { code: "libraryAccessDenied" } });
+            } else if (action === "Team Host refusal") {
+              await host.selectTeam(alpha.id);
+            } else {
+              await workflow.selectSpace(
+                workflow.getSnapshot().scopeVersion,
+                connectRegistryTeamScope(alpha.id),
+              );
+              const version = workflow.getSnapshot().scopeVersion;
+              await workflow.previewPublish(version, {
+                environmentId: source,
+                packageId,
+                revisionId,
+              });
+              await workflow.confirmPublish(version, workflow.getSnapshot().publish!);
+              await waitForActiveRuns();
+              expect(workflow.getSnapshot().error).toMatchObject({ kind: "space-forbidden" });
+              expect(requests.filter(({ route }) => route === `POST ${publishRoute}`)).toHaveLength(
+                1,
+              );
+            }
+          }
+          const expected = action === "rename" ? ["Beta", "Renamed"] : ["Beta"];
+          expect(workflow.getSnapshot().teams.map(({ name }) => name)).toEqual(expected);
+          expect(host.getSnapshot().teams?.map(({ name }) => name)).toEqual(expected);
+          const current = await settings.listMyTeams();
+          expect(current.status === "ok" && current.value.teams.map(({ name }) => name)).toEqual(
+            expected,
+          );
+          expect(teamReads).toHaveLength(1);
+        });
+      }),
+    ),
+  );
+
   it.effect("retargets a mounted registry and discards lists from the previous relay", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -3226,6 +3388,9 @@ describe("createConnectRegistryWorkflow", () => {
             origin: "https://relay.test",
             fetch: async (input) => {
               const url = new URL(String(input));
+              if (url.pathname === WS_CONNECT_TEAM_PATHS.teams) {
+                return Response.json({ teams: [alphaTeam] });
+              }
               if (url.pathname.endsWith("/logout")) return new Response(null, { status: 204 });
               return Response.json({
                 account: {
