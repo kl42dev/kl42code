@@ -312,6 +312,7 @@ function isValidJsonObjectString(raw: string): boolean {
 function createUpstreamMessagesDecoder(maxToolArgumentsBytes: number): SseEventDecoder {
   let started = false;
   let terminated = false;
+  let nextBlockIndex = 0;
   let completedToolCalls = 0;
   const openBlocks = new Map<number, OpenBlock>();
   const rawUsage: RawAnthropicUsage = {};
@@ -366,14 +367,22 @@ function createUpstreamMessagesDecoder(maxToolArgumentsBytes: number): SseEventD
         }
 
         case "content_block_start": {
-          if (!started) return fail({ code: "invalid-upstream-response" });
+          if (!started || stopOutcome !== undefined) {
+            return fail({ code: "invalid-upstream-response" });
+          }
           const index = parsed.index;
           const block = parsed.content_block;
-          if (!isNonNegativeInteger(index) || !isPlainObject(block) || openBlocks.has(index)) {
+          if (
+            !isNonNegativeInteger(index) ||
+            index !== nextBlockIndex ||
+            !isPlainObject(block) ||
+            openBlocks.has(index)
+          ) {
             return fail({ code: "invalid-upstream-response" });
           }
           if (block.type === "text") {
             if (typeof block.text !== "string") return fail({ code: "invalid-upstream-response" });
+            nextBlockIndex += 1;
             openBlocks.set(index, { kind: "text" });
             const events: GatewayEvent[] = [{ type: "text-start", index }];
             if (block.text.length > 0) {
@@ -391,6 +400,7 @@ function createUpstreamMessagesDecoder(maxToolArgumentsBytes: number): SseEventD
             ) {
               return fail({ code: "invalid-upstream-response" });
             }
+            nextBlockIndex += 1;
             openBlocks.set(index, {
               kind: "tool_use",
               hasJsonDelta: false,
@@ -407,7 +417,9 @@ function createUpstreamMessagesDecoder(maxToolArgumentsBytes: number): SseEventD
         }
 
         case "content_block_delta": {
-          if (!started) return fail({ code: "invalid-upstream-response" });
+          if (!started || stopOutcome !== undefined) {
+            return fail({ code: "invalid-upstream-response" });
+          }
           const index = parsed.index;
           const delta = parsed.delta;
           if (!isNonNegativeInteger(index) || !isPlainObject(delta)) {
@@ -440,7 +452,9 @@ function createUpstreamMessagesDecoder(maxToolArgumentsBytes: number): SseEventD
         }
 
         case "content_block_stop": {
-          if (!started) return fail({ code: "invalid-upstream-response" });
+          if (!started || stopOutcome !== undefined) {
+            return fail({ code: "invalid-upstream-response" });
+          }
           const index = parsed.index;
           if (!isNonNegativeInteger(index)) return fail({ code: "invalid-upstream-response" });
           const open = openBlocks.get(index);
@@ -480,6 +494,9 @@ function createUpstreamMessagesDecoder(maxToolArgumentsBytes: number): SseEventD
           }
           const reason = parsed.delta.stop_reason;
           if (reason !== undefined && reason !== null) {
+            if (stopOutcome !== undefined || openBlocks.size > 0) {
+              return fail({ code: "invalid-upstream-response" });
+            }
             if (reason === "end_turn") {
               stopOutcome = { stopReason: "end-turn" };
             } else if (reason === "tool_use") {

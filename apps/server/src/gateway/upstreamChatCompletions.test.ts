@@ -940,4 +940,69 @@ describe("upstreamChatCompletions", () => {
       ).toBe('{"value":"done"}');
     }),
   );
+
+  it.live("rejects Chat deltas or competing finish reasons after finish_reason", () =>
+    Effect.gen(function* () {
+      const chunk = (delta: Record<string, unknown>, finishReason: string | null = null) => ({
+        id: "c_post_finish",
+        object: "chat.completion.chunk",
+        choices: [{ index: 0, delta, finish_reason: finishReason }],
+      });
+      const scenarios: readonly {
+        readonly name: string;
+        readonly payloads: readonly (Readonly<Record<string, unknown>> | string)[];
+      }[] = [
+        {
+          name: "text-and-second-finish-after-stop",
+          payloads: [
+            chunk({ content: "before" }),
+            chunk({}, "stop"),
+            chunk({ content: "after finish" }),
+            chunk({}, "length"),
+            "[DONE]",
+          ],
+        },
+        {
+          name: "second-finish-reason-only",
+          payloads: [
+            chunk({ content: "before" }),
+            chunk({}, "stop"),
+            chunk({}, "length"),
+            "[DONE]",
+          ],
+        },
+      ];
+
+      let idx = 0;
+      const origin = yield* startHttpStub((_req, res) => {
+        const current = scenarios[idx++];
+        if (current !== undefined) {
+          writeDataOnlySse(res, current.payloads);
+          return;
+        }
+        res.writeHead(500).end();
+      });
+
+      for (const scenario of scenarios) {
+        const events = yield* Effect.scoped(
+          callUpstreamChatCompletions(flashRoute.id, FIXTURE_KEY, firstRoundRequest).pipe(
+            Effect.flatMap(Stream.runCollect),
+          ),
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+        expect(events.at(-1), scenario.name).toEqual({
+          type: "failed",
+          failure: { code: "invalid-upstream-response" },
+        });
+        expect(
+          events.some((e) => e.type === "text-delta" && e.text === "after finish"),
+          scenario.name,
+        ).toBe(false);
+        expect(
+          events.some((e) => e.type === "completed"),
+          scenario.name,
+        ).toBe(false);
+      }
+    }),
+  );
 });

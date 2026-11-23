@@ -388,6 +388,12 @@ function createUpstreamChatCompletionsDecoder(maxToolArgumentsBytes: number): Ss
       if (!Array.isArray(parsed.choices)) {
         return fail({ code: "invalid-upstream-response" });
       }
+      if (stopReason !== undefined) {
+        if (parsed.choices.length > 0 || parsed.usage === undefined || parsed.usage === null) {
+          return fail({ code: "invalid-upstream-response" });
+        }
+        return { events: [], done: false };
+      }
       if (parsed.choices.length === 0) {
         return { events: [], done: false };
       }

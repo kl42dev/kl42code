@@ -1145,4 +1145,93 @@ describe("upstreamMessages", () => {
         }
       }),
   );
+
+  it.live("rejects sparse or reused block indices and output after message_delta stop_reason", () =>
+    Effect.gen(function* () {
+      const msgStart = {
+        type: "message_start",
+        message: { id: "m_idx", type: "message", role: "assistant", content: [], usage: {} },
+      };
+      const scenarios: readonly {
+        readonly name: string;
+        readonly payloads: readonly Readonly<Record<string, unknown>>[];
+      }[] = [
+        {
+          name: "sparse-index",
+          payloads: [
+            msgStart,
+            { type: "content_block_start", index: 3, content_block: { type: "text", text: "" } },
+            { type: "content_block_delta", index: 3, delta: { type: "text_delta", text: "hi" } },
+            { type: "content_block_stop", index: 3 },
+            { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: {} },
+            { type: "message_stop" },
+          ],
+        },
+        {
+          name: "reused-index",
+          payloads: [
+            msgStart,
+            { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+            { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "a" } },
+            { type: "content_block_stop", index: 0 },
+            { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+            { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "b" } },
+            { type: "content_block_stop", index: 0 },
+            { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: {} },
+            { type: "message_stop" },
+          ],
+        },
+        {
+          name: "second-stop-reason",
+          payloads: [
+            msgStart,
+            { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+            { type: "content_block_stop", index: 0 },
+            { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: {} },
+            { type: "message_delta", delta: { stop_reason: "max_tokens" }, usage: {} },
+            { type: "message_stop" },
+          ],
+        },
+        {
+          name: "block-after-stop-reason",
+          payloads: [
+            msgStart,
+            { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+            { type: "content_block_stop", index: 0 },
+            { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: {} },
+            { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+            { type: "content_block_stop", index: 1 },
+            { type: "message_stop" },
+          ],
+        },
+      ];
+
+      let idx = 0;
+      const origin = yield* startHttpStub((_req, res) => {
+        const current = scenarios[idx++];
+        if (current !== undefined) {
+          writeSsePayloads(res, current.payloads);
+          return;
+        }
+        res.writeHead(500).end();
+      });
+
+      for (const scenario of scenarios) {
+        const events = yield* Effect.scoped(
+          callUpstreamMessages(glmRoute.id, FIXTURE_KEY, firstRoundRequest).pipe(
+            Effect.flatMap(Stream.runCollect),
+          ),
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+        expect(events.at(-1), scenario.name).toEqual({
+          type: "failed",
+          failure: { code: "invalid-upstream-response" },
+        });
+        expect(
+          events.some((e) => e.type === "completed"),
+          scenario.name,
+        ).toBe(false);
+      }
+    }),
+  );
 });
