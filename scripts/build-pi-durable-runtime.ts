@@ -51,13 +51,16 @@ const Package = Schema.Struct({
   os: Schema.optionalKey(Schema.Array(Schema.String)),
   cpu: Schema.optionalKey(Schema.Array(Schema.String)),
 });
+const ImporterDependencies = Schema.Record(
+  Schema.String,
+  Schema.Struct({ version: Schema.String }),
+);
 const Lock = Schema.Struct({
   importers: Schema.Record(
     Schema.String,
     Schema.Struct({
-      dependencies: Schema.optionalKey(
-        Schema.Record(Schema.String, Schema.Struct({ version: Schema.String })),
-      ),
+      dependencies: Schema.optionalKey(ImporterDependencies),
+      devDependencies: Schema.optionalKey(ImporterDependencies),
     }),
   ),
   packages: Schema.Record(Schema.String, Package),
@@ -84,7 +87,7 @@ async function readDependencies(target: Target) {
   const text = await NodeFSP.readFile(NodePath.join(repoRoot, "pnpm-lock.yaml"), "utf8");
   // pnpm 12 stores its toolchain lock in the first YAML document.
   const lock = decodeLock(text.split(/^---\r?$/m).at(-1));
-  const importer = lock.importers[providerDir]?.dependencies;
+  const importer = lock.importers[providerDir];
   const graph = new Map<string, Dependency>();
   const [os, arch] = target.split("-") as [string, string];
 
@@ -136,8 +139,8 @@ async function readDependencies(target: Target) {
   }
 
   const parent = NodePath.join(repoRoot, providerDir, "package.json");
-  const library = importer?.[libraryName];
-  const effect = importer?.effect;
+  const library = importer?.devDependencies?.[libraryName];
+  const effect = importer?.dependencies?.effect;
   if (!library || !effect) throw new Error("Missing Pi Durable workspace pins");
   const root = await resolve(libraryName, library.version, parent);
   const vendor = new Map(graph);

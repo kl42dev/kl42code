@@ -49,7 +49,8 @@ async function buildFixture(root: string) {
     JSON.stringify({
       importers: {
         "packages/provider-pi-durable": {
-          dependencies: { [library]: { version }, effect: { version: effect } },
+          dependencies: { effect: { version: effect } },
+          devDependencies: { [library]: { version } },
         },
       },
       packages: Object.fromEntries(
@@ -119,7 +120,7 @@ describe("Pi Durable runtime build inputs", () => {
     }
   });
 
-  it("builds the runtime with safe modes under umask 0002", async () => {
+  it("builds the dev-pinned runtime with safe modes under umask 0002", async () => {
     const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pi-durable-build-"));
     try {
       const { lock, modules, ...input } = await buildFixture(root);
