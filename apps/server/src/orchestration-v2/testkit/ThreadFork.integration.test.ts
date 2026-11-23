@@ -19,6 +19,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { ClaudeOrchestratorReplayHarness } from "../Adapters/ClaudeAdapterV2.testkit.ts";
 import { CodexOrchestratorReplayHarness } from "../Adapters/CodexAdapterV2.testkit.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { assertClaudeMainSessionCost } from "./ClaudeReplayCosts.ts";
 import { provideDeterministicTestRuntime } from "./DeterministicRuntime.ts";
 import {
   THREAD_FORK_NATIVE_PRIOR_TURN_ALPHA_PROMPT,
@@ -252,6 +253,7 @@ describe("orchestration V2 thread fork", () => {
         const targetProjection = result.projections.get(materialized.targetThreadId);
         assert.isDefined(sourceProjection);
         assert.isDefined(targetProjection);
+        assertClaudeMainSessionCost(sourceProjection, transcript);
         assert.equal(
           targetProjection.providerThreads[0]?.nativeThreadRef?.nativeId,
           forkedNativeSessionId,
@@ -630,6 +632,7 @@ describe("orchestration V2 thread fork", () => {
       const targetProjection = result.projections.get(materialized.targetThreadId);
       assert.isDefined(sourceProjection);
       assert.isDefined(targetProjection);
+      assertClaudeMainSessionCost(sourceProjection, transcript);
 
       assert.equal(
         sourceProjection.runs.map((run) => run.status).join(","),
@@ -845,8 +848,11 @@ describe("orchestration V2 thread fork", () => {
         ClaudeOrchestratorReplayHarness,
       ).pipe(provideDeterministicTestRuntime);
 
+      const sourceProjection = result.projections.get(materialized.sourceThreadId);
       const targetProjection = result.projections.get(materialized.targetThreadId);
+      assert.isDefined(sourceProjection);
       assert.isDefined(targetProjection);
+      assertClaudeMainSessionCost(sourceProjection, transcript);
       assert.equal(
         targetProjection.providerThreads[0]?.nativeThreadRef?.nativeId,
         forkedNativeSessionId,

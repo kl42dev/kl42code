@@ -62,6 +62,7 @@ import {
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import {
   ArrowLeftIcon,
+  BotIcon,
   BugIcon,
   ChartNoAxesColumnIcon,
   CheckIcon,
@@ -1820,6 +1821,21 @@ function OpenCommandPaletteDialog(props: {
       );
     },
   });
+
+  if (paletteRouteTarget?.kind === "server") {
+    const ref = paletteRouteTarget.threadRef;
+    actionItems.push({
+      kind: "action",
+      value: "action:open-agent-panel",
+      searchTerms: ["agent", "panel", "session", "context", "stats", "tokens", "cost"],
+      title: gt("Open agent panel"),
+      icon: <BotIcon className={ITEM_ICON_CLASS} />,
+      shortcutCommand: "rightPanel.openAgent",
+      run: async () => {
+        useRightPanelStore.getState().open(ref, "agent");
+      },
+    });
+  }
 
   actionItems.push({
     kind: "action",

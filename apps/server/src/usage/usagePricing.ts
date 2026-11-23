@@ -1,11 +1,17 @@
 import type {
+  OrchestrationV2ProviderTurn,
+  TurnCost,
   UsageCategoryCost,
   UsageCostSource,
   UsageModelPriceOverride,
   UsageTokenTotals,
 } from "@t3tools/contracts";
 
-import type { UsageRecord, UsageSpeed } from "@t3tools/provider-core/server/usage";
+import {
+  EMPTY_TOTALS,
+  type UsageRecord,
+  type UsageSpeed,
+} from "@t3tools/provider-core/server/usage";
 
 export interface TokenRates {
   readonly inputCostPerToken: number;
@@ -401,6 +407,77 @@ export function priceUsage(
     },
     speedPremiumUsd: premiumUsd * scale,
   };
+}
+
+export function priceProviderTurn(
+  table: RateTable,
+  turn: Pick<OrchestrationV2ProviderTurn, "turnTokenUsage" | "model" | "cost">,
+  options: {
+    readonly model?: string | undefined;
+    readonly rateModel?: ((model: string) => string | undefined) | undefined;
+    readonly speed?: UsageSpeed;
+    readonly overrides?: RateTable;
+    readonly aliases?: ReadonlyMap<string, string>;
+    readonly requestTokenUsage?: ReadonlyArray<UsageTokenTotals>;
+  } = {},
+): TurnCost | undefined {
+  if (turn.cost !== undefined) return turn.cost;
+  const usage = turn.turnTokenUsage;
+  if (
+    usage?.usageStatus !== "complete" ||
+    usage.localCommand === true ||
+    (usage.models?.length ?? 0) > 1
+  ) {
+    return undefined;
+  }
+  const model = usage.models?.[0] ?? turn.model ?? options.model;
+  if (model === undefined) return undefined;
+  const alias = options.aliases?.get(model);
+  const rateModel = alias === undefined ? options.rateModel?.(model) : undefined;
+  const cachedInputTokens = usage.cachedInputTokens ?? 0;
+  const cacheCreationTokens = usage.cacheCreationTokens ?? 0;
+  const uncachedInputTokens = usage.inputTokens - cachedInputTokens - cacheCreationTokens;
+  if (uncachedInputTokens < 0) return undefined;
+  const record: PricedRecord = {
+    model: alias ?? model,
+    ...(rateModel === undefined ? {} : { rateModel }),
+    speed: options.speed ?? "standard",
+    reportedCostUsd: null,
+    totals: {
+      uncachedInputTokens,
+      cachedInputTokens,
+      cacheCreationTokens,
+      outputTokens: usage.outputTokens,
+      reasoningTokens: usage.reasoningTokens ?? 0,
+    },
+  };
+  const rate = options.overrides?.get(record.model.trim()) ?? recordRate(table, record);
+  if (rate === null) return undefined;
+  // A turn over the threshold needs request counts that cover every billed token.
+  const amount = rate.contextTiers.some((tier) => usage.inputTokens > tier.thresholdTokens)
+    ? priceTurnRequests(rate, record, options.requestTokenUsage)
+    : sumCategories(costByCategory(record, ratesAt(rate, record.speed, record.totals)));
+  return amount !== undefined && Number.isFinite(amount) && amount >= 0
+    ? { amount, currency: "USD", source: "modelPriced" }
+    : undefined;
+}
+
+function priceTurnRequests(
+  rate: ModelRate,
+  record: PricedRecord,
+  requests: ReadonlyArray<UsageTokenTotals> | undefined,
+) {
+  if (requests === undefined || requests.length === 0) return undefined;
+  const covered = { ...EMPTY_TOTALS };
+  const fields = Object.keys(covered) as Array<keyof UsageTokenTotals>;
+  let amount = 0;
+  for (const totals of requests) {
+    for (const field of fields) covered[field] += totals[field];
+    amount += sumCategories(
+      costByCategory({ ...record, totals }, ratesAt(rate, record.speed, totals)),
+    );
+  }
+  return fields.every((field) => covered[field] === record.totals[field]) ? amount : undefined;
 }
 
 export function cacheSavingsUsd(

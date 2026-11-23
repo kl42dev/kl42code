@@ -340,6 +340,19 @@ once the provider reports usage.
 Claude instances can also compact idle threads for you. See
 [compact long conversations](./providers-claude.md#compact-long-conversations).
 
+## Inspect a thread's agent
+
+On web and desktop, choose **Agent** from the right panel's add menu or search for **Open agent
+panel** in the command palette. You can assign a shortcut in **Settings → Keybindings**. On mobile,
+choose **Open agent panel** from the thread header. The inspector opens beside the conversation on
+wide screens and in a sheet on narrower screens.
+
+**Session** shows the environment, provider account, model, and native session ID. **Context**
+shows the window and last compaction when the provider reports them. **Compact now** sends
+`/compact` to the current session and keeps your draft. **Stats** shows recorded totals and the
+last finished turn. Costs stay in their reported currencies, and T3 labels its own estimates.
+A total marked **At least** excludes finished turns whose costs are unknown.
+
 ## Active prompts
 
 Turn on **Active prompts** in Settings > Labs to keep a skill's instructions in force for a whole

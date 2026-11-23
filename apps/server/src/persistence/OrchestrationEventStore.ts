@@ -193,6 +193,9 @@ function metadataForV2Event(event: OrchestrationV2DomainEvent): Record<string, u
       ? {}
       : { providerInstanceId: event.providerInstanceId }),
     ...(event.rawEventId === undefined ? {} : { rawEventId: event.rawEventId }),
+    ...(event.type === "provider-turn.updated" && event.usageTotals !== undefined
+      ? { usageTotals: event.usageTotals }
+      : {}),
   };
 }
 
@@ -216,6 +219,7 @@ const rowToV2StoredEvent = Effect.fn("OrchestrationEventStore.rowToV2StoredEvent
       ? {}
       : { providerInstanceId: values.providerInstanceId }),
     ...(values.rawEventId === undefined ? {} : { rawEventId: values.rawEventId }),
+    ...(values.usageTotals === undefined ? {} : { usageTotals: values.usageTotals }),
   });
   return yield* decodeV2StoredEvent({
     sequence: row.sequence,

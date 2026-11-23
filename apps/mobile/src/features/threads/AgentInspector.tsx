@@ -1,0 +1,284 @@
+import { deadlineAfter } from "@t3tools/client-runtime/clock";
+import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
+import {
+  linkedAgentPanelNote,
+  presentAgentPanel,
+  type AgentPanel,
+  selectAgentPanelCompaction,
+} from "@t3tools/client-runtime/state/threads";
+import type { MessageId, ScopedThreadRef } from "@t3tools/contracts";
+import { useGT, useLocale, useMessages } from "gt-react-native";
+import { useState, type ReactNode } from "react";
+import { View, useWindowDimensions } from "react-native";
+
+import { AppBar } from "../../components/ui/AppBar";
+import { AppText as Text } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
+import * as Dialog from "../../components/ui/Dialog";
+import { IconButton } from "../../components/ui/IconButton";
+import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
+import { useDeadlinePassed } from "../../lib/clock";
+import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
+import { useLinkedAgentPanel, useMobileAgentPanel } from "./agentPanel.logic";
+
+function InspectorSection(props: {
+  readonly title: string;
+  readonly action?: ReactNode;
+  readonly children: ReactNode;
+}) {
+  return (
+    <View className="gap-3 border-b border-border py-4">
+      <View className="flex-row flex-wrap items-center justify-between gap-2">
+        <Text accessibilityRole="header" className="font-t3-semibold text-base">
+          {props.title}
+        </Text>
+        {props.action}
+      </View>
+      {props.children}
+    </View>
+  );
+}
+
+function CopySessionId({ value }: { readonly value: string }) {
+  const gt = useGT();
+  const [copiedUntil, setCopiedUntil] = useState<number | null>(null);
+  const expired = useDeadlinePassed(copiedUntil);
+  const copied = copiedUntil !== null && !expired;
+  const copy = async () => {
+    if (await tryCopyTextWithHaptic(value, { target: "native session ID" })) {
+      setCopiedUntil(deadlineAfter(1_200));
+    } else {
+      Dialog.alert(gt("Could not copy session ID"));
+    }
+  };
+  return (
+    <IconButton
+      accessibilityLabel={copied ? gt("Copied") : gt("Copy native session ID")}
+      icon={copied ? "checkmark" : "doc.on.doc"}
+      onPress={copy}
+    />
+  );
+}
+
+function InspectorRows(props: {
+  readonly rows: ReadonlyArray<{
+    readonly id: string;
+    readonly label: string;
+    readonly value: string;
+    readonly copyable?: boolean;
+  }>;
+}) {
+  return (
+    <View className="gap-2">
+      {props.rows.map((row) => (
+        <View key={row.id} className="flex-row items-start gap-3">
+          <Text className="min-w-0 flex-[2] text-sm text-foreground-muted">{row.label}</Text>
+          <View className="min-w-0 flex-[3] flex-row items-center gap-1">
+            <Text selectable={row.copyable === true} className="min-w-0 flex-1 text-sm">
+              {row.value}
+            </Text>
+            {row.copyable ? <CopySessionId key={row.value} value={row.value} /> : null}
+          </View>
+        </View>
+      ))}
+    </View>
+  );
+}
+
+const STATS_TABLE_MIN_WIDTH = 352;
+
+function InspectorStats({
+  rows,
+}: {
+  readonly rows: ReturnType<typeof presentAgentPanel>["statsRows"];
+}) {
+  const gt = useGT();
+  const { fontScale } = useWindowDimensions();
+  const [width, setWidth] = useState(0);
+  const columns = width >= STATS_TABLE_MIN_WIDTH * Math.max(1, fontScale);
+  const totalsLabel = gt("Recorded totals");
+  const lastTurnLabel = gt("Last turn");
+  return (
+    <View
+      className={columns ? "gap-2" : "gap-3"}
+      onLayout={(event) => setWidth(event.nativeEvent.layout.width)}
+    >
+      {columns ? (
+        <View
+          accessibilityElementsHidden
+          importantForAccessibility="no-hide-descendants"
+          className="flex-row gap-2"
+        >
+          <View className="flex-[1.1]" />
+          <Text className="min-w-0 flex-1 font-t3-medium text-xs text-foreground-muted">
+            {totalsLabel}
+          </Text>
+          <Text className="min-w-0 flex-1 font-t3-medium text-xs text-foreground-muted">
+            {lastTurnLabel}
+          </Text>
+        </View>
+      ) : null}
+      {rows.map(({ id, label, total, last }) => (
+        <View
+          key={id}
+          accessible
+          accessibilityLabel={gt("{label}. Recorded totals {total}. Last turn {last}.", {
+            label,
+            total,
+            last,
+          })}
+          className={columns ? "flex-row items-start gap-2" : "gap-2 border-b border-border pb-3"}
+        >
+          {columns ? (
+            <>
+              <Text className="min-w-0 flex-[1.1] text-xs text-foreground-muted">{label}</Text>
+              <Text className="min-w-0 flex-1 text-xs tabular-nums">{total}</Text>
+              <Text className="min-w-0 flex-1 text-xs tabular-nums">{last}</Text>
+            </>
+          ) : (
+            <>
+              <Text className="font-t3-medium text-sm">{label}</Text>
+              <View>
+                <Text className="text-xs text-foreground-muted">{totalsLabel}</Text>
+                <Text className="text-sm tabular-nums">{total}</Text>
+              </View>
+              <View>
+                <Text className="text-xs text-foreground-muted">{lastTurnLabel}</Text>
+                <Text className="text-sm tabular-nums">{last}</Text>
+              </View>
+            </>
+          )}
+        </View>
+      ))}
+    </View>
+  );
+}
+
+export function AgentInspector({
+  threadRef,
+  projectPath,
+  compactDisabled,
+  onSendCommand,
+}: {
+  readonly threadRef: ScopedThreadRef;
+  readonly projectPath: string | null;
+  readonly compactDisabled: boolean;
+  readonly onSendCommand: (text: string) => Promise<MessageId | null>;
+}) {
+  const gt = useGT();
+  const { panel, compactTarget } = useMobileAgentPanel(threadRef, projectPath);
+  const [submitting, setSubmitting] = useState(false);
+  const compaction = selectAgentPanelCompaction(
+    panel,
+    compactTarget,
+    compactDisabled || submitting,
+  );
+  const compact = async () => {
+    if (compaction !== "enabled") return;
+    setSubmitting(true);
+    try {
+      await onSendCommand("/compact");
+    } catch {
+      Dialog.alert(gt("Failed to compact context."));
+    }
+    setSubmitting(false);
+  };
+
+  return (
+    <>
+      <AppBar title={gt("Agent")} />
+      <AgentInspectorDetails
+        panel={panel}
+        compactAction={
+          compaction === "hidden" ? null : (
+            <Button
+              label={gt("Compact now")}
+              disabled={compaction === "disabled"}
+              loading={submitting}
+              size="compact"
+              onPress={compact}
+            />
+          )
+        }
+      />
+    </>
+  );
+}
+
+export function LinkedAgentInspector({ target }: { readonly target: LinkedThreadTarget }) {
+  const resolve = useMessages();
+  const panel = useLinkedAgentPanel(target);
+  return (
+    <AgentInspectorDetails
+      panel={panel}
+      connectionNote={linkedAgentPanelNote(target.label, resolve)}
+    />
+  );
+}
+
+function AgentInspectorDetails({
+  panel,
+  compactAction,
+  connectionNote,
+}: {
+  readonly panel: AgentPanel | null;
+  readonly compactAction?: ReactNode;
+  readonly connectionNote?: string;
+}) {
+  const gt = useGT();
+  const resolve = useMessages();
+  const locale = useLocale();
+  const rows = panel === null ? null : presentAgentPanel(panel, locale, resolve);
+  return (
+    <ScreenScrollView
+      contentInsetAdjustmentBehavior="automatic"
+      contentContainerClassName="px-4 pb-8"
+      className="flex-1 bg-screen"
+    >
+      {rows === null ? (
+        <Text className="py-4 text-sm text-foreground-muted">
+          {gt("Agent details are unavailable.")}
+        </Text>
+      ) : (
+        <>
+          <InspectorSection title={gt("Session")}>
+            {connectionNote ? (
+              <Text className="text-sm text-foreground-muted">{connectionNote}</Text>
+            ) : null}
+            <InspectorRows rows={rows.sessionRows} />
+          </InspectorSection>
+          <InspectorSection title={gt("Context")} action={compactAction}>
+            {rows.contextMeter.used === null ? null : (
+              <View
+                accessibilityElementsHidden
+                importantForAccessibility="no-hide-descendants"
+                className="relative h-1 rounded-full bg-subtle-strong"
+              >
+                <View
+                  className="h-full rounded-full bg-foreground/65"
+                  style={{ width: `${rows.contextMeter.used}%` }}
+                />
+                {rows.contextMeter.ticks.map((tick) => (
+                  <View
+                    key={tick}
+                    className="absolute -top-0.5 h-2 w-px bg-foreground"
+                    style={{ left: `${tick}%` }}
+                  />
+                ))}
+              </View>
+            )}
+            <InspectorRows rows={rows.contextRows} />
+          </InspectorSection>
+          <InspectorSection title={gt("Stats")}>
+            <InspectorStats rows={rows.statsRows} />
+            {rows.statsNotes.map((note) => (
+              <Text key={note} className="text-xs text-foreground-muted">
+                {note}
+              </Text>
+            ))}
+          </InspectorSection>
+        </>
+      )}
+    </ScreenScrollView>
+  );
+}

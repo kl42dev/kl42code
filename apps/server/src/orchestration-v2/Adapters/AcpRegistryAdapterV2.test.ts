@@ -2967,28 +2967,36 @@ describe("AcpRegistryAdapterV2", () => {
                 }
               : entry,
           ),
-          {
-            type: "expect_outbound",
-            frame: { kind: "request", method: "session/prompt", params: "<any>" },
-          },
-          {
-            type: "emit_inbound",
-            frame: {
-              kind: "response",
-              method: "session/prompt",
-              result: {
-                stopReason: "end_turn",
-                usage: {
-                  totalTokens: 3_000,
-                  inputTokens: 2_500,
-                  outputTokens: 500,
-                  cachedReadTokens: 25,
-                  cachedWriteTokens: 50,
-                  thoughtTokens: 100,
+          ...[0.125, 0.375].flatMap((amount) => [
+            {
+              type: "expect_outbound",
+              frame: { kind: "request", method: "session/prompt", params: "<any>" },
+            },
+            claudeFrames.update(CLAUDE_ROOT_SESSION, {
+              sessionUpdate: "usage_update",
+              used: 2500,
+              size: 100_000,
+              cost: { amount, currency: "EUR" },
+            }),
+            {
+              type: "emit_inbound",
+              frame: {
+                kind: "response",
+                method: "session/prompt",
+                result: {
+                  stopReason: "end_turn",
+                  usage: {
+                    totalTokens: 3_000,
+                    inputTokens: 2_500,
+                    outputTokens: 500,
+                    cachedReadTokens: 25,
+                    cachedWriteTokens: 50,
+                    thoughtTokens: 100,
+                  },
                 },
               },
             },
-          },
+          ]),
           claudeFrames.closeRequest,
           claudeFrames.closed,
         ],
@@ -3024,6 +3032,22 @@ describe("AcpRegistryAdapterV2", () => {
       const terminal = events.at(-1)!;
       if (terminal.type !== "turn.terminal") throw new Error("Missing terminal");
       assert.equal(terminal.status, "completed");
+      assert.deepEqual(
+        completed?.type === "provider_turn.updated" ? completed.providerTurn.cost : undefined,
+        {
+          amount: 0.125,
+          currency: "EUR",
+          source: "providerReported",
+        },
+      );
+      yield* session.runtime.startTurn(session.turnInput(2)).pipe(Effect.forkScoped);
+      const next = yield* session.until((event) => event.type === "turn.terminal");
+      const nextTurn = next.findLast((event) => event.type === "provider_turn.updated");
+      assert.deepEqual(nextTurn?.providerTurn.cost, {
+        amount: 0.25,
+        currency: "EUR",
+        source: "providerReported",
+      });
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
@@ -3827,6 +3851,7 @@ describe("AcpRegistryAdapterV2", () => {
         },
       },
       restarts: true,
+      loadCost: undefined,
     },
     {
       failure: "a lost session reported in the message",
@@ -3836,6 +3861,7 @@ describe("AcpRegistryAdapterV2", () => {
           "Request session.send failed with message: session event delivery failed: session not found: copilot-session",
       },
       restarts: true,
+      loadCost: undefined,
     },
     {
       failure: "a session-lock timeout",
@@ -3848,6 +3874,7 @@ describe("AcpRegistryAdapterV2", () => {
         },
       },
       restarts: true,
+      loadCost: 0.125,
     },
     {
       failure: "a session-lock timeout reported in the message",
@@ -3857,6 +3884,7 @@ describe("AcpRegistryAdapterV2", () => {
           "Request session.send failed with message: session lock unavailable during is_session_generation_current: acquisition timed out",
       },
       restarts: true,
+      loadCost: undefined,
     },
     {
       failure: "an unrelated internal error",
@@ -3865,8 +3893,9 @@ describe("AcpRegistryAdapterV2", () => {
         message: "Request session.send failed with message: Session directory no longer exists",
       },
       restarts: false,
+      loadCost: undefined,
     },
-  ] as const)("runs Copilot's next message after $failure", ({ error, restarts }) =>
+  ] as const)("runs Copilot's next message after $failure", ({ error, restarts, loadCost }) =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const fileSystem = yield* FileSystem.FileSystem;
@@ -3891,13 +3920,22 @@ describe("AcpRegistryAdapterV2", () => {
         request("session/new"),
         respond("session/new", { result: { sessionId } }),
       ];
+      const costUpdate = (amount: number) =>
+        claudeFrames.update("copilot-session", {
+          sessionUpdate: "usage_update",
+          used: 400,
+          size: 1000,
+          cost: { amount, currency: "USD" },
+        });
       const failedPrompt = [
         ...start("copilot-session"),
         request("session/prompt"),
+        costUpdate(0.25),
         respond("session/prompt", { error }),
       ];
       const completedPrompt = [
         request("session/prompt"),
+        costUpdate(0.5),
         respond("session/prompt", { result: { stopReason: "end_turn" } }),
       ];
       const processes = restarts
@@ -3910,6 +3948,7 @@ describe("AcpRegistryAdapterV2", () => {
                 cwd: "<workspace>",
                 mcpServers: "<any>",
               }),
+              ...(loadCost === undefined ? [] : [costUpdate(loadCost)]),
               respond("session/load", { result: {} }),
               ...completedPrompt,
             ],
@@ -3971,15 +4010,30 @@ describe("AcpRegistryAdapterV2", () => {
           .pipe(
             Effect.andThen(
               runtime.events.pipe(
-                Stream.filter((event) => event.type === "turn.terminal"),
-                Stream.take(1),
+                Stream.takeUntil((event) => event.type === "turn.terminal"),
                 Stream.runCollect,
               ),
             ),
-            Effect.map(([terminal]) => terminal?.status),
+            Effect.map((events) => ({
+              status: events.find((event) => event.type === "turn.terminal")?.status,
+              cost: events.findLast((event) => event.type === "provider_turn.updated")?.providerTurn
+                .cost,
+            })),
           );
-      assert.equal(yield* runTurn(1), "failed");
-      assert.equal(yield* runTurn(2), "completed");
+      const reportedCost = (amount: number) => ({
+        amount,
+        currency: "USD",
+        source: "providerReported" as const,
+      });
+      assert.deepEqual(yield* runTurn(1), { status: "failed", cost: reportedCost(0.25) });
+      assert.deepEqual(yield* runTurn(2), {
+        status: "completed",
+        cost: restarts
+          ? loadCost === undefined
+            ? undefined
+            : reportedCost(0.5 - loadCost)
+          : reportedCost(0.25),
+      });
       assert.equal(spawned, restarts ? 2 : 1);
     }).pipe(Effect.provide(layerTest)),
   );

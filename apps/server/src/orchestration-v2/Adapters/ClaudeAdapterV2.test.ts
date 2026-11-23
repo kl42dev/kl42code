@@ -3783,6 +3783,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly uuid: string;
     readonly result: string;
     readonly numTurns?: number;
+    readonly costUsd?: number;
     readonly origin?: { readonly kind: "task-notification" };
     readonly subtype?: string;
     readonly isError?: boolean;
@@ -3808,7 +3809,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       num_turns: input.numTurns ?? 1,
       result: input.result,
       stop_reason: "end_turn",
-      total_cost_usd: 0,
+      total_cost_usd: input.costUsd ?? 0,
       usage: input.usage ?? {
         input_tokens: 1,
         output_tokens: 1,
@@ -9175,6 +9176,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           uuid: "00000000-0000-4000-8000-000000000901",
           result: "",
           terminalReason,
+          costUsd: 0.125,
           usage: {
             input_tokens: 600,
             output_tokens: 40,
@@ -9192,6 +9194,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           makeResultFrame({
             uuid: "00000000-0000-4000-8000-000000000902",
             result: "Audit finished after the steer.",
+            costUsd: 0.375,
             usage: {
               input_tokens: 3,
               output_tokens: 6,
@@ -9229,6 +9232,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const completed = harness.events.findLast(
           (event) => event.type === "provider_turn.updated",
         );
+        assert.equal(completed?.providerTurn.cost?.amount, queryExits ? undefined : 0.375);
         assert.deepEqual(
           completed?.type === "provider_turn.updated"
             ? completed.providerTurn.turnTokenUsage
@@ -11427,7 +11431,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
   );
 
-  it.effect("reports an empty context when /clear resets the conversation", () =>
+  it.effect.each([
+    { trigger: "clear", followingCost: 0.25 },
+    { trigger: undefined, followingCost: undefined },
+  ] as const)("handles a zero cost result after trigger=$trigger", ({ trigger, followingCost }) =>
     Effect.gen(function* () {
       const harness = yield* makeWakeHarness;
       yield* harness.runtime.startTurn(
@@ -11450,7 +11457,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       );
       yield* Queue.offer(
         harness.sdkMessages,
-        makeResultFrame({ uuid: "00000000-0000-4000-8000-000000000801", result: "Done." }),
+        makeResultFrame({
+          uuid: "00000000-0000-4000-8000-000000000801",
+          result: "Done.",
+          costUsd: 0.125,
+        }),
       );
       yield* Queue.take(harness.terminalReceipts);
 
@@ -11460,7 +11471,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           providerThread: harness.providerThread,
           now: yield* DateTime.now,
           attemptId: RunAttemptId.make("attempt-clear"),
-          text: "/clear",
+          text: trigger === "clear" ? "/clear" : "Continue.",
           attachments: [],
         }),
       );
@@ -11486,22 +11497,49 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           usage: zeroUsage,
         }),
       ];
-      for (const frame of frames) yield* Queue.offer(harness.sdkMessages, frame);
+      for (const frame of trigger === "clear" ? frames : frames.slice(-1)) {
+        yield* Queue.offer(harness.sdkMessages, frame);
+      }
       const terminal = yield* Queue.take(harness.terminalReceipts);
       assert.equal(terminal.status, "completed");
+      const reset = harness.events.findLast((event) => event.type === "provider_turn.updated");
+      assert.isUndefined(reset?.providerTurn.cost);
 
-      const contextReports = harness.events.flatMap((event) =>
-        event.type === "provider_turn.updated" && event.providerTurn.tokenUsage
-          ? [{ runAttemptId: event.providerTurn.runAttemptId, ...event.providerTurn.tokenUsage }]
-          : [],
+      if (trigger === "clear") {
+        const contextReports = harness.events.flatMap((event) =>
+          event.type === "provider_turn.updated" && event.providerTurn.tokenUsage
+            ? [{ runAttemptId: event.providerTurn.runAttemptId, ...event.providerTurn.tokenUsage }]
+            : [],
+        );
+        const latest = contextReports.at(-1);
+        assert.deepEqual(
+          { runAttemptId: latest?.runAttemptId, usedTokens: latest?.usedTokens },
+          { runAttemptId: RunAttemptId.make("attempt-clear"), usedTokens: 0 },
+          "the newest context report after /clear must be the cleared turn's empty context",
+        );
+        assert.equal(latest?.maxTokens, contextReports[0]?.maxTokens);
+      }
+      yield* harness.runtime.startTurn(
+        makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-after-reset"),
+          text: "Continue again.",
+          attachments: [],
+        }),
       );
-      const latest = contextReports.at(-1);
-      assert.deepEqual(
-        { runAttemptId: latest?.runAttemptId, usedTokens: latest?.usedTokens },
-        { runAttemptId: RunAttemptId.make("attempt-clear"), usedTokens: 0 },
-        "the newest context report after /clear must be the cleared turn's empty context",
+      yield* Queue.offer(
+        harness.sdkMessages,
+        makeResultFrame({
+          uuid: "00000000-0000-4000-8000-000000000806",
+          result: "Done.",
+          costUsd: 0.25,
+        }),
       );
-      assert.equal(latest?.maxTokens, contextReports[0]?.maxTokens);
+      yield* Queue.take(harness.terminalReceipts);
+      const following = harness.events.findLast((event) => event.type === "provider_turn.updated");
+      assert.equal(following?.providerTurn.cost?.amount, followingCost);
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
@@ -11573,9 +11611,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           makeResultFrame({
             uuid: `00000000-0000-4000-8000-00000000081${ordinal}`,
             result: "Done.",
+            costUsd: ordinal === 1 ? 0.125 : 0.375,
           }),
         );
         assert.equal((yield* Queue.take(harness.terminalReceipts)).status, "completed");
+        const turn = harness.events.findLast((event) => event.type === "provider_turn.updated");
+        assert.deepEqual(turn?.providerTurn.cost, {
+          amount: ordinal === 1 ? 0.125 : 0.25,
+          currency: "USD",
+          source: "providerReported",
+        });
       }
       assert.deepEqual(
         harness.events.flatMap((event) =>
@@ -11780,6 +11825,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           makeResultFrame({
             uuid: "00000000-0000-4000-8000-000000000202",
             result: "Compacted conversation.",
+            costUsd: 0.125,
             usage: {
               input_tokens: 1,
               output_tokens: 1,
@@ -11830,6 +11876,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         );
         assert.equal(completed?.type, "provider_turn.updated");
         if (completed?.type === "provider_turn.updated") {
+          assert.deepEqual(completed.providerTurn.cost, {
+            amount: 0.125,
+            currency: "USD",
+            source: "providerReported",
+          });
           assert.deepEqual(completed.providerTurn.turnTokenUsage, {
             usageScope: "main_agent",
             usageStatus: "complete",

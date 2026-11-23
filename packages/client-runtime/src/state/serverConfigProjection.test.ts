@@ -101,11 +101,13 @@ describe("applyServerConfigProjection provider catalogs", () => {
   it("keeps held slash commands and skills when the server sends a digest in their place", () => {
     const slashCommands = [{ name: "compact" }];
     const skills = [{ name: "review", path: "/skills/review", enabled: true }];
+    const capabilities = { context: { manualCompaction: true } };
     const held = provider({
       slashCommands,
       skills,
       catalogDigest: "d1",
       loadedCatalogDigest: "d1",
+      capabilities,
     });
     const sent = (fields: Record<string, unknown>) =>
       provider({ slashCommands: [], skills: [], catalogDigest: "d1", ...fields });
@@ -126,6 +128,14 @@ describe("applyServerConfigProjection provider catalogs", () => {
     });
     expect(changed).toMatchObject({ catalogDigest: "d2", loadedCatalogDigest: "d1" });
     expect(changed.skills).toBe(skills);
+    expect(changed.capabilities).toBe(capabilities);
+
+    const cleared = apply(projection([changed]), {
+      type: "providerStatusDeltas",
+      payload: { providers: [{ ...delta, capabilities: null }] },
+    });
+    expect(cleared.capabilities).toBeUndefined();
+    expect(cleared.skills).toBe(skills);
 
     // Lists cached before digests existed carry over without a marker.
     const legacy = apply(projection([provider({ slashCommands, skills })]), {

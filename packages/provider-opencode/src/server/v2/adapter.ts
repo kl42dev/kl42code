@@ -97,6 +97,7 @@ import {
   subagentThreadTitle,
 } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { providerReportedTurnCost } from "@t3tools/provider-core/server/usage";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import { OPENCODE_PROVIDER, openCodePermissionRequestKind } from "../adapter.ts";
 import {
@@ -251,11 +252,13 @@ interface ActiveTurn {
     output: number;
     reasoning: number;
   };
-  // Steps OpenCode started; a step that ends without tokens leaves the total partial.
-  startedSteps: number;
+  readonly openStepsByMessage: Map<string, number>;
+  missingStepStart: boolean;
+  missingStepTokens: boolean;
   // A reconnect dropped events, so steps may have ended unseen.
   missedEvents: boolean;
   steps: number;
+  costUsd: number | null | undefined;
   readonly models: Set<string>;
   lastStep: Tokens | undefined;
   before: string | null | undefined;
@@ -798,7 +801,7 @@ const skillMentions = (text: string) => [
 const turnTokenUsage = (turn: ActiveTurn, status: OrchestrationV2ProviderTurn["status"]) => {
   // A step whose start was missed, in a reconnect gap or as an unreadable event, ran on an unreported model.
   const models =
-    turn.models.size === 0 || turn.missedEvents || turn.steps > turn.startedSteps
+    turn.models.size === 0 || turn.missedEvents || turn.missingStepStart
       ? {}
       : { models: [...turn.models] };
   return turn.steps === 0
@@ -812,7 +815,10 @@ const turnTokenUsage = (turn: ActiveTurn, status: OrchestrationV2ProviderTurn["s
         ...models,
         usageScope: "main_agent" as const,
         usageStatus:
-          status === "completed" && !turn.missedEvents && turn.steps >= turn.startedSteps
+          status === "completed" &&
+          !turn.missedEvents &&
+          !turn.missingStepTokens &&
+          turn.openStepsByMessage.size === 0
             ? ("complete" as const)
             : ("partial" as const),
         inputTokens: turn.usage.input,
@@ -1665,9 +1671,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       ordinals: new Map(),
       nextOrdinal: providerTurn.ordinal * 100 + 1,
       usage: { input: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: 0 },
-      startedSteps: 0,
+      openStepsByMessage: new Map(),
+      missingStepStart: false,
+      missingStepTokens: false,
       missedEvents: false,
       steps: 0,
+      costUsd: undefined,
       models: new Set(),
       lastStep: undefined,
       before: undefined,
@@ -2401,11 +2410,16 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       );
       const window = windowOf(turn.input.runtimePolicy.cwd, turn.input.modelSelection.model);
       const lastStep = turn.lastStep;
+      const cost =
+        turn.missedEvents || turn.openStepsByMessage.size > 0
+          ? undefined
+          : providerReportedTurnCost(turn.costUsd);
       yield* emitProviderTurn(state, turn, {
         ...turn.providerTurn,
         status: terminal.status,
         completedAt,
         turnTokenUsage: turnTokenUsage(turn, terminal.status),
+        ...(cost === undefined ? {} : { cost }),
         ...(lastStep === undefined
           ? {}
           : {
@@ -2981,14 +2995,28 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           return yield* emitCompaction(state, turn, "completed", event.data.text);
         case "session.compaction.failed":
           return yield* emitCompaction(state, turn, "failed");
-        case "session.step.started":
-          turn.startedSteps += 1;
+        case "session.step.started": {
+          const messageId = event.data.assistantMessageID;
+          turn.openStepsByMessage.set(messageId, (turn.openStepsByMessage.get(messageId) ?? 0) + 1);
           turn.models.add(`${event.data.model.providerID}/${event.data.model.id}`);
           return;
+        }
         case "session.step.ended":
         case "session.step.failed": {
+          const messageId = event.data.assistantMessageID;
+          const openSteps = turn.openStepsByMessage.get(messageId);
+          if (openSteps === undefined) turn.missingStepStart = true;
+          else if (openSteps === 1) turn.openStepsByMessage.delete(messageId);
+          else turn.openStepsByMessage.set(messageId, openSteps - 1);
+
+          const cost = providerReportedTurnCost(event.data.cost);
+          turn.costUsd =
+            turn.costUsd === null || cost === undefined ? null : (turn.costUsd ?? 0) + cost.amount;
           const tokens = event.data.tokens;
-          if (tokens === undefined) return;
+          if (tokens === undefined) {
+            turn.missingStepTokens = true;
+            return;
+          }
           turn.steps += 1;
           turn.lastStep = tokens;
           turn.usage.input += tokens.input + tokens.cache.read + tokens.cache.write;

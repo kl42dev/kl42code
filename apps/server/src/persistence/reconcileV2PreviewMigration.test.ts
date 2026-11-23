@@ -86,6 +86,7 @@ describe("V2 preview upgrade", () => {
         [110, "IssueTrackerAdditionalScopes"],
         [111, "ProjectionProjectsTrackedFolders"],
         [112, "TaskFolders"],
+        [113, "ThreadUsageTotals"],
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);
@@ -215,6 +216,7 @@ describe("V2 preview upgrade", () => {
         [110, "IssueTrackerAdditionalScopes"],
         [111, "ProjectionProjectsTrackedFolders"],
         [112, "TaskFolders"],
+        [113, "ThreadUsageTotals"],
       ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );

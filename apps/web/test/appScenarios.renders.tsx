@@ -64,10 +64,11 @@ const STREAM_DELTAS = 30;
 const TYPED_TEXT = "fix the flaky tests!";
 const TERMINAL_UPDATES = 20;
 // The stream scenario leaves a turn on its thread, so it streams into one no other scenario opens.
-const THREADS = ["thread-warm", "thread-a", "thread-b", "thread-live"].map((name) =>
-  threadWithHistory(name, HISTORY_TURNS),
+const THREADS = ["thread-warm", "thread-a", "thread-b", "thread-live", "thread-live-agent"].map(
+  (name) => threadWithHistory(name, HISTORY_TURNS),
 );
-const [WARM, A, B, LIVE] = THREADS.map((thread) => thread.id) as [
+const [WARM, A, B, LIVE, LIVE_AGENT] = THREADS.map((thread) => thread.id) as [
+  ThreadId,
   ThreadId,
   ThreadId,
   ThreadId,
@@ -297,6 +298,42 @@ it("app-stream-assistant-turn", async () => {
   // Each delta adds a paragraph; finished blocks keep their render.
   expect(counted.components.MarkdownParagraph).toBe(STREAM_DELTAS);
   await report("app-stream-assistant-turn", [counted], { commits: false });
+});
+
+it("keeps the open Agent panel quiet through assistant text chunks", async () => {
+  using _clock = frozenClock();
+  const { screen } = await mountApp(threadPath(LIVE_AGENT));
+  await using _app = screen;
+  await expect.element(lastAnswer(LIVE_AGENT)).toBeVisible();
+  await act(() =>
+    useRightPanelStore.getState().open(scopeThreadRef(ENVIRONMENT_ID, LIVE_AGENT), "agent"),
+  );
+  await expect.element(page.getByRole("heading", { name: "Stats", exact: true })).toBeVisible();
+
+  const run = runningRun(LIVE_AGENT, "agent-run", HISTORY_TURNS + 1, "agent-user");
+  const emitText = (text: string) =>
+    emitThreadEvent(LIVE_AGENT, {
+      type: "turn-item.updated",
+      payload: assistantItem(LIVE_AGENT, run.id, "agent-answer", HISTORY_TURNS * 2 + 1, text, true),
+    });
+  await act(async () => {
+    await emitThreadEvent(LIVE_AGENT, { type: "run.created", payload: run });
+    await emitText("Beginning of the answer");
+  });
+  await expect.element(page.getByText("Beginning of the answer")).toBeVisible();
+
+  startCounting();
+  let counted: RenderReport;
+  try {
+    for (const text of ["Next part of the answer", "Another part of the answer", "Last chunk"]) {
+      await act(() => emitText(text));
+      await expect.element(page.getByText(text, { exact: true })).toBeVisible();
+    }
+  } finally {
+    counted = stopCounting();
+  }
+  expect(counted.components.AssistantTimelineRow).toBe(3);
+  expect(counted.components.AgentPanel).toBeUndefined();
 });
 
 it("app-terminal-updates-in-other-thread", async () => {

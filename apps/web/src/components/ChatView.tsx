@@ -1,3 +1,7 @@
+import {
+  agentPanelCompactionBlocked,
+  agentPanelMatchesSelection,
+} from "@t3tools/client-runtime/state/threads";
 import { m } from "../i18n/messages";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useGT, useMessages } from "gt-react";
@@ -2488,6 +2492,8 @@ export default function ChatView(props: ChatViewProps) {
     : null;
   const {
     activateRightPanelSurfaceStable,
+    agentPanelAvailable,
+    addAgentSurfaceStable,
     addDeviceSurfaceStable,
     addDiffSurfaceStable,
     addFilesSurfaceStable,
@@ -2608,26 +2614,45 @@ export default function ChatView(props: ChatViewProps) {
     pendingHandoffSelectionUsable ? pendingHandoffSelection : null,
     providerStatuses,
   );
-  const compactThreadUnavailable =
+  const compactSendUnavailable =
     !canOperateThread ||
     !activeThread ||
     !activeThreadHasCompactableConversation ||
     !activeProject ||
     !isServerThread ||
-    !manualCompactionProviderAvailable ||
-    isWorking ||
     isRevertingCheckpoint ||
     threadDetailLoading ||
     isPreparingWorktree ||
     activeEnvironmentUnavailable ||
-    feedbackUploading ||
-    pendingApprovals.length > 0 ||
-    pendingUserInputs.length > 0;
-  const compactDisabled = compactThreadUnavailable;
+    feedbackUploading;
+  const compactAwaitingInput = pendingApprovals.length > 0 || pendingUserInputs.length > 0;
+  const compactDisabled =
+    compactSendUnavailable ||
+    !manualCompactionProviderAvailable ||
+    isWorking ||
+    compactAwaitingInput;
   const freshSessionAvailable =
     activeMessageCount > 0 && serverConfig?.environment.capabilities.freshContext === true;
   const freshSessionArmed = useFreshSessionArmed(routeThreadKey);
   const freshSessionPending = freshSessionAvailable && freshSessionArmed;
+  const queuedRunCount = serverProjection ? getUserQueuedThreadRuns(serverProjection).length : 0;
+  const agentCompactDisabled = agentPanelCompactionBlocked({
+    sendUnavailable:
+      compactSendUnavailable ||
+      !clientSettingsHydrated ||
+      isProviderSubagent ||
+      activeThread?.archivedAt != null ||
+      !pendingHandoffSelectionUsable ||
+      pendingHandoff !== null,
+    runActive: isWorking,
+    awaitingInput:
+      compactAwaitingInput ||
+      serverThread?.hasPendingApprovals === true ||
+      serverThread?.hasPendingUserInput === true,
+    freshSessionPending,
+    queueHeld: hasHeldQueuedRuns,
+    hasQueuedRuns: queuedRunCount > 0,
+  });
   // The context window is the current conversation's, so neither a handoff destination nor
   // the fresh session armed by /clear inherits it.
   const resumeCompactionTokens =
@@ -2935,10 +2960,12 @@ export default function ChatView(props: ChatViewProps) {
       if (action === "rightPanel.toggle") toggleRightPanelStable();
       else if (action === "rightPanel.toggleMaximized") toggleRightPanelMaximizedStable();
       else if (action === "rightPanel.close") closeActiveRightPanelSurfaceStable();
+      else if (action === "rightPanel.openAgent") addAgentSurfaceStable();
     });
   }, [
     embedded,
     backgroundThread,
+    addAgentSurfaceStable,
     toggleRightPanelStable,
     toggleRightPanelMaximizedStable,
     closeActiveRightPanelSurfaceStable,
@@ -3019,6 +3046,19 @@ export default function ChatView(props: ChatViewProps) {
     if (compactDisabled) return;
     void sendStandaloneCommand("/compact", gt("Failed to compact context."));
   };
+
+  const onAgentCompactContext = useStableCallback((selection: ModelSelection) => {
+    if (
+      agentCompactDisabled ||
+      !agentPanelMatchesSelection(
+        selection,
+        composerRef.current?.getSendContext().selectedModelSelection,
+      )
+    ) {
+      return;
+    }
+    void sendStandaloneCommand("/compact", gt("Failed to compact context."));
+  });
 
   const {
     getModelDisabledReason,
@@ -3278,7 +3318,6 @@ export default function ChatView(props: ChatViewProps) {
   const shownThreadSyncPhase = activeEnvironmentUnavailable ? null : delayedThreadSyncPhase;
   const hasThreadNow =
     attentionNow !== null || workNow !== null || goalNow !== null || shownThreadSyncPhase !== null;
-  const queuedRunCount = serverProjection ? getUserQueuedThreadRuns(serverProjection).length : 0;
   // The queue control is mounted for every server thread but joins the footer only while it shows
   // something, by its own rule: an optimistic message stops counting once the server has it.
   const hasQueuedTurns =
@@ -3406,6 +3445,17 @@ export default function ChatView(props: ChatViewProps) {
       onSendAnnotation={sendPreviewAnnotationStable}
       onCloseSurface={closeRightPanelSurface}
       sideChatParentPanel={sideChatParentPanel}
+      agent={{
+        config:
+          serverConfig === null
+            ? null
+            : { environment: serverConfig.environment, providers: providerStatuses },
+        projectPath: activeProject?.workspaceRoot ?? null,
+        environmentLabel: activeEnvironment?.label ?? activeThread.environmentId,
+        compactDisabled: agentCompactDisabled,
+        compactTarget: pendingHandoffSelection,
+        onCompact: onAgentCompactContext,
+      }}
       terminal={{
         launchContext: activeTerminalLaunchContext ?? null,
         keybindings,
@@ -3893,7 +3943,7 @@ export default function ChatView(props: ChatViewProps) {
                                 activeThreadModelSelection={activeThread?.modelSelection}
                                 activeProjectId={activeProject?.id ?? null}
                                 projectName={activeProject?.title}
-                                compactThreadUnavailable={compactThreadUnavailable}
+                                compactThreadUnavailable={compactDisabled}
                                 compactDisabled={compactDisabled}
                                 resolvedTheme={resolvedTheme}
                                 settings={settings}
@@ -3990,6 +4040,9 @@ export default function ChatView(props: ChatViewProps) {
                                     : {})}
                                   envLocked={envLocked}
                                   onComposerFocusRequest={scheduleComposerFocusStable}
+                                  {...(agentPanelAvailable
+                                    ? { onOpenAgent: addAgentSurfaceStable }
+                                    : {})}
                                   {...(canCheckoutPullRequestIntoThread
                                     ? { onCheckoutPullRequestRequest: openPullRequestDialogStable }
                                     : {})}
@@ -4121,6 +4174,7 @@ export default function ChatView(props: ChatViewProps) {
                     ? { onCheckoutPullRequestRequest: openPullRequestDialogStable }
                     : {})}
                   onComposerFocusRequest={scheduleComposerFocusStable}
+                  {...(agentPanelAvailable ? { onOpenAgent: addAgentSurfaceStable } : {})}
                   {...(isServerThread && isGitRepo
                     ? { onOpenChanges: openChangesFromThreadPanelStable }
                     : {})}
@@ -4212,6 +4266,7 @@ export default function ChatView(props: ChatViewProps) {
           onDuplicateBrowser={duplicateBrowserSurfaceStable}
           onAddTerminal={addTerminalSurfaceStable}
           onAddDiff={addDiffSurfaceStable}
+          onAddAgent={agentPanelAvailable ? addAgentSurfaceStable : undefined}
           onAddFiles={addFilesSurfaceStable}
           onAddPullRequest={addPullRequestSurfaceStable}
           onAddPullRequests={addPullRequestsSurfaceStable}

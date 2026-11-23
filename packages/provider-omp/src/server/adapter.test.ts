@@ -782,8 +782,15 @@ describe("OmpAdapterV2", () => {
           switched.providerTurn.model === "openai/fallback",
       );
       for (const usage of [
-        { input: 100, output: 20, cacheRead: 1000, cacheWrite: 50, reasoning: 5 },
-        { input: 10, output: 30, cacheRead: 2000, cacheWrite: 0 },
+        {
+          input: 100,
+          output: 20,
+          cacheRead: 1000,
+          cacheWrite: 50,
+          reasoning: 5,
+          cost: { total: 0.125 },
+        },
+        { input: 10, output: 30, cacheRead: 2000, cacheWrite: 0, cost: { total: 0 } },
       ]) {
         yield* fake.emit({
           type: "message_end",
@@ -799,6 +806,11 @@ describe("OmpAdapterV2", () => {
       assert.isTrue(completed.type === "provider_turn.updated");
       if (completed.type === "provider_turn.updated") {
         assert.equal(completed.providerTurn.model, "openai/fallback");
+        assert.deepEqual(completed.providerTurn.cost, {
+          amount: 0.125,
+          currency: "USD",
+          source: "providerReported",
+        });
         assert.deepEqual(completed.providerTurn.turnTokenUsage, {
           usageScope: "main_agent",
           usageStatus: "complete",

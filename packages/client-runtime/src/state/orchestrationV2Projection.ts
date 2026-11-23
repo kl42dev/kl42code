@@ -411,6 +411,7 @@ export function applyOrchestrationV2ProjectionEvent(
     case "provider-turn.updated":
       return {
         ...base,
+        ...(event.usageTotals === undefined ? {} : { usageTotals: event.usageTotals }),
         providerTurns: upsertEntity(base.providerTurns, {
           ...event.payload,
           ...((event.payload.tokenUsage ??

@@ -52,6 +52,8 @@ import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts"
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { UsageLimitResetFallback } from "../usage/UsageLimitSources.ts";
+import { ProviderTurnPricing } from "../usage/ProviderTurnPricing.ts";
+import { parseRateTable, priceProviderTurn } from "../usage/usagePricing.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import type { ServerProvider } from "@t3tools/contracts";
@@ -361,6 +363,20 @@ it.effect("records accepted billed turn usage once without billing the context w
       }),
     runSettled: () => Effect.void,
   });
+  const rates = parseRateTable({
+    [modelSelection.model]: {
+      input_cost_per_token: 0.125,
+      cache_read_input_token_cost: 0.0625,
+      output_cost_per_token: 0.25,
+      input_cost_per_token_priority: 0.25,
+      output_cost_per_token_priority: 0.5,
+    },
+  });
+  const layerPricing = Layer.succeed(ProviderTurnPricing, ({ turn, selection, usageSpeed }) =>
+    Effect.succeed(
+      priceProviderTurn(rates, turn, { model: selection?.model, speed: usageSpeed ?? "standard" }),
+    ),
+  );
   return Effect.gen(function* () {
     const now = yield* DateTime.now;
     const eventSink = yield* EventSink.EventSinkV2;
@@ -386,6 +402,7 @@ it.effect("records accepted billed turn usage once without billing the context w
       status: "completed" as const,
       startedAt: now,
       completedAt: DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 120),
+      model: modelSelection.model,
       tokenUsage: {
         inputTokens: 4000,
         cachedInputTokens: 3000,
@@ -408,6 +425,7 @@ it.effect("records accepted billed turn usage once without billing the context w
       threadId: threadEvent.threadId,
       analyticsContext: {
         modelSelection,
+        segment: "native_child" as const,
         runtimeMode: "full-access" as const,
         interactionMode: "default" as const,
         origin: {
@@ -417,9 +435,31 @@ it.effect("records accepted billed turn usage once without billing the context w
           subagent: true,
         },
       },
-      event: { type: "provider_turn.updated" as const, driver: CODEX_DRIVER, providerTurn },
+      event: {
+        type: "provider_turn.updated" as const,
+        driver: CODEX_DRIVER,
+        providerTurn,
+        usageSpeed: "fast" as const,
+      },
     };
-    yield* ingestor.ingestNormalized(input);
+    const persisted = yield* ingestor.ingestNormalized(input);
+    const cost = { amount: 11.25, currency: "USD", source: "modelPriced" } as const;
+    assert.deepInclude(persisted[0]?.event, {
+      type: "provider-turn.updated",
+      usageTotals: {
+        inputTokens: 40,
+        cachedInputTokens: 30,
+        outputTokens: 10,
+        costs: [cost],
+        hasUnpricedTurns: false,
+      },
+    });
+    assert.deepInclude(persisted[0]?.event.payload, { cost });
+    const events = yield* EventStore.EventStoreV2;
+    const replay = yield* events
+      .read({ threadId: threadEvent.threadId, eventType: "provider-turn.updated" })
+      .pipe(Stream.runCollect);
+    assert.deepEqual(Array.from(replay), persisted);
     yield* ingestor.ingestNormalized(input);
     const ignored = yield* ingestor.ingestNormalized({
       ...input,
@@ -446,8 +486,78 @@ it.effect("records accepted billed turn usage once without billing the context w
       providerTurn,
       context: input.analyticsContext,
     });
-  }).pipe(Effect.provide(layerTest.pipe(Layer.provide(layerAnalytics))));
+  }).pipe(Effect.provide(layerTest.pipe(Layer.provide(Layer.merge(layerAnalytics, layerPricing)))));
 });
+
+it.effect("uses the same cleared usage totals in a correction and its snapshots", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const idAllocator = yield* IdAllocator.IdAllocatorV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const created = yield* threadCreatedEvent(now);
+    const { threadId } = created;
+    yield* sink.write({ events: [created] });
+    assert.notProperty(yield* projections.getThreadProjection(threadId), "usageTotals");
+
+    const measured = {
+      id: yield* idAllocator.allocate.event({ threadId }),
+      type: "provider-turn.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: ProviderTurnId.make("turn:clear-usage"),
+        providerThreadId: ProviderThreadId.make("provider-thread:clear-usage"),
+        nodeId: NodeId.make("node:clear-usage"),
+        runAttemptId: null,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "completed",
+        startedAt: now,
+        completedAt: now,
+        turnTokenUsage: {
+          usageScope: "main_agent",
+          usageStatus: "complete",
+          hasSubagents: false,
+          inputTokens: 6,
+          outputTokens: 3,
+        },
+      },
+    } as const satisfies OrchestrationV2DomainEvent;
+    yield* sink.write({ events: [measured] });
+    const original = yield* projections.getThreadProjection(threadId);
+    const [cleared] = yield* sink.write({
+      events: [
+        {
+          ...measured,
+          id: yield* idAllocator.allocate.event({ threadId }),
+          payload: {
+            ...measured.payload,
+            turnTokenUsage: {
+              usageScope: "main_agent",
+              usageStatus: "unavailable",
+              hasSubagents: false,
+            },
+          },
+        },
+      ],
+    });
+    const correction = cleared?.event;
+    assert.isTrue(correction?.type === "provider-turn.updated");
+    if (correction?.type !== "provider-turn.updated") return;
+    assert.deepEqual(correction.usageTotals, { hasUnpricedTurns: true });
+    assert.deepEqual(
+      ProjectionStore.applyToProjection(original, correction).usageTotals,
+      correction.usageTotals,
+    );
+    assert.deepEqual(
+      (yield* projections.getThreadProjection(threadId)).usageTotals,
+      correction.usageTotals,
+    );
+    const window = yield* projections.getThreadSnapshotWindow(threadId, { rowLimit: 0 });
+    assert.deepEqual(window.projection.usageTotals, correction.usageTotals);
+  }).pipe(Effect.provide(layerTest)),
+);
 
 it.effect(
   "reports invalid provider questions as typed errors and still ingests valid questions",
@@ -763,6 +873,17 @@ layer("ProviderEventIngestorV2", (it) => {
               status: input.status,
               startedAt: now,
               completedAt,
+              ...(input.status === "completed"
+                ? {
+                    turnTokenUsage: {
+                      usageScope: "main_agent",
+                      usageStatus: "complete",
+                      hasSubagents: false,
+                      inputTokens: input.ordinal * 100,
+                      outputTokens: input.ordinal * 10,
+                    },
+                  }
+                : {}),
             },
           },
           {
@@ -887,6 +1008,11 @@ layer("ProviderEventIngestorV2", (it) => {
       });
 
       const projection = yield* projectionStore.getThreadProjection(threadId);
+      assert.deepEqual(projection.usageTotals, {
+        inputTokens: 600,
+        outputTokens: 60,
+        hasUnpricedTurns: true,
+      });
       const runIds = [otherProviderRun, keptRun, abandonedRun, unlocatedRun, rewindingRun];
       assert.deepEqual(
         runIds.map((runId) => projection.runs.find((run) => run.id === runId)?.status),

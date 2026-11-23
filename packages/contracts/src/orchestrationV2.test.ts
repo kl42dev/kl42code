@@ -92,6 +92,65 @@ describe("orchestration V2 contracts", () => {
     ).toThrow();
   });
 
+  it("decodes legacy turns and preserves optional usage and cost on terminal stream records", () => {
+    const decodeItems = Schema.decodeUnknownSync(
+      Schema.toCodecJson(Schema.Array(OrchestrationV2RpcSchemas.subscribeThread.output)),
+    );
+    const record = {
+      kind: "event",
+      sequence: 1,
+      event: {
+        id: "event-1",
+        type: "provider-turn.updated",
+        threadId: "thread-1",
+        occurredAt: DateTime.formatIso(now),
+        payload: {
+          id: "turn-1",
+          providerThreadId: "provider-thread-1",
+          nodeId: "node-1",
+          runAttemptId: null,
+          nativeTurnRef: null,
+          ordinal: 1,
+          status: "completed",
+          startedAt: null,
+          completedAt: DateTime.formatIso(now),
+        },
+      },
+    };
+    const cost = { amount: 0, currency: "EUR", source: "providerReported" };
+    const usageTotals = {
+      outputTokens: 50,
+      costs: [{ amount: 0, currency: "EUR", source: "providerReported" }],
+      hasUnpricedTurns: true,
+    };
+    const [legacy, current] = decodeItems([
+      record,
+      {
+        ...record,
+        sequence: 2,
+        event: {
+          ...record.event,
+          usageTotals,
+          payload: {
+            ...record.event.payload,
+            turnTokenUsage: {
+              usageStatus: "partial",
+              usageScope: "main_agent",
+              hasSubagents: false,
+              outputTokens: 50,
+            },
+            cost,
+          },
+        },
+      },
+    ]);
+    expect(legacy).toMatchObject({ kind: "event", event: { payload: { status: "completed" } } });
+    expect(legacy).not.toHaveProperty("event.payload.cost");
+    expect(legacy).not.toHaveProperty("event.usageTotals");
+    expect(current).toMatchObject({ event: { usageTotals, payload: { cost } } });
+    expect(current).not.toHaveProperty("event.payload.turnTokenUsage.cachedInputTokens");
+  });
+
   it("skips turn item types from a newer server in snapshots and turn-item events", () => {
     const decodeWireItems = Schema.decodeUnknownSync(
       Schema.toCodecJson(Schema.Array(OrchestrationV2RpcSchemas.subscribeThread.output)),

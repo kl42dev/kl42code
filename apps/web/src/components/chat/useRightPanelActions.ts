@@ -113,6 +113,12 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     }
   };
   const onToggleDiffStable = useStableCallback(onToggleDiff);
+  const agentPanelAvailable = isServerThread && !embedded && activeThreadRef !== null;
+  const addAgentSurface = () => {
+    if (!agentPanelAvailable || !activeThreadRef) return;
+    useRightPanelStore.getState().open(activeThreadRef, "agent");
+  };
+  const addAgentSurfaceStable = useStableCallback(addAgentSurface);
   const createBrowserSurface = (profileId?: string, duplicateFrom?: PreviewSessionSnapshot) => {
     if (!activeThreadRef || !canOperatePreview) return;
     void addBrowserSurface({
@@ -333,6 +339,10 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
 
   const shortcuts = {
     "rightPanel.toggle": () => toggleRightPanel(),
+    "rightPanel.openAgent": ({ event }) => {
+      if (!agentPanelAvailable) return false;
+      if (!event.repeat) addAgentSurface();
+    },
     "rightPanel.toggleMaximized": ({ event }) => {
       if (!event.repeat) toggleRightPanelMaximized();
     },
@@ -347,6 +357,8 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   return {
     shortcuts,
     activateRightPanelSurfaceStable,
+    agentPanelAvailable,
+    addAgentSurfaceStable,
     addDeviceSurfaceStable,
     addDiffSurfaceStable,
     addFilesSurfaceStable,

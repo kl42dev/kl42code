@@ -1,6 +1,10 @@
 import { startCounting, stopCounting } from "../../test/renderCounter";
 import { createMemoryHistory } from "@tanstack/react-router";
-import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import {
+  scopedThreadKey,
+  scopeProjectRef,
+  scopeThreadRef,
+} from "@t3tools/client-runtime/environment";
 import {
   EnvironmentId,
   IssueTrackerKind,
@@ -20,14 +24,17 @@ import {
 } from "@t3tools/shared/keybindings";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
 import { expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
+import { armFreshSession, disarmFreshSession } from "~/components/chat/freshSessionArms";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
 import { openCommandPalette } from "~/commandPaletteBus";
+import { dispatchCommandPalette } from "~/commandPaletteStore";
 import { publishComposerDeliveryControl } from "~/components/chat/composerDeliveryControl";
 import {
   addPreparingComposerImages,
@@ -48,6 +55,7 @@ import { primaryServerKeybindingsAtom, serverEnvironment } from "~/state/server"
 import { environmentThreadDetails } from "~/state/threads";
 import {
   ENVIRONMENT_ID,
+  CODEX_PROVIDER,
   PROJECT_ID,
   answerAssetUrls,
   answerRpc,
@@ -56,7 +64,9 @@ import {
   emitThreadEvent,
   hasPendingAssetUrl,
   installFakeEnvironment,
+  projectionOf,
   rejectPendingCommand,
+  runningRun,
   threadWithHistory,
   threadWithQuestion,
   withRunningProviderTurn,
@@ -1005,6 +1015,194 @@ it("a mounted thread view lets go of the thread structures it has replaced", asy
   // The thread keeps its latest structure, and the timeline may remember the one before it.
   const kept = shown.slice(0, -2).flatMap((structure, round) => (structure.deref() ? [round] : []));
   expect(kept).toEqual([]);
+});
+
+it("opens the Agent surface from the panel menu, command palette, and a configured shortcut", async () => {
+  await page.viewport(1280, 800);
+  const thread = threadWithHistory("agent-panel", 1);
+  using _environment = installFakeEnvironment([thread], {
+    keybindings: mergeWithDefaultKeybindings(
+      compileResolvedKeybindingsConfig([{ key: "ctrl+shift+g", command: "rightPanel.openAgent" }]),
+    ),
+  });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+
+  await act(() =>
+    appAtomRegistry.refresh(
+      serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+    ),
+  );
+  await vi.waitFor(() =>
+    expect(appAtomRegistry.get(primaryServerKeybindingsAtom)).toContainEqual(
+      expect.objectContaining({
+        command: "rightPanel.openAgent",
+        shortcut: expect.objectContaining({ ctrlKey: true, shiftKey: true, key: "g" }),
+      }),
+    ),
+  );
+
+  await page.getByRole("button", { name: "Toggle right panel", exact: true }).click();
+  await page.getByRole("button", { name: "Add panel surface" }).click();
+  await page.getByRole("menuitem", { name: "Agent", exact: true }).click();
+
+  const panel = page.getByRole("heading", { name: "Session", exact: true });
+  await expect.element(panel).toBeVisible();
+  await expect.element(page.getByRole("heading", { name: "Context", exact: true })).toBeVisible();
+  await expect.element(page.getByRole("heading", { name: "Stats", exact: true })).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Compact now" })).not.toBeInTheDocument();
+
+  const close = page.getByRole("button", { name: "Close Agent", exact: true });
+  await close.click();
+  await expect.element(panel).not.toBeInTheDocument();
+
+  await act(() => dispatchCommandPalette({ _tag: "SetOpen", open: true }));
+  await page.getByPlaceholder("Search commands, projects, and threads...").fill("Open agent panel");
+  await page.getByText("Open agent panel", { exact: true }).click();
+  await expect.element(panel).toBeVisible();
+  await close.click();
+
+  await page.getByTestId("composer-editor").click();
+  await userEvent.keyboard("{Control>}{Shift>}g{/Shift}{/Control}");
+  await expect.element(panel).toBeVisible();
+});
+
+it("uses the compaction capability when the command catalog is empty", async () => {
+  await page.viewport(1280, 800);
+  const thread = threadWithHistory("agent-compaction", 1);
+  const ref = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  const key = scopedThreadKey(ref);
+  using _environment = installFakeEnvironment([thread], {
+    providers: [
+      {
+        ...CODEX_PROVIDER,
+        capabilities: { context: { manualCompaction: true } },
+        slashCommands: [],
+      },
+    ],
+    acceptCommands: true,
+  });
+  using _freshSession = { [Symbol.dispose]: () => disarmFreshSession(key) };
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  await act(() =>
+    appAtomRegistry.refresh(
+      serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+    ),
+  );
+  await vi.waitFor(() =>
+    expect(
+      appAtomRegistry
+        .get(serverEnvironment.configValueAtom(ENVIRONMENT_ID))
+        ?.providers.find(({ instanceId }) => instanceId === CODEX_PROVIDER.instanceId)?.capabilities
+        ?.context?.manualCompaction,
+    ).toBe(true),
+  );
+  await act(() => useRightPanelStore.getState().open(ref, "agent"));
+  const compact = page.getByRole("button", { name: "Compact now" });
+  await expect.element(compact).toBeEnabled();
+
+  await act(() => armFreshSession(key));
+  await expect.element(compact).toBeDisabled();
+  await act(() => disarmFreshSession(key));
+  await expect.element(compact).toBeEnabled();
+
+  const queued = {
+    ...runningRun(thread.id, "agent-compaction-queued", 2, "queued-message"),
+    status: "queued" as const,
+    queueHeld: false,
+  };
+  await act(() => emitThreadEvent(thread.id, { type: "run.created", payload: queued }));
+  await expect.element(compact).toBeDisabled();
+  await act(() =>
+    emitThreadEvent(thread.id, {
+      type: "run.updated",
+      payload: { ...queued, status: "cancelled" },
+    }),
+  );
+  await expect.element(compact).toBeEnabled();
+
+  const editor = page.getByTestId("composer-editor");
+  await editor.click();
+  await userEvent.keyboard("Draft to keep");
+  await compact.click();
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({ threadId: thread.id, type: "message.dispatch", text: "/compact" }),
+    ),
+  );
+  expect(editor.element().textContent).toContain("Draft to keep");
+});
+
+it("opens and closes the read-only Agent view on a linked thread", async () => {
+  await page.viewport(1280, 800);
+  const parent = threadWithHistory("agent-proxy-parent", 1);
+  const linked = threadWithHistory("agent-proxy", 1);
+  using _environment = installFakeEnvironment([parent]);
+  using _proxy = answerRpc(WS_METHODS.peerLinksSubscribeThread, () =>
+    Stream.concat(
+      Stream.make(
+        {
+          kind: "snapshot" as const,
+          snapshotSequence: 1,
+          projection: { ...projectionOf(linked), usageTotals: { inputTokens: 123 } },
+        },
+        { kind: "synchronized" as const },
+      ),
+      Stream.never,
+    ),
+  );
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${parent.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  await expect.element(page.getByText(`Answer 0 for ${parent.id}.`)).toBeVisible();
+  await act(() =>
+    useRightPanelStore.getState().openLinkedThread(scopeThreadRef(ENVIRONMENT_ID, parent.id), {
+      viaEnvironmentId: ENVIRONMENT_ID,
+      environmentId: EnvironmentId.make("agent-peer"),
+      threadId: linked.id,
+      label: "Linked Studio",
+      title: null,
+    }),
+  );
+  const answer = page.getByText(`Answer 0 for ${linked.id}.`);
+  await expect.element(answer).toBeVisible();
+  await page.getByRole("button", { name: "Open agent panel" }).click();
+  await expect.element(page.getByRole("cell", { name: "123", exact: true })).toBeVisible();
+  await expect.element(page.getByText(/provider account and usage limits/)).toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Compact now" })).not.toBeInTheDocument();
+  await page.getByRole("button", { name: "Close agent panel" }).click();
+  await expect.element(answer).toBeVisible();
 });
 
 it("a shortcut conditioned on rightPanelOpen sees the thread's open right panel", async () => {
