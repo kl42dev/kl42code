@@ -43,7 +43,7 @@ export function ProjectRegistry(props: ProjectRegistryProps) {
   const spaceText = useRegistrySpaceText()(state.spaceDescriptor);
   return (
     <div className="min-w-0 space-y-3 border-t border-border pt-3">
-      <p className="text-sm font-medium">{spaceText.projectSectionHeading}</p>
+      <p className="min-w-0 wrap-anywhere text-sm font-medium">{spaceText.projectSectionHeading}</p>
       <p className="break-words text-xs text-muted-foreground">
         {gt(
           "A registry project records the desired exact selection and where it is placed. Nothing is applied, synced or activated automatically.",
@@ -215,8 +215,9 @@ function ProjectRegistryForm(
           {state.projects.items.map((project) => (
             <Button
               key={project.projectId}
-              size="sm"
+              size="sm-multiline"
               variant="outline"
+              className="max-w-full shrink text-left"
               disabled={manageDisabled}
               title={manageReason}
               onClick={() =>
@@ -227,10 +228,12 @@ function ProjectRegistryForm(
                 })
               }
             >
-              {spaceText.linkCheckoutButton(project.name)}
+              <span className="min-w-0 wrap-anywhere">
+                {spaceText.linkCheckoutButton(project.name)}
+              </span>
             </Button>
           ))}
-          <p className="text-xs font-medium">{spaceText.registerHeading}</p>
+          <p className="min-w-0 wrap-anywhere text-xs font-medium">{spaceText.registerHeading}</p>
           <Input
             aria-label={gt("Project name")}
             placeholder={gt("Project name")}
@@ -241,8 +244,9 @@ function ProjectRegistryForm(
           <GitFields git={git} onChange={setGit} disabled={manageDisabled} />
           <div className="flex flex-wrap gap-2">
             <Button
-              size="sm"
+              size="sm-multiline"
               variant="outline"
+              className="max-w-full shrink text-left"
               disabled={manageDisabled || !name.trim()}
               title={manageReason}
               onClick={() =>
@@ -254,7 +258,7 @@ function ProjectRegistryForm(
                 })
               }
             >
-              {spaceText.registerButton}
+              <span className="min-w-0 wrap-anywhere">{spaceText.registerButton}</span>
             </Button>
             {state.canManage && state.registrationId ? (
               <Button

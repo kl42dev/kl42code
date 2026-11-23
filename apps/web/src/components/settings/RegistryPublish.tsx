@@ -41,7 +41,7 @@ export function RegistryPublish(props: {
     state.availability.status === "ready" ? state.availability.capabilities.limits : null;
   return (
     <div className="min-w-0 space-y-3 border-t border-border pt-3">
-      <p className="text-sm font-medium">{spaceText.publishHeading}</p>
+      <p className="min-w-0 wrap-anywhere text-sm font-medium">{spaceText.publishHeading}</p>
       <ConnectRegistryStatus
         state={state}
         capabilitiesOnly
@@ -99,16 +99,19 @@ export function RegistryPublish(props: {
               )}
             </p>
           ) : (
-            <p className="text-xs text-muted-foreground">{spaceText.publishReviewNotice}</p>
+            <p className="min-w-0 wrap-anywhere text-xs text-muted-foreground">
+              {spaceText.publishReviewNotice}
+            </p>
           )}
           <div className="flex flex-wrap gap-2">
             <Button
-              size="sm"
+              size="sm-multiline"
               variant="outline"
+              className="max-w-full shrink text-left"
               disabled={review.tooLarge || !ready || !allowed || !props.connected || state.busy}
               onClick={() => void workflow.confirmPublish(scopeVersion, review)}
             >
-              {spaceText.publishHeading}
+              <span className="min-w-0 wrap-anywhere">{spaceText.publishHeading}</span>
             </Button>
             <Button
               size="sm"
@@ -122,7 +125,7 @@ export function RegistryPublish(props: {
         </div>
       ) : null}
       {state.published ? (
-        <p className="break-all text-xs text-muted-foreground">
+        <p className="min-w-0 wrap-anywhere text-xs text-muted-foreground">
           {state.published.created ? spaceText.publishedCreated : spaceText.publishedExisting} ·{" "}
           {publisherText(state.published.summary.publisher)} · {state.published.summary.revisionId}
         </p>

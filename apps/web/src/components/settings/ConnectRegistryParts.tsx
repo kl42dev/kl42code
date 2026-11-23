@@ -127,7 +127,7 @@ function TeamIdentity(props: { readonly name: string; readonly disambiguator: st
   const gt = useGT();
   return (
     <>
-      <bdi>{props.name}</bdi>
+      <bdi className="wrap-anywhere">{props.name}</bdi>
       {props.disambiguator ? (
         <>
           {" · "}
@@ -353,14 +353,22 @@ export function RegistrySpacePicker(props: {
       <div className="min-w-0 space-y-2">
         <ToggleGroup
           aria-label={gt("Library space")}
+          className="max-w-full flex-wrap"
           disabled={spaceLocked}
           value={[props.space]}
           onValueChange={([space]) => {
             if (space === "private" || space === teamValue) props.onSelect(space);
           }}
         >
-          <Toggle value="private">{gt("Private Library")}</Toggle>
-          <Toggle value={teamValue}>{teamOptionLabel}</Toggle>
+          <Toggle value="private" className="h-auto max-w-full shrink whitespace-normal text-left">
+            <span className="py-1">{gt("Private Library")}</span>
+          </Toggle>
+          <Toggle
+            value={teamValue}
+            className="h-auto max-w-full shrink whitespace-normal text-left"
+          >
+            <span className="min-w-0 py-1 wrap-anywhere">{teamOptionLabel}</span>
+          </Toggle>
         </ToggleGroup>
         {teamsRetryNotice}
       </div>
@@ -394,13 +402,21 @@ export function RegistrySpacePicker(props: {
             if (value) props.onSelect(value);
           }}
         >
-          <SelectTrigger aria-label={gt("Library space")}>
-            <SelectValue>{selectedDisplay}</SelectValue>
+          <SelectTrigger aria-label={gt("Library space")} className="h-auto">
+            <SelectValue className="min-w-0 whitespace-normal wrap-anywhere">
+              <span className="block py-1.5">{selectedDisplay}</span>
+            </SelectValue>
           </SelectTrigger>
-          <SelectPopup>
-            <SelectItem value="private">{privateOptionLabel}</SelectItem>
+          <SelectPopup alignItemWithTrigger={false} className="w-(--anchor-width)">
+            <SelectItem value="private" className="min-w-0 whitespace-normal wrap-anywhere">
+              {privateOptionLabel}
+            </SelectItem>
             {props.teamChoices.map((choice) => (
-              <SelectItem key={choice.team.id} value={choice.scope}>
+              <SelectItem
+                key={choice.team.id}
+                value={choice.scope}
+                className="min-w-0 whitespace-normal wrap-anywhere"
+              >
                 {formatTeamOption(choice)}
               </SelectItem>
             ))}
@@ -420,7 +436,7 @@ export function RegistryManagementNotice(props: {
   const gt = useGT();
   if (props.spaceDescriptor.kind === "private" || props.canManage || !props.ready) return null;
   return (
-    <p className="text-xs text-muted-foreground">
+    <p className="min-w-0 wrap-anywhere text-xs text-muted-foreground">
       {props.spaceDescriptor.kind === "team" ? (
         <T>
           You are a member of team{" "}
@@ -566,7 +582,9 @@ export function RegistryRemovalConfirm(props: {
           );
   return (
     <div className="min-w-0 space-y-2 rounded-lg border border-destructive/32 p-3">
-      <p className="text-xs text-muted-foreground">{spaceLabel(props.spaceDescriptor)}</p>
+      <p className="min-w-0 wrap-anywhere text-xs text-muted-foreground">
+        {spaceLabel(props.spaceDescriptor)}
+      </p>
       <p className="break-all text-sm">{description}</p>
       <div className="flex flex-wrap gap-2">
         <Button

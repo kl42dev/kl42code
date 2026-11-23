@@ -88,7 +88,9 @@ export function ConnectRegistrySettings() {
         ) : null}
         {pull ? (
           <div className="min-w-0 space-y-3 border-t border-border pt-3">
-            <p className="text-sm font-medium">{spaceText.reviewPullHeading}</p>
+            <p className="min-w-0 wrap-anywhere text-sm font-medium">
+              {spaceText.reviewPullHeading}
+            </p>
             <p className="break-all text-xs text-muted-foreground">
               {pull.packageId} · {pull.summary.version ?? ""} · {pull.revisionId}
             </p>

@@ -294,6 +294,7 @@ export function RegistrySpacePicker(props: {
           accessibilityState={{ disabled: spaceLocked }}
         >
           <SegmentedControl
+            variant="card"
             options={[
               { value: "private", label: gt("Private Library") },
               { value: teamValue, label: teamOptionLabel },
@@ -349,11 +350,9 @@ export function RegistrySpacePicker(props: {
             accessibilityLabel={triggerAccessibilityLabel}
             accessibilityState={{ disabled: spaceLocked }}
             disabled={spaceLocked}
-            className="min-h-11 flex-row items-center justify-between gap-3 rounded-xl bg-card px-3 active:opacity-70"
+            className="min-h-11 flex-row items-center justify-between gap-3 rounded-xl bg-card px-3 py-2 active:opacity-70"
           >
-            <Text className="shrink text-sm text-foreground" numberOfLines={1}>
-              {selectedDisplay}
-            </Text>
+            <Text className="min-w-0 shrink text-sm text-foreground">{selectedDisplay}</Text>
             <SymbolView name="chevron.down" size={14} tintColorClassName="accent-chevron" />
           </Pressable>
         </Menu>
