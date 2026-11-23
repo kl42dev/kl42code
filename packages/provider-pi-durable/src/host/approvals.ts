@@ -78,8 +78,10 @@ export function makeOfflineApprovals(threadFor: (id: number) => string | undefin
       if (call.name !== fixtureTool) return;
       let approval = await intentFor(api, context);
       if (approval === undefined) {
-        const authority = sessions.get(api.conversationId)?.capabilities;
+        const session = sessions.get(api.conversationId);
+        const authority = session?.capabilities;
         if (
+          session?.signal.aborted !== false ||
           authority == null ||
           !permits(authority) ||
           threadFor(api.conversationId) !== authority.threadId

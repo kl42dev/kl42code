@@ -239,6 +239,99 @@ live("drops a conversation's replay buffer when its last subscriber leaves", () 
   }),
 );
 
+const approvalPolicy = {
+  runtimeMode: "full-access",
+  interactionMode: "default",
+  fullAccessOptIn: true,
+} as const;
+const approvalCapabilities = {
+  threadId: "approval-fixture",
+  authorityId: "65ec3842-90ca-4eea-9731-dff4d64a1b83",
+  permissionRevision: "5823824b-e587-40ee-8988-18312b15758e",
+  mcp: true,
+  approvals: true,
+  tools: ["needs_approval"],
+};
+const approvalExecution = (cwd: string) => ({
+  cwd,
+  environment: { T3CODE_THREAD_ID: approvalCapabilities.threadId },
+  policy: approvalPolicy,
+});
+
+live("blocks a new approval if the controller detaches before the tool call", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const entered = Promise.withResolvers<void>();
+    const proceed = Promise.withResolvers<void>();
+    const runtime = await offlineRuntime([
+      async (_transcript, { reply, call }) => {
+        entered.resolve();
+        await proceed.promise;
+        return reply(call("needs_approval", {}));
+      },
+      "The offline turn is settled.",
+    ]);
+    const host = await serveHost(home.input, {
+      native: {
+        ...runtime,
+        execution: await makeCodingExecution(undefined, { offlineApprovalBridge: true }),
+      },
+    });
+    const execution = approvalExecution(home.input.paths.baseDir);
+    try {
+      const paths = resolveHostPaths(home.input.paths, home.input.instanceId);
+      await using first = await attach(paths, host.record);
+      const created = await first.request("create", { storageId: fixtureStorageId, execution });
+      if (created.method !== "create") throw new Error("Expected a binding");
+      const { binding } = created;
+      await first.request("configure", { binding, model: runtime.model });
+      await first.request("set-thread-capabilities", {
+        binding,
+        capabilities: approvalCapabilities,
+      });
+      await first.request("submit", { binding, input: fixtureInput, policy: approvalPolicy });
+      await entered.promise;
+      await first.detach();
+
+      await using observer = await attach(paths, host.record);
+      await observer.request("open", { binding, execution });
+      const outcome = Promise.withResolvers<"parked" | "settled">();
+      observer.onFeed((frame) => {
+        if (frame.kind !== "feed") return;
+        if (
+          frame.body.type === "tasks" &&
+          frame.body.graph.tasks.some(
+            ({ kind, status }) => kind === "pi.tool" && status === "sleeping",
+          )
+        )
+          outcome.resolve("parked");
+        if (
+          frame.body.type === "commit" &&
+          frame.body.receipts.some(({ status }) => status === "done" || status === "unanswered")
+        )
+          outcome.resolve("settled");
+      });
+      await observer.request("subscribe", { binding, subscriptionId: "after-detach" });
+      proceed.resolve();
+      expect(await outcome.promise).toBe("settled");
+      expect(await observer.request("pending-approvals", { binding })).toMatchObject({
+        approvals: [],
+      });
+      const history = await observer.request("history", { binding, query: {} });
+      if (history.method !== "history") throw new Error("Expected committed history");
+      const result = history.page.rows.find(({ entry }) => entry.kind === "tool-result")?.entry;
+      expect(result).toMatchObject({
+        toolResult: { name: "needs_approval", isError: true },
+        blocks: [{ type: "text", text: expect.stringContaining("approval-authority-unavailable") }],
+      });
+    } finally {
+      proceed.resolve();
+      host.stop();
+      await host.finished;
+    }
+  }),
+);
+
 live(
   "reissues a parked approval to a new controller and settles only under the matching thread authority",
   () =>
@@ -253,24 +346,9 @@ live(
         execution: await makeCodingExecution(undefined, { offlineApprovalBridge: true }),
       };
       const host = await serveHost(home.input, { native });
-      const policy = {
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        fullAccessOptIn: true,
-      } as const;
-      const capabilities = {
-        threadId: "approval-fixture",
-        authorityId: "65ec3842-90ca-4eea-9731-dff4d64a1b83",
-        permissionRevision: "5823824b-e587-40ee-8988-18312b15758e",
-        mcp: true,
-        approvals: true,
-        tools: ["needs_approval"],
-      };
-      const execution = {
-        cwd: home.input.paths.baseDir,
-        environment: { T3CODE_THREAD_ID: capabilities.threadId },
-        policy,
-      };
+      const policy = approvalPolicy;
+      const capabilities = approvalCapabilities;
+      const execution = approvalExecution(home.input.paths.baseDir);
       try {
         const paths = resolveHostPaths(home.input.paths, home.input.instanceId);
         await using first = await attach(paths, host.record);
