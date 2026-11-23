@@ -5,7 +5,7 @@ import { expect, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@t3tools/contracts";
 import { vi } from "vite-plus/test";
 
-import { hostSupported, readPrivateFile, resolveHostPaths } from "./paths.ts";
+import { hostSupported, readPrivateFile, resolveHostPaths, writePrivateFile } from "./paths.ts";
 
 vi.mock("node:fs", { spy: true });
 
@@ -57,14 +57,25 @@ it.skipIf(!hostSupported).each([
   },
 );
 
-it.skipIf(!hostSupported)("treats a private record unlinked after open as absent", () => {
+it.skipIf(!hostSupported).each([
+  { change: "an unlink", replacements: [null], expected: undefined },
+  { change: "an atomic replacement", replacements: ["new record"], expected: "new record" },
+  {
+    change: "two atomic replacements",
+    replacements: ["middle record", "new record"],
+    expected: undefined,
+  },
+])("reads a private record after $change during open", async ({ replacements, expected }) => {
   using temp = NodeFS.mkdtempDisposableSync(NodePath.join(NodeFS.realpathSync("/tmp"), "pd-"));
   const file = NodePath.join(temp.path, "host.json");
   NodeFS.writeFileSync(file, "old record", { mode: 0o600 });
-  const fstat = NodeFS.fstatSync;
-  using _replaced = vi.spyOn(NodeFS, "fstatSync").mockImplementationOnce((fd) => {
-    NodeFS.unlinkSync(file);
-    return fstat(fd);
+  const pending = [...replacements];
+  const { fstatSync } = await vi.importActual<typeof NodeFS>("node:fs");
+  using _changed = vi.spyOn(NodeFS, "fstatSync").mockImplementation((fd) => {
+    const replacement = pending.shift();
+    if (replacement === null) NodeFS.unlinkSync(file);
+    else if (replacement !== undefined) writePrivateFile(file, replacement);
+    return fstatSync(fd);
   });
-  expect(readPrivateFile(file, 128)).toBeUndefined();
+  expect(readPrivateFile(file, 128)?.toString("utf8")).toBe(expected);
 });

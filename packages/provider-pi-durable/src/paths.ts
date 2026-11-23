@@ -216,27 +216,30 @@ export function ensureLeaseFile(path: string) {
 
 export function readPrivateFile(path: string, limit: number): Buffer | undefined {
   const { O_RDONLY, O_NONBLOCK, O_NOFOLLOW } = NodeFS.constants;
-  let fd;
-  try {
-    fd = NodeFS.openSync(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
-  } catch (cause) {
-    if (hasErrno(cause, "ENOENT")) return undefined;
-    if (hasErrno(cause, "ELOOP")) throw new HostError({ code: "unsafe-path" });
-    throw cause;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let fd;
+    try {
+      fd = NodeFS.openSync(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+    } catch (cause) {
+      if (hasErrno(cause, "ENOENT")) return undefined;
+      if (hasErrno(cause, "ELOOP")) throw new HostError({ code: "unsafe-path" });
+      throw cause;
+    }
+    try {
+      const stat = NodeFS.fstatSync(fd);
+      // Atomic replacement can unlink the opened inode while the new record is already visible.
+      if (stat.nlink === 0) continue;
+      assertPrivateFile(stat);
+      if (stat.size > limit) throw new HostError({ code: "frame-limit" });
+      const bytes = Buffer.allocUnsafe(limit + 1);
+      const size = NodeFS.readSync(fd, bytes);
+      if (size !== stat.size) throw new HostError({ code: "invalid-frame" });
+      return bytes.subarray(0, size);
+    } finally {
+      NodeFS.closeSync(fd);
+    }
   }
-  try {
-    const stat = NodeFS.fstatSync(fd);
-    // Atomic replacement can unlink the opened inode before this read.
-    if (stat.nlink === 0) return undefined;
-    assertPrivateFile(stat);
-    if (stat.size > limit) throw new HostError({ code: "frame-limit" });
-    const bytes = Buffer.allocUnsafe(limit + 1);
-    const size = NodeFS.readSync(fd, bytes);
-    if (size !== stat.size) throw new HostError({ code: "invalid-frame" });
-    return bytes.subarray(0, size);
-  } finally {
-    NodeFS.closeSync(fd);
-  }
+  return undefined;
 }
 
 export function writePrivateFile(path: string, data: string | Uint8Array): void {
