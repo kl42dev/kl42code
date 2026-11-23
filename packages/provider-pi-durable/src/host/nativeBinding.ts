@@ -32,6 +32,7 @@ const StoredAdmission = Schema.Struct({
 });
 type StoredAdmission = typeof StoredAdmission.Type;
 const isStoredAdmission = Schema.is(StoredAdmission);
+export const decodeStoredAdmission = Schema.decodeUnknownOption(StoredAdmission);
 
 type BoundInput = { submissionId: SubmissionId; admission: StoredAdmission };
 

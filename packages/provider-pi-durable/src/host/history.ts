@@ -16,8 +16,9 @@ import type {
   PiDurableUsage,
   PiDurableUsageCounters,
 } from "@t3tools/contracts/piDurableHost";
+import * as Option from "effect/Option";
 
-import { NativeUserEntry, publicReceipt } from "./nativeBinding.ts";
+import { decodeStoredAdmission, NativeUserEntry, publicReceipt } from "./nativeBinding.ts";
 import type { NativeSession } from "./sessions.ts";
 
 const ENTRY_BYTES = 8 * 1024;
@@ -54,8 +55,9 @@ export function historyEntry(
   entry: EntryRecord,
   search = false,
 ): PiDurableHistoryEntry | undefined {
+  const nativeInput = NativeUserEntry.is(entry);
   const kind =
-    NativeUserEntry.is(entry) || UserEntry.is(entry)
+    nativeInput || UserEntry.is(entry)
       ? "user"
       : AssistantEntry.is(entry)
         ? "assistant"
@@ -69,6 +71,9 @@ export function historyEntry(
   if (kind === undefined) return undefined;
 
   const message = entry.model?.[0];
+  const identity = nativeInput
+    ? Option.getOrUndefined(decodeStoredAdmission(entry.data))?.identity
+    : undefined;
   const blocks: Block[] = [];
   const row = {
     id: entry.id,
@@ -76,7 +81,7 @@ export function historyEntry(
     kind,
     ...(entry.head === undefined ? {} : { head: entry.head }),
     ...(entry.byTaskId === undefined ? {} : { taskId: entry.byTaskId }),
-    ...(NativeUserEntry.is(entry) ? { identity: entry.data.identity } : {}),
+    ...(identity === undefined ? {} : { identity }),
     ...(message?.role === "assistant"
       ? {
           stopReason: message.stopReason,

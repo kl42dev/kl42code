@@ -1,6 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import type { SubmissionId } from "@earendil-works/pi-durable";
+import type { ConversationId, EntryId, SubmissionId } from "@earendil-works/pi-durable";
 
 import { hostSupported } from "../paths.ts";
 import { V1_OFFER } from "../protocol/management.ts";
@@ -10,11 +10,42 @@ import {
   nativeHome,
   offlineRuntime,
 } from "../testkit/nativeFixture.ts";
-import { inspectSession, pageHistory, readUsage } from "./history.ts";
+import { historyEntry, inspectSession, pageHistory, readUsage } from "./history.ts";
 import { acquireHostOwnership } from "./ownership.ts";
 import { makeNativeSessions } from "./sessions.ts";
 
 const live = it.live.skipIf(!hostSupported);
+
+const admission = {
+  version: 1,
+  mode: "start",
+  identity: { ...fixtureInput.identity, fixtureMetadata: "internal" },
+  fingerprint: "a".repeat(64),
+  afterEntry: 0,
+};
+
+it.each([
+  { variant: "missing", data: undefined, valid: false },
+  { variant: "null", data: null, valid: false },
+  { variant: "future version", data: { ...admission, version: 2 }, valid: false },
+  { variant: "current version", data: admission, valid: true },
+])("projects a user entry with $variant admission data", ({ data, valid }) => {
+  expect(
+    historyEntry({
+      id: 1 as EntryId,
+      conversationId: 1 as ConversationId,
+      kind: "t3.input",
+      model: [{ role: "user", content: "Stored fixture text.", timestamp: 0 }],
+      ...(data === undefined ? {} : { data }),
+    }),
+  ).toEqual({
+    id: 1,
+    conversationId: 1,
+    kind: "user",
+    blocks: [{ type: "text", text: "Stored fixture text." }],
+    ...(valid ? { identity: fixtureInput.identity } : {}),
+  });
+});
 
 live(
   "pages fork-visible history across compaction and reset without exposing private entries",
