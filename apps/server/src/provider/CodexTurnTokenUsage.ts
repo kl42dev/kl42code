@@ -22,7 +22,7 @@ interface CodexTurnTokenUsageAccumulator {
   hasSubagents: boolean;
 }
 
-interface CodexTurnTokenUsagePolicy {
+export interface CodexTurnTokenUsagePolicy {
   /** Responses wire drops cache_creation_input_tokens; ignore synthetic zeros from Codex. */
   readonly omitCacheCreation?: boolean;
   /** Codex infers 0 when Responses omits cached or reasoning details; omit zero turn totals. */
@@ -198,6 +198,7 @@ export function completeCodexTurnTokenUsage(
   turnId: string,
   completed: boolean,
   model?: string,
+  policyModel?: string,
 ): TurnTokenUsage {
   const usage = state.byTurnId.get(turnId);
   state.byTurnId.delete(turnId);
@@ -220,7 +221,8 @@ export function completeCodexTurnTokenUsage(
   const includeCacheCreation =
     policy?.omitCacheCreation !== true && usage.cacheCreationTokens !== undefined;
   const includeReasoning =
-    policy?.omitReasoningForModel?.(model) !== true && (!omitZeroDetails || reasoningTokens > 0);
+    policy?.omitReasoningForModel?.(policyModel ?? model) !== true &&
+    (!omitZeroDetails || reasoningTokens > 0);
 
   // Codex counts cache reads and writes inside inputTokens.
   return {

@@ -489,6 +489,164 @@ it.effect("records accepted billed turn usage once without billing the context w
   }).pipe(Effect.provide(layerTest.pipe(Layer.provide(Layer.merge(layerAnalytics, layerPricing)))));
 });
 
+it.effect(
+  "strips providerReported cost on gateway presets while preserving direct providerReported cost",
+  () => {
+    const rates = parseRateTable({
+      "glm-5.3": {
+        input_cost_per_token: 0.125,
+        cache_read_input_token_cost: 0.0625,
+        cache_creation_input_token_cost: 0.25,
+        output_cost_per_token: 0.5,
+      },
+    });
+    const layerPricing = Layer.succeed(ProviderTurnPricing, ({ turn, selection, usageSpeed }) =>
+      Effect.succeed(
+        priceProviderTurn(rates, turn, {
+          model: selection?.model,
+          speed: usageSpeed ?? "standard",
+        }),
+      ),
+    );
+    return Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const gatewayThread = yield* threadCreatedEvent(now);
+      const directThread = yield* threadCreatedEvent(now);
+      yield* eventSink.write({ events: [gatewayThread, directThread] });
+      const gatewayInstanceId = ProviderInstanceId.make("model-gateway-glm-claude");
+      const directInstanceId = ProviderInstanceId.make("claude-direct");
+      const claudeDriver = ProviderDriverKind.make("claudeAgent");
+      const gatewaySession = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: gatewayInstanceId,
+        threadId: gatewayThread.threadId,
+      });
+      const directSession = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: directInstanceId,
+        threadId: directThread.threadId,
+      });
+      const baseTurn = {
+        providerThreadId: idAllocator.derive.providerThread({
+          driver: claudeDriver,
+          nativeThreadId: "gateway-cost-thread",
+        }),
+        nodeId: NodeId.make("node:gateway-cost-turn"),
+        runAttemptId: null,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "completed" as const,
+        startedAt: now,
+        completedAt: DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 50),
+        model: "glm-5.3",
+        cost: { amount: 9.99, currency: "USD" as const, source: "providerReported" as const },
+      };
+
+      // 1. Gateway turn with complete split + matching override/rate -> strips fake providerReported, computes modelPriced.
+      const pricedGateway = yield* ingestor.ingestNormalized({
+        providerSessionId: gatewaySession,
+        providerInstanceId: gatewayInstanceId,
+        threadId: gatewayThread.threadId,
+        event: {
+          type: "provider_turn.updated",
+          driver: claudeDriver,
+          providerTurn: {
+            ...baseTurn,
+            id: idAllocator.derive.providerTurn({
+              driver: claudeDriver,
+              nativeTurnId: "gw-priced",
+            }),
+            turnTokenUsage: {
+              usageStatus: "complete",
+              usageScope: "main_agent",
+              hasSubagents: false,
+              inputTokens: 100,
+              cachedInputTokens: 20,
+              cacheCreationTokens: 10,
+              outputTokens: 10,
+            },
+          },
+        },
+      });
+      assert.deepInclude(pricedGateway[0]?.event.payload, {
+        cost: { amount: 17.5, currency: "USD", source: "modelPriced" },
+      });
+
+      // 2. Gateway turn missing cacheCreationTokens (incomplete split for distinct cache-write rate) -> strips fake cost, stays unpriced.
+      const unpricedGateway = yield* ingestor.ingestNormalized({
+        providerSessionId: gatewaySession,
+        providerInstanceId: gatewayInstanceId,
+        threadId: gatewayThread.threadId,
+        event: {
+          type: "provider_turn.updated",
+          driver: claudeDriver,
+          providerTurn: {
+            ...baseTurn,
+            id: idAllocator.derive.providerTurn({
+              driver: claudeDriver,
+              nativeTurnId: "gw-unpriced",
+            }),
+            ordinal: 2,
+            turnTokenUsage: {
+              usageStatus: "complete",
+              usageScope: "main_agent",
+              hasSubagents: false,
+              inputTokens: 100,
+              cachedInputTokens: 20,
+              outputTokens: 10,
+            },
+          },
+        },
+      });
+      const unpricedEvent = unpricedGateway[0]?.event;
+      const unpricedPayload = unpricedEvent?.payload as { readonly cost?: unknown };
+      assert.isUndefined(unpricedPayload.cost);
+      assert.equal(
+        unpricedEvent?.type === "provider-turn.updated"
+          ? unpricedEvent.usageTotals?.hasUnpricedTurns
+          : undefined,
+        true,
+      );
+
+      // 3. Direct Claude instance preserves providerReported cost unchanged.
+      const directPersisted = yield* ingestor.ingestNormalized({
+        providerSessionId: directSession,
+        providerInstanceId: directInstanceId,
+        threadId: directThread.threadId,
+        event: {
+          type: "provider_turn.updated",
+          driver: claudeDriver,
+          providerTurn: {
+            ...baseTurn,
+            providerThreadId: idAllocator.derive.providerThread({
+              driver: claudeDriver,
+              nativeThreadId: "direct-cost-thread",
+            }),
+            id: idAllocator.derive.providerTurn({
+              driver: claudeDriver,
+              nativeTurnId: "direct-cost",
+            }),
+            model: "claude-sonnet-4-6",
+            turnTokenUsage: {
+              usageStatus: "complete",
+              usageScope: "main_agent",
+              hasSubagents: false,
+              inputTokens: 100,
+              cachedInputTokens: 20,
+              cacheCreationTokens: 10,
+              outputTokens: 10,
+            },
+          },
+        },
+      });
+      assert.deepInclude(directPersisted[0]?.event.payload, {
+        cost: { amount: 9.99, currency: "USD", source: "providerReported" },
+      });
+    }).pipe(Effect.provide(layerTest.pipe(Layer.provide(layerPricing))));
+  },
+);
+
 it.effect("uses the same cleared usage totals in a correction and its snapshots", () =>
   Effect.gen(function* () {
     const now = yield* DateTime.now;

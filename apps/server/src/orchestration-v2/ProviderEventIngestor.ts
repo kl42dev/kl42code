@@ -1,6 +1,7 @@
 import {
   NodeId,
   CommandId,
+  isModelGatewayInstanceId,
   OrchestrationV2DomainEvent,
   OrchestrationV2StoredEvent,
   type OrchestrationV2PlanArtifact,
@@ -528,12 +529,21 @@ export const layer: Layer.Layer<
             case "provider_turn.updated": {
               const { providerTurn, driver, threadId } = input.event;
               const terminal = isTerminalProviderTurn(providerTurn);
+              // Gateway presets never trust provider-reported costs (for example Claude CLI's local estimate).
+              const normalizedTurn: typeof providerTurn =
+                isModelGatewayInstanceId(input.providerInstanceId) &&
+                providerTurn.cost?.source === "providerReported"
+                  ? (() => {
+                      const { cost: _discarded, ...rest } = providerTurn;
+                      return rest;
+                    })()
+                  : providerTurn;
               const cost =
-                !terminal || providerTurn.cost !== undefined
-                  ? providerTurn.cost
+                !terminal || normalizedTurn.cost !== undefined
+                  ? normalizedTurn.cost
                   : yield* priceTurn({
                       driver,
-                      turn: providerTurn,
+                      turn: normalizedTurn,
                       selection:
                         input.analyticsContext?.segment === "native_child"
                           ? undefined
@@ -549,7 +559,7 @@ export const layer: Layer.Layer<
                 ...(terminal
                   ? yield* dismissNativeUserInputs(
                       input,
-                      providerTurn.id,
+                      normalizedTurn.id,
                       threadId,
                       input.event.retainedRuntimeRequestIds,
                     )
@@ -557,8 +567,8 @@ export const layer: Layer.Layer<
                 yield* makeDomainEvent(input, {
                   type: "provider-turn.updated",
                   ...(threadId === undefined ? {} : { threadId }),
-                  payload: cost === undefined ? providerTurn : { ...providerTurn, cost },
-                  nodeId: providerTurn.nodeId,
+                  payload: cost === undefined ? normalizedTurn : { ...normalizedTurn, cost },
+                  nodeId: normalizedTurn.nodeId,
                 }),
               ];
             }

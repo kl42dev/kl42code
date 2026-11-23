@@ -24,6 +24,7 @@ import {
   getCodexTurnAccumulator,
   accumulateCodexTurnTokenUsage,
   completeCodexTurnTokenUsage,
+  type CodexTurnTokenUsagePolicy,
   type CodexTurnTokenUsageState,
 } from "../../provider/CodexTurnTokenUsage.ts";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
@@ -2017,7 +2018,12 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
   { instanceId, environment, enabled, config }: ProviderAdapterDriverCreateInput<CodexSettings>,
   hooks: Pick<
     CodexAdapterV2Options,
-    "onUsageLimits" | "resolveRuntime" | "compatibility" | "models" | "inventoryIdentity"
+    | "onUsageLimits"
+    | "resolveRuntime"
+    | "compatibility"
+    | "models"
+    | "inventoryIdentity"
+    | "turnTokenUsagePolicy"
   > = {},
 ) {
   const clientFactory = yield* CodexAppServerClientFactory;
@@ -2095,6 +2101,7 @@ export interface CodexAdapterV2Options {
   };
   /** Omitting this reports a command the user stopped as one that finished by itself. */
   readonly watchCommandStops?: PortScanner.PortDiscovery["Service"]["watchAgentCommandStops"];
+  readonly turnTokenUsagePolicy?: CodexTurnTokenUsagePolicy;
 }
 
 export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
@@ -2392,7 +2399,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const usageStateForThread = (nativeThreadId: string) => {
           let state = turnTokenUsageByThread.get(nativeThreadId);
           if (!state) {
-            state = makeCodexTurnTokenUsageState();
+            state = makeCodexTurnTokenUsageState(adapterOptions.turnTokenUsagePolicy);
             turnTokenUsageByThread.set(nativeThreadId, state);
           }
           return state;
@@ -7182,7 +7189,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 type: "provider_turn.updated",
                 driver: CODEX_PROVIDER,
                 threadId: input.context.projectionThreadId,
-                usageSpeed: usage?.usageSpeed ?? null,
+                usageSpeed:
+                  usage?.usageSpeed ??
+                  adapterOptions.turnTokenUsagePolicy?.defaultUsageSpeed ??
+                  null,
                 ...(input.status === "completed" &&
                 requests !== undefined &&
                 requests !== null &&
@@ -7209,6 +7219,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     input.nativeTurnId,
                     input.status === "completed",
                     executedModel,
+                    executedModel ?? input.context.input.modelSelection.model,
                   ),
                   ...(executedModel === undefined ? {} : { model: executedModel }),
                 },

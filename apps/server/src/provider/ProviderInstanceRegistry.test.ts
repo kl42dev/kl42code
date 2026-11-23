@@ -1256,3 +1256,143 @@ describe("ProviderInstanceRegistry secret environment", () => {
     });
   });
 });
+
+describe("gateway preset capabilities in ProviderInstanceRegistry", () => {
+  it.effect(
+    "preserves gateway preset capabilities instead of overwriting with direct harness capabilities",
+    () =>
+      Effect.gen(function* () {
+        const presetId = ProviderInstanceId.make("model-gateway-codex-kimi");
+        const failedPresetId = ProviderInstanceId.make("model-gateway-claude-glm-failed");
+        const presetCapabilities = {
+          context: {
+            usageReporting: "live" as const,
+            manualCompaction: false,
+            autoCompaction: { mode: "native" as const },
+          },
+          usage: {
+            tokens: {
+              input: true,
+              output: true,
+              cacheRead: true,
+              cacheWrite: false,
+              reasoning: false,
+            },
+            costSource: "model-priced" as const,
+          },
+        };
+        const directCodexDriver = {
+          driverKind: ProviderDriverKind.make("codex"),
+          metadata: { displayName: "Codex", supportsMultipleInstances: true },
+          configSchema: Schema.Struct({ enabled: Schema.Boolean }),
+          defaultConfig: () => ({ enabled: true }),
+          getStaticCapabilities: () => ({
+            context: {
+              usageReporting: "live" as const,
+              manualCompaction: true,
+              autoCompaction: { mode: "native" as const },
+            },
+            usage: {
+              tokens: {
+                input: true,
+                output: true,
+                cacheRead: true,
+                cacheWrite: true,
+                reasoning: true,
+              },
+              costSource: "none" as const,
+            },
+          }),
+          create: () => Effect.die("Direct Codex should not be created in this test."),
+        } as unknown as AnyProviderDriver<never>;
+
+        const { registry } = yield* makeProviderInstanceRegistry({
+          drivers: [directCodexDriver],
+          configMap: {
+            [presetId]: {
+              driver: ProviderDriverKind.make("modelGateway"),
+              displayName: "Codex · Kimi",
+              enabled: true,
+              config: { version: 1, harness: "codex", preset: "kimi" },
+            },
+            [failedPresetId]: {
+              driver: ProviderDriverKind.make("modelGateway"),
+              displayName: "Claude · GLM",
+              enabled: true,
+              config: { version: 1, harness: "claudeAgent", preset: "glm" },
+            },
+          },
+          buildGateway: (id, entry) =>
+            id === failedPresetId
+              ? Effect.fail({
+                  _tag: "ProviderAdapterDriverCreateError",
+                  driver: ProviderDriverKind.make(entry.config.harness),
+                  instanceId: id,
+                  detail: "Fixture gateway load failure.",
+                } as never)
+              : Effect.succeed({
+                  instanceId: id,
+                  driverKind: ProviderDriverKind.make(entry.config.harness),
+                  continuationIdentity: {
+                    driverKind: ProviderDriverKind.make(entry.config.harness),
+                    instanceId: id,
+                  },
+                  displayName: entry.displayName,
+                  enabled: entry.enabled,
+                  snapshot: {
+                    resolveMaintenance: () =>
+                      Effect.succeed({
+                        provider: ProviderDriverKind.make(entry.config.harness),
+                        packageName: null,
+                        update: null,
+                        latestVersion: null,
+                      }),
+                    getSnapshot: Effect.succeed({
+                      instanceId: id,
+                      driver: ProviderDriverKind.make(entry.config.harness),
+                      displayName: entry.displayName,
+                      enabled: entry.enabled,
+                      installed: true,
+                      version: "0.171.0-alpha.13",
+                      status: "ready" as const,
+                      auth: { status: "unknown" as const },
+                      checkedAt: "2026-11-23T00:00:00.000Z",
+                      models: [],
+                      capabilities: presetCapabilities,
+                    }),
+                    refresh: Effect.die("unused"),
+                    streamChanges: Effect.die("unused") as never,
+                    applyUsageLimits: () => Effect.void,
+                  },
+                  orchestrationAdapter: {} as never,
+                  textGeneration: {} as never,
+                } as unknown as ProviderInstance),
+        }).pipe(
+          Effect.provideService(SecretResolver.SecretResolver, {
+            read: () => Effect.succeed([]),
+            invalidate: () => Effect.void,
+            label: () => Effect.succeed("fixture"),
+          }),
+        );
+
+        const live = yield* registry.getInstance(presetId);
+        expect(live).toBeDefined();
+        const liveSnapshot = yield* live!.snapshot.getSnapshot;
+        expect(liveSnapshot.capabilities).toEqual(presetCapabilities);
+
+        const [unavailable] = yield* registry.listUnavailable;
+        expect(unavailable?.instanceId).toBe(failedPresetId);
+        expect(unavailable?.capabilities?.context?.manualCompaction).toBe(false);
+        expect(unavailable?.capabilities?.usage).toEqual({
+          tokens: {
+            input: true,
+            output: true,
+            cacheRead: true,
+            cacheWrite: true,
+            reasoning: false,
+          },
+          costSource: "model-priced",
+        });
+      }),
+  );
+});

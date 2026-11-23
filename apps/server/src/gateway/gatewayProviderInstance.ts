@@ -9,6 +9,7 @@ import {
   ProviderDriverKind,
   ProviderSetupError,
   type ServerProvider,
+  type ServerProviderCapabilities,
   TextGenerationError,
 } from "@t3tools/contracts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -101,6 +102,34 @@ const textGeneration: ProviderInstance["textGeneration"] = {
   generateThreadTitle: () => unsupportedText("generateThreadTitle"),
   generateTranscriptionPostProcessing: () => unsupportedText("generateTranscriptionPostProcessing"),
 };
+
+export function gatewayStaticCapabilities(
+  harness: GatewayPresetEntry["config"]["harness"],
+  preset: GatewayPresetEntry["config"]["preset"],
+): ServerProviderCapabilities {
+  const base =
+    harness === "codex" ? Codex.codexStaticCapabilities : Claude.claudeStaticCapabilities;
+  const routes = gatewayRoutes.filter((route) => route.vendor === preset);
+  const hasMessagesUpstream = routes.some((route) => route.wire === "messages");
+  const hasChatUpstream = routes.some((route) => route.wire === "chat-completions");
+  return {
+    ...base,
+    context: {
+      ...base.context,
+      manualCompaction: false,
+    },
+    usage: {
+      tokens: {
+        input: true,
+        output: true,
+        cacheRead: true,
+        cacheWrite: harness === "claudeAgent" && hasMessagesUpstream,
+        reasoning: harness === "codex" && hasChatUpstream,
+      },
+      costSource: "model-priced",
+    },
+  };
+}
 
 export const create = Effect.fn("GatewayProviderInstance.create")(function* (
   instanceId: ProviderInstanceId,
@@ -235,6 +264,7 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
       }),
       instanceId,
       driver,
+      capabilities: gatewayStaticCapabilities(harness, preset),
       gatewayStatus,
       supportsTextGeneration: false,
       ...(reason === undefined
@@ -296,6 +326,16 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
           { ...adapterInput, config: codexBase },
           {
             models: Effect.succeed(models),
+            turnTokenUsagePolicy: {
+              omitCacheCreation: true,
+              omitInferredZeroDetails: true,
+              omitReasoningForModel: (model) => {
+                if (model === undefined) return false;
+                const route = findGatewayRoute(preset, model);
+                return Result.isSuccess(route) && route.success.wire !== "chat-completions";
+              },
+              defaultUsageSpeed: "standard",
+            },
             resolveRuntime: Effect.gen(function* () {
               const catalogPath = path.join(homePath, "model-catalog.json");
               const writeCatalog = encodeCatalog({
@@ -450,6 +490,15 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
                 models: models.map((model) => ({ model, runtime: {}, compatibility: {} })),
               }),
               pinTierModelsToSelected: true,
+              suppressProviderReportedCost: true,
+              gatewayTurnUsage: {
+                omitReasoning: true,
+                omitCacheCreationForModel: (model) => {
+                  if (model === undefined) return false;
+                  const route = findGatewayRoute(preset, model);
+                  return Result.isSuccess(route) && route.success.wire === "chat-completions";
+                },
+              },
             },
           ).pipe(Effect.provideService(Claude.ClaudeAgentSdkQueryRunner, { ...runner, open }));
         });

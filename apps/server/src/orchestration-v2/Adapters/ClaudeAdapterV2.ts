@@ -6023,6 +6023,11 @@ export interface ClaudeAdapterV2Options {
   readonly libraryCliVersion?: Effect.Effect<string | null>;
   readonly environment: NodeJS.ProcessEnv;
   readonly pinTierModelsToSelected?: boolean;
+  readonly suppressProviderReportedCost?: boolean;
+  readonly gatewayTurnUsage?: {
+    readonly omitCacheCreationForModel?: (model: string | undefined) => boolean;
+    readonly omitReasoning?: boolean;
+  };
   readonly providerFlagSettings?: ClaudeProviderFlagSettings;
   readonly attachmentsDir: string;
   readonly fileSystem: FileSystem.FileSystem;
@@ -6787,6 +6792,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const runPromise = Effect.runPromiseWith(runtimeContext);
 
         const recordResultCost = (query: ClaudeLiveQueryContext, result: SDKResultMessage) => {
+          if (adapterOptions.suppressProviderReportedCost === true) {
+            return;
+          }
           const origin = result.origin?.kind;
           if (
             origin === "peer" ||
@@ -10178,7 +10186,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   threadDisposition,
                 };
           const finalCost =
-            input.result === undefined ? undefined : resultCostsUsd.get(input.result);
+            adapterOptions.suppressProviderReportedCost === true || input.result === undefined
+              ? undefined
+              : resultCostsUsd.get(input.result);
           const segmentCosts = input.context.steeredSegmentCostsUsd;
           const cost =
             finalCost !== undefined && segmentCosts.every((amount) => amount !== undefined)
@@ -10186,6 +10196,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   segmentCosts.reduce((sum, amount) => sum + amount, finalCost),
                 )
               : undefined;
+          const gatewayTurnUsage = adapterOptions.gatewayTurnUsage;
+          const gatewayTurnModels =
+            input.context.rootModels.size > 0
+              ? [...input.context.rootModels]
+              : [input.context.input.modelSelection.model];
           yield* Effect.all(
             [
               emitProviderEvent({
@@ -10213,6 +10228,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                               input.context.steeredLedgerUsage,
                               resultLedgerUsage.get(input.result),
                             ),
+                          }),
+                      ...(gatewayTurnUsage === undefined
+                        ? {}
+                        : {
+                            requirePositiveModelUsage: true,
+                            omitReasoning: gatewayTurnUsage.omitReasoning === true,
+                            omitCacheCreation:
+                              gatewayTurnUsage.omitCacheCreationForModel !== undefined &&
+                              gatewayTurnModels.some((model) =>
+                                gatewayTurnUsage.omitCacheCreationForModel!(model),
+                              ),
                           }),
                     },
                   ),
@@ -15628,6 +15654,8 @@ export const createClaudeAdapterV2 = Effect.fn("ClaudeAdapterV2Driver.create")(
       | "libraryCliVersion"
       | "inventoryIdentity"
       | "pinTierModelsToSelected"
+      | "suppressProviderReportedCost"
+      | "gatewayTurnUsage"
       | "providerFlagSettings"
     > & {
       readonly resolvedEnvironment?: NodeJS.ProcessEnv;
