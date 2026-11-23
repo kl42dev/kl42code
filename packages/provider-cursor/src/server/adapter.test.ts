@@ -1363,6 +1363,16 @@ describe("CursorAdapterV2", () => {
         numFiles: 0,
       };
       const updates: ReadonlyArray<InteractionUpdate> = [
+        {
+          type: "tool-call-completed",
+          modelCallId: "native-model-call",
+          callId: "failed-write",
+          toolCall: {
+            type: "write",
+            args: { path: "src/icon.ts", fileText: sourceLine },
+            result: { status: "error", error: "Write failed: data:image/png;base64,Q1VSU09S" },
+          },
+        },
         ...(["tool-call-started", "tool-call-completed"] as const).map((type) => ({
           type,
           modelCallId: "native-model-call",
@@ -1751,6 +1761,16 @@ describe("CursorAdapterV2", () => {
       );
       assert.deepEqual(toolOutputImages(mcpItems.at(-1)?.output), [
         { mimeType: "image/png", data: "iVBORw0KGgo=" },
+      ]);
+      const failedWrite = events.flatMap((event) =>
+        event.type === "turn_item.updated" &&
+        event.turnItem.type === "file_change" &&
+        event.turnItem.status === "failed"
+          ? [{ diff: event.turnItem.diffStr, source: event.turnItem.newStr }]
+          : [],
+      );
+      assert.deepEqual(failedWrite, [
+        { diff: "Write failed: [image omitted]", source: sourceLine },
       ]);
       const fileSearchItems = events.flatMap((event) =>
         event.type === "turn_item.updated" &&

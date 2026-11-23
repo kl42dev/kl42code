@@ -300,6 +300,25 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     expect(stripUnservedProviderTurnItemImageBytes(item)).toBe(item);
   });
 
+  it.each([
+    "/9j/foo",
+    "_9j_foo",
+    "/9j/fooAAAAAAAAAAAAA",
+    Buffer.from("89504e470d0a1a0a", "hex").toString("base64"),
+    Buffer.from("GIF89a").toString("base64"),
+  ])("keeps short signatures and invalid JPEG markers inside image records: %s", (data) => {
+    const item = toolItem({ image: { data } });
+    expect(stripUnservedProviderTurnItemImageBytes(item)).toBe(item);
+  });
+
+  it.each(["base64", "base64url"] as const)("strips a MIME-less JPEG encoded as %s", (encoding) => {
+    const data = Buffer.from("ffd8ffe000104a46494600010100", "hex").toString(encoding);
+    const item = toolItem({ image: { data } });
+    expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
+      image: { sizeBytes: 14 },
+    });
+  });
+
   it("strips short typed image bodies and recognizable image URLs in strings", () => {
     const input = {
       image: { type: "image", data: "AA==", mimeType: "image/png" },
@@ -344,17 +363,17 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     [
       "unencoded inline SVG data URL",
       'img=data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>',
-      "img=[image omitted]",
+      'img=data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>',
     ],
     [
       "unencoded SVG data URL with charset and trailing text",
       "before data:image/svg+xml;utf8,<svg><circle/></svg> after",
-      "before [image omitted] after",
+      "before data:image/svg+xml;utf8,<svg><circle/></svg> after",
     ],
     [
       "multi-line unencoded SVG data URL with XML preamble",
       'img=data:image/svg+xml,<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg">\n  <rect/>\n</svg> done',
-      "img=[image omitted] done",
+      'img=data:image/svg+xml,<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg">\n  <rect/>\n</svg> done',
     ],
     [
       "truncated unencoded SVG data URL",
@@ -369,17 +388,17 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     [
       "a self-closing SVG inside minified code",
       'const img="data:image/svg+xml,<svg/>";console.log("keep me");',
-      'const img="[image omitted]";console.log("keep me");',
+      'const img="data:image/svg+xml,<svg/>";console.log("keep me");',
     ],
     [
       "separate SVGs with unrelated text between them",
       "first data:image/svg+xml,<svg/> normal text second data:image/svg+xml,<svg><circle/></svg> done",
-      "first [image omitted] normal text second [image omitted] done",
+      "first data:image/svg+xml,<svg/> normal text second data:image/svg+xml,<svg><circle/></svg> done",
     ],
     [
       "nested SVG, quoted delimiters and a comment",
       'before data:image/svg+xml,<svg aria-label="a > b"><!-- </svg> --><svg/><svg><circle/></svg><desc>Icon</desc></svg > after',
-      "before [image omitted] after",
+      'before data:image/svg+xml,<svg aria-label="a > b"><!-- </svg> --><svg/><svg><circle/></svg><desc>Icon</desc></svg > after',
     ],
     [
       "non-SVG XML with an SVG child",
@@ -390,6 +409,61 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       "an SVG whose root ends past the lookahead limit",
       `before data:image/svg+xml,<svg><desc>${"x".repeat(65_536)}</desc></svg> after`,
       `before data:image/svg+xml,<svg><desc>${"x".repeat(65_536)}</desc></svg> after`,
+    ],
+    [
+      "concatenated attribute",
+      'const icon = "data:image/svg+xml,<svg fill=\'" + color + "\'/>";',
+      'const icon = "data:image/svg+xml,<svg fill=\'" + color + "\'/>";',
+    ],
+    [
+      "concatenated nested attribute",
+      'const icon = "data:image/svg+xml,<svg><path d=\'" + path + "\'/></svg>";',
+      'const icon = "data:image/svg+xml,<svg><path d=\'" + path + "\'/></svg>";',
+    ],
+    [
+      "concatenated comment",
+      'const a = "data:image/svg+xml,<svg><!-- " + note + " --></svg>";',
+      'const a = "data:image/svg+xml,<svg><!-- " + note + " --></svg>";',
+    ],
+    [
+      "concatenated single-quoted string",
+      "const a = 'data:image/svg+xml,<svg fill=\"' + color + '\"/>';",
+      "const a = 'data:image/svg+xml,<svg fill=\"' + color + '\"/>';",
+    ],
+    [
+      "attribute crossing string literals",
+      'const a = "data:image/svg+xml,<svg x=\'unclosed"; const b = "\'/>";',
+      'const a = "data:image/svg+xml,<svg x=\'unclosed"; const b = "\'/>";',
+    ],
+    [
+      "comment crossing string literals",
+      'const a = "data:image/svg+xml,<svg><!-- "; const b = " --></svg>";',
+      'const a = "data:image/svg+xml,<svg><!-- "; const b = " --></svg>";',
+    ],
+    [
+      "CDATA crossing string literals",
+      'const a = "data:image/svg+xml,<svg><![CDATA[ "; const b = " ]]></svg>";',
+      'const a = "data:image/svg+xml,<svg><![CDATA[ "; const b = " ]]></svg>";',
+    ],
+    [
+      "processing instruction crossing string literals",
+      'const a = "data:image/svg+xml,<?xml "; const b = " ?><svg/>";',
+      'const a = "data:image/svg+xml,<?xml "; const b = " ?><svg/>";',
+    ],
+    [
+      "broken SVG followed by PNG",
+      "data:image/svg+xml,<svg>broken\nnext: data:image/png;base64," + PNG_FIXTURE,
+      "data:image/svg+xml,<svg>broken\nnext: [image omitted]",
+    ],
+    [
+      "broken SVG followed by another raw SVG",
+      "data:image/svg+xml,<svg>broken\nnext: data:image/svg+xml,<svg/>",
+      "data:image/svg+xml,<svg>broken\nnext: data:image/svg+xml,<svg/>",
+    ],
+    [
+      "broken SVG followed by a base64 SVG",
+      "data:image/svg+xml,<svg>broken\nnext: data:image/svg+xml;base64,PHN2Zy8+",
+      "data:image/svg+xml,<svg>broken\nnext: [image omitted]",
     ],
     ["shortest data URL stays within length", "data:image/a,b", "[image]"],
     [
