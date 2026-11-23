@@ -1,18 +1,23 @@
 import { useAtomValue } from "@effect/atom-react";
 import { Link } from "@tanstack/react-router";
 import {
+  connectRegistryTeamScope,
   registrySpaceLockedAtom,
   type ConnectRegistryAvailability,
   type ConnectRegistryFailure,
   type ConnectRegistryState,
   type ConnectRegistryWorkflow,
 } from "@t3tools/client-runtime/state/connectRegistry";
-import type { ConnectRegistrySpace } from "@t3tools/contracts/connectRegistry";
+import type {
+  ConnectRegistryRevisionSummary,
+  ConnectRegistryScope,
+} from "@t3tools/contracts/connectRegistry";
 import type { LibraryRevisionFile } from "@t3tools/contracts/library";
 import { useGT } from "gt-react";
 
 import { isWsConnectAvailable } from "../../cloud/publicConfig";
 import { Button } from "../ui/button";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 
 function useAvailabilityText() {
@@ -56,9 +61,11 @@ function useFailureText() {
       case "offline":
         return availability(failure.kind);
       case "team-unavailable":
-        return gt("This relay no longer offers Team Library. Check Private Library to continue.");
+        return gt("That team Library is no longer available. Returned to Private Library.");
       case "space-forbidden":
-        return gt("This account cannot perform that action in the selected Library space.");
+        return gt(
+          "You do not have access to do that in that team's Library. Returned to Private Library.",
+        );
       case "origin-changed":
         return gt("The Connect relay changed. Check the registry again.");
       case "not-found":
@@ -113,44 +120,116 @@ function useFailureText() {
 
 export function useRegistrySpaceLabel() {
   const gt = useGT();
-  return (space: ConnectRegistrySpace) =>
-    space === "team" ? gt("Team Library") : gt("Private Library");
+  return (state: Pick<ConnectRegistryState, "space" | "teams" | "activeTeam">) => {
+    if (state.space === "private") return gt("Private Library");
+    if (state.space === "team") return gt("Team Library");
+    const team = state.activeTeam;
+    if (!team) return gt("Team Library");
+    if (state.teams.length === 1 && team.legacyDefault && team.name === "Team") {
+      return gt("Team Library");
+    }
+    return team.name;
+  };
+}
+
+export function useRevisionPublisherText() {
+  const gt = useGT();
+  return (publisher: ConnectRegistryRevisionSummary["publisher"]) =>
+    gt("Published by {publisher}", { publisher: publisher?.username ?? gt("unknown") });
+}
+
+export function useTeamAdminReason() {
+  const gt = useGT();
+  return (state: Pick<ConnectRegistryState, "space" | "activeTeam">) => {
+    if (state.space === "private") return undefined;
+    if (state.activeTeam) {
+      return gt(
+        "You are a member of {team}. Only team administrators can change projects and placements or remove published revisions.",
+        { team: state.activeTeam.name },
+      );
+    }
+    return gt(
+      "Only team administrators can change registry projects and placements or remove published revisions.",
+    );
+  };
 }
 
 export function RegistrySpacePicker(props: {
   readonly state: ConnectRegistryState;
-  readonly onSelect: (space: ConnectRegistrySpace) => void;
+  readonly onSelect: (space: ConnectRegistryScope) => void;
 }) {
   const gt = useGT();
-  const label = useRegistrySpaceLabel();
+  const spaceLabel = useRegistrySpaceLabel();
   const spaceLocked = useAtomValue(registrySpaceLockedAtom);
   if (!props.state.teamAvailable) return null;
+
+  if (!props.state.teamScopes || props.state.teams.length <= 1) {
+    const onlyTeam = props.state.teams[0];
+    const teamValue: ConnectRegistryScope = onlyTeam
+      ? connectRegistryTeamScope(onlyTeam.id)
+      : "team";
+    const teamOptionLabel =
+      onlyTeam && !(onlyTeam.legacyDefault && onlyTeam.name === "Team")
+        ? onlyTeam.name
+        : gt("Team Library");
+    return (
+      <ToggleGroup
+        aria-label={gt("Library space")}
+        disabled={spaceLocked}
+        value={[props.state.space]}
+        onValueChange={([space]) => {
+          if (space === "private" || space === teamValue) props.onSelect(space);
+        }}
+      >
+        <Toggle value="private">{gt("Private Library")}</Toggle>
+        <Toggle value={teamValue}>{teamOptionLabel}</Toggle>
+      </ToggleGroup>
+    );
+  }
+
+  const formatTeamOption = (team: ConnectRegistryState["teams"][number]) =>
+    team.role === "admin"
+      ? gt("{team} · Team admin", { team: team.name })
+      : gt("{team} · Member", { team: team.name });
+  const selectedDisplay = props.state.activeTeam
+    ? formatTeamOption(props.state.activeTeam)
+    : spaceLabel(props.state);
+
   return (
-    <ToggleGroup
-      aria-label={gt("Library space")}
-      disabled={spaceLocked}
-      value={[props.state.space]}
-      onValueChange={([space]) => {
-        if (space === "private" || space === "team") props.onSelect(space);
-      }}
-    >
-      <Toggle value="private">{label("private")}</Toggle>
-      <Toggle value="team">{label("team")}</Toggle>
-    </ToggleGroup>
+    <div className="w-full sm:w-72">
+      <Select<ConnectRegistryScope>
+        disabled={spaceLocked}
+        value={props.state.space}
+        onValueChange={(value) => {
+          if (value) props.onSelect(value);
+        }}
+      >
+        <SelectTrigger aria-label={gt("Library space")}>
+          <SelectValue>{selectedDisplay}</SelectValue>
+        </SelectTrigger>
+        <SelectPopup>
+          <SelectItem value="private">{gt("Private Library")}</SelectItem>
+          {props.state.teams.map((team) => {
+            const value = connectRegistryTeamScope(team.id);
+            return (
+              <SelectItem key={team.id} value={value}>
+                {formatTeamOption(team)}
+              </SelectItem>
+            );
+          })}
+        </SelectPopup>
+      </Select>
+    </div>
   );
 }
 
 export function RegistryManagementNotice({ state }: { readonly state: ConnectRegistryState }) {
-  const gt = useGT();
-  if (state.space !== "team" || state.canManage || state.availability.status !== "ready")
+  const adminReason = useTeamAdminReason();
+  if (state.space === "private" || state.canManage || state.availability.status !== "ready")
     return null;
-  return (
-    <p className="text-xs text-muted-foreground">
-      {gt(
-        "Only team administrators can change registry projects and placements or remove published revisions.",
-      )}
-    </p>
-  );
+  const message = adminReason(state);
+  if (!message) return null;
+  return <p className="text-xs text-muted-foreground">{message}</p>;
 }
 
 export function ConnectRegistryStatus(props: {
@@ -187,6 +266,7 @@ export function ConnectRegistryStatus(props: {
     hasLoadedLists &&
     props.state.refreshError !== null &&
     props.state.refreshError.kind !== "team-unavailable" &&
+    props.state.refreshError.kind !== "space-forbidden" &&
     props.state.error === props.state.refreshError;
   const signInTarget = isWsConnectAvailable() ? "/settings/ws-connect" : "/settings/connections";
   return (
@@ -271,7 +351,7 @@ export function RegistryRemovalConfirm(props: {
           );
   return (
     <div className="min-w-0 space-y-2 rounded-lg border border-destructive/32 p-3">
-      <p className="text-xs text-muted-foreground">{spaceLabel(props.state.space)}</p>
+      <p className="text-xs text-muted-foreground">{spaceLabel(props.state)}</p>
       <p className="break-all text-sm">{description}</p>
       <div className="flex flex-wrap gap-2">
         <Button

@@ -13,6 +13,7 @@ import {
   RegistrySpacePicker,
   RevisionFileList,
   useRegistrySpaceLabel,
+  useRevisionPublisherText,
 } from "./ConnectRegistryParts";
 
 const PUBLISH_LISTS = { packages: false, projects: false };
@@ -32,7 +33,8 @@ export function RegistryPublish(props: {
   });
   const { scopeVersion } = state;
   const spaceLabel = useRegistrySpaceLabel();
-  const space = spaceLabel(state.space);
+  const publisherText = useRevisionPublisherText();
+  const space = spaceLabel(state);
   if (!portable) return null;
   const ready = state.availability.status === "ready";
   const review = state.publish;
@@ -78,8 +80,7 @@ export function RegistryPublish(props: {
             {review.view.summary.revisionId}
           </p>
           <p className="text-xs text-muted-foreground">
-            {gt("Files")}: {review.view.files.length} ·{" "}
-            {review.view.files.reduce((sum, file) => sum + file.size, 0)} B
+            {gt("Files")}: {review.view.files.length} · {review.totalBytes} B
           </p>
           <RevisionFileList files={review.view.files} />
           {review.tooLarge && limits ? (
@@ -123,9 +124,10 @@ export function RegistryPublish(props: {
       {state.published ? (
         <p className="break-all text-xs text-muted-foreground">
           {state.published.created
-            ? gt("Published to the registry")
-            : gt("Already in the registry")}{" "}
-          · {state.published.summary.revisionId}
+            ? gt("Published to {space}", { space })
+            : gt("Already in {space}", { space })}{" "}
+          · {publisherText(state.published.summary.publisher)} ·{" "}
+          {state.published.summary.revisionId}
         </p>
       ) : null}
     </div>

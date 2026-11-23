@@ -21,6 +21,8 @@ import {
   RegistrySpacePicker,
   RevisionFileList,
   useRegistrySpaceLabel,
+  useRevisionPublisherText,
+  useTeamAdminReason,
 } from "./ConnectRegistryParts";
 import { SelectionEntries } from "./ProjectRegistry";
 import { SettingsSection } from "./settingsLayout";
@@ -33,6 +35,9 @@ export function ConnectRegistrySettings() {
   const [workflow, state] = useConnectRegistryWorkflow();
   const { scopeVersion, pull } = state;
   const spaceLabel = useRegistrySpaceLabel();
+  const publisherText = useRevisionPublisherText();
+  const adminReason = useTeamAdminReason();
+  const manageReason = state.canManage ? undefined : adminReason(state);
   const { environments } = useEnvironments();
   const labels = new Map(environments.map((entry) => [entry.environmentId, entry.label]));
   const ready = state.availability.status === "ready";
@@ -99,10 +104,14 @@ export function ConnectRegistrySettings() {
         {pull ? (
           <div className="min-w-0 space-y-3 border-t border-border pt-3">
             <p className="text-sm font-medium">
-              {gt("Review revision from {space}", { space: spaceLabel(state.space) })}
+              {gt("Review revision from {space}", { space: spaceLabel(state) })}
             </p>
             <p className="break-all text-xs text-muted-foreground">
               {pull.packageId} · {pull.summary.version ?? ""} · {pull.revisionId}
+            </p>
+            <p className="break-all text-xs text-muted-foreground">
+              {publisherText(pull.summary.publisher)} ·{" "}
+              <time dateTime={pull.summary.publishedAt}>{pull.summary.publishedAt}</time>
             </p>
             <p className="text-xs text-muted-foreground">
               {gt("Files")}: {pull.files.length} · {pull.totalBytes} B
@@ -195,43 +204,41 @@ export function ConnectRegistrySettings() {
                               observed.current ? gt("current") : gt("desired changed since")
                             }`}
                       </span>
-                      {state.canManage ? (
-                        <Button
-                          size="sm"
-                          variant="destructive-outline"
-                          disabled={state.busy}
-                          onClick={() =>
-                            workflow.requestRemoval(state.scopeVersion, {
-                              kind: "placement",
-                              projectId: project.projectId,
-                              environmentId: placement.environmentId as EnvironmentId,
-                              localProjectId: placement.localProjectId,
-                              expectedRevision: placement.revision,
-                            })
-                          }
-                        >
-                          {gt("Unlink")}
-                        </Button>
-                      ) : null}
+                      <Button
+                        size="sm"
+                        variant="destructive-outline"
+                        disabled={state.busy || !state.canManage}
+                        title={manageReason}
+                        onClick={() =>
+                          workflow.requestRemoval(state.scopeVersion, {
+                            kind: "placement",
+                            projectId: project.projectId,
+                            environmentId: placement.environmentId as EnvironmentId,
+                            localProjectId: placement.localProjectId,
+                            expectedRevision: placement.revision,
+                          })
+                        }
+                      >
+                        {gt("Unlink")}
+                      </Button>
                     </div>
                   );
                 })}
-                {state.canManage ? (
-                  <Button
-                    size="sm"
-                    variant="destructive-outline"
-                    disabled={state.busy}
-                    onClick={() =>
-                      workflow.requestRemoval(state.scopeVersion, {
-                        kind: "project",
-                        projectId: project.projectId,
-                        expectedRevision: project.revision,
-                      })
-                    }
-                  >
-                    {gt("Remove registry project")}
-                  </Button>
-                ) : null}
+                <Button
+                  size="sm"
+                  variant="destructive-outline"
+                  disabled={state.busy || !state.canManage}
+                  title={manageReason}
+                  onClick={() =>
+                    workflow.requestRemoval(state.scopeVersion, {
+                      kind: "project",
+                      projectId: project.projectId,
+                      expectedRevision: project.revision,
+                    })
+                  }
+                >
+                  {gt("Remove registry project")}
+                </Button>
               </div>
             ))}
             {state.projects.nextCursor ? (
@@ -256,7 +263,10 @@ function RevisionList(props: {
   readonly state: ConnectRegistryState;
 }) {
   const gt = useGT();
+  const publisherText = useRevisionPublisherText();
+  const adminReason = useTeamAdminReason();
   const { workflow, state } = props;
+  const manageReason = state.canManage ? undefined : adminReason(state);
   const revisions = state.revisions;
   if (!revisions) return null;
   return (
@@ -268,7 +278,9 @@ function RevisionList(props: {
             {revision.totalBytes} B ·{" "}
             <time dateTime={revision.publishedAt}>{revision.publishedAt}</time>
           </p>
-          <p className="break-all text-xs text-muted-foreground">{revision.revisionId}</p>
+          <p className="break-all text-xs text-muted-foreground">
+            {publisherText(revision.publisher)} · {revision.revisionId}
+          </p>
           <div className="flex flex-wrap gap-2">
             <Button
               size="sm"
@@ -283,22 +295,21 @@ function RevisionList(props: {
             >
               {gt("Review pull")}
             </Button>
-            {state.canManage ? (
-              <Button
-                size="sm"
-                variant="destructive-outline"
-                disabled={state.busy}
-                onClick={() =>
-                  workflow.requestRemoval(state.scopeVersion, {
-                    kind: "revision",
-                    packageId: revision.packageId as LibraryPackageId,
-                    revisionId: revision.revisionId,
-                  })
-                }
-              >
-                {gt("Remove from registry")}
-              </Button>
-            ) : null}
+            <Button
+              size="sm"
+              variant="destructive-outline"
+              disabled={state.busy || !state.canManage}
+              title={manageReason}
+              onClick={() =>
+                workflow.requestRemoval(state.scopeVersion, {
+                  kind: "revision",
+                  packageId: revision.packageId as LibraryPackageId,
+                  revisionId: revision.revisionId,
+                })
+              }
+            >
+              {gt("Remove from registry")}
+            </Button>
           </div>
         </li>
       ))}

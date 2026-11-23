@@ -1,0 +1,391 @@
+import { RegistryContext } from "@effect/atom-react";
+import { expect, it } from "@effect/vitest";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import {
+  CONNECT_REGISTRY_SPACE_HEADER,
+  type ConnectRegistryProject,
+  type ConnectRegistryProjectId,
+} from "@t3tools/contracts/connectRegistry";
+import type {
+  LibraryPackageId,
+  LibraryRevisionFile,
+  LibraryRevisionId,
+} from "@t3tools/contracts/library";
+import type { LibraryPortableRevision } from "@t3tools/contracts/libraryPortable";
+import { RelayApi } from "@t3tools/contracts/relay";
+import {
+  WS_CONNECT_TEAM_PATHS,
+  WsConnectListMyTeamsResponse,
+  type WsConnectMyTeam,
+} from "@t3tools/contracts/wsConnectAuth";
+import { ManagedRelay, managedRelaySessionAtom } from "@t3tools/client-runtime/relay";
+import * as Effect from "effect/Effect";
+import * as FiberSet from "effect/FiberSet";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as HttpApiClient from "effect/http-api/HttpApiClient";
+import { AtomRegistry } from "effect/reactivity";
+import { vi } from "vite-plus/test";
+import { page } from "vite-plus/test/browser";
+
+import { render } from "../../../test/render";
+
+const mocks = vi.hoisted(() => ({
+  run: vi.fn(),
+  configured: true,
+}));
+
+vi.mock("../../cloud/wsConnect", () => ({
+  useHasConnectRegistryPublicConfig: () => mocks.configured,
+}));
+vi.mock("../../cloud/publicConfig", () => ({
+  isWsConnectAvailable: () => true,
+}));
+vi.mock("../../lib/runtime", () => ({
+  runtime: {
+    runPromiseExit: <A, E>(effect: Effect.Effect<A, E, ManagedRelay.ManagedRelayClient>) =>
+      mocks.run(effect),
+  },
+}));
+vi.mock(import("../../state/environments"), async (original) => ({
+  ...(await original()),
+  useEnvironments: () => ({ environments: [] }),
+}));
+
+import { ConnectRegistrySettings } from "./ConnectRegistrySettings";
+import { ProjectRegistry } from "./ProjectRegistry";
+
+const envId = EnvironmentId.make("env-1");
+const localProjectId = ProjectId.make("local-1");
+const packageId = "acme.kit" as LibraryPackageId;
+const attributedRevisionId = `sha256:${"a".repeat(64)}` as LibraryRevisionId;
+const historicalRevisionId = `sha256:${"b".repeat(64)}` as LibraryRevisionId;
+const fileDescriptor: LibraryRevisionFile = {
+  path: "t3-package.json",
+  size: 12,
+  executable: false,
+  sha256: `sha256:${"c".repeat(64)}`,
+};
+const portableEnvelope: LibraryPortableRevision = {
+  schemaVersion: 1,
+  packageId,
+  revisionId: attributedRevisionId,
+  files: [{ file: fileDescriptor, contentBase64: "e30=" }],
+};
+
+const capabilities = {
+  schemaVersion: 1,
+  portableSchemaVersion: 1,
+  limits: {
+    revisionDecodedBytes: 8 * 1024 * 1024,
+    revisionFiles: 2048,
+    requestBodyBytes: 12 * 1024 * 1024,
+    accountStoredBytes: 256 * 1024 * 1024,
+    accountRevisions: 512,
+    accountProjects: 256,
+    projectPlacements: 64,
+    selectionEntries: 256,
+    pageSize: 100,
+  },
+  teamScopes: true as const,
+  publisherAttribution: true as const,
+};
+
+const alphaTeam: WsConnectMyTeam = {
+  id: "11111111-1111-4111-8111-111111111111",
+  name: "Alpha",
+  archivedAt: null,
+  legacyDefault: false,
+  role: "admin",
+};
+const betaTeam: WsConnectMyTeam = {
+  id: "22222222-2222-4222-8222-222222222222",
+  name: "Beta",
+  archivedAt: null,
+  legacyDefault: false,
+  role: "member",
+};
+const legacySingleTeam: WsConnectMyTeam = {
+  id: "33333333-3333-4333-8333-333333333333",
+  name: "Team",
+  archivedAt: null,
+  legacyDefault: true,
+  role: "admin",
+};
+
+const attributedSummary = {
+  packageId,
+  revisionId: attributedRevisionId,
+  version: "2.0",
+  name: "Kit",
+  fileCount: 1,
+  totalBytes: 12,
+  sourceEnvironmentId: null,
+  publishedAt: "2026-11-22T12:00:00.000Z",
+  publisher: {
+    userId: "44444444-4444-4444-8444-444444444444",
+    username: "alice",
+  },
+};
+const historicalSummary = {
+  packageId,
+  revisionId: historicalRevisionId,
+  version: "1.0",
+  name: "Kit",
+  fileCount: 1,
+  totalBytes: 12,
+  sourceEnvironmentId: null,
+  publishedAt: "2026-10-01T00:00:00.000Z",
+};
+
+function makeProject(name: string): ConnectRegistryProject {
+  return {
+    projectId: "proj-1" as ConnectRegistryProjectId,
+    name,
+    gitReference: null,
+    desiredSelection: [],
+    revision: 1,
+    createdAt: "2026-11-22T00:00:00.000Z",
+    updatedAt: "2026-11-22T00:00:00.000Z",
+    placements: [
+      {
+        environmentId: envId,
+        localProjectId,
+        kind: "checkout",
+        observation: null,
+        revision: 1,
+        linkedAt: "2026-11-22T00:00:00.000Z",
+        updatedAt: "2026-11-22T00:00:00.000Z",
+      },
+    ],
+  };
+}
+
+const json = (status: number, body: unknown) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+const setupHarness = Effect.fnUntraced(function* (teams: ReadonlyArray<WsConnectMyTeam>) {
+  mocks.configured = true;
+  const registry = AtomRegistry.make();
+  const requests: Array<{ route: string; space: string | undefined }> = [];
+  const origin = "https://relay.test";
+  const http = HttpClient.make((request, url) => {
+    const route = `${request.method} ${decodeURIComponent(url.pathname)}`;
+    const space = request.headers[CONNECT_REGISTRY_SPACE_HEADER];
+    requests.push({ route, space });
+    if (route === "GET /v1/registry") {
+      return Effect.succeed(HttpClientResponse.fromWeb(request, json(200, capabilities)));
+    }
+    if (route === `GET ${WS_CONNECT_TEAM_PATHS.teams}`) {
+      return Effect.succeed(HttpClientResponse.fromWeb(request, json(200, { teams })));
+    }
+    if (route === "GET /v1/registry/packages") {
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          json(200, {
+            packages: [
+              { packageId, revisionCount: 2, latestPublishedAt: attributedSummary.publishedAt },
+            ],
+            nextCursor: null,
+          }),
+        ),
+      );
+    }
+    if (route === `GET /v1/registry/packages/${packageId}/revisions`) {
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          json(200, {
+            revisions: [attributedSummary, historicalSummary],
+            nextCursor: null,
+          }),
+        ),
+      );
+    }
+    if (route === `GET /v1/registry/packages/${packageId}/revisions/${attributedRevisionId}`) {
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          json(200, { summary: attributedSummary, revision: portableEnvelope }),
+        ),
+      );
+    }
+    if (route === "GET /v1/registry/projects") {
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          json(200, {
+            projects: [makeProject(space ?? "private")],
+            nextCursor: null,
+          }),
+        ),
+      );
+    }
+    return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(null, { status: 404 })));
+  });
+
+  const decodeMyTeams = HttpClientResponse.schemaBodyJson(WsConnectListMyTeamsResponse);
+  const api = yield* HttpApiClient.make(RelayApi, { baseUrl: origin }).pipe(
+    Effect.provideService(HttpClient.HttpClient, http),
+  );
+  const relayService = {
+    relayUrl: origin,
+    registry: api.registry,
+    listMyTeams: ({ headers }) =>
+      http
+        .execute(
+          HttpClientRequest.get(`${origin}${WS_CONNECT_TEAM_PATHS.teams}`).pipe(
+            HttpClientRequest.setHeaders(headers),
+          ),
+        )
+        .pipe(Effect.flatMap(HttpClientResponse.filterStatusOk), Effect.flatMap(decodeMyTeams)),
+  } as ManagedRelay.ManagedRelayClient["Service"];
+  const run = yield* FiberSet.makeRuntimePromise<ManagedRelay.ManagedRelayClient>().pipe(
+    Effect.provideService(ManagedRelay.ManagedRelayClient, relayService),
+  );
+  mocks.run
+    .mockReset()
+    .mockImplementation(<A, E>(effect: Effect.Effect<A, E, ManagedRelay.ManagedRelayClient>) =>
+      run(Effect.exit(effect)),
+    );
+
+  registry.set(managedRelaySessionAtom, {
+    kind: "ws-connect",
+    accountId: "user-1",
+    registryOrigin: origin,
+    registryRole: "admin",
+    registryLifetime: Symbol("session"),
+    readAccessToken: () => Effect.succeed("token-1"),
+    onUnauthorized: () => {},
+  });
+
+  return {
+    registry,
+    requests,
+    [Symbol.dispose]() {
+      registry.dispose();
+    },
+  };
+});
+
+it.effect(
+  "switches between Private and multiple teams, shows publisher names, and disables member admin controls",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        using harness = yield* setupHarness([alphaTeam, betaTeam]);
+        yield* Effect.promise(async () => {
+          await using screen = await render(
+            <RegistryContext.Provider value={harness.registry}>
+              <ConnectRegistrySettings />
+            </RegistryContext.Provider>,
+          );
+
+          // Multi-team picker renders as a Select trigger labeled "Library space".
+          const picker = screen.getByRole("combobox", { name: "Library space" });
+          await expect.element(picker).toBeVisible();
+          await expect.element(picker).toHaveTextContent("Private Library");
+
+          // Switch to Alpha (admin): management buttons stay enabled, publisher names and unknown render.
+          await picker.click();
+          await page.getByRole("option", { name: "Alpha · Team admin" }).click();
+          await expect.element(picker).toHaveTextContent("Alpha · Team admin");
+
+          await screen.getByRole("button", { name: "Show revisions" }).click();
+          await expect.element(screen.getByText(/Published by alice/)).toBeVisible();
+          await expect.element(screen.getByText(/Published by unknown/)).toBeVisible();
+          await expect
+            .element(screen.getByRole("button", { name: "Remove from registry" }).first())
+            .toBeEnabled();
+          await expect
+            .element(screen.getByRole("button", { name: "Remove registry project" }))
+            .toBeEnabled();
+
+          // Pull review shows the team name and publisher snapshot.
+          await screen.getByRole("button", { name: "Review pull" }).first().click();
+          await expect.element(screen.getByText("Review revision from Alpha")).toBeVisible();
+
+          // Switch to Beta (member): notice explains why and admin controls are disabled.
+          await picker.click();
+          await page.getByRole("option", { name: "Beta · Member" }).click();
+          await expect.element(picker).toHaveTextContent("Beta · Member");
+          await expect
+            .element(
+              screen.getByText(
+                "You are a member of Beta. Only team administrators can change projects and placements or remove published revisions.",
+              ),
+            )
+            .toBeVisible();
+          await expect.element(screen.getByRole("button", { name: "Unlink" })).toBeDisabled();
+          await expect
+            .element(screen.getByRole("button", { name: "Remove registry project" }))
+            .toBeDisabled();
+
+          await screen.getByRole("button", { name: "Show revisions" }).click();
+          await expect
+            .element(screen.getByRole("button", { name: "Remove from registry" }).first())
+            .toBeDisabled();
+        });
+      }),
+    ),
+);
+
+it.effect("keeps the two-way picker with no extra chrome for a user in one team", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      using harness = yield* setupHarness([legacySingleTeam]);
+      yield* Effect.promise(async () => {
+        await using screen = await render(
+          <RegistryContext.Provider value={harness.registry}>
+            <ConnectRegistrySettings />
+          </RegistryContext.Provider>,
+        );
+
+        await expect.element(screen.getByRole("button", { name: "Private Library" })).toBeVisible();
+        await expect.element(screen.getByRole("button", { name: "Team Library" })).toBeVisible();
+        expect(screen.getByRole("combobox", { name: "Library space" }).query()).toBeNull();
+      });
+    }),
+  ),
+);
+
+it.effect("carries the chosen team into ProjectRegistry and disables member project controls", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      using harness = yield* setupHarness([alphaTeam, betaTeam]);
+      yield* Effect.promise(async () => {
+        await using screen = await render(
+          <RegistryContext.Provider value={harness.registry}>
+            <ProjectRegistry
+              environmentId={envId}
+              projectId={ProjectId.make("unlinked-local")}
+              connected
+              savedEntries={[]}
+              inspected={null}
+            />
+          </RegistryContext.Provider>,
+        );
+
+        const picker = screen.getByRole("combobox", { name: "Library space" });
+        await expect.element(picker).toBeVisible();
+
+        await picker.click();
+        await page.getByRole("option", { name: "Alpha · Team admin" }).click();
+        await expect.element(screen.getByText("Connect registry project in Alpha")).toBeVisible();
+        await expect
+          .element(screen.getByRole("button", { name: "Register and link in Alpha" }))
+          .toBeVisible();
+
+        await picker.click();
+        await page.getByRole("option", { name: "Beta · Member" }).click();
+        await expect.element(screen.getByText("Connect registry project in Beta")).toBeVisible();
+        await expect.element(screen.getByRole("textbox", { name: "Project name" })).toBeDisabled();
+        await expect
+          .element(screen.getByRole("button", { name: "Register and link in Beta" }))
+          .toBeDisabled();
+      });
+    }),
+  ),
+);
