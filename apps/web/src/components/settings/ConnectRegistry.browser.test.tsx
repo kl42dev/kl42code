@@ -50,7 +50,12 @@ vi.mock("../../lib/runtime", () => ({
 }));
 vi.mock(import("../../state/environments"), async (original) => ({
   ...(await original()),
-  useEnvironments: () => ({ environments: [] }),
+  useEnvironments: () => ({
+    isReady: true,
+    networkStatus: "online" as const,
+    environments: [],
+    presentationById: new Map(),
+  }),
 }));
 
 import { ConnectRegistrySettings } from "./ConnectRegistrySettings";
