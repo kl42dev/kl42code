@@ -647,9 +647,19 @@ export function createTeamHostAdminController(input: {
           relay.isUnauthorized,
         );
         if (epoch !== scopeEpoch || state.selectedTeamId !== team.id) return;
-        const previous = grantCache.get(key);
-        if (previous && previous.approvalId !== result.approvalId) {
+        const currentLink = currentTeamLink(enrollmentId);
+        if (!currentLink || result.approvalId !== currentLink.approvalId) {
           grantCache.delete(key);
+          teamCache.delete(team.id);
+          update({
+            teamLinks:
+              state.teamLinks?.filter((item) => item.enrollmentId !== enrollmentId) ??
+              state.teamLinks,
+            grants: null,
+            grantsApprovalId: null,
+            grantError: "staleVersion",
+          });
+          return;
         }
         grantCache.set(key, { approvalId: result.approvalId, grants: result.grants });
         update({ grants: result.grants, grantsApprovalId: result.approvalId });
@@ -1761,7 +1771,12 @@ export function createTeamHostAdminController(input: {
           )
             return;
           if (profile !== null && !teamHostAllowsProfile(link.profile, profile)) return;
-          const expectedApprovalId = state.grantsApprovalId ?? link.approvalId;
+          if (state.grantsApprovalId !== link.approvalId) {
+            grantCache.delete(teamHostScopeKey(team.id, enrollmentId));
+            teamCache.delete(team.id);
+            throw new TeamHostAdminError({ reason: "staleVersion" });
+          }
+          const expectedApprovalId = link.approvalId;
           const updated = await relayScope.relay(
             (headers) =>
               relay.setScopedGrant!(headers, team.id, enrollmentId, user.userId, {

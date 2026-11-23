@@ -1523,4 +1523,87 @@ describe("team host administration", () => {
       }),
     ).toBe("unknown");
   });
+
+  it("invalidates link and grants together on approval mismatch between directory and grant read and requires a fresh read before editing grants", async () => {
+    const teamB = "22222222-2222-4222-8222-222222222222";
+    const memberUser = {
+      userId: "33333333-3333-4333-8333-333333333333",
+      username: "bob",
+      role: "member" as const,
+      enabled: true,
+    };
+    const { registry, session, relay: baseRelay, host: baseHost } = setup();
+    let directoryApprovalId = "approval-A";
+    const setScopedGrant = vi.fn<NonNullable<TeamHostRelayAdmin["setScopedGrant"]>>(
+      async (_headers, selectedTeamId, targetEnrollmentId, accountId, body) => ({
+        teamId: selectedTeamId,
+        enrollmentId: targetEnrollmentId,
+        approvalId: body.expectedApprovalId,
+        accountId,
+        grantId: "grant-b-2",
+        version: body.expectedVersion + 1,
+        enabled: body.enabled,
+        profile: body.profile ?? "viewer",
+        permissions: TEAM_HOST_PERMISSIONS[body.profile ?? "viewer"],
+      }),
+    );
+    const relay: TeamHostRelayAdmin = {
+      ...baseRelay,
+      capabilities: vi.fn(async () => ({ teamsV1: true, teamHostLinksV1: true })),
+      listMyTeams: vi.fn(async () => [
+        { id: teamB, name: "Beta", archivedAt: null, legacyDefault: false, role: "admin" as const },
+      ]),
+      listTeamMembers: vi.fn(async () => [memberUser]),
+      listTeamDirectory: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        hosts: [],
+        links: [
+          {
+            teamId: teamB,
+            environmentId,
+            enrollmentId,
+            approvalId: directoryApprovalId,
+            profile: "viewer" as const,
+            permissions: TEAM_HOST_PERMISSIONS.viewer,
+          },
+        ],
+      })),
+      listScopedEnrollments: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        enrollments: [],
+      })),
+      listScopedGrants: vi.fn(async () => ({
+        approvalId: "approval-B",
+        grants: [],
+      })),
+      setScopedGrant,
+    };
+
+    const controller = createTeamHostAdminController({
+      relay,
+      registry,
+      session,
+      host: () => baseHost,
+    });
+    await controller.refresh();
+    await controller.selectEnrollment(enrollmentId, environmentId);
+
+    // Mismatch between directory approval-A and grant read approval-B must invalidate both link and grants.
+    expect(controller.getSnapshot().grants).toBeNull();
+    expect(controller.getSnapshot().grantsApprovalId).toBeNull();
+    expect(controller.getSnapshot().teamLinks).toEqual([]);
+    expect(controller.getSnapshot().grantError).toBe("staleVersion");
+
+    await controller.setGrant(enrollmentId, memberUser, 0, "viewer");
+    expect(setScopedGrant).not.toHaveBeenCalled();
+
+    // After a fresh read where directory and grants agree on approval-B, editing grants succeeds.
+    directoryApprovalId = "approval-B";
+    await controller.refresh();
+    expect(controller.getSnapshot().teamLinks?.[0]?.approvalId).toBe("approval-B");
+    expect(controller.getSnapshot().grantsApprovalId).toBe("approval-B");
+    await controller.setGrant(enrollmentId, memberUser, 0, "viewer");
+    expect(setScopedGrant).toHaveBeenCalledOnce();
+    expect(setScopedGrant.mock.calls[0]?.[4].expectedApprovalId).toBe("approval-B");
+  });
 });
