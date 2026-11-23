@@ -12,6 +12,7 @@ import type {
   GatewayUsage,
 } from "./exchange.ts";
 import {
+  GatewayUpstreamLimitsRef,
   decodeJsonValue,
   isNonNegativeInteger,
   isPlainObject,
@@ -291,6 +292,8 @@ type OpenBlock =
   | {
       readonly kind: "tool_use";
       hasJsonDelta: boolean;
+      readonly argumentsChunks: string[];
+      argumentsBytes: number;
       readonly initialInput: Schema.JsonObject;
     };
 
@@ -298,9 +301,18 @@ type StopOutcome =
   | { readonly stopReason: "end-turn" | "tool-calls" | "max-output-tokens" }
   | { readonly stopReason: "stop-sequence"; readonly stopSequence: string };
 
-function createUpstreamMessagesDecoder(): SseEventDecoder {
+function isValidJsonObjectString(raw: string): boolean {
+  try {
+    return isPlainObject(decodeJsonValue(raw));
+  } catch {
+    return false;
+  }
+}
+
+function createUpstreamMessagesDecoder(maxToolArgumentsBytes: number): SseEventDecoder {
   let started = false;
   let terminated = false;
+  let completedToolCalls = 0;
   const openBlocks = new Map<number, OpenBlock>();
   const rawUsage: RawAnthropicUsage = {};
   let stopOutcome: StopOutcome | undefined;
@@ -382,6 +394,8 @@ function createUpstreamMessagesDecoder(): SseEventDecoder {
             openBlocks.set(index, {
               kind: "tool_use",
               hasJsonDelta: false,
+              argumentsChunks: [],
+              argumentsBytes: 0,
               initialInput: block.input as Schema.JsonObject,
             });
             return {
@@ -412,6 +426,11 @@ function createUpstreamMessagesDecoder(): SseEventDecoder {
               return fail({ code: "invalid-upstream-response" });
             }
             open.hasJsonDelta = true;
+            open.argumentsBytes += Buffer.byteLength(delta.partial_json, "utf8");
+            if (open.argumentsBytes > maxToolArgumentsBytes) {
+              return fail({ code: "invalid-upstream-response" });
+            }
+            open.argumentsChunks.push(delta.partial_json);
             return {
               events: [{ type: "tool-arguments-delta", index, partialJson: delta.partial_json }],
               done: false,
@@ -428,12 +447,26 @@ function createUpstreamMessagesDecoder(): SseEventDecoder {
           if (open === undefined) return fail({ code: "invalid-upstream-response" });
           openBlocks.delete(index);
           const events: GatewayEvent[] = [];
-          if (open.kind === "tool_use" && !open.hasJsonDelta) {
-            events.push({
-              type: "tool-arguments-delta",
-              index,
-              partialJson: JSON.stringify(open.initialInput),
-            });
+          if (open.kind === "tool_use") {
+            if (open.hasJsonDelta) {
+              const rawJson = open.argumentsChunks.join("");
+              if (rawJson.length === 0) {
+                events.push({
+                  type: "tool-arguments-delta",
+                  index,
+                  partialJson: JSON.stringify(open.initialInput),
+                });
+              } else if (!isValidJsonObjectString(rawJson)) {
+                return fail({ code: "invalid-upstream-response" });
+              }
+            } else {
+              events.push({
+                type: "tool-arguments-delta",
+                index,
+                partialJson: JSON.stringify(open.initialInput),
+              });
+            }
+            completedToolCalls += 1;
           }
           events.push({ type: "block-end", index });
           return { events, done: false };
@@ -467,7 +500,12 @@ function createUpstreamMessagesDecoder(): SseEventDecoder {
         }
 
         case "message_stop": {
-          if (!started || openBlocks.size > 0 || stopOutcome === undefined) {
+          if (
+            !started ||
+            openBlocks.size > 0 ||
+            stopOutcome === undefined ||
+            (stopOutcome.stopReason === "tool-calls" && completedToolCalls === 0)
+          ) {
             return fail({ code: "invalid-upstream-response" });
           }
           terminated = true;
@@ -515,13 +553,14 @@ export const callUpstreamMessages: GatewayUpstream = Effect.fn("GatewayUpstreamM
       ...("observedClientHeaderNames" in route ? KIMI_CODING_CLIENT_HEADERS : {}),
     };
 
+    const limits = yield* GatewayUpstreamLimitsRef;
     return yield* openUpstreamSseStream({
       routeId: route.id,
       wire: "messages",
       apiKey,
       body: encodedBody.success,
       extraHeaders,
-      decoder: createUpstreamMessagesDecoder(),
+      decoder: createUpstreamMessagesDecoder(limits.maxOutputBytes),
     });
   },
 );

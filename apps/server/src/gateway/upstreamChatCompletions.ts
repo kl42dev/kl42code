@@ -12,6 +12,7 @@ import type {
   GatewayUsage,
 } from "./exchange.ts";
 import {
+  GatewayUpstreamLimitsRef,
   decodeJsonValue,
   isNonNegativeInteger,
   isPlainObject,
@@ -288,12 +289,23 @@ interface OpenChatToolCall {
   readonly blockIndex: number;
   readonly callId: string;
   readonly name: string;
+  readonly argumentsChunks: string[];
+  argumentsBytes: number;
 }
 
-function createUpstreamChatCompletionsDecoder(): SseEventDecoder {
+function isValidJsonObjectString(raw: string): boolean {
+  try {
+    return isPlainObject(decodeJsonValue(raw));
+  } catch {
+    return false;
+  }
+}
+
+function createUpstreamChatCompletionsDecoder(maxToolArgumentsBytes: number): SseEventDecoder {
   let terminated = false;
   let nextBlockIndex = 0;
   let openTextBlockIndex: number | undefined;
+  let completedToolCalls = 0;
   const openToolCalls = new Map<number, OpenChatToolCall>();
   let stopReason: "end-turn" | "tool-calls" | "max-output-tokens" | undefined;
   let observedUsage: GatewayUsage | undefined;
@@ -303,20 +315,28 @@ function createUpstreamChatCompletionsDecoder(): SseEventDecoder {
     return { events: [{ type: "failed", failure }] as const, done: true };
   };
 
-  const closeOpenBlocks = (out: GatewayEvent[]) => {
+  const closeOpenBlocks = (out: GatewayEvent[]): boolean => {
+    const toolCalls = [...openToolCalls.values()].sort((a, b) => a.blockIndex - b.blockIndex);
+    for (const openCall of toolCalls) {
+      if (!isValidJsonObjectString(openCall.argumentsChunks.join(""))) {
+        return false;
+      }
+    }
     const indicesToClose: number[] = [];
     if (openTextBlockIndex !== undefined) {
       indicesToClose.push(openTextBlockIndex);
       openTextBlockIndex = undefined;
     }
-    for (const openCall of openToolCalls.values()) {
+    for (const openCall of toolCalls) {
       indicesToClose.push(openCall.blockIndex);
+      completedToolCalls += 1;
     }
     openToolCalls.clear();
     indicesToClose.sort((a, b) => a - b);
     for (const index of indicesToClose) {
       out.push({ type: "block-end", index });
     }
+    return true;
   };
 
   return {
@@ -329,7 +349,12 @@ function createUpstreamChatCompletionsDecoder(): SseEventDecoder {
           return fail({ code: "invalid-upstream-response" });
         }
         const events: GatewayEvent[] = [];
-        closeOpenBlocks(events);
+        if (!closeOpenBlocks(events)) {
+          return fail({ code: "invalid-upstream-response" });
+        }
+        if (stopReason === "tool-calls" && completedToolCalls === 0) {
+          return fail({ code: "invalid-upstream-response" });
+        }
         terminated = true;
         events.push({
           type: "completed",
@@ -384,8 +409,8 @@ function createUpstreamChatCompletionsDecoder(): SseEventDecoder {
             return fail({ code: "invalid-upstream-response" });
           }
           if (delta.content.length > 0) {
-            if (openToolCalls.size > 0) {
-              closeOpenBlocks(events);
+            if (openToolCalls.size > 0 && !closeOpenBlocks(events)) {
+              return fail({ code: "invalid-upstream-response" });
             }
             if (openTextBlockIndex === undefined) {
               openTextBlockIndex = nextBlockIndex++;
@@ -424,13 +449,25 @@ function createUpstreamChatCompletionsDecoder(): SseEventDecoder {
                 return fail({ code: "invalid-upstream-response" });
               }
               const blockIndex = nextBlockIndex++;
-              openToolCalls.set(rawToolCall.index, { blockIndex, callId, name });
+              const newCall: OpenChatToolCall = {
+                blockIndex,
+                callId,
+                name,
+                argumentsChunks: [],
+                argumentsBytes: 0,
+              };
+              openToolCalls.set(rawToolCall.index, newCall);
               events.push({ type: "tool-call-start", index: blockIndex, callId, name });
               if (fn?.arguments !== undefined && fn.arguments !== null) {
                 if (typeof fn.arguments !== "string") {
                   return fail({ code: "invalid-upstream-response" });
                 }
                 if (fn.arguments.length > 0) {
+                  newCall.argumentsBytes += Buffer.byteLength(fn.arguments, "utf8");
+                  if (newCall.argumentsBytes > maxToolArgumentsBytes) {
+                    return fail({ code: "invalid-upstream-response" });
+                  }
+                  newCall.argumentsChunks.push(fn.arguments);
                   events.push({
                     type: "tool-arguments-delta",
                     index: blockIndex,
@@ -450,6 +487,11 @@ function createUpstreamChatCompletionsDecoder(): SseEventDecoder {
                   return fail({ code: "invalid-upstream-response" });
                 }
                 if (fn.arguments.length > 0) {
+                  existing.argumentsBytes += Buffer.byteLength(fn.arguments, "utf8");
+                  if (existing.argumentsBytes > maxToolArgumentsBytes) {
+                    return fail({ code: "invalid-upstream-response" });
+                  }
+                  existing.argumentsChunks.push(fn.arguments);
                   events.push({
                     type: "tool-arguments-delta",
                     index: existing.blockIndex,
@@ -473,7 +515,6 @@ function createUpstreamChatCompletionsDecoder(): SseEventDecoder {
         } else {
           return fail({ code: "invalid-upstream-response" });
         }
-        closeOpenBlocks(events);
       }
 
       return { events, done: false };
@@ -501,11 +542,12 @@ export const callUpstreamChatCompletions: GatewayUpstream = Effect.fn(
     return yield* Effect.fail(encodedBody.failure);
   }
 
+  const limits = yield* GatewayUpstreamLimitsRef;
   return yield* openUpstreamSseStream({
     routeId: route.id,
     wire: "chat-completions",
     apiKey,
     body: encodedBody.success,
-    decoder: createUpstreamChatCompletionsDecoder(),
+    decoder: createUpstreamChatCompletionsDecoder(limits.maxOutputBytes),
   });
 });

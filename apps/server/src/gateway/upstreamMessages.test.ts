@@ -1043,4 +1043,106 @@ describe("upstreamMessages", () => {
         expect(benign.at(-1)).toMatchObject({ type: "completed", stopReason: "end-turn" });
       }),
   );
+
+  it.live(
+    "fails without block-end or completion on malformed tool JSON or tool_use stop without valid calls",
+    () =>
+      Effect.gen(function* () {
+        const msgStart = {
+          type: "message_start",
+          message: { id: "m_tool_bad", type: "message", role: "assistant", content: [], usage: {} },
+        };
+        const scenarios: readonly {
+          readonly name: string;
+          readonly payloads: readonly Readonly<Record<string, unknown>>[];
+        }[] = [
+          {
+            name: "truncated-json",
+            payloads: [
+              msgStart,
+              {
+                type: "content_block_start",
+                index: 0,
+                content_block: { type: "tool_use", id: "call_1", name: "fixture_echo", input: {} },
+              },
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "input_json_delta", partial_json: '{"value":' },
+              },
+              { type: "content_block_stop", index: 0 },
+              { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: {} },
+              { type: "message_stop" },
+            ],
+          },
+          {
+            name: "non-object-json",
+            payloads: [
+              msgStart,
+              {
+                type: "content_block_start",
+                index: 0,
+                content_block: { type: "tool_use", id: "call_1", name: "fixture_echo", input: {} },
+              },
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "input_json_delta", partial_json: '["not","an","object"]' },
+              },
+              { type: "content_block_stop", index: 0 },
+              { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: {} },
+              { type: "message_stop" },
+            ],
+          },
+          {
+            name: "tool-stop-with-no-calls",
+            payloads: [
+              msgStart,
+              { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "text_delta", text: "no tool here" },
+              },
+              { type: "content_block_stop", index: 0 },
+              { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: {} },
+              { type: "message_stop" },
+            ],
+          },
+        ];
+
+        let idx = 0;
+        const origin = yield* startHttpStub((_req, res) => {
+          const current = scenarios[idx++];
+          if (current !== undefined) {
+            writeSsePayloads(res, current.payloads);
+            return;
+          }
+          res.writeHead(500).end();
+        });
+
+        for (const scenario of scenarios) {
+          const events = yield* Effect.scoped(
+            callUpstreamMessages(glmRoute.id, FIXTURE_KEY, firstRoundRequest).pipe(
+              Effect.flatMap(Stream.runCollect),
+            ),
+          ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+          expect(events.at(-1), scenario.name).toEqual({
+            type: "failed",
+            failure: { code: "invalid-upstream-response" },
+          });
+          expect(
+            events.some((e) => e.type === "completed"),
+            scenario.name,
+          ).toBe(false);
+          if (scenario.name !== "tool-stop-with-no-calls") {
+            expect(
+              events.some((e) => e.type === "block-end"),
+              scenario.name,
+            ).toBe(false);
+          }
+        }
+      }),
+  );
 });

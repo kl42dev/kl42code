@@ -771,4 +771,107 @@ describe("upstreamChatCompletions", () => {
         expect(benign.at(-1)).toMatchObject({ type: "completed", stopReason: "end-turn" });
       }),
   );
+
+  it.live(
+    "fails without block-end or completion on malformed tool JSON, missing [DONE], or empty tool_calls stop",
+    () =>
+      Effect.gen(function* () {
+        const chunk = (delta: Record<string, unknown>, finishReason: string | null = null) => ({
+          id: "c_tool_bad",
+          object: "chat.completion.chunk",
+          choices: [{ index: 0, delta, finish_reason: finishReason }],
+        });
+
+        const scenarios: readonly {
+          readonly name: string;
+          readonly payloads: readonly (Readonly<Record<string, unknown>> | string)[];
+        }[] = [
+          {
+            name: "truncated-json",
+            payloads: [
+              chunk({
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_1",
+                    type: "function",
+                    function: { name: "fixture_echo", arguments: '{"value":' },
+                  },
+                ],
+              }),
+              chunk({}, "tool_calls"),
+              "[DONE]",
+            ],
+          },
+          {
+            name: "non-object-json",
+            payloads: [
+              chunk({
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_1",
+                    type: "function",
+                    function: { name: "fixture_echo", arguments: "[1,2]" },
+                  },
+                ],
+              }),
+              chunk({}, "tool_calls"),
+              "[DONE]",
+            ],
+          },
+          {
+            name: "missing-done-after-tool-finish",
+            payloads: [
+              chunk({
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_1",
+                    type: "function",
+                    function: { name: "fixture_echo", arguments: '{"value":"ok"}' },
+                  },
+                ],
+              }),
+              chunk({}, "tool_calls"),
+            ],
+          },
+          {
+            name: "tool-stop-with-no-calls",
+            payloads: [chunk({ content: "just text" }), chunk({}, "tool_calls"), "[DONE]"],
+          },
+        ];
+
+        let idx = 0;
+        const origin = yield* startHttpStub((_req, res) => {
+          const current = scenarios[idx++];
+          if (current !== undefined) {
+            writeDataOnlySse(res, current.payloads);
+            return;
+          }
+          res.writeHead(500).end();
+        });
+
+        for (const scenario of scenarios) {
+          const events = yield* Effect.scoped(
+            callUpstreamChatCompletions(flashRoute.id, FIXTURE_KEY, firstRoundRequest).pipe(
+              Effect.flatMap(Stream.runCollect),
+            ),
+          ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+          expect(events.at(-1), scenario.name).toEqual({
+            type: "failed",
+            failure: { code: "invalid-upstream-response" },
+          });
+          expect(
+            events.some((e) => e.type === "completed"),
+            scenario.name,
+          ).toBe(false);
+          expect(
+            events.some((e) => e.type === "block-end"),
+            scenario.name,
+          ).toBe(false);
+        }
+      }),
+  );
 });

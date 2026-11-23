@@ -740,4 +740,140 @@ describe("messages frontend", () => {
         }
       }),
   );
+
+  it.live(
+    "never emits content_block_stop or message_stop when streaming tool calls are incomplete",
+    () =>
+      Effect.gen(function* () {
+        let chatCall = 0;
+        const origin = yield* startHttpStub((req, res) => {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          if (req.url === "/api/anthropic/v1/messages") {
+            const payloads = [
+              {
+                type: "message_start",
+                message: {
+                  id: "m_bad",
+                  type: "message",
+                  role: "assistant",
+                  content: [],
+                  usage: {},
+                },
+              },
+              {
+                type: "content_block_start",
+                index: 0,
+                content_block: { type: "tool_use", id: "call_1", name: "fixture_echo", input: {} },
+              },
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "input_json_delta", partial_json: '{"value":' },
+              },
+              { type: "content_block_stop", index: 0 },
+              { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: {} },
+              { type: "message_stop" },
+            ];
+            for (const p of payloads) {
+              res.write(`event: ${p.type}\ndata: ${JSON.stringify(p)}\n\n`);
+            }
+            res.end();
+            return;
+          }
+          chatCall += 1;
+          const chatPayloads =
+            chatCall === 1
+              ? [
+                  {
+                    id: "c1",
+                    object: "chat.completion.chunk",
+                    choices: [
+                      {
+                        index: 0,
+                        delta: {
+                          tool_calls: [
+                            {
+                              index: 0,
+                              id: "call_1",
+                              type: "function",
+                              function: { name: "fixture_echo", arguments: '{"value":' },
+                            },
+                          ],
+                        },
+                        finish_reason: null,
+                      },
+                    ],
+                  },
+                  {
+                    id: "c1",
+                    object: "chat.completion.chunk",
+                    choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+                  },
+                  "[DONE]",
+                ]
+              : [
+                  {
+                    id: "c2",
+                    object: "chat.completion.chunk",
+                    choices: [
+                      {
+                        index: 0,
+                        delta: {
+                          tool_calls: [
+                            {
+                              index: 0,
+                              id: "call_1",
+                              type: "function",
+                              function: { name: "fixture_echo", arguments: '{"value":"ok"}' },
+                            },
+                          ],
+                        },
+                        finish_reason: null,
+                      },
+                    ],
+                  },
+                  {
+                    id: "c2",
+                    object: "chat.completion.chunk",
+                    choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+                  },
+                ];
+          for (const p of chatPayloads) {
+            const data = typeof p === "string" ? p : JSON.stringify(p);
+            res.write(`data: ${data}\n\n`);
+          }
+          res.end();
+        });
+
+        for (const [model, upstream] of [
+          ["glm-5.3", callUpstreamMessages],
+          ["glm-5.3-flash", callUpstreamChatCompletions],
+          ["glm-5.3-flash", callUpstreamChatCompletions],
+        ] as const) {
+          const result = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const res = yield* executeMessagesExchange({
+                vendor: "glm",
+                path: "/v1/messages?beta=true",
+                body: {
+                  model,
+                  max_tokens: 64,
+                  stream: true,
+                  messages: [{ role: "user", content: "hi" }],
+                },
+                apiKey: FIXTURE_KEY,
+                upstream,
+              });
+              expect(res.kind).toBe("sse");
+              if (res.kind !== "sse") throw new Error("Expected SSE");
+              return parseSseFrames(yield* Stream.runCollect(res.stream));
+            }),
+          ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+          expect(result.some((f) => f.event === "content_block_stop")).toBe(false);
+          expect(result.some((f) => f.event === "message_stop")).toBe(false);
+          expect(result.at(-1)?.event).toBe("error");
+        }
+      }),
+  );
 });
