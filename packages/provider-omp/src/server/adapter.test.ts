@@ -212,6 +212,7 @@ const makeFakeOmp = Effect.gen(function* () {
       Effect.andThen(Deferred.succeed(startup, undefined)),
     ),
     getPlanMode: () => planModeEnabled,
+    clearRequests: Queue.clear(requests),
     useLegacyDialogs: () => {
       askDialogSupported = false;
     },
@@ -624,6 +625,7 @@ describe("OmpAdapterV2", () => {
           yield* fileSystem.writeFileString(host.resolveAttachmentPath(badImage)!, "<svg/>");
         }
         const fake = yield* makeFakeOmp;
+        fake.setCapabilities({ nativePlanReview: 1 });
         const { runtime, takeEvent } = yield* openRuntime(fake).pipe(
           Effect.provideService(ProviderHost.ProviderHost, {
             ...host,
@@ -647,18 +649,28 @@ describe("OmpAdapterV2", () => {
               : /reattach/i;
         const rejectedText = scenario === "compact" ? "/compact" : "Read all attachments.";
         if (scenario !== "native") {
+          yield* fake.clearRequests;
           const result = yield* startTurn(
             runtime,
             providerThread,
-            "default",
+            "openai/rejected",
             refused,
             rejectedText,
+            {
+              ...modelSelection("openai/rejected"),
+              options: [{ id: "thinking", value: "high" }],
+            },
           ).pipe(Effect.result);
           assert.match(
             knownProviderFailureMessage(result._tag === "Failure" ? result.failure : undefined) ??
               "",
             reason,
           );
+          assert.isEmpty(
+            yield* fake.clearRequests,
+            "a refused turn must not send model, thinking, plan mode or session name changes",
+          );
+          assert.isTrue(fake.getPlanMode());
         }
         yield* startTurn(runtime, providerThread, "default", [file, image], "Read the image.");
         const started = yield* fake.takeRequest("prompt");
