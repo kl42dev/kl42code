@@ -1651,7 +1651,6 @@ export const layer = Layer.effect(
         }
         if (activePromptSkillsByName(heldSkills(provider, cwd, undefined, now)).has(key))
           return "some" as const;
-        if (cwd === null) continue;
         const inventory = yield* registry.workspaceSkillInventory({
           instanceId: provider.instanceId,
           cwd,

@@ -3681,6 +3681,8 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       let retainMissing = false;
       let replaceAfterRead = false;
       let linkAfterRead = false;
+      let acpPending = false;
+      const acp = providerOf("acpRegistry", {});
       const replaceShown = Effect.gen(function* () {
         if (!replaceAfterRead) return;
         replaceAfterRead = false;
@@ -3718,7 +3720,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           for (const skill of listed) {
             if (retainMissing || (yield* exists(skill.path))) kept.push(skill);
           }
-          return [makeProvider({ skills: kept, workspace: { cwd: workspace, skills: kept } })];
+          return [makeProvider({ skills: kept, workspace: { cwd: workspace, skills: kept } }), acp];
         });
       const layer = ActivePrompts.layer.pipe(
         Layer.provide(
@@ -3740,13 +3742,19 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
               refreshWorkspaceSnapshot: () => current(),
               invalidateWorkspaceCatalogs: () => Effect.void,
               personalSkillReaders: () => Effect.succeed(new Set()),
-              workspaceSkillInventory: () =>
-                current().pipe(
-                  Effect.map((providers) => ({
-                    outcome: "current" as const,
-                    snapshot: providers[0]?.workspaceSnapshots?.[0],
-                  })),
-                ),
+              workspaceSkillInventory: ({ instanceId: id, cwd }) =>
+                id === acp.instanceId
+                  ? Effect.succeed(
+                      cwd === null && acpPending
+                        ? { outcome: "missing", snapshot: undefined }
+                        : { outcome: "unsupported" },
+                    )
+                  : current().pipe(
+                      Effect.map((providers) => ({
+                        outcome: "current" as const,
+                        snapshot: providers[0]?.workspaceSnapshots?.[0],
+                      })),
+                    ),
             }),
             layerInstances(["claudeAgent"], () =>
               Effect.succeed([{ directory: managedRoot, kind: "plugin" }]),
@@ -3879,6 +3887,15 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         assert.equal((yield* service.readSkill(at)).body, "Other.");
         // An older client that sends no fileId or revision deletes the current file as before.
         assert.equal((yield* service.deleteSkill(at)).remaining, "none");
+
+        // A machine-status provider that is still listing skills cannot confirm this was the last.
+        yield* writeSkill(path.join(home, ".claude/skills"), "rule", "Personal.");
+        acpPending = true;
+        const machineDelete = yield* service.deleteSkill({ ...at, cwd: null });
+        assert.deepEqual(
+          { remains: machineDelete.remaining, exists: yield* fs.exists(other.file) },
+          { remains: "unknown", exists: false },
+        );
       }).pipe(Effect.provide(layer));
     }),
   );
