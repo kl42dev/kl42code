@@ -7,10 +7,14 @@ import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests spawn child Node processes to observe process survival on pre-header abort and timeout.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeEvents from "node:events";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run loopback HTTP/TLS stubs to verify fixed-origin upstream behavior.
 import * as NodeHttp from "node:http";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run a loopback HTTPS stub with a self-signed certificate to verify TLS refusal.
 import * as NodeHttps from "node:https";
+import * as NodePath from "node:path";
 import * as NodeStreamConsumers from "node:stream/consumers";
 
 import { findGatewayRoute, GatewayUpstreamDestination } from "./catalog.ts";
@@ -623,6 +627,95 @@ describe("upstreamMessages", () => {
         yield* Fiber.interrupt(consumer);
         yield* Scope.close(scope, Exit.void);
         yield* Deferred.await(serverObservedClose);
+      }),
+  );
+
+  it.live(
+    "survives abort and connect timeout before response headers without unhandled errors",
+    () =>
+      Effect.gen(function* () {
+        const serverRoot = NodePath.resolve(import.meta.dirname, "../..");
+        const childScript = [
+          'import * as Effect from "effect/Effect";',
+          'import * as Fiber from "effect/Fiber";',
+          'import * as Redacted from "effect/Redacted";',
+          'import * as Result from "effect/Result";',
+          'import { findGatewayRoute, GatewayUpstreamDestination } from "./src/gateway/catalog.ts";',
+          'import { DEFAULT_GATEWAY_UPSTREAM_LIMITS, GatewayUpstreamLimitsRef } from "./src/gateway/upstreamHttp.ts";',
+          'import { callUpstreamMessages } from "./src/gateway/upstreamMessages.ts";',
+          "const origin = process.argv[1];",
+          "const mode = process.argv[2];",
+          'const route = Result.getOrThrow(findGatewayRoute("glm", "glm-5.3"));',
+          'const credential = Redacted.make("fixture-only-preheader-key");',
+          'const req = { input: [{ role: "user", content: [{ type: "text", text: "Hello" }] }], tools: [] };',
+          "const op = callUpstreamMessages(route, credential, req).pipe(",
+          "  Effect.scoped,",
+          "  Effect.provideService(GatewayUpstreamDestination, (r) => new URL(r.path, origin)),",
+          ");",
+          'if (mode === "timeout") {',
+          "  const res = await Effect.runPromise(",
+          "    op.pipe(",
+          "      Effect.provideService(GatewayUpstreamLimitsRef, {",
+          "        ...DEFAULT_GATEWAY_UPSTREAM_LIMITS,",
+          "        connectTimeoutMs: 50,",
+          "      }),",
+          "      Effect.result,",
+          "    ),",
+          "  );",
+          '  console.log(JSON.stringify({ code: Result.isFailure(res) ? res.failure.code : "ok" }));',
+          "} else {",
+          "  const fiber = Effect.runFork(op);",
+          '  await new Promise((resolve) => { process.stdin.resume(); process.stdin.once("end", resolve); });',
+          "  await Effect.runPromise(Fiber.interrupt(fiber));",
+          "  console.log(JSON.stringify({ interrupted: true }));",
+          "}",
+        ].join("\n");
+
+        for (const mode of ["abort", "timeout"] as const) {
+          const admitted = yield* Deferred.make<void>();
+          const socketClosed = yield* Deferred.make<void>();
+          const origin = yield* startHttpStub((req) => {
+            req.resume();
+            req.socket.once("close", () => {
+              Deferred.doneUnsafe(socketClosed, Exit.void);
+            });
+            Deferred.doneUnsafe(admitted, Exit.void);
+          });
+
+          const child = NodeChildProcess.spawn(
+            process.execPath,
+            ["--input-type=module", "-e", childScript, origin, mode],
+            {
+              cwd: serverRoot,
+              env: { PATH: process.env.PATH, HOME: process.env.HOME },
+              stdio: ["pipe", "pipe", "pipe"],
+            },
+          );
+          let stdout = "";
+          let stderr = "";
+          child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+            stdout += chunk;
+          });
+          child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+            stderr += chunk;
+          });
+
+          yield* Deferred.await(admitted);
+          child.stdin.end();
+
+          const [exitCode] = yield* Effect.promise(
+            () => NodeEvents.once(child, "close") as Promise<[number | null, string | null]>,
+          );
+          yield* Deferred.await(socketClosed);
+
+          expect(exitCode, `mode=${mode} stderr=${stderr}`).toBe(0);
+          const parsed = decodeJsonValue(stdout.trim());
+          if (mode === "timeout") {
+            expect(parsed).toEqual({ code: "timeout" });
+          } else {
+            expect(parsed).toEqual({ interrupted: true });
+          }
+        }
       }),
   );
 });

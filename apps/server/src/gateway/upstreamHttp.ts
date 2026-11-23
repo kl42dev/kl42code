@@ -237,6 +237,8 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
       ...options.extraHeaders,
     };
 
+    const swallowError = () => {};
+
     let outgoing: NodeHttp.ClientRequest | undefined;
     let incoming: NodeHttp.IncomingMessage | undefined;
 
@@ -255,6 +257,8 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
       (resume) => {
         let settled = false;
         const onResponse = (response: NodeHttp.IncomingMessage) => {
+          // Keep an error listener attached through response teardown.
+          response.on("error", swallowError);
           if (settled) {
             response.destroy();
             return;
@@ -293,11 +297,17 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
                 onResponse,
               );
         outgoing = request;
-        request.once("error", onError);
+        // Keep error listeners attached on the request and socket until close (including interrupt/timeout teardown).
+        request.on("error", onError);
+        request.on("socket", (socket) => {
+          socket.on("error", swallowError);
+        });
+        if (request.socket !== null) {
+          request.socket.on("error", swallowError);
+        }
         request.end(bodyBytes);
 
         return Effect.sync(() => {
-          request.off("error", onError);
           if (!settled) {
             settled = true;
             destroyHandles();
