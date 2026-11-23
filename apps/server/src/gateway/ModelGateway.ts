@@ -20,6 +20,8 @@ import * as Stream from "effect/Stream";
 import { gatewayRoutes, type GatewayRoute } from "./catalog.ts";
 
 const LOOPBACK = "127.0.0.1";
+const MAX_UNADMITTED_CONNECTIONS = 32;
+const HEADER_DEADLINE = "5 seconds";
 const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
 const MAX_EXCHANGES_PER_GRANT = 2;
 const paths = { responses: "/v1/responses", messages: "/v1/messages?beta=true" } as const;
@@ -302,12 +304,16 @@ const bind = Effect.fn("ModelGateway.bind")(function* (server: NodeHttp.Server) 
 });
 
 const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions) {
-  const exchanges = yield* FiberSet.make<void>();
-  const runExchange = yield* FiberSet.runtime(exchanges)();
+  const socketTasks = yield* FiberSet.make<void>();
+  const runSocketTask = yield* FiberSet.runtime(socketTasks)();
   const startLock = yield* Semaphore.make(1);
   const stopping = yield* Deferred.make<void>();
-  const sockets = new Map<NodeNet.Socket, "unclaimed" | "claimed">();
+  const sockets = new Map<
+    NodeNet.Socket,
+    { headerDeadline: AbortController | undefined; admitted: boolean }
+  >();
   const grants = new Set<GrantRecord>();
+  let unadmittedConnections = 0;
   let authority: string | undefined;
   let closing = false;
   let generation = 0;
@@ -325,12 +331,14 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
     const socket = request.socket;
     request.on("error", () => {});
     response.on("error", () => socket.destroy());
-    if (closing || sockets.get(socket) !== "unclaimed") {
+    const connection = sockets.get(socket);
+    if (closing || connection?.headerDeadline === undefined) {
       socket.destroy();
       return;
     }
     // One request per socket lets revocation close exactly the grant's connections.
-    sockets.set(socket, "claimed");
+    connection.headerDeadline.abort();
+    connection.headerDeadline = undefined;
 
     const protocol = refusalProtocol(request.url);
     const path = paths[protocol];
@@ -359,6 +367,8 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
     }
 
     const controller = new AbortController();
+    connection.admitted = true;
+    unadmittedConnections--;
     grant.inFlight++;
     grant.sockets.set(socket, controller);
     socket.once("close", () => {
@@ -366,7 +376,7 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
       controller.abort();
     });
 
-    runExchange(
+    runSocketTask(
       privateExecution(
         Effect.scoped(
           Effect.gen(function* () {
@@ -400,7 +410,11 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
     );
   }
 
-  const server = NodeHttp.createServer({ requireHostHeader: false }, onRequest);
+  // The socket deadline replaces Node's periodic header/body timeout checks.
+  const server = NodeHttp.createServer(
+    { requireHostHeader: false, headersTimeout: 0, requestTimeout: 0 },
+    onRequest,
+  );
   // Node must preserve duplicates inside its bounded HTTP header buffer.
   server.maxHeadersCount = 0;
   server.on("error", () => {});
@@ -409,9 +423,30 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
   server.on("checkExpectation", onRequest);
   server.on("connection", (socket) => {
     socket.on("error", () => {});
-    if (closing) socket.destroy();
-    sockets.set(socket, "unclaimed");
-    socket.once("close", () => sockets.delete(socket));
+    if (closing || unadmittedConnections >= MAX_UNADMITTED_CONNECTIONS) {
+      socket.destroy();
+      return;
+    }
+
+    const headerDeadline = new AbortController();
+    const connection = { headerDeadline, admitted: false };
+    sockets.set(socket, connection);
+    unadmittedConnections++;
+    socket.once("close", () => {
+      if (!connection.admitted) unadmittedConnections--;
+      headerDeadline.abort();
+      sockets.delete(socket);
+    });
+    runSocketTask(
+      Effect.sleep(HEADER_DEADLINE).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            socket.destroy();
+          }),
+        ),
+      ),
+      { signal: headerDeadline.signal },
+    );
   });
 
   const closeServer = Effect.promise(
@@ -424,7 +459,7 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
       for (const grant of grants) endGrant(grant);
       for (const socket of sockets.keys()) socket.destroy();
       yield* startLock.withPermit(closeServer);
-      yield* FiberSet.clear(exchanges);
+      yield* FiberSet.clear(socketTasks);
     }),
   );
 

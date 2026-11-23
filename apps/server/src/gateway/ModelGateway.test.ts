@@ -17,6 +17,7 @@ import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import * as PreviewTunnel from "../preview/PreviewTunnel.ts";
@@ -601,17 +602,19 @@ const openExchange = Effect.fn("GatewayTest.openExchange")(function* (grant: Gra
     Effect.sync(() => {
       const data = Promise.withResolvers<string>();
       const closed = Promise.withResolvers<void>();
+      const reply = Promise.withResolvers<NodeHttp.IncomingMessage>();
       const request = NodeHttp.request(
         { ...requestOptions(grant.baseUrl, path), headers: { authorization: bearer(grant) } },
         (response) => {
           response.on("error", () => {});
           response.on("data", (bytes: Buffer) => data.resolve(bytes.toString()));
+          reply.resolve(response);
         },
       );
       request.on("error", () => {});
       request.once("close", () => closed.resolve());
       request.end("{}");
-      return { request, firstChunk: data.promise, closed: closed.promise };
+      return { request, firstChunk: data.promise, closed: closed.promise, reply: reply.promise };
     }),
     ({ request, closed }) =>
       Effect.promise(async () => {
@@ -619,6 +622,42 @@ const openExchange = Effect.fn("GatewayTest.openExchange")(function* (grant: Gra
         await closed;
       }),
   );
+});
+
+const startGateway = Effect.fn("GatewayTest.startGateway")(function* (
+  handler: ModelGateway.GatewayHandler,
+) {
+  const listen = yield* Effect.acquireRelease(
+    Effect.sync(() => vi.spyOn(NodeHttp.Server.prototype, "listen")),
+    (spy) => Effect.sync(() => spy.mockRestore()),
+  );
+  const context = yield* Layer.build(fixtureLayer(handler));
+  const gateway = Context.get(context, ModelGateway.ModelGateway);
+  const grant = yield* gateway.acquireGrant(codexGrant);
+  const server = listen.mock.contexts[0];
+  if (!(server instanceof NodeHttp.Server)) throw new Error("Gateway fixture did not bind.");
+  return { grant, server };
+});
+
+const connectToGateway = Effect.fn("GatewayTest.connectToGateway")(function* (
+  server: NodeHttp.Server,
+  baseUrl: string,
+) {
+  const accepted = Promise.withResolvers<NodeNet.Socket>();
+  const client = yield* Effect.acquireRelease(
+    Effect.sync(() => {
+      server.once("connection", accepted.resolve);
+      const address = new URL(baseUrl);
+      return NodeNet.connect(Number(address.port), address.hostname).on("error", () => {});
+    }),
+    (socket) =>
+      Effect.sync(() => {
+        server.off("connection", accepted.resolve);
+        socket.destroy();
+      }),
+  );
+  const peer = yield* Effect.promise(() => accepted.promise);
+  return { client, peer };
 });
 
 it.live("leaves the body unread at capacity and permits another grant's exchange", () =>
@@ -673,6 +712,67 @@ it.live("leaves the body unread at capacity and permits another grant's exchange
 );
 
 const sseFixtureFrame = "event: fixture\ndata: {}\n\n";
+
+it.effect("caps pre-admission sockets without counting admitted exchanges", () =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>();
+    const { grant, server } = yield* startGateway(() =>
+      Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
+    );
+    yield* openExchange(grant, responses.request.path);
+    yield* Deferred.await(entered);
+
+    const waiting = yield* Effect.forEach(Array.from({ length: 32 }), () =>
+      connectToGateway(server, grant.baseUrl),
+    );
+    expect(waiting.filter(({ peer }) => !peer.destroyed)).toHaveLength(32);
+    const overflow = yield* connectToGateway(server, grant.baseUrl);
+    expect(overflow.peer.destroyed).toBe(true);
+
+    const oldest = waiting[0]!;
+    const closed = Promise.withResolvers<void>();
+    oldest.peer.once("close", () => closed.resolve());
+    oldest.client.destroy();
+    yield* Effect.promise(() => closed.promise);
+    const replacement = yield* connectToGateway(server, grant.baseUrl);
+    expect(replacement.peer.destroyed).toBe(false);
+  }),
+);
+
+it.effect("expires incomplete headers on a fixed deadline while streaming continues", () =>
+  Effect.gen(function* () {
+    const finish = yield* Deferred.make<void>();
+    const { grant, server } = yield* startGateway(() =>
+      Effect.succeed({
+        kind: "sse",
+        status: 200,
+        body: Stream.concat(
+          Stream.make(sseFixtureFrame),
+          Stream.fromEffect(Deferred.await(finish).pipe(Effect.as(sseFixtureFrame))),
+        ),
+      }),
+    );
+    const exchange = yield* openExchange(grant, responses.request.path);
+    expect(yield* Effect.promise(() => exchange.firstChunk)).toBe(sseFixtureFrame);
+    const { client, peer } = yield* connectToGateway(server, grant.baseUrl);
+
+    yield* TestClock.adjust("4 seconds");
+    const received = Promise.withResolvers<void>();
+    peer.once("data", () => received.resolve());
+    client.write("POST /v1/responses HTTP/1.1\r\n");
+    yield* Effect.promise(() => received.promise);
+    expect(peer.destroyed).toBe(false);
+    yield* TestClock.adjust("1 second");
+    expect(peer.destroyed).toBe(true);
+
+    expect(server.requestTimeout).toBe(0);
+    yield* TestClock.adjust("5 minutes");
+    yield* Deferred.succeed(finish, undefined);
+    yield* Effect.promise(() => exchange.closed);
+    const reply = yield* Effect.promise(() => exchange.reply);
+    expect(reply.complete).toBe(true);
+  }),
+);
 
 it.live("aborts an active event stream and closes its socket on route revocation", () =>
   Effect.gen(function* () {
