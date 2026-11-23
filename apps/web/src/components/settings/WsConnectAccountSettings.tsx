@@ -28,6 +28,7 @@ import { TeamHostManagement } from "./TeamHostManagement";
 import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
 import { WsConnectAccounts } from "./WsConnectAccounts";
 import { WsConnectActivation } from "./WsConnectActivation";
+import { WsConnectSessions } from "./WsConnectSessions";
 
 export function WsConnectAccountSettings() {
   const searchableSetting = useSearchableSetting();
@@ -205,6 +206,13 @@ function AccountPanel({
             <CredentialField label={gt("Current password")} name="currentPassword" />
             <CredentialField label={gt("New password")} name="newPassword" />
           </AccountForm>
+          {invitations && settings ? (
+            <WsConnectSessions
+              key={settings.key}
+              settings={settings}
+              accountId={capabilities?.teamsV1 ? account.userId : undefined}
+            />
+          ) : null}
           {origin.startsWith("https:") ? <TeamHostMemberPanel /> : null}
           {account.role === "admin" ? (
             <>
