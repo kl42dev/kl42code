@@ -804,11 +804,7 @@ function imageBodyOmission(value: LogValue): OmittedMediaMetadata | undefined {
   return undefined;
 }
 
-function sanitizeString(
-  value: string,
-  depth: number,
-  jsonDepth: number,
-): string | OmittedMediaMetadata {
+function sanitizeString(value: string, jsonDepth: number): string | OmittedMediaMetadata {
   const trimmed = value.trim();
   const standalone = parseStandaloneImageDataUrl(trimmed);
   if (standalone !== null) return standalone;
@@ -828,7 +824,7 @@ function sanitizeString(
       try {
         const parsed = JSON.parse(trimmed) as LogValue;
         if (!fitsRecordNodes(parsed)) return OPAQUE_OMITTED_MEDIA;
-        const sanitized = sanitizePlainValue(parsed, depth + 1, jsonDepth + 1);
+        const sanitized = sanitizePlainValue(parsed, 0, jsonDepth + 1);
         if (sanitized === parsed) return value;
         return fitsRecordNodes(sanitized) ? JSON.stringify(sanitized) : OPAQUE_OMITTED_MEDIA;
       } catch {
@@ -853,7 +849,7 @@ function sanitizePlainValue(
 ): LogValue {
   if (depth > MAX_RECORD_DEPTH) return OPAQUE_OMITTED_MEDIA;
   if (typeof value === "string") {
-    const sanitized = sanitizeString(value, depth, jsonDepth);
+    const sanitized = sanitizeString(value, jsonDepth);
     return depth === MAX_RECORD_DEPTH && typeof sanitized !== "string"
       ? formatOmittedMediaPlaceholder(sanitized)
       : sanitized;
@@ -912,7 +908,7 @@ function sanitizePlainValue(
         continue;
       }
     }
-    const inspectedKey = sanitizeString(key, depth + 1, jsonDepth);
+    const inspectedKey = sanitizeString(key, jsonDepth);
     let safeKey = key;
     if (inspectedKey !== key) {
       changed = true;
