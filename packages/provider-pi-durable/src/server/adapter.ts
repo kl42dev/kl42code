@@ -11,6 +11,7 @@ import {
   type OrchestrationV2ProviderThread,
   type ProviderInstanceId,
   type ProviderTurnId,
+  type RuntimeMode,
   type ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -18,6 +19,7 @@ import {
   type PiDurableBinding,
   type PiDurableDeliveryIdentity,
   type PiDurableExecution,
+  type PiDurableExecutionPolicy,
   type PiDurableFeedFrame,
   type PiDurableHistoryEntry,
   type PiDurableSessionCommand,
@@ -52,7 +54,7 @@ import {
   type StagedToolImages,
 } from "./projectNativeState.ts";
 
-const capabilities = {
+export const piDurableCapabilities = {
   sessions: {
     supportsMultipleProviderThreadsPerSession: false,
     supportsModelSwitchInSession: true,
@@ -180,6 +182,11 @@ interface BindingPolicy {
 }
 
 interface CodingIntegration {
+  readonly updatePolicy: (
+    peer: PiDurablePeer,
+    binding: PiDurableBinding,
+    policy: PiDurableExecutionPolicy,
+  ) => Effect.Effect<void, HostError>;
   readonly prepareBinding: (
     peer: PiDurablePeer,
     input: BindingPolicy,
@@ -335,6 +342,34 @@ export const makePiDurableSessionRuntime = Object.assign(
     let createdStorageId: string | undefined;
     let active: PendingTurn | undefined;
     let closing = false;
+    let policyRestricted = false;
+    const tightenRuntimeMode = Effect.fn("PiDurable.tightenRuntimeMode")(function* (
+      mode: RuntimeMode,
+    ) {
+      if (coding === undefined || mode === "full-access") return;
+      policyRestricted = true;
+      const resource = current;
+      if (resource === undefined) return;
+      yield* coding
+        .updatePolicy(resource.peer, resource.binding, {
+          runtimeMode: mode,
+          interactionMode: "default",
+          fullAccessOptIn: false,
+        })
+        .pipe(
+          Effect.catch((cause) =>
+            cause.code === "unsupported-runtime-mode"
+              ? Effect.void
+              : Effect.fail(
+                  new core.ProviderAdapterEnsureThreadError({
+                    driver,
+                    threadId: open.threadId,
+                    cause,
+                  }),
+                ),
+          ),
+        );
+    });
     const emit = (rows: ReadonlyArray<Core.ProviderAdapterV2Event>) => {
       for (const row of rows) Queue.offerUnsafe(events, row);
     };
@@ -1026,6 +1061,7 @@ export const makePiDurableSessionRuntime = Object.assign(
         const decline = () => new core.ProviderAdapterSteerDeclinedError(target);
         const deliveryId = input.deliveryRequestId;
         if (
+          policyRestricted ||
           resource === undefined ||
           turn === undefined ||
           turn.projector.terminal ||
@@ -1204,6 +1240,7 @@ export const makePiDurableSessionRuntime = Object.assign(
 
     const start = Effect.fn("PiDurable.startTurn")(
       function* (turn: Core.ProviderAdapterV2TurnInput, compact: boolean) {
+        if (policyRestricted) return yield* new HostError({ code: "unsupported-runtime-mode" });
         const resource = current;
         const deliveryId = turn.deliveryRequestId;
         const model = resolveModel(turn.modelSelection);
@@ -1355,6 +1392,9 @@ export const makePiDurableSessionRuntime = Object.assign(
           }
           if (feed.dropped || feed.peer.isClosed()) {
             return yield* new HostError({ code: "unreachable" });
+          }
+          if (policyRestricted && knownReceipt === undefined) {
+            return yield* new HostError({ code: "unsupported-runtime-mode" });
           }
           const pending: PendingTurn = {
             input,
@@ -1559,7 +1599,7 @@ export const makePiDurableSessionRuntime = Object.assign(
         status: "ready",
         cwd,
         model: open.modelSelection.model,
-        capabilities,
+        capabilities: piDurableCapabilities,
         createdAt: startedAt,
         updatedAt: startedAt,
         lastError: null,
@@ -1569,6 +1609,7 @@ export const makePiDurableSessionRuntime = Object.assign(
       ensureThread,
       resumeThread,
       startTurn: (turn) => start(turn, false),
+      ...(coding === undefined ? {} : { tightenRuntimeMode }),
       compactThread: (turn) => start(turn, true),
       readThreadSnapshot,
       hasPendingBackgroundWork: Effect.sync(
@@ -1595,5 +1636,5 @@ export const makePiDurableSessionRuntime = Object.assign(
         ),
     } satisfies Core.ProviderAdapterV2SessionRuntime;
   }),
-  { capabilities },
+  { capabilities: piDurableCapabilities },
 );

@@ -1849,6 +1849,14 @@ export function createServerEnvironmentAtoms<R, E>(
       label: "environment-data:server:update-provider",
       tag: WS_METHODS.serverUpdateProvider,
     }),
+    stopProviderHost: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:stop-provider-host",
+      tag: WS_METHODS.serverStopProviderHost,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => `${environmentId}:${input.instanceId}`,
+      },
+    }),
     updateServer,
     stageServerUpdate: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:stage-update",

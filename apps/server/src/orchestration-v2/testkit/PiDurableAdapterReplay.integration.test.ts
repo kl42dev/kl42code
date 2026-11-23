@@ -6,6 +6,8 @@ import {
   ChatImageAttachment,
   CommandId,
   DEFAULT_SERVER_SETTINGS,
+  MessageId,
+  ProviderDriverKind,
   ProviderInstanceId,
   SecretProviderId,
   type ChatAttachment,
@@ -54,6 +56,8 @@ import { makeManagedRuntime } from "../../../../../packages/provider-pi-durable/
 import { nativeHome } from "../../../../../packages/provider-pi-durable/src/testkit/nativeFixture.ts";
 import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachmentStore.ts";
 import * as PiDurableHostLifecycle from "../../provider/PiDurableHostLifecycle.ts";
+import * as PiDurableProviderManagement from "../../provider/PiDurableProviderManagement.ts";
+import * as ServerSettings from "../../serverSettings.ts";
 import { makePiDurableCodingSessionRuntime } from "../../provider/piDurableSessionRuntime.ts";
 import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
 import * as Orchestrator from "../Orchestrator.ts";
@@ -83,7 +87,9 @@ const decodeToolAttachments = Schema.decodeUnknownEffect(
 );
 const encodeToolOutput = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
-async function codingTransport() {
+async function codingTransport(holdFirstResponse = false) {
+  const firstRequested = Promise.withResolvers<void>();
+  const respond = Promise.withResolvers<void>();
   const calls: Array<{
     model: string;
     stagedRules: boolean;
@@ -120,6 +126,10 @@ async function codingTransport() {
         calls.length === 1
           ? { delta: { tool_calls: [toolCall] }, finish_reason: "tool_calls" }
           : { delta: { content: fixtureAnswer }, finish_reason: "stop" };
+      if (calls.length === 1 && holdFirstResponse) {
+        firstRequested.resolve();
+        await respond.promise;
+      }
       response.writeHead(200, { "content-type": "text/event-stream" });
       response.end(
         `data: ${JSON.stringify({ id: "fixture", choices: [choice] })}\n\ndata: [DONE]\n\n`,
@@ -137,229 +147,256 @@ async function codingTransport() {
   return {
     origin: `http://127.0.0.1:${address.port}`,
     calls,
+    firstRequested: firstRequested.promise,
+    respond: () => respond.resolve(),
     async close() {
+      respond.resolve();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     },
   };
 }
 
-it.live.skipIf(!hostSupported)("replays one managed coding turn through native admission", () =>
-  Effect.gen(function* () {
-    const cwd = yield* checkpointWorkspace("pi-durable-coding");
-    const home = yield* Effect.acquireDisposable(Effect.sync(nativeHome));
-    const transport = yield* Effect.acquireRelease(Effect.promise(codingTransport), (transport) =>
-      Effect.promise(transport.close),
-    );
-    const { baseDir, stateDir } = home.input.paths;
-    const native = yield* Effect.promise(() =>
-      makeManagedRuntime({ stateDir, loopbackTestOrigin: transport.origin }),
-    );
-    yield* Effect.acquireRelease(
-      Effect.promise(() => serveHost(home.input, { native })),
-      (host) =>
-        Effect.promise(async () => {
-          host.stop();
-          await host.finished;
-        }),
-    );
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const attachmentsDir = path.join(stateDir, "attachments");
-    const bytes = Buffer.from(png, "base64");
-    const image = ChatImageAttachment.make({
-      type: "image",
-      id: "fixture-01234567-89ab-4def-8123-456789abcdef",
-      name: "fixture.png",
-      mimeType: "image/png",
-      sizeBytes: bytes.length,
-    });
-    yield* fs.makeDirectory(attachmentsDir, { mode: 0o700 });
-    const attachmentPath = (attachment: ChatAttachment) =>
-      resolveAttachmentPath({ attachmentsDir, attachment });
-    yield* fs.writeFile(attachmentPath(image)!, bytes);
-    yield* fs.writeFile(path.join(cwd, "fixture.png"), bytes);
-
-    const instanceId = home.input.instanceId;
-    const selection = { instanceId, model: `openai-compatible/${visionModelId}` };
-    const reference = { provider: SecretProviderId.make("synthetic"), reference: "fixture" };
-    const settings = {
-      ...DEFAULT_SERVER_SETTINGS,
-      providerInstances: {
-        [instanceId]: {
-          driver: PI_DURABLE_DRIVER,
-          config: {
-            enabled: true,
-            fullAccessOptIn: true,
-            model: {
-              vendor: "openai-compatible",
-              endpoint: "https://fixture.invalid/v1",
-              models: [
-                {
-                  modelId: visionModelId,
-                  name: "Replay vision",
-                  images: true,
-                  thinking: [],
-                  contextWindow: 8192,
-                  maxOutputTokens: 1024,
-                },
-              ],
-            },
-            credential: reference,
-          },
-        },
-      },
-    };
-    const testHost = yield* ProviderHost;
-    const host = ProviderHost.of({
-      ...testHost,
-      paths: { ...testHost.paths, baseDir, stateDir, cwd, attachmentsDir },
-      settings: {
-        ...testHost.settings,
-        get: Effect.succeed(settings),
-        withSnapshot: (use) => use(settings),
-      },
-      resolveAttachmentPath: attachmentPath,
-    });
-    const resolver = SecretResolver.of({
-      read: (references, options) =>
-        Effect.sync(() => {
-          assert.deepEqual(references, [reference]);
-          assert.isTrue(options?.fresh);
-          return ["fixture-only-key"];
-        }),
-      invalidate: () => Effect.void,
-      label: () => Effect.succeed("Synthetic"),
-    });
-    const staged = {
-      entry: path.join(baseDir, "unused"),
-      executable: path.join(baseDir, "unused"),
-      runtime: home.input.runtime,
-    };
-    const lifecycle = Context.get(
-      yield* Layer.build(
-        PiDurableHostLifecycle.layer.pipe(
-          Layer.provide([
-            Layer.succeed(ProviderHost, host),
-            Layer.succeed(PiDurableHostLifecycle.RuntimeAccess, {
-              stage: () => Promise.resolve(staged),
-              verifyRetained: () => Promise.resolve(),
+for (const restrict of [false, true]) {
+  it.live.skipIf(!hostSupported)(
+    `replays a managed coding turn with live restriction ${restrict}`,
+    () =>
+      Effect.gen(function* () {
+        const cwd = yield* checkpointWorkspace("pi-durable-coding");
+        const home = yield* Effect.acquireDisposable(Effect.sync(nativeHome));
+        const transport = yield* Effect.acquireRelease(
+          Effect.promise(() => codingTransport(restrict)),
+          (transport) => Effect.promise(transport.close),
+        );
+        const { baseDir, stateDir } = home.input.paths;
+        const native = yield* Effect.promise(() =>
+          makeManagedRuntime({ stateDir, loopbackTestOrigin: transport.origin }),
+        );
+        yield* Effect.acquireRelease(
+          Effect.promise(() => serveHost(home.input, { native })),
+          (host) =>
+            Effect.promise(async () => {
+              host.stop();
+              await host.finished;
             }),
-          ]),
-        ),
-      ),
-      PiDurableHostLifecycle.PiDurableHostLifecycle,
-    );
-    const name = "offline-text";
-    const transcript = yield* readReplayFixtureTranscript(new URL(`${name}.jsonl`, workspace));
-    const fixture = yield* materializeFixtureInput({
-      scenario: "pi-durable-coding",
-      driver: PI_DURABLE_DRIVER,
-      modelSelection: selection,
-      fixtureInput: { steps: [{ type: "message", text: prompt, attachments: [image] }] },
-    }).pipe(Effect.provide(IdAllocator.layer), provideDeterministicTestRuntime);
-    const admitted = yield* Deferred.make<void, CoreAdapter.ProviderAdapterV2Error>();
-    const harness: OrchestratorV2ProviderReplayHarness = {
-      driver: PI_DURABLE_DRIVER,
-      decodeTranscript: Effect.succeed,
-      makeProviderAdapterRegistryLayer: () =>
-        ProviderAdapterRegistry.layerSingle({
-          driver: PI_DURABLE_DRIVER,
-          instanceId,
-          getCapabilities: () => Effect.succeed(makePiDurableSessionRuntime.capabilities),
-          planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
-          openSession: (input) =>
-            makePiDurableCodingSessionRuntime(input, {
-              enabled: true,
-              projectRules: fixtureRules,
-            }).pipe(
-              Effect.provideService(ProviderHost, host),
-              Effect.provideService(SecretResolver, resolver),
-              Effect.provideService(PiDurableHostLifecycle.PiDurableHostLifecycle, lifecycle),
-              Effect.provide(Layer.merge(NodeServices.layer, SecureRandom.layerWebCrypto)),
-              Effect.tapError((cause) => Deferred.fail(admitted, cause)),
-              Effect.map((runtime) => ({
-                ...runtime,
-                ensureThread: (input) =>
-                  runtime
-                    .ensureThread(input)
-                    .pipe(Effect.tapError((cause) => Deferred.fail(admitted, cause))),
-                startTurn: (input) =>
-                  runtime
-                    .startTurn(input)
-                    .pipe(Effect.onExit((exit) => Effect.asVoid(Deferred.done(admitted, exit)))),
-              })),
-            ),
-        }),
-    };
-    const scenario = {
-      name: "pi-durable-coding",
-      transcript,
-      commands: fixture.commands,
-      runtimePolicyOverride: { cwd, runtimeMode: "full-access" as const },
-    };
-    yield* Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const threadId = fixture.projectionThreadIds[0]!;
-      const checkpoint = yield* orchestrator.streamStoredEvents.pipe(
-        Stream.filter(
-          ({ event }) => event.type === "checkpoint.captured" && event.payload.status === "ready",
-        ),
-        Stream.runHead,
-        Effect.forkScoped({ startImmediately: true }),
-      );
-      for (const step of fixture.steps) {
-        if (step.type !== "dispatch") continue;
-        yield* orchestrator.dispatch(step.command);
-      }
-      yield* Deferred.await(admitted);
-      yield* Fiber.join(checkpoint);
-      const result = yield* orchestrator.getThreadProjection(threadId);
-      assert.deepEqual(
-        result.runs.map(({ status }) => status),
-        ["completed"],
-      );
-      assert.deepEqual(result.messages[0]?.attachments, [image]);
-      assert.equal(result.messages.at(-1)?.text, fixtureAnswer);
-      assert.deepEqual(transport.calls, [
-        { model: visionModelId, images: 1, stagedRules: true, toolResult: false },
-        { model: visionModelId, images: 2, stagedRules: true, toolResult: true },
-      ]);
-      const read = result.turnItems.find(
-        (item) => item.type === "dynamic_tool" && item.toolName === "read",
-      );
-      assert.equal(read?.status, "completed");
-      if (read?.type !== "dynamic_tool") return assert.fail("Expected the completed read tool");
-      const { attachments } = yield* decodeToolAttachments(read.output);
-      assert.lengthOf(attachments, 1);
-      const saved = attachments[0]!;
-      assert.equal(saved.mimeType, "image/png");
-      assert.notEqual(saved.id, image.id);
-      assert.notInclude(yield* encodeToolOutput(read.output), "base64");
-      const assetPath = resolveAttachmentPathById({ attachmentsDir, attachmentId: saved.id });
-      assert.isNotNull(assetPath);
-      const savedBytes = yield* fs.readFile(assetPath);
-      assert.deepEqual([...savedBytes.subarray(0, 8)], [...bytes.subarray(0, 8)]);
+        );
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const attachmentsDir = path.join(stateDir, "attachments");
+        const bytes = Buffer.from(png, "base64");
+        const image = ChatImageAttachment.make({
+          type: "image",
+          id: "fixture-01234567-89ab-4def-8123-456789abcdef",
+          name: "fixture.png",
+          mimeType: "image/png",
+          sizeBytes: bytes.length,
+        });
+        yield* fs.makeDirectory(attachmentsDir, { mode: 0o700 });
+        const attachmentPath = (attachment: ChatAttachment) =>
+          resolveAttachmentPath({ attachmentsDir, attachment });
+        yield* fs.writeFile(attachmentPath(image)!, bytes);
+        yield* fs.writeFile(path.join(cwd, "fixture.png"), bytes);
+        yield* fs.writeFileString(path.join(cwd, "AGENTS.md"), fixtureRules);
 
-      const commandId = CommandId.make("delete-managed-image-thread");
-      yield* orchestrator.dispatch({ type: "thread.delete", commandId, threadId });
-      const outbox = yield* EffectOutboxV2;
-      const cleanup = (yield* outbox.listByCommandId(commandId)).find(
-        ({ request }) => request.type === "attachment.cleanup",
-      );
-      assert.deepEqual(cleanup?.request, {
-        type: "attachment.cleanup",
-        attachmentIds: [image.id, saved.id],
-      });
-    }).pipe(
-      Effect.provide(layerProviderReplay(scenario, harness)),
-      provideDeterministicTestRuntime,
-    );
-  }).pipe(
-    Effect.provide(TestProviderHost.layer().pipe(Layer.provideMerge(NodeServices.layer))),
-    Effect.scoped,
-  ),
-);
+        const instanceId = home.input.instanceId;
+        const selection = { instanceId, model: `openai-compatible/${visionModelId}` };
+        const reference = { provider: SecretProviderId.make("synthetic"), reference: "fixture" };
+        const settings = {
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: {
+            [instanceId]: {
+              driver: PI_DURABLE_DRIVER,
+              config: {
+                enabled: true,
+                fullAccessOptIn: true,
+                model: {
+                  vendor: "openai-compatible",
+                  endpoint: "https://fixture.invalid/v1",
+                  models: [
+                    {
+                      modelId: visionModelId,
+                      name: "Replay vision",
+                      images: true,
+                      thinking: [],
+                      contextWindow: 8192,
+                      maxOutputTokens: 1024,
+                    },
+                  ],
+                },
+                credential: reference,
+              },
+            },
+          },
+        };
+        const testHost = yield* ProviderHost;
+        const host = ProviderHost.of({
+          ...testHost,
+          paths: { ...testHost.paths, baseDir, stateDir, cwd, attachmentsDir },
+          settings: {
+            ...testHost.settings,
+            get: Effect.succeed(settings),
+            withSnapshot: (use) => use(settings),
+          },
+          resolveAttachmentPath: attachmentPath,
+        });
+        const resolver = SecretResolver.of({
+          read: (references, options) =>
+            Effect.sync(() => {
+              assert.deepEqual(references, [reference]);
+              assert.isTrue(options?.fresh);
+              return ["fixture-only-key"];
+            }),
+          invalidate: () => Effect.void,
+          label: () => Effect.succeed("Synthetic"),
+        });
+        const staged = {
+          entry: path.join(baseDir, "unused"),
+          executable: path.join(baseDir, "unused"),
+          runtime: home.input.runtime,
+        };
+        const lifecycle = Context.get(
+          yield* Layer.build(
+            PiDurableHostLifecycle.layer.pipe(
+              Layer.provide([
+                Layer.succeed(ProviderHost, host),
+                Layer.succeed(PiDurableHostLifecycle.RuntimeAccess, {
+                  stage: () => Promise.resolve(staged),
+                  verifyRetained: () => Promise.resolve(),
+                }),
+              ]),
+            ),
+          ),
+          PiDurableHostLifecycle.PiDurableHostLifecycle,
+        );
+        const name = "offline-text";
+        const transcript = yield* readReplayFixtureTranscript(new URL(`${name}.jsonl`, workspace));
+        const fixture = yield* materializeFixtureInput({
+          scenario: "pi-durable-coding",
+          driver: PI_DURABLE_DRIVER,
+          modelSelection: selection,
+          fixtureInput: { steps: [{ type: "message", text: prompt, attachments: [image] }] },
+        }).pipe(Effect.provide(IdAllocator.layer), provideDeterministicTestRuntime);
+        const admitted = yield* Deferred.make<void, CoreAdapter.ProviderAdapterV2Error>();
+        const harness: OrchestratorV2ProviderReplayHarness = {
+          driver: PI_DURABLE_DRIVER,
+          decodeTranscript: Effect.succeed,
+          makeProviderAdapterRegistryLayer: () =>
+            ProviderAdapterRegistry.layerSingle({
+              driver: PI_DURABLE_DRIVER,
+              instanceId,
+              getCapabilities: () => Effect.succeed(makePiDurableSessionRuntime.capabilities),
+              planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
+              openSession: (input) =>
+                makePiDurableCodingSessionRuntime(input, {
+                  enabled: true,
+                }).pipe(
+                  Effect.provideService(ProviderHost, host),
+                  Effect.provideService(SecretResolver, resolver),
+                  Effect.provideService(PiDurableHostLifecycle.PiDurableHostLifecycle, lifecycle),
+                  Effect.provide(Layer.merge(NodeServices.layer, SecureRandom.layerWebCrypto)),
+                  Effect.tapError((cause) => Deferred.fail(admitted, cause)),
+                  Effect.map((runtime) => ({
+                    ...runtime,
+                    ensureThread: (input) =>
+                      runtime
+                        .ensureThread(input)
+                        .pipe(Effect.tapError((cause) => Deferred.fail(admitted, cause))),
+                    startTurn: (input) =>
+                      runtime
+                        .startTurn(input)
+                        .pipe(
+                          Effect.onExit((exit) => Effect.asVoid(Deferred.done(admitted, exit))),
+                        ),
+                  })),
+                ),
+            }),
+        };
+        const scenario = {
+          name: "pi-durable-coding",
+          transcript,
+          commands: fixture.commands,
+          runtimePolicyOverride: { cwd, runtimeMode: "full-access" as const },
+        };
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const threadId = fixture.projectionThreadIds[0]!;
+          const checkpoint = yield* orchestrator.streamStoredEvents.pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "checkpoint.captured" && event.payload.status === "ready",
+            ),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          for (const step of fixture.steps) {
+            if (step.type !== "dispatch") continue;
+            yield* orchestrator.dispatch(step.command);
+          }
+          yield* Deferred.await(admitted);
+          if (restrict) {
+            yield* Effect.promise(() => transport.firstRequested);
+            yield* orchestrator.dispatch({
+              type: "thread.runtime-mode.set",
+              commandId: CommandId.make("restrict-pi-durable"),
+              threadId,
+              runtimeMode: "approval-required",
+              apply: "when-idle",
+            });
+            transport.respond();
+          }
+          yield* Fiber.join(checkpoint);
+          const result = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            result.runs.map(({ status }) => status),
+            ["completed"],
+          );
+          assert.deepEqual(result.messages[0]?.attachments, [image]);
+          assert.equal(result.messages.at(-1)?.text, fixtureAnswer);
+          assert.deepEqual(transport.calls, [
+            { model: visionModelId, images: 1, stagedRules: true, toolResult: false },
+            { model: visionModelId, images: restrict ? 1 : 2, stagedRules: true, toolResult: true },
+          ]);
+          const read = result.turnItems.find(
+            (item) => item.type === "dynamic_tool" && item.toolName === "read",
+          );
+          if (read?.type !== "dynamic_tool") return assert.fail("Expected the completed read tool");
+          if (restrict) {
+            assert.equal(result.thread.runtimeMode, "approval-required");
+            assert.equal(read.status, "failed");
+            return;
+          }
+          assert.equal(read.status, "completed");
+          const { attachments } = yield* decodeToolAttachments(read.output);
+          assert.lengthOf(attachments, 1);
+          const saved = attachments[0]!;
+          assert.equal(saved.mimeType, "image/png");
+          assert.notEqual(saved.id, image.id);
+          assert.notInclude(yield* encodeToolOutput(read.output), "base64");
+          const assetPath = resolveAttachmentPathById({ attachmentsDir, attachmentId: saved.id });
+          assert.isNotNull(assetPath);
+          const savedBytes = yield* fs.readFile(assetPath);
+          assert.deepEqual([...savedBytes.subarray(0, 8)], [...bytes.subarray(0, 8)]);
+
+          const commandId = CommandId.make("delete-managed-image-thread");
+          yield* orchestrator.dispatch({ type: "thread.delete", commandId, threadId });
+          const outbox = yield* EffectOutboxV2;
+          const cleanup = (yield* outbox.listByCommandId(commandId)).find(
+            ({ request }) => request.type === "attachment.cleanup",
+          );
+          assert.deepEqual(cleanup?.request, {
+            type: "attachment.cleanup",
+            attachmentIds: [image.id, saved.id],
+          });
+        }).pipe(
+          Effect.provide(layerProviderReplay(scenario, harness)),
+          provideDeterministicTestRuntime,
+        );
+      }).pipe(
+        Effect.provide(TestProviderHost.layer().pipe(Layer.provideMerge(NodeServices.layer))),
+        Effect.scoped,
+      ),
+  );
+}
 const projection = {
   derive,
   makeProviderFailure,
@@ -371,7 +408,7 @@ const epoch = "00000000-0000-4000-8000-000000000001";
 
 function replayPeer(
   transcript: ProviderReplayTranscript,
-  loss: "none" | "reply" | "connection" | "refusal" | "compact" | "reconnect",
+  loss: "none" | "reply" | "connection" | "refusal" | "compact" | "reconnect" | "host-stop",
 ) {
   const frames = transcript.entries.flatMap((entry) =>
     entry.type === "emit_inbound" && isFeed(entry.frame) && entry.frame.kind === "feed"
@@ -485,7 +522,7 @@ function replayPeer(
           deliveryId: identity.deliveryId,
           identity,
         };
-        if (loss !== "connection" && loss !== "reconnect") {
+        if (loss !== "connection" && loss !== "reconnect" && loss !== "host-stop") {
           for (const frame of frames) publish(frame, identity);
         }
         if (loss === "reply" || loss === "connection") throw new HostError({ code: "timeout" });
@@ -575,6 +612,10 @@ function replayPeer(
       attachments.push(expectedEpoch);
       return Effect.succeed(replacement);
     },
+    finishAdmittedTurn() {
+      if (receipt === undefined) throw new Error("Expected the admitted fixture turn");
+      for (const frame of frames) publish(frame, receipt.identity);
+    },
     disconnect() {
       disconnected = true;
       listeners.clear();
@@ -596,6 +637,7 @@ it.effect.each([
   ["offline-text", "refusal"],
   ["offline-text", "compact"],
   ["offline-text-folded", "reconnect"],
+  ["offline-text", "host-stop"],
 ] as const)("replays %s with %s through the outbox and ingestion", ([name, loss]) =>
   Effect.gen(function* () {
     const transcript = yield* readReplayFixtureTranscript(new URL(`${name}.jsonl`, workspace));
@@ -608,18 +650,31 @@ it.effect.each([
       fixtureInput: {
         steps: [
           { type: "message", text: prompt },
-          ...(loss === "connection"
-            ? [{ type: "queue_message" as const, text: "A queued prompt." }]
+          ...(loss === "connection" || loss === "host-stop"
+            ? [
+                {
+                  type: "queue_message" as const,
+                  text: "A queued prompt.",
+                  ...(loss === "host-stop"
+                    ? { createdBy: "agent" as const, creationSource: "mcp" as const }
+                    : {}),
+                },
+              ]
             : []),
           ...(loss === "compact" ? [{ type: "message" as const, text: "/compact" }] : []),
         ],
       },
     }).pipe(Effect.provide(IdAllocator.layer), provideDeterministicTestRuntime);
 
-    const { connect, disconnect, called, lookedUp, attachments, historyQueries } = replayPeer(
-      transcript,
-      loss,
-    );
+    const {
+      connect,
+      disconnect,
+      called,
+      lookedUp,
+      attachments,
+      historyQueries,
+      finishAdmittedTurn,
+    } = replayPeer(transcript, loss);
     const harness: OrchestratorV2ProviderReplayHarness = {
       driver: PI_DURABLE_DRIVER,
       decodeTranscript: (input) => Effect.succeed(input),
@@ -672,6 +727,125 @@ it.effect.each([
           if (loss === "reconnect") disconnect();
           if (compacted !== undefined) yield* Fiber.join(first);
         }
+      }
+      if (loss === "host-stop") {
+        const threadId = fixture.projectionThreadIds[0]!;
+        const instanceId = modelSelection.instanceId;
+        const otherInstanceId = ProviderInstanceId.make("codex");
+        const settings = {
+          ...DEFAULT_SERVER_SETTINGS,
+          providerInstances: {
+            [instanceId]: { driver: PI_DURABLE_DRIVER, enabled: false },
+            [otherInstanceId]: { driver: ProviderDriverKind.make("codex") },
+          },
+        };
+        const host = {
+          instanceId,
+          epoch,
+          offer: NATIVE_SESSION_OFFER,
+          runtime: {
+            pin: { id: "fixture", digest: "a".repeat(64) },
+            piDurableVersion: "1.6.0",
+            storage: { format: 2, writer: "1.6.0" },
+          },
+          phase: "running" as const,
+          work: { active: 1, parked: 0, background: 0 },
+          controllerAttached: true,
+        };
+        const alreadyStopped = yield* Deferred.make<void>();
+        const managementLayer = PiDurableProviderManagement.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ServerSettings.ServerSettingsService)({
+                withSettingsSnapshot: (use) => use(settings),
+                managedPolicy: undefined,
+              }),
+              Layer.mock(PiDurableHostLifecycle.PiDurableHostLifecycle)({
+                status: () =>
+                  Deferred.isDone(alreadyStopped).pipe(
+                    Effect.map((done) =>
+                      done
+                        ? undefined
+                        : {
+                            status: host,
+                            agreement: {
+                              management: 1,
+                              data: { state: "compatible", version: NATIVE_SESSION_OFFER.data[0]! },
+                            },
+                          },
+                    ),
+                  ),
+                stop: () =>
+                  Effect.gen(function* () {
+                    const state = yield* orchestrator
+                      .getThreadProjection(threadId)
+                      .pipe(Effect.orDie);
+                    assert.deepEqual(
+                      state.runs.map((run) => run.status),
+                      ["running", "queued"],
+                    );
+                    assert.isTrue(state.runs[1]?.queueHeld);
+                    finishAdmittedTurn();
+                    yield* Fiber.join(first).pipe(Effect.orDie);
+                    yield* Deferred.succeed(alreadyStopped, undefined);
+                    return {
+                      state: "accepted" as const,
+                      holdQueue: true,
+                      status: { ...host, phase: "stopping" as const },
+                    };
+                  }),
+              }),
+            ),
+          ),
+        );
+        const service = yield* PiDurableProviderManagement.PiDurableProviderManagement.pipe(
+          Effect.provide(managementLayer),
+        );
+        const input = { instanceId, expectedEpoch: epoch };
+        assert.equal(
+          (yield* Effect.flip(
+            service.stop({
+              ...input,
+              expectedEpoch: "94184713-3664-4f01-8889-a4576eb7acd1",
+            }),
+          )).reason,
+          "stale-epoch",
+        );
+        assert.equal(
+          (yield* Effect.flip(service.stop({ ...input, instanceId: otherInstanceId }))).reason,
+          "provider-mismatch",
+        );
+        assert.equal((yield* service.stop(input)).host.phase, "stopping");
+        assert.equal((yield* service.stop(input)).host.phase, "stopped");
+        const queuedMessage = fixture.commands.find(
+          (command) => command.type === "message.dispatch" && command.createdBy === "agent",
+        );
+        if (queuedMessage?.type !== "message.dispatch") throw new Error("Expected agent prompt");
+        yield* orchestrator.dispatch({
+          ...queuedMessage,
+          commandId: CommandId.make("after-host-stop"),
+          messageId: MessageId.make("after-host-stop"),
+          text: "Another agent prompt after Stop.",
+        });
+        const state = yield* orchestrator.getThreadProjection(threadId);
+        assert.deepEqual(
+          state.runs.map((run) => [run.status, run.queueHeld === true]),
+          [
+            ["completed", false],
+            ["queued", true],
+            ["queued", true],
+          ],
+        );
+        assert.lengthOf(called, 1);
+        yield* orchestrator.dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make("resume-after-host-stop"),
+          threadId,
+        });
+        const resumed = yield* orchestrator.getThreadProjection(threadId);
+        assert.isFalse(resumed.runs[1]?.queueHeld === true);
+        assert.notEqual(resumed.runs[1]?.status, "queued");
+        return;
       }
       if (compacted !== undefined) yield* Fiber.join(compacted);
       else if (loss === "none" || loss === "reply" || loss === "reconnect")

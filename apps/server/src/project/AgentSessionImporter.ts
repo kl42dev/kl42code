@@ -290,8 +290,9 @@ const make = Effect.gen(function* () {
         const imported = yield* Effect.gen(function* () {
           const thread = outcome.thread;
           if (
-            thread.source === "claudeAgent" &&
-            !CLAUDE_SESSION_ID_PATTERN.test(thread.providerSessionId)
+            thread.source === "piDurable" ||
+            (thread.source === "claudeAgent" &&
+              !CLAUDE_SESSION_ID_PATTERN.test(thread.providerSessionId))
           ) {
             return yield* new AgentSessionUnresumableSessionError({
               source: thread.source,

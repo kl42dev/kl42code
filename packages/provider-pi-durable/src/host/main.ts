@@ -15,6 +15,7 @@ import {
   type PiDurableAgreement,
   type PiDurableHostStatus,
   type PiDurableReply,
+  type PiDurableStatusFrame,
   type PiDurableStorageLibraryVersions,
   type PiDurableVersionOffer,
   type PiDurableWorkCounts,
@@ -99,6 +100,8 @@ export async function serveHost(
   let generation = 0;
   let stopPhase: "stopping" | "stop-stalled" | undefined;
   let drainStarted = false;
+  const statusPeers = new Set<JsonlPeer>();
+  let previousStatus: PiDurableHostStatus | undefined;
   const finished = Promise.withResolvers<void>();
 
   function log(event: "ready" | "stopping" | "stop-stalled" | "stopped") {
@@ -122,7 +125,36 @@ export async function serveHost(
     };
   };
 
+  function sendStatusFrame(frame: PiDurableStatusFrame) {
+    for (const peer of statusPeers) {
+      try {
+        peer.send(frame);
+      } catch {
+        peer.close();
+      }
+    }
+  }
+
+  function publishStatus() {
+    if (statusPeers.size === 0) {
+      previousStatus = undefined;
+      return;
+    }
+    const next = status();
+    const previous = previousStatus;
+    if (
+      previous?.phase === next.phase &&
+      previous.work.active === next.work.active &&
+      previous.work.background === next.work.background &&
+      previous.work.parked === next.work.parked
+    )
+      return;
+    previousStatus = next;
+    sendStatusFrame({ kind: "status-changed", status: next });
+  }
+
   const refreshIdle = () => {
+    publishStatus();
     if (stopPhase !== undefined) return;
     const counts = work.counts();
     idle.update(controller !== undefined, counts);
@@ -146,6 +178,7 @@ export async function serveHost(
     controller?.data?.revokeAuthority();
     controller = undefined;
     idle.cancel();
+    publishStatus();
   }
 
   const server = NodeNet.createServer();
@@ -158,6 +191,7 @@ export async function serveHost(
     log("stopping");
     const stalled = () => {
       stopPhase = "stop-stalled";
+      publishStatus();
       log("stop-stalled");
     };
     const deadline = setTimeout(stalled, STOP_DRAIN_MS).unref();
@@ -169,6 +203,7 @@ export async function serveHost(
           clearTimeout(deadline);
           unsubscribe();
           const closing = closeServer();
+          sendStatusFrame({ kind: "status-ended", epoch: record.epoch });
           for (const peer of peers) peer.flushAndClose();
           await closing;
           log("stopped");
@@ -177,6 +212,7 @@ export async function serveHost(
         },
         () => {
           clearTimeout(deadline);
+          drainStarted = false;
           stalled();
         },
       )
@@ -202,6 +238,10 @@ export async function serveHost(
       } satisfies PiDurableReply);
     switch (request.kind) {
       case "status":
+        if (request.subscribe === true) {
+          if (statusPeers.size === 0) previousStatus = status();
+          statusPeers.add(peer);
+        }
         return peer.send({
           kind: "status-reply",
           id: request.id,
@@ -217,6 +257,10 @@ export async function serveHost(
           return error("replacement-blocked");
         }
         fence();
+        if (stopPhase === "stop-stalled" && !drainStarted) {
+          stopPhase = "stopping";
+          publishStatus();
+        }
         try {
           return peer.send(
             {
@@ -338,6 +382,7 @@ export async function serveHost(
     peers.add(peer);
     void peer.closed.then(() => {
       peers.delete(peer);
+      statusPeers.delete(peer);
       if (controller?.peer === peer) detach();
     });
     void servePeer(peer).catch(() => peer.close());

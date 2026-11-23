@@ -7,6 +7,7 @@ import {
   ProjectSettingsOverrides,
   type ProviderInstanceConfig,
   type ProviderInstanceMutation,
+  type ManagedProviderHostReason,
   defaultInstanceIdForDriver,
   isProviderDriverKind,
   ProviderDriverKind,
@@ -45,6 +46,9 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { hasHostRecord, supportsPiDurableHost } from "@t3tools/provider-pi-durable/server";
+import { PI_DURABLE_CONTROL_DIRECTORY } from "@t3tools/contracts/piDurableHost";
 import * as ServerConfig from "./config.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
@@ -250,6 +254,62 @@ function ensureProviderInstanceMutationAllowed(
     );
   }
   return Effect.void;
+}
+
+function restrictPiDurable(settings: ServerSettings, allowed: boolean): ServerSettings {
+  if (allowed) return settings;
+  const instances = Object.entries(settings.providerInstances);
+  if (
+    !instances.some(([, instance]) => instance.driver === "piDurable" && instance.enabled !== false)
+  ) {
+    return settings;
+  }
+  return {
+    ...settings,
+    providerInstances: Object.fromEntries(
+      instances.map(([id, instance]) => [
+        id,
+        instance.driver === "piDurable" ? { ...instance, enabled: false } : instance,
+      ]),
+    ) as ServerSettings["providerInstances"],
+  };
+}
+
+function refusedPiDurableWrite(
+  current: ServerSettings,
+  next: ServerSettings,
+  reason: ManagedProviderHostReason,
+  settingsPath: string,
+) {
+  const failure = (id: string) =>
+    new ServerSettingsError({
+      settingsPath,
+      operation: "write-file",
+      providerInstanceId: id,
+      managedHostReason: reason,
+    });
+  for (const [id, instance] of Object.entries(next.providerInstances)) {
+    if (instance.driver !== "piDurable") continue;
+    const previous = current.providerInstances[id as ProviderInstanceId];
+    if (
+      previous?.driver !== instance.driver ||
+      (resolveProviderInstanceEnabled(instance) && !resolveProviderInstanceEnabled(previous))
+    )
+      return failure(id);
+  }
+  for (const [projectId, overrides] of Object.entries(next.projectSettingsOverrides)) {
+    for (const [id, override] of Object.entries(overrides?.providerInstances ?? {})) {
+      if (
+        override.enabled === true &&
+        next.providerInstances[id as ProviderInstanceId]?.driver === "piDurable" &&
+        current.projectSettingsOverrides[projectId as ProjectId]?.providerInstances?.[
+          id as ProviderInstanceId
+        ]?.enabled !== true
+      )
+        return failure(id);
+    }
+  }
+  return undefined;
 }
 
 export class ServerSettingsService extends Context.Service<
@@ -676,7 +736,16 @@ function foldLegacyProjectSettings(
 }
 
 const make = Effect.gen(function* () {
-  const { settingsPath } = yield* ServerConfig.ServerConfig;
+  const config = yield* ServerConfig.ServerConfig;
+  const { settingsPath, devEnablePiDurable } = config;
+  const platform = yield* HostProcess.Platform;
+  const architecture = yield* HostProcess.Architecture;
+  const supportsHost = supportsPiDurableHost(platform, architecture);
+  const piDurableGate = supportsHost
+    ? devEnablePiDurable === true
+      ? undefined
+      : "development-disabled"
+    : "unsupported-platform";
   const fs = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
@@ -689,7 +758,10 @@ const make = Effect.gen(function* () {
   // Locks are laid over every settings value that leaves this service, never persisted.
   const toEffective = (settings: ServerSettings) =>
     resolveTextGenerationProvider(
-      managedProviders.applyLimits(managed.applyLocks(settings)),
+      restrictPiDurable(
+        managedProviders.applyLimits(managed.applyLocks(settings)),
+        piDurableGate === undefined,
+      ),
       managedProviders.isDriverAllowed,
     );
   const writeSemaphore = yield* Semaphore.make(1);
@@ -1242,6 +1314,48 @@ const make = Effect.gen(function* () {
             providerLabel: vettedProviders.label,
             managedBy: managedPolicy?.organization,
           });
+        }
+        if (piDurableGate !== undefined) {
+          const refused = refusedPiDurableWrite(
+            current,
+            vettedProviders.settings,
+            piDurableGate,
+            settingsPath,
+          );
+          if (refused !== undefined) return yield* refused;
+        }
+        if (supportsHost) {
+          const retired = Object.entries(current.providerInstances).filter(
+            ([id, instance]) =>
+              instance.driver === "piDurable" &&
+              vettedProviders.settings.providerInstances[id as ProviderInstanceId]?.driver !==
+                "piDurable",
+          );
+          if (
+            retired.length > 0 &&
+            (yield* fs
+              .exists(pathService.join(config.stateDir, PI_DURABLE_CONTROL_DIRECTORY))
+              .pipe(Effect.orElseSucceed(() => true)))
+          ) {
+            for (const [id] of retired) {
+              const hostMayExist = yield* Effect.try({
+                try: () => hasHostRecord(config, ProviderInstanceId.make(id)),
+                catch: () =>
+                  new ServerSettingsError({
+                    settingsPath,
+                    operation: "read-file",
+                    providerInstanceId: id,
+                  }),
+              }).pipe(Effect.orElseSucceed(() => true));
+              if (hostMayExist)
+                return yield* new ServerSettingsError({
+                  settingsPath,
+                  operation: "write-file",
+                  providerInstanceId: id,
+                  managedHostReason: "instance-host-must-stop",
+                });
+            }
+          }
         }
         // After vetting, which can keep stored variables a policy hides from clients.
         const persisted = yield* persistSettingsSecrets(

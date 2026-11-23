@@ -8,8 +8,16 @@ import {
 } from "./baseSchemas.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 
-export const AgentSessionSource = Schema.Literals(["claudeAgent", "codex", "pi", "omp"]);
+export const AgentSessionSource = Schema.Literals([
+  "claudeAgent",
+  "codex",
+  "pi",
+  "omp",
+  "piDurable",
+]);
 export type AgentSessionSource = typeof AgentSessionSource.Type;
+
+export const EXTERNAL_TRANSCRIPT_SOURCES = ["claudeAgent", "codex", "pi", "omp"] as const;
 
 export const AgentSessionImportSource = Schema.Struct({
   provider: AgentSessionSource,

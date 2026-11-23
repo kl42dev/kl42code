@@ -63,6 +63,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.serverListTextGeneratorModels]: AuthSettingsWriteScope,
   [WS_METHODS.serverRefreshProviders]: AuthOrchestrationReadScope,
   [WS_METHODS.serverReadProviderInventory]: AuthOrchestrationReadScope,
+  [WS_METHODS.serverStopProviderHost]: AuthProvidersManageScope,
   // OMP settings include provider endpoints and stored-credential markers.
   [WS_METHODS.serverGetOmpSettings]: AuthProvidersManageScope,
   [WS_METHODS.serverSetOmpSetting]: AuthProvidersManageScope,
@@ -141,6 +142,8 @@ export function clientRpcRequiredScopes(
   method: string,
   input: unknown,
 ): readonly AuthEnvironmentScope[] {
+  if (method === WS_METHODS.serverStopProviderHost)
+    return [AuthProvidersManageScope, AuthOrchestrationOperateScope];
   if (method === WS_METHODS.peerLinksExportTransfer) return AuthStandardClientScopes;
   if (method === WS_METHODS.gitPreparePullRequestThread && input !== undefined) {
     const payload = decodePrepareThread(input);

@@ -862,6 +862,7 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly startTurn: (
     input: ProviderAdapterV2TurnInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
+  readonly tightenRuntimeMode?: (mode: RuntimeMode) => Effect.Effect<void, ProviderAdapterV2Error>;
   readonly resumeTurn?: (
     input: ProviderAdapterV2ResumeTurnInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;

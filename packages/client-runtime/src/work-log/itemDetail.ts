@@ -7,6 +7,8 @@ import {
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
 import * as DateTime from "effect/DateTime";
+import { mFallback, msg } from "gt-i18n";
+import type { MFunctionType } from "gt-i18n/types";
 
 const MAX_TEXT_BLOCK_DEPTH = 4;
 
@@ -195,6 +197,16 @@ function dynamicToolOutputText(
   item: Extract<OrchestrationV2TurnItem, { readonly type: "dynamic_tool" }>,
 ): string | null {
   const output = item.output;
+  if (
+    isRecord(output) &&
+    Array.isArray(output.imageStagingFailures) &&
+    typeof output.text === "string"
+  ) {
+    const { imageStagingFailures: _failures, ...result } = output;
+    return Object.keys(result).length === 1
+      ? formatToolValue(result.text)
+      : formatToolValue(result);
+  }
   if (!isRecord(output) || !(MCP_APP_OUTPUT_KEY in output) || !("result" in output)) {
     return formatToolValue(output, item.viewedImagePath !== undefined);
   }
@@ -254,6 +266,49 @@ export function turnItemOutputImages(
   }));
 }
 
+const imageStagingMessages: Readonly<Record<string, string>> = {
+  "attachment-missing": msg("The tool's image could not be found."),
+  "attachment-unsupported": msg("The tool returned an unsupported image format."),
+  "attachment-too-large": msg("The tool's image exceeded the size limit."),
+  "image-runtime-unavailable": msg("Image processing is unavailable in this environment."),
+  "unsafe-path": msg("The tool's image could not be saved safely."),
+  "invalid-frame": msg("The host returned an invalid image response."),
+  "binding-missing": msg("The tool's original session could not be found."),
+  "frame-limit": msg("The host's image response exceeded the size limit."),
+  unreachable: msg("The tool's host could not be reached to read the image."),
+  closed: msg("The tool's host closed before the image could be read."),
+  timeout: msg("The tool's host did not return the image in time."),
+  stopping: msg("The tool's host stopped before the image could be saved."),
+};
+
+export function turnItemImageStagingFailures(
+  item: OrchestrationV2TurnItem,
+  resolve: MFunctionType = mFallback,
+) {
+  if (
+    item.type !== "dynamic_tool" ||
+    !isRecord(item.output) ||
+    !Array.isArray(item.output.imageStagingFailures)
+  )
+    return [];
+  const labels = new Map<number, string>();
+  for (const failure of item.output.imageStagingFailures) {
+    if (
+      !isRecord(failure) ||
+      typeof failure.imageIndex !== "number" ||
+      !Number.isSafeInteger(failure.imageIndex) ||
+      failure.imageIndex < 0 ||
+      typeof failure.code !== "string"
+    )
+      continue;
+    const message = Object.hasOwn(imageStagingMessages, failure.code)
+      ? imageStagingMessages[failure.code]
+      : undefined;
+    labels.set(failure.imageIndex, resolve(message ?? msg("The tool's image could not be saved.")));
+  }
+  return Array.from(labels, ([imageIndex, message]) => ({ imageIndex, message }));
+}
+
 export function turnItemHasDetail(item: OrchestrationV2TurnItem): boolean {
   switch (item.type) {
     case "reasoning":
@@ -275,7 +330,13 @@ export function turnItemHasDetail(item: OrchestrationV2TurnItem): boolean {
     case "web_search":
       return (item.results?.length ?? 0) > 0 || (item.patterns?.length ?? 0) > 0;
     case "dynamic_tool":
-      return item.outputOmitted === true || toolCallHasLines(toolCallLines({ args: item.input }));
+      return (
+        item.outputOmitted === true ||
+        (isRecord(item.output) &&
+          Array.isArray(item.output.imageStagingFailures) &&
+          item.output.imageStagingFailures.length > 0) ||
+        toolCallHasLines(toolCallLines({ args: item.input }))
+      );
     case "approval_request":
       return Boolean(item.prompt?.trim());
     case "user_input_request":

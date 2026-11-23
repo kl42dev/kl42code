@@ -1,6 +1,8 @@
 import type { UsageProviderKind } from "@t3tools/contracts";
 
 import { ProviderDriverKind } from "@t3tools/contracts";
+import { msg } from "gt-react";
+import { m } from "../../i18n/messages";
 
 import type { UsageMetric } from "./usageShortcuts";
 
@@ -38,6 +40,11 @@ export const PROVIDER_PRESENTATION = {
     driverKind: ProviderDriverKind.make("antigravity"),
   },
   omp: { label: "OMP", color: "#c78b42", driverKind: ProviderDriverKind.make("omp") },
+  piDurable: {
+    label: m(msg("Pi Durable")),
+    color: "#527fb0",
+    driverKind: ProviderDriverKind.make("piDurable"),
+  },
   pi: {
     label: "Pi",
     color: "#4d9f8a",
@@ -50,7 +57,10 @@ export const PROVIDER_PRESENTATION = {
   },
 } satisfies Record<UsageProviderKind, UsageProviderPresentation>;
 
-export const PROVIDER_ORDER = Object.keys(PROVIDER_PRESENTATION) as UsageProviderKind[];
+// Pi Durable's Usage reader ships separately.
+export const PROVIDER_ORDER: readonly UsageProviderKind[] = (
+  Object.keys(PROVIDER_PRESENTATION) as UsageProviderKind[]
+).filter((provider) => provider !== "piDurable");
 
 export function providersWithUsage(
   totals: readonly {

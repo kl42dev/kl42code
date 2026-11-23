@@ -101,6 +101,12 @@ import { useManagedPolicy } from "~/state/managedPolicy";
 import { ExpandableText } from "./ExpandableText";
 import { IntervalSecondsField } from "./IntervalSecondsField";
 import { ProviderInstanceCard } from "./ProviderInstanceCard";
+import { ManagedProviderHostSettings } from "./ManagedProviderHostSettings";
+import {
+  canConfigurePiDurable,
+  canRemoveManagedProvider,
+  showsPiDurableInstance,
+} from "@t3tools/client-runtime/managed-provider-host";
 import { useSecretSources } from "./SecretSourceInput";
 import { TextGeneratorsSettings } from "./TextGeneratorsSettings";
 import { UsageProviderSettings } from "./UsageProviderSettings";
@@ -589,6 +595,11 @@ export function EnvironmentProviderSettings({
   const toggleModelFavorite = useToggleEnvironmentModelFavorite(environmentId);
   const persistProviderInstance = usePersistEnvironmentProviderInstanceMutation(environmentId);
   const serverProviders = useAtomValue(providersIgnoringCheckedAtAtom(environmentId));
+  const capabilities = useAtomValue(
+    serverEnvironment.configValueAtom(environmentId),
+    (config) => config?.environment.capabilities,
+  );
+  const supportsPiDurable = canConfigurePiDurable(capabilities, managedPolicy);
   // Hide overrides on older servers that silently ignore providerInstances patches.
   const supportsProjectProviderOverrides = useAtomValue(
     serverEnvironment.configValueAtom(environmentId),
@@ -647,13 +658,14 @@ export function EnvironmentProviderSettings({
     },
   );
 
-  const visibleProviderSettings = PROVIDER_SETTINGS.filter(
-    (providerSettings) =>
-      providerSettings.provider !== "cursor" ||
-      serverProviders.some(
-        (provider) =>
-          provider.instanceId === defaultInstanceIdForDriver(ProviderDriverKind.make("cursor")),
-      ),
+  const visibleProviderSettings = PROVIDER_SETTINGS.filter((providerSettings) =>
+    providerSettings.provider === "piDurable"
+      ? supportsPiDurable
+      : providerSettings.provider !== "cursor" ||
+        serverProviders.some(
+          (provider) =>
+            provider.instanceId === defaultInstanceIdForDriver(ProviderDriverKind.make("cursor")),
+        ),
   );
   const resolvedBackgroundActivity = resolveServerBackgroundActivitySettings(settings);
   const providerHealthPreset = getBackgroundActivityPresetSettings(
@@ -749,6 +761,14 @@ export function EnvironmentProviderSettings({
   >();
   for (const [rawId, instance] of Object.entries(settings.providerInstances ?? {})) {
     const driver = instance.driver;
+    if (
+      driver === "piDurable" &&
+      !showsPiDurableInstance(
+        supportsPiDurable,
+        serverProviders.find(({ instanceId }) => instanceId === rawId),
+      )
+    )
+      continue;
     const list = instancesByDriver.get(driver) ?? [];
     list.push([rawId as ProviderInstanceId, instance]);
     instancesByDriver.set(driver, list);
@@ -770,7 +790,9 @@ export function EnvironmentProviderSettings({
     const defaultInstanceId = defaultInstanceIdForDriver(driver);
     const explicitInstance = settings.providerInstances?.[defaultInstanceId];
     const isDirty = explicitInstance !== undefined;
-    const hasDefaultSlot = providerSettings.hasDefaultInstance || explicitInstance !== undefined;
+    const hasDefaultSlot =
+      providerSettings.hasDefaultInstance ||
+      (explicitInstance !== undefined && driver !== "piDurable");
     if (
       hasDefaultSlot &&
       (driver === "codex" ||
@@ -788,7 +810,7 @@ export function EnvironmentProviderSettings({
       });
     }
     for (const [id, instance] of instancesByDriver.get(providerSettings.provider) ?? []) {
-      if (id === defaultInstanceId) continue;
+      if (id === defaultInstanceId && driver !== "piDurable") continue;
       rows.push({
         instanceId: id,
         explicitInstance: instance,
@@ -805,6 +827,20 @@ export function EnvironmentProviderSettings({
         explicitInstance: instance,
         driver: instance.driver,
         isDefault: defaultSlotIdsBySource.has(String(id)),
+      });
+    }
+  }
+  for (const provider of serverProviders) {
+    if (
+      provider.driver === "piDurable" &&
+      provider.managedHost?.epoch !== undefined &&
+      !rows.some((row) => row.instanceId === provider.instanceId)
+    ) {
+      rows.push({
+        instanceId: provider.instanceId,
+        explicitInstance: undefined,
+        driver: provider.driver,
+        isDefault: false,
       });
     }
   }
@@ -981,7 +1017,9 @@ export function EnvironmentProviderSettings({
   const representativeProjectId = projectIds[0];
   const renderProviderInstance = (row: InstanceRow, mode: "list" | "editor") => {
     const showProjectOverride =
-      representativeProjectId !== undefined && supportsProjectProviderOverrides;
+      row.driver !== "piDurable" &&
+      representativeProjectId !== undefined &&
+      supportsProjectProviderOverrides;
     return (
       <ProviderInstanceRow
         key={row.instanceId}
@@ -995,6 +1033,9 @@ export function EnvironmentProviderSettings({
         mode={mode}
         selected={mode === "list" && selectedRow?.instanceId === row.instanceId}
         readOnly={readOnly}
+        canConfigureProvider={
+          row.driver !== "piDurable" || (supportsPiDurable && row.explicitInstance !== undefined)
+        }
         canWriteSettings={canWriteSettings}
         liveProvider={serverProviders.find((candidate) => candidate.instanceId === row.instanceId)}
         isUpdateDispatching={updatingProviderInstanceIds.has(row.instanceId)}
@@ -1298,6 +1339,7 @@ function ProviderInstanceRow({
   mode,
   selected,
   readOnly,
+  canConfigureProvider,
   canWriteSettings,
   liveProvider,
   isUpdateDispatching,
@@ -1318,6 +1360,7 @@ function ProviderInstanceRow({
   readonly mode: "list" | "editor";
   readonly selected: boolean;
   readonly readOnly: boolean;
+  readonly canConfigureProvider: boolean;
   readonly canWriteSettings: boolean;
   readonly liveProvider: ServerProvider | undefined;
   readonly isUpdateDispatching: boolean;
@@ -1384,7 +1427,7 @@ function ProviderInstanceRow({
       mode={mode}
       selected={selected}
       onSelect={mode === "list" ? () => actions.selectInstance(instanceId) : undefined}
-      readOnly={readOnly}
+      readOnly={readOnly || !canConfigureProvider}
       runtime={
         mode === "editor" && codexSetupMode === "managed" ? (
           <CodexManagedRuntimeFields
@@ -1396,7 +1439,16 @@ function ProviderInstanceRow({
       }
       canWriteSettings={canWriteSettings}
       setup={
-        mode === "editor" && driver === "antigravity" ? (
+        mode === "editor" && driver === "piDurable" && liveProvider?.managedHost ? (
+          <ManagedProviderHostSettings
+            environmentId={environmentId}
+            environmentLabel={environmentLabel}
+            instanceId={instanceId}
+            host={liveProvider.managedHost}
+            enabled={resolveProviderInstanceEnabled(instance)}
+            readOnly={readOnly}
+          />
+        ) : mode === "editor" && driver === "antigravity" ? (
           <ProviderSetupSection
             environmentId={environmentId}
             environmentLabel={environmentLabel}
@@ -1457,7 +1509,11 @@ function ProviderInstanceRow({
       }
       onUpdate={(next) => actions.updateInstance(instanceId, instance, next)}
       onDelete={
-        mode === "editor" && !isDefault
+        mode === "editor" &&
+        !isDefault &&
+        canConfigureProvider &&
+        (driver !== "piDurable" ||
+          (liveProvider !== undefined && canRemoveManagedProvider(liveProvider)))
           ? () => actions.deleteInstance(instanceId, instance)
           : undefined
       }

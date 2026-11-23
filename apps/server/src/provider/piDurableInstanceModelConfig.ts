@@ -1,4 +1,4 @@
-import type { ProviderInstanceConfig } from "@t3tools/contracts";
+import { resolveProviderInstanceEnabled, type ProviderInstanceConfig } from "@t3tools/contracts";
 import {
   PiDurableApiKey,
   type PiDurableBinding,
@@ -49,13 +49,17 @@ export const updatePiDurableExecutionPolicy = Effect.fn(
 export const resolvePiDurableInstanceModelConfig = Effect.fn(
   "PiDurableInstanceModelConfig.resolve",
 )(function* (instance: ProviderInstanceConfig | undefined) {
-  if (instance === undefined || !isPiDurableDriver(instance.driver) || instance.enabled === false) {
+  if (
+    instance === undefined ||
+    !isPiDurableDriver(instance.driver) ||
+    !resolveProviderInstanceEnabled(instance)
+  ) {
     return null;
   }
   const decoded = decodeSettings(instance.config ?? {});
   if (Option.isNone(decoded)) return null;
-  const { enabled, model, credential } = decoded.value;
-  if (!enabled || model === undefined || credential === undefined) return null;
+  const { model, credential } = decoded.value;
+  if (model === undefined || credential === undefined) return null;
   let reference;
   if ("environmentVariable" in credential) {
     const selected = instance.environment?.filter(

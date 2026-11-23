@@ -216,6 +216,7 @@ type SecretSourceInputProps = Omit<ComponentProps<typeof SecretInput>, "value" |
   readonly environmentId?: EnvironmentId | undefined;
   readonly sources: ReadonlyArray<SecretSource>;
   readonly onSecretChange: (secret: SecretReference | undefined) => void;
+  readonly referenceOnly?: boolean;
   /** Whether the selected source and committed field can be saved or used. */
   readonly onValidityChange?: (valid: boolean) => void;
   /** Places the parts in the caller's layout; `source` is null when there is nothing to pick. */
@@ -231,6 +232,7 @@ export function SecretSourceInput({
   environmentId,
   sources,
   onSecretChange,
+  referenceOnly = false,
   onValidityChange,
   children,
   ...rest
@@ -269,7 +271,15 @@ export function SecretSourceInput({
 
   const valueField =
     provider === null ? (
-      <SecretInput {...input} />
+      referenceOnly ? (
+        <p className="text-xs text-muted-foreground">
+          {sources.length === 0
+            ? gt("Add a secret provider on this environment.")
+            : gt("Choose a secret source.")}
+        </p>
+      ) : (
+        <SecretInput {...input} />
+      )
     ) : (
       <div className="flex min-w-0 flex-1 flex-col gap-1">
         <div className="flex min-w-0 items-center gap-1.5">

@@ -77,6 +77,12 @@ const PiDurableHostStatus = Schema.Struct({
 });
 export type PiDurableHostStatus = typeof PiDurableHostStatus.Type;
 
+export const PiDurableStatusFrame = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("status-changed"), status: PiDurableHostStatus }),
+  Schema.Struct({ kind: Schema.Literal("status-ended"), epoch: UUID }),
+]);
+export type PiDurableStatusFrame = typeof PiDurableStatusFrame.Type;
+
 export const PiDurableHello = Schema.Struct({
   kind: Schema.Literal("hello"),
   instanceId: ProviderInstanceId,
@@ -653,7 +659,11 @@ export const PiDurableFeedFrame = Schema.Union([
 export type PiDurableFeedFrame = typeof PiDurableFeedFrame.Type;
 
 export const PiDurableRequest = Schema.Union([
-  Schema.Struct({ kind: Schema.Literal("status"), id: Id }),
+  Schema.Struct({
+    kind: Schema.Literal("status"),
+    id: Id,
+    subscribe: Schema.optionalKey(Schema.Boolean),
+  }),
   Schema.Struct({
     kind: Schema.Literal("stop"),
     id: Id,

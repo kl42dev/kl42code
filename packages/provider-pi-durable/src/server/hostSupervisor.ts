@@ -5,6 +5,7 @@ import * as NodeFS from "node:fs";
 import type { ProviderInstanceId } from "@t3tools/contracts";
 import type {
   PiDurableHostRecord,
+  PiDurableHostStatus,
   PiDurableRuntime,
   PiDurableRuntimePin,
   PiDurableVersionOffer,
@@ -144,6 +145,38 @@ export function makeHostSupervisor(roots: HostRootPaths, instanceId: ProviderIns
     try {
       return { status: await client.status(signal), agreement: client.agreement };
     } finally {
+      client.close();
+    }
+  }
+
+  async function watchStatus(
+    publish: (status: PiDurableHostStatus | undefined) => void,
+    signal: AbortSignal,
+  ) {
+    const paths = resolveHostPaths(roots, instanceId);
+    const record = readHostRecord(paths);
+    if (record === undefined) {
+      publish(undefined);
+      return;
+    }
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(MANAGEMENT_TIMEOUT_MS)]);
+    const client = await connectHost(paths, record, V1_OFFER, deadline);
+    const close = () => client.close();
+    if (signal.aborted) close();
+    else signal.addEventListener("abort", close, { once: true });
+    let ended = false;
+    try {
+      await client.status(deadline, (next) => {
+        ended = next === undefined;
+        publish(next);
+      });
+      await client.closed;
+      if (!ended && !signal.aborted) {
+        if (readHostRecord(paths) !== undefined) throw new HostError({ code: "unreachable" });
+        publish(undefined);
+      }
+    } finally {
+      signal.removeEventListener("abort", close);
       client.close();
     }
   }
@@ -310,6 +343,7 @@ export function makeHostSupervisor(roots: HostRootPaths, instanceId: ProviderIns
   return {
     status,
     stop,
+    watchStatus,
     startOrAttach,
     attachExisting,
     get lastSpawnedPid() {

@@ -449,6 +449,7 @@ live("verifies the whole start request across a real host reconnect", () =>
           modelId: model === "offline" ? "faux-1" : model,
         }),
         coding: {
+          updatePolicy: () => Effect.void,
           prepareBinding: () => Effect.succeed(execution),
           withModelConfig: (_peer, _policy, use) =>
             use("f2063e70-d087-485a-ace9-8998640918af", execution),

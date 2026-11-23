@@ -96,6 +96,20 @@ Read ports from the `[dev-runner]` output. Worktrees derive stable preferences f
 but occupied ports can shift them. `T3CODE_PORT_OFFSET` or `T3CODE_DEV_INSTANCE` can select a
 different preference when needed.
 
+### Pi Durable development
+
+Pi Durable is reserved for development until the server can adopt running work and enforce
+supervised tools. To expose it on a supported development server, set
+`T3CODE_DEV_ENABLE_PI_DURABLE=true` for that server start. The option requires a development
+web URL and is off by default. On macOS arm64 or Linux x64, use an isolated, short, private
+T3 home so the host's Unix socket path fits. For example, use a disposable directory created
+with `mktemp -d /tmp/t3-pi.XXXXXX` and run
+`T3CODE_DEV_ENABLE_PI_DURABLE=true vp run dev --no-seed --home-dir <directory>`.
+
+The source checkout provides the host for this workflow. Use isolated fixtures for model
+calls, verify the connected environment's label before stopping a host, and stop any
+remaining host before discarding the development home.
+
 ### Replay provider
 
 `vp run dev` registers `Replay (dev)`, a local ACP agent at
