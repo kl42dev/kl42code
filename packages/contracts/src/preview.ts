@@ -367,16 +367,29 @@ export class PreviewSessionLookupError extends Schema.TaggedError<PreviewSession
   }
 }
 
+const ownPreviewPortMessage = (port: number) => `Port ${port} is this T3 Code server's own port.`;
+
+export class PreviewTunnelPortRefusedError extends Schema.TaggedError<PreviewTunnelPortRefusedError>()(
+  "PreviewTunnelPortRefusedError",
+  { port: Schema.Number },
+) {
+  override get message(): string {
+    return ownPreviewPortMessage(this.port);
+  }
+}
+
 export class PreviewInvalidUrlError extends Schema.TaggedError<PreviewInvalidUrlError>()(
   "PreviewInvalidUrlError",
   {
     inputLength: Schema.Number,
     reason: Schema.Literals(["empty", "parse", "unsupported-protocol", "unexpected"]),
     protocol: Schema.optional(Schema.String),
+    refusedPort: Schema.optional(Schema.Number),
     cause: Schema.Defect(),
   },
 ) {
   override get message() {
+    if (this.refusedPort !== undefined) return ownPreviewPortMessage(this.refusedPort);
     const protocol = this.protocol === undefined ? "" : `: ${this.protocol}`;
     return `Invalid preview URL (${this.reason}${protocol}; input length ${this.inputLength}). Use an http(s) URL or a schemeless host such as localhost:5173. With preview_open, omit url when creating a new tab to open a blank tab.`;
   }

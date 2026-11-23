@@ -272,7 +272,7 @@ it.live("closes a preview dial when first use reserves its port during connectio
       ).pipe(
         Layer.provide(
           Layer.mock(ModelGateway.ModelGateway, {
-            ownsPort: (port) => Effect.sync(() => reserved && port === address.port),
+            boundPort: () => (reserved ? address.port : undefined),
           }),
         ),
       ),

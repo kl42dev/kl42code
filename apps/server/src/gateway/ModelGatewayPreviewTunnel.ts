@@ -5,6 +5,7 @@ import * as Scope from "effect/Scope";
 
 import * as PreviewTunnel from "../preview/PreviewTunnel.ts";
 import * as ModelGateway from "./ModelGateway.ts";
+import { previewPortRefusal } from "./ModelGatewayPreviewPort.ts";
 
 const make = Effect.gen(function* () {
   const gateway = yield* ModelGateway.ModelGateway;
@@ -13,14 +14,13 @@ const make = Effect.gen(function* () {
     "PreviewTunnel.connectOutsideModelGateway",
   )(function* (input) {
     const { port } = input;
-    const reserved = yield* gateway.ownsPort(port);
+    const reserved = previewPortRefusal(gateway, port);
     const dialScope = yield* Scope.fork(yield* Effect.scope);
     return yield* Effect.gen(function* () {
       const upstream = yield* tunnel.connect(reserved ? { port, servedPort: port } : input);
       // First acquisition can bind during the dial. Refuse before the upgrade shares the socket.
-      if (yield* gateway.ownsPort(port)) {
-        return yield* new PreviewTunnel.PreviewTunnelPortRefusedError({ port });
-      }
+      const refused = previewPortRefusal(gateway, port);
+      if (refused) return yield* refused;
       return upstream;
     }).pipe(
       Scope.provide(dialScope),

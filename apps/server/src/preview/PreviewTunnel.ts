@@ -2,7 +2,11 @@
 // connection per WebSocket. Raw bytes, so pages keep their own origin, HMR sockets and TLS.
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as NodeSocket from "@effect/platform-node/NodeSocket";
-import { allowsPreviewTunnel, AuthTerminalOperateScope } from "@t3tools/contracts";
+import {
+  allowsPreviewTunnel,
+  AuthTerminalOperateScope,
+  PreviewTunnelPortRefusedError,
+} from "@t3tools/contracts";
 import type * as NodeNet from "node:net";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -29,15 +33,6 @@ export const PREVIEW_TUNNEL_PORT_REFUSED_HEADER = "x-t3-tunnel-port-refused";
 export const PREVIEW_TUNNEL_DISABLED_HEADER = "x-t3-tunnel-disabled";
 
 const CONNECT_TIMEOUT = "5 seconds";
-
-export class PreviewTunnelPortRefusedError extends Schema.TaggedError<PreviewTunnelPortRefusedError>()(
-  "PreviewTunnelPortRefusedError",
-  { port: Schema.Number },
-) {
-  override get message(): string {
-    return `Port ${this.port} is this T3 Code server's own port.`;
-  }
-}
 
 export class PreviewTunnelDisabledError extends Schema.TaggedError<PreviewTunnelDisabledError>()(
   "PreviewTunnelDisabledError",

@@ -109,7 +109,7 @@ export class ModelGateway extends Context.Service<
     >;
     readonly revokeInstance: (instanceId: ProviderInstanceId) => Effect.Effect<void>;
     readonly revokeRoutes: (routeIds: readonly RouteId[]) => Effect.Effect<void>;
-    readonly ownsPort: (port: number) => Effect.Effect<boolean>;
+    readonly boundPort: () => number | undefined;
   }
 >()("t3/gateway/ModelGateway") {}
 
@@ -553,14 +553,12 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
     }),
   );
 
-  const ownsPort = Effect.fn("ModelGateway.ownsPort")((port: number) =>
-    Effect.sync(() => {
-      const address = server.address();
-      return address !== null && typeof address !== "string" && address.port === port;
-    }),
-  );
+  const boundPort = () => {
+    const address = server.address();
+    return address !== null && typeof address !== "string" ? address.port : undefined;
+  };
 
-  return ModelGateway.of({ acquireGrant, revokeInstance, revokeRoutes, ownsPort });
+  return ModelGateway.of({ acquireGrant, revokeInstance, revokeRoutes, boundPort });
 });
 
 export const layerWith = (options: ListenerOptions) => Layer.effect(ModelGateway, make(options));
