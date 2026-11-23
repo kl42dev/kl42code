@@ -1185,48 +1185,115 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
     }),
   );
 
-  it.effect.each(["nodes", "bytes", "escaped bytes", "depth", "embedded nodes"] as const)(
-    "keeps the serialized snapshot stable around the %s limit",
-    (budget) =>
-      Effect.sync(() => {
-        const nestedImage = (depth: number) => {
-          let nested: unknown = `data:image/png;base64,${pngFixture}`;
-          for (let level = 0; level < depth; level += 1) nested = { nested };
-          return { result: nested };
-        };
-        const events = {
-          nodes: [1_022, 1_023, 1_024].map((length) => ({
-            content: Array.from({ length }, () => null),
-          })),
-          bytes: [65_532, 65_534, 65_536].map((length) => "x".repeat(length)),
-          "escaped bytes": [10_921, 10_922, 10_923].map((length) => "\u0000".repeat(length)),
-          depth: [14, 15, 16].map(nestedImage),
-          "embedded nodes": [204, 205, 250].map((length) => ({
-            result: JSON.stringify(
-              Array.from({ length }, () => ({
-                type: "image",
-                mimeType: "image/png",
-                data: pngFixture,
-              })),
-            ),
-          })),
-        };
-        for (const [index, event] of events[budget].entries()) {
-          const first = boundProviderEventForLogging(event);
-          const second = boundProviderEventForLogging(first);
-          const serialized = encodeUnknownJson(first);
-          assert.isAtMost(Buffer.byteLength(serialized), 64 * 1_024);
-          assert.notInclude(serialized, pngFixture);
-          assert.isTrue(
-            encodeUnknownJson(second) === serialized,
-            `fixture ${index} changed on pass two`,
-          );
-          assert.isTrue(
-            encodeUnknownJson(boundProviderEventForLogging(second)) === serialized,
-            `fixture ${index} changed on pass three`,
-          );
-        }
-      }),
+  it.effect.each([
+    "nodes",
+    "bytes",
+    "escaped bytes",
+    "depth",
+    "embedded nodes",
+    "binary field depth",
+  ] as const)("keeps the serialized snapshot stable around the %s limit", (budget) =>
+    Effect.sync(() => {
+      const nestedImage = (depth: number) => {
+        let nested: unknown = `data:image/png;base64,${pngFixture}`;
+        for (let level = 0; level < depth; level += 1) nested = { nested };
+        return { result: nested };
+      };
+      const events = {
+        nodes: [1_022, 1_023, 1_024].map((length) => ({
+          content: Array.from({ length }, () => null),
+        })),
+        bytes: [65_532, 65_534, 65_536].map((length) => "x".repeat(length)),
+        "escaped bytes": [10_921, 10_922, 10_923].map((length) => "\u0000".repeat(length)),
+        depth: [14, 15, 16].map(nestedImage),
+        "binary field depth": [14, 15, 16].flatMap((depth) =>
+          ["dataBase64", "deltaBase64", "b64_json", "b64Json"].map((key) => {
+            let nested: unknown = { [key]: pngFixture };
+            for (let level = 0; level < depth; level += 1) nested = { nested };
+            return nested;
+          }),
+        ),
+        "embedded nodes": [204, 205, 250].map((length) => ({
+          result: JSON.stringify(
+            Array.from({ length }, () => ({
+              type: "image",
+              mimeType: "image/png",
+              data: pngFixture,
+            })),
+          ),
+        })),
+      };
+      for (const [index, event] of events[budget].entries()) {
+        const first = boundProviderEventForLogging(event);
+        const second = boundProviderEventForLogging(first);
+        const serialized = encodeUnknownJson(first);
+        assert.isAtMost(Buffer.byteLength(serialized), 64 * 1_024);
+        assert.notInclude(serialized, pngFixture);
+        assert.isTrue(
+          encodeUnknownJson(second) === serialized,
+          `fixture ${index} changed on pass two`,
+        );
+        assert.isTrue(
+          encodeUnknownJson(boundProviderEventForLogging(second)) === serialized,
+          `fixture ${index} changed on pass three`,
+        );
+      }
+    }),
+  );
+
+  it.effect("preserves ordinary embedded JSON near the outer record depth limit", () =>
+    Effect.sync(() => {
+      const result = '{"error":{"code":"E_IMG","message":"image upload failed"},"status":"ok"}';
+      for (const depth of [13, 14, 15]) {
+        let event: unknown = { result };
+        for (let level = 0; level < depth; level += 1) event = { nested: event };
+        assert.equal(
+          encodeUnknownJson(boundProviderEventForLogging(event)),
+          encodeUnknownJson(event),
+        );
+      }
+    }),
+  );
+
+  it.effect("respects resource MIME declarations before sniffing bytes", () =>
+    Effect.sync(() => {
+      const uri = "file:///docs/gif-spec.txt";
+      const textResource = {
+        uri,
+        mimeType: "text/plain",
+        blob: Buffer.from("GIF89a is the GIF file header magic string").toString("base64"),
+      };
+      assert.deepEqual(boundProviderEventForLogging(textResource), textResource);
+      for (const mimeType of [undefined, null, "", " Application/Octet-Stream "]) {
+        const resource = boundProviderEventForLogging({ uri, mimeType, blob: pngFixture });
+        assert.deepEqual(resource, {
+          uri,
+          mimeType: "image/png",
+          omittedMedia: true,
+          approxBytes: 68,
+        });
+      }
+    }),
+  );
+
+  it.effect("omits spaced base64 image URLs while retaining trailing prose", () =>
+    Effect.sync(() => {
+      for (const space of [" ", "\t"]) {
+        const url = `data:image/png;base64,${space}${pngFixture}`;
+        const event = { standalone: url, embedded: `Result ${url} after capture` };
+        const result = boundProviderEventForLogging(event);
+        assert.notInclude(encodeUnknownJson(result), pngFixture);
+        assert.propertyVal(
+          result,
+          "embedded",
+          "Result [omittedMedia mimeType=image/png approxBytes=68] after capture",
+        );
+      }
+      assert.equal(
+        boundProviderEventForLogging("Result data:image/png, ordinary prose"),
+        "Result [omittedMedia mimeType=image/png approxBytes=0] ordinary prose",
+      );
+    }),
   );
 
   it.effect.each(["url", "uri", "imageUrl", "image_url", "file", "source"] as const)(
