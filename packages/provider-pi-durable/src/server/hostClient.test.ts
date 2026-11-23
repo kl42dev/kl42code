@@ -13,7 +13,12 @@ import { V1_OFFER } from "../protocol/management.ts";
 import * as PeerProtocol from "../protocol/peer.ts";
 import { connectHost } from "./hostClient.ts";
 
-for (const variant of ["malformed", "wrong ID", "wrong session method"] as const) {
+for (const variant of [
+  "malformed",
+  "wrong ID",
+  "wrong management kind",
+  "wrong session method",
+] as const) {
   it.live.skipIf(!hostSupported)(`closes the client socket after a ${variant} reply`, () =>
     Effect.promise(async () => {
       using temp = NodeFS.mkdtempDisposableSync(NodePath.join(NodeFS.realpathSync("/tmp"), "pd-"));
@@ -43,11 +48,13 @@ for (const variant of ["malformed", "wrong ID", "wrong session method"] as const
               if (value.kind === "status" || value.kind === "session") caller = socket;
               if (variant === "wrong session method" && value.kind === "error" && "id" in value) {
                 value = { kind: "session-reply", id: value.id, result: { method: "release" } };
-              } else if (value.kind === "status-reply") {
+              } else if (value.kind === "status-reply" && "id" in value) {
                 value =
                   variant === "wrong ID"
                     ? { ...value, id: "wrong-request" }
-                    : { kind: "status-reply", id: "request" };
+                    : variant === "wrong management kind"
+                      ? { kind: "detach-reply", id: value.id }
+                      : { kind: "status-reply", id: "request" };
               }
             }
             peer.send(value, flushed);
@@ -86,3 +93,41 @@ for (const variant of ["malformed", "wrong ID", "wrong session method"] as const
     }),
   );
 }
+
+it.live.skipIf(!hostSupported)("keeps the client open after a correlated host error", () =>
+  Effect.promise(async () => {
+    using temp = NodeFS.mkdtempDisposableSync(NodePath.join(NodeFS.realpathSync("/tmp"), "pd-"));
+    const stateDir = NodePath.join(temp.path, "userdata");
+    NodeFS.mkdirSync(stateDir, { mode: 0o700 });
+    const roots = { baseDir: temp.path, stateDir };
+    const instanceId = ProviderInstanceId.make("pi-client-test");
+    const paths = resolveHostPaths(roots, instanceId);
+    const host = await serveHost({
+      paths: roots,
+      instanceId,
+      runtime: {
+        pin: { id: "fixture", digest: "a".repeat(64) },
+        piDurableVersion: "1.6.0",
+        storage: { format: 2, writer: "1.6.0" },
+      },
+    });
+    try {
+      const client = await connectHost(paths, host.record, V1_OFFER);
+      try {
+        await expect(
+          client.request({ kind: "detach", id: "request", generation: 1 }),
+        ).rejects.toMatchObject({ code: "stale-controller" });
+        await expect(client.status()).resolves.toMatchObject({
+          instanceId,
+          epoch: host.record.epoch,
+        });
+      } finally {
+        client.close();
+        await client.closed;
+      }
+    } finally {
+      host.stop();
+      await host.finished;
+    }
+  }),
+);

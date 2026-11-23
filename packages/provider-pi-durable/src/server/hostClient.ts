@@ -101,9 +101,11 @@ export async function connectHost(
           reply = decodeFrame(PiDurableReply, frame);
           if (reply.id !== message.id) throw new HostError({ code: "invalid-frame" });
           if (
-            message.kind === "session" &&
             reply.kind !== "error" &&
-            (reply.kind !== "session-reply" || reply.result.method !== message.method)
+            (reply.kind !== `${message.kind}-reply` ||
+              (message.kind === "session" &&
+                reply.kind === "session-reply" &&
+                reply.result.method !== message.method))
           ) {
             throw new HostError({ code: "invalid-frame" });
           }
