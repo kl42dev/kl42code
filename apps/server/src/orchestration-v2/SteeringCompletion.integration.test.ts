@@ -20,6 +20,7 @@ import {
   TurnItemId,
   type ModelSelection,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
 import {
   expandAssistantCitationsForProvider,
@@ -64,17 +65,21 @@ it.effect.each(
       [true, "with interrupting native steering"],
       [true, "settled only"],
       [false, "during continuation"],
-      [false, "attachment refusal"],
+      [false, "after image format refusal", "image_attachment_unsupported_format"],
+      [false, "during image mode refusal", "image_attachment_unsupported_mode"],
+      [false, "after external server refusal", "image_attachment_external_server"],
+      [false, "retrying image allowance", "image_attachment_budget_exhausted"],
       ["question", "during delivery"],
     ] as const
-  ).map(([kind, timing]) => ({
+  ).map(([kind, timing, imageRefusal]) => ({
     mailbox: kind === true,
     question: kind === "question",
     timing,
+    imageRefusal,
     label:
       kind === "question" ? "delegated task question" : kind ? "mailbox notification" : "steering",
   })),
-)("delivers $label when completion wins $timing", ({ mailbox, question, timing }) =>
+)("settles $label $timing", ({ mailbox, question, timing, imageRefusal }) =>
   Effect.gen(function* () {
     const cwd = yield* checkpointWorkspace(`steering-completion-${timing.replaceAll(" ", "-")}`);
     const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
@@ -161,14 +166,20 @@ it.effect.each(
               Effect.gen(function* () {
                 steerCalls += 1;
                 if (timing === "after delivery" || timing === "during continuation") return;
-                if (timing === "attachment refusal") {
+                if (imageRefusal !== undefined) {
+                  if (imageRefusal === "image_attachment_budget_exhausted" && steerCalls > 1)
+                    return;
+                  if (timing === "during image mode refusal") {
+                    yield* Deferred.succeed(steerEntered, undefined);
+                    yield* Deferred.await(rejectSteer);
+                  }
                   return yield* new ProviderAdapter.ProviderAdapterSteerRunError({
                     driver,
                     providerThreadId: turn.providerThread.id,
                     providerTurnId: turn.providerTurnId,
                     cause: new ProviderAdapter.ProviderAdapterProtocolError({
                       driver,
-                      reason: "image_attachment_unsupported_format",
+                      reason: imageRefusal,
                       detail: "private diagnostic detail",
                     }),
                   });
@@ -346,38 +357,42 @@ it.effect.each(
           : {}),
       });
       if (timing !== "before dispatch") yield* dispatchSteer;
-      if (timing === "attachment refusal") {
-        yield* worker.drain();
-        const rejected = yield* orchestrator.getThreadProjection(threadId);
-        const warnings = rejected.visibleTurnItems.flatMap(({ item }) =>
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const steerStatus = outbox
+        .listByCommandId(CommandId.make("steer"))
+        .pipe(
+          Effect.map(
+            (effects) =>
+              effects.find((effect) => effect.request.type === "provider-turn.steer")?.status,
+          ),
+        );
+      const assertImageWarning = (
+        projection: OrchestrationV2ThreadProjection,
+        reason: NonNullable<typeof imageRefusal>,
+      ) => {
+        const warnings = projection.visibleTurnItems.flatMap(({ item }) =>
           item.type === "system_notice" && item.level === "warning" ? [item.message] : [],
         );
-        assert.lengthOf(warnings, 1, "the steer must have a visible refusal");
-        assert.match(warnings[0]!, /image format/i);
-        assert.notInclude(warnings[0]!, "private diagnostic detail");
+        assert.deepEqual(warnings, [ProviderAdapter.imageAttachmentFailureMessage(reason)]);
+      };
+      if (imageRefusal !== undefined && timing !== "during image mode refusal") {
+        yield* worker.drain();
+        const rejected = yield* orchestrator.getThreadProjection(threadId);
+        assertImageWarning(rejected, imageRefusal);
         assert.equal(rejected.runs[0]?.status, "running");
         assert.lengthOf(
           rejected.messages.find((message) => message.id === messageId)?.attachments ?? [],
           1,
         );
-        const effects = yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(
-          CommandId.make("steer"),
-        );
-        assert.equal(
-          effects.find((effect) => effect.request.type === "provider-turn.steer")?.status,
-          "pending",
-        );
-        yield* TestClock.adjust("100 millis");
-        yield* worker.drain();
-        assert.equal(steerCalls, 2, "existing outbox retry still applies");
-        const retried = yield* orchestrator.getThreadProjection(threadId);
-        assert.lengthOf(
-          retried.visibleTurnItems.filter(
-            ({ item }) => item.type === "system_notice" && item.level === "warning",
-          ),
-          1,
-        );
-        return;
+        if (imageRefusal === "image_attachment_budget_exhausted") {
+          assert.equal(yield* steerStatus, "pending");
+          yield* TestClock.adjust("100 millis");
+          yield* worker.drain();
+          assert.equal(steerCalls, 2, "existing outbox retry still applies");
+          assert.equal(yield* steerStatus, "succeeded");
+          assertImageWarning(yield* orchestrator.getThreadProjection(threadId), imageRefusal);
+          return;
+        }
       }
       if (timing === "during continuation") {
         const projection = yield* orchestrator.getThreadProjection(threadId);
@@ -404,7 +419,9 @@ it.effect.each(
       }
       if (timing === "after delivery") yield* worker.drain();
       const delivery =
-        timing === "during delivery" ? yield* worker.runOnce().pipe(Effect.forkScoped) : null;
+        timing === "during delivery" || timing === "during image mode refusal"
+          ? yield* worker.runOnce().pipe(Effect.forkScoped)
+          : null;
       if (delivery !== null) yield* Deferred.await(steerEntered);
       const completed = yield* watch(
         (event) =>
@@ -433,6 +450,18 @@ it.effect.each(
       if (delivery !== null) {
         yield* Deferred.succeed(rejectSteer, undefined);
         yield* Fiber.join(delivery);
+      }
+      if (imageRefusal !== undefined) {
+        yield* TestClock.adjust("100 millis");
+        yield* worker.drain();
+        yield* orchestrator.resumeQueuedRuns;
+        yield* worker.drain();
+        const rejected = yield* orchestrator.getThreadProjection(threadId);
+        assert.lengthOf(rejected.runs, 1, "a permanent refusal must not start a follow-up run");
+        assert.equal(steerCalls, 1);
+        assert.equal(yield* steerStatus, "succeeded");
+        assertImageWarning(rejected, imageRefusal);
+        return;
       }
       if (delivery !== null && !question) {
         const requeued = yield* orchestrator.getThreadProjection(threadId);
