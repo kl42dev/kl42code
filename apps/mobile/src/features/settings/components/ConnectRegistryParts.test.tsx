@@ -20,6 +20,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 
 type MenuAction = { readonly id: string; readonly title: string; readonly state?: "on" | "off" };
 type CapturedMenu = {
+  readonly accessibilityLabel?: string;
   readonly actions: ReadonlyArray<MenuAction>;
   readonly onPressAction: (event: { readonly nativeEvent: { readonly event: string } }) => void;
 };
@@ -44,7 +45,13 @@ const captured = vi.hoisted(() => ({
 
 vi.mock("react-native", () => ({
   View: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
-  Pressable: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
+  Pressable: ({
+    children,
+    accessibilityLabel,
+  }: {
+    children?: ReactNode;
+    accessibilityLabel?: string;
+  }) => <div data-accessibility-label={accessibilityLabel}>{children}</div>,
 }));
 vi.mock("@react-navigation/native", () => ({
   CommonActions: { navigate: vi.fn() },
@@ -67,7 +74,11 @@ vi.mock("../../../components/ui/Button", () => ({
 }));
 vi.mock("../../../components/ui/Menu", () => ({
   Menu: (props: CapturedMenu & { readonly children?: ReactNode }) => {
-    captured.menu = { actions: props.actions, onPressAction: props.onPressAction };
+    captured.menu = {
+      accessibilityLabel: props.accessibilityLabel,
+      actions: props.actions,
+      onPressAction: props.onPressAction,
+    };
     return <div>{props.children}</div>;
   },
 }));
@@ -440,6 +451,31 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
         state: "off",
       },
     ]);
+  });
+
+  it("includes the selected destination and role in the multi-team picker accessible name", () => {
+    const renderScope = (space: ConnectRegistryScope) =>
+      act(() =>
+        root.render(
+          <RegistryContext.Provider value={registry}>
+            <RegistrySpacePicker state={makeState({ space })} onSelect={vi.fn()} />
+          </RegistryContext.Provider>,
+        ),
+      );
+
+    renderScope("private");
+    expect(captured.menu?.accessibilityLabel).toBe("Library space: Private Library · Only you");
+    expect(
+      container
+        .querySelector("[data-accessibility-label]")
+        ?.getAttribute("data-accessibility-label"),
+    ).toBe("Library space: Private Library · Only you");
+
+    renderScope(connectRegistryTeamScope(alphaTeam.id));
+    expect(captured.menu?.accessibilityLabel).toBe("Library space: Team: Alpha · Team admin");
+
+    renderScope(connectRegistryTeamScope(betaTeam.id));
+    expect(captured.menu?.accessibilityLabel).toBe("Library space: Team: Beta · Member");
   });
 
   it("shows a plain retry line when loading teams fails", () => {

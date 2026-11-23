@@ -314,12 +314,16 @@ export function RegistrySpacePicker(props: {
     })),
   ];
 
+  const triggerAccessibilityLabel = gt("Library space: {selected}", {
+    selected: selectedDisplay,
+  });
+
   return (
     <View className="gap-2">
       <Text className="text-xs text-foreground-muted">{gt("Library space")}</Text>
       <View pointerEvents={spaceLocked ? "none" : "auto"}>
         <Menu
-          accessibilityLabel={gt("Library space")}
+          accessibilityLabel={triggerAccessibilityLabel}
           actions={actions}
           onPressAction={({ nativeEvent }) => {
             const next = nativeEvent.event as ConnectRegistryScope;
@@ -328,7 +332,7 @@ export function RegistrySpacePicker(props: {
         >
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={gt("Library space")}
+            accessibilityLabel={triggerAccessibilityLabel}
             accessibilityState={{ disabled: spaceLocked }}
             disabled={spaceLocked}
             className="min-h-11 flex-row items-center justify-between gap-3 rounded-xl bg-card px-3 active:opacity-70"
