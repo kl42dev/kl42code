@@ -217,19 +217,26 @@ it.live(
       const grant = yield* gateway.acquireGrant(codexGrant);
       const privatePort = Number(new URL(grant.baseUrl).port);
 
-      {
-        using dial = vi.spyOn(NodeNet.Socket.prototype, "connect").mockImplementation(() => {
-          throw new Error("The reserved port must be refused before any dial.");
-        });
-        const refused = yield* Effect.result(
-          tunnel.connect({ port: privatePort, servedPort: undefined }),
-        );
-        expect(refused).toMatchObject({
-          _tag: "Failure",
-          failure: { _tag: "PreviewTunnelPortRefusedError", port: privatePort },
-        });
-        expect(dial).not.toHaveBeenCalled();
-      }
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const dial = yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              vi.spyOn(NodeNet.Socket.prototype, "connect").mockImplementation(() => {
+                throw new Error("The reserved port must be refused before any dial.");
+              }),
+            ),
+            (spy) => Effect.sync(() => spy.mockRestore()),
+          );
+          const refused = yield* Effect.result(
+            tunnel.connect({ port: privatePort, servedPort: undefined }),
+          );
+          expect(refused).toMatchObject({
+            _tag: "Failure",
+            failure: { _tag: "PreviewTunnelPortRefusedError", port: privatePort },
+          });
+          expect(dial).not.toHaveBeenCalled();
+        }),
+      );
 
       const ordinary = yield* listenFixture((socket) => socket.end("preview fixture"));
       const address = ordinary.address();
