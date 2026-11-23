@@ -23,7 +23,16 @@ export function admissionFingerprint(
         identity.messageId,
         attachedMessageDigest === undefined ? text : ["attached-message", attachedMessageDigest],
         ...(model === undefined ? [] : [[model.provider, model.modelId]]),
-        ...(attachedMessageDigest === undefined && attachments?.length ? [attachments] : []),
+        ...(attachedMessageDigest === undefined && attachments?.length
+          ? [
+              attachments.map(({ id, fileName, mimeType, sizeBytes }) => ({
+                id,
+                fileName,
+                mimeType,
+                sizeBytes,
+              })),
+            ]
+          : []),
       ]),
     )
     .digest("hex");

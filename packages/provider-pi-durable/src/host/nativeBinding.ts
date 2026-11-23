@@ -141,9 +141,11 @@ export async function admitNativeInput(
   const { identity, mode } = input;
   const previous = await findAdmission(tx, conversation, identity.deliveryId);
   if (previous !== undefined) {
+    const { attachedMessageFingerprint } = fingerprints;
     if (
-      previous.admission.fingerprint !== fingerprints.fingerprint ||
-      previous.admission.attachedMessageFingerprint !== fingerprints.attachedMessageFingerprint
+      previous.admission.attachedMessageFingerprint !== attachedMessageFingerprint ||
+      (attachedMessageFingerprint === undefined &&
+        previous.admission.fingerprint !== fingerprints.fingerprint)
     ) {
       throw new HostError({ code: "admission-conflict" });
     }

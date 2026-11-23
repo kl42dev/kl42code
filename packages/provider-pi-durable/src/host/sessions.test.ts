@@ -10,6 +10,7 @@ import {
   type TaskId,
 } from "@earendil-works/pi-durable";
 import { expect, it } from "@effect/vitest";
+import type { PiDurableImageAttachment, PiDurableInput } from "@t3tools/contracts/piDurableHost";
 import * as Effect from "effect/Effect";
 import { vi } from "vite-plus/test";
 
@@ -19,6 +20,7 @@ import { V1_OFFER } from "../protocol/management.ts";
 import {
   fixtureInput,
   fixtureStorageId,
+  nativeFixtureInstanceId,
   nativeHome,
   offlineRuntime,
 } from "../testkit/nativeFixture.ts";
@@ -26,6 +28,22 @@ import { acquireHostOwnership } from "./ownership.ts";
 import { makeNativeSessions, type NativeSession } from "./sessions.ts";
 
 const live = it.live.skipIf(!hostSupported);
+
+it("fingerprints a native image independently of property order", () => {
+  const binding = { storageId: fixtureStorageId, conversationId: 1 };
+  const { id, fileName, mimeType, sizeBytes } = {
+    id: "fixture-image",
+    fileName: "fixture-image.png",
+    mimeType: "image/png",
+    sizeBytes: 10,
+  };
+  const fingerprint = (attachments: ReadonlyArray<PiDurableImageAttachment>) =>
+    admissionFingerprint(nativeFixtureInstanceId, binding, { ...fixtureInput, attachments });
+  const canonical = fingerprint([{ id, fileName, mimeType, sizeBytes }]);
+  expect(canonical).toBe("9c902cc97a21bb1b2f9188e4f71408c61f8e884cfbbd445da2feec5aa9248dce");
+  expect(fingerprint([{ sizeBytes, mimeType, fileName, id }])).toBe(canonical);
+  expect(fingerprint([{ id, fileName, mimeType, sizeBytes: sizeBytes + 1 }])).not.toBe(canonical);
+});
 
 async function waitForAnswer(
   { harness, conversation, context }: NativeSession,
@@ -236,6 +254,53 @@ live(
         owner.release();
       }
     }),
+);
+
+live("reuses a managed attached delivery when prepared paths change", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const owner = acquireHostOwnership(home.input, V1_OFFER);
+    const runtime = await offlineRuntime(["Fixture answer.", "Second fixture answer."]);
+    const sessions = makeNativeSessions(owner, runtime);
+    try {
+      const { binding } = await sessions.create(fixtureStorageId);
+      await sessions.configure(binding, runtime.model);
+      const original = { ...fixtureInput, text: "Read /fixture/first/file.txt" };
+      const digest = "a".repeat(64);
+      const submit = (input: PiDurableInput, attachedMessageDigest?: string) =>
+        sessions.submit(
+          binding,
+          input,
+          undefined,
+          "open",
+          undefined,
+          undefined,
+          undefined,
+          attachedMessageDigest,
+        );
+      const first = await submit(original, digest);
+      await sessions.withSession(binding, (session) => waitForAnswer(session, first.id));
+      await expect(
+        submit({ ...original, text: "Read /fixture/second/file.txt" }, digest),
+      ).resolves.toMatchObject({ id: first.id, status: "done" });
+      await expect(submit(original, "b".repeat(64))).rejects.toMatchObject({
+        code: "admission-conflict",
+      });
+      await expect(submit(original)).rejects.toMatchObject({ code: "admission-conflict" });
+
+      const native = {
+        ...original,
+        identity: { ...original.identity, deliveryId: "fixture-native-delivery" },
+      };
+      const second = await submit(native);
+      await sessions.withSession(binding, (session) => waitForAnswer(session, second.id));
+      await expect(submit(native, digest)).rejects.toMatchObject({ code: "admission-conflict" });
+      expect(runtime.calls()).toBe(2);
+    } finally {
+      await sessions.interruptAndClose();
+      owner.release();
+    }
+  }),
 );
 
 live("reopens a killed host's unfinished input paused until explicit resume", () =>
