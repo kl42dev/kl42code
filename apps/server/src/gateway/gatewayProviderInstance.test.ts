@@ -2,10 +2,16 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
+  ClaudeSettings,
+  MessageId,
   MODEL_GATEWAY_DRIVER,
+  NodeId,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
+  RunAttemptId,
+  RunId,
   ThreadId,
   type GatewayPresetEntry,
 } from "@t3tools/contracts";
@@ -14,6 +20,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -56,6 +63,32 @@ const sessionInput = {
   runtimePolicy: { cwd: null, runtimeMode: "approval-required", interactionMode: "default" },
 } as const;
 const decodeCatalog = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Json));
+const decodeClaudeSettings = Schema.decodeUnknownSync(ClaudeSettings);
+
+const versionProbe = (version: () => string) =>
+  Layer.succeed(
+    ChildProcessSpawner.ChildProcessSpawner,
+    ChildProcessSpawner.make((command) => {
+      if (!ChildProcess.isStandardCommand(command) || command.args.join(" ") !== "--version") {
+        return Effect.die("The probe may only run the disposable version fixture.");
+      }
+      return Effect.succeed(
+        ChildProcessSpawner.makeHandle({
+          pid: ChildProcessSpawner.ProcessId(1),
+          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+          isRunning: Effect.succeed(false),
+          kill: () => Effect.void,
+          unref: Effect.succeed(Effect.void),
+          stdin: Sink.drain,
+          stdout: Stream.make(new TextEncoder().encode(version())),
+          stderr: Stream.empty,
+          all: Stream.empty,
+          getInputFd: () => Sink.drain,
+          getOutputFd: () => Stream.empty,
+        }),
+      );
+    }),
+  );
 
 it.live("starts Codex with a scoped grant, a fixed local catalog, and a stable native home", () =>
   Effect.gen(function* () {
@@ -101,29 +134,6 @@ it.live("starts Codex with a scoped grant, a fixed local catalog, and a stable n
           });
         }),
     });
-    const versionStub = Layer.succeed(
-      ChildProcessSpawner.ChildProcessSpawner,
-      ChildProcessSpawner.make((command) => {
-        if (!ChildProcess.isStandardCommand(command) || command.args.join(" ") !== "--version") {
-          return Effect.die("The probe may only run the disposable version fixture.");
-        }
-        return Effect.succeed(
-          ChildProcessSpawner.makeHandle({
-            pid: ChildProcessSpawner.ProcessId(1),
-            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-            isRunning: Effect.succeed(false),
-            kill: () => Effect.void,
-            unref: Effect.succeed(Effect.void),
-            stdin: Sink.drain,
-            stdout: Stream.make(new TextEncoder().encode(currentVersion)),
-            stderr: Stream.empty,
-            all: Stream.empty,
-            getInputFd: () => Sink.drain,
-            getOutputFd: () => Stream.empty,
-          }),
-        );
-      }),
-    );
     yield* Effect.gen(function* () {
       const store = yield* ServerSecretStore.ServerSecretStore;
       const gateway = yield* ModelGateway.ModelGateway;
@@ -229,7 +239,7 @@ it.live("starts Codex with a scoped grant, a fixed local catalog, and a stable n
       Effect.provide(
         Layer.mergeAll(
           processBoundary,
-          versionStub,
+          versionProbe(() => currentVersion),
           ModelGateway.layer,
           IdAllocator.layer,
           McpProviderSessions.layer,
@@ -255,6 +265,162 @@ it.live("starts Codex with a scoped grant, a fixed local catalog, and a stable n
         ).pipe(
           Layer.provideMerge(
             ServerConfig.layerTest(process.cwd(), { prefix: "t3-gateway-launch-" }),
+          ),
+          Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    );
+  }),
+);
+
+it.live("overrides Claude's protocol switches only for the gateway preset", () =>
+  Effect.gen(function* () {
+    const presetEntry: GatewayPresetEntry = {
+      ...preset,
+      config: { ...preset.config, harness: "claudeAgent" },
+    };
+    const hostSwitches = {
+      CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "0",
+      CLAUDE_CODE_DISABLE_THINKING: "0",
+    };
+    const expectedPresetSwitches = {
+      CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1",
+      CLAUDE_CODE_DISABLE_THINKING: "1",
+    };
+    const launches: {
+      readonly env: NodeJS.ProcessEnv | undefined;
+      readonly flags: Readonly<Record<string, string>> | undefined;
+    }[] = [];
+    const queryRunner = Layer.mock(Claude.ClaudeAgentSdkQueryRunner, {
+      allocateSessionId: Effect.sync(() => SecureRandom.uuidV4Unsafe()),
+      assertComplete: Effect.void,
+      open: ({ options }) =>
+        Effect.sync(() => {
+          launches.push({
+            env: options.env,
+            flags: typeof options.settings === "object" ? options.settings.env : undefined,
+          });
+        }).pipe(
+          Effect.andThen(
+            new Claude.ClaudeAgentSdkQueryRunnerError({
+              method: "open",
+              cause: "Fixture boundary.",
+            }),
+          ),
+        ),
+    });
+    let currentVersion = "2.1.329 (Claude Code)";
+    yield* Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const path = yield* Path.Path;
+      const store = yield* ServerSecretStore.ServerSecretStore;
+      const gateway = yield* ModelGateway.ModelGateway;
+      yield* store.set("model-gateway-glm", new TextEncoder().encode(SecureRandom.uuidV4Unsafe()));
+      const instance = yield* GatewayProviderInstance.create(instanceId, presetEntry);
+      expect((yield* instance.snapshot.getSnapshot).gatewayStatus).toMatchObject({
+        readiness: "unavailable",
+        reason: "unsupported-version",
+      });
+      expect(gateway.boundPort()).toBeUndefined();
+      currentVersion = "2.1.330 (Claude Code)";
+      expect((yield* instance.snapshot.refresh).gatewayStatus?.readiness).toBe("ready");
+
+      const ordinaryId = ProviderInstanceId.make("claude-fixture");
+      const ordinary = yield* Claude.createClaudeAdapterV2(
+        {
+          instanceId: ordinaryId,
+          displayName: "Fixture Claude",
+          enabled: true,
+          environment: [],
+          config: decodeClaudeSettings({ homePath: path.join(config.baseDir, "ordinary-claude") }),
+        },
+        {},
+      );
+      const runtimePolicy = { ...sessionInput.runtimePolicy, cwd: config.baseDir };
+      const title = "Fixture turn";
+      for (const { adapter, modelSelection } of [
+        { adapter: instance.orchestrationAdapter, modelSelection: sessionInput.modelSelection },
+        {
+          adapter: ordinary,
+          modelSelection: { instanceId: ordinaryId, model: "claude-sonnet-4-6" },
+        },
+      ]) {
+        const input = { ...sessionInput, runtimePolicy, modelSelection };
+        const session = yield* adapter.openSession(input);
+        const providerThread = yield* session.ensureThread({ ...input, title });
+        const now = yield* DateTime.now;
+        yield* session
+          .startTurn({
+            ...input,
+            appThread: {
+              id: input.threadId,
+              projectId: ProjectId.make("fixture-project"),
+              title,
+              providerInstanceId: modelSelection.instanceId,
+              modelSelection,
+              runtimeMode: runtimePolicy.runtimeMode,
+              interactionMode: runtimePolicy.interactionMode,
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: providerThread.id,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: input.threadId,
+              },
+              forkedFrom: null,
+              createdBy: "user",
+              creationSource: "web",
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+            providerThread,
+            providerTurnOrdinal: 1,
+            runId: RunId.make("fixture-run"),
+            runOrdinal: 1,
+            attemptId: RunAttemptId.make("fixture-attempt"),
+            rootNodeId: NodeId.make("fixture-node"),
+            message: {
+              messageId: MessageId.make("fixture-message"),
+              text: "Reply with the fixture result.",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+          })
+          .pipe(Effect.flip);
+      }
+      expect(launches).toHaveLength(2);
+      expect(launches[0]?.env).toMatchObject(expectedPresetSwitches);
+      expect(launches[0]?.flags).toMatchObject(expectedPresetSwitches);
+      expect(launches[1]?.env).toMatchObject(hostSwitches);
+      expect(launches[1]?.flags?.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS).toBeUndefined();
+      expect(launches[1]?.flags?.CLAUDE_CODE_DISABLE_THINKING).toBeUndefined();
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          queryRunner,
+          versionProbe(() => currentVersion),
+          ModelGateway.layer,
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          ProviderInstallationGate.layer,
+          PortScanner.layerTest,
+          Layer.mock(Codex.CodexAppServerClientFactory)({}),
+          Layer.mock(CodexInstallation.CodexInstallation)({ managedDirectory: "/fixture/managed" }),
+          GatewayCredentials.layer.pipe(Layer.provideMerge(ServerSecretStore.layer)),
+          ServerSettingsService.layerTest({ providerInstances: { [instanceId]: presetEntry } }),
+          Layer.succeed(SpawnExecutableResolution, () => "/fixture/claude"),
+          Layer.succeed(HostProcess.Environment, hostSwitches),
+          Layer.succeed(HostProcess.Platform, "win32"),
+        ).pipe(
+          Layer.provideMerge(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-gateway-claude-" }),
           ),
           Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
         ),

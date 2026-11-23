@@ -68,6 +68,10 @@ const codexModelMessages = {
   instructions_template:
     "You are a coding assistant. Use the available tools to inspect the workspace, make the requested changes, and verify the result.",
 };
+const claudeGatewaySwitches = {
+  CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS: "1",
+  CLAUDE_CODE_DISABLE_THINKING: "1",
+} as const;
 
 const unavailableReasons = {
   disabled: "The model gateway preset is disabled.",
@@ -132,7 +136,10 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
     [],
     host,
   );
-  const claudeEnvironment = yield* makeClaudeEnvironment(claudeBase, environment);
+  const claudeEnvironment = yield* makeClaudeEnvironment(claudeBase, {
+    ...environment,
+    ...claudeGatewaySwitches,
+  });
   const routes = gatewayRoutes.filter((route) => route.vendor === preset);
   const models = routes.map((route) => ({
     slug: route.id,
@@ -362,10 +369,11 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
                 return yield* unavailable("managed-endpoint");
               const baseSettings =
                 typeof input.options.settings === "object" ? input.options.settings : {};
+              const endpointEnvironment = { ...flags.env, ...claudeGatewaySwitches };
               const publicSettings = {
                 ...baseSettings,
                 apiKeyHelper: flags.apiKeyHelper,
-                env: { ...baseSettings.env, ...flags.env },
+                env: { ...baseSettings.env, ...endpointEnvironment },
               };
               const redactDiagnostics = endpointDiagnosticRedactor(
                 flags.secretEnv.ANTHROPIC_AUTH_TOKEN,
@@ -413,7 +421,7 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
                       ? settings
                       : {
                           ...settings,
-                          env: { ...settings.env, ...flags.env, ...flags.secretEnv },
+                          env: { ...settings.env, ...endpointEnvironment, ...flags.secretEnv },
                         },
                   ),
               };
