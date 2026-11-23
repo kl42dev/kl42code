@@ -3,9 +3,29 @@ import { useGT } from "gt-react";
 
 import { Button } from "../ui/button";
 
+function groupRowsByTeam(rows: TeamHostDirectoryView["rows"]) {
+  const groups: Array<{
+    readonly teamId: string;
+    readonly teamName: string;
+    readonly rows: Array<TeamHostDirectoryView["rows"][number]>;
+  }> = [];
+  const byTeam = new Map<string, (typeof groups)[number]>();
+  for (const row of rows) {
+    let group = byTeam.get(row.teamId);
+    if (!group) {
+      group = { teamId: row.teamId, teamName: row.teamName ?? row.teamId, rows: [] };
+      byTeam.set(row.teamId, group);
+      groups.push(group);
+    }
+    group.rows.push(row);
+  }
+  return groups;
+}
+
 export function TeamHostRows({ view }: { readonly view: TeamHostDirectoryView }) {
   const gt = useGT();
-  const { rows, status } = view;
+  const { rows, status, multiTeam } = view;
+  const groups = multiTeam ? groupRowsByTeam(rows) : null;
   return (
     <div className="min-w-0 space-y-3 border-t border-border pt-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -31,10 +51,25 @@ export function TeamHostRows({ view }: { readonly view: TeamHostDirectoryView })
             : gt("Team server access is unavailable on this relay.")}
         </p>
       ) : null}
-      {rows.length > 0 ? (
+      {groups ? (
+        <div className="space-y-3">
+          {groups.map((group) => (
+            <div key={group.teamId} className="space-y-1">
+              <h4 className="break-all text-xs font-medium text-muted-foreground">
+                {group.teamName}
+              </h4>
+              <ul className="divide-y divide-border">
+                {group.rows.map((row) => (
+                  <TeamHostRow key={row.key} row={row} view={view} />
+                ))}
+              </ul>
+            </div>
+          ))}
+        </div>
+      ) : rows.length > 0 ? (
         <ul className="divide-y divide-border">
           {rows.map((row) => (
-            <TeamHostRow key={row.enrollmentId} row={row} view={view} />
+            <TeamHostRow key={row.key} row={row} view={view} />
           ))}
         </ul>
       ) : null}
@@ -50,7 +85,7 @@ function TeamHostRow({
   readonly view: TeamHostDirectoryView;
 }) {
   const gt = useGT();
-  const { phase, activeProfile, assignedProfile, enrollmentId } = row;
+  const { phase, activeProfile, assignedProfile, key } = row;
   const states = {
     available: gt("Disconnected"),
     connecting: gt("Connecting…"),
@@ -76,17 +111,17 @@ function TeamHostRow({
       </div>
       <div className="flex flex-wrap gap-2">
         {phase === "connected" && activeProfile ? (
-          <Button size="sm" onClick={() => view.open(enrollmentId)}>
+          <Button size="sm" onClick={() => view.open(key)}>
             {gt("Open workspace")}
           </Button>
         ) : null}
         {row.open ? (
-          <Button size="sm" variant="outline" onClick={() => view.disconnect(enrollmentId)}>
+          <Button size="sm" variant="outline" onClick={() => view.disconnect(key)}>
             {gt("Disconnect")}
           </Button>
         ) : null}
         {canAttempt ? (
-          <Button size="sm" variant="outline" onClick={() => view.connect(enrollmentId)}>
+          <Button size="sm" variant="outline" onClick={() => view.connect(key)}>
             {phase === "available" ? gt("Connect") : gt("Try again")}
           </Button>
         ) : null}

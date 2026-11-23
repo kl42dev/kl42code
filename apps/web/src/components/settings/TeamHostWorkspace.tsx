@@ -31,7 +31,9 @@ export function TeamHostWorkspace({
   return (
     <div className="min-w-0 space-y-3 border-t border-border pt-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="break-all text-sm font-medium">{workspace.label}</h3>
+        <h3 className="break-all text-sm font-medium">
+          {workspace.teamName ? `${workspace.label} · ${workspace.teamName}` : workspace.label}
+        </h3>
         <Button size="sm" variant="outline" onClick={close}>
           {gt("Back to team servers")}
         </Button>

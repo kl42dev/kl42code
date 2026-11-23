@@ -17,7 +17,7 @@ export const teamHostAdminSessionAtom = Atom.make((get) => {
     : null;
 });
 
-const teamHostScopeSessionAtom = Atom.make((get) => {
+export const teamHostScopeSessionAtom = Atom.make((get) => {
   const session = get(managedRelaySessionAtom);
   const { account } = get(wsConnectAccountAtom);
   return session?.kind === "ws-connect" && account && session.accountId === account.userId
