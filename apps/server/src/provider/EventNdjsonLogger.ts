@@ -83,8 +83,10 @@ const IMAGE_TYPE_VALUES = new Set([
 ]);
 const IMAGE_GENERATION_TYPE_VALUES = new Set(["imagegeneration", "image_generation_call"]);
 const IMAGE_PARENT_KEYS = new Set(["image", "inlinedata", "inline_data", "image_url", "imageurl"]);
+const OPAQUE_BASE64_KEYS = new Set(["dataBase64", "deltaBase64"]);
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MIGHT_CONTAIN_MEDIA_JSON_HINT =
-  /image|base64|data:|inlinedata|inline_data|b64_json|b64json|buffer|\\u/i;
+  /image|base64|data:|inlinedata|inline_data|b64_json|b64json|buffer|blob|\\u/i;
 const MALFORMED_IMAGE_JSON_HINT =
   /\\?"(?:type|mimeType|mime_type|media_type|mediaType|mime|contentType|content_type)\\?"\s*:\s*\\?"image|\\?"(?:inlineData|inline_data|b64_json|b64Json|base64Data|base64_data|imageData|image_data)\\?"\s*:/i;
 const INLINE_SVG_DATA_URL_PATTERN =
@@ -655,6 +657,19 @@ function looksLikeBase64(value: string): boolean {
   return /^[A-Za-z0-9+/_=\r\n-]+$/.test(sample);
 }
 
+function base64ImageMime(value: LogValue | undefined): string | undefined {
+  if (typeof value !== "string" || value.length < 4) return undefined;
+  const prefix = value.slice(0, 32);
+  if (!looksLikeBase64(prefix)) return undefined;
+  const bytes = Buffer.from(prefix, "base64");
+  if (bytes.subarray(0, 8).equals(PNG_SIGNATURE)) return "image/png";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  const header = bytes.toString("latin1", 0, 12);
+  if (header.startsWith("GIF87a") || header.startsWith("GIF89a")) return "image/gif";
+  if (header.startsWith("RIFF") && header.slice(8) === "WEBP") return "image/webp";
+  return undefined;
+}
+
 function parseStandaloneImageDataUrl(trimmed: string): OmittedMediaMetadata | null {
   if (trimmed.length < 11 || trimmed.slice(0, 11).toLowerCase() !== "data:image/") {
     return null;
@@ -832,7 +847,9 @@ function sanitizePlainValue(
   }
   if (hasMalformedImageMime(value)) return OPAQUE_OMITTED_MEDIA;
   const type = imageType(value);
-  const mimeType = imageMimeType(value);
+  const mimeType =
+    imageMimeType(value) ??
+    (typeof value.uri === "string" ? base64ImageMime(value.blob) : undefined);
   const generation = IMAGE_GENERATION_TYPE_VALUES.has(type);
   const image =
     inImageContext ||
@@ -880,7 +897,11 @@ function sanitizePlainValue(
     }
 
     const imageChild = image && (key === "source" || key === "file");
-    const cleaned = sanitizePlainValue(entry, scan, depth + 1, jsonDepth, key, imageChild);
+    const binaryMime = OPAQUE_BASE64_KEYS.has(key) ? base64ImageMime(entry) : undefined;
+    const cleaned =
+      binaryMime !== undefined && typeof entry === "string"
+        ? makeOmittedMedia(binaryMime, approxBase64Bytes(entry, 0, entry.length))
+        : sanitizePlainValue(entry, scan, depth + 1, jsonDepth, key, imageChild);
     changed ||= cleaned !== entry;
     entries.push([safeKey, cleaned]);
   }
