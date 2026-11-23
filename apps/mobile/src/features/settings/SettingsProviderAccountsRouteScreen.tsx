@@ -40,6 +40,8 @@ import { CLAUDE_DRIVER } from "./claude-accounts";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
 
 import { OmpProviderSettings } from "./OmpProviderSettings";
+import { ProviderEndpointSettings } from "./ProviderEndpointSettings";
+import { AgentConfigFolderSettings } from "./AgentConfigFolderSettings";
 
 export function SettingsProviderAccountsRouteScreen() {
   const gt = useGT();
@@ -105,24 +107,41 @@ function EnvironmentProviders({
     environment.serverConfig.managedPolicy,
     CLAUDE_DRIVER,
   );
+  const endpointRow = (provider: ServerProvider) =>
+    provider.endpointStatus ? (
+      <ProviderEndpointSettings
+        key={provider.instanceId}
+        environment={environment}
+        provider={provider}
+        status={provider.endpointStatus}
+      />
+    ) : null;
   return (
     <>
       {providers
         .filter((provider) => provider.driver === "omp")
         .map((provider) => (
-          <OmpProviderSettings
+          <View key={provider.instanceId}>
+            <OmpProviderSettings environment={environment} provider={provider} />
+            {provider.supportsAgentDirectory ? (
+              <AgentConfigFolderSettings environment={environment} provider={provider} />
+            ) : null}
+          </View>
+        ))}
+      {providers
+        .filter((provider) => provider.driver === "pi" && provider.supportsAgentDirectory)
+        .map((provider) => (
+          <AgentConfigFolderSettings
             key={provider.instanceId}
             environment={environment}
             provider={provider}
           />
         ))}
       {accounts.map((provider, index) => (
-        <ProviderAccount
-          key={provider.instanceId}
-          environment={environment}
-          provider={provider}
-          divider={index > 0}
-        />
+        <View key={provider.instanceId}>
+          <ProviderAccount environment={environment} provider={provider} divider={index > 0} />
+          {endpointRow(provider)}
+        </View>
       ))}
       {accounts.length === 0 ? (
         <Text className="p-4 text-foreground-muted">
@@ -130,8 +149,14 @@ function EnvironmentProviders({
         </Text>
       ) : null}
       {claudeAccounts.map((provider) => (
-        <ClaudeAccount key={provider.instanceId} environment={environment} provider={provider} />
+        <View key={provider.instanceId}>
+          <ClaudeAccount environment={environment} provider={provider} />
+          {endpointRow(provider)}
+        </View>
       ))}
+      {providers
+        .filter((provider) => provider.driver === "codex" && !canManageProvider(provider))
+        .map(endpointRow)}
       {canAddClaude ? <AddClaudeAccount environment={environment} /> : null}
     </>
   );

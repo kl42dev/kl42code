@@ -23,6 +23,7 @@ import {
   resolveUsageLimitsAfterProbe,
 } from "./usageLimits.ts";
 import type { ManagedServerProvider } from "./snapshot.ts";
+import { sameProviderEndpoint } from "./snapshotProbe.ts";
 
 interface ProviderSnapshotState {
   readonly snapshot: ServerProvider;
@@ -197,7 +198,11 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
       probedSnapshot.auth.status !== "unauthenticated"
     ) {
       const { snapshot } = yield* Ref.get(snapshotStateRef);
-      if (snapshot.enabled && snapshot.status === "ready") {
+      if (
+        snapshot.enabled &&
+        snapshot.status === "ready" &&
+        sameProviderEndpoint(snapshot.endpointStatus, probedSnapshot.endpointStatus)
+      ) {
         yield* Ref.set(recheckPendingRef, true);
         return snapshot;
       }
@@ -213,6 +218,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
         const differs = (a: string | undefined, b: string | undefined) =>
           a !== undefined && b !== undefined && a !== b;
         const switchedAccount =
+          !sameProviderEndpoint(state.snapshot.endpointStatus, probedSnapshot.endpointStatus) ||
           differs(probedSnapshot.auth.email?.toLowerCase(), previous.email?.toLowerCase()) ||
           (probedSnapshot.auth.workspaceId !== undefined &&
             probedSnapshot.auth.workspaceId !== previous.workspaceId);

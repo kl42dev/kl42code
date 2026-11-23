@@ -65,6 +65,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
@@ -3912,6 +3913,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       Partial<Pick<ClaudeAdapterV2.ClaudeAgentSdkQuerySession, "listPermissionRules">>;
     readonly environment?: NodeJS.ProcessEnv;
     readonly onSessionInit?: (cwd: string) => Effect.Effect<void>;
+    readonly onUsageLimits?: ClaudeAdapterV2.ClaudeAdapterV2Options["onUsageLimits"];
     readonly subagentLaunchToolUseId?: string;
     readonly subagentModel?: string;
     readonly nativeSessionId?: string;
@@ -4006,6 +4008,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         random: yield* SecureRandom.SecureRandom,
         idAllocator,
         ...(options?.onSessionInit ? { onSessionInit: options.onSessionInit } : {}),
+        ...(options?.onUsageLimits ? { onUsageLimits: options.onUsageLimits } : {}),
         ...(options?.routeModelCatalog ? { routeModelCatalog: options.routeModelCatalog } : {}),
         ...(options?.pinTierModelsToSelected ? { pinTierModelsToSelected: true } : {}),
         ...(options?.providerFlagSettings
@@ -8561,19 +8564,69 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  it.effect.each([
+    { endpointUrl: "https://relay.example.test", expectedUpdates: 0 },
+    { endpointUrl: "https://api.anthropic.com", expectedUpdates: 1 },
+  ])(
+    "publishes usage for a Claude endpoint without its own key only on Anthropic ($endpointUrl)",
+    ({ endpointUrl, expectedUpdates }) =>
+      Effect.gen(function* () {
+        const homePath = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+        const updates = yield* Ref.make(0);
+        const harness = yield* makeWakeHarnessWithOptions({
+          settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath, endpointUrl },
+          environment: { HOME: homePath },
+          onUsageLimits: () => Ref.update(updates, (count) => count + 1),
+        });
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-endpoint-usage"),
+            text: "Fixture",
+            attachments: [],
+          }),
+        );
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            type: "rate_limit_event",
+            rate_limit_info: { status: "allowed", rateLimitType: "five_hour", utilization: 0.5 },
+            uuid: "00000000-0000-4000-8000-000000000629",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        assert.strictEqual(yield* Ref.get(updates), expectedUpdates);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   it.effect("applies provider secrets over the control channel before the first prompt", () =>
     Effect.gen(function* () {
-      const routing = {
-        ANTHROPIC_BASE_URL: "http://mac-studio.local:8000",
-        ANTHROPIC_AUTH_TOKEN: "omlx",
-      };
-      const secretEnv = { ANTHROPIC_AUTH_TOKEN: "secret-marker" };
+      const baseUrl = "https://relay.example.test";
+      const credential = "secret-marker";
       const promptsAtApply: Array<number> = [];
+      const usageUpdates = yield* Ref.make(0);
       let rejectApply = false;
       const harness = yield* makeWakeHarnessWithOptions({
         modelCatalog: Effect.succeed({ models: [] }),
-        providerFlagSettings: { env: routing, secretEnv },
+        settings: {
+          ...DEFAULT_CLAUDE_SETTINGS,
+          endpointUrl: baseUrl,
+          endpointCredentialKind: "apiKey",
+          endpointCredential: Redacted.make(credential),
+        },
+        environment: { ANTHROPIC_AUTH_TOKEN: "inherited-bearer-fixture" },
         pinTierModelsToSelected: true,
+        onUsageLimits: () => Ref.update(usageUpdates, (count) => count + 1),
         applyFlagSettings: () =>
           Effect.suspend(() => {
             promptsAtApply.push(harness.offeredMessages.length);
@@ -8602,9 +8655,21 @@ describe("ClaudeAdapterV2 background wake turns", () => {
 
       yield* harness.runtime.startTurn(turn(1));
       const opened = harness.liveSelectionChanges[0] as { readonly env: Record<string, string> };
-      assert.deepInclude(opened.env, { ...routing, ...secretEnv });
+      assert.equal(opened.env.ANTHROPIC_BASE_URL, baseUrl);
+      assert.isTrue(opened.env.ANTHROPIC_API_KEY === credential);
+      assert.equal(opened.env.ANTHROPIC_AUTH_TOKEN, "");
+      assert.isUndefined(harness.getOpenedOptions()?.env?.ANTHROPIC_AUTH_TOKEN);
       assert.deepEqual(promptsAtApply, [0]);
       assert.notInclude(JSON.stringify(harness.getOpenedOptions()), "secret-marker");
+      yield* harness.offerAndWait(
+        claudeSdkFrame({
+          type: "rate_limit_event",
+          rate_limit_info: { status: "allowed", rateLimitType: "five_hour", utilization: 0.5 },
+          uuid: "00000000-0000-4000-8000-000000000629",
+          session_id: WAKE_NATIVE_SESSION,
+        }),
+      );
+      assert.equal(yield* Ref.get(usageUpdates), 0);
       yield* harness.offerAndWait(turnOneResult);
       yield* Queue.take(harness.terminalReceipts);
 

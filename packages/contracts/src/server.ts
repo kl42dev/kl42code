@@ -75,6 +75,16 @@ export const ServerProviderAuth = Schema.Struct({
 });
 export type ServerProviderAuth = typeof ServerProviderAuth.Type;
 
+const ProviderEndpointStatus = Schema.Struct({
+  source: Schema.Literals(["instance", "harnessHome", "machine", "vendorDefault"]),
+  hostname: TrimmedNonEmptyString,
+  warning: Schema.optionalKey(Schema.Literal("overriddenByWiderSetting")),
+  instanceEndpoint: Schema.optionalKey(
+    Schema.Struct({ host: TrimmedNonEmptyString, hasCredential: Schema.Boolean }),
+  ),
+});
+export type ProviderEndpointStatus = typeof ProviderEndpointStatus.Type;
+
 export const ServerProviderModel = Schema.Struct({
   slug: TrimmedNonEmptyString,
   name: TrimmedNonEmptyString,
@@ -404,6 +414,7 @@ export const ServerProvider = Schema.Struct({
     }),
   ),
   configurableProviders: Schema.optional(Schema.Boolean),
+  supportsAgentDirectory: Schema.optionalKey(Schema.Boolean),
   runtimePaths: Schema.optionalKey(
     Schema.Struct({
       homePath: TrimmedNonEmptyString,
@@ -418,6 +429,7 @@ export const ServerProvider = Schema.Struct({
   installedVersion: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
   status: ServerProviderState,
   auth: ServerProviderAuth,
+  endpointStatus: Schema.optionalKey(ProviderEndpointStatus),
   checkedAt: IsoDateTime,
   message: Schema.optional(TrimmedNonEmptyString),
   availability: Schema.optional(ServerProviderAvailability),

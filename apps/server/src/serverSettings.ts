@@ -11,6 +11,7 @@ import {
   isProviderDriverKind,
   ProviderDriverKind,
   ProviderInstanceId,
+  parseProviderEndpointUrl,
   resolveProviderInstanceEnabled,
   ResponseStreamingMode,
   ServerSettings,
@@ -38,6 +39,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
+import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import * as Semaphore from "effect/Semaphore";
@@ -199,6 +201,120 @@ export function applyProviderInstanceMutation(
     delete providerInstances[mutation.instanceId];
   }
   return { ...settings, providerInstances };
+}
+
+const updateProviderEndpoint = Effect.fn("serverSettings.updateProviderEndpoint")(function* (
+  mutation: ProviderInstanceMutation,
+  current: ServerSettings,
+  settingsPath: string,
+): Effect.fn.Return<ProviderInstanceMutation, ServerSettingsError> {
+  if (mutation.operation === "remove" || mutation.endpointUpdate === undefined) return mutation;
+  const { instance, instanceId, endpointUpdate } = mutation;
+  const baseUrl =
+    endpointUpdate === null ? undefined : parseProviderEndpointUrl(endpointUpdate.baseUrl);
+  const credential = endpointUpdate?.credential;
+  const value = credential == null ? undefined : Redacted.value(credential.value).trim();
+  if (
+    (instance.driver !== "codex" && instance.driver !== "claudeAgent") ||
+    (endpointUpdate !== null && baseUrl === undefined) ||
+    (value !== undefined && (!value || value === SECRET_REDACTED || /[\r\n\0]/u.test(value)))
+  ) {
+    return yield* new ServerSettingsError({
+      settingsPath,
+      providerInstanceId: instanceId,
+      operation: "write-provider-endpoint",
+    });
+  }
+  const {
+    endpointUrl: _url,
+    endpointCredential: _credential,
+    endpointCredentialKind: _kind,
+    ...config
+  } = providerConfigRecord(instance.config);
+  const previous = current.providerInstances[instanceId];
+  const stored = providerConfigRecord(previous?.config);
+  const storedUrl =
+    typeof stored.endpointUrl === "string"
+      ? parseProviderEndpointUrl(stored.endpointUrl)
+      : undefined;
+  const keepCredential =
+    baseUrl !== undefined &&
+    previous?.driver === instance.driver &&
+    baseUrl.origin === storedUrl?.origin &&
+    credential === undefined &&
+    typeof stored.endpointCredential === "string" &&
+    stored.endpointCredential.length > 0;
+  return {
+    ...mutation,
+    instance: {
+      ...instance,
+      config: {
+        ...config,
+        ...(baseUrl === undefined ? {} : { endpointUrl: endpointUpdate?.baseUrl.trim() }),
+        ...(credential != null
+          ? { endpointCredentialKind: credential.kind, endpointCredential: value }
+          : keepCredential
+            ? {
+                endpointCredentialKind: stored.endpointCredentialKind,
+                endpointCredential: stored.endpointCredential,
+              }
+            : {}),
+      },
+    },
+  };
+});
+
+function providerConfigRecord(config: unknown): Readonly<Record<string, unknown>> {
+  return config !== null && typeof config === "object" && !Array.isArray(config)
+    ? (config as Readonly<Record<string, unknown>>)
+    : {};
+}
+
+function protectKeptEndpointCredentials(
+  current: ServerSettings,
+  next: ServerSettings,
+): ServerSettings {
+  let providerInstances: Record<string, ProviderInstanceConfig> | undefined;
+  for (const [id, instance] of Object.entries(next.providerInstances)) {
+    if (instance.driver !== "codex" && instance.driver !== "claudeAgent") continue;
+    const previousInstance = current.providerInstances[ProviderInstanceId.make(id)];
+    const previous = providerConfigRecord(previousInstance?.config);
+    const { endpointUrl, endpointCredential, endpointCredentialKind, ...rest } =
+      providerConfigRecord(instance.config);
+    if (
+      !endpointCredential ||
+      (endpointCredential !== SECRET_REDACTED && endpointCredential !== previous.endpointCredential)
+    )
+      continue;
+    const before =
+      typeof previous.endpointUrl === "string"
+        ? parseProviderEndpointUrl(previous.endpointUrl)
+        : undefined;
+    const after =
+      typeof endpointUrl === "string" ? parseProviderEndpointUrl(endpointUrl) : undefined;
+    const keepCredential =
+      previousInstance?.driver === instance.driver &&
+      after !== undefined &&
+      before?.origin === after.origin;
+    if (keepCredential && previous.endpointCredentialKind === endpointCredentialKind) continue;
+    providerInstances ??= { ...next.providerInstances };
+    providerInstances[id] = {
+      ...instance,
+      config: {
+        ...rest,
+        ...(endpointUrl === undefined ? {} : { endpointUrl }),
+        ...(keepCredential
+          ? {
+              endpointCredential,
+              ...(previous.endpointCredentialKind === undefined
+                ? {}
+                : { endpointCredentialKind: previous.endpointCredentialKind }),
+            }
+          : {}),
+      },
+    };
+  }
+  return providerInstances === undefined ? next : { ...next, providerInstances };
 }
 
 const secretProviderConfigGuards = new Map(
@@ -363,7 +479,10 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
         Effect.gen(function* () {
           yield* ensureProviderInstanceMutationAllowed(currentSettings, mutation, "test settings");
           const patched = applyServerSettingsPatch(currentSettings, patch);
-          return applyProviderInstanceMutation(patched, mutation);
+          return applyProviderInstanceMutation(
+            patched,
+            yield* updateProviderEndpoint(mutation, currentSettings, "<memory>"),
+          );
         }),
       ),
     withSettingsSnapshot: (use) =>
@@ -711,7 +830,10 @@ const make = Effect.gen(function* () {
   // Locks are laid over every settings value that leaves this service, never persisted.
   const toEffective = (settings: ServerSettings) =>
     resolveTextGenerationProvider(
-      managedProviders.applyLimits(managed.applyLocks(settings)),
+      protectKeptEndpointCredentials(
+        settings,
+        managedProviders.applyLimits(managed.applyLocks(settings)),
+      ),
       managedProviders.isDriverAllowed,
     );
   const writeSemaphore = yield* Semaphore.make(1);
@@ -1268,7 +1390,10 @@ const make = Effect.gen(function* () {
         // After vetting, which can keep stored variables a policy hides from clients.
         const persisted = yield* persistSettingsSecrets(
           current,
-          withoutRemovedSecretProviderReferences(current, vettedProviders.settings),
+          withoutRemovedSecretProviderReferences(
+            current,
+            protectKeptEndpointCredentials(current, vettedProviders.settings),
+          ),
         );
         const next = yield* normalizeServerSettings(persisted.settings);
         const materializedNext = yield* Effect.uninterruptibleMask(() =>
@@ -1468,7 +1593,10 @@ const make = Effect.gen(function* () {
           yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
           yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
           const patched = applyServerSettingsPatch(current, patch);
-          return applyProviderInstanceMutation(patched, mutation);
+          return applyProviderInstanceMutation(
+            patched,
+            yield* updateProviderEndpoint(mutation, current, settingsPath),
+          );
         }),
       ),
     withSettingsSnapshot,

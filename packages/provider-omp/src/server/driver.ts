@@ -1,3 +1,4 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { readOmpCapabilityInventory } from "./capabilityInventory.ts";
 import { makeRuntimeChangeGuard } from "./runtimeChangeGuard.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -35,7 +36,10 @@ import {
   type ProviderInstance,
 } from "@t3tools/provider-core/server/driver";
 import type { ServerProviderDraft } from "@t3tools/provider-core/server/snapshotProbe";
-import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import {
+  mergeProviderInstanceEnvironment,
+  withProviderAgentDirectory,
+} from "@t3tools/provider-core/server/instanceEnvironment";
 import { makeCachedProviderMaintenanceResolution } from "@t3tools/provider-core/server/maintenanceResolver";
 import {
   haveProviderSnapshotSettingsChanged,
@@ -98,17 +102,23 @@ export const OmpDriver: ProviderDriver<OmpSettings, OmpDriverEnv, Path.Path> = {
     const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
     const host = yield* ProviderHost.ProviderHost;
     const { cwd } = host.paths;
-    const processEnv = yield* mergeProviderInstanceEnvironment(environment);
+    const processEnv = yield* withProviderAgentDirectory(
+      yield* mergeProviderInstanceEnvironment(environment, yield* HostProcess.Environment),
+      config.agentDirectory,
+    );
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
     });
-    const stampIdentity = withInstanceIdentity({
+    const stamp = withInstanceIdentity({
       instanceId,
       displayName,
       accentColor,
       continuationGroupKey: continuationIdentity.continuationKey,
     });
+    const stampIdentity = (draft: Parameters<typeof stamp>[0]) =>
+      stamp({ ...draft, supportsAgentDirectory: true });
+
     const runtimeGuard = yield* makeRuntimeChangeGuard();
     const effectiveConfig = { ...config, enabled } satisfies OmpSettings;
     const resolveMaintenance = yield* makeCachedProviderMaintenanceResolution(

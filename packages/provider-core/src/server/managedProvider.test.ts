@@ -793,9 +793,10 @@ describe("makeManagedServerProvider", () => {
   );
 
   it.effect.each([
-    { name: "a live plan", clearPlan: false },
-    { name: "a cleared plan", clearPlan: true },
-  ])("keeps $name and usage across a failed probe and stale enrichment", ({ clearPlan }) =>
+    { name: "a live plan", clearPlan: false, switchEndpoint: false },
+    { name: "a cleared plan", clearPlan: true, switchEndpoint: false },
+    { name: "an endpoint change", clearPlan: false, switchEndpoint: true },
+  ])("handles $name across failed probes and stale enrichment", ({ clearPlan, switchEndpoint }) =>
     Effect.scoped(
       Effect.gen(function* () {
         const releaseEnrichment = yield* Deferred.make<void>();
@@ -815,12 +816,17 @@ describe("makeManagedServerProvider", () => {
               count === 1
                 ? {
                     ...refreshedSnapshot,
+                    endpointStatus: { source: "vendorDefault", hostname: "api.openai.com" },
                     auth: { ...refreshedSnapshot.auth, workspaceId: "ws-a", label: "tier-1" },
                     usageLimits: probedLimits,
                   }
                 : {
                     ...refreshedSnapshotSecond,
-                    ...(count === 3
+                    endpointStatus:
+                      count === 3 && switchEndpoint
+                        ? { source: "instance", hostname: "gateway.example.test" }
+                        : { source: "vendorDefault", hostname: "api.openai.com" },
+                    ...(count === 3 && !switchEndpoint
                       ? { auth: { ...refreshedSnapshotSecond.auth, workspaceId: "ws-b" } }
                       : {}),
                     usageLimits: {
@@ -881,7 +887,7 @@ describe("makeManagedServerProvider", () => {
         assert.strictEqual(refreshed.auth.label, clearPlan ? undefined : "tier-2");
 
         const switched = yield* provider.refresh;
-        assert.strictEqual(switched.auth.workspaceId, "ws-b");
+        assert.strictEqual(switched.auth.workspaceId, switchEndpoint ? undefined : "ws-b");
         assert.strictEqual(switched.usageLimits?.unavailable?.reason, "probeFailed");
       }),
     ).pipe(Effect.provide(layerAlwaysRunTest)),

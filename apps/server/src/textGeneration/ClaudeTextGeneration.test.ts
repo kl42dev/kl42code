@@ -69,7 +69,7 @@ function withFakeClaudeEnv<A, E, R>(
     imageAttemptLog?: string;
     configDirMustBe?: string;
     cwdMustNotBe?: string;
-    claudeConfig?: Partial<ClaudeSettings>;
+    claudeConfig?: Partial<typeof ClaudeSettings.Encoded>;
   },
   effectFn: (textGeneration: TextGeneration.TextGeneration["Service"]) => Effect.Effect<A, E, R>,
 ) {

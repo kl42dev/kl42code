@@ -41,6 +41,7 @@ export interface CodexAppServerIncomingRequest {
 
 export interface CodexAppServerPatchedProtocolOptions {
   readonly stdio: Stdio.Stdio;
+  readonly redactDiagnostics?: <A>(value: A) => A;
   readonly terminationError?: Effect.Effect<CodexError.CodexAppServerError>;
   readonly logIncoming?: boolean;
   readonly logOutgoing?: boolean;
@@ -189,9 +190,12 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
       if (event.direction === "outgoing" && !options.logOutgoing) {
         return Effect.void;
       }
+      const diagnostic = options.redactDiagnostics?.(event) ?? event;
       return (
-        options.logger?.(event) ??
-        Effect.logDebug("Codex App Server protocol event").pipe(Effect.annotateLogs({ event }))
+        options.logger?.(diagnostic) ??
+        Effect.logDebug("Codex App Server protocol event").pipe(
+          Effect.annotateLogs({ event: diagnostic }),
+        )
       );
     };
 
@@ -316,7 +320,7 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
           Deferred.fail(
             deferred,
             CodexError.CodexAppServerRequestError.fromProtocolError(
-              protocolError,
+              options.redactDiagnostics?.(protocolError) ?? protocolError,
               method,
               requestId,
             ),
@@ -399,12 +403,17 @@ export const makeCodexAppServerPatchedProtocol = Effect.fn("makeCodexAppServerPa
         ? FiberMap.remove(requestHandlers, notification.params.requestId)
         : Effect.void;
 
-    const handleNotification = (notification: CodexAppServerIncomingNotification) =>
-      releaseResolvedRequest(notification).pipe(
+    const handleNotification = (received: CodexAppServerIncomingNotification) => {
+      const notification =
+        received.method === "error" || received.method === "turn/completed"
+          ? (options.redactDiagnostics?.(received) ?? received)
+          : received;
+      return releaseResolvedRequest(notification).pipe(
         Effect.andThen(Queue.offer(incomingNotifications, notification)),
         Effect.andThen(options.onNotification ? options.onNotification(notification) : Effect.void),
         Effect.asVoid,
       );
+    };
 
     const routeMessage = Effect.fnUntraced(function* (message: unknown) {
       if (Option.isSome(yield* Ref.get(terminationFailure))) return;

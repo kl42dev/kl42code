@@ -1,3 +1,4 @@
+import { isolatesClaudeHomeAccount, resolveClaudeEndpointFlags } from "./providerEndpointStatus.ts";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- the SDK's spawn hook returns a Node child process.
 import * as NodeChildProcess from "node:child_process";
 
@@ -53,6 +54,11 @@ import {
   hasClaudeManagedMcpConfig,
   makeClaudeEnvironment,
 } from "./Drivers/ClaudeHome.ts";
+import {
+  endpointCredentialValue,
+  endpointDiagnosticRedactor,
+  isolateEndpointEnvironment,
+} from "./providerProcessEnvironment.ts";
 import {
   customClaudeApiEndpointHost,
   discoverClaudeSkills,
@@ -209,6 +215,23 @@ function apiProviderAuthMetadata(
   return apiProvider === "bedrock" ? { type: "bedrock", label: "Amazon Bedrock" } : undefined;
 }
 
+function claudeInstanceEndpointAuth(
+  endpoint: Effect.Success<ReturnType<typeof resolveClaudeEndpointFlags>>,
+): ServerProvider["auth"] | undefined {
+  if (endpoint === undefined || !isolatesClaudeHomeAccount(endpoint)) return undefined;
+  const baseUrl = endpoint.env.ANTHROPIC_BASE_URL;
+  const origin = customClaudeApiEndpointHost(baseUrl) ? URL.parse(baseUrl)?.origin : undefined;
+  const hasCredential = endpoint.secretEnv !== undefined;
+  return {
+    status: "unknown",
+    type: hasCredential ? "instanceEndpoint" : "endpointHomeSignIn",
+    label: hasCredential
+      ? "Uses the instance's credential"
+      : "Uses sign-in from the Claude config folder",
+    ...(origin ? { endpoint: origin } : {}),
+  };
+}
+
 /** Probe completion only proves Claude started. Only tokenSource: "none" disproves auth. */
 function claudeAuthStatus(
   capabilities: Pick<
@@ -274,6 +297,7 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
   readonly cwd: string | undefined;
   readonly managedMcpConfig: boolean;
   readonly spawnVia: "env" | "launcher-thread" | undefined;
+  readonly settings?: ClaudeQueryOptions["settings"];
 }): ClaudeQueryOptions {
   return {
     ...(input.spawnVia === "env" ? { spawnClaudeCodeProcess: spawnClaudeProbeThroughEnv } : {}),
@@ -285,7 +309,7 @@ export function buildClaudeCapabilitiesProbeQueryOptions(input: {
     abortController: input.abortController,
     settingSources: [...CLAUDE_CAPABILITIES_PROBE_SETTING_SOURCES],
     // Keep settings for slash-command discovery, but disable hooks so health checks do not run SessionStart repeatedly.
-    settings: { disableAllHooks: true },
+    settings: input.settings ?? { disableAllHooks: true },
     allowedTools: [],
     // Exclude filesystem MCP servers; omit strict mode when managed-mcp.json already excludes them and forbids the flag.
     mcpServers: {},
@@ -310,6 +334,7 @@ function nonEmptyProbeString(value: string): string | undefined {
 }
 
 export type ClaudeCapabilitiesProbe = {
+  readonly isolatesHomeAccount?: true;
   readonly email: string | undefined;
   readonly workspaceId?: string | undefined;
   readonly subscriptionType: string | undefined;
@@ -484,6 +509,8 @@ class ClaudeCapabilitiesProbeSdkError extends Schema.TaggedError<ClaudeCapabilit
   }
 }
 
+const encodeProbeSettings = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+
 /** A never-yielding prompt allows local initialization IPC without sending an Anthropic request. */
 const probeClaudeCapabilities = (
   claudeSettings: ClaudeSettings,
@@ -496,7 +523,44 @@ const probeClaudeCapabilities = (
     if (!abort.signal.aborted) abort.abort();
   });
   return Effect.gen(function* () {
-    const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, environment);
+    const claudeEnvironment = yield* makeClaudeEnvironment(
+      claudeSettings,
+      isolateEndpointEnvironment("claudeAgent", claudeSettings, environment ?? process.env),
+    );
+    const endpoint = yield* resolveClaudeEndpointFlags(claudeSettings, claudeEnvironment);
+    const hasInstanceCredential = endpoint?.secretEnv !== undefined;
+    const isolatesHomeAccount = isolatesClaudeHomeAccount(endpoint);
+    const redact = endpointDiagnosticRedactor(
+      hasInstanceCredential
+        ? endpointCredentialValue(claudeSettings.endpointCredential)
+        : undefined,
+    );
+    const flagSettings = {
+      disableAllHooks: true,
+      ...(endpoint === undefined
+        ? {}
+        : { apiKeyHelper: endpoint.apiKeyHelper, env: { ...endpoint.env, ...endpoint.secretEnv } }),
+    };
+    // The SDK places inline settings in argv. A private file applies the credential at startup.
+    const settings = hasInstanceCredential
+      ? yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-probe-" });
+          const settingsPath = path.join(directory, "settings.json");
+          const settingsJson = yield* encodeProbeSettings(flagSettings);
+          yield* fs.writeFileString(settingsPath, settingsJson, { mode: 0o600 });
+          return settingsPath;
+        }).pipe(
+          Effect.mapError(
+            () =>
+              new ClaudeCapabilitiesProbeSdkError({
+                operation: "settings",
+                cause: "Could not prepare endpoint flag settings.",
+              }),
+          ),
+        )
+      : flagSettings;
     const executablePath = yield* resolveClaudeSdkExecutablePath(
       claudeSettings.binaryPath,
       claudeEnvironment,
@@ -507,6 +571,7 @@ const probeClaudeCapabilities = (
       ? claudeGatewayDiscoveryGraceMs({
           ...claudeEnvironment,
           ...(yield* readClaudeSettingsEnv(claudeSettings, cwd, claudeEnvironment)),
+          ...endpoint?.env,
         })
       : 0;
     const platform = yield* HostProcess.Platform;
@@ -530,18 +595,23 @@ const probeClaudeCapabilities = (
             cwd,
             managedMcpConfig,
             spawnVia,
+            settings,
           }),
         });
         const init = await q.initializationResult();
-        return { q, init, graceMs };
+        return { q, init, graceMs, isolatesHomeAccount, redact };
       },
-      catch: (cause) => new ClaudeCapabilitiesProbeSdkError({ operation: "initialize", cause }),
+      catch: (cause) =>
+        new ClaudeCapabilitiesProbeSdkError({
+          operation: "initialize",
+          cause: isolatesHomeAccount ? "Endpoint initialization failed." : cause,
+        }),
     });
   }).pipe(
     Effect.timeout(
       resolveProviderProbeTimeoutMs("claude", CAPABILITIES_PROBE_TIMEOUT_MS, environment),
     ),
-    Effect.flatMap(({ q, init, graceMs }) =>
+    Effect.flatMap(({ q, init, graceMs, isolatesHomeAccount, redact }) =>
       Effect.gen(function* () {
         // Usage has its own deadline so a slow optional request cannot discard initialization.
         // Only the rate limits are read, so skip the local transcript scan that fills
@@ -551,7 +621,7 @@ const probeClaudeCapabilities = (
         const { getSettings } = q as ClaudeSettingsQuery;
         const [usageResult, settingsResult] = yield* Effect.all(
           [
-            includeStatus
+            includeStatus && !isolatesHomeAccount
               ? Effect.tryPromise({
                   try: () =>
                     q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({
@@ -565,7 +635,10 @@ const probeClaudeCapabilities = (
               ? Effect.tryPromise({
                   try: () => getSettings.call(q),
                   catch: (cause) =>
-                    new ClaudeCapabilitiesProbeSdkError({ operation: "settings", cause }),
+                    new ClaudeCapabilitiesProbeSdkError({
+                      operation: "settings",
+                      cause: isolatesHomeAccount ? "Endpoint settings unavailable." : cause,
+                    }),
                 }).pipe(Effect.timeout(DEFAULT_TIMEOUT_MS), Effect.result)
               : Effect.undefined,
           ],
@@ -581,23 +654,25 @@ const probeClaudeCapabilities = (
         const effortCapSources = parseClaudeEffortCapSources(
           settingsResult && Result.isSuccess(settingsResult) ? settingsResult.success : undefined,
         );
-        const account = init.account as
-          | {
-              readonly email?: string;
-              readonly subscriptionType?: string;
-              readonly tokenSource?: string;
-              readonly apiKeySource?: string;
-              readonly apiProvider?: string;
-            }
-          | undefined;
+        const account = isolatesHomeAccount ? undefined : init.account;
+        // Initialization can still describe the stored OAuth login even when flags govern requests.
+        const models =
+          isolatesHomeAccount &&
+          (init.account?.email ||
+            init.account?.subscriptionType ||
+            init.account?.tokenSource === "oauth")
+            ? undefined
+            : init.models;
+        const slashCommands = parseClaudeInitializationCommands(init.commands);
         return {
+          ...(isolatesHomeAccount ? { isolatesHomeAccount: true as const } : {}),
           email: account?.email,
           subscriptionType: account?.subscriptionType,
           tokenSource: account?.tokenSource,
           apiKeySource: account?.apiKeySource,
           apiProvider: account?.apiProvider,
-          slashCommands: parseClaudeInitializationCommands(init.commands),
-          ...(init.models?.length ? { models: init.models } : {}),
+          slashCommands: redact ? redact(slashCommands) : slashCommands,
+          ...(models?.length ? { models: redact ? redact(models) : models } : {}),
           ...(usage ? { usage, usageCheckedAt } : {}),
           ...(effortCapSources ? { effortCapSources } : {}),
         } satisfies ClaudeCapabilitiesProbe;
@@ -613,6 +688,7 @@ const probeClaudeCapabilities = (
     Effect.tapError((error) =>
       Effect.logWarning("Claude capability probe failed.", { errorTag: error._tag }),
     ),
+    Effect.scoped,
   );
 };
 
@@ -702,6 +778,10 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     });
   }
 
+  const endpointFlags = yield* resolveClaudeEndpointFlags(claudeSettings, resolvedEnvironment);
+  const instanceEndpointAuth = claudeInstanceEndpointAuth(endpointFlags);
+  const unknownAuth = instanceEndpointAuth ?? { status: "unknown" as const };
+
   const versionProbe = yield* runClaudeCommand(
     claudeSettings,
     ["--version"],
@@ -728,7 +808,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         installed: !isCommandMissingCause(error),
         version: null,
         status: "error",
-        auth: { status: "unknown" },
+        auth: unknownAuth,
         message: isCommandMissingCause(error)
           ? "Claude Agent CLI (`claude`) was not found on PATH."
           : "Failed to execute Claude Agent CLI health check.",
@@ -746,7 +826,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         installed: true,
         version: null,
         status: "error",
-        auth: { status: "unknown" },
+        auth: unknownAuth,
         message:
           "Claude Agent CLI is installed but failed to run. Timed out while running command.",
       },
@@ -770,7 +850,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
         installed: true,
         version: parsedVersion,
         status: "error",
-        auth: { status: "unknown" },
+        auth: unknownAuth,
         message: "Claude Agent CLI is installed but failed to run.",
       },
     });
@@ -782,8 +862,12 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
   const probeResult = resolveCapabilities
     ? yield* resolveCapabilities(claudeSettings).pipe(Effect.result)
     : undefined;
-  const capabilities =
+  const observedCapabilities =
     probeResult && Result.isSuccess(probeResult) ? probeResult.success : undefined;
+  const capabilities =
+    (instanceEndpointAuth !== undefined) === (observedCapabilities?.isolatesHomeAccount === true)
+      ? observedCapabilities
+      : undefined;
   const probeFailure =
     probeResult && Result.isFailure(probeResult) ? probeResult.failure : undefined;
   const models = capClaudeCatalogEffort(
@@ -800,21 +884,27 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
   const skills = yield* discoverClaudeSkills(claudeSettings, cwd, resolvedEnvironment);
   const slashCommands = [COMPACT_SLASH_COMMAND, ...(capabilities?.slashCommands ?? [])];
   const dedupedSlashCommands = dedupeSlashCommands(slashCommands);
+  const provider = {
+    presentation: CLAUDE_PRESENTATION,
+    enabled: claudeSettings.enabled,
+    checkedAt,
+    models,
+    updateRequiredModels,
+    slashCommands: dedupedSlashCommands,
+    skills,
+  };
 
   if (!capabilities) {
     return buildServerProvider({
-      presentation: CLAUDE_PRESENTATION,
-      enabled: claudeSettings.enabled,
-      checkedAt,
-      models,
-      updateRequiredModels,
-      slashCommands: dedupedSlashCommands,
-      skills,
+      ...provider,
       probe: {
         installed: true,
         version: parsedVersion,
         status: "warning",
-        auth: { status: "unknown" },
+        auth: unknownAuth,
+        ...(instanceEndpointAuth
+          ? { usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" }) }
+          : {}),
         message: probeFailure
           ? Cause.isTimeoutError(probeFailure)
             ? `Timed out after ${resolveProviderProbeTimeoutMs("claude", CAPABILITIES_PROBE_TIMEOUT_MS, resolvedEnvironment) / 1_000}s while checking Claude account status.`
@@ -824,8 +914,25 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     });
   }
 
+  if (instanceEndpointAuth) {
+    return buildServerProvider({
+      ...provider,
+      probe: {
+        installed: true,
+        version: parsedVersion,
+        status: "ready",
+        auth: endpointFlags?.secretEnv
+          ? { ...instanceEndpointAuth, status: "authenticated" }
+          : instanceEndpointAuth,
+        usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" }),
+        ...(versionUpgradeMessage ? { message: versionUpgradeMessage } : {}),
+      },
+    });
+  }
+
   // First-party account fields cannot verify custom endpoint credentials.
   const baseUrl =
+    endpointFlags?.env.ANTHROPIC_BASE_URL ??
     (yield* readClaudeSettingsEnv(claudeSettings, cwd, resolvedEnvironment)).ANTHROPIC_BASE_URL ??
     resolvedEnvironment.ANTHROPIC_BASE_URL;
   const customApiEndpoint = customClaudeApiEndpointHost(baseUrl) !== undefined;
@@ -835,13 +942,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     const configDir = (yield* makeClaudeEnvironment(claudeSettings, resolvedEnvironment))
       .CLAUDE_CONFIG_DIR;
     return buildServerProvider({
-      presentation: CLAUDE_PRESENTATION,
-      enabled: claudeSettings.enabled,
-      checkedAt,
-      models,
-      updateRequiredModels,
-      slashCommands: dedupedSlashCommands,
-      skills,
+      ...provider,
       probe: {
         installed: true,
         version: parsedVersion,
@@ -886,13 +987,7 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
       ? yield* resolveResetCredits(parsedVersion)
       : undefined;
   return buildServerProvider({
-    presentation: CLAUDE_PRESENTATION,
-    enabled: claudeSettings.enabled,
-    checkedAt,
-    models,
-    updateRequiredModels,
-    slashCommands: dedupedSlashCommands,
-    skills,
+    ...provider,
     probe: {
       installed: true,
       version: parsedVersion,
@@ -915,7 +1010,8 @@ export const makePendingClaudeProvider = Effect.fn("ClaudeProvider.makePendingCl
   function* (
     claudeSettings: ClaudeSettings,
     modelCatalog: ClaudeModelCatalog = BUNDLED_CLAUDE_MODEL_CATALOG,
-  ): Effect.fn.Return<ServerProviderDraft> {
+    environment: NodeJS.ProcessEnv = process.env,
+  ): Effect.fn.Return<ServerProviderDraft, never, FileSystem.FileSystem | Path.Path> {
     const checkedAt = yield* nowIso;
     const models = claudeProviderModels(
       modelCatalog.models.map((entry) => entry.model),
@@ -938,6 +1034,7 @@ export const makePendingClaudeProvider = Effect.fn("ClaudeProvider.makePendingCl
       });
     }
 
+    const endpoint = yield* resolveClaudeEndpointFlags(claudeSettings, environment);
     return buildServerProvider({
       presentation: CLAUDE_PRESENTATION,
       enabled: true,
@@ -947,7 +1044,7 @@ export const makePendingClaudeProvider = Effect.fn("ClaudeProvider.makePendingCl
         installed: false,
         version: null,
         status: "warning",
-        auth: { status: "unknown" },
+        auth: claudeInstanceEndpointAuth(endpoint) ?? { status: "unknown" },
         message: "Claude provider status has not been checked in this session yet.",
       },
     });

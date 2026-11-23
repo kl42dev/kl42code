@@ -22,6 +22,7 @@ import {
 function makeFakeCodexAppServers() {
   const helpers: Array<{
     readonly codexHome: unknown;
+    readonly extendsHostEnvironment: boolean;
     readonly crash: Effect.Effect<void>;
     readonly requests: Array<unknown>;
     closed: boolean;
@@ -36,6 +37,8 @@ function makeFakeCodexAppServers() {
       );
       const helper = {
         codexHome: command._tag === "StandardCommand" ? command.options.env?.CODEX_HOME : undefined,
+        extendsHostEnvironment:
+          command._tag === "StandardCommand" && command.options.extendEnv === true,
         crash,
         requests: [] as Array<unknown>,
         closed: false,
@@ -117,6 +120,7 @@ it.effect("reuses one Codex skills helper per launch until it idles out", () =>
     assert.deepStrictEqual(yield* read("/alpha"), ["skill-in-/alpha"]);
     assert.deepStrictEqual(yield* read("/beta"), ["skill-in-/beta"]);
     assert.strictEqual(helpers.length, 1);
+    assert.isFalse(helpers[0]!.extendsHostEnvironment);
     assert.deepStrictEqual(helpers[0]!.requests, [
       { cwds: ["/alpha"], forceReload: true },
       { cwds: ["/beta"], forceReload: true },

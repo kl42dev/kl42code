@@ -47,6 +47,7 @@ import * as FileSystem from "effect/FileSystem";
 import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
 import { resolveAttachmentPathById } from "../../attachmentStore.ts";
+import { codexAppServerArgs, resolveCodexLaunchArgs } from "../../provider/codexLaunchArgs.ts";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as PubSub from "effect/PubSub";
@@ -369,6 +370,7 @@ describe("CodexAdapterV2 Library projection", () => {
   const makeLibraryAdapter = (
     configuredAt: (cwd: unknown) => ReadonlyArray<string> = () => [],
     inventoryIdentity: Effect.Effect<string> = Effect.succeed(""),
+    settings = DEFAULT_CODEX_SETTINGS,
   ) =>
     Effect.gen(function* () {
       const requests: Array<{ server: number; method: string; params: unknown }> = [];
@@ -449,7 +451,7 @@ describe("CodexAdapterV2 Library projection", () => {
       };
       const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
         instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
-        settings: DEFAULT_CODEX_SETTINGS,
+        settings,
         environment: {},
         clientFactory: {
           open: () =>
@@ -496,6 +498,51 @@ describe("CodexAdapterV2 Library projection", () => {
       });
       return { adapter, requests, closed };
     });
+
+  it.effect.each([
+    { endpointUrl: "https://gateway.example/v1", modelProvider: "t3_instance_endpoint" },
+    { endpointUrl: "https://gateway.example/v1?query=yes", modelProvider: undefined },
+  ])(
+    "uses the same endpoint for Codex launch and thread creation ($endpointUrl)",
+    ({ endpointUrl, modelProvider }) =>
+      Effect.gen(function* () {
+        const settings = { ...DEFAULT_CODEX_SETTINGS, endpointUrl };
+        const { adapter, requests } = yield* makeLibraryAdapter(undefined, undefined, settings);
+        const threadId = ThreadId.make("thread-endpoint");
+        const policy = {
+          threadId,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        };
+        const runtime = yield* adapter.openSession({
+          ...policy,
+          providerSessionId: ProviderSessionId.make("provider-session-endpoint"),
+        });
+        yield* runtime.ensureThread(policy);
+        const request = requests.find(({ method }) => method === "thread/start");
+        assert.isDefined(request);
+        const params = request?.params;
+        const actual = Predicate.hasProperty(params, "modelProvider")
+          ? params.modelProvider
+          : undefined;
+        const argv = codexAppServerArgs(resolveCodexLaunchArgs("", {}, settings));
+        assert.equal(
+          argv.includes('model_provider="t3_instance_endpoint"'),
+          modelProvider !== undefined,
+        );
+        assert.equal(actual, modelProvider);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
 
   it.effect("applies each projection on its own app-server without touching native config", () =>
     Effect.gen(function* () {

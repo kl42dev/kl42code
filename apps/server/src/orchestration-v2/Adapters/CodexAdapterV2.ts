@@ -145,8 +145,16 @@ import {
   shouldPersistProviderEvent,
 } from "../../provider/EventNdjsonLogger.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
-import { codexAppServerArgs, resolveCodexLaunchArgs } from "../../provider/codexLaunchArgs.ts";
-import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
+import {
+  codexAppServerArgs,
+  resolveCodexInstanceEndpoint,
+  resolveCodexLaunchArgs,
+} from "../../provider/codexLaunchArgs.ts";
+import {
+  CODEX_ENDPOINT_CREDENTIAL_VARIABLE,
+  endpointDiagnosticRedactor,
+  mergeProviderProcessEnvironment,
+} from "../../provider/providerProcessEnvironment.ts";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
@@ -1931,14 +1939,14 @@ export const layerAppServerClientFactory: Layer.Layer<
     return CodexAppServerClientFactory.of({
       open: Effect.fn("CodexAdapterV2.open")(function* (input) {
         const scope = yield* Scope.Scope;
-        const environment = {
+        const environment: NodeJS.ProcessEnv = {
           ...codexAppServerEnvironment(input.environment),
           ...(input.settings.homePath ? { CODEX_HOME: input.settings.homePath } : {}),
         };
         const command = yield* makeCodexAppServerSpawnCommand({
           command: input.settings.binaryPath || "codex",
           args: codexAppServerArgs(
-            resolveCodexLaunchArgs(input.settings.launchArgs, input.environment),
+            resolveCodexLaunchArgs(input.settings.launchArgs, input.environment, input.settings),
           ),
           env: environment,
           threadId: input.threadId,
@@ -1962,14 +1970,15 @@ export const layerAppServerClientFactory: Layer.Layer<
           nativeEventLogger,
           providerSessionId: input.providerSessionId,
         });
-        const clientOptions: CodexClient.CodexAppServerClientOptions =
-          protocolLogger === undefined
+        const redactDiagnostics = endpointDiagnosticRedactor(
+          environment[CODEX_ENDPOINT_CREDENTIAL_VARIABLE],
+        );
+        const clientOptions: CodexClient.CodexAppServerClientOptions = {
+          ...(redactDiagnostics === undefined ? {} : { redactDiagnostics }),
+          ...(protocolLogger === undefined
             ? {}
-            : {
-                logIncoming: true,
-                logOutgoing: true,
-                logger: protocolLogger,
-              };
+            : { logIncoming: true, logOutgoing: true, logger: protocolLogger }),
+        };
         const context = yield* Layer.build(CodexClient.layerChildProcess(handle, clientOptions));
         return yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
           Effect.provide(context),
@@ -2029,7 +2038,12 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
   return yield* makeCodexAdapterV2({
     instanceId,
     settings,
-    environment: yield* mergeProviderInstanceEnvironment(environment, hostEnvironment),
+    environment: yield* mergeProviderProcessEnvironment(
+      "codex",
+      config,
+      environment,
+      hostEnvironment,
+    ),
     clientFactory,
     digest,
     fileSystem,
@@ -2131,12 +2145,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           input.runtimePolicy.library?.harness === "codex"
             ? input.runtimePolicy.library
             : undefined;
+        const settings = resolvedRuntime?.config ?? adapterOptions.settings;
+        const endpoint = resolveCodexInstanceEndpoint(settings);
         const client = yield* clientFactory.open({
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
           providerSessionId: input.providerSessionId,
           runtimePolicy: input.runtimePolicy,
-          settings: resolvedRuntime?.config ?? adapterOptions.settings,
+          settings,
           environment: resolvedRuntime?.environment ?? adapterOptions.environment,
         });
         const codexZone = codexTimeZone(resolvedRuntime?.environment ?? adapterOptions.environment);
@@ -2308,12 +2324,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               detail: `Library MCP server '${conflict.name}' is already configured for Codex.`,
             });
           }
-          return codexThreadRuntimeParams({
-            ...params,
-            cwd,
-            library,
-            stdioMcpServers: codexStdioMcpServerNames(servers),
-          });
+          return {
+            ...codexThreadRuntimeParams({
+              ...params,
+              cwd,
+              library,
+              stdioMcpServers: codexStdioMcpServerNames(servers),
+            }),
+            ...(endpoint ? { modelProvider: endpoint.modelProvider } : {}),
+          };
         });
         // A failed open is discarded, so the next turn spawns the updated binary. A Library
         // app-server is useless without its projection, so it must apply before any thread.
