@@ -19,7 +19,7 @@ import {
   MAX_TOOL_OUTPUT_IMAGES,
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
-import { normalizeUserInputFormAnswers } from "@t3tools/shared/userInputForm";
+import { validateUserInputForm } from "@t3tools/provider-core/server/validateUserInputForm";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -111,13 +111,9 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     const persisted = stripUnservedProviderTurnItemImageBytes(item);
     if (persisted.type !== "user_input_request") throw new Error("Expected an input request");
     const selected = persisted.questions[0]?.options[0]?.value;
-    expect(
-      normalizeUserInputFormAnswers(
-        item.questions,
-        { icon: selected, format: icon },
-        () => undefined,
-      ),
-    ).toEqual({ answers: { icon, format: icon } });
+    expect(validateUserInputForm(item.questions, { icon: selected, format: icon })).toEqual({
+      answers: { icon, format: icon },
+    });
     expect(persisted.questions).toEqual(item.questions);
   });
 
@@ -563,10 +559,7 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
         questionTextById: {
           q1: "Pick one: [image omitted]",
         },
-        answers: {
-          q1: { type: "image", mimeType: "image/png" },
-          q2: "Echo [image omitted]",
-        },
+        answers: userInput.questionAnswer.answers,
         attachmentsByQuestionId: {
           q1: [snapShotAttachment],
         },

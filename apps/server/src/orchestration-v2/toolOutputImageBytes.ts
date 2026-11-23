@@ -346,22 +346,13 @@ export function stripProviderSessionImageBytes(
 export function stripRuntimeRequestImageBytes(
   request: OrchestrationV2RuntimeRequest,
 ): OrchestrationV2RuntimeRequest {
-  const { responseCapability, feedback, answers } = request;
-  let capability = responseCapability;
-  if (responseCapability.type === "not_resumable") {
-    const reason = stripProviderMediaText(responseCapability.reason);
-    if (reason !== responseCapability.reason) capability = { ...responseCapability, reason };
-  }
-  const cleanFeedback = feedback === undefined ? undefined : stripProviderMediaText(feedback);
-  const cleanAnswers = answers === undefined ? undefined : strip(answers, inspectionBudget(), 0);
-  return capability === responseCapability && cleanFeedback === feedback && cleanAnswers === answers
+  // The provider supplies the capability reason, while feedback and answers echo the user response.
+  const { responseCapability } = request;
+  if (responseCapability.type !== "not_resumable") return request;
+  const reason = stripProviderMediaText(responseCapability.reason);
+  return reason === responseCapability.reason
     ? request
-    : {
-        ...request,
-        responseCapability: capability,
-        ...(cleanFeedback === undefined ? {} : { feedback: cleanFeedback }),
-        ...(answers === undefined ? {} : { answers: isRecord(cleanAnswers) ? cleanAnswers : {} }),
-      };
+    : { ...request, responseCapability: { ...responseCapability, reason } };
 }
 
 function stripNullableText(value: string | null): string | null {
@@ -449,16 +440,10 @@ function stripUserInputQuestion(
 function stripUserInputQuestionAnswer(
   answer: UserInputAttachmentAnswerPayload,
 ): UserInputAttachmentAnswerPayload {
-  const questionTextById =
-    answer.questionTextById === undefined ? undefined : stripStringRecord(answer.questionTextById);
-  const cleanAnswers = strip(answer.answers, inspectionBudget(), 0);
-  return questionTextById === answer.questionTextById && cleanAnswers === answer.answers
-    ? answer
-    : {
-        ...answer,
-        ...(questionTextById === undefined ? {} : { questionTextById }),
-        answers: isRecord(cleanAnswers) ? cleanAnswers : {},
-      };
+  // OMP's resolved card echoes the person's answer and repeats the provider's question text.
+  if (answer.questionTextById === undefined) return answer;
+  const questionTextById = stripStringRecord(answer.questionTextById);
+  return questionTextById === answer.questionTextById ? answer : { ...answer, questionTextById };
 }
 
 export function stripUnservedProviderTurnItemImageBytes(
