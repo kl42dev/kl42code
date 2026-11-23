@@ -74,7 +74,7 @@ export function runUsesPiDurable(
   run: Pick<OrchestrationV2Run, "providerThreadId" | "providerInstanceId">,
   threads: ReadonlyArray<
     Pick<OrchestrationV2ProviderThread, "id" | "driver" | "providerInstanceId">
-  >,
+  > = [],
   configuredDriver?: ProviderDriverKind,
 ) {
   const bound = threads.find((thread) => thread.id === run.providerThreadId);
