@@ -170,7 +170,7 @@ it.effect.each(["startup", "shutdown"] as const)(
             ? {
                 providerContinuation: {
                   id: ProviderSessionId.make("session:recovery:wake"),
-                  createdAt: now,
+                  generation: "wake-generation",
                   nativeThreadId: "native-thread:recovery:wake",
                 },
               }

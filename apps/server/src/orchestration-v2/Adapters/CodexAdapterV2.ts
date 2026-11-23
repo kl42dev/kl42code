@@ -2063,6 +2063,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
     }),
     openSession: Effect.fn("CodexAdapterV2.openSession")(
       function* (input) {
+        const sessionGeneration = input.continuationGeneration;
         const scope = yield* Scope.Scope;
         const resolvedRuntime =
           adapterOptions.resolveRuntime === undefined
@@ -5838,6 +5839,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       providerThreadId: context.providerThread.id,
                       nativeThreadId: context.providerThread.nativeThreadRef?.nativeId ?? null,
                       providerSession: session,
+                      sessionGeneration,
                       modelSelection: context.input.modelSelection,
                       driver: CODEX_PROVIDER,
                       // Codex starts a new turn from this text, so nothing is buffered.
@@ -7206,6 +7208,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     providerThreadId: parent.providerThread.id,
                     nativeThreadId: parentNativeThreadId ?? null,
                     providerSession: session,
+                    sessionGeneration,
                     modelSelection: parent.input.modelSelection,
                     driver: CODEX_PROVIDER,
                     detail: codexNativeSubagentDetail(task),

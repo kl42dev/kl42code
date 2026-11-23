@@ -1165,6 +1165,9 @@ export function applyToProjection(
         ...base,
         thread:
           event.payload.appThreadId === base.thread.id &&
+          (event.payload.providerInstanceId === base.thread.providerInstanceId ||
+            (base.thread.activeProviderThreadId === null &&
+              event.payload.nativeThreadRef === null)) &&
           !isQueuedProviderThreadPlaceholder(event.payload)
             ? {
                 ...base.thread,
@@ -2961,14 +2964,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   const thread = yield* decodeThreadPayload(threadRow.payload_json);
                   const updatedThread = {
                     ...thread,
-                    activeProviderThreadId: event.payload.id,
+                    activeProviderThreadId:
+                      event.payload.providerInstanceId === thread.providerInstanceId ||
+                      (thread.activeProviderThreadId === null &&
+                        event.payload.nativeThreadRef === null)
+                        ? event.payload.id
+                        : thread.activeProviderThreadId,
                     updatedAt: event.payload.updatedAt,
                   };
                   const updatedThreadPayloadJson = yield* encodeThreadPayload(updatedThread);
                   yield* sql`
                   UPDATE orchestration_v2_projection_threads
                   SET
-                    active_provider_thread_id = ${event.payload.id},
+                    active_provider_thread_id = ${updatedThread.activeProviderThreadId},
                     updated_at = ${stringField(parseEncodedPayload(updatedThreadPayloadJson), "updatedAt")},
                     payload_json = ${updatedThreadPayloadJson}
                   WHERE thread_id = ${event.payload.appThreadId}

@@ -1454,6 +1454,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 providerThreadId: thread.id,
                 nativeThreadId: thread.nativeThreadRef?.nativeId ?? null,
                 providerSession: session,
+                sessionGeneration: input.continuationGeneration,
                 modelSelection: lastModelSelection,
                 driver: MUSE_PROVIDER,
                 detail: null,

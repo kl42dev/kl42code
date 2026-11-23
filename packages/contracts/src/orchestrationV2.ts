@@ -809,7 +809,7 @@ export type OrchestrationV2RunOutput = typeof OrchestrationV2RunOutput.Type;
 
 const ProviderContinuationSession = Schema.Struct({
   id: ProviderSessionId,
-  createdAt: Schema.DateTimeUtc,
+  generation: Schema.optional(TrimmedNonEmptyString),
 });
 
 const ProviderContinuationBinding = Schema.Struct({
@@ -2682,12 +2682,6 @@ export const OrchestrationV2RunJson = OrchestrationV2Run.mapFields((fields) => (
   startedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   completedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
   workStartedAt: Schema.optional(Schema.DateTimeUtcFromString),
-  providerContinuation: Schema.optional(
-    ProviderContinuationBinding.mapFields((binding) => ({
-      ...binding,
-      createdAt: Schema.DateTimeUtcFromString,
-    })),
-  ),
 }));
 export type OrchestrationV2RunJson = typeof OrchestrationV2RunJson.Type;
 
@@ -3862,7 +3856,6 @@ const OrchestrationV2InternalCommand = Schema.Union([
     text: Schema.String,
     notification: OrchestrationV2Notification,
     creationSource: Schema.Literals(["provider", "server"]),
-    noticeOnlyIfUnavailable: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.runtime-mode.complete"),

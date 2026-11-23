@@ -282,7 +282,7 @@ it("keeps provider continuation bindings out of client snapshots and run events"
     providerContinuation: {
       id: ProviderSessionId.make("session:wire"),
       nativeThreadId: "native-thread:wire",
-      createdAt: NOW,
+      generation: "wire-generation",
     },
   } satisfies OrchestrationV2Run;
   const fixture = timelineProjection(0);

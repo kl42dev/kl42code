@@ -630,6 +630,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       // Turn failures can leave Omp alive; pump termination retires the runtime.
       let runtimeRetired = false;
       let pendingWake: OmpWake | null = null;
+      let releasedWake: OmpWake | null = null;
       let extensionStatusReset: {
         previous: NonNullable<OrchestrationV2ProviderSession["extensionStatuses"]>;
         readonly touched: Set<string>;
@@ -644,6 +645,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         Effect.gen(function* () {
           closed = true;
           sessionEntity = { ...sessionEntity, extensionStatuses: [] };
+          releasedWake ??= pendingWake;
           pendingWake = null;
           if (extensionStatusReset !== null)
             yield* Deferred.fail(
@@ -2581,6 +2583,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                   providerThreadId: state.providerThread.id,
                   nativeThreadId: state.providerThread.nativeThreadRef?.nativeId ?? null,
                   providerSession: sessionEntity,
+                  sessionGeneration: input.continuationGeneration,
                   modelSelection: lastModelSelection,
                   driver: OMP_PROVIDER,
                   detail: null,
@@ -2588,7 +2591,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                   dispatchIfCurrent: (dispatch) =>
                     sessionEventPermit.withPermits(1)(
                       Effect.suspend(() =>
-                        pendingWake === wake && threadState === state && !closed
+                        releasedWake === wake ||
+                        (pendingWake === wake && threadState === state && !closed)
                           ? dispatch.pipe(
                               Effect.asSome,
                               Effect.tapError(() => stopPendingWake(wake)),
@@ -3236,6 +3240,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                   rollbackBarrier,
                   protocolError("Omp transport closed during rollback"),
                 );
+              releasedWake ??= pendingWake;
               pendingWake = null;
               const interrupted = state?.activeTurn?.interrupted === true;
               if (state?.activeTurn != null) {

@@ -639,6 +639,7 @@ export const layer: Layer.Layer<
       if (continuation !== undefined) {
         const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
         const session =
+          continuation.generation !== undefined &&
           providerThread !== undefined &&
           matchesProviderContinuationThread(providerThread, run) &&
           projection.providerSessions.some((session) =>
@@ -649,7 +650,7 @@ export const layer: Layer.Layer<
             projection.thread.projectId,
             run.providerInstanceId,
           )
-            ? yield* providerSessions.get(continuation.id)
+            ? yield* providerSessions.get(continuation.id, continuation.generation)
             : Option.none();
         if (
           providerThread === undefined ||
@@ -1929,7 +1930,10 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const retryHandoff = resumedRetryHandoff ?? (yield* prepareRetryHandoff(handoffContext));
+      const retryHandoff =
+        continuationSession !== undefined
+          ? { handoffs: [], attachments: [] }
+          : (resumedRetryHandoff ?? (yield* prepareRetryHandoff(handoffContext)));
       const runningProviderThread: OrchestrationV2ProviderThread = {
         ...loadedProviderThread,
         contextUsage: handoffUsage,

@@ -2886,6 +2886,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             providerThreadId: state.providerThread.id,
             nativeThreadId: state.nativeSessionId,
             providerSession: sessionEntity,
+            sessionGeneration: input.continuationGeneration,
             ...(state.lastModelSelection === undefined
               ? {}
               : { modelSelection: state.lastModelSelection }),
@@ -2895,10 +2896,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             dispatchIfCurrent: (dispatch) =>
               eventPermit.withPermit(
                 Effect.suspend(() =>
-                  state.wake === wake &&
-                  !wake.cancelling &&
-                  !closing &&
-                  nativeStreamFailure === null
+                  state.wake === wake && !wake.cancelling
                     ? Effect.asSome(dispatch)
                     : Effect.succeedNone,
                 ),
@@ -3348,7 +3346,6 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           scope,
           Effect.sync(() => {
             closing = true;
-            for (const state of threads.values()) state.wake = null;
           }),
         );
 

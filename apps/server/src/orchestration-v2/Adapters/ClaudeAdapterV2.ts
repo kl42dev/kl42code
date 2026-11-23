@@ -10672,6 +10672,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             providerThreadId: route.providerThreadId,
             nativeThreadId,
             providerSession: session,
+            sessionGeneration: input.continuationGeneration,
             modelSelection: route.modelSelection,
             driver: CLAUDE_PROVIDER,
             detail: buffered?.detail ?? null,

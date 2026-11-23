@@ -1,3 +1,4 @@
+import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
@@ -800,7 +801,7 @@ export const make = Effect.gen(function* () {
               ...providerContinuationNotice({
                 id: ids.derive.userTurnItem({ messageId: run.userMessageId }),
                 threadId: projection.thread.id,
-                runId: run.id,
+                runId: latestExecutedRun(projection.runs)?.id ?? run.id,
                 providerThreadId: run.providerThreadId,
                 notification,
                 now,

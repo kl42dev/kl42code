@@ -13,7 +13,6 @@ import {
   type OrchestrationV2Notification,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
-import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -35,7 +34,6 @@ const providerThreadId = ProviderThreadId.make("provider-thread-continuation");
 const driver = ProviderDriverKind.make("continuation-test");
 const providerSession = {
   id: ProviderSessionId.make("session-provider-continuation"),
-  createdAt: DateTime.makeUnsafe("2026-01-01T00:00:00Z"),
 };
 const parentRunId = RunId.make("run-provider-continuation-parent");
 const delegatedMessageId = MessageId.make("message-provider-continuation-delegated");
@@ -184,6 +182,7 @@ describe("ProviderContinuationService", () => {
           providerThreadId,
           nativeThreadId: "native-thread-continuation",
           providerSession,
+          sessionGeneration: "live-generation",
           modelSelection,
           driver,
           detail: "Delegated task completed.",
@@ -199,13 +198,16 @@ describe("ProviderContinuationService", () => {
           readonly text: string;
           readonly notification: OrchestrationV2Notification;
           readonly modelSelection: typeof modelSelection;
-          readonly providerSession: typeof providerSession;
+          readonly providerSession: { readonly id: ProviderSessionId; readonly generation: string };
         };
         assert.notEqual(command.creationSource, "provider");
         assert.equal(command.creationSource, "server");
         assert.equal(command.text, "Delegated task completed.");
         assert.deepEqual(command.modelSelection, modelSelection);
-        assert.deepEqual(command.providerSession, providerSession);
+        assert.deepEqual(command.providerSession, {
+          id: providerSession.id,
+          generation: "live-generation",
+        });
         assert.deepEqual(command.notification, {
           source: { kind: "monitor" },
           outcome: "updated",

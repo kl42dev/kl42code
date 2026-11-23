@@ -267,7 +267,10 @@ export const layer = Layer.effectDiscard(
           messageId,
           providerThreadId: request.providerThreadId,
           nativeThreadId: request.nativeThreadId,
-          providerSession: request.providerSession,
+          providerSession: {
+            id: request.providerSession.id,
+            generation: request.sessionGeneration,
+          },
           driver: request.driver,
           ...(request.modelSelection === undefined
             ? {}
@@ -286,10 +289,9 @@ export const layer = Layer.effectDiscard(
           request.dispatchIfCurrent === undefined
             ? Option.some(yield* dispatch)
             : yield* request.dispatchIfCurrent(dispatch);
-        const dispatched = Option.isSome(guarded)
-          ? guarded.value
-          : yield* threads.dispatch({ ...command, noticeOnlyIfUnavailable: true });
-        yield* releaseIfNeverStarted(request, messageId, dispatched);
+        if (Option.isSome(guarded)) {
+          yield* releaseIfNeverStarted(request, messageId, guarded.value);
+        }
       },
     );
 

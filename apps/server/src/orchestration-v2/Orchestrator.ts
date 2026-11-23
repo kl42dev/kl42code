@@ -2588,7 +2588,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const session = projection.providerSessions.find((candidate) =>
         matchesProviderContinuationSession(candidate, source, providerThread),
       );
-      if (session === undefined) return undefined;
+      if (session === undefined || source.generation === undefined) return undefined;
       const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
       if (
         !resolveProjectProviderInstanceEnabled(
@@ -2602,7 +2602,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const adapter = yield* Effect.option(providerAdapters.get(providerThread.providerInstanceId));
       if (Option.isNone(adapter) || adapter.value.driver !== providerThread.driver)
         return undefined;
-      return (yield* providerSessions.isLive(session.id)) ? session : undefined;
+      if (!(yield* providerSessions.isLive(session.id, source.generation))) return undefined;
+      return { id: session.id, generation: source.generation, model: session.model };
     },
   );
 
@@ -2638,13 +2639,41 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           : projection.runs.find(
               (run) => run.id === options.queuedRunId && run.status === "queued",
             );
-      while (
-        storedQueuedRun !== undefined &&
-        isStalePullRequestWatchWake(projection, storedQueuedRun)
-      ) {
-        yield* writeSystemEvents(
-          queuedRunCancellationEvents(projection, storedQueuedRun, yield* DateTime.now),
-        );
+      while (storedQueuedRun !== undefined) {
+        const run = storedQueuedRun;
+        const continuation = run.providerContinuation;
+        const boundThread =
+          continuation === undefined
+            ? undefined
+            : projection.providerThreads.find((thread) =>
+                matchesProviderContinuationThread(thread, run),
+              );
+        const unavailable =
+          continuation !== undefined &&
+          (boundThread === undefined ||
+            (yield* liveProviderContinuationSession(projection, boundThread, continuation)) ===
+              undefined);
+        if (!unavailable && !isStalePullRequestWatchWake(projection, run)) break;
+
+        const now = yield* DateTime.now;
+        const message = unavailable
+          ? projection.messages.find((candidate) => candidate.id === run.userMessageId)
+          : undefined;
+        yield* writeSystemEvents([
+          ...queuedRunCancellationEvents(projection, run, now),
+          ...(message?.notification === undefined
+            ? []
+            : [
+                providerContinuationNotice({
+                  id: idAllocator.derive.userTurnItem({ messageId: message.id }),
+                  threadId,
+                  runId: latestExecutedRun(projection.runs)?.id ?? run.id,
+                  providerThreadId: run.providerThreadId,
+                  notification: message.notification,
+                  now,
+                }),
+              ]),
+        ]);
         projection = yield* readCommandProjection(threadId);
         storedQueuedRun = nextQueuedRun(projection);
       }
@@ -2677,36 +2706,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (candidate) => candidate.id === storedQueuedRun.userMessageId,
       );
       const continuation = storedQueuedRun.providerContinuation;
-      const continuationThread =
-        continuation === undefined
-          ? undefined
-          : projection.providerThreads.find((thread) =>
-              matchesProviderContinuationThread(thread, storedQueuedRun),
-            );
-      if (
-        continuation !== undefined &&
-        (continuationThread === undefined ||
-          (yield* liveProviderContinuationSession(projection, continuationThread, continuation)) ===
-            undefined)
-      ) {
-        const now = yield* DateTime.now;
-        yield* writeSystemEvents([
-          ...queuedRunCancellationEvents(projection, storedQueuedRun, now),
-          ...(queuedMessage?.notification === undefined
-            ? []
-            : [
-                providerContinuationNotice({
-                  id: idAllocator.derive.userTurnItem({ messageId: queuedMessage.id }),
-                  threadId,
-                  runId: latestExecutedRun(projection.runs)?.id ?? storedQueuedRun.id,
-                  providerThreadId: storedQueuedRun.providerThreadId,
-                  notification: queuedMessage.notification,
-                  now,
-                }),
-              ]),
-        ]);
-        return;
-      }
       const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
       const queuedRun = {
         ...storedQueuedRun,
@@ -7437,7 +7436,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const session =
         providerThread === undefined ||
         nativeThreadId == null ||
-        (command.nativeThreadId !== null && command.nativeThreadId !== nativeThreadId)
+        command.nativeThreadId !== nativeThreadId
           ? undefined
           : yield* liveProviderContinuationSession(
               projection,
@@ -7477,12 +7476,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
         return;
       }
-      if (command.noticeOnlyIfUnavailable === true) return;
 
       return {
         thread: providerThread,
         modelSelection,
-        binding: { id: session.id, createdAt: session.createdAt, nativeThreadId },
+        binding: { id: session.id, generation: session.generation, nativeThreadId },
       };
     },
   );
@@ -7524,6 +7522,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       continuation === undefined
         ? incoming
         : { ...incoming, modelSelection: continuation.modelSelection };
+    const continuationFields =
+      continuation === undefined ? {} : { providerContinuation: continuation.binding };
     if (command.steerFollowUpOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.steerFollowUpOfRunId);
       if (
@@ -8524,7 +8524,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         rootNodeId,
         activeAttemptId: attemptId,
         status: "queued",
-        ...(continuation === undefined ? {} : { providerContinuation: continuation.binding }),
+        ...continuationFields,
         ...(steerWhenReadyRunId === undefined ? {} : { steerWhenReadyRunId }),
         // A restart cancels its run; nobody knows whether the provider read the steer, so a person decides.
         ...(worktreeMissingRun !== undefined ||
@@ -8968,6 +8968,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         rootNodeId,
         activeAttemptId: attemptId,
         status: dispatchMode.type === "defer_start" ? "preparing" : "starting",
+        ...continuationFields,
         queuePosition: null,
         requestedAt: now,
         startedAt: null,
@@ -9780,7 +9781,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       rootNodeId,
       activeAttemptId: attemptId,
       status: "starting",
-      ...(continuation === undefined ? {} : { providerContinuation: continuation.binding }),
       queuePosition: null,
       requestedAt: now,
       startedAt: null,
@@ -16721,8 +16721,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // A steer follow-up takes its place first and starts the queue after it commits. A send that
     // beats the run-end reaction places the ended run's unread steers before it starts anything.
     if (
-      (command.type === "provider-continuation.dispatch" &&
-        command.noticeOnlyIfUnavailable !== true) ||
+      command.type === "provider-continuation.dispatch" ||
       (command.type === "message.dispatch" &&
         command.restartContinuationOfRunId === undefined &&
         command.steerFollowUpOfRunId === undefined &&

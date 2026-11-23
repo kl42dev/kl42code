@@ -34,8 +34,9 @@ interface ProviderContinuationRequestBase {
 export type ProviderContinuationRequest = ProviderContinuationRequestBase &
   (
     | {
-        readonly providerSession: Pick<OrchestrationV2ProviderSession, "id" | "createdAt">;
+        readonly providerSession: Pick<OrchestrationV2ProviderSession, "id">;
         readonly nativeThreadId: string | null;
+        readonly sessionGeneration?: string | undefined;
         readonly modelSelection?: ModelSelection;
         readonly delegatedCompletion?: never;
       }

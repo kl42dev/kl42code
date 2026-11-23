@@ -13,11 +13,11 @@ import {
   type ThreadId,
   type TurnItemId,
 } from "@t3tools/contracts";
-import * as DateTime from "effect/DateTime";
+import type * as DateTime from "effect/DateTime";
 
 export function matchesProviderContinuationSession(
   session: OrchestrationV2ProviderSession,
-  source: Pick<OrchestrationV2ProviderSession, "id" | "createdAt">,
+  source: Pick<OrchestrationV2ProviderSession, "id">,
   thread: OrchestrationV2ProviderThread,
 ): boolean {
   return (
@@ -25,7 +25,6 @@ export function matchesProviderContinuationSession(
     thread.providerSessionId === source.id &&
     session.driver === thread.driver &&
     session.providerInstanceId === thread.providerInstanceId &&
-    DateTime.toEpochMillis(session.createdAt) === DateTime.toEpochMillis(source.createdAt) &&
     session.status !== "stopped" &&
     session.status !== "error"
   );

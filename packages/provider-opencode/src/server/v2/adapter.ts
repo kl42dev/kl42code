@@ -2326,6 +2326,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         providerThreadId: state.providerThread.id,
         nativeThreadId: state.sessionId,
         providerSession: session,
+        sessionGeneration: input.continuationGeneration,
         ...(state.lastModelSelection === undefined
           ? {}
           : { modelSelection: state.lastModelSelection }),
