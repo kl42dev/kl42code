@@ -2814,6 +2814,13 @@ describe("orchestration v2 provider switching", () => {
       false,
       "carried",
     ],
+    [
+      "a refused image carried over with native history injection",
+      unsupportedImage,
+      true,
+      false,
+      "carried",
+    ],
   ] as const)("recovers the thread after %s", ([, cause, inject, lost, image]) =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("refused-start-keeps-native");
