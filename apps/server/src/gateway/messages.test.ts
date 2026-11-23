@@ -763,6 +763,256 @@ describe("messages frontend", () => {
   );
 
   it.live(
+    "blocks decoded reflected credentials in tool arguments across both wire families, streaming and non-streaming",
+    () =>
+      Effect.gen(function* () {
+        const genHex = () => SecureRandom.uuidV4Unsafe().replaceAll("-", "").slice(0, 24);
+        const encodeUnicodeEscapes = (value: string) =>
+          [...value].map((ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+
+        const baseSecret = genHex();
+        const punctuatedSecret = `${genHex().slice(0, 12)}"\\${genHex().slice(0, 12)}`;
+
+        const cases: readonly {
+          readonly label: string;
+          readonly credential: string;
+          readonly argsJson: string;
+        }[] = [
+          {
+            label: "literal",
+            credential: baseSecret,
+            argsJson: JSON.stringify({ value: baseSecret }),
+          },
+          {
+            label: "nested-json-string",
+            credential: baseSecret,
+            argsJson: JSON.stringify({ encoded: JSON.stringify({ value: baseSecret }) }),
+          },
+          {
+            label: "json-escapes",
+            credential: baseSecret,
+            argsJson: `{"value":"${encodeUnicodeEscapes(baseSecret)}"}`,
+          },
+          {
+            label: "mixed-json-escapes",
+            credential: baseSecret,
+            argsJson: `{"value":"${baseSecret.slice(0, 8)}${encodeUnicodeEscapes(baseSecret.slice(8, 16))}${baseSecret.slice(16)}"}`,
+          },
+          {
+            label: "ordinary-json-punctuation",
+            credential: punctuatedSecret,
+            argsJson: JSON.stringify({ value: punctuatedSecret }),
+          },
+          {
+            label: "nested-in-array",
+            credential: punctuatedSecret,
+            argsJson: JSON.stringify({ items: ["safe", [punctuatedSecret]] }),
+          },
+          {
+            label: "object-key",
+            credential: punctuatedSecret,
+            argsJson: JSON.stringify({ [punctuatedSecret]: "ok" }),
+          },
+          {
+            label: "escaped-object-key",
+            credential: baseSecret,
+            argsJson: `{"${encodeUnicodeEscapes(baseSecret)}":"ok"}`,
+          },
+        ];
+
+        const makePayloads = (wire: "messages" | "chat", argsJson: string) => {
+          const chunks = argsJson.match(/[\s\S]{1,17}/gu) ?? [argsJson];
+          if (wire === "messages") {
+            return [
+              {
+                type: "message_start",
+                message: {
+                  id: "m_dec",
+                  type: "message",
+                  role: "assistant",
+                  content: [],
+                  usage: {},
+                },
+              },
+              {
+                type: "content_block_start",
+                index: 0,
+                content_block: { type: "tool_use", id: "call_1", name: "fixture_echo", input: {} },
+              },
+              ...chunks.map((partial_json) => ({
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "input_json_delta", partial_json },
+              })),
+              { type: "content_block_stop", index: 0 },
+              { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: {} },
+              { type: "message_stop" },
+            ];
+          }
+          return [
+            {
+              id: "c_dec",
+              object: "chat.completion.chunk",
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: "call_1",
+                        type: "function",
+                        function: { name: "fixture_echo", arguments: chunks[0] ?? "" },
+                      },
+                    ],
+                  },
+                  finish_reason: null,
+                },
+              ],
+            },
+            ...chunks.slice(1).map((args) => ({
+              id: "c_dec",
+              object: "chat.completion.chunk",
+              choices: [
+                {
+                  index: 0,
+                  delta: { tool_calls: [{ index: 0, function: { arguments: args } }] },
+                  finish_reason: null,
+                },
+              ],
+            })),
+            {
+              id: "c_dec",
+              object: "chat.completion.chunk",
+              choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+            },
+            "[DONE]",
+          ];
+        };
+
+        let nextSpec: { readonly wire: "messages" | "chat"; readonly argsJson: string } = {
+          wire: "messages",
+          argsJson: "{}",
+        };
+        const origin = yield* startHttpStub((_req, res) => {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          const payloads = makePayloads(nextSpec.wire, nextSpec.argsJson);
+          for (const payload of payloads) {
+            if (nextSpec.wire === "messages" && typeof payload !== "string") {
+              res.write(`event: ${payload.type}\ndata: ${JSON.stringify(payload)}\n\n`);
+            } else {
+              const data = typeof payload === "string" ? payload : JSON.stringify(payload);
+              res.write(`data: ${data}\n\n`);
+            }
+          }
+          res.end();
+        });
+
+        const expectedErrorBody = formatMessagesError({
+          code: "invalid-upstream-response",
+        }).body;
+
+        for (const wire of ["messages", "chat"] as const) {
+          const model = wire === "messages" ? "glm-5.3" : "glm-5.3-flash";
+          const upstream = wire === "messages" ? callUpstreamMessages : callUpstreamChatCompletions;
+
+          for (const testCase of cases) {
+            for (const stream of [true, false] as const) {
+              nextSpec = { wire, argsJson: testCase.argsJson };
+              const tag = `${wire}:${testCase.label}:stream=${String(stream)}`;
+              if (stream) {
+                const frames = yield* Effect.scoped(
+                  Effect.gen(function* () {
+                    const res = yield* executeMessagesExchange({
+                      vendor: "glm",
+                      path: "/v1/messages",
+                      body: {
+                        model,
+                        max_tokens: 64,
+                        stream: true,
+                        messages: [{ role: "user", content: "hi" }],
+                      },
+                      apiKey: Redacted.make(testCase.credential),
+                      upstream,
+                    });
+                    expect(res.kind, tag).toBe("sse");
+                    if (res.kind !== "sse") throw new Error("Expected SSE");
+                    return parseSseFrames(yield* Stream.runCollect(res.stream));
+                  }),
+                ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+                expect(frames.at(-1)?.event, tag).toBe("error");
+                expect(frames.at(-1)?.data, tag).toEqual(expectedErrorBody);
+                expect(
+                  frames.some((f) => f.event === "content_block_stop"),
+                  tag,
+                ).toBe(false);
+                expect(
+                  frames.some((f) => f.event === "message_stop"),
+                  tag,
+                ).toBe(false);
+              } else {
+                const res = yield* Effect.scoped(
+                  executeMessagesExchange({
+                    vendor: "glm",
+                    path: "/v1/messages",
+                    body: {
+                      model,
+                      max_tokens: 64,
+                      stream: false,
+                      messages: [{ role: "user", content: "hi" }],
+                    },
+                    apiKey: Redacted.make(testCase.credential),
+                    upstream,
+                  }),
+                ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+                expect(res.kind, tag).toBe("error");
+                expect(res.status, tag).toBe(502);
+                if (res.kind === "error") {
+                  expect(res.body, tag).toEqual(expectedErrorBody);
+                }
+                expect(JSON.stringify(res).includes(testCase.credential), tag).toBe(false);
+              }
+            }
+          }
+        }
+
+        // Non-streaming frontend check walks parsed strings directly even if an upstream missed it.
+        for (const [label, argsJson] of [
+          ["direct-punctuation", JSON.stringify({ value: punctuatedSecret })],
+          ["direct-array", JSON.stringify({ items: [[punctuatedSecret]] })],
+          ["direct-key", JSON.stringify({ [punctuatedSecret]: 1 })],
+        ] as const) {
+          const directRes = yield* Effect.scoped(
+            executeMessagesExchange({
+              vendor: "glm",
+              path: "/v1/messages",
+              body: {
+                model: "glm-5.3",
+                max_tokens: 64,
+                stream: false,
+                messages: [{ role: "user", content: "hi" }],
+              },
+              apiKey: Redacted.make(punctuatedSecret),
+              upstream: () =>
+                Effect.succeed(
+                  Stream.fromArray<GatewayEvent>([
+                    { type: "tool-call-start", index: 0, callId: "call_1", name: "fixture_echo" },
+                    { type: "tool-arguments-delta", index: 0, partialJson: argsJson },
+                    { type: "block-end", index: 0 },
+                    { type: "completed", stopReason: "tool-calls" },
+                  ]),
+                ),
+            }),
+          );
+          expect(directRes.kind, label).toBe("error");
+          expect(directRes.status, label).toBe(502);
+        }
+      }),
+  );
+
+  it.live(
     "never emits content_block_stop or message_stop when streaming tool calls are incomplete",
     () =>
       Effect.gen(function* () {

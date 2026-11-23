@@ -1,4 +1,5 @@
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import type * as Schema from "effect/Schema";
 import type * as Sse from "effect/encoding/Sse";
@@ -16,6 +17,7 @@ import {
   decodeJsonValue,
   isNonNegativeInteger,
   isPlainObject,
+  jsonValueContainsCredential,
   openUpstreamSseStream,
   type SseEventDecoder,
 } from "./upstreamHttp.ts";
@@ -307,15 +309,19 @@ type StopOutcome =
   | { readonly stopReason: "end-turn" | "tool-calls" | "max-output-tokens" }
   | { readonly stopReason: "stop-sequence"; readonly stopSequence: string };
 
-function isValidJsonObjectString(raw: string): boolean {
+function parseJsonObjectString(raw: string): Schema.JsonObject | undefined {
   try {
-    return isPlainObject(decodeJsonValue(raw));
+    const parsed = decodeJsonValue(raw);
+    return isPlainObject(parsed) ? (parsed as Schema.JsonObject) : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
-function createUpstreamMessagesDecoder(maxToolArgumentsBytes: number): SseEventDecoder {
+function createUpstreamMessagesDecoder(
+  maxToolArgumentsBytes: number,
+  secret: string,
+): SseEventDecoder {
   let started = false;
   let terminated = false;
   let nextBlockIndex = 0;
@@ -402,7 +408,8 @@ function createUpstreamMessagesDecoder(maxToolArgumentsBytes: number): SseEventD
               block.id.length === 0 ||
               typeof block.name !== "string" ||
               block.name.length === 0 ||
-              !isPlainObject(block.input)
+              !isPlainObject(block.input) ||
+              jsonValueContainsCredential(block.input, secret)
             ) {
               return fail({ code: "invalid-upstream-response" });
             }
@@ -476,8 +483,11 @@ function createUpstreamMessagesDecoder(maxToolArgumentsBytes: number): SseEventD
                   index,
                   partialJson: JSON.stringify(open.initialInput),
                 });
-              } else if (!isValidJsonObjectString(rawJson)) {
-                return fail({ code: "invalid-upstream-response" });
+              } else {
+                const parsedArgs = parseJsonObjectString(rawJson);
+                if (parsedArgs === undefined || jsonValueContainsCredential(parsedArgs, secret)) {
+                  return fail({ code: "invalid-upstream-response" });
+                }
               }
             } else {
               events.push({
@@ -583,7 +593,7 @@ export const callUpstreamMessages: GatewayUpstream = Effect.fn("GatewayUpstreamM
       apiKey,
       body: encodedBody.success,
       extraHeaders,
-      decoder: createUpstreamMessagesDecoder(limits.maxOutputBytes),
+      decoder: createUpstreamMessagesDecoder(limits.maxOutputBytes, Redacted.value(apiKey).trim()),
     });
   },
 );

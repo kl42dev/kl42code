@@ -18,11 +18,11 @@ import type {
 } from "./exchange.ts";
 import {
   DEFAULT_GATEWAY_UPSTREAM_LIMITS,
-  containsCredential,
   decodeJsonValue,
   encodeJsonValue,
   isNonNegativeInteger,
   isPlainObject,
+  jsonValueContainsCredential,
 } from "./upstreamHttp.ts";
 
 interface ParsedMessagesRequest {
@@ -1157,7 +1157,7 @@ export const executeMessagesExchange = Effect.fn("GatewayMessages.executeExchang
     }
 
     const trimmedSecret = Redacted.value(options.apiKey).trim();
-    if (containsCredential(encodeJsonValue(jsonResult.success), trimmedSecret)) {
+    if (jsonValueContainsCredential(jsonResult.success, trimmedSecret)) {
       return {
         kind: "error",
         ...formatMessagesError({ code: "invalid-upstream-response" }),

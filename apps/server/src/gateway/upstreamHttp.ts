@@ -244,8 +244,33 @@ function createSseEventByteLimiter(maxEventBytes: number): (chunk: Uint8Array) =
   };
 }
 
-export function containsCredential(value: string, secret: string): boolean {
+function containsCredential(value: string, secret: string): boolean {
   return secret.length > 0 && value.includes(secret);
+}
+
+export function jsonValueContainsCredential(value: unknown, secret: string): boolean {
+  if (secret.length === 0) return false;
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (typeof current === "string") {
+      if (current.includes(secret)) return true;
+      continue;
+    }
+    if (Array.isArray(current)) {
+      for (let i = 0; i < current.length; i += 1) {
+        stack.push(current[i]);
+      }
+      continue;
+    }
+    if (isPlainObject(current)) {
+      for (const [k, v] of Object.entries(current)) {
+        if (k.includes(secret)) return true;
+        stack.push(v);
+      }
+    }
+  }
+  return false;
 }
 
 function buildKmpPrefixTable(pattern: string): Int32Array {

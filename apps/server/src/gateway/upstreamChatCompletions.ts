@@ -1,4 +1,5 @@
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import type * as Schema from "effect/Schema";
 import type * as Sse from "effect/encoding/Sse";
@@ -16,6 +17,7 @@ import {
   decodeJsonValue,
   isNonNegativeInteger,
   isPlainObject,
+  jsonValueContainsCredential,
   openUpstreamSseStream,
   type SseEventDecoder,
 } from "./upstreamHttp.ts";
@@ -302,15 +304,19 @@ interface OpenChatToolCall {
   argumentsBytes: number;
 }
 
-function isValidJsonObjectString(raw: string): boolean {
+function parseJsonObjectString(raw: string): Schema.JsonObject | undefined {
   try {
-    return isPlainObject(decodeJsonValue(raw));
+    const parsed = decodeJsonValue(raw);
+    return isPlainObject(parsed) ? (parsed as Schema.JsonObject) : undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
-function createUpstreamChatCompletionsDecoder(maxToolArgumentsBytes: number): SseEventDecoder {
+function createUpstreamChatCompletionsDecoder(
+  maxToolArgumentsBytes: number,
+  secret: string,
+): SseEventDecoder {
   let terminated = false;
   let nextBlockIndex = 0;
   let openTextBlockIndex: number | undefined;
@@ -327,7 +333,8 @@ function createUpstreamChatCompletionsDecoder(maxToolArgumentsBytes: number): Ss
   const closeOpenBlocks = (out: GatewayEvent[]): boolean => {
     const toolCalls = [...openToolCalls.values()].sort((a, b) => a.blockIndex - b.blockIndex);
     for (const openCall of toolCalls) {
-      if (!isValidJsonObjectString(openCall.argumentsChunks.join(""))) {
+      const parsedArgs = parseJsonObjectString(openCall.argumentsChunks.join(""));
+      if (parsedArgs === undefined || jsonValueContainsCredential(parsedArgs, secret)) {
         return false;
       }
     }
@@ -560,6 +567,9 @@ export const callUpstreamChatCompletions: GatewayUpstream = Effect.fn(
     wire: "chat-completions",
     apiKey,
     body: encodedBody.success,
-    decoder: createUpstreamChatCompletionsDecoder(limits.maxOutputBytes),
+    decoder: createUpstreamChatCompletionsDecoder(
+      limits.maxOutputBytes,
+      Redacted.value(apiKey).trim(),
+    ),
   });
 });
