@@ -1941,8 +1941,9 @@ layer("ProviderEventIngestorV2", (it) => {
       const sessionEvent = Array.from(storedEvents, ({ event }) => event).find(
         (event) => event.type === "provider-session.updated",
       );
-      assert.include(sessionEvent?.payload, { lastError: "Provider session [image omitted]" });
-      assert.deepEqual(sessionEvent?.payload.extensionStatuses, [
+      assert.ok(sessionEvent?.type === "provider-session.updated");
+      assert.equal(sessionEvent.payload.lastError, "Provider session [image omitted]");
+      assert.deepEqual(sessionEvent.payload.extensionStatuses, [
         { key: "scope", text: "Provider status [image omitted]" },
       ]);
       const getItem = (itemId: TurnItemId) => projectionStore.getTurnItem({ threadId, itemId });

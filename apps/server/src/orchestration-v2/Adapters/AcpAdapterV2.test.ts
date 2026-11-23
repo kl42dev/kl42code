@@ -4847,7 +4847,7 @@ describe("AcpAdapterV2", () => {
       const toolDisplay = events.find(
         (event) =>
           event.type === "turn_item.updated" &&
-          event.turnItem.nativeItemRef?.nativeId.endsWith("tool-display-name") === true,
+          event.turnItem.nativeItemRef?.nativeId?.endsWith("tool-display-name") === true,
       );
       assert.ok(toolDisplay?.type === "turn_item.updated");
       assert.isTrue(Reflect.get(toolDisplay, "toolNameMirrorsTitle"));
