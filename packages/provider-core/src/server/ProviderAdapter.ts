@@ -885,6 +885,10 @@ export interface ProviderAdapterV2SessionRuntime {
       readonly providerThread: OrchestrationV2ProviderThread;
     },
   ) => Effect.Effect<boolean, ProviderAdapterV2Error>;
+  /** Prepare native images before text-only history injection. Pass the prepared input and its attachments through to startTurn. */
+  readonly prepareStartTurn?: (
+    input: ProviderAdapterV2TurnInput,
+  ) => Effect.Effect<ProviderAdapterV2TurnInput, ProviderAdapterV2Error>;
   readonly startTurn: (
     input: ProviderAdapterV2TurnInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;

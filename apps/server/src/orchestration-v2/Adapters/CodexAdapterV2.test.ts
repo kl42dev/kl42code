@@ -2443,7 +2443,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
   );
 
-  it.effect.each(["native", "start", "steer"] as const)(
+  it.effect.each(["native", "prepared", "start", "steer"] as const)(
     "delivers a file-kind image or rejects a mixed image prompt before the Codex request (%s)",
     (delivery) =>
       Effect.gen(function* () {
@@ -2485,7 +2485,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                     nativeThreadId,
                     nativeTurnId,
                     prompt: "Inspect.",
-                    ...(delivery === "native"
+                    ...(delivery === "native" || delivery === "prepared"
                       ? { sentInput: attachmentInput(attachmentsDir) }
                       : {}),
                   }),
@@ -2516,10 +2516,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         );
         const fileSystem = yield* FileSystem.FileSystem;
         const attachmentsDir = harness.serverConfig.attachmentsDir;
-        yield* fileSystem.writeFile(
-          resolveAttachmentPath({ attachmentsDir, attachment: image })!,
-          new Uint8Array([1, 2, 3]),
-        );
+        const imagePath = resolveAttachmentPath({ attachmentsDir, attachment: image })!;
+        yield* fileSystem.writeFile(imagePath, new Uint8Array([1, 2, 3]));
         const input = makeCodexTestTurnInput({
           threadId: harness.threadId,
           providerThread: harness.providerThread,
@@ -2527,6 +2525,23 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           attemptId: RunAttemptId.make(scenario),
           text: "Inspect.",
         });
+        if (delivery === "prepared") {
+          const prepared = yield* harness.runtime.prepareStartTurn!({
+            ...input,
+            message: {
+              ...input.message,
+              text: "Text before choosing a handoff.",
+              attachments: [image],
+            },
+          });
+          yield* fileSystem.remove(imagePath);
+          yield* harness.runtime.startTurn({
+            ...prepared,
+            message: { ...prepared.message, text: input.message.text },
+          });
+          assert.deepInclude(requests[0]?.params, { input: attachmentInput(attachmentsDir) });
+          return;
+        }
         const rejected = { ...input.message, attachments: [image, unsupported] };
         if (delivery === "start") {
           const result = yield* harness.runtime

@@ -2079,17 +2079,49 @@ export const layer: Layer.Layer<
       });
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
+          const handoffs = handoffsForPrompt(effectiveHandoffs, retryHandoff);
+          const missedAttachments =
+            compact || goalCommand
+              ? []
+              : retryHandoff.attachments.filter(
+                  (missed) =>
+                    !turnInput.message.attachments.some((current) => current.id === missed.id),
+                );
+          const inputWithAttachments =
+            missedAttachments.length === 0
+              ? turnInput
+              : {
+                  ...turnInput,
+                  message: {
+                    ...turnInput.message,
+                    attachments: [...missedAttachments, ...turnInput.message.attachments],
+                  },
+                };
+          const injectHistory = session.injectHistory;
+          const prepareStartTurn = session.prepareStartTurn;
+          const needsImagePreparation =
+            injectHistory !== undefined &&
+            handoffs.length > 0 &&
+            runningProviderThread.nativeThreadRef?.nativeId != null &&
+            inputWithAttachments.message.attachments.some(isImageAttachment);
+          let preparedInput = inputWithAttachments;
+          if (needsImagePreparation && prepareStartTurn !== undefined) {
+            preparedInput = yield* prepareStartTurn(inputWithAttachments);
+            if (!(yield* isCurrentAttemptInStatus("running"))) return;
+          }
           const delivery = yield* deliverContextHandoffs({
-            handoffs: handoffsForPrompt(effectiveHandoffs, retryHandoff),
+            handoffs,
             deferInline: compact || goalCommand,
             providerThread: runningProviderThread,
             budget,
             alreadyDeliveredItemIds: deliveredItemIds,
-            ...(session.injectHistory === undefined
+            // Adapters without image preparation can refuse the complete inline prompt.
+            ...(injectHistory === undefined ||
+            (needsImagePreparation && prepareStartTurn === undefined)
               ? {}
               : {
                   inject: (history: ProviderAdapter.ProviderAdapterV2HistoricalContext) =>
-                    session.injectHistory!({
+                    injectHistory({
                       providerThread: runningProviderThread,
                       ...history,
                     }),
@@ -2106,17 +2138,10 @@ export const layer: Layer.Layer<
           const context = [delivery.context, sideChatContext, restartNote]
             .filter((part) => part !== "")
             .join("\n\n");
-          const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
-          const startInput = noteContinuation ? promptedInput : turnInput;
+          const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = preparedInput;
+          const startInput = noteContinuation ? promptedInput : preparedInput;
           const { resume: _resume, ...contextInput } = startInput;
           const { message: resumeMessage, resume: _resumeIntent, ...resumeInput } = startInput;
-          const missedAttachments =
-            compact || goalCommand
-              ? []
-              : retryHandoff.attachments.filter(
-                  (missed) =>
-                    !turnInput.message.attachments.some((current) => current.id === missed.id),
-                );
           // Like pending history, pending images need a prompt; native resume carries none.
           const prompted = context !== "" || missedAttachments.length > 0;
           // A resume that must be prompted still needs a request, or the agent has nothing to do.
@@ -2128,13 +2153,7 @@ export const layer: Layer.Layer<
               ? session.resumeTurn({ ...resumeInput, messageId: resumeMessage.messageId })
               : start({
                   ...(prompted ? contextInput : startInput),
-                  message: {
-                    ...turnInput.message,
-                    text,
-                    ...(missedAttachments.length === 0
-                      ? {}
-                      : { attachments: [...missedAttachments, ...turnInput.message.attachments] }),
-                  },
+                  message: { ...preparedInput.message, text },
                   ...(text === userText
                     ? {}
                     : { inlineContextLength: text.length - userText.length }),

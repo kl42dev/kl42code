@@ -71,6 +71,7 @@ import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { mcpToolResultOutput } from "@t3tools/shared/toolOutput";
 import { oauthCallbackUrl } from "@t3tools/shared/oauthCallback";
 import type {
+  ChatAttachment,
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
   OrchestrationV2ExecutionNode,
@@ -181,6 +182,9 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import { buildWorkspaceInstructions } from "@t3tools/provider-core/server/runtimeInstructions";
 
 const CODEX_PROVIDER = ProviderDriverKind.make("codex");
+const preparedCodexImages = Symbol("preparedCodexImages");
+type CodexPromptImages = Effect.Success<ReturnType<typeof readProviderImageAttachments>>;
+
 const CODEX_CAPACITY_MAX_RETRIES = 5;
 // How long Stop waits for Codex to end the turn before the user is offered Force stop.
 const CODEX_STOP_CONFIRM_TIMEOUT_MS = 10_000;
@@ -3879,23 +3883,26 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             return planId;
           });
 
+        const resolveSavedPath = (attachment: ChatAttachment) =>
+          resolveAttachmentPath({ attachmentsDir: serverConfig.attachmentsDir, attachment });
+        const readCodexImages = (attachments: ReadonlyArray<ChatAttachment>) =>
+          readProviderImageAttachments({
+            driver: CODEX_PROVIDER,
+            attachments,
+            fileSystem,
+            resolveAttachmentPath: resolveSavedPath,
+          });
         const toCodexInput = Effect.fn("CodexAdapterV2.toCodexInput")(function* (
           turnInput: Pick<
             | ProviderAdapter.ProviderAdapterV2TurnInput
             | ProviderAdapter.ProviderAdapterV2SteerInput,
             "message"
           >,
+          preparedImages?: CodexPromptImages,
         ) {
           const inputItems: Array<CodexSchema.V2TurnStartParams__UserInput> = [];
           const attachments = turnInput.message.attachments;
-          const resolveSavedPath = (attachment: (typeof attachments)[number]) =>
-            resolveAttachmentPath({ attachmentsDir: serverConfig.attachmentsDir, attachment });
-          const images = yield* readProviderImageAttachments({
-            driver: CODEX_PROVIDER,
-            attachments,
-            fileSystem,
-            resolveAttachmentPath: resolveSavedPath,
-          });
+          const images = preparedImages ?? (yield* readCodexImages(attachments));
           const text = yield* providerMessageTextWithAttachmentPaths({
             text: codexSkillMentionText(turnInput.message.text),
             attachments,
@@ -8344,7 +8351,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             ),
           ),
           resumeTurn: (input) => runtime.startTurn(ProviderAdapter.resumeTurnInput(input)),
-          startTurn: (turnInput) => {
+          prepareStartTurn: Effect.fn("CodexAdapterV2.prepareStartTurn")(function* (turnInput) {
+            const images = yield* readCodexImages(turnInput.message.attachments);
+            return { ...turnInput, [preparedCodexImages]: images };
+          }),
+          startTurn: (
+            input: ProviderAdapter.ProviderAdapterV2TurnInput & {
+              readonly [preparedCodexImages]?: CodexPromptImages;
+            },
+          ) => {
+            const { [preparedCodexImages]: images, ...turnInput } = input;
             const continuation =
               turnInput.restartContinuationOfRunId !== undefined || turnInput.resume === true;
             const goalCommand = !continuation ? parseGoalCommand(turnInput.message) : null;
@@ -8357,9 +8373,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 goalsPausedForWake.has(nativeThreadId) &&
                 goalsByNativeThread.get(nativeThreadId)?.status === "paused"
               ) {
-                return yield* activateGoal(turnInput, nativeThreadId, toCodexInput(turnInput));
+                return yield* activateGoal(
+                  turnInput,
+                  nativeThreadId,
+                  toCodexInput(turnInput, images),
+                );
               }
-              const codexInput = !continuation ? yield* toCodexInput(turnInput) : [];
+              const codexInput = !continuation ? yield* toCodexInput(turnInput, images) : [];
               // Not in startNativeTurn: a capacity retry would replay its captured, possibly stale title.
               if (nativeThreadId != null) {
                 yield* applyThreadName(nativeThreadId, turnInput.appThread.title);
