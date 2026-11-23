@@ -126,13 +126,16 @@ describe("runMigrations", () => {
               [110, "IssueTrackerAdditionalScopes"],
               [111, "ProjectionProjectsTrackedFolders"],
               [112, "TaskFolders"],
+              [114, "AuthTeamHostLinks"],
             ],
           );
           assert.deepStrictEqual(
             yield* sql`
               SELECT name FROM sqlite_master WHERE type = 'index' AND name IN (
                 'auth_team_host_one_current', 'auth_team_host_replay_expiry',
-                'auth_sessions_team_enrollment', 'idx_task_folders_real_root',
+                'auth_team_host_links_approval_id', 'auth_team_host_links_one_active_team',
+                'auth_team_host_links_challenge_jti', 'auth_team_host_links_challenge_digest',
+                'auth_sessions_team_enrollment', 'auth_sessions_team_link', 'idx_task_folders_real_root',
                 'orchestration_v2_projection_turn_items_usage_limit_idx',
                 'orchestration_v2_projection_messages_deferred_command_idx',
                 'orchestration_v2_projection_messages_delegated_task_idx',
@@ -141,6 +144,11 @@ describe("runMigrations", () => {
             `,
             [
               "auth_sessions_team_enrollment",
+              "auth_sessions_team_link",
+              "auth_team_host_links_approval_id",
+              "auth_team_host_links_challenge_digest",
+              "auth_team_host_links_challenge_jti",
+              "auth_team_host_links_one_active_team",
               "auth_team_host_one_current",
               "auth_team_host_replay_expiry",
               "idx_task_folders_real_root",

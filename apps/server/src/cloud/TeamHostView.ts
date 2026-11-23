@@ -13,7 +13,10 @@ import {
   type ServerSettings,
   type Project,
 } from "@t3tools/contracts";
-import { TEAM_HOST_ACCESS_VERSION } from "@t3tools/contracts/teamHostAccess";
+import {
+  TEAM_HOST_ACCESS_VERSION,
+  TEAM_HOST_LINK_APPROVAL_VERSION,
+} from "@t3tools/contracts/teamHostAccess";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
@@ -47,6 +50,7 @@ function teamHostDescriptor(
     ...environment,
     capabilities: {
       teamHostAccess: TEAM_HOST_ACCESS_VERSION,
+      teamHostLinkApproval: TEAM_HOST_LINK_APPROVAL_VERSION,
       connectionProbe: true,
       repositoryIdentity: environment.capabilities.repositoryIdentity,
       shellThreadFamilies: true,
