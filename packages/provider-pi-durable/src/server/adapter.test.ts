@@ -1,12 +1,18 @@
 import { expect, it } from "@effect/vitest";
-import { ProviderTurnId } from "@t3tools/contracts";
+import { MessageId, ProviderTurnId } from "@t3tools/contracts";
 import type {
+  PiDurableBinding,
+  PiDurableFeedBody,
   PiDurableFeedFrame,
+  PiDurableHistoryEntry,
   PiDurableSessionCommand,
   PiDurableSessionResult,
 } from "@t3tools/contracts/piDurableHost";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 
+import { HostError } from "../protocol/management.ts";
 import { NATIVE_SESSION_OFFER } from "../protocol/session.ts";
 import { openFixtureSession } from "../testkit/adapterFixture.ts";
 import { nativeFixtureInstanceId } from "../testkit/nativeFixture.ts";
@@ -15,9 +21,20 @@ import { nativeBindingId } from "./nativeIds.ts";
 
 const epoch = "00000000-0000-4000-8000-000000000001";
 
-function fixture() {
+type Receipt = Extract<PiDurableSessionResult, { method: "submit" }>["receipt"];
+const view = { tools: [], compactions: [], inbox: [], truncated: false } as const;
+const graph = { tasks: [], truncated: false } as const;
+
+function fixture(
+  override?: (command: PiDurableSessionCommand) => PiDurableSessionResult | undefined,
+) {
   const commands: PiDurableSessionCommand[] = [];
   const listeners = new Set<(frame: PiDurableFeedFrame) => void>();
+  const subscriptions = new Map<string, PiDurableBinding>();
+  const receipts = new Map<string, Receipt>();
+  const rows: PiDurableHistoryEntry[] = [];
+  let sequence = 0;
+  let nextReceiptId = 0;
   const idle = { scheduling: "running", tasks: [], submissions: [], truncated: false } as const;
 
   function execute(command: PiDurableSessionCommand): PiDurableSessionResult {
@@ -32,6 +49,38 @@ function fixture() {
       }
       case "inspect":
         return { method: "inspect", inspection: idle };
+      case "subscribe":
+        subscriptions.set(command.body.subscriptionId, command.body.binding);
+        return {
+          method: "subscribe",
+          status: "snapshot",
+          cursor: { epoch, sequence: ++sequence },
+          committedEntry: rows.at(-1)?.id ?? 0,
+          view,
+          graph,
+          receipts: [...receipts.values()],
+        };
+      case "unsubscribe":
+        subscriptions.delete(command.body.subscriptionId);
+        return { method: "unsubscribe" };
+      case "submit": {
+        const { input } = command.body;
+        const receipt: Receipt = {
+          id: ++nextReceiptId,
+          mode: input.mode,
+          identity: input.identity,
+          deliveryId: input.identity.deliveryId,
+          afterEntry: rows.at(-1)?.id ?? 0,
+          status: "placed",
+        };
+        receipts.set(receipt.deliveryId, receipt);
+        return { method: "submit", receipt };
+      }
+      case "lookup-admission":
+        return {
+          method: "lookup-admission",
+          receipt: receipts.get(command.body.deliveryId) ?? null,
+        };
       case "release":
         return { method: "release" };
       default:
@@ -54,10 +103,58 @@ function fixture() {
     },
     async request(command) {
       commands.push(command);
-      return execute(command) as never;
+      return (override?.(command) ?? execute(command)) as never;
     },
   };
-  return { connect: () => Effect.succeed(peer), commands };
+  function publish(body: PiDurableFeedBody, conversationId = 1) {
+    const cursor = { epoch, sequence: ++sequence };
+    for (const [subscriptionId, binding] of subscriptions) {
+      if (binding.conversationId !== conversationId) continue;
+      for (const listener of listeners) {
+        listener({
+          kind: "feed",
+          subscriptionId,
+          binding,
+          cursor,
+          committedEntry: rows.at(-1)?.id ?? 0,
+          body,
+        });
+      }
+    }
+  }
+
+  function complete(deliveryId: string, steerId?: string) {
+    const receipt = receipts.get(deliveryId);
+    if (receipt === undefined) throw new Error("Missing root receipt");
+    const user = (receipt: Receipt): PiDurableHistoryEntry => ({
+      id: (rows.at(-1)?.id ?? 0) + 1,
+      kind: "user",
+      identity: receipt.identity,
+      conversationId: 1,
+      blocks: [],
+    });
+    const start = rows.length;
+    rows.push(user(receipt));
+    const steer = steerId === undefined ? undefined : receipts.get(steerId);
+    if (steer !== undefined) rows.push(user(steer));
+    const answer = rows.at(-1)!.id + 1;
+    rows.push({
+      id: answer,
+      conversationId: 1,
+      kind: "assistant",
+      blocks: [{ type: "text", text: "Fixture answer." }],
+    });
+    const done = [receipt, ...(steer === undefined ? [] : [steer])].map((receipt) => ({
+      ...receipt,
+      answer,
+      status: "done" as const,
+    }));
+    for (const receipt of done) receipts.set(receipt.deliveryId, receipt);
+    publish({ type: "entries", entries: rows.slice(start) });
+    publish({ type: "commit", receipts: done, tasks: [], children: [] });
+  }
+
+  return { connect: () => Effect.succeed(peer), commands, complete };
 }
 
 it.effect("rejects a start without a delivery ID and ignores controls for stale turns", () =>
@@ -86,4 +183,57 @@ it.effect("rejects a start without a delivery ID and ignores controls for stale 
     ).toBe(false);
     expect(commands.map(({ method }) => method)).toEqual(["create", "inspect"]);
   }),
+);
+
+it.effect.each(["first submit", "first lookup", "retried steer"] as const)(
+  "declines an absent steer definitely refused on %s and settles the root once",
+  (path) =>
+    Effect.gen(function* () {
+      let submissions = 0;
+      let lookupFailures = path === "retried steer" ? 1 : 0;
+      const { connect, complete } = fixture((command) => {
+        if (command.method === "lookup-admission" && command.body.deliveryId === "steer") {
+          if (lookupFailures-- > 0) throw new HostError({ code: "unreachable" });
+        }
+        if (command.method === "submit" && command.body.input.mode === "steer") {
+          if (++submissions === 1 && path !== "first submit")
+            throw new HostError({ code: "timeout" });
+          throw new HostError({ code: "session-busy" });
+        }
+      });
+      const { runtime, input, turn } = yield* openFixtureSession(connect);
+      const providerThread = yield* runtime.ensureThread(input);
+      const root = turn(providerThread);
+      yield* runtime.startTurn(root);
+      const accepted = Option.getOrThrow(
+        yield* runtime.events.pipe(
+          Stream.filter((entry) => entry.type === "provider_turn.updated"),
+          Stream.runHead,
+        ),
+      );
+      const steer = {
+        ...root,
+        providerTurnId: accepted.providerTurn.id,
+        deliveryRequestId: "steer",
+        message: { ...root.message, text: "Steer", messageId: MessageId.make("steer-message") },
+      };
+      if (path === "retried steer") {
+        expect(yield* Effect.flip(runtime.steerTurn(steer))).toMatchObject({
+          _tag: "ProviderAdapterDeliveryUnknownError",
+        });
+        complete(root.deliveryRequestId!);
+      }
+      expect(yield* Effect.flip(runtime.steerTurn(steer))).toMatchObject({
+        _tag: "ProviderAdapterSteerDeclinedError",
+      });
+      if (path !== "retried steer") complete(root.deliveryRequestId!);
+      const events = yield* runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+      );
+      expect(events.filter((event) => event.type === "turn.terminal")).toMatchObject([
+        { status: "completed", runOrdinal: 1 },
+      ]);
+      expect(yield* runtime.hasPendingBackgroundWork).toBe(false);
+    }),
 );

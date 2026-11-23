@@ -815,22 +815,22 @@ export const makePiDurableSessionRuntime = Object.assign(
         hostRequest(() => feed.peer.request({ method: "submit", body: { binding, ...body } }));
       const lookup = Effect.gen(function* () {
         if (feed.peer.isClosed()) feed = yield* reconnect(feed);
-        const { receipt } = yield* lookupAdmission(feed, input.identity.deliveryId);
+        return yield* lookupAdmission(feed, input.identity.deliveryId);
+      }).pipe(Effect.mapError(() => new HostError({ code: "unreachable" })));
+      const lookupThenSubmit = Effect.gen(function* () {
+        const { receipt } = yield* lookup;
         return receipt ?? (yield* submit()).receipt;
       });
       let receipt: SubmitReply["receipt"];
       if (knownReceipt !== undefined) {
         receipt = knownReceipt;
       } else if (lookupFirst) {
-        receipt = yield* lookup;
+        receipt = yield* lookupThenSubmit;
       } else {
         const sent = yield* Effect.result(submit());
         if (sent._tag === "Success") receipt = sent.success.receipt;
         else if (definiteRefusal(sent.failure)) return yield* sent.failure;
-        else
-          receipt = yield* lookup.pipe(
-            Effect.mapError(() => new HostError({ code: "unreachable" })),
-          );
+        else receipt = yield* lookupThenSubmit;
       }
       if (!matches(receipt.identity, input.identity) || receipt.mode !== input.mode) {
         return yield* new HostError({ code: "invalid-frame" });
@@ -948,7 +948,25 @@ export const makePiDurableSessionRuntime = Object.assign(
                 )
                 .pipe(Effect.mapError(decline));
         if (dispatched._tag === "Failure") {
-          if (definiteRefusal(dispatched.failure) && !retrying) return yield* decline();
+          if (definiteRefusal(dispatched.failure)) {
+            delete turn.unresolvedSteerId;
+            turn.uncertain = !turn.projector.accepted;
+            const latest = feeds.get(resource.binding.conversationId);
+            if (latest !== undefined) {
+              const now = yield* DateTime.now;
+              yield* hostRequest(async () => {
+                await resetFeed(turn, latest, now);
+                await settleIfIdle(turn, latest, now);
+              }).pipe(
+                Effect.catch(() =>
+                  Effect.sync(() => {
+                    turn.uncertain = true;
+                  }),
+                ),
+              );
+            }
+            return yield* decline();
+          }
           turn.unresolvedSteerId = deliveryId;
           turn.uncertain = true;
           return yield* unknown(input.providerThread);
