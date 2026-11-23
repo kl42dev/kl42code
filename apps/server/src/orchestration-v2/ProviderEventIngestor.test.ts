@@ -1678,6 +1678,9 @@ layer("ProviderEventIngestorV2", (it) => {
       const screenshotBase64 = Buffer.alloc(20_000, 9).toString("base64");
       const commandBase64 = "Y29tbWFuZA==";
       const requestBase64 = "cmVxdWVzdA==";
+      const noticeTitleBase64 = "UElfVElUTEU=";
+      const approvalOptionBase64 = "T1BU";
+      const userInputAnswerBase64 = "QU5TV0VS==";
       const itemBase = (id: string, ordinal: number, title: string) =>
         ({
           id: TurnItemId.make(id),
@@ -1725,6 +1728,76 @@ layer("ProviderEventIngestorV2", (it) => {
         output: `capture failed: data:image/png;base64,${commandBase64}\n`,
         exitCode: 1,
       } satisfies OrchestrationV2TurnItem;
+      const notice = {
+        ...itemBase("turn-item:notice", 5, `Notice: data:image/png;base64,${noticeTitleBase64}`),
+        type: "system_notice",
+        message: `Notice: data:image/png;base64,${noticeTitleBase64}`,
+      } satisfies OrchestrationV2TurnItem;
+      const approval = {
+        ...itemBase(
+          "turn-item:approval",
+          6,
+          `Approve data:image/png;base64,${approvalOptionBase64}`,
+        ),
+        type: "approval_request",
+        requestId: RuntimeRequestId.make("request:approval-title"),
+        requestKind: "command",
+        options: [
+          {
+            decision: "accept",
+            label: `Allow data:image/png;base64,${approvalOptionBase64}`,
+          },
+        ],
+      } satisfies OrchestrationV2TurnItem;
+      const snapShotIcon = "data:image/png;base64,aWNvbg==";
+      const userInput = {
+        ...itemBase(
+          "turn-item:user-input",
+          7,
+          `Ask data:image/png;base64,${userInputAnswerBase64}`,
+        ),
+        type: "user_input_request",
+        requestId: RuntimeRequestId.make("request:tool-image"),
+        questions: [
+          {
+            id: "q1",
+            header: `Header data:image/png;base64,${userInputAnswerBase64}`,
+            question: `Pick one: data:image/png;base64,${userInputAnswerBase64}`,
+            options: [
+              {
+                label: "A",
+                description: `Desc data:image/png;base64,${userInputAnswerBase64}`,
+                preview: `data:image/png;base64,${userInputAnswerBase64}`,
+              },
+            ],
+          },
+        ],
+        questionAnswer: {
+          requestId: RuntimeRequestId.make("request:tool-image"),
+          answers: {
+            q1: { type: "image", mimeType: "image/png", data: userInputAnswerBase64 },
+          },
+          attachmentsByQuestionId: {
+            q1: [
+              {
+                id: ChatAttachmentId.make("snap-shot-answer"),
+                type: "image",
+                name: "SnapShot.png",
+                mimeType: "image/png",
+                sizeBytes: 25,
+                source: {
+                  kind: "snap-shot",
+                  capturedAt: DateTime.formatIso(now),
+                  appName: "Sample App",
+                  windowTitle: "Sample Window",
+                  accessibleText: "Save",
+                  appIconDataUrl: snapShotIcon,
+                },
+              },
+            ],
+          },
+        },
+      } satisfies OrchestrationV2TurnItem;
       const request: OrchestrationV2RuntimeRequest = {
         id: RuntimeRequestId.make("request:tool-image"),
         nodeId: NodeId.make("node:tool-image"),
@@ -1767,7 +1840,7 @@ layer("ProviderEventIngestorV2", (it) => {
           threadId,
           event,
         });
-      for (const turnItem of [read, screenshot, command]) {
+      for (const turnItem of [read, screenshot, command, notice, approval, userInput]) {
         yield* ingest({ type: "turn_item.updated", driver: CODEX_DRIVER, turnItem });
       }
       yield* ingest({
@@ -1794,8 +1867,24 @@ layer("ProviderEventIngestorV2", (it) => {
         legacy.output,
       );
       assert.deepEqual(
-        [readBase64, commandBase64, requestBase64].map((body) => storedJson.includes(body)),
-        [false, false, false],
+        [
+          readBase64,
+          commandBase64,
+          requestBase64,
+          noticeTitleBase64,
+          approvalOptionBase64,
+          userInputAnswerBase64,
+        ].map((body) => storedJson.includes(body)),
+        [false, false, false, false, false, false],
+      );
+      const projectedUserInput = yield* getItem(userInput.id);
+      assert.equal(
+        projectedUserInput?.type === "user_input_request"
+          ? projectedUserInput.questionAnswer?.attachmentsByQuestionId.q1?.[0]?.type === "image"
+            ? projectedUserInput.questionAnswer.attachmentsByQuestionId.q1[0].source?.appIconDataUrl
+            : undefined
+          : undefined,
+        snapShotIcon,
       );
       assert.deepEqual(projectedRead?.type === "dynamic_tool" ? projectedRead.output : null, {
         type: "image",

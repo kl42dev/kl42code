@@ -1,5 +1,12 @@
 import {
+  ChatAttachmentId,
+  ContextHandoffId,
+  MessageId,
   NodeId,
+  PlanId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderThreadId,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
@@ -222,19 +229,297 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     });
   });
 
-  it("strips image bytes echoed in a command approval prompt", () => {
-    const item = {
+  it("strips image bytes echoed in provider-filled turn item fields across variants", () => {
+    const snapShotAttachment = {
+      id: ChatAttachmentId.make("snap-shot-user-input"),
+      type: "image",
+      name: "SnapShot.png",
+      mimeType: "image/png",
+      sizeBytes: 25,
+      source: {
+        kind: "snap-shot",
+        capturedAt: DateTime.formatIso(now),
+        appName: "Sample App",
+        windowTitle: "Sample Window",
+        accessibleText: "Save",
+        appIconDataUrl: "data:image/png;base64,S0VQVElDT04=",
+      },
+    } as const;
+    const approval = {
       ...itemBase,
       type: "approval_request",
       requestId: RuntimeRequestId.make("request:command-approval"),
       requestKind: "command",
+      title: "Approve data:image/png;base64,QVBQUk9WQUw=",
       prompt: 'Run capture with "data:image/png;base64,AA=="?',
+      reason: "Why data:image/png;base64,UkVBU09O",
+      appName: "Tool data:image/png;base64,QVBQTkFNRQ==",
+      options: [
+        {
+          decision: "accept",
+          label: "Allow data:image/png;base64,T1BU",
+          warning: "Warn data:image/png;base64,V0FSTg==",
+        },
+      ],
+    } satisfies OrchestrationV2TurnItem;
+    const notice = {
+      ...itemBase,
+      type: "system_notice",
+      title: "Notice: data:image/png;base64,UElfVElUTEU=",
+      message: "Notice: data:image/png;base64,UElfVElUTEU=",
+      mcpSignIn: { server: "srv data:image/png;base64,TVNQ" },
+    } satisfies OrchestrationV2TurnItem;
+    const errorItem = {
+      ...itemBase,
+      type: "error",
+      title: "Error: data:image/png;base64,RVJSVElUTEU=",
+      failure: {
+        class: "provider_error",
+        message: "Failed data:image/png;base64,RVJSTVNH",
+        code: "err data:image/png;base64,RVJSQ09ERQ==",
+        retryable: false,
+      },
+    } satisfies OrchestrationV2TurnItem;
+    const compaction = {
+      ...itemBase,
+      type: "compaction",
+      driver: ProviderDriverKind.make("pi"),
+      title: "Compact data:image/png;base64,Q09NUEFDVFRJVExF",
+      summary: "Compaction failed: data:image/png;base64,Q09NUEFDVFNVTQ==",
+    } satisfies OrchestrationV2TurnItem;
+    const notification = {
+      ...itemBase,
+      type: "notification",
+      title: "Bg data:image/png;base64,Tk9USUZUSVRMRQ==",
+      source: { kind: "command" },
+      outcome: "failed",
+      summary: "Command data:image/png;base64,Tk9USUZTVU0= failed",
+      detail: "Detail data:image/png;base64,Tk9USUZERVQ=",
+    } satisfies OrchestrationV2TurnItem;
+    const userInput = {
+      ...itemBase,
+      type: "user_input_request",
+      requestId: RuntimeRequestId.make("request:user-input"),
+      title: "Ask data:image/png;base64,VUlfVElUTEU=",
+      questions: [
+        {
+          id: "q1",
+          header: "Header data:image/png;base64,SEVBREVS",
+          question: "Pick one: data:image/png;base64,UVVFU1RJT04=",
+          initialAnswer: "Init data:image/png;base64,SU5JVA==",
+          options: [
+            {
+              label: "Opt data:image/png;base64,TEFCRUw=",
+              description: "Desc data:image/png;base64,REVTQw==",
+              value: "val data:image/png;base64,VkFM",
+              preview: "data:image/png;base64,UFJFVklFVw==",
+            },
+          ],
+          formField: {
+            kind: "choice",
+            prompt: "Choose data:image/png;base64,Q0hPSUNF",
+            initialOptionValues: ["val data:image/png;base64,VkFM"],
+            skipOptionValue: "skip data:image/png;base64,U0tJUA==",
+            unlabelledOptionValues: ["unlabelled data:image/png;base64,VU5M"],
+            disabledOptionValues: ["disabled data:image/png;base64,RElT"],
+          },
+        },
+        {
+          id: "q2",
+          header: "Text header",
+          question: "Enter value",
+          options: [],
+          formField: {
+            kind: "text",
+            prompt: "Type data:image/png;base64,VEVYVFBS",
+          },
+        },
+      ],
+      questionAnswer: {
+        requestId: RuntimeRequestId.make("request:user-input"),
+        questionTextById: {
+          q1: "Pick one: data:image/png;base64,UVVFU1RJT04=",
+        },
+        answers: {
+          q1: { type: "image", mimeType: "image/png", data: "QU5TV0VS==" },
+          q2: "Echo data:image/png;base64,RUNITw==",
+        },
+        attachmentsByQuestionId: {
+          q1: [snapShotAttachment],
+        },
+      },
     } satisfies OrchestrationV2TurnItem;
 
-    expect(stripUnservedProviderTurnItemImageBytes(item)).toEqual({
-      ...item,
+    expect(stripUnservedProviderTurnItemImageBytes(approval)).toEqual({
+      ...approval,
+      title: "Approve [image omitted]",
       prompt: 'Run capture with "[image omitted]"?',
+      reason: "Why [image omitted]",
+      appName: "Tool [image omitted]",
+      options: [
+        {
+          decision: "accept",
+          label: "Allow [image omitted]",
+          warning: "Warn [image omitted]",
+        },
+      ],
     });
+    expect(stripUnservedProviderTurnItemImageBytes(notice)).toEqual({
+      ...notice,
+      title: "Notice: [image omitted]",
+      message: "Notice: [image omitted]",
+      mcpSignIn: { server: "srv [image omitted]" },
+    });
+    expect(stripUnservedProviderTurnItemImageBytes(errorItem)).toEqual({
+      ...errorItem,
+      title: "Error: [image omitted]",
+      failure: {
+        ...errorItem.failure,
+        message: "Failed [image omitted]",
+        code: "err [image omitted]",
+      },
+    });
+    expect(stripUnservedProviderTurnItemImageBytes(compaction)).toEqual({
+      ...compaction,
+      title: "Compact [image omitted]",
+      summary: "Compaction failed: [image omitted]",
+    });
+    expect(stripUnservedProviderTurnItemImageBytes(notification)).toEqual({
+      ...notification,
+      title: "Bg [image omitted]",
+      summary: "Command [image omitted] failed",
+      detail: "Detail [image omitted]",
+    });
+    expect(stripUnservedProviderTurnItemImageBytes(userInput)).toEqual({
+      ...userInput,
+      title: "Ask [image omitted]",
+      questions: [
+        {
+          ...userInput.questions[0],
+          header: "Header [image omitted]",
+          question: "Pick one: [image omitted]",
+          initialAnswer: "Init [image omitted]",
+          options: [
+            {
+              label: "Opt [image omitted]",
+              description: "Desc [image omitted]",
+              value: "val [image omitted]",
+              preview: "[image omitted]",
+            },
+          ],
+          formField: {
+            kind: "choice",
+            prompt: "Choose [image omitted]",
+            initialOptionValues: ["val [image omitted]"],
+            skipOptionValue: "skip [image omitted]",
+            unlabelledOptionValues: ["unlabelled [image omitted]"],
+            disabledOptionValues: ["disabled [image omitted]"],
+          },
+        },
+        {
+          ...userInput.questions[1],
+          formField: {
+            kind: "text",
+            prompt: "Type [image omitted]",
+          },
+        },
+      ],
+      questionAnswer: {
+        requestId: userInput.questionAnswer.requestId,
+        questionTextById: {
+          q1: "Pick one: [image omitted]",
+        },
+        answers: {
+          q1: { type: "image", mimeType: "image/png", sizeBytes: 6 },
+          q2: "Echo [image omitted]",
+        },
+        attachmentsByQuestionId: {
+          q1: [snapShotAttachment],
+        },
+      },
+    });
+  });
+
+  it("leaves prose, code, diff, search, interrupt, handoff, and subagent turn items untouched", () => {
+    const literal = "Example: data:image/png;base64,S0VFUF9NRQ==";
+    const providerInstanceId = ProviderInstanceId.make("codex-default");
+    const providerThreadId = ProviderThreadId.make("provider-thread:1");
+    const untouched: ReadonlyArray<OrchestrationV2TurnItem> = [
+      {
+        ...itemBase,
+        type: "user_message",
+        createdBy: "user",
+        creationSource: "web",
+        messageId: MessageId.make("msg:user"),
+        inputIntent: "turn_start",
+        text: literal,
+        attachments: [],
+      },
+      {
+        ...itemBase,
+        type: "assistant_message",
+        messageId: MessageId.make("msg:assistant"),
+        text: literal,
+        streaming: false,
+      },
+      { ...itemBase, type: "reasoning", text: literal, streaming: false },
+      {
+        ...itemBase,
+        type: "proposed_plan",
+        planId: PlanId.make("plan:1"),
+        markdown: literal,
+        streaming: false,
+      },
+      {
+        ...itemBase,
+        type: "todo_list",
+        planId: PlanId.make("plan:2"),
+        steps: [{ id: "1", text: literal, status: "pending" }],
+        explanation: literal,
+      },
+      { ...itemBase, type: "file_change", fileName: "icon.ts", diffStr: literal },
+      {
+        ...itemBase,
+        type: "file_search",
+        pattern: literal,
+        results: [{ fileName: "icon.ts", preview: literal }],
+      },
+      {
+        ...itemBase,
+        type: "web_search",
+        patterns: [literal],
+        results: [{ title: literal, snippet: literal }],
+      },
+      { ...itemBase, type: "run_interrupt_request", message: literal },
+      { ...itemBase, type: "run_interrupt_result", message: literal },
+      {
+        ...itemBase,
+        type: "handoff",
+        contextHandoffId: ContextHandoffId.make("handoff:1"),
+        fromProviderThreadIds: [providerThreadId],
+        toProviderThreadId: providerThreadId,
+        fromProviderInstanceIds: [providerInstanceId],
+        toProviderInstanceId: providerInstanceId,
+        strategy: "full_thread_summary",
+        summary: literal,
+      },
+      {
+        ...itemBase,
+        type: "subagent",
+        subagentId: NodeId.make("node:subagent"),
+        origin: "provider_native",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId,
+        childThreadId: null,
+        prompt: literal,
+        progress: literal,
+        result: literal,
+      },
+    ];
+
+    for (const item of untouched) {
+      expect(stripUnservedProviderTurnItemImageBytes(item)).toBe(item);
+    }
   });
 
   it("removes a body copied into other fields of a preview block or nested output", () => {
