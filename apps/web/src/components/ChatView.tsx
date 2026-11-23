@@ -3144,7 +3144,6 @@ export default function ChatView(props: ChatViewProps) {
     acknowledgeActiveThreadWoke,
     onSideChat: sideChat.available ? sendSideChatStable : undefined,
     sideChatDisabledReason,
-    openNewAfterSend: handleNewThreadInActiveProjectStable,
     persistThreadSettingsForNextTurn,
     linkCheckoutPullRequest,
     releaseSentInteractionMode: releaseComposerInteractionMode,

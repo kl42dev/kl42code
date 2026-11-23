@@ -281,7 +281,6 @@ interface ComposerSendInput {
   readonly onSideChat?: ((message: SideChatMessage | undefined) => Promise<boolean>) | undefined;
   /** Refuses `/side` with this reason and keeps the draft. */
   readonly sideChatDisabledReason: string | null;
-  readonly openNewAfterSend: () => void;
   readonly persistThreadSettingsForNextTurn: (input: {
     threadId: ThreadId;
     createdAt: string;
@@ -372,7 +371,6 @@ export function useComposerSend(input: ComposerSendInput) {
     acknowledgeActiveThreadWoke,
     onSideChat,
     sideChatDisabledReason,
-    openNewAfterSend,
     persistThreadSettingsForNextTurn,
     linkCheckoutPullRequest,
     releaseSentInteractionMode,
@@ -1282,8 +1280,9 @@ export function useComposerSend(input: ComposerSendInput) {
         return;
       }
     }
+    const followUpDraftMode = getSidebarMode();
     const opensBackgroundDraft =
-      submissionIntent === "background" && isLocalDraftThread && getSidebarMode() !== "chat";
+      submissionIntent === "background" && isLocalDraftThread && followUpDraftMode === "code";
     if (sendQueuesBehindSetup) {
       setSetupQueueSendThreadKey(activeThreadKey);
     } else {
@@ -1589,7 +1588,10 @@ export function useComposerSend(input: ComposerSendInput) {
           submissionIntent === "background" &&
           currentRouteThreadKeyRef.current === routeThreadKey
         ) {
-          openNewAfterSend();
+          void startThread({
+            mode: followUpDraftMode,
+            code: { projectRef: scopeProjectRef(activeProject.environmentId, activeProject.id) },
+          });
         }
         void recordPromptSent(environmentId);
       }
