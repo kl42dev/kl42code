@@ -1940,6 +1940,7 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
         slashCommands: provider.slashCommands,
         slashCommandsPending: true,
         skills: provider.skills,
+        skillsPending: true,
       },
     ]);
     yield* server.write(0, { _tag: "Interrupt", requestId: configRequest, interruptors: [] });

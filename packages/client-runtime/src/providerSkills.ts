@@ -8,10 +8,12 @@ import {
   type ActivePromptListSkillsResult,
   type ActivePromptReadSkillResult,
   ActivePromptSkillError,
+  activePromptCatalogCopyScope,
   activePromptSkillKey,
   activePromptSkillsByName,
   type EnvironmentId,
   isActivePromptProjectScope,
+  isProviderSkillListPending,
   mergeActivePromptCatalog,
   isProviderWorkspaceSnapshotCurrent,
   isProviderWorkspaceSnapshotPending,
@@ -661,19 +663,20 @@ function activePromptWorkspaceSkills(
   provider: ServerProvider,
   snapshot: ReturnType<typeof resolveProviderWorkspaceSnapshot>,
 ) {
-  if (snapshot !== undefined && !isProviderWorkspaceSnapshotPending(snapshot)) {
-    return snapshot.skills;
-  }
-  // A pending snapshot can contain the provider's status list in place of the folder's skills.
+  if (snapshot?.skillsObservedInWorkspace) return snapshot.skills;
+  // Older servers can send the status list as a workspace snapshot.
   return (snapshot?.skills ?? provider.skills).filter(
-    (skill) => !isActivePromptProjectScope(skill.scope),
+    (skill) =>
+      !isActivePromptProjectScope(skill.scope) ||
+      (snapshot !== undefined &&
+        activePromptCatalogCopyScope({ path: skill.path }, snapshot.cwd) === "project"),
   );
 }
 
 /**
  * The catalog built from the lists this client holds: what is known before the server's answer,
- * and the whole answer for a server without `activePrompts.listSkills`. A list without a complete
- * snapshot for the folder counts as still being read.
+ * and the whole answer for a server without `activePrompts.listSkills`. Missing or unread skill
+ * lists count as pending.
  */
 export function localActivePromptCatalog(
   providers: ReadonlyArray<ServerProvider>,
@@ -685,7 +688,7 @@ export function localActivePromptCatalog(
       .map((provider) => {
         const snapshot = cwd === null ? undefined : resolveProviderWorkspaceSnapshot(provider, cwd);
         const read =
-          cwd === null || (snapshot !== undefined && !isProviderWorkspaceSnapshotPending(snapshot));
+          cwd === null || (snapshot !== undefined && !isProviderSkillListPending(snapshot));
         return {
           instanceId: provider.instanceId,
           status: read ? ("ready" as const) : ("pending" as const),

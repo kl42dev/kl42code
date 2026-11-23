@@ -1158,6 +1158,7 @@ it.layer(
           checkedAt: scopedSnapshot.checkedAt,
           slashCommands: scopedSnapshot.slashCommands,
           skills: scopedSnapshot.skills,
+          skillsObservedInWorkspace: true,
           optionDescriptors: scopedSnapshot.optionDescriptors,
           models: projectModels,
         },

@@ -479,6 +479,7 @@ function workspaceSnapshotOrCatalog(
       slashCommands: provider.slashCommands,
       slashCommandsPending: true,
       skills: provider.skills,
+      skillsPending: true as const,
     },
   ];
 }

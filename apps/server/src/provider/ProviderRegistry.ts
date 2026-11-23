@@ -338,7 +338,7 @@ export function upsertProviderWorkspaceSnapshot(
     ...provider,
     workspaceSnapshots: [
       ...(provider.workspaceSnapshots ?? []).filter((snapshot) => snapshot.cwd !== cwd),
-      workspaceSnapshot,
+      { ...workspaceSnapshot, skillsObservedInWorkspace: true as const },
     ].slice(-MAX_WORKSPACE_SNAPSHOTS_PER_PROVIDER),
   };
 }

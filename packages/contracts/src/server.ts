@@ -177,6 +177,8 @@ export const ServerProviderWorkspaceSnapshot = Schema.Struct({
   slashCommands: Schema.Array(ServerProviderSlashCommand),
   slashCommandsPending: Schema.optional(Schema.Boolean),
   skills: Schema.Array(ServerProviderSkill),
+  /** This workspace's scan supplied the skills, even if the list is still settling. */
+  skillsObservedInWorkspace: Schema.optional(Schema.Literal(true)),
   /** The provider published workspace metadata before reading the folder's skills. */
   skillsPending: Schema.optional(Schema.Literal(true)),
   optionDescriptors: Schema.optional(Schema.Array(ProviderOptionDescriptor)),
