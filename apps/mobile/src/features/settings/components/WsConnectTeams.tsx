@@ -14,6 +14,7 @@ import { View } from "react-native";
 
 import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
+import { WsConnectAudit } from "./WsConnectAudit";
 import {
   useWsConnectRequest,
   WsConnectActions,
@@ -32,10 +33,12 @@ const isTeamAccessLost = (result: WsConnectSettingsResult<unknown>) =>
 export function WsConnectTeams({
   settings,
   installationAdmin,
+  auditAvailable,
   userId,
 }: {
   readonly settings: WsConnectSettingsSession;
   readonly installationAdmin: boolean;
+  readonly auditAvailable: boolean;
   readonly userId: string;
 }) {
   const gt = useGT();
@@ -63,11 +66,12 @@ export function WsConnectTeams({
   const selected = myTeams.find(({ id }) => id === selectedId && administered.has(id));
   const showSection = installationAdmin || myTeams.length > 1 || administered.size > 0;
 
-  async function refresh(loadAll = all !== null) {
+  async function refresh(loadAll?: boolean) {
+    const includeInstallation = loadAll ?? all !== null;
     await request.run<unknown>(async () => {
       const result = await settings.listMyTeams();
       setMine(result);
-      if (result.status !== "ok" || !installationAdmin || !loadAll) return result;
+      if (result.status !== "ok" || !installationAdmin || !includeInstallation) return result;
       const installation = await settings.listAdminTeams();
       if (installation.status === "ok") setAll(installation.value.teams);
       if (installation.status === "error" && installation.issue.code === "accessDenied")
@@ -131,16 +135,18 @@ export function WsConnectTeams({
         )}
       />
       {selected ? (
-        <TeamRoster
-          key={selected.id}
-          team={selected}
-          settings={settings}
-          userId={userId}
-          onSelfMembershipChanged={() => {
-            setSelectedId(null);
-            void refresh();
-          }}
-        />
+        <View key={selected.id} className="gap-3">
+          <TeamRoster
+            team={selected}
+            settings={settings}
+            userId={userId}
+            onSelfMembershipChanged={() => {
+              setSelectedId(null);
+              void refresh();
+            }}
+          />
+          {auditAvailable ? <WsConnectAudit settings={settings} team={selected} /> : null}
+        </View>
       ) : null}
     </WsConnectSection>
   );

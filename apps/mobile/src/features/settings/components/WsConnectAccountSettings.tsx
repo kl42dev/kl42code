@@ -29,6 +29,7 @@ import { TeamHostManagement } from "./TeamHostManagement";
 import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
 import { WsConnectAccounts } from "./WsConnectAccounts";
 import { WsConnectActivation } from "./WsConnectActivation";
+import { WsConnectAudit } from "./WsConnectAudit";
 import { WsConnectClosedLibraries } from "./WsConnectClosedLibraries";
 import { WsConnectSessions } from "./WsConnectSessions";
 import { WsConnectTeams } from "./WsConnectTeams";
@@ -233,6 +234,7 @@ function AccountPanel({
               settings={settings}
               userId={account.userId}
               installationAdmin={account.role === "admin"}
+              auditAvailable={capabilities.auditV1 === true}
             />
           ) : null}
           {origin.startsWith("https:") ? <TeamHostMemberPanel /> : null}
@@ -254,6 +256,9 @@ function AccountPanel({
                   users={state.users}
                   busy={busy}
                 />
+              ) : null}
+              {capabilities?.auditV1 && settings ? (
+                <WsConnectAudit key={settings.key} settings={settings} />
               ) : null}
               <TeamHostManagement
                 users={state.users}

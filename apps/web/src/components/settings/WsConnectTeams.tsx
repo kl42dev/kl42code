@@ -61,11 +61,12 @@ export function WsConnectTeams({
   const selected = myTeams.find(({ id }) => id === selectedId && administered.has(id));
   const showSection = installationAdmin || myTeams.length > 1 || administered.size > 0;
 
-  async function refresh(loadAll = all !== null) {
+  async function refresh(loadAll?: boolean) {
+    const includeInstallation = loadAll ?? all !== null;
     await run<unknown>(async () => {
       const result = await settings.listMyTeams();
       setMine(result);
-      if (result.status !== "ok" || !installationAdmin || !loadAll) return result;
+      if (result.status !== "ok" || !installationAdmin || !includeInstallation) return result;
       const installation = await settings.listAdminTeams();
       if (installation.status === "ok") setAll(installation.value.teams);
       if (installation.status === "error" && installation.issue.code === "accessDenied")
