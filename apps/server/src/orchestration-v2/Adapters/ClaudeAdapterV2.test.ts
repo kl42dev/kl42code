@@ -11941,6 +11941,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         );
         assert.equal(completed?.type, "provider_turn.updated");
         if (completed?.type === "provider_turn.updated") {
+          assert.equal(completed.driver, "claudeAgent");
+          assert.equal(completed.providerTurn.status, "completed");
           assert.deepEqual(completed.providerTurn.cost, {
             amount: 0.125,
             currency: "USD",

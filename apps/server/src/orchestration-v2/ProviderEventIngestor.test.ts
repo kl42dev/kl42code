@@ -353,141 +353,152 @@ it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the sn
   }),
 );
 
-it.effect("records accepted billed turn usage once without billing the context window", () => {
-  const recorded: Array<ProviderUsageAnalytics.ProviderTurnReport> = [];
-  const layerAnalytics = Layer.succeed(ProviderUsageAnalytics.ProviderTurnAnalytics, {
-    runStarted: () => Effect.void,
-    turnCompleted: (report) =>
-      Effect.sync(() => {
-        recorded.push(report);
-      }),
-    runSettled: () => Effect.void,
-  });
-  const rates = parseRateTable({
-    [modelSelection.model]: {
-      input_cost_per_token: 0.125,
-      cache_read_input_token_cost: 0.0625,
-      output_cost_per_token: 0.25,
-      input_cost_per_token_priority: 0.25,
-      output_cost_per_token_priority: 0.5,
-    },
-  });
-  const layerPricing = Layer.succeed(ProviderTurnPricing, ({ turn, selection, usageSpeed }) =>
-    Effect.succeed(
-      priceProviderTurn(rates, turn, { model: selection?.model, speed: usageSpeed ?? "standard" }),
-    ),
-  );
-  return Effect.gen(function* () {
-    const now = yield* DateTime.now;
-    const eventSink = yield* EventSink.EventSinkV2;
-    const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
-    const idAllocator = yield* IdAllocator.IdAllocatorV2;
-    const threadEvent = yield* threadCreatedEvent(now);
-    yield* eventSink.write({ events: [threadEvent] });
-    const providerSessionId = yield* idAllocator.allocate.providerSession({
-      providerInstanceId: modelSelection.instanceId,
-      threadId: threadEvent.threadId,
+it.effect.each(["ordinary", "distinct cache-write"] as const)(
+  "records accepted billed turn usage once at %s rates without billing the context window",
+  (rate) => {
+    const recorded: Array<ProviderUsageAnalytics.ProviderTurnReport> = [];
+    const layerAnalytics = Layer.succeed(ProviderUsageAnalytics.ProviderTurnAnalytics, {
+      runStarted: () => Effect.void,
+      turnCompleted: (report) =>
+        Effect.sync(() => {
+          recorded.push(report);
+        }),
+      runSettled: () => Effect.void,
     });
-    const providerThreadId = idAllocator.derive.providerThread({
-      driver: CODEX_DRIVER,
-      nativeThreadId: "billing-thread",
+    const rates = parseRateTable({
+      [modelSelection.model]: {
+        input_cost_per_token: 0.125,
+        cache_read_input_token_cost: 0.0625,
+        output_cost_per_token: 0.25,
+        input_cost_per_token_priority: 0.25,
+        output_cost_per_token_priority: 0.5,
+        ...(rate === "distinct cache-write"
+          ? { cache_creation_input_token_cost_priority: 0.375 }
+          : {}),
+      },
     });
-    const providerTurn = {
-      id: idAllocator.derive.providerTurn({ driver: CODEX_DRIVER, nativeTurnId: "billing-turn" }),
-      providerThreadId,
-      nodeId: NodeId.make("node:billing-turn"),
-      runAttemptId: null,
-      nativeTurnRef: null,
-      ordinal: 1,
-      status: "completed" as const,
-      startedAt: now,
-      completedAt: DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 120),
-      model: modelSelection.model,
-      tokenUsage: {
-        inputTokens: 4000,
-        cachedInputTokens: 3000,
-        outputTokens: 100,
-        usedTokens: 4100,
-        updatedAt: DateTime.formatIso(now),
-      },
-      turnTokenUsage: {
-        usageStatus: "complete" as const,
-        usageScope: "main_agent" as const,
-        hasSubagents: false,
-        inputTokens: 40,
-        cachedInputTokens: 30,
-        outputTokens: 10,
-      },
-    };
-    const input = {
-      providerSessionId,
-      providerInstanceId: modelSelection.instanceId,
-      threadId: threadEvent.threadId,
-      analyticsContext: {
-        modelSelection,
-        segment: "native_child" as const,
-        runtimeMode: "full-access" as const,
-        interactionMode: "default" as const,
-        origin: {
-          createdBy: "agent" as const,
-          creationSource: "provider" as const,
-          scheduled: false,
-          subagent: true,
+    const layerPricing = Layer.succeed(ProviderTurnPricing, ({ turn, selection, usageSpeed }) =>
+      Effect.succeed(
+        priceProviderTurn(rates, turn, {
+          model: selection?.model,
+          speed: usageSpeed ?? "standard",
+        }),
+      ),
+    );
+    return Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const threadEvent = yield* threadCreatedEvent(now);
+      yield* eventSink.write({ events: [threadEvent] });
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId: threadEvent.threadId,
+      });
+      const providerThreadId = idAllocator.derive.providerThread({
+        driver: CODEX_DRIVER,
+        nativeThreadId: "billing-thread",
+      });
+      const providerTurn = {
+        id: idAllocator.derive.providerTurn({ driver: CODEX_DRIVER, nativeTurnId: "billing-turn" }),
+        providerThreadId,
+        nodeId: NodeId.make("node:billing-turn"),
+        runAttemptId: null,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "completed" as const,
+        startedAt: now,
+        completedAt: DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 120),
+        model: modelSelection.model,
+        tokenUsage: {
+          inputTokens: 4000,
+          cachedInputTokens: 3000,
+          outputTokens: 100,
+          usedTokens: 4100,
+          updatedAt: DateTime.formatIso(now),
         },
-      },
-      event: {
-        type: "provider_turn.updated" as const,
+        turnTokenUsage: {
+          usageStatus: "complete" as const,
+          usageScope: "main_agent" as const,
+          hasSubagents: false,
+          inputTokens: 40,
+          cachedInputTokens: 30,
+          outputTokens: 10,
+        },
+      };
+      const input = {
+        providerSessionId,
+        providerInstanceId: modelSelection.instanceId,
+        threadId: threadEvent.threadId,
+        analyticsContext: {
+          modelSelection,
+          segment: "native_child" as const,
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          origin: {
+            createdBy: "agent" as const,
+            creationSource: "provider" as const,
+            scheduled: false,
+            subagent: true,
+          },
+        },
+        event: {
+          type: "provider_turn.updated" as const,
+          driver: CODEX_DRIVER,
+          providerTurn,
+          usageSpeed: "fast" as const,
+        },
+      };
+      const persisted = yield* ingestor.ingestNormalized(input);
+      const cost = { amount: 11.25, currency: "USD", source: "modelPriced" } as const;
+      assert.deepInclude(persisted[0]?.event, {
+        type: "provider-turn.updated",
+        usageTotals: {
+          inputTokens: 40,
+          cachedInputTokens: 30,
+          outputTokens: 10,
+          costs: [cost],
+          hasUnpricedTurns: false,
+        },
+      });
+      assert.deepInclude(persisted[0]?.event.payload, { cost });
+      const events = yield* EventStore.EventStoreV2;
+      const replay = yield* events
+        .read({ threadId: threadEvent.threadId, eventType: "provider-turn.updated" })
+        .pipe(Stream.runCollect);
+      assert.deepEqual(Array.from(replay), persisted);
+      yield* ingestor.ingestNormalized(input);
+      const ignored = yield* ingestor.ingestNormalized({
+        ...input,
+        event: {
+          ...input.event,
+          providerTurn: {
+            ...providerTurn,
+            id: idAllocator.derive.providerTurn({
+              driver: CODEX_DRIVER,
+              nativeTurnId: "stale-billing-turn",
+            }),
+          },
+        },
+        writeIfRunCurrent: {
+          runId: RunId.make("missing-run"),
+          activeAttemptId: RunAttemptId.make("stale-attempt"),
+          expectedStatus: "running",
+        },
+      });
+      assert.isEmpty(ignored);
+      assert.lengthOf(recorded, 1);
+      assert.deepEqual(recorded[0], {
         driver: CODEX_DRIVER,
         providerTurn,
-        usageSpeed: "fast" as const,
-      },
-    };
-    const persisted = yield* ingestor.ingestNormalized(input);
-    const cost = { amount: 11.25, currency: "USD", source: "modelPriced" } as const;
-    assert.deepInclude(persisted[0]?.event, {
-      type: "provider-turn.updated",
-      usageTotals: {
-        inputTokens: 40,
-        cachedInputTokens: 30,
-        outputTokens: 10,
-        costs: [cost],
-        hasUnpricedTurns: false,
-      },
-    });
-    assert.deepInclude(persisted[0]?.event.payload, { cost });
-    const events = yield* EventStore.EventStoreV2;
-    const replay = yield* events
-      .read({ threadId: threadEvent.threadId, eventType: "provider-turn.updated" })
-      .pipe(Stream.runCollect);
-    assert.deepEqual(Array.from(replay), persisted);
-    yield* ingestor.ingestNormalized(input);
-    const ignored = yield* ingestor.ingestNormalized({
-      ...input,
-      event: {
-        ...input.event,
-        providerTurn: {
-          ...providerTurn,
-          id: idAllocator.derive.providerTurn({
-            driver: CODEX_DRIVER,
-            nativeTurnId: "stale-billing-turn",
-          }),
-        },
-      },
-      writeIfRunCurrent: {
-        runId: RunId.make("missing-run"),
-        activeAttemptId: RunAttemptId.make("stale-attempt"),
-        expectedStatus: "running",
-      },
-    });
-    assert.isEmpty(ignored);
-    assert.lengthOf(recorded, 1);
-    assert.deepEqual(recorded[0], {
-      driver: CODEX_DRIVER,
-      providerTurn,
-      context: input.analyticsContext,
-    });
-  }).pipe(Effect.provide(layerTest.pipe(Layer.provide(Layer.merge(layerAnalytics, layerPricing)))));
-});
+        context: input.analyticsContext,
+      });
+    }).pipe(
+      Effect.provide(layerTest.pipe(Layer.provide(Layer.merge(layerAnalytics, layerPricing)))),
+    );
+  },
+);
 
 it.effect(
   "strips providerReported cost on gateway presets while preserving direct providerReported cost",
@@ -573,43 +584,7 @@ it.effect(
         cost: { amount: 17.5, currency: "USD", source: "modelPriced" },
       });
 
-      // 2. Gateway turn missing cacheCreationTokens (incomplete split for distinct cache-write rate) -> strips fake cost, stays unpriced.
-      const unpricedGateway = yield* ingestor.ingestNormalized({
-        providerSessionId: gatewaySession,
-        providerInstanceId: gatewayInstanceId,
-        threadId: gatewayThread.threadId,
-        event: {
-          type: "provider_turn.updated",
-          driver: claudeDriver,
-          providerTurn: {
-            ...baseTurn,
-            id: idAllocator.derive.providerTurn({
-              driver: claudeDriver,
-              nativeTurnId: "gw-unpriced",
-            }),
-            ordinal: 2,
-            turnTokenUsage: {
-              usageStatus: "complete",
-              usageScope: "main_agent",
-              hasSubagents: false,
-              inputTokens: 100,
-              cachedInputTokens: 20,
-              outputTokens: 10,
-            },
-          },
-        },
-      });
-      const unpricedEvent = unpricedGateway[0]?.event;
-      const unpricedPayload = unpricedEvent?.payload as { readonly cost?: unknown };
-      assert.isUndefined(unpricedPayload.cost);
-      assert.equal(
-        unpricedEvent?.type === "provider-turn.updated"
-          ? unpricedEvent.usageTotals?.hasUnpricedTurns
-          : undefined,
-        true,
-      );
-
-      // 3. Direct Claude instance preserves providerReported cost unchanged.
+      // Direct Claude instance preserves providerReported cost unchanged.
       const directPersisted = yield* ingestor.ingestNormalized({
         providerSessionId: directSession,
         providerInstanceId: directInstanceId,

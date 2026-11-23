@@ -455,53 +455,27 @@ export function priceProviderTurn(
   if (rate === null) return undefined;
   // A turn over the threshold needs request counts that cover every billed token.
   const amount = rate.contextTiers.some((tier) => usage.inputTokens > tier.thresholdTokens)
-    ? priceTurnRequests(rate, record, options.requestTokenUsage, usage)
-    : (() => {
-        const selectedRates = ratesAt(rate, record.speed, record.totals);
-        return hasMissingBillableSplit(usage, record.totals, selectedRates)
-          ? undefined
-          : sumCategories(costByCategory(record, selectedRates));
-      })();
+    ? priceTurnRequests(rate, record, options.requestTokenUsage)
+    : sumCategories(costByCategory(record, ratesAt(rate, record.speed, record.totals)));
   return amount !== undefined && Number.isFinite(amount) && amount >= 0
     ? { amount, currency: "USD", source: "modelPriced" }
     : undefined;
-}
-
-function hasMissingBillableSplit(
-  usage: {
-    readonly cachedInputTokens?: number | undefined;
-    readonly cacheCreationTokens?: number | undefined;
-  },
-  totals: UsageTokenTotals,
-  rates: TokenRates,
-): boolean {
-  if (totals.uncachedInputTokens <= 0) return false;
-  return (
-    (usage.cachedInputTokens === undefined &&
-      rates.cacheReadCostPerToken !== rates.inputCostPerToken) ||
-    (usage.cacheCreationTokens === undefined &&
-      rates.cacheCreationCostPerToken !== rates.inputCostPerToken)
-  );
 }
 
 function priceTurnRequests(
   rate: ModelRate,
   record: PricedRecord,
   requests: ReadonlyArray<UsageTokenTotals> | undefined,
-  usage: {
-    readonly cachedInputTokens?: number | undefined;
-    readonly cacheCreationTokens?: number | undefined;
-  },
 ) {
   if (requests === undefined || requests.length === 0) return undefined;
   const covered = { ...EMPTY_TOTALS };
   const fields = Object.keys(covered) as Array<keyof UsageTokenTotals>;
   let amount = 0;
   for (const totals of requests) {
-    const selectedRates = ratesAt(rate, record.speed, totals);
-    if (hasMissingBillableSplit(usage, totals, selectedRates)) return undefined;
     for (const field of fields) covered[field] += totals[field];
-    amount += sumCategories(costByCategory({ ...record, totals }, selectedRates));
+    amount += sumCategories(
+      costByCategory({ ...record, totals }, ratesAt(rate, record.speed, totals)),
+    );
   }
   return fields.every((field) => covered[field] === record.totals[field]) ? amount : undefined;
 }
