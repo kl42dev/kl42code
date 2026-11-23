@@ -126,7 +126,7 @@ export function gatewayStaticCapabilities(
         cacheWrite: harness === "claudeAgent" && hasMessagesUpstream,
         reasoning: harness === "codex" && hasChatUpstream,
       },
-      costSource: "model-priced",
+      costSource: "none",
     },
   };
 }

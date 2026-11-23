@@ -1278,7 +1278,7 @@ describe("gateway preset capabilities in ProviderInstanceRegistry", () => {
               cacheWrite: false,
               reasoning: false,
             },
-            costSource: "model-priced" as const,
+            costSource: "none" as const,
           },
         };
         const directCodexDriver = {
@@ -1391,7 +1391,7 @@ describe("gateway preset capabilities in ProviderInstanceRegistry", () => {
             cacheWrite: true,
             reasoning: false,
           },
-          costSource: "model-priced",
+          costSource: "none",
         });
       }),
   );

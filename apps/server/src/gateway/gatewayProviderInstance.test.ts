@@ -1008,7 +1008,7 @@ it.live("publishes gateway preset static capabilities per harness and upstream w
       expect(snapshot.capabilities?.context?.manualCompaction).toBe(false);
       expect(snapshot.capabilities?.usage).toEqual({
         tokens: item.tokens,
-        costSource: "model-priced",
+        costSource: "none",
       });
     }
   }).pipe(

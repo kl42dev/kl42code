@@ -11,6 +11,12 @@ export function isTerminalProviderTurn(turn: Pick<OrchestrationV2ProviderTurn, "
   return turn.status !== "pending" && turn.status !== "running";
 }
 
+export function withoutProviderTurnCost(turn: OrchestrationV2ProviderTurn) {
+  if (turn.cost === undefined) return turn;
+  const { cost: _cost, ...usage } = turn;
+  return usage;
+}
+
 const tokenFields = [
   "inputTokens",
   "cachedInputTokens",

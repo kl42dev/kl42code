@@ -53,7 +53,12 @@ import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { UsageLimitResetFallback } from "../usage/UsageLimitSources.ts";
 import { ProviderTurnPricing } from "../usage/ProviderTurnPricing.ts";
-import { parseRateTable, priceProviderTurn } from "../usage/usagePricing.ts";
+import { resolveModelAliases } from "../usage/usageAggregation.ts";
+import {
+  createOverrideRateTable,
+  parseRateTable,
+  priceProviderTurn,
+} from "../usage/usagePricing.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import type { ServerProvider } from "@t3tools/contracts";
@@ -500,127 +505,93 @@ it.effect.each(["ordinary", "distinct cache-write"] as const)(
   },
 );
 
-it.effect(
-  "strips providerReported cost on gateway presets while preserving direct providerReported cost",
-  () => {
-    const rates = parseRateTable({
-      "glm-5.3": {
-        input_cost_per_token: 0.125,
-        cache_read_input_token_cost: 0.0625,
-        cache_creation_input_token_cost: 0.25,
-        output_cost_per_token: 0.5,
+it.effect("skips pricing for presets even when the same model has an ordinary rate", () => {
+  const model = "glm-5.3";
+  const rates = parseRateTable({
+    "ordinary/glm-5.3": { input_cost_per_token: 2e-6, output_cost_per_token: 8e-6 },
+    "ordinary/aliased-model": { input_cost_per_token: 4e-6, output_cost_per_token: 16e-6 },
+  });
+  const aliases = resolveModelAliases({ [model]: "aliased-model" });
+  const overrides = createOverrideRateTable({
+    [model]: { inputCostPerMillionTokens: 1, outputCostPerMillionTokens: 4 },
+  });
+  const pricedInstances: Array<ProviderInstanceId | undefined> = [];
+  const layerPricing = Layer.succeed(ProviderTurnPricing, ({ turn, selection }) =>
+    Effect.sync(() => {
+      pricedInstances.push(selection?.instanceId);
+      return priceProviderTurn(rates, turn, { aliases, overrides });
+    }),
+  );
+  return Effect.gen(function* () {
+    const now = DateTime.makeUnsafe("2026-01-01T00:00:00Z");
+    const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+    const idAllocator = yield* IdAllocator.IdAllocatorV2;
+    const { threadId } = yield* threadCreatedEvent(now);
+    const gatewayInstanceId = ProviderInstanceId.make("model-gateway-glm-claude");
+    const directInstanceId = ProviderInstanceId.make("claude-direct");
+    const driver = ProviderDriverKind.make("claudeAgent");
+    const turn = {
+      id: ProviderTurnId.make("turn:matching-rate"),
+      providerThreadId: ProviderThreadId.make("provider-thread:matching-rate"),
+      nodeId: NodeId.make("node:matching-rate"),
+      runAttemptId: null,
+      nativeTurnRef: null,
+      ordinal: 1,
+      status: "completed",
+      startedAt: now,
+      completedAt: now,
+      model,
+      turnTokenUsage: {
+        usageStatus: "complete",
+        usageScope: "main_agent",
+        hasSubagents: false,
+        inputTokens: 100,
+        cachedInputTokens: 20,
+        cacheCreationTokens: 10,
+        outputTokens: 10,
       },
+    } as const;
+    const reported = { amount: 9.99, currency: "USD", source: "providerReported" } as const;
+    const estimated = { amount: 0.25, currency: "USD", source: "modelPriced" } as const;
+    const normalize = Effect.fnUntraced(function* (
+      providerInstanceId: ProviderInstanceId,
+      cost?: typeof reported | typeof estimated,
+    ) {
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId,
+        threadId,
+      });
+      const [event] = yield* ingestor.normalize({
+        providerSessionId,
+        providerInstanceId,
+        threadId,
+        event: {
+          type: "provider_turn.updated",
+          driver,
+          providerTurn: cost === undefined ? turn : { ...turn, cost },
+        },
+        analyticsContext: {
+          modelSelection: { instanceId: providerInstanceId, model },
+        },
+      });
+      assert(event?.type === "provider-turn.updated");
+      return event.payload;
     });
-    const layerPricing = Layer.succeed(ProviderTurnPricing, ({ turn, selection, usageSpeed }) =>
-      Effect.succeed(
-        priceProviderTurn(rates, turn, {
-          model: selection?.model,
-          speed: usageSpeed ?? "standard",
-        }),
-      ),
-    );
-    return Effect.gen(function* () {
-      const now = yield* DateTime.now;
-      const eventSink = yield* EventSink.EventSinkV2;
-      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
-      const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      const gatewayThread = yield* threadCreatedEvent(now);
-      const directThread = yield* threadCreatedEvent(now);
-      yield* eventSink.write({ events: [gatewayThread, directThread] });
-      const gatewayInstanceId = ProviderInstanceId.make("model-gateway-glm-claude");
-      const directInstanceId = ProviderInstanceId.make("claude-direct");
-      const claudeDriver = ProviderDriverKind.make("claudeAgent");
-      const gatewaySession = yield* idAllocator.allocate.providerSession({
-        providerInstanceId: gatewayInstanceId,
-        threadId: gatewayThread.threadId,
-      });
-      const directSession = yield* idAllocator.allocate.providerSession({
-        providerInstanceId: directInstanceId,
-        threadId: directThread.threadId,
-      });
-      const baseTurn = {
-        providerThreadId: idAllocator.derive.providerThread({
-          driver: claudeDriver,
-          nativeThreadId: "gateway-cost-thread",
-        }),
-        nodeId: NodeId.make("node:gateway-cost-turn"),
-        runAttemptId: null,
-        nativeTurnRef: null,
-        ordinal: 1,
-        status: "completed" as const,
-        startedAt: now,
-        completedAt: DateTime.makeUnsafe(DateTime.toEpochMillis(now) + 50),
-        model: "glm-5.3",
-        cost: { amount: 9.99, currency: "USD" as const, source: "providerReported" as const },
-      };
 
-      // 1. Gateway turn with complete split + matching override/rate -> strips fake providerReported, computes modelPriced.
-      const pricedGateway = yield* ingestor.ingestNormalized({
-        providerSessionId: gatewaySession,
-        providerInstanceId: gatewayInstanceId,
-        threadId: gatewayThread.threadId,
-        event: {
-          type: "provider_turn.updated",
-          driver: claudeDriver,
-          providerTurn: {
-            ...baseTurn,
-            id: idAllocator.derive.providerTurn({
-              driver: claudeDriver,
-              nativeTurnId: "gw-priced",
-            }),
-            turnTokenUsage: {
-              usageStatus: "complete",
-              usageScope: "main_agent",
-              hasSubagents: false,
-              inputTokens: 100,
-              cachedInputTokens: 20,
-              cacheCreationTokens: 10,
-              outputTokens: 10,
-            },
-          },
-        },
-      });
-      assert.deepInclude(pricedGateway[0]?.event.payload, {
-        cost: { amount: 17.5, currency: "USD", source: "modelPriced" },
-      });
-
-      // Direct Claude instance preserves providerReported cost unchanged.
-      const directPersisted = yield* ingestor.ingestNormalized({
-        providerSessionId: directSession,
-        providerInstanceId: directInstanceId,
-        threadId: directThread.threadId,
-        event: {
-          type: "provider_turn.updated",
-          driver: claudeDriver,
-          providerTurn: {
-            ...baseTurn,
-            providerThreadId: idAllocator.derive.providerThread({
-              driver: claudeDriver,
-              nativeThreadId: "direct-cost-thread",
-            }),
-            id: idAllocator.derive.providerTurn({
-              driver: claudeDriver,
-              nativeTurnId: "direct-cost",
-            }),
-            model: "claude-sonnet-4-6",
-            turnTokenUsage: {
-              usageStatus: "complete",
-              usageScope: "main_agent",
-              hasSubagents: false,
-              inputTokens: 100,
-              cachedInputTokens: 20,
-              cacheCreationTokens: 10,
-              outputTokens: 10,
-            },
-          },
-        },
-      });
-      assert.deepInclude(directPersisted[0]?.event.payload, {
-        cost: { amount: 9.99, currency: "USD", source: "providerReported" },
-      });
-    }).pipe(Effect.provide(layerTest.pipe(Layer.provide(layerPricing))));
-  },
-);
+    assert.deepEqual((yield* normalize(directInstanceId)).cost, {
+      amount: 0.00056,
+      currency: "USD",
+      source: "modelPriced",
+    });
+    assert.deepEqual((yield* normalize(directInstanceId, reported)).cost, reported);
+    for (const cost of [undefined, reported, estimated]) {
+      const presetTurn = yield* normalize(gatewayInstanceId, cost);
+      assert.deepEqual(presetTurn.turnTokenUsage, turn.turnTokenUsage);
+      assert.isUndefined(presetTurn.cost);
+    }
+    assert.deepEqual(pricedInstances, [directInstanceId]);
+  }).pipe(Effect.provide(layerTest.pipe(Layer.provide(layerPricing))));
+});
 
 it.effect("uses the same cleared usage totals in a correction and its snapshots", () =>
   Effect.gen(function* () {
