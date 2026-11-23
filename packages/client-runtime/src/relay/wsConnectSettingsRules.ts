@@ -25,6 +25,23 @@ export function isWsConnectTeamAccessLost(result: WsConnectSettingsResult<unknow
   );
 }
 
+export function wsConnectCursorReset(issue: WsConnectSettingsIssue, loadingMore: boolean) {
+  switch (issue.code) {
+    case "sessionExpired":
+    case "accessDenied":
+    case "teamAdminRequired":
+    case "teamUnavailable":
+    case "libraryAccessDenied":
+    case "closedLibraryUnavailable":
+    case "closedLibraryDisposed":
+      return "page";
+    case "invalidInput":
+      return loadingMore ? "cursor" : null;
+    default:
+      return null;
+  }
+}
+
 export function wsConnectWaitSeconds(issue: WsConnectSettingsIssue | null) {
   return issue?.code === "rateLimited" ? issue.retryAfterSeconds : undefined;
 }

@@ -5,6 +5,7 @@ import {
   isWsConnectEligibleAdmin,
   isWsConnectLastEligibleAdmin,
   isWsConnectTeamAccessLost,
+  wsConnectCursorReset,
 } from "./wsConnectSettingsRules.ts";
 
 const enabledAdmin = { role: "admin", enabled: true } as const;
@@ -31,4 +32,14 @@ it.each([
   ["unavailable", false],
 ] as const)("decides whether %s calls for a team-role refresh", (code, lost) => {
   expect(isWsConnectTeamAccessLost({ status: "error", issue: { code } })).toBe(lost);
+});
+
+it.each([
+  ["invalidInput", true, "cursor"],
+  ["invalidInput", false, null],
+  ["teamAdminRequired", true, "page"],
+  ["sessionExpired", false, "page"],
+  ["unavailable", true, null],
+] as const)("handles %s with loading more set to %s", (code, more, reset) => {
+  expect(wsConnectCursorReset({ code }, more)).toBe(reset);
 });

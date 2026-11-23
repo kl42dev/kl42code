@@ -13,10 +13,11 @@ const isTimestamp = Schema.is(WsConnectAuditTimestamp);
 function wsConnectAuditDate(value: string) {
   const trimmed = value.trim();
   if (!trimmed) return undefined;
+  const localTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/u.exec(trimmed);
   const utc = /^\d{4}-\d{2}-\d{2}$/u.test(trimmed)
     ? `${trimmed}T00:00:00Z`
-    : /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/u.test(trimmed)
-      ? `${trimmed}:00Z`
+    : localTime
+      ? `${trimmed}${localTime[1] === undefined ? ":00" : ""}Z`
       : trimmed;
   return isTimestamp(utc) ? utc : null;
 }

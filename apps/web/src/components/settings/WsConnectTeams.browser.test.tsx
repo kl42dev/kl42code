@@ -135,3 +135,36 @@ it.each([
   }
   expect(requests).toEqual([teamsPath, `${teamsPath}/${team.id}/${refusal.route}`, teamsPath]);
 });
+
+it("drops a rejected action-record cursor so the next refresh starts from the first page", async () => {
+  const cursors: Array<string | null> = [];
+  const settings = await fixture(({ pathname, searchParams }) => {
+    if (pathname === teamsPath) return Response.json({ teams: [{ ...team, role: "admin" }] });
+    if (pathname === `${teamsPath}/${team.id}/audit`) {
+      const cursor = searchParams.get("cursor");
+      cursors.push(cursor);
+      if (cursor) return Response.json({ code: "invalid_input" }, { status: 400 });
+      return Response.json({ events: [], nextCursor: cursors.length === 1 ? "old-cursor" : null });
+    }
+    return new Response(null, { status: 404 });
+  });
+  // The teams panel does not use route data.
+  await using screen = await render(
+    <WsConnectTeams
+      settings={settings}
+      userId={account.userId}
+      installationAdmin={false}
+      auditAvailable
+    />,
+    { router: false },
+  );
+  await screen.getByRole("button", { name: "Manage roster" }).click();
+  await screen.getByRole("button", { name: "Show action record" }).click();
+  const more = screen.getByRole("button", { name: "Load more" });
+  await more.click();
+  await expect.element(screen.getByRole("alert")).toBeVisible();
+  expect(more.query()).toBeNull();
+  await screen.getByRole("button", { name: "Refresh action record" }).click();
+  await expect.element(screen.getByText("No actions match these filters.")).toBeVisible();
+  expect(cursors).toEqual([null, "old-cursor", null]);
+});

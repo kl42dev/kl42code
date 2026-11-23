@@ -1,5 +1,6 @@
 import {
   scheduleWsConnectWait,
+  wsConnectCursorReset,
   wsConnectIssueText,
   wsConnectWaitSeconds,
   type WsConnectSettingsIssue,
@@ -345,19 +346,10 @@ export function useWsConnectCursorList<Item>() {
         items: [...(more ? (page?.items ?? []) : []), ...items(result.value)],
         cursor: result.value.nextCursor,
       });
-    } else if (
-      result.status === "error" &&
-      [
-        "sessionExpired",
-        "accessDenied",
-        "teamAdminRequired",
-        "teamUnavailable",
-        "libraryAccessDenied",
-        "closedLibraryUnavailable",
-        "closedLibraryDisposed",
-      ].includes(result.issue.code)
-    ) {
-      setPage(null);
+    } else if (result.status === "error") {
+      const reset = wsConnectCursorReset(result.issue, more);
+      if (reset === "page") setPage(null);
+      if (reset === "cursor") setPage((current) => (current ? { ...current, cursor: null } : null));
     }
   }
 
