@@ -51,6 +51,7 @@ import {
 } from "@t3tools/contracts/connectRegistry";
 import { libraryTreeDigestInput } from "@t3tools/contracts/libraryPortable";
 import { RelayApi, RelayClientAuth, RelayClientPrincipal } from "@t3tools/contracts/relay";
+import { WsConnectClosedAccountResponse } from "@t3tools/contracts/wsConnectAuth";
 
 import * as RelayConfiguration from "../Config.ts";
 import * as RelayDb from "../db.ts";
@@ -158,18 +159,10 @@ const relaySettings = (
 
 type RelayKind = "enabled" | "disabled" | "pre-registry" | "self-hosted";
 
-const seedTombstoneSchema = (db: RelayDb.RelayDb["Service"]) => db.$client`
-  ALTER TABLE ws_connect_users
-    ADD COLUMN IF NOT EXISTS state text NOT NULL DEFAULT 'active',
-    ADD COLUMN IF NOT EXISTS closed_at timestamptz,
-    ADD COLUMN IF NOT EXISTS library_disposition text,
-    ALTER COLUMN password_hash DROP NOT NULL
-`;
-
 /** The self-hosted router with synthetic sessions, or the hosted Registry with fixture auth. */
 const makeRelay = (
   kind: RelayKind,
-  options?: { readonly upgradedDb?: RelayDb.RelayDb["Service"]; readonly custody?: boolean },
+  options?: { readonly upgradedDb?: RelayDb.RelayDb["Service"] },
 ) =>
   Effect.gen(function* () {
     const upgradedDb = options?.upgradedDb;
@@ -198,7 +191,6 @@ const makeRelay = (
         `;
       }
       yield* seedLocalSessions(db);
-      if (options?.custody) yield* seedTombstoneSchema(db);
     }
     const routes =
       kind === "pre-registry" || db === null
@@ -1743,36 +1735,28 @@ describe("Library spaces", () => {
 const closedLibrariesPath = "/v1/ws-connect/admin/closed-libraries";
 const closedOwnerPath = `${closedLibrariesPath}/${alice.userId}`;
 const ownerNamespace = `ws-connect:private:${alice.userId}`;
-const closedAt = "2026-11-23T00:00:00.000Z";
 const administrator = { account: "admin" };
 
-// Standalone Package 4 builds seed the Package 3 tombstone at the persistence boundary.
+type RegistryFixture = Effect.Success<ReturnType<typeof makeRelay>>;
+
 const closeFixtureOwner = Effect.fn("registryFixture.closeOwner")(function* (
-  db: RelayDb.RelayDb["Service"],
+  call: RegistryFixture["call"],
   userId: string = alice.userId,
 ) {
-  const sql = db.$client;
-  yield* sql.withTransaction(
-    Effect.gen(function* () {
-      yield* sql`
-      UPDATE ws_connect_users
-      SET state = 'closed', enabled = false, password_hash = NULL,
-          closed_at = ${closedAt}, library_disposition = 'kept'
-      WHERE user_id = ${userId}
-    `;
-      yield* sql`DELETE FROM ws_connect_sessions WHERE user_id = ${userId}`;
-      yield* sql`DELETE FROM ws_connect_team_members WHERE user_id = ${userId}`;
-    }),
+  const { account } = expectOk(
+    WsConnectClosedAccountResponse,
+    yield* call("DELETE", `/v1/ws-connect/admin/users/${userId}`, administrator),
   );
+  expect(account.libraryDisposition).toBe("kept");
+  return account;
 });
 
-type RegistryFixture = Effect.Success<ReturnType<typeof makeRelay>>;
 const withClosedRelay = <A, E>(
   run: (
     relay: RegistryFixture & { db: RelayDb.RelayDb["Service"] },
   ) => Effect.Effect<A, E, Scope.Scope>,
 ) =>
-  makeRelay("self-hosted", { custody: true }).pipe(
+  makeRelay("self-hosted").pipe(
     Effect.flatMap((relay) => {
       if (!relay.db) return Effect.die("Expected a self-hosted registry database");
       return run({ ...relay, db: relay.db });
@@ -1851,7 +1835,7 @@ describe("Closed Library custody", () => {
         Effect.gen(function* () {
           const teamId = yield* firstTeamId(db);
           const transferPath = `${closedOwnerPath}/transfer/${teamId}`;
-          yield* closeFixtureOwner(db);
+          yield* closeFixtureOwner(call);
           for (const [method, path, account, status] of [
             ["POST", transferPath, "unknown", 401],
             ["DELETE", closedOwnerPath, "user-b", 403],
@@ -1912,14 +1896,14 @@ describe("Closed Library custody", () => {
   );
 
   it.live("rejects a Private write whose owner closes during body admission", () =>
-    withClosedRelay(({ db, handle, call }) =>
+    withClosedRelay(({ handle, call }) =>
       Effect.gen(function* () {
         const response = yield* changeDuringUpload(
           handle,
           "/v1/registry/projects",
           { account: "user-a" },
           project("demo"),
-          closeFixtureOwner(db),
+          closeFixtureOwner(call),
         );
         expect(response.status).toBe(401);
         expect((yield* call("GET", `${closedOwnerPath}/projects`, administrator)).json).toEqual({
@@ -1955,7 +1939,7 @@ describe("Closed Library custody", () => {
             body: project("demo", { desiredSelection: selection }),
           })).status,
         ).toBe(200);
-        yield* closeFixtureOwner(db);
+        const { closedAt } = yield* closeFixtureOwner(call);
         const initial = yield* call("GET", `${transferPath}/preview`, administrator);
         expect(initial.status).toBe(failure === "pin" ? 409 : 200);
         const confirmation =
@@ -2029,7 +2013,7 @@ describe("Closed Library custody", () => {
           })).status,
         ).toBe(200);
 
-        yield* closeFixtureOwner(db);
+        const { closedAt } = yield* closeFixtureOwner(call);
         const owner = {
           userId: alice.userId,
           username: `fixture-${alice.userId}`,
@@ -2154,7 +2138,7 @@ describe("Closed Library custody", () => {
           })).status,
         ).toBe(200);
         expect((yield* call("GET", closedOwnerPath, administrator)).status).toBe(404);
-        yield* closeFixtureOwner(db);
+        yield* closeFixtureOwner(call);
         const preview = expectOk(
           WsConnectClosedLibraryDeletePreview,
           yield* call("GET", `${closedOwnerPath}/delete-preview`, administrator),
@@ -2213,7 +2197,7 @@ describe("Closed Library custody", () => {
         ).toEqual([{ action: "library.delete", team_id: null }]);
 
         const bob = localAccounts.get("user-b")!.userId;
-        yield* closeFixtureOwner(db, bob);
+        yield* closeFixtureOwner(call, bob);
         expect(
           (yield* call("GET", `${closedLibrariesPath}?limit=1`, administrator)).json,
         ).toMatchObject({
@@ -2241,7 +2225,7 @@ if (hasNativePostgres) {
         expect(
           (yield* call("POST", "/v1/registry/projects", { body: project("demo") })).status,
         ).toBe(200);
-        yield* closeFixtureOwner(db);
+        yield* closeFixtureOwner(call);
         const custody = yield* ClosedLibraries.ClosedLibraries.pipe(
           Effect.provide(
             ClosedLibraries.layer.pipe(
