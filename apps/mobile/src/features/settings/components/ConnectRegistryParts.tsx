@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { CommonActions, useNavigation } from "@react-navigation/native";
 import {
+  formatConnectRegistryTeamLabel,
   registrySpaceLockedAtom,
   type ConnectRegistryAvailability,
   type ConnectRegistryFailure,
@@ -125,8 +126,15 @@ function useFailureText() {
   };
 }
 
+function useRegistryTeamLabel() {
+  const gt = useGT();
+  return (choice: Pick<ConnectRegistryTeamChoice, "name" | "disambiguator">) =>
+    formatConnectRegistryTeamLabel(choice, { idLabel: gt("ID") });
+}
+
 function useRegistrySpaceLabel() {
   const gt = useGT();
+  const teamLabel = useRegistryTeamLabel();
   return (descriptor: ConnectRegistrySpaceDescriptor) => {
     switch (descriptor.kind) {
       case "private":
@@ -134,79 +142,80 @@ function useRegistrySpaceLabel() {
       case "legacy-team":
         return gt("Team Library");
       case "team":
-        return gt("Team: {team}", { team: descriptor.displayName });
+        return gt("Team: {team}", { team: teamLabel(descriptor) });
     }
   };
 }
 
 export function useRegistrySpaceText() {
   const gt = useGT();
-  return (descriptor: ConnectRegistrySpaceDescriptor) => ({
-    publishHeading:
-      descriptor.kind === "private"
-        ? gt("Publish to Private Library")
-        : descriptor.kind === "legacy-team"
-          ? gt("Publish to Team Library")
-          : gt("Publish to team {team}", { team: descriptor.displayName }),
-    publishReviewNotice:
-      descriptor.kind === "private"
-        ? gt(
-            "Publishing uploads exactly these files to your Private Library. Only you will be able to use it. Review their contents for accidental secrets.",
-          )
-        : descriptor.kind === "legacy-team"
+  const teamLabel = useRegistryTeamLabel();
+  return (descriptor: ConnectRegistrySpaceDescriptor) => {
+    const team = descriptor.kind === "team" ? teamLabel(descriptor) : "";
+    return {
+      publishHeading:
+        descriptor.kind === "private"
+          ? gt("Publish to Private Library")
+          : descriptor.kind === "legacy-team"
+            ? gt("Publish to Team Library")
+            : gt("Publish to team {team}", { team }),
+      publishReviewNotice:
+        descriptor.kind === "private"
           ? gt(
-              "Publishing uploads exactly these files to Team Library. Members of your team will be able to use it. Review their contents for accidental secrets.",
+              "Publishing uploads exactly these files to your Private Library. Only you will be able to use it. Review their contents for accidental secrets.",
             )
-          : gt(
-              "Publishing uploads exactly these files to team {team}. Members of team {team} will be able to use it. Review their contents for accidental secrets.",
-              { team: descriptor.displayName },
-            ),
-    publishedCreated:
-      descriptor.kind === "private"
-        ? gt("Published to Private Library")
-        : descriptor.kind === "legacy-team"
-          ? gt("Published to Team Library")
-          : gt("Published to team {team}", { team: descriptor.displayName }),
-    publishedExisting:
-      descriptor.kind === "private"
-        ? gt("Already in Private Library")
-        : descriptor.kind === "legacy-team"
-          ? gt("Already in Team Library")
-          : gt("Already in team {team}", { team: descriptor.displayName }),
-    reviewPullHeading:
-      descriptor.kind === "private"
-        ? gt("Review revision from Private Library")
-        : descriptor.kind === "legacy-team"
-          ? gt("Review revision from Team Library")
-          : gt("Review revision from team {team}", { team: descriptor.displayName }),
-    projectSectionHeading:
-      descriptor.kind === "private"
-        ? gt("Connect registry project in Private Library")
-        : descriptor.kind === "legacy-team"
-          ? gt("Connect registry project in Team Library")
-          : gt("Connect registry project in team {team}", { team: descriptor.displayName }),
-    linkCheckoutButton: (name: string) =>
-      descriptor.kind === "private"
-        ? gt("Link this checkout to {name} in Private Library", { name })
-        : descriptor.kind === "legacy-team"
-          ? gt("Link this checkout to {name} in Team Library", { name })
-          : gt("Link this checkout to {name} in team {team}", {
-              name,
-              team: descriptor.displayName,
-            }),
-    registerHeading:
-      descriptor.kind === "private"
-        ? gt("Register a new registry project in Private Library")
-        : descriptor.kind === "legacy-team"
-          ? gt("Register a new registry project in Team Library")
-          : gt("Register a new registry project in team {team}", { team: descriptor.displayName }),
-    registerButton:
-      descriptor.kind === "private"
-        ? gt("Register and link in Private Library")
-        : descriptor.kind === "legacy-team"
-          ? gt("Register and link in Team Library")
-          : gt("Register and link in team {team}", { team: descriptor.displayName }),
-  });
+          : descriptor.kind === "legacy-team"
+            ? gt(
+                "Publishing uploads exactly these files to Team Library. Members of your team will be able to use it. Review their contents for accidental secrets.",
+              )
+            : gt(
+                "Publishing uploads exactly these files to team {team}. Members of team {team} will be able to use it. Review their contents for accidental secrets.",
+                { team },
+              ),
+      publishedCreated:
+        descriptor.kind === "private"
+          ? gt("Published to Private Library")
+          : descriptor.kind === "legacy-team"
+            ? gt("Published to Team Library")
+            : gt("Published to team {team}", { team }),
+      publishedExisting:
+        descriptor.kind === "private"
+          ? gt("Already in Private Library")
+          : descriptor.kind === "legacy-team"
+            ? gt("Already in Team Library")
+            : gt("Already in team {team}", { team }),
+      reviewPullHeading:
+        descriptor.kind === "private"
+          ? gt("Review revision from Private Library")
+          : descriptor.kind === "legacy-team"
+            ? gt("Review revision from Team Library")
+            : gt("Review revision from team {team}", { team }),
+      projectSectionHeading:
+        descriptor.kind === "private"
+          ? gt("Connect registry project in Private Library")
+          : descriptor.kind === "legacy-team"
+            ? gt("Connect registry project in Team Library")
+            : gt("Connect registry project in team {team}", { team }),
+      linkCheckoutButton: (name: string) =>
+        descriptor.kind === "private"
+          ? gt("Link this checkout to {name} in Private Library", { name })
+          : descriptor.kind === "legacy-team"
+            ? gt("Link this checkout to {name} in Team Library", { name })
+            : gt("Link this checkout to {name} in team {team}", { name, team }),
+      registerHeading:
+        descriptor.kind === "private"
+          ? gt("Register a new registry project in Private Library")
+          : descriptor.kind === "legacy-team"
+            ? gt("Register a new registry project in Team Library")
+            : gt("Register a new registry project in team {team}", { team }),
+      registerButton:
+        descriptor.kind === "private"
+          ? gt("Register and link in Private Library")
+          : descriptor.kind === "legacy-team"
+            ? gt("Register and link in Team Library")
+            : gt("Register and link in team {team}", { team }),
+    };
+  };
 }
 
 export function useRevisionPublisherText() {
@@ -217,12 +226,13 @@ export function useRevisionPublisherText() {
 
 export function useTeamAdminReason() {
   const gt = useGT();
+  const teamLabel = useRegistryTeamLabel();
   return (descriptor: ConnectRegistrySpaceDescriptor) => {
     if (descriptor.kind === "private") return undefined;
     if (descriptor.kind === "team") {
       return gt(
         "You are a member of team {team}. Only team administrators can change projects and placements or remove published revisions.",
-        { team: descriptor.displayName },
+        { team: teamLabel(descriptor) },
       );
     }
     return gt(
@@ -242,6 +252,7 @@ export function RegistrySpacePicker(props: {
   readonly onRetryTeams?: () => void;
 }) {
   const gt = useGT();
+  const teamLabel = useRegistryTeamLabel();
   const spaceLocked = useAtomValue(registrySpaceLockedAtom);
   const teamsFailed = props.teamsStatus === "error";
   const teamsLoading = props.teamsStatus === "loading";
@@ -270,7 +281,7 @@ export function RegistrySpacePicker(props: {
     const teamValue: ConnectRegistryScope = onlyChoice ? onlyChoice.scope : "team";
     const teamOptionLabel =
       onlyChoice && !onlyChoice.isUntouchedLegacyDefault
-        ? gt("Team: {team}", { team: onlyChoice.displayName })
+        ? gt("Team: {team}", { team: teamLabel(onlyChoice) })
         : gt("Team Library");
     const lockedLabel = props.space === "private" ? gt("Private Library") : teamOptionLabel;
     return (
@@ -298,8 +309,8 @@ export function RegistrySpacePicker(props: {
 
   const formatTeamOption = (choice: ConnectRegistryTeamChoice) =>
     choice.team.role === "admin"
-      ? gt("Team: {team} · Team admin", { team: choice.displayName })
-      : gt("Team: {team} · Member", { team: choice.displayName });
+      ? gt("Team: {team} · Team admin", { team: teamLabel(choice) })
+      : gt("Team: {team} · Member", { team: teamLabel(choice) });
   const privateOptionLabel = gt("Private Library · Only you");
   const selectedDisplay = props.activeTeamChoice
     ? formatTeamOption(props.activeTeamChoice)

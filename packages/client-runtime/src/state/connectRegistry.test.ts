@@ -3473,7 +3473,7 @@ describe("registryEntryPublication", () => {
 });
 
 describe("formatConnectRegistryTeamChoices and describeConnectRegistrySpace", () => {
-  it("keeps unique names plain, disambiguates colliding names with a short stable id suffix, and distinguishes teams named Private Library", () => {
+  it("checks uniqueness on final formatted labels, distinguishes teams named after another's generated label, handles three identical names, and distinguishes Private Library", () => {
     const alphaOne: WsConnectMyTeam = {
       id: "11111111-1111-4111-8111-111111111111",
       name: "Alpha",
@@ -3497,16 +3497,76 @@ describe("formatConnectRegistryTeamChoices and describeConnectRegistrySpace", ()
     };
 
     const choices = formatConnectRegistryTeamChoices([alphaOne, alphaTwo, beta]);
-    expect(choices.map((c) => c.displayName)).toEqual(["Alpha (111111)", "alpha (222222)", "Beta"]);
+    expect(choices.map((c) => c.displayName)).toEqual([
+      "Alpha · ID 111111",
+      "alpha · ID 222222",
+      "Beta",
+    ]);
+    expect(choices.map((c) => c.disambiguator)).toEqual(["111111", "222222", null]);
 
-    // Extending suffix length when two colliding teams share the first 6 hex chars.
+    // Two teams named Alpha plus a third named after the first's generated label ("Alpha · ID 111111").
+    const spoofGenerated: WsConnectMyTeam = {
+      id: "33333333-3333-4333-8333-333333333333",
+      name: "Alpha · ID 111111",
+      archivedAt: null,
+      legacyDefault: false,
+      role: "admin",
+    };
+    const withSpoofGenerated = formatConnectRegistryTeamChoices([
+      alphaOne,
+      { ...alphaTwo, name: "Alpha" },
+      spoofGenerated,
+    ]);
+    expect(withSpoofGenerated.map((c) => c.displayName)).toEqual([
+      "Alpha · ID 111111",
+      "Alpha · ID 222222",
+      "Alpha · ID 111111 · ID 333333",
+    ]);
+    expect(new Set(withSpoofGenerated.map((c) => c.displayName)).size).toBe(3);
+
+    // Two teams named Alpha plus a third literally named "Alpha (111111)" cannot imitate the generated label.
+    const spoofParens: WsConnectMyTeam = {
+      id: "33333333-3333-4333-8333-333333333333",
+      name: "Alpha (111111)",
+      archivedAt: null,
+      legacyDefault: false,
+      role: "admin",
+    };
+    const withSpoofParens = formatConnectRegistryTeamChoices([
+      alphaOne,
+      { ...alphaTwo, name: "Alpha" },
+      spoofParens,
+    ]);
+    expect(withSpoofParens.map((c) => c.displayName)).toEqual([
+      "Alpha · ID 111111",
+      "Alpha · ID 222222",
+      "Alpha (111111)",
+    ]);
+    expect(new Set(withSpoofParens.map((c) => c.displayName)).size).toBe(3);
+
+    // Three teams sharing the exact same name all get distinct identifiers.
+    const threeAlphas = formatConnectRegistryTeamChoices([
+      alphaOne,
+      { ...alphaTwo, name: "Alpha" },
+      { ...beta, name: "Alpha" },
+    ]);
+    expect(threeAlphas.map((c) => c.displayName)).toEqual([
+      "Alpha · ID 111111",
+      "Alpha · ID 222222",
+      "Alpha · ID 333333",
+    ]);
+
+    // Extending identifier length when two colliding teams share the first 6 hex chars.
     const samePrefix = formatConnectRegistryTeamChoices([
       { ...alphaOne, id: "111111aa-1111-4111-8111-111111111111" },
       { ...alphaTwo, id: "111111bb-2222-4222-8222-222222222222", name: "Alpha" },
     ]);
-    expect(samePrefix.map((c) => c.displayName)).toEqual(["Alpha (111111a)", "Alpha (111111b)"]);
+    expect(samePrefix.map((c) => c.displayName)).toEqual([
+      "Alpha · ID 111111a",
+      "Alpha · ID 111111b",
+    ]);
 
-    // Single team named "Private Library" is always described as kind "team", never "private" or "legacy-team".
+    // Single team named "Private Library" is always described as kind "team", never "private" or "legacy-team", and keeps no identifier when unique.
     const spoofChoices = formatConnectRegistryTeamChoices([
       {
         id: "aaaaaaaa-1111-4111-8111-111111111111",
@@ -3517,13 +3577,19 @@ describe("formatConnectRegistryTeamChoices and describeConnectRegistrySpace", ()
       },
     ]);
     expect(spoofChoices[0]?.isUntouchedLegacyDefault).toBe(false);
+    expect(spoofChoices[0]?.disambiguator).toBeNull();
     expect(
       describeConnectRegistrySpace({
         space: spoofChoices[0]!.scope,
         teamChoices: spoofChoices,
         activeTeamChoice: spoofChoices[0]!,
       }),
-    ).toMatchObject({ kind: "team", displayName: "Private Library" });
+    ).toMatchObject({
+      kind: "team",
+      name: "Private Library",
+      disambiguator: null,
+      displayName: "Private Library",
+    });
 
     // Single untouched legacy default team named "Team" maps to legacy-team.
     const legacyChoices = formatConnectRegistryTeamChoices([

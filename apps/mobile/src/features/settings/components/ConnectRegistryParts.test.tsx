@@ -467,6 +467,13 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
     const duplicateTeams: ReadonlyArray<WsConnectMyTeam> = [
       alphaTeam,
       { ...betaTeam, name: "Alpha" },
+      {
+        id: "33333333-3333-4333-8333-333333333333",
+        name: "Alpha · ID 111111",
+        archivedAt: null,
+        legacyDefault: false,
+        role: "admin",
+      },
     ];
     act(() =>
       root.render(
@@ -482,12 +489,17 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
       { id: "private", title: "Private Library · Only you", state: "on" },
       {
         id: connectRegistryTeamScope(alphaTeam.id),
-        title: "Team: Alpha (111111) · Team admin",
+        title: "Team: Alpha · ID 111111 · Team admin",
         state: "off",
       },
       {
         id: connectRegistryTeamScope(betaTeam.id),
-        title: "Team: Alpha (222222) · Member",
+        title: "Team: Alpha · ID 222222 · Member",
+        state: "off",
+      },
+      {
+        id: connectRegistryTeamScope("33333333-3333-4333-8333-333333333333"),
+        title: "Team: Alpha · ID 111111 · ID 333333 · Team admin",
         state: "off",
       },
     ]);

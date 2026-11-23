@@ -194,6 +194,8 @@ export type ConnectRegistryTeamsStatus = "idle" | "loading" | "ready" | "error";
 export interface ConnectRegistryTeamChoice {
   readonly team: WsConnectMyTeam;
   readonly scope: ConnectRegistryScope;
+  readonly name: string;
+  readonly disambiguator: string | null;
   readonly displayName: string;
   readonly isUntouchedLegacyDefault: boolean;
 }
@@ -204,6 +206,8 @@ export type ConnectRegistrySpaceDescriptor =
   | {
       readonly kind: "team";
       readonly team: WsConnectMyTeam;
+      readonly name: string;
+      readonly disambiguator: string | null;
       readonly displayName: string;
     };
 
@@ -500,46 +504,96 @@ interface RegistrySelection {
 
 const EMPTY_TEAMS: ReadonlyArray<WsConnectMyTeam> = [];
 const EMPTY_TEAM_CHOICES: ReadonlyArray<ConnectRegistryTeamChoice> = [];
+const INITIAL_DISAMBIGUATOR_LENGTH = 6;
+
+function normalizeDestinationLabel(label: string): string {
+  return label.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function teamDisambiguator(
+  team: WsConnectMyTeam,
+  compactId: string,
+  length: number,
+): string | null {
+  if (length <= 0) return null;
+  if (length > compactId.length) return team.id;
+  return compactId.slice(0, length) || team.id;
+}
 
 /**
- * Formats teams for display. Teams whose names collide (case- and whitespace-insensitively) get a
- * short stable suffix taken from their team ID; unique names stay plain.
+ * Formats a team choice into its plain-text destination label, introducing a disambiguator with a
+ * fixed catalog word only when needed so literal team names cannot imitate generated labels.
+ */
+export function formatConnectRegistryTeamLabel(
+  choice: Pick<ConnectRegistryTeamChoice, "name" | "disambiguator">,
+  options?: { readonly idLabel?: string },
+): string {
+  if (!choice.disambiguator) return choice.name;
+  const idLabel = options?.idLabel ?? "ID";
+  return `${choice.name} · ${idLabel} ${choice.disambiguator}`;
+}
+
+/**
+ * Formats teams for display, checking uniqueness on the final formatted labels iteratively until
+ * every destination is distinct. Unique destinations keep their plain name without an identifier.
  */
 export function formatConnectRegistryTeamChoices(
   teams: ReadonlyArray<WsConnectMyTeam>,
+  options?: { readonly idLabel?: string },
 ): ReadonlyArray<ConnectRegistryTeamChoice> {
   if (teams.length === 0) return EMPTY_TEAM_CHOICES;
-  const groups = new Map<string, Array<WsConnectMyTeam>>();
-  for (const team of teams) {
-    const normalized = team.name.trim().toLowerCase();
-    const bucket = groups.get(normalized);
-    if (bucket) bucket.push(team);
-    else groups.set(normalized, [team]);
-  }
-  const suffixById = new Map<string, string>();
-  for (const group of groups.values()) {
-    if (group.length <= 1) continue;
-    const compact = group.map((entry) => entry.id.replaceAll("-", ""));
-    const maxLength = Math.max(...compact.map((id) => id.length));
-    let length = 6;
-    while (
-      length < maxLength &&
-      new Set(compact.map((id) => id.slice(0, length))).size < group.length
-    ) {
-      length += 1;
+  const idLabel = options?.idLabel ?? "ID";
+  const compactById = new Map(teams.map((team) => [team.id, team.id.replaceAll("-", "")]));
+  const lengthById = new Map<string, number>(teams.map((team) => [team.id, 0]));
+
+  for (;;) {
+    const groups = new Map<string, Array<WsConnectMyTeam>>();
+    for (const team of teams) {
+      const compactId = compactById.get(team.id) ?? team.id;
+      const disambiguator = teamDisambiguator(team, compactId, lengthById.get(team.id) ?? 0);
+      const finalLabel = formatConnectRegistryTeamLabel(
+        { name: team.name, disambiguator },
+        { idLabel },
+      );
+      const key = normalizeDestinationLabel(finalLabel);
+      const bucket = groups.get(key);
+      if (bucket) bucket.push(team);
+      else groups.set(key, [team]);
     }
-    for (const [index, entry] of group.entries()) {
-      const compactId = compact[index] ?? entry.id;
-      suffixById.set(entry.id, compactId.slice(0, length) || entry.id);
+
+    let changed = false;
+    for (const group of groups.values()) {
+      if (group.length <= 1) continue;
+      const withoutId = group.filter((entry) => (lengthById.get(entry.id) ?? 0) === 0);
+      if (withoutId.length > 0) {
+        for (const entry of withoutId) {
+          lengthById.set(entry.id, INITIAL_DISAMBIGUATOR_LENGTH);
+          changed = true;
+        }
+      } else {
+        for (const entry of group) {
+          const current = lengthById.get(entry.id) ?? INITIAL_DISAMBIGUATOR_LENGTH;
+          const compactLength = (compactById.get(entry.id) ?? entry.id).length;
+          if (current < compactLength + 1) {
+            lengthById.set(entry.id, current + 1);
+            changed = true;
+          }
+        }
+      }
     }
+    if (!changed) break;
   }
+
   const isSingleTeam = teams.length === 1;
   return teams.map((team) => {
-    const suffix = suffixById.get(team.id);
+    const compactId = compactById.get(team.id) ?? team.id;
+    const disambiguator = teamDisambiguator(team, compactId, lengthById.get(team.id) ?? 0);
     return {
       team,
       scope: connectRegistryTeamScope(team.id),
-      displayName: suffix ? `${team.name} (${suffix})` : team.name,
+      name: team.name,
+      disambiguator,
+      displayName: formatConnectRegistryTeamLabel({ name: team.name, disambiguator }, { idLabel }),
       isUntouchedLegacyDefault: isSingleTeam && team.legacyDefault && team.name === "Team",
     };
   });
@@ -555,7 +609,13 @@ export function describeConnectRegistrySpace(
     state.teamChoices.find((entry) => entry.scope === state.space) ??
     null;
   if (!choice || choice.isUntouchedLegacyDefault) return { kind: "legacy-team" };
-  return { kind: "team", team: choice.team, displayName: choice.displayName };
+  return {
+    kind: "team",
+    team: choice.team,
+    name: choice.name,
+    disambiguator: choice.disambiguator,
+    displayName: choice.displayName,
+  };
 }
 
 function sameAccountIdentity(left: RegistryAccount | null, right: RegistryAccount | null): boolean {

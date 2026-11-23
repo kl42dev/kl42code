@@ -639,50 +639,72 @@ it.effect(
     ),
 );
 
-it.effect("disambiguates teams that share the same name with a short stable id suffix", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const alphaOne: WsConnectMyTeam = {
-        id: "11111111-1111-4111-8111-111111111111",
-        name: "Alpha",
-        archivedAt: null,
-        legacyDefault: false,
-        role: "admin",
-      };
-      const alphaTwo: WsConnectMyTeam = {
-        id: "22222222-2222-4222-8222-222222222222",
-        name: "Alpha",
-        archivedAt: null,
-        legacyDefault: false,
-        role: "member",
-      };
-      using harness = yield* setupHarness([alphaOne, alphaTwo]);
-      yield* Effect.promise(async () => {
-        await using screen = await render(
-          <RegistryContext.Provider value={harness.registry}>
-            <ProjectRegistry
-              environmentId={envId}
-              projectId={ProjectId.make("unlinked-local")}
-              connected
-              savedEntries={[]}
-              inspected={null}
-            />
-          </RegistryContext.Provider>,
-        );
+it.effect(
+  "disambiguates teams that share the same name with a separate stable identifier element",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const alphaOne: WsConnectMyTeam = {
+          id: "11111111-1111-4111-8111-111111111111",
+          name: "Alpha",
+          archivedAt: null,
+          legacyDefault: false,
+          role: "admin",
+        };
+        const alphaTwo: WsConnectMyTeam = {
+          id: "22222222-2222-4222-8222-222222222222",
+          name: "Alpha",
+          archivedAt: null,
+          legacyDefault: false,
+          role: "member",
+        };
+        const spoofGenerated: WsConnectMyTeam = {
+          id: "33333333-3333-4333-8333-333333333333",
+          name: "Alpha · ID 111111",
+          archivedAt: null,
+          legacyDefault: false,
+          role: "admin",
+        };
+        using harness = yield* setupHarness([alphaOne, alphaTwo, spoofGenerated]);
+        yield* Effect.promise(async () => {
+          await using screen = await render(
+            <RegistryContext.Provider value={harness.registry}>
+              <ProjectRegistry
+                environmentId={envId}
+                projectId={ProjectId.make("unlinked-local")}
+                connected
+                savedEntries={[]}
+                inspected={null}
+              />
+            </RegistryContext.Provider>,
+          );
 
-        const picker = screen.getByRole("combobox", { name: "Library space" });
-        await expect.element(picker).toHaveTextContent("Private Library · Only you");
-        await picker.click();
-        await expect
-          .element(page.getByRole("option", { name: "Team: Alpha (111111) · Team admin" }))
-          .toBeVisible();
-        await page.getByRole("option", { name: "Team: Alpha (222222) · Member" }).click();
-        await expect
-          .element(screen.getByText("Connect registry project in team Alpha (222222)"))
-          .toBeVisible();
-      });
-    }),
-  ),
+          const picker = screen.getByRole("combobox", { name: "Library space" });
+          await expect.element(picker).toHaveTextContent("Private Library · Only you");
+          await picker.click();
+          const firstOption = page.getByRole("option", {
+            name: "Team: Alpha · ID 111111 · Team admin",
+          });
+          await expect.element(firstOption).toBeVisible();
+          expect(
+            firstOption.element().querySelector('[data-slot="team-id-badge"]')?.textContent,
+          ).toBe("ID 111111");
+          await expect
+            .element(
+              page.getByRole("option", {
+                name: "Team: Alpha · ID 111111 · ID 333333 · Team admin",
+              }),
+            )
+            .toBeVisible();
+          await page.getByRole("option", { name: "Team: Alpha · ID 222222 · Member" }).click();
+          const heading = screen.getByText(/Connect registry project in team Alpha · ID 222222/);
+          await expect.element(heading).toBeVisible();
+          expect(heading.element().querySelector('[data-slot="team-id-badge"]')?.textContent).toBe(
+            "ID 222222",
+          );
+        });
+      }),
+    ),
 );
 
 it.effect(
