@@ -10,8 +10,10 @@ import type {
   LibraryPackageId,
   LibraryRevisionFile,
   LibraryRevisionId,
+  LibraryRevisionSummary,
 } from "@t3tools/contracts/library";
 import type { LibraryPortableRevision } from "@t3tools/contracts/libraryPortable";
+import type { LibraryInspectionView } from "@t3tools/contracts/libraryRpc";
 import { RelayApi } from "@t3tools/contracts/relay";
 import {
   WS_CONNECT_TEAM_PATHS,
@@ -25,7 +27,7 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
-import { AtomRegistry } from "effect/reactivity";
+import { Atom, AtomRegistry } from "effect/reactivity";
 import { vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
@@ -34,7 +36,12 @@ import { render } from "../../../test/render";
 const mocks = vi.hoisted(() => ({
   run: vi.fn(),
   configured: true,
+  previewExportView: null as LibraryInspectionView | null,
+  exportedRevision: null as LibraryPortableRevision | null,
 }));
+
+const portableConfigAtom = Atom.make({ libraryPortable: 1 });
+const exportAllowedAtom = Atom.make(true);
 
 vi.mock("../../cloud/wsConnect", () => ({
   useHasConnectRegistryPublicConfig: () => mocks.configured,
@@ -46,6 +53,38 @@ vi.mock("../../lib/runtime", () => ({
   runtime: {
     runPromiseExit: <A, E>(effect: Effect.Effect<A, E, ManagedRelay.ManagedRelayClient>) =>
       mocks.run(effect),
+  },
+}));
+vi.mock(import("../../state/server"), async (original) => {
+  const mod = await original();
+  return {
+    ...mod,
+    serverEnvironment: {
+      ...mod.serverEnvironment,
+      configValueAtom: () => portableConfigAtom,
+    },
+  };
+});
+vi.mock("../../state/library", () => ({
+  library: {
+    previewExport: {
+      label: "library:previewExport",
+      permissionAtom: () => exportAllowedAtom,
+      run: () => Effect.sync(() => mocks.previewExportView),
+      atom: Atom.fn(() => Effect.sync(() => mocks.previewExportView)),
+    },
+    exportRevision: {
+      label: "library:exportRevision",
+      permissionAtom: () => exportAllowedAtom,
+      run: () => Effect.sync(() => mocks.exportedRevision),
+      atom: Atom.fn(() => Effect.sync(() => mocks.exportedRevision)),
+    },
+    importRevision: {
+      label: "library:importRevision",
+      permissionAtom: () => exportAllowedAtom,
+      run: () => Effect.die("unused"),
+      atom: Atom.fn(() => Effect.die("unused")),
+    },
   },
 }));
 vi.mock(import("../../state/environments"), async (original) => ({
@@ -60,6 +99,7 @@ vi.mock(import("../../state/environments"), async (original) => ({
 
 import { ConnectRegistrySettings } from "./ConnectRegistrySettings";
 import { ProjectRegistry } from "./ProjectRegistry";
+import { RegistryPublish } from "./RegistryPublish";
 
 const envId = EnvironmentId.make("env-1");
 const localProjectId = ProjectId.make("local-1");
@@ -170,13 +210,35 @@ function makeProject(name: string): ConnectRegistryProject {
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
+const localRevisionSummary: LibraryRevisionSummary = {
+  packageId,
+  revisionId: attributedRevisionId,
+  version: "2.0",
+  name: "Kit",
+  componentCount: 1,
+  fileCount: 1,
+  totalBytes: 12,
+  importedAt: "2026-11-22T12:00:00.000Z",
+};
+const localInspectionView: LibraryInspectionView = {
+  summary: localRevisionSummary,
+  components: [],
+  files: [fileDescriptor],
+  excluded: [],
+  alreadyImported: true,
+  sameVersionRevisions: [],
+};
+
 const setupHarness = Effect.fnUntraced(function* (
   teams: ReadonlyArray<WsConnectMyTeam>,
   options?: {
     readonly denyPrivateLists?: boolean;
+    readonly denyPublish?: boolean;
   },
 ) {
   mocks.configured = true;
+  mocks.previewExportView = localInspectionView;
+  mocks.exportedRevision = portableEnvelope;
   const registry = AtomRegistry.make();
   const requests: Array<{ route: string; space: string | undefined }> = [];
   const origin = "https://relay.test";
@@ -202,6 +264,25 @@ const setupHarness = Effect.fnUntraced(function* (
             _tag: "ConnectRegistrySpaceForbiddenError",
             code: "registry_space_forbidden",
           }),
+        ),
+      );
+    }
+    if (route === `POST /v1/registry/packages/${packageId}/revisions`) {
+      if (options?.denyPublish) {
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            json(403, {
+              _tag: "ConnectRegistrySpaceForbiddenError",
+              code: "registry_space_forbidden",
+            }),
+          ),
+        );
+      }
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          json(200, { revision: attributedSummary, created: true }),
         ),
       );
     }
@@ -432,6 +513,46 @@ it.effect(
           await expect.element(alert).toBeVisible();
           expect(alert.element().textContent).toContain("Private Library");
           expect(alert.element().textContent).not.toMatch(/team's Library|Returned to Private/);
+        });
+      }),
+    ),
+);
+
+it.effect(
+  "announces a denied team publish only once when RegistryPublish and ProjectRegistry are mounted together",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        using harness = yield* setupHarness([alphaTeam, betaTeam], { denyPublish: true });
+        yield* Effect.promise(async () => {
+          await using screen = await render(
+            <RegistryContext.Provider value={harness.registry}>
+              <div>
+                <RegistryPublish environmentId={envId} revision={localRevisionSummary} connected />
+                <ProjectRegistry
+                  environmentId={envId}
+                  projectId={ProjectId.make("unlinked-local")}
+                  connected
+                  savedEntries={[]}
+                  inspected={localRevisionSummary}
+                />
+              </div>
+            </RegistryContext.Provider>,
+          );
+
+          const picker = screen.getByRole("combobox", { name: "Library space" }).first();
+          await expect.element(picker).toBeVisible();
+          await picker.click();
+          await page.getByRole("option", { name: /Alpha/ }).click();
+
+          await screen.getByRole("button", { name: "Review publish" }).click();
+          await screen.getByRole("button", { name: /^Publish to / }).click();
+
+          const alerts = screen.getByRole("alert");
+          await expect.element(alerts.first()).toBeVisible();
+          expect(alerts.all().map((node) => node.element().textContent)).toEqual([
+            "You do not have access to do that in that team's Library. Returned to Private Library.",
+          ]);
         });
       }),
     ),

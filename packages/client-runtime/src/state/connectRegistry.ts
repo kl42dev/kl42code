@@ -607,11 +607,21 @@ interface InFlightSpaceLoad {
   needProjects: boolean;
 }
 
+function isSharedFallbackNotice(failure: ConnectRegistryFailure | null): boolean {
+  return (
+    failure !== null &&
+    (failure.kind === "space-forbidden" ||
+      failure.kind === "team-unavailable" ||
+      failure.kind === "origin-changed")
+  );
+}
+
 interface SpaceSlot {
   readonly key: string;
   readonly spaceKey: ConnectRegistrySpaceKey;
   generation: number;
   snapshot: ConnectRegistrySpaceSnapshot;
+  noticeOwner: symbol | null;
   inFlight: InFlightSpaceLoad | null;
   readonly pendingPages: WeakSet<object>;
 }
@@ -623,6 +633,7 @@ interface SharedStoreLoadInput {
   readonly mode: "ensure" | "refresh";
   readonly include: ConnectRegistryListOptions;
   readonly run: ConnectRegistryWorkflowOptions["run"];
+  readonly initiatorPanelId?: symbol;
 }
 
 const STALE = Symbol("connect-registry-stale");
@@ -651,6 +662,7 @@ class ConnectRegistrySharedStore {
   } | null = null;
   private readonly entries = new Map<string, SpaceSlot>();
   private readonly listeners = new Set<() => void>();
+  private readonly activePanels = new Set<symbol>();
   private readonly visibleLists = new Set<ConnectRegistryListOptions>();
 
   constructor(registry: AtomRegistry.AtomRegistry) {
@@ -669,11 +681,28 @@ class ConnectRegistrySharedStore {
     for (const listener of this.listeners) listener();
   }
 
-  subscribe(listener: () => void): () => void {
+  subscribe(listener: () => void, panelId?: symbol): () => void {
     this.listeners.add(listener);
+    if (panelId !== undefined) this.activePanels.add(panelId);
     return () => {
       this.listeners.delete(listener);
+      if (panelId !== undefined) this.activePanels.delete(panelId);
     };
+  }
+
+  shouldAnnounceNotice(
+    account: RegistryAccount | null,
+    spaceKey: ConnectRegistrySpaceKey,
+    panelId: symbol,
+  ): boolean {
+    if (!account) return true;
+    const slot = this.getOrCreateSlot(account, spaceKey);
+    if (!isSharedFallbackNotice(slot.snapshot.refreshError)) return true;
+    if (slot.noticeOwner !== null) {
+      return slot.noticeOwner === panelId;
+    }
+    const firstPanel = this.activePanels.values().next().value;
+    return firstPanel === undefined || firstPanel === panelId;
   }
 
   observeLists(include: ConnectRegistryListOptions): () => void {
@@ -710,9 +739,10 @@ class ConnectRegistrySharedStore {
     return this.version;
   }
 
-  applyOriginChanged(account: RegistryAccount): void {
+  applyOriginChanged(account: RegistryAccount, initiatorPanelId?: symbol): void {
     this.invalidateAll();
     const slot = this.getOrCreateSlot(account, "private");
+    slot.noticeOwner = initiatorPanelId ?? null;
     slot.snapshot = { ...emptySpaceSnapshot, refreshError: { kind: "origin-changed" } };
     this.registry.set(selectedRegistrySpaceAtom, {
       account,
@@ -736,6 +766,7 @@ class ConnectRegistrySharedStore {
     const slot = this.entries.get(key);
     const kind = slot?.snapshot.refreshError?.kind;
     if (!slot || (kind !== "space-forbidden" && kind !== "team-unavailable")) return;
+    slot.noticeOwner = null;
     slot.snapshot = { ...slot.snapshot, refreshError: null };
     this.emit();
   }
@@ -757,6 +788,7 @@ class ConnectRegistrySharedStore {
     guard?: {
       readonly expectedOrigin?: string | null;
       readonly expectedSlotGeneration?: number | null;
+      readonly initiatorPanelId?: symbol;
     },
   ): void {
     if (!sameAccountIdentity(this.account, account)) return;
@@ -795,6 +827,7 @@ class ConnectRegistrySharedStore {
       if (selection.space === "private") {
         this.version += 1;
         const slot = this.getOrCreateSlot(account, "private");
+        slot.noticeOwner = guard?.initiatorPanelId ?? null;
         slot.snapshot = { ...emptySpaceSnapshot, refreshError: resolvedFailure };
       }
       this.emit();
@@ -808,6 +841,7 @@ class ConnectRegistrySharedStore {
     if (selection.space === forbiddenSpace) {
       this.version += 1;
       const privateSlot = this.getOrCreateSlot(account, "private");
+      privateSlot.noticeOwner = guard?.initiatorPanelId ?? null;
       privateSlot.snapshot = {
         ...privateSlot.snapshot,
         ...(privateSlot.snapshot.availability.status === "unknown" && this.latestProbe
@@ -837,6 +871,7 @@ class ConnectRegistrySharedStore {
         spaceKey,
         generation: 0,
         snapshot: emptySpaceSnapshot,
+        noticeOwner: null,
         inFlight: null,
         pendingPages: new WeakSet(),
       };
@@ -868,6 +903,9 @@ class ConnectRegistrySharedStore {
     patch: Partial<ConnectRegistrySpaceSnapshot>,
   ): boolean {
     if (!this.isSlotCurrent(slot, generation)) return false;
+    if ("refreshError" in patch && patch.refreshError === null) {
+      slot.noticeOwner = null;
+    }
     slot.snapshot = { ...slot.snapshot, ...patch };
     this.emit();
     return true;
@@ -946,6 +984,7 @@ class ConnectRegistrySharedStore {
     capabilities: ConnectRegistryCapabilities | null,
     teams: ReadonlyArray<WsConnectMyTeam>,
     requestedSpace?: ConnectRegistryScope,
+    initiatorPanelId?: symbol,
   ): boolean {
     const selection = this.registry.get(registrySelectionAtom);
     const teamAvailable = teams.length > 0;
@@ -974,6 +1013,7 @@ class ConnectRegistrySharedStore {
     if (lostTeam) {
       if (selectedLost || evictedSelected) this.version += 1;
       const privateSlot = this.getOrCreateSlot(account, "private");
+      privateSlot.noticeOwner = initiatorPanelId ?? null;
       privateSlot.snapshot = {
         ...privateSlot.snapshot,
         ...(capabilities ? { availability: { status: "ready", capabilities } } : {}),
@@ -1013,6 +1053,7 @@ class ConnectRegistrySharedStore {
     readonly run: ConnectRegistryWorkflowOptions["run"];
     readonly capabilities?: ConnectRegistryCapabilities;
     readonly requestedSpace?: ConnectRegistryScope;
+    readonly initiatorPanelId?: symbol;
   }): Promise<{ readonly ok: boolean; readonly teams: ReadonlyArray<WsConnectMyTeam> | null }> {
     if (!sameAccountIdentity(this.account, input.account)) {
       return Promise.resolve({ ok: false, teams: null });
@@ -1070,6 +1111,7 @@ class ConnectRegistrySharedStore {
           input.capabilities ?? this.latestProbe?.capabilities ?? null,
           teams,
           input.requestedSpace,
+          input.initiatorPanelId,
         );
         return { ok: true, teams };
       } catch (error) {
@@ -1077,7 +1119,7 @@ class ConnectRegistrySharedStore {
           return { ok: false, teams: null };
         }
         if (error === ORIGIN_CHANGED) {
-          this.applyOriginChanged(account);
+          this.applyOriginChanged(account, input.initiatorPanelId);
           return { ok: false, teams: null };
         }
         const failure = classifyConnectRegistryFailure(error);
@@ -1261,6 +1303,7 @@ class ConnectRegistrySharedStore {
               if (lostTeam) {
                 if (selectedLost || evictedSelected) this.version += 1;
                 const privateSlot = this.getOrCreateSlot(account, "private");
+                privateSlot.noticeOwner = input.initiatorPanelId ?? null;
                 privateSlot.snapshot = {
                   ...privateSlot.snapshot,
                   availability: { status: "ready", capabilities },
@@ -1311,6 +1354,9 @@ class ConnectRegistrySharedStore {
               run: input.run,
               capabilities,
               requestedSpace: spaceKey,
+              ...(input.initiatorPanelId !== undefined
+                ? { initiatorPanelId: input.initiatorPanelId }
+                : {}),
             });
             if (spaceKey !== "private") {
               await pendingTeams;
@@ -1346,7 +1392,7 @@ class ConnectRegistrySharedStore {
       } catch (error) {
         if (error === STALE || !this.isSlotCurrent(slot, generation)) return;
         if (error === ORIGIN_CHANGED) {
-          this.applyOriginChanged(account);
+          this.applyOriginChanged(account, input.initiatorPanelId);
           return;
         }
         const failure = classifyConnectRegistryFailure(error);
@@ -1360,7 +1406,14 @@ class ConnectRegistrySharedStore {
           return;
         }
         if (probed && failure.kind === "space-forbidden") {
-          this.applySpaceForbidden(account, spaceKey, failure);
+          this.applySpaceForbidden(
+            account,
+            spaceKey,
+            failure,
+            input.initiatorPanelId !== undefined
+              ? { initiatorPanelId: input.initiatorPanelId }
+              : undefined,
+          );
           return;
         }
         this.updateSlot(slot, generation, {
@@ -1441,10 +1494,17 @@ function combineState(
   selection: RegistrySelection,
   shared: ConnectRegistrySpaceSnapshot,
   panel: PanelState,
+  announcesSharedNotice: boolean,
 ): ConnectRegistryState {
   const { account, space } = selection;
   const signedIn = account !== null;
   const activeTeam = signedIn ? findTeamForScope(selection.teams, space) : null;
+  const visibleRefreshError =
+    signedIn &&
+    shared.refreshError !== null &&
+    (announcesSharedNotice || !isSharedFallbackNotice(shared.refreshError))
+      ? shared.refreshError
+      : null;
   return {
     accountId: account?.id ?? null,
     scopeVersion: panel.scopeVersion,
@@ -1457,9 +1517,9 @@ function combineState(
     canManage: effectiveCanManage(selection),
     availability: signedIn ? shared.availability : { status: "signed-out" },
     refreshing: signedIn ? shared.refreshing : false,
-    refreshError: signedIn ? shared.refreshError : null,
+    refreshError: visibleRefreshError,
     busy: panel.busy || (signedIn ? shared.refreshing : false),
-    error: panel.error ?? (signedIn ? shared.refreshError : null),
+    error: panel.error ?? visibleRefreshError,
     packages: signedIn ? shared.packages : null,
     revisions: signedIn ? shared.revisions : null,
     projects: signedIn ? shared.projects : null,
@@ -1481,6 +1541,7 @@ function combineState(
 export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOptions) {
   const { registry, commands } = options;
   const sharedStore = getConnectRegistryStore(registry);
+  const panelId = Symbol("connect-registry-panel");
   let selection = registry.get(registrySelectionAtom);
   sharedStore.syncAccount(selection.account);
   let panel = emptyPanelState(0);
@@ -1488,20 +1549,36 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
   let lastSelection = selection;
   let lastShared = sharedStore.getSnapshot(selection.account, selection.space);
   let lastPanel = panel;
-  let state = combineState(selection, lastShared, panel);
+  let lastAnnouncesNotice = sharedStore.shouldAnnounceNotice(
+    selection.account,
+    selection.space,
+    panelId,
+  );
+  let state = combineState(selection, lastShared, panel, lastAnnouncesNotice);
   const listeners = new Set<() => void>();
   let detachSelection: (() => void) | null = null;
   let detachShared: (() => void) | null = null;
 
   const rebuildIfChanged = (): boolean => {
     const shared = sharedStore.getSnapshot(selection.account, selection.space);
-    if (selection === lastSelection && shared === lastShared && panel === lastPanel) {
+    const announcesNotice = sharedStore.shouldAnnounceNotice(
+      selection.account,
+      selection.space,
+      panelId,
+    );
+    if (
+      selection === lastSelection &&
+      shared === lastShared &&
+      panel === lastPanel &&
+      announcesNotice === lastAnnouncesNotice
+    ) {
       return false;
     }
     lastSelection = selection;
     lastShared = shared;
     lastPanel = panel;
-    state = combineState(selection, shared, panel);
+    lastAnnouncesNotice = announcesNotice;
+    state = combineState(selection, shared, panel, announcesNotice);
     return true;
   };
   const emit = () => {
@@ -1664,6 +1741,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
             sharedStore.applySpaceForbidden(owner, space, failure, {
               expectedOrigin,
               expectedSlotGeneration,
+              initiatorPanelId: panelId,
             });
             sync();
             throw SPACE_FORBIDDEN_HANDLED;
@@ -1705,7 +1783,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     } catch (error) {
       if (error === STALE || error === SPACE_FORBIDDEN_HANDLED || !isCurrent(scopeVersion)) return;
       if (error === ORIGIN_CHANGED) {
-        sharedStore.applyOriginChanged(owner);
+        sharedStore.applyOriginChanged(owner, panelId);
         return;
       }
       const failure = classifyConnectRegistryFailure(error);
@@ -1718,7 +1796,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         sharedStore.applyTerminalFailure(owner, status, failure);
         sync();
       } else if (failure.kind === "space-forbidden") {
-        sharedStore.applySpaceForbidden(owner, space, failure);
+        sharedStore.applySpaceForbidden(owner, space, failure, { initiatorPanelId: panelId });
         sync();
       } else {
         updatePanel({ error: failure });
@@ -1797,6 +1875,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       mode,
       include,
       run: options.run,
+      initiatorPanelId: panelId,
     });
   };
 
@@ -1815,7 +1894,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       listeners.add(listener);
       if (!detachSelection) {
         detachSelection = registry.subscribe(registrySelectionAtom, sync);
-        detachShared = sharedStore.subscribe(sync);
+        detachShared = sharedStore.subscribe(sync, panelId);
         sync();
       }
       return () => {
@@ -1839,6 +1918,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
         account: owner,
         expectedOrigin,
         run: options.run,
+        initiatorPanelId: panelId,
       });
     },
     selectSpace: async (

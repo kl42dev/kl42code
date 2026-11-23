@@ -2502,6 +2502,80 @@ describe("createConnectRegistryWorkflow", () => {
   );
 
   it.effect(
+    "announces a single shared denial notice when two workflows share the same registry",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const alphaTeam: WsConnectMyTeam = {
+            id: "11111111-1111-4111-8111-111111111111",
+            name: "Alpha",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "member",
+          };
+          const alphaScope = connectRegistryTeamScope(alphaTeam.id);
+
+          const {
+            workflow: publishWorkflow,
+            makeWorkflow,
+            signIn,
+          } = yield* harness({
+            "GET /v1/registry": () =>
+              json(200, { ...capabilities, teamScopes: true, publisherAttribution: true }),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: [alphaTeam] }),
+            "GET /v1/registry/packages": () => json(200, { packages: [], nextCursor: null }),
+            "GET /v1/registry/projects": () => json(200, { projects: [], nextCursor: null }),
+            [`POST ${publishRoute}`]: () =>
+              json(403, {
+                _tag: "ConnectRegistrySpaceForbiddenError",
+                code: "registry_space_forbidden",
+              }),
+          });
+          const projectWorkflow = makeWorkflow();
+          const stopPublish = publishWorkflow.subscribe(() => {});
+          const stopProject = projectWorkflow.subscribe(() => {});
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              stopPublish();
+              stopProject();
+            }),
+          );
+
+          signIn("account-1");
+          yield* Effect.promise(() =>
+            projectWorkflow.ensureLoaded(projectWorkflow.getSnapshot().scopeVersion),
+          );
+          yield* Effect.promise(() =>
+            publishWorkflow.selectSpace(publishWorkflow.getSnapshot().scopeVersion, alphaScope, {
+              packages: false,
+              projects: false,
+            }),
+          );
+          const alphaVersion = publishWorkflow.getSnapshot().scopeVersion;
+          yield* Effect.promise(() =>
+            publishWorkflow.previewPublish(alphaVersion, {
+              environmentId: source,
+              packageId,
+              revisionId,
+            }),
+          );
+          const review = publishWorkflow.getSnapshot().publish!;
+          yield* Effect.promise(() => publishWorkflow.confirmPublish(alphaVersion, review));
+
+          expect(publishWorkflow.getSnapshot()).toMatchObject({
+            space: "private",
+            error: { kind: "space-forbidden", target: "team" },
+          });
+          expect(projectWorkflow.getSnapshot()).toMatchObject({
+            space: "private",
+            error: null,
+            refreshError: null,
+          });
+        }),
+      ),
+  );
+
+  it.effect(
     "clears the view and returns to Private when the selected team disappears from GET /v1/ws-connect/teams",
     () =>
       Effect.scoped(
