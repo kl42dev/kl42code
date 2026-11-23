@@ -129,6 +129,12 @@ export interface ClaudeTurnObservations {
   readonly rootModels?: ReadonlySet<string>;
   // Ledger growth across every result this turn consumed, including steered segments.
   readonly ledger?: ClaudeLedgerUsage | undefined;
+  // Gateway message_start emits placeholder zeros; a zero-token non-local turn means no usage arrived.
+  readonly requirePositiveModelUsage?: boolean;
+  // Omit synthetic zero cacheCreationTokens on gateway routes whose upstream never reports cache writes.
+  readonly omitCacheCreation?: boolean;
+  // Omit reasoningTokens on gateway presets whose Messages wire does not carry them.
+  readonly omitReasoning?: boolean;
 }
 
 export function normalizeClaudeTurnTokenUsage(
@@ -144,25 +150,37 @@ export function normalizeClaudeTurnTokenUsage(
   earlierSegmentUsage: ReadonlyArray<unknown> = [],
   observed: ClaudeTurnObservations = {},
 ): TurnTokenUsage {
+  const isLocalCommand =
+    typeof result?.local_command === "string" && result.local_command.length > 0;
   const observedFields = {
     ...(observed.rootModels !== undefined && observed.rootModels.size > 0
       ? { models: [...observed.rootModels] }
       : {}),
-    ...(typeof result?.local_command === "string" && result.local_command.length > 0
-      ? { localCommand: true }
-      : {}),
+    ...(isLocalCommand ? { localCommand: true } : {}),
   };
   const finalUsage = result?.usage as Record<string, unknown> | undefined;
   const usage = withEarlierSegmentUsage(finalUsage ?? {}, earlierSegmentUsage);
   const uncachedInputTokens = finiteNonNegativeInteger(usage.input_tokens);
   const cachedInputTokens = finiteNonNegativeInteger(usage.cache_read_input_tokens);
-  const cacheCreationTokens = finiteNonNegativeInteger(usage.cache_creation_input_tokens);
+  const rawCacheCreationTokens = finiteNonNegativeInteger(usage.cache_creation_input_tokens);
+  const cacheCreationTokens =
+    observed.omitCacheCreation === true &&
+    (rawCacheCreationTokens === undefined || rawCacheCreationTokens === 0)
+      ? undefined
+      : rawCacheCreationTokens;
   const rawOutputTokens = finiteNonNegativeInteger(usage.output_tokens);
   const outputDetails = usage.output_tokens_details as Record<string, unknown> | undefined;
-  const thinkingTokens = finiteNonNegativeInteger(outputDetails?.thinking_tokens);
+  const thinkingTokens =
+    observed.omitReasoning === true
+      ? undefined
+      : finiteNonNegativeInteger(outputDetails?.thinking_tokens);
   const cachedInputContribution = usage.cache_read_input_tokens == null ? 0 : cachedInputTokens;
   const cacheCreationContribution =
-    usage.cache_creation_input_tokens == null ? 0 : cacheCreationTokens;
+    usage.cache_creation_input_tokens == null
+      ? 0
+      : rawCacheCreationTokens === undefined
+        ? undefined
+        : (cacheCreationTokens ?? 0);
   const inputTokens =
     uncachedInputTokens !== undefined &&
     cachedInputContribution !== undefined &&
@@ -181,7 +199,12 @@ export function normalizeClaudeTurnTokenUsage(
       (rawOutputTokens ?? 0) >
     0;
 
-  if (!hasKnownUsage || (result?.subtype !== "success" && !hasPositiveUsage)) {
+  if (
+    !hasKnownUsage ||
+    (!hasPositiveUsage &&
+      (result?.subtype !== "success" ||
+        (observed.requirePositiveModelUsage === true && !isLocalCommand)))
+  ) {
     return {
       usageStatus: "unavailable",
       usageScope: "main_agent",

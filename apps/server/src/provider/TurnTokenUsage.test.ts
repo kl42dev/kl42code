@@ -232,4 +232,172 @@ describe("billable native turn usage", () => {
       ),
     ).toMatchObject({ usageStatus: "complete", inputTokens: 9, outputTokens: 5 });
   });
+
+  it("omits dropped cache writes and Codex-inferred zeros on gateway presets while keeping observed counts", () => {
+    const policy = {
+      omitCacheCreation: true,
+      omitInferredZeroDetails: true,
+      omitReasoningForModel: (model: string | undefined) => model === "glm-5.3",
+      defaultUsageSpeed: "standard" as const,
+    };
+
+    // Missing optional fields: Codex fills cached/cacheWrite/reasoning with 0; none may be invented.
+    const omittedState = makeCodexTurnTokenUsageState(policy);
+    omittedState.activeTurnId = "turn-omitted";
+    accumulateCodexTurnTokenUsage(omittedState, "turn-omitted", {
+      total: {
+        totalTokens: 15,
+        inputTokens: 12,
+        cachedInputTokens: 0,
+        cacheWriteInputTokens: 0,
+        outputTokens: 3,
+        reasoningOutputTokens: 0,
+      },
+      last: {
+        totalTokens: 15,
+        inputTokens: 12,
+        cachedInputTokens: 0,
+        cacheWriteInputTokens: 0,
+        outputTokens: 3,
+        reasoningOutputTokens: 0,
+      },
+      modelContextWindow: 1_000_000,
+    });
+    expect(omittedState.byTurnId.get("turn-omitted")?.usageSpeed).toBe("standard");
+    expect(completeCodexTurnTokenUsage(omittedState, "turn-omitted", true, "glm-5.3")).toEqual({
+      usageStatus: "complete",
+      usageScope: "main_agent",
+      hasSubagents: false,
+      inputTokens: 12,
+      outputTokens: 3,
+      models: ["glm-5.3"],
+    });
+
+    // Two-request tool loop on glm-5.3-flash with observed cache read + reasoning, plus duplicate replay.
+    const flashState = makeCodexTurnTokenUsageState(policy);
+    flashState.activeTurnId = "turn-flash";
+    const round1 = {
+      total: {
+        totalTokens: 18,
+        inputTokens: 13,
+        cachedInputTokens: 2,
+        cacheWriteInputTokens: 0,
+        outputTokens: 5,
+        reasoningOutputTokens: 1,
+      },
+      last: {
+        totalTokens: 18,
+        inputTokens: 13,
+        cachedInputTokens: 2,
+        cacheWriteInputTokens: 0,
+        outputTokens: 5,
+        reasoningOutputTokens: 1,
+      },
+      modelContextWindow: 1_000_000,
+    };
+    const round2 = {
+      total: {
+        totalTokens: 39,
+        inputTokens: 30,
+        cachedInputTokens: 4,
+        cacheWriteInputTokens: 0,
+        outputTokens: 9,
+        reasoningOutputTokens: 2,
+      },
+      last: {
+        totalTokens: 21,
+        inputTokens: 17,
+        cachedInputTokens: 2,
+        cacheWriteInputTokens: 0,
+        outputTokens: 4,
+        reasoningOutputTokens: 1,
+      },
+      modelContextWindow: 1_000_000,
+    };
+    accumulateCodexTurnTokenUsage(flashState, "turn-flash", round1);
+    accumulateCodexTurnTokenUsage(flashState, "turn-flash", round1);
+    accumulateCodexTurnTokenUsage(flashState, "turn-flash", round2);
+    expect(flashState.byTurnId.get("turn-flash")?.requestTokenUsage).toEqual([
+      {
+        uncachedInputTokens: 11,
+        cachedInputTokens: 2,
+        cacheCreationTokens: 0,
+        outputTokens: 5,
+        reasoningTokens: 1,
+      },
+      {
+        uncachedInputTokens: 15,
+        cachedInputTokens: 2,
+        cacheCreationTokens: 0,
+        outputTokens: 4,
+        reasoningTokens: 1,
+      },
+    ]);
+    expect(completeCodexTurnTokenUsage(flashState, "turn-flash", true, "glm-5.3-flash")).toEqual({
+      usageStatus: "complete",
+      usageScope: "main_agent",
+      hasSubagents: false,
+      inputTokens: 30,
+      cachedInputTokens: 4,
+      outputTokens: 9,
+      reasoningTokens: 2,
+      models: ["glm-5.3-flash"],
+    });
+  });
+
+  it("treats placeholder-zero Claude gateway turns as unavailable and omits unsupported wire counters", () => {
+    expect(
+      normalizeClaudeTurnTokenUsage(
+        {
+          subtype: "success",
+          usage: {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+          },
+        },
+        false,
+        "completed",
+        [],
+        { requirePositiveModelUsage: true, omitReasoning: true },
+      ),
+    ).toEqual({
+      usageStatus: "unavailable",
+      usageScope: "main_agent",
+      hasSubagents: false,
+    });
+
+    expect(
+      normalizeClaudeTurnTokenUsage(
+        {
+          subtype: "success",
+          usage: {
+            input_tokens: 26,
+            cache_read_input_tokens: 4,
+            cache_creation_input_tokens: 0,
+            output_tokens: 9,
+            output_tokens_details: { thinking_tokens: 2 },
+          },
+        },
+        false,
+        "completed",
+        [],
+        {
+          rootModels: new Set(["glm-5.3-flash"]),
+          requirePositiveModelUsage: true,
+          omitCacheCreation: true,
+          omitReasoning: true,
+        },
+      ),
+    ).toEqual({
+      usageStatus: "complete",
+      usageScope: "main_agent",
+      hasSubagents: false,
+      models: ["glm-5.3-flash"],
+      inputTokens: 30,
+      cachedInputTokens: 4,
+      outputTokens: 9,
+    });
+  });
 });
