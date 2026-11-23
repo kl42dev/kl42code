@@ -40,6 +40,7 @@ import { CLAUDE_DRIVER } from "./claude-accounts";
 import { useSettingsEnvironmentFilter, type SettingsTarget } from "./settings-environment-filter";
 
 import { OmpProviderSettings } from "./OmpProviderSettings";
+import { PiDurableProviderSettings } from "./PiDurableProviderSettings";
 
 export function SettingsProviderAccountsRouteScreen() {
   const gt = useGT();
@@ -81,6 +82,10 @@ export function SettingsProviderAccountsRouteScreen() {
                   providers={managedProviders(environment, providersByEnvironment)}
                 />
               )}
+              <PiDurableProviderSettings
+                environment={environment}
+                providers={managedProviders(environment, providersByEnvironment)}
+              />
             </SettingsSection>
           ))
         )}

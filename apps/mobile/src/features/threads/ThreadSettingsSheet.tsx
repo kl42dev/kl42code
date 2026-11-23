@@ -288,6 +288,7 @@ type ThreadSettingsSubmenuPage =
   | { readonly kind: "runtime" };
 
 type ThreadSettingsSessionProps = {
+  readonly canTightenLiveRuntime?: boolean;
   readonly environmentId: EnvironmentId | null;
   readonly projectId: ProjectId | null;
   readonly cwd: string | null;
@@ -535,7 +536,16 @@ function ThreadSettingsSessionProvider(
     props.providerGroups.flatMap((group) => group.models).find((option) => isApplied(option)) ??
     null;
   const runtimeModeChoices = withManagedRuntimeModeLimits(
-    runtimeModeChoicesForSupportedModes(displayedModel?.supportedRuntimeModes),
+    runtimeModeChoicesForSupportedModes(
+      props.canTightenLiveRuntime
+        ? (providerThreadRuntimeModes(
+            config?.providers.find(
+              ({ instanceId }) =>
+                instanceId === (displayedModel?.selection ?? props.selectedModel)?.instanceId,
+            ),
+          ) ?? displayedModel?.supportedRuntimeModes)
+        : displayedModel?.supportedRuntimeModes,
+    ),
     [config?.managedPolicy],
     messages,
   );
@@ -1579,6 +1589,7 @@ export function ExistingThreadSettingsRouteScreen({
       }}
       runtimeMode={runtimeModeControls.runtimeMode}
       onUpdateRuntimeMode={runtimeModeControls.onUpdateRuntimeMode}
+      canTightenLiveRuntime
       onClose={() => navigation.goBack()}
     />
   );
@@ -1614,3 +1625,4 @@ export function NewTaskThreadSettingsRouteScreen() {
     />
   );
 }
+import { providerThreadRuntimeModes } from "@t3tools/client-runtime/managed-provider-host";

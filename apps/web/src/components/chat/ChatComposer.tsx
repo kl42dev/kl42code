@@ -952,7 +952,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const { modes: compatibleRuntimeModes, mode: compatibleRuntimeMode } =
     resolveCompatibleRuntimeMode(
       runtimeMode,
-      selectedProviderEntry?.snapshot.supportedRuntimeModes,
+      activeThread === null || activeThread === undefined
+        ? selectedProviderEntry?.snapshot.supportedRuntimeModes
+        : providerThreadRuntimeModes(selectedProviderEntry?.snapshot),
     );
   // Modes above an administrator's ceiling stay listed, disabled with the reason.
   const compatibleRuntimeModeOptions = resolveRuntimeModeOptions(
@@ -4037,3 +4039,4 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     </form>
   );
 });
+import { providerThreadRuntimeModes } from "@t3tools/client-runtime/managed-provider-host";

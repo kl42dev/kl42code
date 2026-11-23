@@ -81,6 +81,7 @@ import {
   isJsonToolText,
   toolCallLines,
   turnItemOutputImages,
+  turnItemImageStagingFailures,
   turnItemOutputText,
 } from "@t3tools/client-runtime/work-log/item-detail";
 import { useTurnItemDetail } from "../../state/queries";
@@ -1379,6 +1380,11 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
                 )}
               </Text>
             ) : null}
+            {turnItemImageStagingFailures(shownItem, messages).map(({ imageIndex, message }) => (
+              <Text className="text-warning-foreground" key={imageIndex}>
+                {message}
+              </Text>
+            ))}
             {streamsOutput ? null : exitLine}
           </ScrollView>
           {streamsOutput ? (
