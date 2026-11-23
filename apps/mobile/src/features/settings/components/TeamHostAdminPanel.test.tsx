@@ -259,7 +259,9 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
 
     expect(buttons.get("Start link")?.disabled).toBe(true);
     expect(buttons.get("Detach team")?.disabled).toBe(true);
-    expect(container.textContent).toContain("Partial detach for Beta.");
+    expect(buttons.has("\u2068Beta\u2069 (22222222) · Member")).toBe(true);
+    expect(container.textContent).toContain("Hosts linked to \u2068Beta\u2069 (22222222)");
+    expect(container.textContent).toContain("Partial detach for \u2068Beta\u2069 (22222222).");
     expect(container.textContent).toContain("Relay: stopped new access.");
     expect(container.textContent).toContain(
       "Host: failed. Active sessions may continue until their lease expires.",
@@ -304,8 +306,8 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
     };
 
     act(() => root.render(<TeamHostRows view={multiView} />));
-    expect(container.textContent).toContain("Alpha");
-    expect(container.textContent).toContain("Beta");
+    expect(container.textContent).toContain("\u2068Alpha\u2069 (11111111)");
+    expect(container.textContent).toContain("\u2068Beta\u2069 (22222222)");
 
     const singleView: TeamHostDirectoryView = {
       ...multiView,

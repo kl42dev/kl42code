@@ -42,7 +42,7 @@ type TeamHostSendResult = "sent" | "unavailable" | "unconfirmed";
 export interface TeamHostWorkspaceView {
   readonly key: number;
   readonly label: string;
-  readonly teamName: string | null;
+  readonly teamLabel: string | null;
   readonly phase: TeamHostWorkspacePhase;
   readonly canSend: boolean;
   readonly shell: Atom.Atom<AsyncResult.AsyncResult<OrchestrationV2ShellSnapshot | null, unknown>>;

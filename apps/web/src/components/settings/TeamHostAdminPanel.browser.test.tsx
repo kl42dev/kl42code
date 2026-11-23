@@ -208,10 +208,14 @@ describe("TeamHostAdminPanel", () => {
       { router: false },
     );
 
+    expect(screen.getByRole("button", { name: "Beta (22222222) · Member" }).query()).not.toBeNull();
+    expect(
+      screen.getByRole("heading", { name: "Hosts linked to \u2068Beta\u2069 (22222222)" }).query(),
+    ).not.toBeNull();
     await expect
       .element(
         screen.getByText(
-          "You are a member of \u2068Beta\u2069. Only team administrators can link hosts or manage grants for this team.",
+          "You are a member of \u2068Beta\u2069 (22222222). Only team administrators can link hosts or manage grants for this team.",
         ),
       )
       .toBeVisible();
@@ -219,7 +223,9 @@ describe("TeamHostAdminPanel", () => {
     await expect.element(screen.getByRole("button", { name: "Start link" })).toBeDisabled();
     await expect.element(screen.getByRole("button", { name: "Detach team" })).toBeDisabled();
     const alert = screen.getByRole("alert");
-    await expect.element(alert.getByText("Partial detach for Beta.")).toBeVisible();
+    await expect
+      .element(alert.getByText("Partial detach for \u2068Beta\u2069 (22222222)."))
+      .toBeVisible();
     await expect.element(alert.getByText("Relay: stopped new access.")).toBeVisible();
     await expect
       .element(

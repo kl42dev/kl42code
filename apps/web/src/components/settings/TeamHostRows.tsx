@@ -1,4 +1,7 @@
-import type { TeamHostDirectoryView } from "@t3tools/client-runtime/relay/team-host-settings";
+import {
+  formatTeamHostTeamLabel,
+  type TeamHostDirectoryView,
+} from "@t3tools/client-runtime/relay/team-host-settings";
 import { useGT } from "gt-react";
 
 import { Button } from "../ui/button";
@@ -6,14 +9,14 @@ import { Button } from "../ui/button";
 function groupRowsByTeam(rows: TeamHostDirectoryView["rows"]) {
   const groups: Array<{
     readonly teamId: string;
-    readonly teamName: string;
+    readonly teamName: string | null;
     readonly rows: Array<TeamHostDirectoryView["rows"][number]>;
   }> = [];
   const byTeam = new Map<string, (typeof groups)[number]>();
   for (const row of rows) {
     let group = byTeam.get(row.teamId);
     if (!group) {
-      group = { teamId: row.teamId, teamName: row.teamName ?? row.teamId, rows: [] };
+      group = { teamId: row.teamId, teamName: row.teamName, rows: [] };
       byTeam.set(row.teamId, group);
       groups.push(group);
     }
@@ -56,7 +59,7 @@ export function TeamHostRows({ view }: { readonly view: TeamHostDirectoryView })
           {groups.map((group) => (
             <div key={group.teamId} className="space-y-1">
               <h4 className="break-all text-xs font-medium text-muted-foreground">
-                {group.teamName}
+                {formatTeamHostTeamLabel(group.teamId, group.teamName)}
               </h4>
               <ul className="divide-y divide-border">
                 {group.rows.map((row) => (

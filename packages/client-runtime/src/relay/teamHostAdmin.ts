@@ -69,6 +69,7 @@ export {
   createTeamHostAdminEnvironmentAccess,
   createTeamHostTrustedAdmin,
 } from "./teamHostAdminEnvironment.ts";
+export { formatTeamHostShortTeamId, formatTeamHostTeamLabel } from "./teamHostLabels.ts";
 
 export type TeamHostAdminProfile = TeamHostRelayProfile;
 export type TeamHostScopedLink = NonNullable<TeamHostScopedDirectory["links"]>[number];
@@ -123,18 +124,6 @@ function mergeInstallationHostsPage(
   for (const host of existing) byId.set(host.enrollmentId, host);
   for (const host of incoming) byId.set(host.enrollmentId, host);
   return [...byId.values()];
-}
-
-const UUID_TEAM_ID_PREFIX = /^[0-9a-f]{8}-[0-9a-f]{4}-/iu;
-
-export function formatTeamHostShortTeamId(teamId: string): string {
-  if (UUID_TEAM_ID_PREFIX.test(teamId)) return teamId.slice(0, 8);
-  if (teamId.length <= 12) return teamId;
-  return `${teamId.slice(0, 4)}…${teamId.slice(-4)}`;
-}
-
-export function isolateTeamDisplayName(name: string): string {
-  return `\u2068${name}\u2069`;
 }
 
 export function splitTeamHostVisibilitySummary(

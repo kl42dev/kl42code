@@ -39,7 +39,7 @@ export function TeamHostWorkspace({
     <View className="gap-3 border-t border-border-subtle pt-4">
       <View className="flex-row flex-wrap items-center justify-between gap-2">
         <Text className="text-sm font-t3-semibold text-foreground">
-          {workspace.teamName ? `${workspace.label} · ${workspace.teamName}` : workspace.label}
+          {workspace.teamLabel ? `${workspace.label} · ${workspace.teamLabel}` : workspace.label}
         </Text>
         <Button size="compact" onPress={close} label={gt("Back to team servers")} />
       </View>

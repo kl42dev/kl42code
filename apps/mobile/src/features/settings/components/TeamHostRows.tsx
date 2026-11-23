@@ -1,4 +1,7 @@
-import type { TeamHostDirectoryView } from "@t3tools/client-runtime/relay/team-host-settings";
+import {
+  formatTeamHostTeamLabel,
+  type TeamHostDirectoryView,
+} from "@t3tools/client-runtime/relay/team-host-settings";
 import { useGT } from "gt-react-native";
 import { View } from "react-native";
 
@@ -8,14 +11,14 @@ import { Button } from "../../../components/ui/Button";
 function groupRowsByTeam(rows: TeamHostDirectoryView["rows"]) {
   const groups: Array<{
     readonly teamId: string;
-    readonly teamName: string;
+    readonly teamName: string | null;
     readonly rows: Array<TeamHostDirectoryView["rows"][number]>;
   }> = [];
   const byTeam = new Map<string, (typeof groups)[number]>();
   for (const row of rows) {
     let group = byTeam.get(row.teamId);
     if (!group) {
-      group = { teamId: row.teamId, teamName: row.teamName ?? row.teamId, rows: [] };
+      group = { teamId: row.teamId, teamName: row.teamName, rows: [] };
       byTeam.set(row.teamId, group);
       groups.push(group);
     }
@@ -60,7 +63,7 @@ export function TeamHostRows({ view }: { readonly view: TeamHostDirectoryView })
         ? groups.map((group) => (
             <View key={group.teamId} className="gap-2">
               <Text className="text-xs font-t3-semibold text-foreground-muted">
-                {group.teamName}
+                {formatTeamHostTeamLabel(group.teamId, group.teamName)}
               </Text>
               {group.rows.map((row) => (
                 <TeamHostRow key={row.key} row={row} view={view} />

@@ -462,7 +462,9 @@ describe("team host settings", () => {
         yield* Effect.promise(() => settings.connect(registry, listed.rows[1]!.target));
         const connectedBeta = yield* when((view) => view.rows[1]?.handle !== undefined);
         expect(connectedBeta.rows[0]?.handle).toBeUndefined();
-        expect(settings.workspace(registry, connectedBeta.rows[1]!)?.teamName).toBe("Beta");
+        expect(settings.workspace(registry, connectedBeta.rows[1]!)).toMatchObject({
+          teamLabel: "\u2068Beta\u2069 (22222222)",
+        });
 
         // Changing Beta's approvalId drops its cached handle without touching Alpha.
         const betaReapproved: TeamHostTarget = { ...betaTarget, approvalId: "approval-2" };
@@ -474,7 +476,7 @@ describe("team host settings", () => {
   );
 
   it.effect(
-    "omits teamName from the workspace view for a single-team user on a capable relay",
+    "omits the team label from the workspace view for a single-team user on a capable relay",
     () =>
       Effect.gen(function* () {
         const { registry, settings, directory, when } = yield* setup();
@@ -491,7 +493,7 @@ describe("team host settings", () => {
         expect(listed.multiTeam).toBe(false);
         yield* Effect.promise(() => settings.connect(registry, listed.rows[0]!.target));
         const connected = yield* when((view) => view.rows[0]?.handle !== undefined);
-        expect(settings.workspace(registry, connected.rows[0]!)?.teamName).toBeNull();
+        expect(settings.workspace(registry, connected.rows[0]!)?.teamLabel).toBeNull();
       }),
   );
 });

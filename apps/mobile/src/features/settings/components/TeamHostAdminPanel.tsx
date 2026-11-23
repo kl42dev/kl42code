@@ -3,7 +3,7 @@ import {
   classifyLinkTargetSupport,
   deriveTeamHostLinkPanelVisibility,
   formatTeamHostShortTeamId,
-  isolateTeamDisplayName,
+  formatTeamHostTeamLabel,
   shouldShowInstallationHostsSection,
   splitInstallationHostTeams,
   splitTeamHostVisibilitySummary,
@@ -17,6 +17,7 @@ import {
   type TeamHostDisableOutcome,
   type TeamHostGrantTarget,
 } from "@t3tools/client-runtime/relay/team-host-admin";
+import { isolateBidiText } from "@t3tools/client-runtime/state/connectRegistry";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { WsConnectAdminUser } from "@t3tools/contracts/wsConnectAuth";
 import { useGT } from "gt-react-native";
@@ -179,24 +180,16 @@ export function TeamHostAdminPanel({
         <View className="gap-1">
           <Text className="text-xs text-foreground-muted">{gt("Team")}</Text>
           <View className="flex-row flex-wrap gap-2">
-            {teams.map((team) => {
-              const hasDuplicateName = teams.some(
-                (other) => other.id !== team.id && other.name === team.name,
-              );
-              const nameLabel = hasDuplicateName
-                ? `${isolateTeamDisplayName(team.name)} (${formatTeamHostShortTeamId(team.id)})`
-                : isolateTeamDisplayName(team.name);
-              return (
-                <Button
-                  key={team.id}
-                  size="compact"
-                  tone={team.id === selectedTeamId ? "primary" : "secondary"}
-                  label={`${nameLabel} · ${team.role === "admin" ? gt("Team admin") : gt("Member")}`}
-                  disabled={busy}
-                  onPress={() => void controller.selectTeam(team.id)}
-                />
-              );
-            })}
+            {teams.map((team) => (
+              <Button
+                key={team.id}
+                size="compact"
+                tone={team.id === selectedTeamId ? "primary" : "secondary"}
+                label={`${formatTeamHostTeamLabel(team.id, team.name)} · ${team.role === "admin" ? gt("Team admin") : gt("Member")}`}
+                disabled={busy}
+                onPress={() => void controller.selectTeam(team.id)}
+              />
+            ))}
           </View>
         </View>
       ) : null}
@@ -205,7 +198,7 @@ export function TeamHostAdminPanel({
         <Text className="text-xs text-foreground-muted">
           {gt(
             "You are a member of {team}. Only team administrators can link hosts or manage grants for this team.",
-            { team: isolateTeamDisplayName(activeTeam.name) },
+            { team: formatTeamHostTeamLabel(activeTeam.id, activeTeam.name) },
           )}
         </Text>
       ) : null}
@@ -251,6 +244,7 @@ export function TeamHostAdminPanel({
         <TeamAdminLinkSection
           key={activeTeam.id}
           controller={controller}
+          teamId={activeTeam.id}
           teamName={activeTeam.name}
           isTeamAdmin={isTeamAdmin}
           busy={busy}
@@ -332,16 +326,14 @@ export function TeamHostAdminPanel({
               </Text>
               <View className="gap-1 border-b border-border-subtle pb-2">
                 <Text className="text-sm text-foreground">
-                  {isolateTeamDisplayName(teamNameForId(installed.teamId))} (
-                  {formatTeamHostShortTeamId(installed.teamId)}) ·{" "}
+                  {formatTeamHostTeamLabel(installed.teamId, teamNameForId(installed.teamId))} ·{" "}
                   <ProfileLabel profile={installed.profile} /> · {gt("Primary team")}
                 </Text>
               </View>
               {hostLinks.map((link) => (
                 <View key={link.teamId} className="gap-2 border-b border-border-subtle pb-2">
                   <Text className="text-sm text-foreground">
-                    {isolateTeamDisplayName(link.teamName)} (
-                    {formatTeamHostShortTeamId(link.teamId)}) ·{" "}
+                    {formatTeamHostTeamLabel(link.teamId, link.teamName)} ·{" "}
                     <ProfileLabel profile={link.profile} />
                   </Text>
                   <Text selectable className="text-xs text-foreground-muted">
@@ -514,6 +506,7 @@ export function TeamHostAdminPanel({
 
 function TeamAdminLinkSection({
   controller,
+  teamId,
   teamName,
   isTeamAdmin,
   busy,
@@ -531,6 +524,7 @@ function TeamAdminLinkSection({
   hosts,
 }: {
   readonly controller: TeamHostAdminController;
+  readonly teamId: string;
   readonly teamName: string;
   readonly isTeamAdmin: boolean;
   readonly busy: boolean;
@@ -548,6 +542,7 @@ function TeamAdminLinkSection({
   readonly hosts: ReadonlyMap<EnvironmentId, TeamHostAdminHostChoice>;
 }) {
   const gt = useGT();
+  const teamLabel = formatTeamHostTeamLabel(teamId, teamName);
   const [draftEnrollmentId, setDraftEnrollmentId] = useState<string | null>(null);
   const [profileSelection, setProfileSelection] = useState<{
     readonly reset: number;
@@ -579,7 +574,7 @@ function TeamAdminLinkSection({
   return (
     <View className="gap-3 rounded-xl border border-border-subtle p-3">
       <Text className="text-sm font-t3-semibold text-foreground">
-        {gt("Hosts linked to {team}", { team: isolateTeamDisplayName(teamName) })}
+        {gt("Hosts linked to {team}", { team: teamLabel })}
       </Text>
       {teamLinks.length > 0 ? (
         teamLinks.map((link) => (
@@ -623,7 +618,7 @@ function TeamAdminLinkSection({
         ))
       ) : (
         <Text className="text-xs text-foreground-muted">
-          {gt("No hosts are linked to {team} yet.", { team: isolateTeamDisplayName(teamName) })}
+          {gt("No hosts are linked to {team} yet.", { team: teamLabel })}
         </Text>
       )}
 
@@ -633,8 +628,7 @@ function TeamAdminLinkSection({
             {gt("Waiting for host administrator approval")}
           </Text>
           <Text className="text-xs text-foreground-muted">
-            {gt("Team")}: {isolateTeamDisplayName(pendingLink.teamName)} (
-            {formatTeamHostShortTeamId(pendingLink.teamId)})
+            {gt("Team")}: {formatTeamHostTeamLabel(pendingLink.teamId, pendingLink.teamName)}
           </Text>
           <Text selectable className="text-xs text-foreground-muted">
             {gt("Enrollment ID")}: {pendingLink.enrollmentId}
@@ -687,7 +681,7 @@ function TeamAdminLinkSection({
       ) : (
         <View className="gap-2 border-t border-border-subtle pt-3">
           <Text className="text-sm font-t3-semibold text-foreground">
-            {gt("Link an additional host to {team}", { team: isolateTeamDisplayName(teamName) })}
+            {gt("Link an additional host to {team}", { team: teamLabel })}
           </Text>
           <Text className="text-sm text-foreground">{gt("Host enrollment ID")}</Text>
           <AppTextInput
@@ -859,7 +853,7 @@ function HostLinkApprovalSection({
     const shortTeamId = formatTeamHostShortTeamId(review.teamId);
     const summaryParts = splitTeamHostVisibilitySummary(review.visibility.summary, review.teamName);
     const summaryText = summaryParts
-      ? `${summaryParts.before}${isolateTeamDisplayName(summaryParts.name)}${summaryParts.after}`
+      ? `${summaryParts.before}${isolateBidiText(summaryParts.name)}${summaryParts.after}`
       : review.visibility.summary;
     return (
       <View className="gap-2 border-t border-border-subtle pt-3">
@@ -869,7 +863,7 @@ function HostLinkApprovalSection({
         <View className="gap-0.5">
           <Text className="text-xs text-foreground-muted">{gt("Team")}</Text>
           <Text className="text-sm font-t3-semibold text-foreground">
-            {isolateTeamDisplayName(review.teamName)} ({shortTeamId})
+            {formatTeamHostTeamLabel(review.teamId, review.teamName)}
           </Text>
         </View>
         <View className="gap-0.5">
@@ -903,14 +897,14 @@ function HostLinkApprovalSection({
                 ? gt(
                     "Approved {team} ({teamId}) on this host. Complete the link on the relay above.",
                     {
-                      team: isolateTeamDisplayName(review.teamName),
+                      team: isolateBidiText(review.teamName),
                       teamId: shortTeamId,
                     },
                   )
                 : gt(
                     "Approved {team} ({teamId}) on this host. Send this signed proof to the initiating team administrator to complete the link on the relay.",
                     {
-                      team: isolateTeamDisplayName(review.teamName),
+                      team: isolateBidiText(review.teamName),
                       teamId: shortTeamId,
                     },
                   )}
@@ -1014,13 +1008,14 @@ export function DetachResultBanner({
   const bothFailed = result.relay === "failed" && result.host === "failed";
   const isAlert = !bothDetached;
 
+  const team = formatTeamHostTeamLabel(result.teamId, result.teamName);
   const summary = bothDetached
-    ? gt("Detached {team} on both the relay and the host.", { team: result.teamName })
+    ? gt("Detached {team} on both the relay and the host.", { team })
     : bothFailed
       ? gt("Could not detach {team}. Refresh the status before trying again.", {
-          team: result.teamName,
+          team,
         })
-      : gt("Partial detach for {team}.", { team: result.teamName });
+      : gt("Partial detach for {team}.", { team });
 
   const relayStatus =
     result.relay === "detached"
@@ -1178,8 +1173,7 @@ function InstallationHostsSection({
                     {item.enrollmentId}
                   </Text>
                   <Text className="text-xs text-foreground-muted">
-                    {gt("Primary team")}: {isolateTeamDisplayName(anchor.name)} (
-                    {formatTeamHostShortTeamId(anchor.teamId)})
+                    {gt("Primary team")}: {formatTeamHostTeamLabel(anchor.teamId, anchor.name)}
                     {anchor.archived ? ` · ${gt("Archived")}` : ""}
                   </Text>
                   {extraLinks.length > 0 ? (
@@ -1188,7 +1182,7 @@ function InstallationHostsSection({
                       {extraLinks
                         .map(
                           (link) =>
-                            `${isolateTeamDisplayName(link.name)} (${formatTeamHostShortTeamId(link.teamId)})${link.archived ? ` · ${gt("Archived")}` : ""}`,
+                            `${formatTeamHostTeamLabel(link.teamId, link.name)}${link.archived ? ` · ${gt("Archived")}` : ""}`,
                         )
                         .join(", ")}
                     </Text>

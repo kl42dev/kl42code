@@ -28,6 +28,7 @@ import {
 } from "../connection/teamHostConnections.ts";
 import { createRuntimeCommand, runAtomCommand } from "../state/runtime.ts";
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
+import { formatTeamHostTeamLabel } from "./teamHostLabels.ts";
 import {
   sendTeamHostMessage,
   teamHostShell,
@@ -37,6 +38,7 @@ import {
 } from "./teamHostWorkspace.ts";
 
 export type { TeamHostWorkspaceView } from "./teamHostWorkspace.ts";
+export { formatTeamHostTeamLabel } from "./teamHostLabels.ts";
 
 type AccountSession = Extract<ManagedRelaySession, { readonly kind: "ws-connect" }>;
 interface TeamHostDirectoryRow {
@@ -375,7 +377,7 @@ export function createTeamHostSettings<R, E>(
       if (!handle || !workspace) return null;
       return {
         label: row.label,
-        teamName: row.multiTeam ? row.teamName : null,
+        teamLabel: row.multiTeam ? formatTeamHostTeamLabel(row.teamId, row.teamName) : null,
         ...workspace,
         phase,
         canSend:

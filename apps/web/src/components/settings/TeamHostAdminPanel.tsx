@@ -3,7 +3,7 @@ import {
   classifyLinkTargetSupport,
   deriveTeamHostLinkPanelVisibility,
   formatTeamHostShortTeamId,
-  isolateTeamDisplayName,
+  formatTeamHostTeamLabel,
   shouldShowInstallationHostsSection,
   splitInstallationHostTeams,
   splitTeamHostVisibilitySummary,
@@ -17,6 +17,7 @@ import {
   type TeamHostDisableOutcome,
   type TeamHostGrantTarget,
 } from "@t3tools/client-runtime/relay/team-host-admin";
+import { isolateBidiText } from "@t3tools/client-runtime/state/connectRegistry";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { WsConnectAdminUser } from "@t3tools/contracts/wsConnectAuth";
 import { useGT } from "gt-react";
@@ -177,28 +178,23 @@ export function TeamHostAdminPanel({
         <div className="space-y-1">
           <p className="text-xs text-muted-foreground">{gt("Team")}</p>
           <div className="flex flex-wrap gap-2" aria-label={gt("Choose a team")} role="group">
-            {teams.map((team) => {
-              const hasDuplicateName = teams.some(
-                (other) => other.id !== team.id && other.name === team.name,
-              );
-              return (
-                <Button
-                  key={team.id}
-                  size="sm-multiline"
-                  className="max-w-full min-w-0 break-all text-left"
-                  variant={team.id === selectedTeamId ? "default" : "outline"}
-                  aria-pressed={team.id === selectedTeamId}
-                  disabled={busy}
-                  onClick={() => void controller.selectTeam(team.id)}
-                >
-                  <span>
-                    <bdi>{team.name}</bdi>
-                    {hasDuplicateName ? ` (${formatTeamHostShortTeamId(team.id)})` : ""} ·{" "}
-                    {team.role === "admin" ? gt("Team admin") : gt("Member")}
-                  </span>
-                </Button>
-              );
-            })}
+            {teams.map((team) => (
+              <Button
+                key={team.id}
+                size="sm-multiline"
+                className="max-w-full min-w-0 break-all text-left"
+                variant={team.id === selectedTeamId ? "default" : "outline"}
+                aria-pressed={team.id === selectedTeamId}
+                disabled={busy}
+                onClick={() => void controller.selectTeam(team.id)}
+              >
+                <span>
+                  <bdi>{team.name}</bdi>
+                  {` (${formatTeamHostShortTeamId(team.id)})`} ·{" "}
+                  {team.role === "admin" ? gt("Team admin") : gt("Member")}
+                </span>
+              </Button>
+            ))}
           </div>
         </div>
       ) : null}
@@ -207,7 +203,7 @@ export function TeamHostAdminPanel({
         <p className="break-words text-xs text-muted-foreground">
           {gt(
             "You are a member of {team}. Only team administrators can link hosts or manage grants for this team.",
-            { team: isolateTeamDisplayName(activeTeam.name) },
+            { team: formatTeamHostTeamLabel(activeTeam.id, activeTeam.name) },
           )}
         </p>
       ) : null}
@@ -261,6 +257,7 @@ export function TeamHostAdminPanel({
         <TeamAdminLinkSection
           key={activeTeam.id}
           controller={controller}
+          teamId={activeTeam.id}
           teamName={activeTeam.name}
           isTeamAdmin={isTeamAdmin}
           busy={busy}
@@ -523,6 +520,7 @@ export function TeamHostAdminPanel({
 
 function TeamAdminLinkSection({
   controller,
+  teamId,
   teamName,
   isTeamAdmin,
   busy,
@@ -540,6 +538,7 @@ function TeamAdminLinkSection({
   hosts,
 }: {
   readonly controller: TeamHostAdminController;
+  readonly teamId: string;
   readonly teamName: string;
   readonly isTeamAdmin: boolean;
   readonly busy: boolean;
@@ -557,6 +556,7 @@ function TeamAdminLinkSection({
   readonly hosts: ReadonlyMap<EnvironmentId, TeamHostAdminHostChoice>;
 }) {
   const gt = useGT();
+  const teamLabel = formatTeamHostTeamLabel(teamId, teamName);
   const enrollmentInputId = useId();
   const [draftEnrollmentId, setDraftEnrollmentId] = useState<string | null>(null);
   const [profileSelection, setProfileSelection] = useState<{
@@ -589,7 +589,7 @@ function TeamAdminLinkSection({
   return (
     <div className="space-y-3 rounded-lg border border-border p-3">
       <h4 className="break-words text-sm font-medium">
-        {gt("Hosts linked to {team}", { team: isolateTeamDisplayName(teamName) })}
+        {gt("Hosts linked to {team}", { team: teamLabel })}
       </h4>
       {teamLinks.length > 0 ? (
         <ul className="divide-y divide-border">
@@ -642,7 +642,7 @@ function TeamAdminLinkSection({
         </ul>
       ) : (
         <p className="break-words text-xs text-muted-foreground">
-          {gt("No hosts are linked to {team} yet.", { team: isolateTeamDisplayName(teamName) })}
+          {gt("No hosts are linked to {team} yet.", { team: teamLabel })}
         </p>
       )}
 
@@ -730,7 +730,7 @@ function TeamAdminLinkSection({
           }}
         >
           <h5 className="break-words text-sm font-medium">
-            {gt("Link an additional host to {team}", { team: isolateTeamDisplayName(teamName) })}
+            {gt("Link an additional host to {team}", { team: teamLabel })}
           </h5>
           <label htmlFor={enrollmentInputId} className="block text-sm">
             {gt("Host enrollment ID")}
@@ -951,14 +951,14 @@ function HostLinkApprovalSection({
                 ? gt(
                     "Approved {team} ({teamId}) on this host. Complete the link on the relay above.",
                     {
-                      team: isolateTeamDisplayName(review.teamName),
+                      team: isolateBidiText(review.teamName),
                       teamId: shortTeamId,
                     },
                   )
                 : gt(
                     "Approved {team} ({teamId}) on this host. Send this signed proof to the initiating team administrator to complete the link on the relay.",
                     {
-                      team: isolateTeamDisplayName(review.teamName),
+                      team: isolateBidiText(review.teamName),
                       teamId: shortTeamId,
                     },
                   )}
@@ -1066,13 +1066,14 @@ export function DetachResultBanner({
   const bothFailed = result.relay === "failed" && result.host === "failed";
   const isAlert = !bothDetached;
 
+  const team = formatTeamHostTeamLabel(result.teamId, result.teamName);
   const summary = bothDetached
-    ? gt("Detached {team} on both the relay and the host.", { team: result.teamName })
+    ? gt("Detached {team} on both the relay and the host.", { team })
     : bothFailed
       ? gt("Could not detach {team}. Refresh the status before trying again.", {
-          team: result.teamName,
+          team,
         })
-      : gt("Partial detach for {team}.", { team: result.teamName });
+      : gt("Partial detach for {team}.", { team });
 
   const relayStatus =
     result.relay === "detached"
