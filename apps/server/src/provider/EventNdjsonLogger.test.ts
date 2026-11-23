@@ -382,11 +382,18 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
           };
           const escapedTypedBytes = Buffer.from("synthetic-image-fixture");
           const escapedTypedCanary = escapedTypedBytes.toString("base64");
+          let escapedToJsonCalls = 0;
           const escapedTyped = {
             method: "tool/result",
             params: {
               message: "visible typed context",
               result: { type: "image", mimeType: "image/png", data: escapedTypedCanary },
+              payload: {
+                toJSON() {
+                  escapedToJsonCalls += 1;
+                  return { type: "image", mimeType: "image/jpeg", data: escapedTypedCanary };
+                },
+              },
               error: { code: "escaped_typed" },
             },
             output: "\u0000".repeat(20_000),
@@ -462,6 +469,12 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
             mimeType: "image/png",
             approxBytes: escapedTypedBytes.byteLength,
           });
+          assert.deepEqual((records[4] as { params?: { payload?: unknown } }).params?.payload, {
+            omittedMedia: true,
+            mimeType: "image/jpeg",
+            approxBytes: escapedTypedBytes.byteLength,
+          });
+          assert.equal(escapedToJsonCalls, 1);
         } finally {
           NodeFS.rmSync(tempDir, { recursive: true, force: true });
         }

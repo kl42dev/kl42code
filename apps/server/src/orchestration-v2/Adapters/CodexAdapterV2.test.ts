@@ -818,9 +818,12 @@ describe("CodexAdapterV2 native protocol logging", () => {
         ["thread-1", "thread-1", "thread-2", "thread-2", "thread-2", "thread-2", null],
       );
 
-      const imageUrlCanary = "iVBORw0KGgoCODEXURLCANARY==";
-      const nestedImageCanary = "iVBORw0KGgoCODEXNESTEDCANARY==";
-      const generatedImageCanary = "iVBORw0KGgoCODEXGENERATEDCANARY==";
+      const imageUrlBytes = Buffer.from("codex-url-canary-bytes");
+      const imageUrlCanary = imageUrlBytes.toString("base64");
+      const nestedImageBytes = Buffer.from("codex-nested-canary-bytes");
+      const nestedImageCanary = nestedImageBytes.toString("base64");
+      const generatedImageBytes = Buffer.from("codex-generated-canary-bytes");
+      const generatedImageCanary = generatedImageBytes.toString("base64");
       yield* protocolLogger({
         direction: "incoming",
         stage: "decoded",
@@ -868,46 +871,76 @@ describe("CodexAdapterV2 native protocol logging", () => {
       assert.equal(writes.length, 2);
       assert.equal(writes[0]?.threadId, threadId);
       assert.equal(writes[1]?.threadId, threadId);
-      const serializedWrite = JSON.stringify(writes[0]?.event);
-      assert.notInclude(serializedWrite, "secret-codex-token");
-      assert.notInclude(serializedWrite, "secret-nested-token");
-      assert.notInclude(serializedWrite, imageUrlCanary);
-      assert.notInclude(serializedWrite, nestedImageCanary);
-      assert.nestedPropertyVal(
-        writes[0]?.event,
-        "event.payload.params.http_headers.Authorization",
-        "[REDACTED]",
-      );
-      assert.nestedPropertyVal(writes[0]?.event, "event.payload.params.usage.totalTokens", 20);
-      assert.nestedPropertyVal(
-        writes[0]?.event,
-        "event.payload.params.input[0].url.omittedMedia",
-        true,
-      );
-      assert.nestedPropertyVal(
-        writes[0]?.event,
-        "event.payload.params.input[0].url.mimeType",
-        "image/png",
-      );
-      const firstEvent = writes[0]?.event as
-        | { event?: { payload?: { params?: { nestedJson?: unknown } } } }
-        | undefined;
-      const nestedParsed = JSON.parse(String(firstEvent?.event?.payload?.params?.nestedJson));
-      assert.propertyVal(nestedParsed, "Authorization", "[REDACTED]");
-      assert.nestedPropertyVal(nestedParsed, "image.omittedMedia", true);
-      assert.nestedPropertyVal(nestedParsed, "image.mimeType", "image/png");
-
-      const serializedGeneratedWrite = JSON.stringify(writes[1]?.event);
-      assert.notInclude(serializedGeneratedWrite, generatedImageCanary);
-      assert.nestedPropertyVal(writes[1]?.event, "event.payload.method", "item/completed");
-      assert.nestedPropertyVal(writes[1]?.event, "event.payload.params.item.id", "img-gen-1");
-      assert.nestedPropertyVal(writes[1]?.event, "event.payload.params.item.status", "completed");
-      assert.nestedPropertyVal(
-        writes[1]?.event,
-        "event.payload.params.item.savedPath",
-        "/tmp/img-gen-1.png",
-      );
-      assert.nestedPropertyVal(writes[1]?.event, "event.payload.params.item.omittedMedia", true);
+      const serializedWrites = JSON.stringify(writes);
+      assert.notInclude(serializedWrites, "secret-codex-token");
+      assert.notInclude(serializedWrites, "secret-nested-token");
+      assert.notInclude(serializedWrites, imageUrlCanary);
+      assert.notInclude(serializedWrites, nestedImageCanary);
+      assert.notInclude(serializedWrites, generatedImageCanary);
+      assert.deepEqual(writes[0]?.event, {
+        provider: "codex",
+        protocol: "codex.app-server",
+        kind: "protocol",
+        providerSessionId,
+        event: {
+          direction: "incoming",
+          stage: "decoded",
+          payload: {
+            method: "thread/event",
+            params: {
+              threadId: "native-1",
+              id: "evt-1",
+              http_headers: { Authorization: "[REDACTED]" },
+              usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
+              input: [
+                {
+                  type: "image",
+                  url: {
+                    omittedMedia: true,
+                    mimeType: "image/png",
+                    approxBytes: imageUrlBytes.byteLength,
+                  },
+                },
+              ],
+              nestedJson: JSON.stringify({
+                Authorization: "[REDACTED]",
+                image: {
+                  type: "image",
+                  mimeType: "image/png",
+                  omittedMedia: true,
+                  approxBytes: nestedImageBytes.byteLength,
+                },
+              }),
+            },
+          },
+        },
+      });
+      assert.deepEqual(writes[1]?.event, {
+        provider: "codex",
+        protocol: "codex.app-server",
+        kind: "protocol",
+        providerSessionId,
+        event: {
+          direction: "incoming",
+          stage: "decoded",
+          payload: {
+            method: "item/completed",
+            params: {
+              threadId: "native-1",
+              turnId: "turn-1",
+              item: {
+                type: "imageGeneration",
+                id: "img-gen-1",
+                status: "completed",
+                revisedPrompt: "A synthetic generated image",
+                savedPath: "/tmp/img-gen-1.png",
+                omittedMedia: true,
+                approxBytes: generatedImageBytes.byteLength,
+              },
+            },
+          },
+        },
+      });
     }),
   );
 });
