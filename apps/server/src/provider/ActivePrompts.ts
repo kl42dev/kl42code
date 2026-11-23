@@ -365,6 +365,22 @@ export const layer = Layer.effect(
       );
     const withoutProjectSkills = (skills: ReadonlyArray<ServerProviderSkill>) =>
       skills.filter((skill) => !isActivePromptProjectScope(skill.scope));
+    const catalogStatusSkills = (
+      skills: ReadonlyArray<ServerProviderSkill>,
+      cwd: string | null,
+    ) => {
+      const launchCwd = Option.isSome(serverConfig) ? path.resolve(serverConfig.value.cwd) : null;
+      if (cwd === null || launchCwd === null || path.resolve(cwd) === launchCwd) {
+        return withoutProjectSkills(skills);
+      }
+      return skills.filter(
+        (skill) =>
+          !isActivePromptProjectScope(skill.scope) &&
+          (skill.scope !== undefined ||
+            !path.isAbsolute(skill.path) ||
+            !isWithinRoot(path, skill.path, launchCwd)),
+      );
+    };
     const skillsWithMachineFallback = (
       provider: ServerProvider,
       snapshot: NonNullable<ReturnType<typeof heldSnapshot>>,
@@ -445,7 +461,7 @@ export const layer = Layer.effect(
           }
           const inventory = yield* providerRegistry.value.workspaceSkillInventory(target);
           if (inventory.outcome !== "unsupported") {
-            const skills = withoutProjectSkills(inventory.machineSkills ?? provider.skills);
+            const skills = catalogStatusSkills(inventory.machineSkills ?? provider.skills, cwd);
             const status =
               inventory.retryAfterMs !== undefined ||
               inventory.outcome === "scanning" ||
@@ -464,7 +480,7 @@ export const layer = Layer.effect(
             };
           }
         }
-        const skills = withoutProjectSkills(provider.skills);
+        const skills = catalogStatusSkills(provider.skills, cwd);
         return {
           instanceId: provider.instanceId,
           status: machine(skills),
@@ -495,9 +511,11 @@ export const layer = Layer.effect(
         )?.skills ?? provider.skills;
       const snapshot = inventory.outcome === "unsupported" ? undefined : inventory.snapshot;
       const skills =
-        snapshot?.cwd === cwd && workspaceSnapshotScanDirectory(snapshot) === scanCwd
-          ? snapshot.skills
-          : withoutProjectSkills(snapshot?.skills ?? held);
+        snapshot === undefined
+          ? catalogStatusSkills(held, cwd)
+          : snapshot.cwd === cwd && workspaceSnapshotScanDirectory(snapshot) === scanCwd
+            ? snapshot.skills
+            : withoutProjectSkills(snapshot.skills);
       const list = (status: ActivePromptCatalogInstanceList["status"]) => ({
         instanceId: provider.instanceId,
         status,
