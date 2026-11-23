@@ -181,10 +181,40 @@ describe("mobile connection storage", () => {
 
   it("loads legacy preferences when SQLite is unavailable", async () => {
     mocks.setDatabaseFailures(true, true);
-    await mocks.setItemAsync("t3code.preferences", JSON.stringify({ baseFontSize: 17 }));
+    const legacy = { baseFontSize: 17, followUpBehavior: "steer" };
+    await mocks.setItemAsync("t3code.preferences", JSON.stringify(legacy));
 
-    await expect(loadPreferences()).resolves.toEqual({ baseFontSize: 17 });
+    await expect(loadPreferences()).resolves.toEqual(legacy);
   });
+
+  it.each(["sqlite", "secure storage"] as const)(
+    "stores Restart in %s with a follow-up value older clients can read",
+    async (storage) => {
+      if (storage === "secure storage") mocks.setDatabaseFailures(true, true);
+      const preferences = { baseFontSize: 19, followUpBehavior: "restart" } as const;
+      await expect(savePreferencesPatch(preferences)).resolves.toEqual(preferences);
+      const payload =
+        storage === "sqlite"
+          ? mocks.getPreferencesJson()
+          : (
+              JSON.parse(mocks.getStoredValue("t3code.preferences.fallback") ?? "") as {
+                readonly payload: string;
+              }
+            ).payload;
+      const stored = JSON.parse(payload ?? "");
+      const legacyFollowUpBehavior =
+        stored.followUpBehavior === "queue" || stored.followUpBehavior === "steer"
+          ? stored.followUpBehavior
+          : undefined;
+      expect(legacyFollowUpBehavior).toBe("queue");
+      await expect(loadPreferences()).resolves.toEqual(preferences);
+      await savePreferencesPatch({ followUpBehavior: "queue" });
+      await expect(loadPreferences()).resolves.toEqual({
+        ...preferences,
+        followUpBehavior: "queue",
+      });
+    },
+  );
 
   it("falls back to secure storage when SQLite cannot save preferences", async () => {
     mocks.setDatabaseFailures(true, true);

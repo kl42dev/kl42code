@@ -855,7 +855,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "follow-up-behavior",
     title: msg("Follow-up behavior"),
     to: "/settings/chat",
-    searchTerms: [msg("queue steer running turn send default behavior composer")],
+    searchTerms: [msg("queue steer interrupt restart running turn send default behavior composer")],
   },
   {
     id: "side-thread-open-target",

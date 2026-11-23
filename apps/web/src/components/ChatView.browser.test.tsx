@@ -1,9 +1,11 @@
+import { startCounting, stopCounting } from "../../test/renderCounter";
 import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   EnvironmentId,
   IssueTrackerKind,
   ORCHESTRATION_V2_WS_METHODS,
+  ProviderSessionId,
   RunId,
   ThreadId,
   WS_METHODS,
@@ -25,7 +27,14 @@ import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
-import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
+import { openCommandPalette } from "~/commandPaletteBus";
+import { publishComposerDeliveryControl } from "~/components/chat/composerDeliveryControl";
+import {
+  addPreparingComposerImages,
+  cancelPreparingComposerImages,
+  removePreparingComposerImages,
+} from "~/components/chat/preparingComposerImages";
+import { composerTargetKey, DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { selectThreadDiffPanelSelection, useDiffPanelStore } from "~/diffPanelStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import stylesheet from "~/index.css?inline";
@@ -50,6 +59,7 @@ import {
   rejectPendingCommand,
   threadWithHistory,
   threadWithQuestion,
+  withRunningProviderTurn,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
 import { act, fakeTimers, render } from "../../test/render";
@@ -117,6 +127,8 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
   ...(await original()),
   trackRpcRequestSent: () => {},
 }));
+
+vi.mock(import("~/components/chat/composerDeliveryControl"), { spy: true });
 
 it("opens a linked Linear issue from an inactive thread's sidebar badge", async () => {
   const style = document.createElement("style");
@@ -626,6 +638,277 @@ it("Enter on an empty prompt resumes an interrupted thread", async () => {
     ),
   );
 });
+
+it("selects the active composer's delivery mode from the palette and follows draft availability", async () => {
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  const thread = withRunningProviderTurn(threadWithHistory("palette-delivery", 1));
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  await page.viewport(1200, 800);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  // AppRoot brings its own router.
+  await using screen = await render(<AppRoot router={router} />, { router: false });
+  const editor = screen.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await insertText("Send this next");
+  await expect.element(screen.getByRole("button", { name: /^Delivery mode:/ })).toBeVisible();
+
+  const publish = vi.mocked(publishComposerDeliveryControl);
+  publish.mockClear();
+  startCounting();
+  await act(() => insertText("!"));
+  const { components } = stopCounting();
+  expect(editor.element().textContent).toContain("Send this next!");
+  expect(components.ChatComposer).toBeGreaterThan(0);
+  expect({
+    actions: components.ComposerPrimaryActions ?? 0,
+    publications: publish.mock.calls.length,
+  }).toEqual({ actions: 0, publications: 0 });
+
+  await act(() => openCommandPalette({ query: "delivery mode" }));
+  const restart = page.getByText("Delivery mode: Interrupt and send", { exact: true });
+  await expect.element(restart).toBeVisible();
+  await userEvent.click(restart);
+  await expect
+    .element(screen.getByRole("button", { name: "Interrupt and send", exact: true }))
+    .toBeVisible();
+
+  await userEvent.click(editor);
+  await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}");
+  await insertText("/compact");
+  await expect.element(screen.getByRole("button", { name: "Queue message" })).toBeVisible();
+  await act(() => openCommandPalette({ query: "delivery mode" }));
+  await expect
+    .element(page.getByPlaceholder("Search commands, projects, and threads..."))
+    .toBeVisible();
+  expect(restart.query()).toBeNull();
+  expect(page.getByText("Delivery mode: Queue", { exact: true }).query()).toBeNull();
+  await userEvent.keyboard("{Escape}");
+  await userEvent.click(editor);
+  await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}");
+  await insertText("Replace this run");
+  await userEvent.click(screen.getByRole("button", { name: "Interrupt and send", exact: true }));
+  await vi.waitFor(() =>
+    expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toEqual([
+      expect.objectContaining({
+        text: "Replace this run",
+        dispatchMode: { type: "restart_active", targetRunId: thread.runs[0]!.id },
+      }),
+    ]),
+  );
+});
+
+function withCommandApproval(name: string) {
+  const baseline = withRunningProviderTurn(threadWithQuestion(name, "Allow command?"));
+  return {
+    ...baseline,
+    items: baseline.items.map((item) =>
+      item.type === "user_input_request"
+        ? {
+            ...item,
+            type: "approval_request" as const,
+            status: "waiting" as const,
+            requestKind: "command" as const,
+            prompt: "Run the command?",
+          }
+        : item,
+    ),
+    runtimeRequests:
+      baseline.runtimeRequests?.map((request) => ({
+        ...request,
+        kind: "command" as const,
+        responseCapability: {
+          type: "live" as const,
+          providerSessionId: ProviderSessionId.make("approval-session"),
+        },
+      })) ?? [],
+  };
+}
+
+it("keeps a delivery override and ignores the alternate chord while an approval owns Send", async () => {
+  const thread = withCommandApproval("delivery-approval");
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const ref = scopeThreadRef(ENVIRONMENT_ID, thread.id);
+  const store = useComposerDraftStore.getState();
+  store.setDeliveryMode(ref, "restart");
+  using _draft = { [Symbol.dispose]: () => store.setDeliveryMode(ref, null) };
+  await page.viewport(1200, 800);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  // AppRoot brings its own router.
+  await using screen = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(screen.getByText("Run the command?", { exact: true })).toBeVisible();
+  await userEvent.click(screen.getByTestId("composer-editor"));
+  await insertText("Use a read-only command instead");
+  const redirect = screen.getByRole("button", { name: "Decline and redirect", exact: true });
+  await expect.element(redirect).toBeEnabled();
+  expect(screen.getByRole("button", { name: /^Delivery mode:/ }).query()).toBeNull();
+  await userEvent.keyboard("{ControlOrMeta>}{Enter}{/ControlOrMeta}");
+  await userEvent.click(redirect, { modifiers: ["Control"] });
+  expect(dispatchedCommands()).toEqual([]);
+  expect(store.getComposerDraft(ref)?.deliveryMode).toBe("restart");
+  await act(() =>
+    emitThreadEvent(thread.id, {
+      type: "runtime-request.updated",
+      payload: { ...thread.runtimeRequests[0]!, status: "resolved", decision: "accept" },
+    }),
+  );
+  await expect
+    .element(screen.getByRole("button", { name: "Delivery mode: Interrupt and send" }))
+    .toBeVisible();
+});
+
+it.each(["visible", "held"] as const)(
+  "keeps the draft when a %s approval arrives during web image preparation",
+  async (visibility) => {
+    const style = document.createElement("style");
+    style.textContent = stylesheet;
+    document.head.append(style);
+    using _style = { [Symbol.dispose]: () => style.remove() };
+    const fixture = withCommandApproval(`image-approval-${visibility}`);
+    const approval = fixture.runtimeRequests[0]!;
+    const thread = {
+      ...fixture,
+      runtimeRequests: [{ ...approval, status: "resolved" as const }],
+    };
+    using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      followUpBehavior: "queue",
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    await page.viewport(1200, 800);
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+    );
+    await router.load();
+    // AppRoot brings its own router.
+    await using screen = await render(<AppRoot router={router} />, { router: false });
+    const editor = screen.getByTestId("composer-editor");
+    using _timers = fakeTimers();
+    await userEvent.click(editor);
+    await insertText("Keep this next message");
+    const queue = screen.getByRole("button", { name: "Queue message" });
+    await expect.element(queue).toBeEnabled();
+    const key = composerTargetKey(scopeThreadRef(ENVIRONMENT_ID, thread.id));
+    using _images = { [Symbol.dispose]: () => cancelPreparingComposerImages(key) };
+    await act(() =>
+      addPreparingComposerImages(key, [
+        {
+          id: "preparing",
+          name: "image.png",
+          file: new File([PNG], "image.png", { type: "image/png" }),
+          hidden: true,
+        },
+      ]),
+    );
+    if (visibility === "visible") await userEvent.click(queue);
+    else await userEvent.keyboard("{ControlOrMeta>}{Enter}{/ControlOrMeta}");
+    await act(() =>
+      emitThreadEvent(thread.id, { type: "runtime-request.updated", payload: approval }),
+    );
+    const redirect = screen.getByRole("button", { name: "Decline and redirect" });
+    if (visibility === "visible") {
+      await expect.element(redirect).toBeVisible();
+    } else {
+      await expect
+        .element(screen.getByRole("button", { name: /^Delivery mode:/ }))
+        .not.toBeInTheDocument();
+      expect(redirect.query()).toBeNull();
+    }
+    await act(() => removePreparingComposerImages(key, new Set(["preparing"])));
+
+    expect(editor.element().textContent).toContain("Keep this next message");
+    expect(
+      dispatchedCommands().filter(
+        (command) =>
+          command.type === "message.dispatch" || command.type === "runtime-request.respond",
+      ),
+    ).toEqual([]);
+    expect(
+      page.getByText("The pending approval changed. Your message is still in the draft.").query(),
+    ).not.toBeNull();
+  },
+);
+
+it.each(["button", "shortcut"] as const)(
+  "keeps the draft and recovers from a failed Stop via the %s",
+  async (stop) => {
+    const style = document.createElement("style");
+    style.textContent = stylesheet;
+    document.head.append(style);
+    using _style = { [Symbol.dispose]: () => style.remove() };
+    const thread = withRunningProviderTurn(threadWithHistory(`stop-and-queue-${stop}`, 1));
+    const keybindings = mergeWithDefaultKeybindings(
+      compileResolvedKeybindingsConfig([{ key: "f8", command: "thread.stop" }]),
+    );
+    using _environment = installFakeEnvironment([thread], {
+      acceptCommands: true,
+      holdCommand: (command) => command.type === "run.interrupt" || command.type === "thread.stop",
+      keybindings,
+    });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      followUpBehavior: "restart",
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    await page.viewport(1200, 800);
+    const router = getRouter(
+      createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+    );
+    await router.load();
+    // AppRoot brings its own router.
+    await using screen = await render(<AppRoot router={router} />, { router: false });
+    if (stop === "shortcut") {
+      await act(() =>
+        appAtomRegistry.refresh(
+          serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+        ),
+      );
+      await vi.waitFor(() =>
+        expect(appAtomRegistry.get(primaryServerKeybindingsAtom)).toContainEqual(
+          expect.objectContaining({ command: "thread.stop" }),
+        ),
+      );
+    }
+    const editor = screen.getByTestId("composer-editor");
+    await userEvent.click(editor);
+    await insertText("Retain this follow-up");
+    if (stop === "button")
+      await userEvent.click(screen.getByRole("button", { name: "Stop generation" }));
+    else await userEvent.keyboard("{F8}");
+    await expect.element(screen.getByRole("button", { name: "Queue message" })).toBeDisabled();
+    await userEvent.click(editor);
+    await userEvent.keyboard("{Enter}");
+    expect(editor.element().textContent).toContain("Retain this follow-up");
+    expect(dispatchedCommands().filter((command) => command.type === "message.dispatch")).toEqual(
+      [],
+    );
+    await act(() => rejectPendingCommand("Stop was rejected"));
+    await expect.element(screen.getByText("Stop was rejected", { exact: true })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Stopping", exact: true }).query()).toBeNull();
+    expect(screen.getByRole("button", { name: "Stop generation" }).element()).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: "Interrupt and send", exact: true }).element(),
+    ).toBeEnabled();
+    expect(editor.element().textContent).toContain("Retain this follow-up");
+  },
+);
 
 it("opening a thread or returning to the window on a touch tablet does not focus the composer", async () => {
   const realMatchMedia = window.matchMedia.bind(window);

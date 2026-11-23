@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { type CommandId, ProjectId } from "./baseSchemas.ts";
@@ -580,4 +581,44 @@ it("keeps trusted overlay suffixes in the settings file only", () => {
     input.trustedOverlayDomainSuffixes,
   );
   expect(decodeServerSettingsPatch(input)).toEqual({});
+});
+
+describe("followUpBehavior settings", () => {
+  it("round-trips Restart while remaining readable by released clients", () => {
+    const releasedSettings = Schema.Struct({
+      followUpBehavior: Schema.Literals(["queue", "steer"]).pipe(
+        Schema.withDecodingDefault(Effect.succeed("steer")),
+      ),
+      wordWrap: Schema.Boolean,
+    });
+    const stored = encodeClientSettings(
+      decodeClientSettings({ followUpBehavior: "restart", wordWrap: false }),
+    );
+    expect(Schema.decodeUnknownSync(releasedSettings)(stored)).toEqual({
+      followUpBehavior: "queue",
+      wordWrap: false,
+    });
+    const restarted = decodeClientSettings(stored);
+    expect(restarted.followUpBehavior).toBe("restart");
+    const changed = encodeClientSettings({ ...restarted, followUpBehavior: "queue" });
+    expect(decodeClientSettings(changed).followUpBehavior).toBe("queue");
+
+    for (const followUpBehavior of ["queue", "steer"] as const) {
+      const legacy = Schema.encodeSync(releasedSettings)({ followUpBehavior, wordWrap: false });
+      expect(decodeClientSettings(legacy)).toMatchObject({ followUpBehavior, wordWrap: false });
+    }
+  });
+
+  it("accepts queue, steer, and restart, and falls back to steer on missing or unknown values", () => {
+    expect(decodeClientSettings({}).followUpBehavior).toBe("steer");
+    for (const value of ["queue", "steer", "restart"] as const) {
+      expect(decodeClientSettings({ followUpBehavior: value }).followUpBehavior).toBe(value);
+      expect(decodeClientSettingsPatch({ followUpBehavior: value })).toEqual({
+        followUpBehavior: value,
+      });
+    }
+    expect(decodeClientSettings({ followUpBehavior: "reject" }).followUpBehavior).toBe("steer");
+    expect(decodeClientSettings({ followUpBehavior: 42 }).followUpBehavior).toBe("steer");
+    expect(decodeClientSettingsPatch({ followUpBehavior: "reject" })).toEqual({});
+  });
 });

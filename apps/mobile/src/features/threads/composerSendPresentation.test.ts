@@ -1,34 +1,96 @@
 import { describe, expect, it } from "vite-plus/test";
+import {
+  resolveComposerDeliveryState,
+  selectComposerDispatchMode,
+  type ComposerDeliveryStateInput,
+} from "@t3tools/client-runtime/state/composer-dispatch";
 
 import { resolveComposerSendPresentation } from "./composerSendPresentation";
 
-const idle = {
-  editingQueuedMessage: false,
-  running: false,
-  canSteer: false,
-  followUpBehavior: "queue",
-  deliveryDeferred: false,
-} as const;
+function present(input: Partial<ComposerDeliveryStateInput>, deliveryDeferred = false) {
+  return resolveComposerSendPresentation({
+    editingQueuedMessage: false,
+    delivery: resolveComposerDeliveryState({ running: false, ...input }),
+    deliveryDeferred,
+  });
+}
 
 describe("resolveComposerSendPresentation", () => {
   it("shows the outbox action when delivery is deferred", () => {
-    const presentation = resolveComposerSendPresentation({ ...idle, deliveryDeferred: true });
+    const presentation = present({}, true);
     expect(presentation.label).toBe("Queue");
     expect(presentation.icon).toBe("tray.and.arrow.up");
-    expect(resolveComposerSendPresentation(idle).icon).toBe("arrow.up");
+    expect(present({}).icon).toBe("arrow.up");
   });
 
   it("never promises steering the provider cannot do", () => {
-    const presentation = resolveComposerSendPresentation({
-      ...idle,
+    const presentation = present({
       running: true,
       canSteer: false,
-      followUpBehavior: "steer",
+      activeTurnDefault: "steer",
     });
 
     expect(presentation.label).toBe("Queue");
     expect(presentation.action).toBe("queue");
     expect(presentation.alternate).toBeNull();
+    expect(presentation.availableActions).toEqual(["queue"]);
     expect(presentation.offersFollowUpChoice).toBe(false);
+  });
+
+  it("offers Queue and Restart without Steer when steering is not native", () => {
+    const presentation = present({
+      running: true,
+      canSteer: true,
+      canInterrupt: true,
+      activeRunStatus: "running",
+      providerTurnRunning: true,
+      turnCapabilities: {
+        supportsActiveSteering: false,
+        supportsInterrupt: true,
+        supportsSteeringByInterruptRestart: true,
+        supportsQueuedMessages: true,
+      },
+      activeTurnDefault: "steer",
+    });
+
+    expect(presentation.label).toBe("Queue");
+    expect(presentation.action).toBe("queue");
+    expect(presentation.alternate).toBeNull();
+    expect(presentation.availableActions).toEqual(["queue", "restart"]);
+    expect(presentation.offersFollowUpChoice).toBe(true);
+  });
+
+  it("shows Restart and applies a one-shot Queue without changing the next send", () => {
+    const delivery = resolveComposerDeliveryState({
+      running: true,
+      canSteer: true,
+      canInterrupt: true,
+      activeRunStatus: "running",
+      providerTurnRunning: true,
+      turnCapabilities: {
+        supportsActiveSteering: true,
+        supportsInterrupt: true,
+        supportsSteeringByInterruptRestart: false,
+        supportsQueuedMessages: true,
+      },
+      activeTurnDefault: "restart",
+    });
+
+    const presentation = resolveComposerSendPresentation({
+      editingQueuedMessage: false,
+      delivery,
+      deliveryDeferred: false,
+    });
+    expect(selectComposerDispatchMode(delivery, "queue")).toBe("queue");
+    expect(selectComposerDispatchMode(delivery)).toBe("restart");
+    expect(
+      selectComposerDispatchMode(resolveComposerDeliveryState({ running: false }), "restart"),
+    ).toBeNull();
+    expect(presentation.label).toBe("Restart");
+    expect(presentation.icon).toBe("arrow.clockwise");
+    expect(presentation.action).toBe("restart");
+    expect(presentation.alternate).toBe("queue");
+    expect(presentation.availableActions).toEqual(["queue", "steer", "restart"]);
+    expect(presentation.offersFollowUpChoice).toBe(true);
   });
 });

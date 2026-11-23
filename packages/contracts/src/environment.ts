@@ -103,6 +103,7 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   sideChats: Schema.optionalKey(Schema.Boolean),
   /** A dispatch's `interactionMode` reaches its turn. Older servers drop it; set the thread's mode first. */
   messageInteractionMode: Schema.optionalKey(Schema.Boolean),
+  composerDeliveryKeybinding: Schema.optionalKey(Schema.Boolean),
   vcsBranchStatus: Schema.optionalKey(Schema.Boolean),
   /** Every protocol-2 server sends this; older mobile builds still read it. */
   inlineMessageContext: Schema.optionalKey(Schema.Boolean),

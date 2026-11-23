@@ -234,6 +234,7 @@ export const make = Effect.gen(function* () {
       issueLinkedThreads: true,
       sideChats: true,
       messageInteractionMode: true,
+      composerDeliveryKeybinding: true,
       vcsBranchStatus: true,
       inlineMessageContext: true,
       requiredWorktreeBootstrap: true,

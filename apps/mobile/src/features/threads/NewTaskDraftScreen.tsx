@@ -1100,8 +1100,6 @@ export function NewTaskDraftScreen(props: {
         canStopThread={false}
         queuedRunEdit={null}
         composerDraftKey={flow.draftKey}
-        followUpBehavior="queue"
-        canSteerActiveTurn={false}
         isSavingQueuedEdit={false}
         onCancelQueuedRunEdit={() => {}}
         onRemoveQueuedEditAttachment={() => {}}

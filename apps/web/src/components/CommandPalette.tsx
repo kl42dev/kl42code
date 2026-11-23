@@ -67,10 +67,12 @@ import {
   CheckIcon,
   ChevronRightIcon,
   CornerLeftUpIcon,
+  CornerUpRightIcon,
   FileSearchIcon,
   FolderGit2Icon,
   FolderIcon,
   FolderPlusIcon,
+  ListPlusIcon,
   MessageSquareDashedIcon,
   LinkIcon,
   MessageSquareIcon,
@@ -152,6 +154,12 @@ import {
   useVisibleThreadShells,
   waitForProject,
 } from "../state/entities";
+import { composerTargetKey } from "../composerDraftStore";
+import type { ActiveTurnComposerAction } from "@t3tools/client-runtime/state/composer-dispatch";
+import {
+  focusedComposerDeliveryKey,
+  useComposerDeliveryControl,
+} from "./chat/composerDeliveryControl";
 import { isShownUnderParent, visibleLinkedThreads } from "@t3tools/client-runtime/state/threads";
 import {
   resolveThreadActionProjectRef,
@@ -173,6 +181,7 @@ import {
 import { resolvePastedPath } from "@t3tools/shared/path";
 import {
   dispatchCommandPalette,
+  getCommandPaletteOpenElement,
   getCommandPaletteReturnFocus,
   useCommandPaletteMount,
   useCommandPaletteStore,
@@ -519,6 +528,10 @@ function OpenCommandPaletteDialog(props: {
   const activeThreadServerConfig = useServerConfigs().get(
     activeThread?.environmentId ?? ("" as EnvironmentId),
   );
+  const focusedDeliveryKey = focusedComposerDeliveryKey(getCommandPaletteOpenElement());
+  const routeDeliveryKey =
+    paletteRouteTarget?.kind === "server" ? composerTargetKey(paletteRouteTarget.threadRef) : null;
+  const deliveryControl = useComposerDeliveryControl(focusedDeliveryKey ?? routeDeliveryKey);
   const canShareActiveThreadWithGuest = useAtomValue(
     canShareWithGuestAtom(activeThread?.environmentId ?? ("" as EnvironmentId)),
   );
@@ -1554,6 +1567,49 @@ function OpenCommandPaletteDialog(props: {
         openGuestShareDialog(threadRef);
       },
     });
+  }
+
+  if (deliveryControl !== undefined) {
+    const deliveryItemCopy: Record<
+      ActiveTurnComposerAction,
+      {
+        readonly title: string;
+        readonly searchTerms: ReadonlyArray<string>;
+        readonly icon: ReactNode;
+      }
+    > = {
+      queue: {
+        title: gt("Delivery mode: Queue"),
+        searchTerms: ["delivery", "follow-up", "queue", "composer", "send", "after"],
+        icon: <ListPlusIcon className={ITEM_ICON_CLASS} />,
+      },
+      steer: {
+        title: gt("Delivery mode: Steer"),
+        searchTerms: ["delivery", "follow-up", "steer", "composer", "send", "guide"],
+        icon: <CornerUpRightIcon className={ITEM_ICON_CLASS} />,
+      },
+      restart: {
+        title: gt("Delivery mode: Interrupt and send"),
+        searchTerms: ["delivery", "follow-up", "interrupt", "restart", "composer", "send"],
+        icon: <RotateCcwIcon className={ITEM_ICON_CLASS} />,
+      },
+    };
+    for (const mode of deliveryControl.availableOptions) {
+      const entry = deliveryItemCopy[mode];
+      actionItems.push({
+        kind: "action",
+        value: `action:composer-delivery:${mode}`,
+        searchTerms: entry.searchTerms,
+        title: entry.title,
+        ...(deliveryControl.primaryAction === mode
+          ? { description: gt("Active for this thread") }
+          : {}),
+        icon: entry.icon,
+        run: async () => {
+          deliveryControl.selectMode(mode);
+        },
+      });
+    }
   }
 
   if (activeThread !== null) {

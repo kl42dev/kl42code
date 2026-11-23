@@ -35,6 +35,7 @@ import {
   type EnvironmentId,
   type ModelSelection,
   type ProviderInteractionMode,
+  type RunId,
   type RuntimeMode,
   type ScopedThreadRef,
   type ThreadId,
@@ -110,14 +111,18 @@ import { resolveComposerInteractionMode } from "./thread-outbox-model";
 import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
 import { orchestrationV2WorktreePending } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
+  classifyComposerDeliveryCommand,
   compactionBlocksSteering,
-  resolveComposerDispatchMode,
-  type ActiveTurnComposerAction,
+  resolveComposerDeliveryRun,
+  resolveComposerDeliveryState,
+  type ComposerDeliveryDraft,
+  type ComposerDeliverySubmission,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import { Atom } from "effect/reactivity";
 import { AsyncResult } from "effect/reactivity";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { prepareTurnAttachments } from "../lib/attachmentUpload";
+import { withImplicitFastModeSelection } from "../lib/providerOptions";
 import { DEFAULT_FOLLOW_UP_BEHAVIOR } from "../lib/followUpBehavior";
 import { mobilePreferencesAtom } from "./preferences";
 import { environmentThreadDetails } from "./threads";
@@ -232,6 +237,8 @@ export function useThreadComposerState(input: {
     message: SideChatMessage,
     settings: { readonly runtimeMode: RuntimeMode; readonly modelSelection: ModelSelection },
   ) => Promise<boolean>;
+  readonly hasPendingApproval?: boolean;
+  readonly hasPendingQuestion?: boolean;
 }) {
   const {
     selectedThread: selectedThreadShell,
@@ -443,7 +450,7 @@ export function useThreadComposerState(input: {
     run: selectedThreadProjection?.projection.runs.find((run) => run.id === activeRunId),
     messages: selectedThreadMessages,
   });
-  const canSteerActiveTurn = queueWorkflow?.canPromoteToSteer === true && !compactionBlocksSteer;
+  const deliveryRun = resolveComposerDeliveryRun(selectedThreadProjection?.projection);
   // A stop or a restart holds the queue, completion wakes included, until it
   // is resumed; the queue sheet lists only the user's own messages.
   const queueHeld = queueWorkflow?.isHeld === true;
@@ -506,6 +513,50 @@ export function useThreadComposerState(input: {
   const interruptibleRunId = threadRuntimeHasInterruptibleRun(selectedThreadRuntime)
     ? (selectedThreadRuntime?.activeRunId ?? null)
     : null;
+
+  const [stopRequest, setStopRequest] = useState<{
+    readonly threadKey: string;
+    readonly runId: RunId;
+  } | null>(null);
+  const stopPending =
+    stopRequest !== null &&
+    stopRequest.threadKey === selectedThreadKey &&
+    stopRequest.runId === interruptibleRunId;
+  const setStopPending = (runId: RunId, pending: boolean) => {
+    const threadKey = selectedThreadKey;
+    if (threadKey === null) return;
+    setStopRequest((current) =>
+      pending
+        ? { threadKey, runId }
+        : current?.threadKey === threadKey && current.runId === runId
+          ? null
+          : current,
+    );
+  };
+  const hasPendingApproval = input.hasPendingApproval === true;
+  const resolveDelivery = (
+    draft: ComposerDeliveryDraft,
+    runsLocally = false,
+    redirectsApproval = hasPendingApproval,
+  ) =>
+    resolveComposerDeliveryState({
+      ...deliveryRun,
+      running: activeThreadBusy && !runsLocally && queuedRunEdit === null,
+      activeTurnDefault: followUpBehavior,
+      canSteer: !compactionBlocksSteer,
+      canInterrupt: interruptibleRunId !== null,
+      stopPending,
+      pendingQuestion: input.hasPendingQuestion === true,
+      ...(redirectsApproval ? { pendingApproval: "redirect" as const } : {}),
+      draft: {
+        ...draft,
+        freshContext: draft.freshContext ?? selectedDraft.freshContext === true,
+        modelSelection:
+          draft.modelSelection === undefined
+            ? undefined
+            : withImplicitFastModeSelection(draft.modelSelection, serverConfig?.providers ?? []),
+      },
+    });
 
   const cancelQueuedRunEdit = () => {
     if (selectedThreadKey === null || savingQueuedEditRef.current) return;
@@ -633,13 +684,19 @@ export function useThreadComposerState(input: {
   };
 
   const onSendMessage = async (
-    followUpOverride?: ActiveTurnComposerAction,
+    submission?: ComposerDeliverySubmission,
     beforeDispatch?: (
       text: string,
       hasAttachmentsOrContext: boolean,
     ) => Promise<boolean | "responded">,
     onWillEnqueue?: () => void,
   ) => {
+    if (stopPending || input.hasPendingQuestion) return null;
+    if (
+      submission !== undefined &&
+      submission.approvalIds.length > 0 !== (beforeDispatch !== undefined)
+    )
+      return null;
     if (
       selectedThreadShell &&
       selectedEnvironmentRuntime?.connectionState === "connected" &&
@@ -858,6 +915,29 @@ export function useThreadComposerState(input: {
       return null;
     }
 
+    const interactionModeForSend = resolveComposerInteractionMode({
+      provider,
+      draftInteractionMode: draft.interactionMode,
+      queuedMessages: selectedThreadQueuedMessages,
+      threadInteractionMode: thread.interactionMode,
+    });
+    // A redirect belongs to the approval it answers; the armed session waits for the next message.
+    const freshContext = beforeDispatch === undefined && isFreshSessionPending(threadKey);
+    const deliveryState = resolveDelivery(
+      {
+        commandKind: classifyComposerDeliveryCommand(text, attachments.length > 0),
+        hasAttachments: attachments.length > 0,
+        freshContext,
+        modelSelection,
+        interactionMode: interactionModeForSend,
+      },
+      false,
+      beforeDispatch !== undefined || input.hasPendingApproval === true,
+    );
+    const followUpAction =
+      beforeDispatch === undefined
+        ? (submission?.mode ?? deliveryState.primaryAction)
+        : deliveryState.primaryAction;
     if (beforeDispatch !== undefined) {
       const response = await beforeDispatch(
         text,
@@ -884,28 +964,22 @@ export function useThreadComposerState(input: {
       }
     }
 
-    // Resolve at send time because outbox delivery may be delayed.
-    // Steering uses "auto" so an ended turn queues a run instead of restoring the draft.
-    // An approval redirect must steer the waiting turn instead of queueing behind it.
-    const activeTurnDefault = beforeDispatch !== undefined ? "steer" : followUpBehavior;
-    const followUpAction = resolveComposerDispatchMode({
-      running: activeThreadBusy && canSteerActiveTurn,
-      alternateModifier: followUpOverride !== undefined && followUpOverride !== activeTurnDefault,
-      activeTurnDefault,
-    });
-    const setupRunning = [selectedThreadActivityRun?.status, selectedThreadRuntime?.status].some(
-      (status) => status === "preparing" || status === "starting",
-    );
-    const followUpDispatchMode = setupRunning
-      ? "queue"
-      : followUpAction === "auto"
+    const activeRunTarget =
+      (followUpAction === "restart" || followUpAction === "steer") &&
+      beforeDispatch === undefined &&
+      deliveryState.availableOptions.includes(followUpAction)
+        ? submission === undefined
+          ? (deliveryRun?.activeRunTarget ?? null)
+          : submission.activeRunTarget
+        : null;
+    const followUpDispatchMode =
+      followUpAction === "auto"
         ? null
-        : followUpAction === "queue"
+        : beforeDispatch === undefined &&
+            activeRunTarget === null &&
+            (followUpAction === "steer" || followUpAction === "restart")
           ? "queue"
-          : "auto";
-
-    // A redirect belongs to the approval it answers; the armed session waits for the next message.
-    const freshContext = beforeDispatch === undefined && isFreshSessionPending(threadKey);
+          : followUpAction;
     const metadata = makeQueuedMessageMetadata();
     // A fresh session drops the context a compaction would summarize. Only a send the notice
     // announced compacts, since the notice's minute clock can trail the exact deadline.
@@ -928,20 +1002,14 @@ export function useThreadComposerState(input: {
       context: draft.context,
       modelSelection,
       runtimeMode: draft.runtimeMode ?? thread.runtimeMode,
-      interactionMode: resolveComposerInteractionMode({
-        provider: serverConfig?.providers.find(
-          (provider) => provider.instanceId === modelSelection.instanceId,
-        ),
-        draftInteractionMode: draft.interactionMode,
-        queuedMessages: selectedThreadQueuedMessages,
-        threadInteractionMode: thread.interactionMode,
-      }),
+      interactionMode: interactionModeForSend,
       ...(compactBeforeSend
         ? { compactBeforeSend, dispatchMode: "queue" as const }
         : followUpDispatchMode === null
           ? {}
           : { dispatchMode: followUpDispatchMode }),
       ...(freshContext ? { freshContext: true } : {}),
+      ...(activeRunTarget === null ? {} : { activeRunTarget }),
       createdAt: metadata.createdAt,
     });
     clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
@@ -1108,8 +1176,10 @@ export function useThreadComposerState(input: {
             toggleKeepFullHistory: () => setKeepFullHistory(selectedThreadKey, !keepFullHistory),
           },
     composerDraftKey,
-    followUpBehavior,
-    canSteerActiveTurn,
+    resolveDelivery,
+    activeRunTarget: deliveryRun?.activeRunTarget ?? null,
+    stopPending,
+    setStopPending,
     queueHeld,
     resumableRunId,
     canResume,
