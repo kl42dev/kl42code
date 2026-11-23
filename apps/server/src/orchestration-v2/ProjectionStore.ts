@@ -861,6 +861,14 @@ export interface ProjectionStoreV2Shape {
   readonly getProviderQueueThreadIds: (
     instanceId: ProviderInstanceId,
   ) => Effect.Effect<ReadonlyArray<ThreadId>, ProjectionStoreV2Error>;
+  readonly getProviderHostQueueHold: (
+    instanceId: ProviderInstanceId,
+  ) => Effect.Effect<number | undefined, ProjectionStoreV2Error>;
+  readonly applyProviderHostQueueHold: (input: {
+    readonly instanceId: ProviderInstanceId;
+    readonly sequence: number;
+    readonly held: boolean;
+  }) => Effect.Effect<void, ProjectionStoreV2Error>;
   readonly getRecoveryThreadIds: (
     kind: ProjectionRecoveryKind,
     projects?: {
@@ -5129,6 +5137,36 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       },
       Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
     );
+
+    const getProviderHostQueueHold = Effect.fn("ProjectionStore.getProviderHostQueueHold")(
+      function* (instanceId: ProviderInstanceId) {
+        const rows = yield* sql<{ readonly last_sequence: number }>`
+          SELECT last_sequence FROM orchestration_v2_projection_provider_host_queue_holds
+          WHERE provider_instance_id = ${instanceId}
+        `;
+        return rows[0]?.last_sequence;
+      },
+      Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+    );
+
+    const applyProviderHostQueueHold: ProjectionStoreV2Shape["applyProviderHostQueueHold"] =
+      Effect.fn("ProjectionStore.applyProviderHostQueueHold")(
+        function* ({ instanceId, sequence, held }) {
+          if (held) {
+            yield* sql`
+              INSERT INTO orchestration_v2_projection_provider_host_queue_holds
+                (provider_instance_id, last_sequence) VALUES (${instanceId}, ${sequence})
+              ON CONFLICT(provider_instance_id) DO UPDATE SET last_sequence = excluded.last_sequence
+            `;
+          } else {
+            yield* sql`
+              DELETE FROM orchestration_v2_projection_provider_host_queue_holds
+              WHERE provider_instance_id = ${instanceId}
+            `;
+          }
+        },
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
 
     const getProviderQueueThreadIds = Effect.fn("ProjectionStore.getProviderQueueThreadIds")(
       function* (instanceId: ProviderInstanceId) {
@@ -10030,6 +10068,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getLimitRecoveryWakeAt: readOnReader(getLimitRecoveryWakeAt),
       getRecoveryThreadIds: readOnReader(getRecoveryThreadIds),
       getProviderQueueThreadIds: readOnReader(getProviderQueueThreadIds),
+      getProviderHostQueueHold: readOnReader(getProviderHostQueueHold),
+      applyProviderHostQueueHold,
       getUnreadableThreadIds: readOnReader(getUnreadableThreadIds),
       getThreadSnapshot: readOnReader(getThreadSnapshot),
       getThreadSnapshotWindow: readOnReader(getThreadSnapshotWindow),

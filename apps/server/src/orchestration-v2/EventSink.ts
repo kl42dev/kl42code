@@ -12,6 +12,7 @@ import {
   RuntimeRequestId,
   NodeId,
   type ProjectId,
+  type ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as ProviderCommitBatch from "./ProviderCommitBatch.ts";
@@ -71,6 +72,11 @@ export class EventSinkStreamError extends Schema.TaggedError<EventSinkStreamErro
 export const EventSinkV2Error = Schema.Union([EventSinkWriteError, EventSinkStreamError]);
 export type EventSinkV2Error = typeof EventSinkV2Error.Type;
 
+export interface ProviderHostQueueResume {
+  readonly instanceId: ProviderInstanceId;
+  readonly holdSequence: number;
+}
+
 interface ProviderBatchPublication {
   readonly publish: Array<Effect.Effect<void>>;
   readonly projection: ProjectionStore.ProviderBatchProjection;
@@ -91,6 +97,9 @@ const projectedThreadIds = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =
   );
 
 export interface EventSinkV2Shape {
+  readonly holdProviderHostQueue: (
+    instanceId: ProviderInstanceId,
+  ) => Effect.Effect<void, EventSinkV2Error>;
   /** Items that are not provider snapshots, such as a consumer's own control items, never batch. */
   readonly consumeProviderEvents: <A extends { readonly type: string }, E, R, E2, R2>(
     source: Stream.Stream<A, E, R>,
@@ -217,6 +226,7 @@ export interface EventSinkV2Shape {
     };
     /** Like writeWithEffects' updateDelegatedCompletionOnly, for this run's run.updated only. */
     readonly updateDelegatedCompletionOnlyRunId?: RunId;
+    readonly providerHostQueueResume?: ProviderHostQueueResume;
   }) => Effect.Effect<
     {
       readonly receipt: CommandReceiptStore.CommandReceiptV2;
@@ -291,6 +301,16 @@ const layerBase: Layer.Layer<
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
+    const persistProviderHostQueueHold = Effect.fn("EventSink.persistProviderHostQueueHold")(
+      function* (instanceId: ProviderInstanceId, held: boolean, occurredAt: DateTime.Utc) {
+        const sequence = yield* eventStore.appendProviderHostQueueHold({
+          instanceId,
+          held,
+          occurredAt,
+        });
+        yield* projectionStore.applyProviderHostQueueHold({ instanceId, held, sequence });
+      },
+    );
     const liveEvents = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
     const liveEventsByType = new Map<
       OrchestrationV2DomainEvent["type"],
@@ -862,6 +882,14 @@ const layerBase: Layer.Layer<
             );
           }
           const outcomes = yield* applyStoredEvents(storedEvents);
+          const resume = input.providerHostQueueResume;
+          if (
+            resume !== undefined &&
+            (yield* projectionStore.getProviderHostQueueHold(resume.instanceId)) ===
+              resume.holdSequence
+          ) {
+            yield* persistProviderHostQueueHold(resume.instanceId, false, input.acceptedAt);
+          }
           yield* effectOutbox.enqueue(input.effects);
           const receipt: CommandReceiptStore.CommandReceiptV2 = {
             commandId: input.commandId,
@@ -1185,6 +1213,13 @@ const layerBase: Layer.Layer<
     );
 
     return EventSinkV2.of({
+      holdProviderHostQueue: Effect.fn("EventSink.holdProviderHostQueue")(
+        function* (instanceId) {
+          const now = yield* DateTime.now;
+          yield* sql.withTransaction(persistProviderHostQueueHold(instanceId, true, now));
+        },
+        Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 1, cause })),
+      ),
       consumeProviderEvents: coordinator.consume,
       withProviderBatch,
       write: (input) =>
