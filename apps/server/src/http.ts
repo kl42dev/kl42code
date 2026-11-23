@@ -4,7 +4,10 @@ import {
   AuthOrchestrationReadScope,
   EnvironmentHttpApi,
 } from "@t3tools/contracts";
-import { TEAM_HOST_ACCESS_VERSION } from "@t3tools/contracts/teamHostAccess";
+import {
+  TEAM_HOST_ACCESS_VERSION,
+  TEAM_HOST_LINK_APPROVAL_VERSION,
+} from "@t3tools/contracts/teamHostAccess";
 import * as TeamHostAccess from "./cloud/TeamHostAccess.ts";
 import { isDevProxiedPath } from "@t3tools/shared/devProxy";
 import { injectMcpAppCookieBootstrap, injectMcpAppThemeBootstrap } from "@t3tools/shared/mcpApp";
@@ -369,7 +372,11 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
         if (!teamHost.available) return descriptor;
         return {
           ...descriptor,
-          capabilities: { ...descriptor.capabilities, teamHostAccess: TEAM_HOST_ACCESS_VERSION },
+          capabilities: {
+            ...descriptor.capabilities,
+            teamHostAccess: TEAM_HOST_ACCESS_VERSION,
+            teamHostLinkApproval: TEAM_HOST_LINK_APPROVAL_VERSION,
+          },
         };
       }, traceRelayRequest),
     );

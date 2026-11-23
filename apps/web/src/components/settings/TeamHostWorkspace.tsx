@@ -25,13 +25,21 @@ export function TeamHostWorkspace({
     offline: gt("This device is offline."),
     retrying: gt("Cannot reach the host. Check your LAN or NetBird connection."),
     denied: gt("Team access was denied. Refresh your grants or contact an administrator."),
+    "proof-invalid": gt(
+      "Device proof was rejected. Refresh team servers and reconnect to try again.",
+    ),
+    "relay-internal": gt(
+      "The relay reported an internal error. Refresh team servers and try again.",
+    ),
     unavailable: gt("The host could not be verified or reached. Check the approved HTTPS route."),
   };
 
   return (
     <div className="min-w-0 space-y-3 border-t border-border pt-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="break-all text-sm font-medium">{workspace.label}</h3>
+        <h3 className="break-all text-sm font-medium">
+          {workspace.teamLabel ? `${workspace.label} · ${workspace.teamLabel}` : workspace.label}
+        </h3>
         <Button size="sm" variant="outline" onClick={close}>
           {gt("Back to team servers")}
         </Button>

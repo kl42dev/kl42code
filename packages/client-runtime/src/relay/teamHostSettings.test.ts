@@ -428,4 +428,72 @@ describe("team host settings", () => {
       expect(connect).toHaveBeenCalledOnce();
     }),
   );
+
+  it.effect(
+    "keys rows by team and enrollment for a host in two teams and clears stale state on approvalId change",
+    () =>
+      Effect.gen(function* () {
+        const { registry, settings, directory, connect, when } = yield* setup();
+        const alphaTarget: TeamHostTarget = {
+          ...target,
+          teamId: "11111111-1111-4111-8111-111111111111",
+          teamName: "Alpha",
+          approvalId: null,
+          multiTeam: true,
+          profile: "trusted-operator",
+        };
+        const betaTarget: TeamHostTarget = {
+          ...target,
+          teamId: "22222222-2222-4222-8222-222222222222",
+          teamName: "Beta",
+          approvalId: "approval-1",
+          multiTeam: true,
+          profile: "viewer",
+        };
+        yield* SubscriptionRef.set(directory, [alphaTarget, betaTarget]);
+        const listed = yield* when((view) => view.rows.length === 2);
+        expect(listed.multiTeam).toBe(true);
+        expect(listed.rows.map((row) => [row.teamLabel.name, row.enrollmentId, row.key])).toEqual([
+          ["Alpha", target.enrollmentId, listed.rows[0]!.key],
+          ["Beta", target.enrollmentId, listed.rows[1]!.key],
+        ]);
+        expect(listed.rows[0]!.key).not.toBe(listed.rows[1]!.key);
+
+        yield* Effect.promise(() => settings.connect(registry, listed.rows[1]!.target));
+        const connectedBeta = yield* when((view) => view.rows[1]?.handle !== undefined);
+        expect(connectedBeta.rows[0]?.handle).toBeUndefined();
+        expect(settings.workspace(registry, connectedBeta.rows[1]!)).toMatchObject({
+          teamLabel: "\u2068Beta\u2069 · ID 222222",
+        });
+
+        // Changing Beta's approvalId drops its cached handle without touching Alpha.
+        const betaReapproved: TeamHostTarget = { ...betaTarget, approvalId: "approval-2" };
+        yield* SubscriptionRef.set(directory, [alphaTarget, betaReapproved]);
+        const afterReapproval = yield* when((view) => view.rows[1]?.approvalId === "approval-2");
+        expect(afterReapproval.rows[1]?.handle).toBeUndefined();
+        expect(connect).toHaveBeenCalledOnce();
+      }),
+  );
+
+  it.effect(
+    "omits the team label from the workspace view for a single-team user on a capable relay",
+    () =>
+      Effect.gen(function* () {
+        const { registry, settings, directory, when } = yield* setup();
+        const singleTeamTarget: TeamHostTarget = {
+          ...target,
+          teamId: "11111111-1111-4111-8111-111111111111",
+          teamName: "Alpha",
+          approvalId: null,
+          scoped: true,
+          multiTeam: false,
+        };
+        yield* SubscriptionRef.set(directory, [singleTeamTarget]);
+        const listed = yield* when((view) => view.rows[0]?.target === singleTeamTarget);
+        expect(listed.multiTeam).toBe(false);
+        yield* Effect.promise(() => settings.connect(registry, listed.rows[0]!.target));
+        const connected = yield* when((view) => view.rows[0]?.handle !== undefined);
+        expect(settings.workspace(registry, connected.rows[0]!)?.teamLabel).toBeNull();
+      }),
+  );
 });

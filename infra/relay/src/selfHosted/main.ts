@@ -21,13 +21,14 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
-import * as HttpRouter from "effect/http/HttpRouter";
 import * as NetAddress from "effect/net/NetAddress";
 
 import * as TeamHostAccessApi from "../team-hosts/TeamHostAccessApi.ts";
+import * as TeamHostSigning from "../team-hosts/TeamHostSigning.ts";
 import * as Database from "./Database.ts";
-import { makeSelfHostedRoutes } from "./http.ts";
+import { startSelfHostedServer } from "./http.ts";
 import * as LocalAuth from "./LocalAuth.ts";
+import { adminPasswordRecoveryMessage } from "./adminPasswordRecoveryMessage.ts";
 
 const usage =
   "Usage: serve | migrate | {bootstrap-admin|reset-admin-password} <username> --password-stdin";
@@ -37,8 +38,6 @@ const databaseUrlError =
 
 const isNewPassword = Schema.is(WsConnectNewPassword);
 const isUsername = Schema.is(WsConnectUsername);
-
-type AdminAction = "bootstrap-admin" | "reset-admin-password";
 
 class CommandError extends Schema.TaggedError<CommandError>()("CommandError", {
   message: Schema.String,
@@ -73,7 +72,7 @@ const migrate = Database.migrate.pipe(
   ),
 );
 
-const readStdinPassword = Effect.fn(function* () {
+const readAdminPassword = Effect.fn("wsConnect.cli.readAdminPassword")(function* () {
   const stdio = yield* Stdio.Stdio;
   if (yield* stdio.stdinIsTerminal) return yield* new CommandError({ message: stdinContract });
   const limit = WS_CONNECT_PASSWORD_MAX_BYTES + 2;
@@ -105,64 +104,48 @@ const readStdinPassword = Effect.fn(function* () {
   return Redacted.make(password);
 });
 
-const runAdminCommand = Effect.fn(
-  function* (action: AdminAction, username: string) {
-    if (!isUsername(username)) {
-      return yield* new CommandError({
-        message: "Use a lowercase WS Connect username of 3 to 64 characters.",
-      });
-    }
-    const url = yield* databaseUrl;
-    const password = yield* readStdinPassword().pipe(
-      Effect.withSpan(
-        action === "bootstrap-admin"
-          ? "wsConnect.cli.readBootstrapPassword"
-          : "wsConnect.cli.readResetPassword",
-      ),
-    );
-    yield* Effect.gen(function* () {
-      const auth = yield* LocalAuth.LocalAuth;
-      if (action === "bootstrap-admin") {
-        yield* migrate;
-        yield* auth.bootstrapAdmin({ username, password }).pipe(
-          Effect.mapError(
-            (error) =>
-              new CommandError({
-                message:
-                  error._tag === "LocalAuthError" && error.code === "bootstrap_already_completed"
-                    ? "WS Connect already has a bootstrap admin."
-                    : "WS Connect admin bootstrap failed.",
-              }),
-          ),
+const manageAdmin = Effect.fn("wsConnect.cli.manageAdmin")(function* (
+  action: "bootstrap-admin" | "reset-admin-password",
+  username: string,
+) {
+  if (!isUsername(username)) {
+    return yield* new CommandError({
+      message: "Use a lowercase WS Connect username of 3 to 64 characters.",
+    });
+  }
+  const url = yield* databaseUrl;
+  const password = yield* readAdminPassword();
+  const bootstrap = action === "bootstrap-admin";
+  yield* migrate.pipe(
+    Effect.andThen(
+      Effect.gen(function* () {
+        const auth = yield* LocalAuth.LocalAuth;
+        const update = bootstrap
+          ? auth.bootstrapAdmin({ username, password }).pipe(Effect.asVoid)
+          : auth.resetAdminPassword({ username, password });
+        yield* update.pipe(
+          Effect.mapError((error) => {
+            if (!bootstrap) {
+              return new CommandError({ message: adminPasswordRecoveryMessage(error) });
+            }
+            return new CommandError({
+              message:
+                error._tag === "LocalAuthError" && error.code === "bootstrap_already_completed"
+                  ? "WS Connect already has a bootstrap admin."
+                  : "WS Connect admin bootstrap failed.",
+            });
+          }),
         );
-        return yield* Effect.logInfo("WS Connect admin created");
-      }
-
-      yield* auth.resetAdminPassword({ username, password }).pipe(
-        Effect.mapError((error) => {
-          const code = error._tag === "LocalAuthError" ? error.code : undefined;
-          return new CommandError({
-            message:
-              code === "admin_required"
-                ? "WS Connect password recovery requires an administrator account."
-                : code === "user_not_found"
-                  ? "No WS Connect account matches that username."
-                  : "WS Connect administrator password recovery failed.",
-          });
-        }),
-      );
-      yield* Effect.logInfo("WS Connect administrator password reset and sessions revoked");
-    }).pipe(Effect.provide(LocalAuth.layer.pipe(Layer.provideMerge(Database.layer(url)))));
-  },
-  (effect, action) =>
-    effect.pipe(
-      Effect.withSpan(
-        action === "bootstrap-admin"
-          ? "wsConnect.cli.bootstrapAdmin"
-          : "wsConnect.cli.resetAdminPassword",
-      ),
+        yield* Effect.logInfo(
+          bootstrap
+            ? "WS Connect admin created"
+            : "WS Connect administrator password reset and sessions revoked",
+        );
+      }),
     ),
-);
+    Effect.provide(LocalAuth.layer.pipe(Layer.provideMerge(Database.layer(url)))),
+  );
+});
 
 const serve = Effect.fn("wsConnect.cli.serve")(function* () {
   const host = yield* Config.String("WS_CONNECT_HOST").pipe(Config.withDefault("127.0.0.1"));
@@ -197,25 +180,26 @@ const serve = Effect.fn("wsConnect.cli.serve")(function* () {
     },
     { host, port },
   );
+  const teamHostSigning = yield* TeamHostSigning.config.pipe(
+    Effect.mapError(
+      (error) =>
+        new CommandError({
+          message:
+            error._tag === "TeamHostSigningConfigError"
+              ? error.message
+              : "WS Connect could not load Team Host signing configuration.",
+        }),
+    ),
+  );
   return yield* migrate.pipe(
     Effect.andThen(
       Effect.scoped(
         Effect.gen(function* () {
           const auth = yield* LocalAuth.LocalAuth;
-          yield* auth.pruneExpiredSessions.pipe(
-            Effect.catch(() => Effect.logError("WS Connect session cleanup failed")),
-            Effect.repeat(Schedule.spaced("1 hour")),
-            Effect.forkScoped,
-          );
-          return yield* Layer.launch(
-            HttpRouter.serve(
-              makeSelfHostedRoutes({
-                additionalRoutes: TeamHostAccessApi.layerFromConfig,
-                trustedProxy,
-              }),
-              { disableLogger: true },
-            ).pipe(Layer.provide(http)),
-          ).pipe(
+          yield* startSelfHostedServer(http, {
+            teamHostRoutes: teamHostSigning && TeamHostAccessApi.layerConfigured(teamHostSigning),
+            trustedProxy,
+          }).pipe(
             Effect.mapError(
               (error) =>
                 new CommandError({
@@ -226,6 +210,12 @@ const serve = Effect.fn("wsConnect.cli.serve")(function* () {
                 }),
             ),
           );
+          yield* auth.pruneExpiredSessions.pipe(
+            Effect.catch(() => Effect.logError("WS Connect session cleanup failed")),
+            Effect.repeat(Schedule.spaced("1 hour")),
+            Effect.forkScoped,
+          );
+          return yield* Effect.never;
         }),
       ),
     ),
@@ -242,15 +232,16 @@ const command = Effect.gen(function* () {
     yield* migrate.pipe(Effect.provide(Database.layer(url)));
     return yield* Effect.logInfo("WS Connect database migrations applied");
   }
-  const passwordArgs = args[1] === "--" ? args.slice(2) : args.slice(1);
-  const [username, passwordFlag] = passwordArgs;
+  const action = args[0];
+  const adminArgs = args[1] === "--" ? args.slice(2) : args.slice(1);
+  const [username, passwordFlag] = adminArgs;
   if (
-    (args[0] === "bootstrap-admin" || args[0] === "reset-admin-password") &&
-    passwordArgs.length === 2 &&
+    (action === "bootstrap-admin" || action === "reset-admin-password") &&
+    adminArgs.length === 2 &&
     username &&
     passwordFlag === "--password-stdin"
   ) {
-    return yield* runAdminCommand(args[0], username);
+    return yield* manageAdmin(action, username);
   }
   return yield* new CommandError({ message: usage });
 });

@@ -14,7 +14,8 @@ import {
   ConnectRegistryStatus,
   RegistrySpacePicker,
   RevisionFileList,
-  useRegistrySpaceLabel,
+  useRegistrySpaceText,
+  useRevisionPublisherText,
 } from "./ConnectRegistryParts";
 
 const PUBLISH_LISTS = { packages: false, projects: false };
@@ -33,8 +34,8 @@ export function RegistryPublish(props: {
     enabled: portable,
   });
   const { scopeVersion } = state;
-  const spaceLabel = useRegistrySpaceLabel();
-  const space = spaceLabel(state.space);
+  const spaceText = useRegistrySpaceText()(state.spaceDescriptor);
+  const publisherText = useRevisionPublisherText();
   if (!portable) return null;
   const ready = state.availability.status === "ready";
   const review = state.publish;
@@ -42,17 +43,21 @@ export function RegistryPublish(props: {
     state.availability.status === "ready" ? state.availability.capabilities.limits : null;
   return (
     <View className="gap-3 border-t border-border-subtle pt-3">
-      <Text className="text-sm font-t3-semibold text-foreground">
-        {gt("Publish to {space}", { space })}
-      </Text>
+      <Text className="text-sm font-t3-semibold text-foreground">{spaceText.publishHeading}</Text>
       <ConnectRegistryStatus
         state={state}
         capabilitiesOnly
         onRefresh={() => void workflow.refresh(scopeVersion, PUBLISH_LISTS)}
       />
       <RegistrySpacePicker
-        state={state}
+        space={state.space}
+        teamAvailable={state.teamAvailable}
+        teamScopes={state.teamScopes}
+        teamChoices={state.teamChoices}
+        activeTeamChoice={state.activeTeamChoice}
+        teamsStatus={state.teamsStatus}
         onSelect={(space) => void workflow.selectSpace(scopeVersion, space, PUBLISH_LISTS)}
+        onRetryTeams={() => void workflow.retryTeams(scopeVersion)}
       />
       {ready ? (
         <Button
@@ -80,8 +85,7 @@ export function RegistryPublish(props: {
             {review.view.summary.revisionId}
           </Text>
           <Text className="text-xs text-foreground-muted">
-            {gt("Files")}: {review.view.files.length} ·{" "}
-            {review.view.files.reduce((sum, file) => sum + file.size, 0)} B
+            {gt("Files")}: {review.view.files.length} · {review.totalBytes} B
           </Text>
           <RevisionFileList files={review.view.files} />
           {review.tooLarge && limits ? (
@@ -95,18 +99,13 @@ export function RegistryPublish(props: {
               )}
             </Text>
           ) : (
-            <Text className="text-xs text-foreground-muted">
-              {gt(
-                "Publishing uploads exactly these files to {space}. Review their contents for accidental secrets.",
-                { space },
-              )}
-            </Text>
+            <Text className="text-xs text-foreground-muted">{spaceText.publishReviewNotice}</Text>
           )}
           <Button
             tone="secondary"
             disabled={review.tooLarge || !ready || !allowed || !props.connected || state.busy}
             onPress={() => void workflow.confirmPublish(scopeVersion, review)}
-            label={gt("Publish to {space}", { space })}
+            label={spaceText.publishHeading}
           />
           <Button
             tone="secondary"
@@ -118,10 +117,8 @@ export function RegistryPublish(props: {
       ) : null}
       {state.published ? (
         <Text selectable className="text-xs text-foreground-muted">
-          {state.published.created
-            ? gt("Published to the registry")
-            : gt("Already in the registry")}{" "}
-          · {state.published.summary.revisionId}
+          {state.published.created ? spaceText.publishedCreated : spaceText.publishedExisting} ·{" "}
+          {publisherText(state.published.summary.publisher)} · {state.published.summary.revisionId}
         </Text>
       ) : null}
     </View>

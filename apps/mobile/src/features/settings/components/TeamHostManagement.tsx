@@ -5,7 +5,7 @@ import {
   createTeamHostAdminEnvironmentAccess,
   createTeamHostRelayAdmin,
   createTeamHostTrustedAdmin,
-  teamHostAdminSessionAtom,
+  teamHostScopeSessionAtom,
 } from "@t3tools/client-runtime/relay/team-host-admin";
 import { EnvironmentId } from "@t3tools/contracts";
 import type { WsConnectAdminUser } from "@t3tools/contracts/wsConnectAuth";
@@ -21,8 +21,11 @@ import { TeamHostAdminPanel } from "./TeamHostAdminPanel";
 
 const controllerAtom = Atom.make((get) => {
   const origin = get(wsConnectOriginAtom);
-  const session = get(teamHostAdminSessionAtom);
+  const session = get(teamHostScopeSessionAtom);
   if (!origin?.startsWith("https:") || session?.registryOrigin !== origin) return null;
+  const relay = createTeamHostRelayAdmin(origin, fetchWsConnect, (effect) =>
+    runtime.runPromise(effect),
+  );
   const access = createTeamHostAdminEnvironmentAccess(
     connectionAtomRuntime,
     environmentSession,
@@ -37,9 +40,7 @@ const controllerAtom = Atom.make((get) => {
     controller: createTeamHostAdminController({
       registry: get.registry,
       session,
-      relay: createTeamHostRelayAdmin(origin, fetchWsConnect, (effect) =>
-        runtime.runPromise(effect),
-      ),
+      relay,
       host: (environmentId) =>
         createTeamHostTrustedAdmin({
           runtime: connectionAtomRuntime,
@@ -66,6 +67,7 @@ export function TeamHostManagement({
 }
 
 function ConnectedHostManagement({
+  controller,
   accessByHosts,
   ...props
 }: Pick<ComponentProps<typeof TeamHostAdminPanel>, "users" | "onLoadUsers"> &
@@ -80,5 +82,5 @@ function ConnectedHostManagement({
       return permissions ? [[environmentId, { label, ...permissions }] as const] : [];
     }),
   );
-  return <TeamHostAdminPanel {...props} hosts={hosts} />;
+  return <TeamHostAdminPanel {...props} controller={controller} hosts={hosts} />;
 }

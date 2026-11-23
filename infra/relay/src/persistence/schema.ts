@@ -21,10 +21,13 @@ import {
   primaryKey,
   text,
   uniqueIndex,
+  uuid,
   varchar,
 } from "drizzle-orm/pg-core";
 
-export { wsConnectSessions, wsConnectUsers } from "./wsConnectAuthSchema.ts";
+export { wsConnectInvitations, wsConnectSessions, wsConnectUsers } from "./wsConnectAuthSchema.ts";
+export { wsConnectAuditEvents } from "./wsConnectAuditSchema.ts";
+export { wsConnectTeamMembers, wsConnectTeams } from "./wsConnectTeamSchema.ts";
 
 export const relayMobileDevices = pgTable(
   "relay_mobile_devices",
@@ -223,6 +226,8 @@ export const relayRegistryRevisions = pgTable(
     totalBytes: integer("total_bytes").notNull(),
     sourceEnvironmentId: varchar("source_environment_id", { length: 191 }),
     publishedAt: varchar("published_at", { length: 64 }).notNull(),
+    publisherUserId: uuid("publisher_user_id"),
+    publisherUsername: varchar("publisher_username", { length: 64 }),
   },
   (table) => [
     primaryKey({ columns: [table.userId, table.packageId, table.revisionId] }),
@@ -295,4 +300,9 @@ export const relayRegistryPlacements = pgTable(
   ],
 );
 
-export { wsTeamHostEnrollments, wsTeamHostGrants, wsTeamHostTeam } from "./wsTeamHostSchema.ts";
+export {
+  wsTeamHostEnrollments,
+  wsTeamHostEnrollmentTeams,
+  wsTeamHostGrants,
+  wsTeamHostLinkChallenges,
+} from "./wsTeamHostSchema.ts";

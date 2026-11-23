@@ -1,9 +1,13 @@
 import {
   TEAM_HOST_ASSERTION_TYP,
   TEAM_HOST_CHALLENGE_TYP,
+  TEAM_HOST_LINK_CHALLENGE_TYP,
   TEAM_HOST_PERMISSIONS,
+  TEAM_HOST_SCOPED_ASSERTION_TYP,
   type TeamHostAssertionClaims,
   type TeamHostChallengeClaims,
+  type TeamHostLinkChallengeClaims,
+  type TeamHostScopedAssertionClaims,
   teamHostEnvironmentAudience,
 } from "@t3tools/contracts/teamHostAccess";
 import { signRelayJwt } from "@t3tools/shared/relayJwt";
@@ -30,6 +34,9 @@ export const layerTeamHostAuthFixture = TeamHostAccess.layer.pipe(
 export const TEAM_RELAY_ISSUER = "https://team-relay.test";
 export const TEAM_HOST_ORIGIN = "https://team-host.test";
 export const TEAM_ENROLLMENT_ID = "host-enrollment";
+export const TEAM_LINK_TEAM_ID = "extra-team";
+export const TEAM_LINK_TEAM_NAME = "Design Team";
+export const TEAM_LINK_APPROVAL_ID = "link-approval-1";
 export const FIXTURE_UPLOAD_URL = "/api/attachments/upload/test-payload.test-signature";
 
 export const makeTeamRelay = Effect.fnUntraced(function* (environmentId: EnvironmentId) {
@@ -57,6 +64,33 @@ export const makeTeamRelay = Effect.fnUntraced(function* (environmentId: Environ
         enrollmentId: TEAM_ENROLLMENT_ID,
         ...overrides,
       } satisfies TeamHostChallengeClaims,
+    });
+  });
+  const linkChallenge = Effect.fnUntraced(function* (
+    overrides: Partial<TeamHostLinkChallengeClaims> = {},
+    typ = TEAM_HOST_LINK_CHALLENGE_TYP,
+  ) {
+    const iat = Math.floor((yield* DateTime.now).epochMilliseconds / 1_000);
+    const profile = overrides.profile ?? "viewer";
+    return yield* signRelayJwt({
+      privateKey,
+      typ,
+      payload: {
+        iss: TEAM_RELAY_ISSUER,
+        aud,
+        sub: "relay-admin",
+        jti: "link-challenge-1",
+        iat,
+        exp: iat + 300,
+        teamId: TEAM_LINK_TEAM_ID,
+        teamName: TEAM_LINK_TEAM_NAME,
+        approvalId: TEAM_LINK_APPROVAL_ID,
+        environmentId,
+        enrollmentId: TEAM_ENROLLMENT_ID,
+        profile,
+        permissions: TEAM_HOST_PERMISSIONS[profile],
+        ...overrides,
+      } satisfies TeamHostLinkChallengeClaims,
     });
   });
   const assertion = Effect.fnUntraced(function* (
@@ -88,5 +122,36 @@ export const makeTeamRelay = Effect.fnUntraced(function* (environmentId: Environ
       } satisfies TeamHostAssertionClaims,
     }).pipe(Effect.map(Redacted.make));
   });
-  return { challenge, assertion, relaySigningPublicKey };
+  const scopedAssertion = Effect.fnUntraced(function* (
+    jti: string,
+    jkt: string,
+    overrides: Partial<TeamHostScopedAssertionClaims> = {},
+    typ = TEAM_HOST_SCOPED_ASSERTION_TYP,
+  ) {
+    const iat = Math.floor((yield* DateTime.now).epochMilliseconds / 1_000);
+    const profile = overrides.profile ?? "viewer";
+    return yield* signRelayJwt({
+      privateKey,
+      typ,
+      payload: {
+        iss: TEAM_RELAY_ISSUER,
+        aud,
+        sub: "member-account",
+        jti,
+        iat,
+        exp: iat + 300,
+        teamId: TEAM_LINK_TEAM_ID,
+        approvalId: TEAM_LINK_APPROVAL_ID,
+        environmentId,
+        enrollmentId: TEAM_ENROLLMENT_ID,
+        grantId: "member-grant",
+        grantVersion: 1,
+        profile,
+        permissions: TEAM_HOST_PERMISSIONS[profile],
+        cnf: { jkt },
+        ...overrides,
+      } satisfies TeamHostScopedAssertionClaims,
+    }).pipe(Effect.map(Redacted.make));
+  });
+  return { challenge, linkChallenge, assertion, scopedAssertion, relaySigningPublicKey };
 });

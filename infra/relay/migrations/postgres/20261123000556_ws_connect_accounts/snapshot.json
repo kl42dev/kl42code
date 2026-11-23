@@ -1,0 +1,549 @@
+{
+  "type": "diff",
+  "version": "9",
+  "dialect": "postgres",
+  "id": "cec41229-37a3-455a-a509-c95d07c9f05b",
+  "prevIds": ["68c7eea9-c9bd-471e-9d5f-208bfd00ac19"],
+  "footprints": [
+    {
+      "statementType": "create_table",
+      "statementTarget": ["table", "public", "ws_connect_invitations"],
+      "writes": [
+        "s|tbl|public.ws_connect_invitations",
+        "n|tbl|public.ws_connect_invitations",
+        "e|tbl|public.ws_connect_invitations",
+        "n|rel|public.ws_connect_invitations",
+        "n|type|public.ws_connect_invitations",
+        "n|rel|public.ws_connect_invitations_pkey",
+        "n|rel|public.ws_connect_invitations_user_id_key",
+        "n|rel|public.ws_connect_invitations_code_digest_key",
+        "n|rel|public.ws_connect_invitations_ticket_digest_key"
+      ],
+      "reads": ["n|sch|public"]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": ["column", "public", "ws_connect_sessions", "session_id"],
+      "writes": [
+        "s|col|public.ws_connect_sessions.session_id",
+        "n|col|public.ws_connect_sessions.session_id",
+        "e|col|public.ws_connect_sessions.session_id"
+      ],
+      "reads": ["n|tbl|public.ws_connect_sessions", "n|sch|public"]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": ["column", "public", "ws_connect_sessions", "created_at"],
+      "writes": [
+        "s|col|public.ws_connect_sessions.created_at",
+        "n|col|public.ws_connect_sessions.created_at",
+        "e|col|public.ws_connect_sessions.created_at"
+      ],
+      "reads": ["n|tbl|public.ws_connect_sessions", "n|sch|public"]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": ["column", "public", "ws_connect_sessions", "device_label"],
+      "writes": [
+        "s|col|public.ws_connect_sessions.device_label",
+        "n|col|public.ws_connect_sessions.device_label",
+        "e|col|public.ws_connect_sessions.device_label"
+      ],
+      "reads": ["n|tbl|public.ws_connect_sessions", "n|sch|public"]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": ["column", "public", "ws_connect_users", "state"],
+      "writes": [
+        "s|col|public.ws_connect_users.state",
+        "n|col|public.ws_connect_users.state",
+        "e|col|public.ws_connect_users.state"
+      ],
+      "reads": ["n|tbl|public.ws_connect_users", "n|sch|public"]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": ["column", "public", "ws_connect_users", "closed_at"],
+      "writes": [
+        "s|col|public.ws_connect_users.closed_at",
+        "n|col|public.ws_connect_users.closed_at",
+        "e|col|public.ws_connect_users.closed_at"
+      ],
+      "reads": ["n|tbl|public.ws_connect_users", "n|sch|public"]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": ["column", "public", "ws_connect_users", "library_disposition"],
+      "writes": [
+        "s|col|public.ws_connect_users.library_disposition",
+        "n|col|public.ws_connect_users.library_disposition",
+        "e|col|public.ws_connect_users.library_disposition"
+      ],
+      "reads": ["n|tbl|public.ws_connect_users", "n|sch|public"]
+    },
+    {
+      "statementType": "alter_column",
+      "statementTarget": ["column", "public", "ws_connect_users", "password_hash"],
+      "writes": ["s|colprop|public.ws_connect_users.password_hash.notNull"],
+      "reads": [
+        "n|tbl|public.ws_connect_users",
+        "n|sch|public",
+        "n|col|public.ws_connect_users.password_hash"
+      ],
+      "sqlHash": "ae2fae7442a30190"
+    },
+    {
+      "statementType": "add_unique",
+      "statementTarget": ["table", "public", "ws_connect_sessions"],
+      "writes": [
+        "s|uq|public.ws_connect_sessions.ws_connect_sessions_session_id_key",
+        "n|uq|public.ws_connect_sessions.ws_connect_sessions_session_id_key",
+        "e|uq|public.ws_connect_sessions.ws_connect_sessions_session_id_key",
+        "n|con|public.ws_connect_sessions.ws_connect_sessions_session_id_key",
+        "n|rel|public.ws_connect_sessions_session_id_key"
+      ],
+      "reads": [
+        "n|tbl|public.ws_connect_sessions",
+        "n|sch|public",
+        "n|col|public.ws_connect_sessions.session_id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_connect_invitations"],
+      "writes": [
+        "s|fk|public.ws_connect_invitations.ws_connect_invitations_user_id_ws_connect_users_user_id_fkey",
+        "n|fk|public.ws_connect_invitations.ws_connect_invitations_user_id_ws_connect_users_user_id_fkey",
+        "e|fk|public.ws_connect_invitations.ws_connect_invitations_user_id_ws_connect_users_user_id_fkey",
+        "n|con|public.ws_connect_invitations.ws_connect_invitations_user_id_ws_connect_users_user_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_connect_invitations",
+        "n|sch|public",
+        "n|tbl|public.ws_connect_users",
+        "n|sch|public",
+        "n|col|public.ws_connect_invitations.user_id",
+        "n|col|public.ws_connect_users.user_id",
+        "e|uniqueness|public.ws_connect_users.user_id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": ["table", "public", "ws_connect_invitations"],
+      "writes": [
+        "s|fk|public.ws_connect_invitations.ws_connect_invitations_issued_by_ws_connect_users_user_id_fkey",
+        "n|fk|public.ws_connect_invitations.ws_connect_invitations_issued_by_ws_connect_users_user_id_fkey",
+        "e|fk|public.ws_connect_invitations.ws_connect_invitations_issued_by_ws_connect_users_user_id_fkey",
+        "n|con|public.ws_connect_invitations.ws_connect_invitations_issued_by_ws_connect_users_user_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.ws_connect_invitations",
+        "n|sch|public",
+        "n|tbl|public.ws_connect_users",
+        "n|sch|public",
+        "n|col|public.ws_connect_invitations.issued_by",
+        "n|col|public.ws_connect_users.user_id",
+        "e|uniqueness|public.ws_connect_users.user_id"
+      ]
+    },
+    {
+      "statementType": "add_check",
+      "statementTarget": ["table", "public", "ws_connect_users"],
+      "writes": [
+        "s|ck|public.ws_connect_users.ws_connect_users_state",
+        "n|ck|public.ws_connect_users.ws_connect_users_state",
+        "e|ck|public.ws_connect_users.ws_connect_users_state",
+        "n|con|public.ws_connect_users.ws_connect_users_state"
+      ],
+      "reads": [
+        "n|tbl|public.ws_connect_users",
+        "n|sch|public",
+        "n|col|public.ws_connect_users.state",
+        "n|col|public.ws_connect_users.password_hash",
+        "n|col|public.ws_connect_users.enabled",
+        "n|col|public.ws_connect_users.role",
+        "n|col|public.ws_connect_users.closed_at",
+        "n|col|public.ws_connect_users.library_disposition"
+      ]
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "ws_connect_invitations",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_invitations",
+        "name": "invitation_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "gen_random_uuid()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_invitations",
+        "name": "user_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_invitations",
+        "name": "issued_by",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_invitations",
+        "name": "purpose",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_invitations",
+        "name": "code_digest",
+        "type": "varchar(64)",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_invitations",
+        "name": "expires_at",
+        "type": "timestamp with time zone",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_invitations",
+        "name": "redeemed_at",
+        "type": "timestamp with time zone",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_invitations",
+        "name": "ticket_digest",
+        "type": "varchar(64)",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_invitations",
+        "name": "ticket_expires_at",
+        "type": "timestamp with time zone",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_sessions",
+        "name": "session_id",
+        "type": "uuid",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "gen_random_uuid()",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_sessions",
+        "name": "created_at",
+        "type": "timestamp with time zone",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_sessions",
+        "name": "device_label",
+        "type": "varchar(128)",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_users",
+        "name": "state",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "'active'",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_users",
+        "name": "closed_at",
+        "type": "timestamp with time zone",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_users",
+        "name": "library_disposition",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_invitations",
+        "name": "ws_connect_invitations_user_id_ws_connect_users_user_id_fkey",
+        "nameExplicit": false,
+        "columns": ["user_id"],
+        "schemaTo": "public",
+        "tableTo": "ws_connect_users",
+        "columnsTo": ["user_id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_invitations",
+        "name": "ws_connect_invitations_issued_by_ws_connect_users_user_id_fkey",
+        "nameExplicit": false,
+        "columns": ["issued_by"],
+        "schemaTo": "public",
+        "tableTo": "ws_connect_users",
+        "columnsTo": ["user_id"],
+        "onUpdate": "NO ACTION",
+        "onDelete": "NO ACTION",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_invitations",
+        "name": "ws_connect_invitations_pkey",
+        "columns": ["invitation_id"],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_invitations",
+        "name": "ws_connect_invitations_user_id_key",
+        "nameExplicit": false,
+        "columns": ["user_id"],
+        "nullsNotDistinct": false,
+        "entityType": "uniques"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_invitations",
+        "name": "ws_connect_invitations_code_digest_key",
+        "nameExplicit": false,
+        "columns": ["code_digest"],
+        "nullsNotDistinct": false,
+        "entityType": "uniques"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_invitations",
+        "name": "ws_connect_invitations_ticket_digest_key",
+        "nameExplicit": false,
+        "columns": ["ticket_digest"],
+        "nullsNotDistinct": false,
+        "entityType": "uniques"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_sessions",
+        "name": "ws_connect_sessions_session_id_key",
+        "nameExplicit": false,
+        "columns": ["session_id"],
+        "nullsNotDistinct": false,
+        "entityType": "uniques"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_invitations",
+        "name": "ws_connect_invitation_purpose",
+        "value": "\"purpose\" IN ('activate', 'reset')",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_invitations",
+        "name": "ws_connect_invitation_redemption",
+        "value": "(\"redeemed_at\" IS NULL) = (\"ticket_digest\" IS NULL)\n        AND (\"redeemed_at\" IS NULL) = (\"ticket_expires_at\" IS NULL)",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "ws_connect_users",
+        "name": "ws_connect_users_state",
+        "value": "\"state\" IN ('pending', 'active', 'closed')\n        AND ((\"state\" = 'active') = (\"password_hash\" IS NOT NULL))\n        AND (\"state\" = 'active' OR NOT \"enabled\")\n        AND (\"state\" <> 'pending' OR \"role\" = 'member')\n        AND ((\"state\" = 'closed') = (\"closed_at\" IS NOT NULL))\n        AND ((\"state\" = 'closed') = (\"library_disposition\" IS NOT NULL))\n        AND \"library_disposition\" IN ('kept', 'transferred', 'deleted') IS NOT FALSE",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "alter",
+      "key": "columns\u0000[\"public\",\"ws_connect_users\",\"password_hash\"]",
+      "set": {
+        "notNull": false
+      }
+    }
+  ]
+}

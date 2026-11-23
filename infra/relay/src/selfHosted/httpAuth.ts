@@ -18,10 +18,19 @@ const statuses: Record<WsConnectError["code"], number> = {
   request_too_large: 413,
   invalid_credentials: 401,
   invalid_session: 401,
+  invalid_invitation: 401,
+  invalid_activation_ticket: 401,
+  invitation_not_applicable: 409,
+  invitation_required: 409,
   admin_required: 403,
   user_not_found: 404,
   username_taken: 409,
   admin_account_required: 409,
+  user_disabled: 409,
+  team_not_found: 404,
+  team_admin_required: 403,
+  last_installation_admin: 409,
+  last_team_admin: 409,
   rate_limited: 429,
   internal_error: 500,
 };
@@ -86,11 +95,28 @@ export const layerRegistryClientAuth = Layer.effect(
   RelayClientAuth,
   Effect.gen(function* () {
     const auth = yield* LocalAuth.LocalAuth;
+    const authorizeBody = yield* RegistryApi.makeRegistryBodyAuthorization;
     return {
-      clientBearer: Effect.fn("wsConnect.http.registryBearer")(function* (handler, { credential }) {
-        const resolved = yield* Effect.result(auth.session(credential));
+      clientBearer: Effect.fn("wsConnect.http.registryBearer")(function* (
+        handler,
+        { credential, endpoint },
+      ) {
+        const resolved = yield* Effect.gen(function* () {
+          const session = yield* auth.session(credential);
+          if (endpoint.payload.size > 0) yield* authorizeBody(endpoint.identifier, credential);
+          return session;
+        }).pipe(Effect.result);
         if (resolved._tag === "Failure") {
           const error = resolved.failure;
+          if (
+            error._tag === "ConnectRegistryInvalidSpaceError" ||
+            error._tag === "ConnectRegistrySpaceForbiddenError"
+          ) {
+            return HttpServerResponse.jsonUnsafe(
+              { _tag: error._tag, code: error.code },
+              { status: error._tag === "ConnectRegistryInvalidSpaceError" ? 400 : 403 },
+            );
+          }
           if (error._tag === "LocalAuthSystemError") {
             yield* Effect.logError("WS Connect registry authentication unavailable");
             return HttpServerResponse.jsonUnsafe(
@@ -111,7 +137,7 @@ export const layerRegistryClientAuth = Layer.effect(
             userId: account.userId,
             token: Redacted.value(credential),
           }),
-          Effect.provideService(RegistryApi.RegistryLocalPrincipal, account),
+          Effect.provideService(RegistryApi.RegistryLocalCredential, credential),
         );
       }),
     };

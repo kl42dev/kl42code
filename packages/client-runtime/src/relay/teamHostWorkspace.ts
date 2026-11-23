@@ -33,6 +33,8 @@ export type TeamHostWorkspacePhase =
   | "offline"
   | "retrying"
   | "denied"
+  | "proof-invalid"
+  | "relay-internal"
   | "unavailable";
 
 type TeamHostSendResult = "sent" | "unavailable" | "unconfirmed";
@@ -40,6 +42,7 @@ type TeamHostSendResult = "sent" | "unavailable" | "unconfirmed";
 export interface TeamHostWorkspaceView {
   readonly key: number;
   readonly label: string;
+  readonly teamLabel: string | null;
   readonly phase: TeamHostWorkspacePhase;
   readonly canSend: boolean;
   readonly shell: Atom.Atom<AsyncResult.AsyncResult<OrchestrationV2ShellSnapshot | null, unknown>>;

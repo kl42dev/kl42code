@@ -1,5 +1,9 @@
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
-import type { ConnectRegistryPlacementKind } from "@t3tools/contracts/connectRegistry";
+import type {
+  ConnectRegistryPlacement,
+  ConnectRegistryPlacementKind,
+  ConnectRegistryProject,
+} from "@t3tools/contracts/connectRegistry";
 import type { LibraryRevisionSummary, LibrarySelectionEntry } from "@t3tools/contracts/library";
 import {
   describePlacementObservation,
@@ -20,7 +24,9 @@ import {
   ConnectRegistryStatus,
   RegistryManagementNotice,
   RegistryRemovalConfirm,
-  useRegistrySpaceLabel,
+  RegistrySpacePicker,
+  useRegistrySpaceText,
+  useTeamAdminReason,
 } from "./ConnectRegistryParts";
 
 const EMPTY_GIT: ConnectRegistryGitDraft = { remote: "", ref: "", commit: "" };
@@ -34,9 +40,52 @@ interface ProjectRegistryProps {
 }
 
 export function ProjectRegistry(props: ProjectRegistryProps) {
+  const gt = useGT();
   const [workflow, state] = useConnectRegistryWorkflow();
+  const { scopeVersion } = state;
+  const ready = state.availability.status === "ready";
+  const spaceText = useRegistrySpaceText()(state.spaceDescriptor);
   return (
-    <ProjectRegistryForm key={state.scopeVersion} {...props} workflow={workflow} state={state} />
+    <div className="min-w-0 space-y-3 border-t border-border pt-3">
+      <p className="min-w-0 wrap-anywhere text-sm font-medium">{spaceText.projectSectionHeading}</p>
+      <p className="break-words text-xs text-muted-foreground">
+        {gt(
+          "A registry project records the desired exact selection and where it is placed. Nothing is applied, synced or activated automatically.",
+        )}
+      </p>
+      <ConnectRegistryStatus state={state} onRefresh={() => void workflow.refresh(scopeVersion)} />
+      <RegistrySpacePicker
+        space={state.space}
+        teamAvailable={state.teamAvailable}
+        teamScopes={state.teamScopes}
+        teamChoices={state.teamChoices}
+        activeTeamChoice={state.activeTeamChoice}
+        teamsStatus={state.teamsStatus}
+        onSelect={(nextSpace) => void workflow.selectSpace(scopeVersion, nextSpace)}
+        onRetryTeams={() => void workflow.retryTeams(scopeVersion)}
+      />
+      <RegistryManagementNotice
+        ready={ready}
+        canManage={state.canManage}
+        spaceDescriptor={state.spaceDescriptor}
+      />
+      <RegistryRemovalConfirm
+        removal={state.removal}
+        spaceDescriptor={state.spaceDescriptor}
+        busy={state.busy}
+        ready={ready}
+        canManage={state.canManage}
+        scopeVersion={scopeVersion}
+        workflow={workflow}
+      />
+      <ProjectRegistryForm
+        key={scopeVersion}
+        {...props}
+        workflow={workflow}
+        state={state}
+        spaceText={spaceText}
+      />
+    </div>
   );
 }
 
@@ -44,13 +93,15 @@ function ProjectRegistryForm(
   props: ProjectRegistryProps & {
     readonly workflow: ConnectRegistryWorkflow;
     readonly state: ConnectRegistryState;
+    readonly spaceText: ReturnType<ReturnType<typeof useRegistrySpaceText>>;
   },
 ) {
   const gt = useGT();
-  const { workflow, state } = props;
+  const { workflow, state, spaceText } = props;
   const { scopeVersion } = state;
-  const spaceLabel = useRegistrySpaceLabel();
-  const space = spaceLabel(state.space);
+  const adminReason = useTeamAdminReason();
+  const manageReason = state.canManage ? undefined : adminReason(state.spaceDescriptor);
+  const manageDisabled = state.busy || !state.canManage;
   const [name, setName] = useState("");
   const [git, setGit] = useState(EMPTY_GIT);
   const [kind, setKind] = useState<ConnectRegistryPlacementKind>("checkout");
@@ -58,84 +109,39 @@ function ProjectRegistryForm(
   const linked = state.projects
     ? findRegistryPlacement(state.projects.items, props.environmentId, props.projectId)
     : null;
+  const editingLinked =
+    ready &&
+    state.projects !== null &&
+    linked !== null &&
+    state.canManage &&
+    state.draft?.projectId === linked.project.projectId;
   const placement = { environmentId: props.environmentId, localProjectId: props.projectId };
   return (
-    <div className="min-w-0 space-y-3 border-t border-border pt-3">
-      <p className="text-sm font-medium">{gt("Connect registry project in {space}", { space })}</p>
-      <p className="break-words text-xs text-muted-foreground">
-        {gt(
-          "A registry project records the desired exact selection and where it is placed. Nothing is applied, synced or activated automatically.",
-        )}
-      </p>
-      <ConnectRegistryStatus state={state} onRefresh={() => void workflow.refresh(scopeVersion)} />
-      <RegistryManagementNotice state={state} />
-      <RegistryRemovalConfirm state={state} workflow={workflow} />
+    <>
       {ready && state.projects && linked ? (
         <div className="min-w-0 space-y-3">
-          <p className="break-all text-sm">
-            {linked.project.name} · {linked.project.projectId} ·{" "}
-            {gt("revision {revision}", { revision: String(linked.project.revision) })} ·{" "}
-            <time dateTime={linked.project.updatedAt}>{linked.project.updatedAt}</time>
-          </p>
-          <ObservationLine project={linked.project} placement={linked.placement} />
-          <p className="text-xs font-medium">{gt("Desired selection")}</p>
-          <SelectionEntries state={state} entries={linked.project.desiredSelection} />
-          {state.canManage ? (
-            <>
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={state.busy || props.savedEntries === null}
-                  onClick={() =>
-                    props.savedEntries &&
-                    void workflow.reportObservation(scopeVersion, {
-                      projectId: linked.project.projectId,
-                      ...placement,
-                      savedEntries: props.savedEntries,
-                    })
-                  }
-                >
-                  {gt("Report saved selection")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={state.busy || state.draft !== null}
-                  onClick={() => workflow.beginEdit(scopeVersion, linked.project.projectId)}
-                >
-                  {gt("Edit registry project")}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="destructive-outline"
-                  disabled={state.busy}
-                  onClick={() =>
-                    workflow.requestRemoval(scopeVersion, {
-                      kind: "placement",
-                      projectId: linked.project.projectId,
-                      ...placement,
-                      expectedRevision: linked.placement.revision,
-                    })
-                  }
-                >
-                  {gt("Unlink this checkout")}
-                </Button>
-              </div>
-              {props.savedEntries === null ? (
-                <p className="text-xs text-muted-foreground">
-                  {gt("Refresh the local Library to report this checkout's saved selection.")}
-                </p>
-              ) : null}
-              {state.draft?.projectId === linked.project.projectId ? (
-                <ProjectDraftEditor
-                  state={state}
-                  workflow={workflow}
-                  savedEntries={props.savedEntries}
-                  inspected={props.inspected}
-                />
-              ) : null}
-            </>
+          <LinkedProjectSummary
+            project={linked.project}
+            placement={linked.placement}
+            environmentId={props.environmentId}
+            localProjectId={props.projectId}
+            packages={state.packages}
+            revisions={state.revisions}
+            busy={state.busy}
+            canManage={state.canManage}
+            manageReason={manageReason}
+            hasDraft={state.draft !== null}
+            savedEntries={props.savedEntries}
+            scopeVersion={scopeVersion}
+            workflow={workflow}
+          />
+          {editingLinked ? (
+            <ProjectDraftEditor
+              state={state}
+              workflow={workflow}
+              savedEntries={props.savedEntries}
+              inspected={props.inspected}
+            />
           ) : null}
         </div>
       ) : null}
@@ -156,82 +162,183 @@ function ProjectRegistryForm(
               {gt("Load more projects")}
             </Button>
           ) : null}
-          {state.canManage ? (
-            <>
-              <div className="w-full sm:w-64">
-                <Select<ConnectRegistryPlacementKind>
-                  value={kind}
-                  onValueChange={(value) => value && setKind(value)}
-                >
-                  <SelectTrigger aria-label={gt("Placement kind")}>
-                    <SelectValue>
-                      {kind === "checkout" ? gt("Checkout") : gt("Worktree")}
-                    </SelectValue>
-                  </SelectTrigger>
-                  <SelectPopup>
-                    <SelectItem value="checkout">{gt("Checkout")}</SelectItem>
-                    <SelectItem value="worktree">{gt("Worktree")}</SelectItem>
-                  </SelectPopup>
-                </Select>
-              </div>
-              {state.projects.items.map((project) => (
-                <Button
-                  key={project.projectId}
-                  size="sm"
-                  variant="outline"
-                  disabled={state.busy}
-                  onClick={() =>
-                    void workflow.link(scopeVersion, {
-                      projectId: project.projectId,
-                      ...placement,
-                      kind,
-                    })
-                  }
-                >
-                  {gt("Link this checkout to {name} in {space}", { name: project.name, space })}
-                </Button>
-              ))}
-              <p className="text-xs font-medium">{gt("Register a new registry project")}</p>
-              <Input
-                aria-label={gt("Project name")}
-                placeholder={gt("Project name")}
-                value={name}
-                onChange={(event) => setName(event.target.value)}
+          <div className="w-full sm:w-64">
+            <Select<ConnectRegistryPlacementKind>
+              disabled={manageDisabled}
+              value={kind}
+              onValueChange={(value) => value && setKind(value)}
+            >
+              <SelectTrigger aria-label={gt("Placement kind")} title={manageReason}>
+                <SelectValue>{kind === "checkout" ? gt("Checkout") : gt("Worktree")}</SelectValue>
+              </SelectTrigger>
+              <SelectPopup>
+                <SelectItem value="checkout">{gt("Checkout")}</SelectItem>
+                <SelectItem value="worktree">{gt("Worktree")}</SelectItem>
+              </SelectPopup>
+            </Select>
+          </div>
+          {state.projects.items.map((project) => (
+            <Button
+              key={project.projectId}
+              size="sm-multiline"
+              variant="outline"
+              className="max-w-full shrink text-left"
+              disabled={manageDisabled}
+              title={manageReason}
+              onClick={() =>
+                void workflow.link(scopeVersion, {
+                  projectId: project.projectId,
+                  ...placement,
+                  kind,
+                })
+              }
+            >
+              <span className="min-w-0 wrap-anywhere">
+                {spaceText.linkCheckoutButton(project.name)}
+              </span>
+            </Button>
+          ))}
+          <p className="min-w-0 wrap-anywhere text-xs font-medium">{spaceText.registerHeading}</p>
+          <Input
+            aria-label={gt("Project name")}
+            placeholder={gt("Project name")}
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            disabled={manageDisabled}
+          />
+          <GitFields git={git} onChange={setGit} disabled={manageDisabled} />
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm-multiline"
+              variant="outline"
+              className="max-w-full shrink text-left"
+              disabled={manageDisabled || !name.trim()}
+              title={manageReason}
+              onClick={() =>
+                void workflow.register(scopeVersion, {
+                  name,
+                  git,
+                  desiredSelection: [],
+                  placement: { ...placement, kind },
+                })
+              }
+            >
+              <span className="min-w-0 wrap-anywhere">{spaceText.registerButton}</span>
+            </Button>
+            {state.canManage && state.registrationId ? (
+              <Button
+                size="sm"
+                variant="outline"
                 disabled={state.busy}
-              />
-              <GitFields git={git} onChange={setGit} disabled={state.busy} />
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={state.busy || !name.trim()}
-                  onClick={() =>
-                    void workflow.register(scopeVersion, {
-                      name,
-                      git,
-                      desiredSelection: [],
-                      placement: { ...placement, kind },
-                    })
-                  }
-                >
-                  {gt("Register and link in {space}", { space })}
-                </Button>
-                {state.registrationId ? (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={state.busy}
-                    onClick={() => workflow.cancelRegistration(scopeVersion)}
-                  >
-                    {gt("Start a new registration")}
-                  </Button>
-                ) : null}
-              </div>
-            </>
-          ) : null}
+                onClick={() => workflow.cancelRegistration(scopeVersion)}
+              >
+                {gt("Start a new registration")}
+              </Button>
+            ) : null}
+          </div>
         </div>
       ) : null}
-    </div>
+    </>
+  );
+}
+
+function LinkedProjectSummary(props: {
+  readonly project: ConnectRegistryProject;
+  readonly placement: ConnectRegistryPlacement;
+  readonly environmentId: EnvironmentId;
+  readonly localProjectId: ProjectId;
+  readonly packages: ConnectRegistryState["packages"];
+  readonly revisions: ConnectRegistryState["revisions"];
+  readonly busy: boolean;
+  readonly canManage: boolean;
+  readonly manageReason: string | undefined;
+  readonly hasDraft: boolean;
+  readonly savedEntries: ReadonlyArray<LibrarySelectionEntry> | null;
+  readonly scopeVersion: number;
+  readonly workflow: ConnectRegistryWorkflow;
+}) {
+  const gt = useGT();
+  const {
+    project,
+    placement,
+    environmentId,
+    localProjectId,
+    packages,
+    revisions,
+    busy,
+    canManage,
+    manageReason,
+    hasDraft,
+    savedEntries,
+    scopeVersion,
+    workflow,
+  } = props;
+  const manageDisabled = busy || !canManage;
+  return (
+    <>
+      <p className="break-all text-sm">
+        {project.name} · {project.projectId} ·{" "}
+        {gt("revision {revision}", { revision: String(project.revision) })} ·{" "}
+        <time dateTime={project.updatedAt}>{project.updatedAt}</time>
+      </p>
+      <ObservationLine project={project} placement={placement} />
+      <p className="text-xs font-medium">{gt("Desired selection")}</p>
+      <SelectionEntries
+        packages={packages}
+        revisions={revisions}
+        entries={project.desiredSelection}
+      />
+      <div className="flex flex-wrap gap-2">
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={manageDisabled || savedEntries === null}
+          title={manageReason}
+          onClick={() =>
+            savedEntries &&
+            void workflow.reportObservation(scopeVersion, {
+              projectId: project.projectId,
+              environmentId,
+              localProjectId,
+              savedEntries,
+            })
+          }
+        >
+          {gt("Report saved selection")}
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={manageDisabled || hasDraft}
+          title={manageReason}
+          onClick={() => workflow.beginEdit(scopeVersion, project.projectId)}
+        >
+          {gt("Edit registry project")}
+        </Button>
+        <Button
+          size="sm"
+          variant="destructive-outline"
+          disabled={manageDisabled}
+          title={manageReason}
+          onClick={() =>
+            workflow.requestRemoval(scopeVersion, {
+              kind: "placement",
+              projectId: project.projectId,
+              environmentId,
+              localProjectId,
+              expectedRevision: placement.revision,
+            })
+          }
+        >
+          {gt("Unlink this checkout")}
+        </Button>
+      </div>
+      {canManage && savedEntries === null ? (
+        <p className="text-xs text-muted-foreground">
+          {gt("Refresh the local Library to report this checkout's saved selection.")}
+        </p>
+      ) : null}
+    </>
   );
 }
 
@@ -263,7 +370,9 @@ function ObservationLine(props: {
 }
 
 export function SelectionEntries(props: {
-  readonly state: ConnectRegistryState;
+  readonly packages: ConnectRegistryState["packages"];
+  readonly revisions: ConnectRegistryState["revisions"];
+  readonly busy?: boolean;
   readonly entries: ReadonlyArray<LibrarySelectionEntry>;
   readonly onRemove?: (index: number) => void;
 }) {
@@ -271,6 +380,7 @@ export function SelectionEntries(props: {
   if (props.entries.length === 0) {
     return <p className="text-xs text-muted-foreground">{gt("No revisions selected.")}</p>;
   }
+  const listing = { packages: props.packages, revisions: props.revisions };
   return (
     <ul className="min-w-0 space-y-2">
       {props.entries.map((entry, index) => (
@@ -281,7 +391,7 @@ export function SelectionEntries(props: {
           <span className="min-w-0 break-all text-xs text-muted-foreground">
             {entry.packageId} · {entry.revisionId} ·{" "}
             {entry.componentIds?.join(", ") ?? gt("Whole package")}
-            {registryEntryPublication(props.state, entry) === "unpublished"
+            {registryEntryPublication(listing, entry) === "unpublished"
               ? ` · ${gt("not in registry")}`
               : ""}
           </span>
@@ -289,7 +399,7 @@ export function SelectionEntries(props: {
             <Button
               size="sm"
               variant="outline"
-              disabled={props.state.busy}
+              disabled={props.busy}
               onClick={() => props.onRemove?.(index)}
             >
               {gt("Remove")}
@@ -363,7 +473,9 @@ function ProjectDraftEditor(props: {
         disabled={state.busy}
       />
       <SelectionEntries
-        state={state}
+        packages={state.packages}
+        revisions={state.revisions}
+        busy={state.busy}
         entries={draft.entries}
         onRemove={(index) => workflow.removeDraftEntry(scopeVersion, index)}
       />

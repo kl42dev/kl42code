@@ -12,7 +12,8 @@ import {
   ConnectRegistryStatus,
   RegistrySpacePicker,
   RevisionFileList,
-  useRegistrySpaceLabel,
+  useRegistrySpaceText,
+  useRevisionPublisherText,
 } from "./ConnectRegistryParts";
 
 const PUBLISH_LISTS = { packages: false, projects: false };
@@ -31,8 +32,8 @@ export function RegistryPublish(props: {
     enabled: portable,
   });
   const { scopeVersion } = state;
-  const spaceLabel = useRegistrySpaceLabel();
-  const space = spaceLabel(state.space);
+  const spaceText = useRegistrySpaceText()(state.spaceDescriptor);
+  const publisherText = useRevisionPublisherText();
   if (!portable) return null;
   const ready = state.availability.status === "ready";
   const review = state.publish;
@@ -40,15 +41,21 @@ export function RegistryPublish(props: {
     state.availability.status === "ready" ? state.availability.capabilities.limits : null;
   return (
     <div className="min-w-0 space-y-3 border-t border-border pt-3">
-      <p className="text-sm font-medium">{gt("Publish to {space}", { space })}</p>
+      <p className="min-w-0 wrap-anywhere text-sm font-medium">{spaceText.publishHeading}</p>
       <ConnectRegistryStatus
         state={state}
         capabilitiesOnly
         onRefresh={() => void workflow.refresh(scopeVersion, PUBLISH_LISTS)}
       />
       <RegistrySpacePicker
-        state={state}
+        space={state.space}
+        teamAvailable={state.teamAvailable}
+        teamScopes={state.teamScopes}
+        teamChoices={state.teamChoices}
+        activeTeamChoice={state.activeTeamChoice}
+        teamsStatus={state.teamsStatus}
         onSelect={(space) => void workflow.selectSpace(scopeVersion, space, PUBLISH_LISTS)}
+        onRetryTeams={() => void workflow.retryTeams(scopeVersion)}
       />
       {ready ? (
         <Button
@@ -78,8 +85,7 @@ export function RegistryPublish(props: {
             {review.view.summary.revisionId}
           </p>
           <p className="text-xs text-muted-foreground">
-            {gt("Files")}: {review.view.files.length} ·{" "}
-            {review.view.files.reduce((sum, file) => sum + file.size, 0)} B
+            {gt("Files")}: {review.view.files.length} · {review.totalBytes} B
           </p>
           <RevisionFileList files={review.view.files} />
           {review.tooLarge && limits ? (
@@ -93,21 +99,19 @@ export function RegistryPublish(props: {
               )}
             </p>
           ) : (
-            <p className="text-xs text-muted-foreground">
-              {gt(
-                "Publishing uploads exactly these files to {space}. Review their contents for accidental secrets.",
-                { space },
-              )}
+            <p className="min-w-0 wrap-anywhere text-xs text-muted-foreground">
+              {spaceText.publishReviewNotice}
             </p>
           )}
           <div className="flex flex-wrap gap-2">
             <Button
-              size="sm"
+              size="sm-multiline"
               variant="outline"
+              className="max-w-full shrink text-left"
               disabled={review.tooLarge || !ready || !allowed || !props.connected || state.busy}
               onClick={() => void workflow.confirmPublish(scopeVersion, review)}
             >
-              {gt("Publish to {space}", { space })}
+              <span className="min-w-0 wrap-anywhere">{spaceText.publishHeading}</span>
             </Button>
             <Button
               size="sm"
@@ -121,11 +125,9 @@ export function RegistryPublish(props: {
         </div>
       ) : null}
       {state.published ? (
-        <p className="break-all text-xs text-muted-foreground">
-          {state.published.created
-            ? gt("Published to the registry")
-            : gt("Already in the registry")}{" "}
-          · {state.published.summary.revisionId}
+        <p className="min-w-0 wrap-anywhere text-xs text-muted-foreground">
+          {state.published.created ? spaceText.publishedCreated : spaceText.publishedExisting} ·{" "}
+          {publisherText(state.published.summary.publisher)} · {state.published.summary.revisionId}
         </p>
       ) : null}
     </div>

@@ -14,6 +14,7 @@ import * as HttpClientError from "effect/http/HttpClientError";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 
 import { findErrorTraceId } from "../errors/errorTrace.ts";
+import type { WsConnectRelayData } from "./wsConnectRelayStore.ts";
 import * as ManagedRelay from "./managedRelay.ts";
 import { relayProtectedErrorText } from "./errorPresentation.ts";
 
@@ -33,6 +34,12 @@ interface HostedManagedRelaySession {
   readonly readClerkToken: () => Effect.Effect<string | null, ManagedRelaySessionError>;
 }
 
+export interface WsConnectSessionExpiry {
+  readonly origin: string;
+  readonly accountId: string;
+  readonly lifetime: symbol;
+}
+
 interface WsConnectManagedRelaySession {
   readonly kind: "ws-connect";
   readonly accountId: string;
@@ -40,7 +47,12 @@ interface WsConnectManagedRelaySession {
   readonly registryRole?: WsConnectAccount["role"];
   readonly registryLifetime?: symbol;
   readonly readAccessToken: () => Effect.Effect<string | null>;
-  readonly onUnauthorized: (token: string) => void;
+  readonly onUnauthorized: (
+    token: string,
+    onExpired?: (expiry: WsConnectSessionExpiry) => void,
+  ) => void;
+  readonly relayData?: WsConnectRelayData;
+  readonly onInstallationAdminRefused?: () => Promise<void> | undefined;
 }
 
 export type ManagedRelaySession = HostedManagedRelaySession | WsConnectManagedRelaySession;
@@ -257,6 +269,7 @@ export const withConnectRegistry = Effect.fn("clientRuntime.connectRegistry.with
     request: (
       client: NonNullable<ManagedRelay.ManagedRelayClient["Service"]["registry"]>,
       headers: { readonly authorization: string },
+      relay: ManagedRelay.ManagedRelayClient["Service"],
     ) => Effect.Effect<A, E, R>,
   ) {
     const session = registry.get(managedRelaySessionAtom);
@@ -281,7 +294,7 @@ export const withConnectRegistry = Effect.fn("clientRuntime.connectRegistry.with
         : Effect.fail(new ManagedRelaySessionError({ message: "The T3 Connect account changed." }));
     const token = yield* requireSessionToken(session);
     yield* requireCurrentSession();
-    const value = yield* request(registryClient, { authorization: `Bearer ${token}` }).pipe(
+    const value = yield* request(registryClient, { authorization: `Bearer ${token}` }, relay).pipe(
       Effect.tapError((error) =>
         session.kind === "ws-connect" &&
         (isRelayAuthInvalid(error) ||

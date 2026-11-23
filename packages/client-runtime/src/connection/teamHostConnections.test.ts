@@ -88,9 +88,15 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
   readonly readDescriptor?: TeamHostProtocol["Service"]["descriptor"];
   readonly unavailableOrigin?: string;
   readonly ticketStatus?: number;
+  readonly capabilities?: TeamHostProtocol["Service"]["capabilities"];
+  readonly listMyTeams?: TeamHostProtocol["Service"]["listMyTeams"];
+  readonly listScoped?: TeamHostProtocol["Service"]["listScoped"];
   readonly list?: TeamHostProtocol["Service"]["list"];
   readonly issue?: TeamHostProtocol["Service"]["issue"];
-  readonly exchange?: (attempt: number) => ReturnType<TeamHostProtocol["Service"]["exchange"]>;
+  readonly exchange?: (
+    attempt: number,
+    input: Parameters<TeamHostProtocol["Service"]["exchange"]>[0],
+  ) => ReturnType<TeamHostProtocol["Service"]["exchange"]>;
   readonly network?: "online" | "offline";
 }) {
   const account = newAccount("account-a");
@@ -159,6 +165,9 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
           fetch,
         }),
         Layer.succeed(TeamHostProtocol, {
+          ...(options?.capabilities ? { capabilities: options.capabilities } : {}),
+          ...(options?.listMyTeams ? { listMyTeams: options.listMyTeams } : {}),
+          ...(options?.listScoped ? { listScoped: options.listScoped } : {}),
           list:
             options?.list ??
             (() => Effect.succeed({ teamId: "team", hosts: [options?.grant ?? grant] })),
@@ -177,7 +186,9 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
           ) {
             assertionBearers.push(input.bearer);
             yield* input.createProof(
-              `${ISSUER}/v1/ws-connect/team-hosts/${input.enrollmentId}/assertions`,
+              input.scoped && input.teamId
+                ? `${ISSUER}/v1/ws-connect/teams/${encodeURIComponent(input.teamId)}/hosts/${encodeURIComponent(input.enrollmentId)}/assertions`
+                : `${ISSUER}/v1/ws-connect/team-hosts/${input.enrollmentId}/assertions`,
             );
             if (options?.issue) return yield* options.issue(input);
             return {
@@ -185,10 +196,10 @@ const makeHarness = Effect.fn("TestTeamHosts.make")(function* (options?: {
               leaseExpiresAtEpochMs: (yield* Clock.currentTimeMillis) + 300_000,
             };
           }),
-          exchange: Effect.fn("TestTeamHosts.exchange")(function* ({ origin }) {
-            exchanges.push(origin);
+          exchange: Effect.fn("TestTeamHosts.exchange")(function* (input) {
+            exchanges.push(input.origin);
             const attempt = exchanges.length;
-            if (options?.exchange) return yield* options.exchange(attempt);
+            if (options?.exchange) return yield* options.exchange(attempt, input);
             return {
               token: Redacted.make(`fixture-host-token-${attempt}`),
               permissions: VIEWER,
@@ -603,6 +614,492 @@ describe("team host connections", () => {
         expect(yield* harness.service.directory.pipe(Stream.runHead)).toEqual(Option.some([]));
         yield* harness.service.list;
         expect(issuers).toEqual([ISSUER, ISSUER, change === "origin" ? SECOND_ORIGIN : ISSUER]);
+      }),
+  );
+
+  it.effect(
+    "isolates one host reachable through two teams, clears handles when approvalId changes, and stops renewal on 403/404",
+    () =>
+      Effect.gen(function* () {
+        const teamA = "11111111-1111-4111-8111-111111111111";
+        const teamB = "22222222-2222-4222-8222-222222222222";
+        const multiDescriptor: ExecutionEnvironmentDescriptor = {
+          ...descriptor,
+          capabilities: { ...descriptor.capabilities, teamHostLinkApproval: 1 },
+        };
+        let betaApprovalId = "approval-b-1";
+        let betaDeniedStatus: 403 | 404 | null = null;
+        const issueCalls: Array<{ readonly teamId: string | undefined; readonly scoped: boolean }> =
+          [];
+        const harness = yield* makeHarness({
+          descriptor: multiDescriptor,
+          capabilities: () => Effect.succeed({ teamsV1: true, teamHostLinksV1: true }),
+          listMyTeams: () =>
+            Effect.succeed([
+              {
+                id: teamA,
+                name: "Alpha",
+                archivedAt: null,
+                legacyDefault: true,
+                role: "admin",
+              },
+              {
+                id: teamB,
+                name: "Beta",
+                archivedAt: null,
+                legacyDefault: false,
+                role: "member",
+              },
+            ]),
+          listScoped: ({ teamId }) =>
+            Effect.succeed({
+              teamId,
+              hosts: [
+                teamId === teamA
+                  ? {
+                      ...grant,
+                      approvalId: null,
+                      grantId: "grant-a",
+                      profile: "trusted-operator",
+                      permissions: OPERATOR,
+                    }
+                  : {
+                      ...grant,
+                      approvalId: betaApprovalId,
+                      grantId: "grant-b",
+                      profile: "viewer",
+                      permissions: VIEWER,
+                    },
+              ],
+            }),
+          issue: Effect.fn("TestTeamHosts.multiTeamIssue")(function* ({ teamId, scoped }) {
+            issueCalls.push({ teamId, scoped: Boolean(scoped) });
+            if (teamId === teamB && betaDeniedStatus !== null) {
+              return yield* new ConnectionBlockedError({
+                reason: betaDeniedStatus === 404 ? "unsupported" : "permission",
+                detail: "Team B access ended.",
+                hop: "relay",
+                httpStatus: betaDeniedStatus,
+              });
+            }
+            return {
+              assertion: Redacted.make(`assertion-${teamId}`),
+              leaseExpiresAtEpochMs: (yield* Clock.currentTimeMillis) + 90_000,
+            };
+          }),
+          exchange: Effect.fn("TestTeamHosts.multiTeamExchange")(function* (attempt, input) {
+            return {
+              token: Redacted.make(`token-${attempt}`),
+              permissions: Redacted.value(input.assertion).includes(teamA) ? OPERATOR : VIEWER,
+              expiresInSeconds: 90,
+              expiresAtEpochMs: (yield* Clock.currentTimeMillis) + 90_000,
+            };
+          }),
+        });
+
+        const targets = yield* harness.service.list;
+        expect(targets.map((t) => [t.teamId, t.teamName, t.enrollmentId, t.approvalId])).toEqual([
+          [teamA, "Alpha", grant.enrollmentId, null],
+          [teamB, "Beta", grant.enrollmentId, "approval-b-1"],
+        ]);
+
+        const connA = yield* harness.service.connect(targets[0]!);
+        const connB = yield* harness.service.connect(targets[1]!);
+        expect((yield* waitForState(connA, (s) => s.access !== null)).access?.profile).toBe(
+          "trusted-operator",
+        );
+        expect((yield* waitForState(connB, (s) => s.access !== null)).access?.profile).toBe(
+          "viewer",
+        );
+        expect(issueCalls).toEqual([
+          { teamId: teamA, scoped: true },
+          { teamId: teamB, scoped: true },
+        ]);
+
+        // Changing Beta's approvalId clears Beta's handle while leaving Alpha's connection untouched.
+        betaApprovalId = "approval-b-2";
+        const refreshed = yield* harness.service.list;
+        expect((yield* waitForState(connB, (s) => s.closed)).access).toBeNull();
+        expect((yield* connA.run(request)).authorization).toMatch(/^DPoP /u);
+        expect(refreshed[1]?.approvalId).toBe("approval-b-2");
+
+        // Reconnect Beta under the new approvalId, then refuse Beta with 404 on renewal.
+        const connB2 = yield* harness.service.connect(refreshed[1]!);
+        yield* waitForState(connB2, (s) => s.access !== null);
+        betaDeniedStatus = 404;
+        yield* TestClock.adjust("30 seconds");
+        const closedB2 = yield* waitForState(connB2, (s) => s.closed);
+        expect(closedB2.connection.lastFailure?.httpStatus).toBe(404);
+        const remaining = Option.getOrThrow(yield* harness.service.directory.pipe(Stream.runHead));
+        expect(remaining.map((t) => t.teamId)).toEqual([teamA]);
+        expect((yield* connA.run(request)).authorization).toMatch(/^DPoP /u);
+
+        // No further renewal attempts are sent for Beta after the 404 refusal.
+        const betaCallsAfter404 = issueCalls.filter((call) => call.teamId === teamB).length;
+        yield* TestClock.adjust("60 seconds");
+        expect(issueCalls.filter((call) => call.teamId === teamB)).toHaveLength(betaCallsAfter404);
+      }),
+  );
+
+  it.effect("falls back to v1 on older relays and blocks extra-team links on older hosts", () =>
+    Effect.gen(function* () {
+      const listMyTeams = Effect.die(new Error("Older relay must not call listMyTeams."));
+      const oldRelay = yield* makeHarness({
+        capabilities: () => Effect.succeed({}),
+        listMyTeams: () => listMyTeams,
+        listScoped: () => Effect.die(new Error("Older relay must not call listScoped.")),
+      });
+      const v1Targets = yield* oldRelay.service.list;
+      expect(v1Targets).toHaveLength(1);
+      expect(v1Targets[0]?.scoped).toBe(false);
+      expect(v1Targets[0]?.teamName).toBeNull();
+      const v1Conn = yield* oldRelay.service.connect(v1Targets[0]!);
+      yield* waitForState(v1Conn, (s) => s.access !== null);
+
+      const teamA = "11111111-1111-4111-8111-111111111111";
+      const teamB = "22222222-2222-4222-8222-222222222222";
+      const oldHost = yield* makeHarness({
+        // Host advertises teamHostAccess: 1 but omits teamHostLinkApproval.
+        descriptor: {
+          ...descriptor,
+          capabilities: { repositoryIdentity: false, teamHostAccess: 1 },
+        },
+        capabilities: () => Effect.succeed({ teamsV1: true, teamHostLinksV1: true }),
+        listMyTeams: () =>
+          Effect.succeed([
+            { id: teamA, name: "Alpha", archivedAt: null, legacyDefault: true, role: "member" },
+            { id: teamB, name: "Beta", archivedAt: null, legacyDefault: false, role: "member" },
+          ]),
+        listScoped: ({ teamId }) =>
+          Effect.succeed({
+            teamId,
+            hosts: [
+              {
+                ...grant,
+                approvalId: teamId === teamA ? null : "approval-b-1",
+                grantId: `grant-${teamId}`,
+              },
+            ],
+          }),
+      });
+      const [anchorTarget, extraTarget] = yield* oldHost.service.list;
+      const extraConn = yield* oldHost.service.connect(extraTarget!);
+      const extraClosed = yield* waitForState(extraConn, (s) => s.closed);
+      expect(extraClosed.connection.lastFailure?.reason).toBe("unsupported");
+      expect(oldHost.assertionBearers).toEqual([]);
+
+      const anchorConn = yield* oldHost.service.connect(anchorTarget!);
+      yield* waitForState(anchorConn, (s) => s.access !== null);
+      expect(oldHost.assertionBearers).toHaveLength(1);
+    }),
+  );
+
+  it.effect(
+    "fences an in-flight directory listing so a response arriving after a scoped refusal does not restore the refused team",
+    () =>
+      Effect.gen(function* () {
+        const teamA = "11111111-1111-4111-8111-111111111111";
+        const teamB = "22222222-2222-4222-8222-222222222222";
+        const multiDescriptor: ExecutionEnvironmentDescriptor = {
+          ...descriptor,
+          capabilities: { ...descriptor.capabilities, teamHostLinkApproval: 1 },
+        };
+        const betaListingStarted = yield* Deferred.make<void>();
+        const finishBetaListing = yield* Deferred.make<void>();
+        let holdNextBetaList = false;
+        let betaDenied = false;
+
+        const harness = yield* makeHarness({
+          descriptor: multiDescriptor,
+          capabilities: () => Effect.succeed({ teamsV1: true, teamHostLinksV1: true }),
+          listMyTeams: () =>
+            Effect.succeed([
+              { id: teamA, name: "Alpha", archivedAt: null, legacyDefault: true, role: "admin" },
+              { id: teamB, name: "Beta", archivedAt: null, legacyDefault: false, role: "member" },
+            ]),
+          listScoped: Effect.fn("TestTeamHosts.fencedListScoped")(function* ({ teamId }) {
+            if (teamId === teamB && holdNextBetaList) {
+              holdNextBetaList = false;
+              yield* Deferred.succeed(betaListingStarted, undefined);
+              yield* Deferred.await(finishBetaListing);
+            }
+            return {
+              teamId,
+              hosts: [
+                teamId === teamA
+                  ? {
+                      ...grant,
+                      approvalId: null,
+                      grantId: "grant-a",
+                      profile: "trusted-operator",
+                      permissions: OPERATOR,
+                    }
+                  : {
+                      ...grant,
+                      approvalId: "approval-b-1",
+                      grantId: "grant-b",
+                      profile: "viewer",
+                      permissions: VIEWER,
+                    },
+              ],
+            };
+          }),
+          issue: Effect.fn("TestTeamHosts.fencedIssue")(function* ({ teamId }) {
+            if (teamId === teamB && betaDenied) {
+              return yield* new ConnectionBlockedError({
+                reason: "unsupported",
+                detail: "Team B access ended.",
+                hop: "relay",
+                httpStatus: 404,
+              });
+            }
+            return {
+              assertion: Redacted.make(`assertion-${teamId}`),
+              leaseExpiresAtEpochMs: (yield* Clock.currentTimeMillis) + 90_000,
+            };
+          }),
+          exchange: Effect.fn("TestTeamHosts.fencedExchange")(function* (attempt, input) {
+            return {
+              token: Redacted.make(`token-${attempt}`),
+              permissions: Redacted.value(input.assertion).includes(teamA) ? OPERATOR : VIEWER,
+              expiresInSeconds: 90,
+              expiresAtEpochMs: (yield* Clock.currentTimeMillis) + 90_000,
+            };
+          }),
+        });
+
+        const initial = yield* harness.service.list;
+        const connA = yield* harness.service.connect(initial[0]!);
+        const connB = yield* harness.service.connect(initial[1]!);
+        yield* waitForState(connA, (s) => s.access !== null);
+        yield* waitForState(connB, (s) => s.access !== null);
+
+        // Start a refresh while Beta is still listed, and pause Beta's response.
+        holdNextBetaList = true;
+        const inFlightRefresh = yield* harness.service.list.pipe(Effect.forkChild);
+        yield* Deferred.await(betaListingStarted);
+
+        // Now Beta's renewal receives 404, closing Beta and removing it from the directory.
+        betaDenied = true;
+        yield* TestClock.adjust("30 seconds");
+        yield* waitForState(connB, (s) => s.closed);
+        expect(
+          Option.getOrThrow(yield* harness.service.directory.pipe(Stream.runHead)).map(
+            (t) => t.teamId,
+          ),
+        ).toEqual([teamA]);
+
+        // Release the earlier listing response for Beta; it must NOT restore Beta.
+        yield* Deferred.succeed(finishBetaListing, undefined);
+        const refreshTargets = yield* Fiber.join(inFlightRefresh);
+        expect(refreshTargets.map((t) => t.teamId)).toEqual([teamA]);
+        expect(
+          Option.getOrThrow(yield* harness.service.directory.pipe(Stream.runHead)).map(
+            (t) => t.teamId,
+          ),
+        ).toEqual([teamA]);
+        // Alpha stays live and usable.
+        expect((yield* connA.run(request)).authorization).toMatch(/^DPoP /u);
+
+        // A subsequent fresh listing started after the refusal can admit Beta again.
+        const freshTargets = yield* harness.service.list;
+        expect(freshTargets.map((t) => t.teamId)).toEqual([teamA, teamB]);
+      }),
+  );
+
+  it.effect(
+    "handles team-only 403, device-proof 401, typed 500 internal refusal without auto-retry, and credential 401 separately while keeping unaffected scopes live",
+    () =>
+      Effect.gen(function* () {
+        const teamA = "11111111-1111-4111-8111-111111111111";
+        const teamB = "22222222-2222-4222-8222-222222222222";
+        const multiDescriptor: ExecutionEnvironmentDescriptor = {
+          ...descriptor,
+          capabilities: { ...descriptor.capabilities, teamHostLinkApproval: 1 },
+        };
+        let betaMode: "ok" | "403" | "proof401" | "auth401" | "internal500" | "transport500" = "ok";
+        const issueCalls: Array<{ readonly teamId: string | undefined }> = [];
+        let unauthorizedCalls = 0;
+
+        const harness = yield* makeHarness({
+          descriptor: multiDescriptor,
+          capabilities: () => Effect.succeed({ teamsV1: true, teamHostLinksV1: true }),
+          listMyTeams: () =>
+            Effect.succeed([
+              { id: teamA, name: "Alpha", archivedAt: null, legacyDefault: true, role: "admin" },
+              { id: teamB, name: "Beta", archivedAt: null, legacyDefault: false, role: "member" },
+            ]),
+          listScoped: ({ teamId }) =>
+            Effect.succeed({
+              teamId,
+              hosts: [
+                teamId === teamA
+                  ? {
+                      ...grant,
+                      approvalId: null,
+                      grantId: "grant-a",
+                      profile: "trusted-operator",
+                      permissions: OPERATOR,
+                    }
+                  : {
+                      ...grant,
+                      approvalId: "approval-b-1",
+                      grantId: "grant-b",
+                      profile: "viewer",
+                      permissions: VIEWER,
+                    },
+              ],
+            }),
+          issue: Effect.fn("TestTeamHosts.refusalMatrixIssue")(function* ({
+            teamId,
+            onUnauthorized,
+          }) {
+            issueCalls.push({ teamId });
+            if (teamId === teamB) {
+              if (betaMode === "403") {
+                return yield* new ConnectionBlockedError({
+                  reason: "permission",
+                  detail: "Grant required.",
+                  hop: "relay",
+                  httpStatus: 403,
+                });
+              }
+              if (betaMode === "proof401") {
+                return yield* new ConnectionBlockedError({
+                  reason: "authentication",
+                  detail: "Device proof rejected.",
+                  hop: "relay",
+                  httpStatus: 401,
+                  failureCause: "proof_invalid",
+                });
+              }
+              if (betaMode === "auth401") {
+                yield* onUnauthorized;
+                return yield* new ConnectionBlockedError({
+                  reason: "authentication",
+                  detail: "Relay bearer rejected.",
+                  hop: "relay",
+                  httpStatus: 401,
+                });
+              }
+              if (betaMode === "internal500") {
+                return yield* new ConnectionBlockedError({
+                  reason: "configuration",
+                  detail: "Relay internal error.",
+                  hop: "relay",
+                  httpStatus: 500,
+                  failureCause: "relay_error",
+                });
+              }
+              if (betaMode === "transport500") {
+                return yield* new ConnectionTransientError({
+                  reason: "relay-unavailable",
+                  detail: "Relay transport error.",
+                  hop: "relay",
+                  httpStatus: 500,
+                });
+              }
+            }
+            return {
+              assertion: Redacted.make(`assertion-${teamId}`),
+              leaseExpiresAtEpochMs: (yield* Clock.currentTimeMillis) + 90_000,
+            };
+          }),
+          exchange: Effect.fn("TestTeamHosts.refusalMatrixExchange")(function* (attempt, input) {
+            return {
+              token: Redacted.make(`token-${attempt}`),
+              permissions: Redacted.value(input.assertion).includes(teamA) ? OPERATOR : VIEWER,
+              expiresInSeconds: 90,
+              expiresAtEpochMs: (yield* Clock.currentTimeMillis) + 90_000,
+            };
+          }),
+        });
+        yield* harness.setAccount({
+          ...newAccount("account-a"),
+          onUnauthorized: () => {
+            unauthorizedCalls += 1;
+          },
+        });
+
+        const initial = yield* harness.service.list;
+        const connA = yield* harness.service.connect(initial[0]!);
+        const connB1 = yield* harness.service.connect(initial[1]!);
+        yield* waitForState(connA, (s) => s.access !== null);
+        yield* waitForState(connB1, (s) => s.access !== null);
+
+        // 1. Device-proof 401 (team_host_proof_invalid): closes only Beta, keeps Alpha & directory, does not clear bearer.
+        betaMode = "proof401";
+        yield* TestClock.adjust("30 seconds");
+        const closedProof = yield* waitForState(connB1, (s) => s.closed);
+        expect(closedProof.connection.lastFailure?.httpStatus).toBe(401);
+        expect(unauthorizedCalls).toBe(0);
+        expect(
+          Option.getOrThrow(yield* harness.service.directory.pipe(Stream.runHead)).map(
+            (t) => t.teamId,
+          ),
+        ).toEqual([teamA, teamB]);
+        expect((yield* connA.run(request)).authorization).toMatch(/^DPoP /u);
+        const callsAfterProof401 = issueCalls.filter((c) => c.teamId === teamB).length;
+        yield* TestClock.adjust("60 seconds");
+        expect(issueCalls.filter((c) => c.teamId === teamB)).toHaveLength(callsAfterProof401);
+
+        // 2. Scoped typed 500 (team_host_internal): stops Beta renewal without auto-retry; Alpha survives.
+        betaMode = "ok";
+        const connB2 = yield* harness.service.connect(initial[1]!);
+        yield* waitForState(connB2, (s) => s.access !== null);
+        betaMode = "internal500";
+        yield* TestClock.adjust("30 seconds");
+        const closedInternal = yield* waitForState(connB2, (s) => s.closed);
+        expect(closedInternal.connection.lastFailure?.httpStatus).toBe(500);
+        expect((yield* connA.run(request)).authorization).toMatch(/^DPoP /u);
+        const callsAfterInternal500 = issueCalls.filter((c) => c.teamId === teamB).length;
+        yield* TestClock.adjust("60 seconds");
+        expect(issueCalls.filter((c) => c.teamId === teamB)).toHaveLength(callsAfterInternal500);
+
+        // 3. Transport 500 keeps automatic 5-second backoff retry.
+        betaMode = "ok";
+        const connB3 = yield* harness.service.connect(initial[1]!);
+        yield* waitForState(connB3, (s) => s.access !== null);
+        betaMode = "transport500";
+        const callsBeforeTransport = issueCalls.filter((c) => c.teamId === teamB).length;
+        yield* TestClock.adjust("30 seconds");
+        const callsAtFirstTransportFail = issueCalls.filter((c) => c.teamId === teamB).length;
+        expect(callsAtFirstTransportFail).toBeGreaterThan(callsBeforeTransport);
+        yield* TestClock.adjust("10 seconds");
+        expect(issueCalls.filter((c) => c.teamId === teamB).length).toBeGreaterThan(
+          callsAtFirstTransportFail,
+        );
+        yield* connB3.disconnect;
+
+        // 4. Team-only 403 (team_host_grant_required): closes & removes Beta only; Alpha survives.
+        betaMode = "ok";
+        const refreshed = yield* harness.service.list;
+        const connB4 = yield* harness.service.connect(refreshed[1]!);
+        yield* waitForState(connB4, (s) => s.access !== null);
+        betaMode = "403";
+        yield* TestClock.adjust("30 seconds");
+        const closed403 = yield* waitForState(connB4, (s) => s.closed);
+        expect(closed403.connection.lastFailure?.httpStatus).toBe(403);
+        expect(
+          Option.getOrThrow(yield* harness.service.directory.pipe(Stream.runHead)).map(
+            (t) => t.teamId,
+          ),
+        ).toEqual([teamA]);
+        expect((yield* connA.run(request)).authorization).toMatch(/^DPoP /u);
+
+        // 5. Real credential 401 (team_host_auth_invalid): calls onUnauthorized and closes BOTH Alpha and Beta.
+        betaMode = "ok";
+        const refreshed2 = yield* harness.service.list;
+        const connB5 = yield* harness.service.connect(refreshed2[1]!);
+        yield* waitForState(connB5, (s) => s.access !== null);
+        betaMode = "auth401";
+        yield* TestClock.adjust("30 seconds");
+        yield* waitForState(connB5, (s) => s.closed);
+        yield* waitForState(connA, (s) => s.closed);
+        expect(unauthorizedCalls).toBe(1);
+        expect(Option.getOrThrow(yield* harness.service.directory.pipe(Stream.runHead))).toEqual(
+          [],
+        );
       }),
   );
 });

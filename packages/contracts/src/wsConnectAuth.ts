@@ -2,7 +2,22 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { TrimmedNonEmptyString } from "./baseSchemas.ts";
+
 const usersPath = "/v1/ws-connect/admin/users";
+const invitationsPath = "/v1/ws-connect/admin/invitations";
+const teamsPath = "/v1/ws-connect/teams";
+const adminTeamsPath = "/v1/ws-connect/admin/teams";
+const teamPath = `${teamsPath}/:teamId` as const;
+
+export const WS_CONNECT_CAPABILITIES_PATH = "/v1/ws-connect/capabilities";
+export const WsConnectCapabilities = Schema.Struct({
+  teamsV1: Schema.optionalKey(Schema.Boolean),
+  accountAdminV2: Schema.optionalKey(Schema.Boolean),
+  teamHostLinksV1: Schema.optionalKey(Schema.Boolean),
+  auditV1: Schema.optionalKey(Schema.Boolean),
+});
+export type WsConnectCapabilities = typeof WsConnectCapabilities.Type;
 
 export const WS_CONNECT_CLIENT_CONFIG_PATH = "/api/client-config";
 export const WsConnectClientConfig = Schema.Struct({
@@ -19,11 +34,27 @@ export type DesktopWsConnectUrlSettings = typeof DesktopWsConnectUrlSettings.Typ
 export const WS_CONNECT_AUTH_PATHS = {
   login: "/v1/ws-connect/auth/login",
   session: "/v1/ws-connect/auth/session",
+  sessions: "/v1/ws-connect/auth/sessions",
   logout: "/v1/ws-connect/auth/logout",
+  logoutAll: "/v1/ws-connect/auth/logout-all",
   password: "/v1/ws-connect/auth/password",
   users: usersPath,
+  user: `${usersPath}/:userId`,
   userPassword: `${usersPath}/:userId/password`,
   userStatus: `${usersPath}/:userId/status`,
+  invitations: invitationsPath,
+  invitation: `${invitationsPath}/:invitationId`,
+  redeemInvitation: "/v1/ws-connect/auth/activation/redeem",
+  completeActivation: "/v1/ws-connect/auth/activation/complete",
+} as const;
+
+export const WS_CONNECT_TEAM_PATHS = {
+  teams: teamsPath,
+  team: teamPath,
+  members: `${teamPath}/members`,
+  member: `${teamPath}/members/:userId`,
+  adminTeams: adminTeamsPath,
+  adminTeam: `${adminTeamsPath}/:teamId`,
 } as const;
 
 export const WsConnectUsername = Schema.String.check(
@@ -57,7 +88,19 @@ export const WsConnectNewPassword = WsConnectPassword.check(
   }),
 );
 
+export const WsConnectDeviceLabel = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(128),
+  Schema.isPattern(/^[^\p{Cc}\p{Cs}]+$/u),
+);
+
 export const WsConnectAccessToken = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u));
+const WsConnectInvitationCode = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u));
+const WsConnectPasswordChangeTicket = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u));
+export const WsConnectInvitationId = Schema.String.check(Schema.isUUID(4));
+export const WsConnectInvitationPurpose = Schema.Literals(["activate", "reset"]);
+export type WsConnectInvitationPurpose = typeof WsConnectInvitationPurpose.Type;
+export const WsConnectLibraryDisposition = Schema.Literals(["kept", "transferred", "deleted"]);
+export type WsConnectLibraryDisposition = typeof WsConnectLibraryDisposition.Type;
 
 const WsConnectSessionStorageIssue = Schema.Literals(["launchOnly", "clearFailed"]);
 
@@ -91,21 +134,37 @@ export const WsConnectAccount = Schema.Struct({
 });
 export type WsConnectAccount = typeof WsConnectAccount.Type;
 
+const utcTimestamp = Schema.String.check(
+  Schema.makeFilter(
+    (value) => {
+      const date = DateTime.make(value);
+      return Option.isSome(date) && DateTime.formatIso(date.value) === value;
+    },
+    { expected: "a UTC ISO timestamp" },
+  ),
+);
+
 const sessionFields = {
   account: WsConnectAccount,
-  expiresAt: Schema.String.check(
-    Schema.makeFilter(
-      (value) => {
-        const date = DateTime.make(value);
-        return Option.isSome(date) && DateTime.formatIso(date.value) === value;
-      },
-      { expected: "a UTC ISO timestamp" },
-    ),
-  ),
+  expiresAt: utcTimestamp,
 };
 
 export const WsConnectSessionResponse = Schema.Struct(sessionFields);
 export type WsConnectSessionResponse = typeof WsConnectSessionResponse.Type;
+
+const WsConnectActiveSession = Schema.Struct({
+  sessionId: Schema.String.check(Schema.isUUID(4)),
+  current: Schema.Boolean,
+  deviceLabel: Schema.optionalKey(WsConnectDeviceLabel),
+  createdAt: Schema.optionalKey(utcTimestamp),
+  expiresAt: utcTimestamp,
+});
+export type WsConnectActiveSession = typeof WsConnectActiveSession.Type;
+
+export const WsConnectListSessionsResponse = Schema.Struct({
+  sessions: Schema.Array(WsConnectActiveSession),
+});
+export type WsConnectListSessionsResponse = typeof WsConnectListSessionsResponse.Type;
 
 export const WsConnectAuthResponse = Schema.Struct({
   ...sessionFields,
@@ -116,6 +175,7 @@ export type WsConnectAuthResponse = typeof WsConnectAuthResponse.Type;
 export const WsConnectLoginRequest = Schema.Struct({
   username: WsConnectUsername,
   password: WsConnectPassword,
+  deviceLabel: Schema.optionalKey(WsConnectDeviceLabel),
 });
 export type WsConnectLoginRequest = typeof WsConnectLoginRequest.Type;
 
@@ -150,16 +210,153 @@ export type WsConnectResetPasswordRequest = typeof WsConnectResetPasswordRequest
 
 export const WsConnectSetUserStatusRequest = Schema.Struct({ enabled: Schema.Boolean });
 export type WsConnectSetUserStatusRequest = typeof WsConnectSetUserStatusRequest.Type;
+export const WsConnectSetUserRoleRequest = Schema.Struct({ role: WsConnectRole });
+export type WsConnectSetUserRoleRequest = typeof WsConnectSetUserRoleRequest.Type;
+export const WsConnectUpdateUserRequest = Schema.Struct({
+  username: Schema.optionalKey(WsConnectUsername),
+  role: Schema.optionalKey(WsConnectSetUserRoleRequest.fields.role),
+}).check(
+  Schema.makeFilter(({ username, role }) => username !== undefined || role !== undefined, {
+    expected: "a username or installation role",
+  }),
+);
+export type WsConnectUpdateUserRequest = typeof WsConnectUpdateUserRequest.Type;
+
+export const WsConnectClosedAccount = Schema.Struct({
+  userId: WsConnectUserId,
+  username: WsConnectUsername,
+  closedAt: utcTimestamp,
+  libraryDisposition: WsConnectLibraryDisposition,
+});
+export type WsConnectClosedAccount = typeof WsConnectClosedAccount.Type;
+export const WsConnectClosedAccountResponse = Schema.Struct({ account: WsConnectClosedAccount });
+export type WsConnectClosedAccountResponse = typeof WsConnectClosedAccountResponse.Type;
+
+export const WsConnectIssueInvitationRequest = Schema.Union([
+  Schema.Struct({ purpose: Schema.Literal("activate"), username: WsConnectUsername }),
+  Schema.Struct({ purpose: WsConnectInvitationPurpose, userId: WsConnectUserId }),
+]);
+export type WsConnectIssueInvitationRequest = typeof WsConnectIssueInvitationRequest.Type;
+
+const WsConnectPendingUser = Schema.Struct({
+  userId: WsConnectUserId,
+  username: WsConnectUsername,
+});
+const WsConnectInvitation = Schema.Struct({
+  invitationId: WsConnectInvitationId,
+  ...WsConnectPendingUser.fields,
+  purpose: WsConnectInvitationPurpose,
+  expiresAt: utcTimestamp,
+  redeemedAt: Schema.NullOr(utcTimestamp),
+  ticketExpiresAt: Schema.NullOr(utcTimestamp),
+});
+export type WsConnectInvitation = typeof WsConnectInvitation.Type;
+
+export const WsConnectListInvitationsResponse = Schema.Struct({
+  pendingUsers: Schema.Array(WsConnectPendingUser),
+  invitations: Schema.Array(WsConnectInvitation),
+});
+export type WsConnectListInvitationsResponse = typeof WsConnectListInvitationsResponse.Type;
+
+export const WsConnectIssueInvitationResponse = Schema.Struct({
+  invitation: WsConnectInvitation,
+  code: WsConnectInvitationCode,
+});
+export type WsConnectIssueInvitationResponse = typeof WsConnectIssueInvitationResponse.Type;
+
+export const WsConnectRedeemInvitationResponse = Schema.Struct({
+  purpose: WsConnectInvitationPurpose,
+  ticket: WsConnectPasswordChangeTicket,
+  expiresAt: utcTimestamp,
+});
+export type WsConnectRedeemInvitationResponse = typeof WsConnectRedeemInvitationResponse.Type;
+
+export const WsConnectCompleteActivationRequest = Schema.Struct({
+  newPassword: WsConnectNewPassword,
+  deviceLabel: Schema.optionalKey(WsConnectDeviceLabel),
+});
+
+export const WsConnectTeamId = Schema.String.check(Schema.isUUID(4));
+export const WsConnectTeamName = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(128),
+  Schema.isPattern(/^[^\p{Cc}\p{Cs}]+$/u),
+);
+export const WsConnectTeamRole = WsConnectRole;
+export type WsConnectTeamRole = typeof WsConnectTeamRole.Type;
+
+const WsConnectTeam = Schema.Struct({
+  id: WsConnectTeamId,
+  name: WsConnectTeamName,
+  archivedAt: Schema.NullOr(utcTimestamp),
+  legacyDefault: Schema.Boolean,
+});
+export type WsConnectTeam = typeof WsConnectTeam.Type;
+
+const WsConnectMyTeam = Schema.Struct({ ...WsConnectTeam.fields, role: WsConnectTeamRole });
+export type WsConnectMyTeam = typeof WsConnectMyTeam.Type;
+
+const WsConnectTeamMember = Schema.Struct({
+  userId: WsConnectUserId,
+  username: WsConnectUsername,
+  enabled: Schema.Boolean,
+  role: WsConnectTeamRole,
+});
+export type WsConnectTeamMember = typeof WsConnectTeamMember.Type;
+
+export const WsConnectListMyTeamsResponse = Schema.Struct({ teams: Schema.Array(WsConnectMyTeam) });
+export type WsConnectListMyTeamsResponse = typeof WsConnectListMyTeamsResponse.Type;
+export const WsConnectListAdminTeamsResponse = Schema.Struct({
+  teams: Schema.Array(WsConnectTeam),
+});
+export type WsConnectListAdminTeamsResponse = typeof WsConnectListAdminTeamsResponse.Type;
+export const WsConnectTeamResponse = Schema.Struct({ team: WsConnectTeam });
+export type WsConnectTeamResponse = typeof WsConnectTeamResponse.Type;
+export const WsConnectListTeamMembersResponse = Schema.Struct({
+  members: Schema.Array(WsConnectTeamMember),
+});
+export type WsConnectListTeamMembersResponse = typeof WsConnectListTeamMembersResponse.Type;
+export const WsConnectTeamMemberResponse = Schema.Struct({ member: WsConnectTeamMember });
+export type WsConnectTeamMemberResponse = typeof WsConnectTeamMemberResponse.Type;
+
+export const WsConnectCreateTeamRequest = Schema.Struct({
+  name: WsConnectTeamName,
+  initialAdminUserId: Schema.optionalKey(WsConnectUserId),
+});
+export type WsConnectCreateTeamRequest = typeof WsConnectCreateTeamRequest.Type;
+
+export const WsConnectRenameTeamRequest = Schema.Struct({ name: WsConnectTeamName });
+export const WsConnectSetTeamArchiveRequest = Schema.Struct({ archived: Schema.Boolean });
+
+export const WsConnectPutTeamMemberRequest = Schema.Union([
+  Schema.Struct({
+    role: WsConnectTeamRole,
+    recovery: Schema.optionalKey(Schema.Literal(false)),
+  }),
+  Schema.Struct({
+    role: Schema.Literal("admin"),
+    recovery: Schema.Literal(true),
+  }),
+]);
+export type WsConnectPutTeamMemberRequest = typeof WsConnectPutTeamMemberRequest.Type;
 
 export const WsConnectErrorCode = Schema.Literals([
   "invalid_input",
   "request_too_large",
   "invalid_credentials",
   "invalid_session",
+  "invalid_invitation",
+  "invalid_activation_ticket",
+  "invitation_not_applicable",
+  "invitation_required",
   "admin_required",
   "user_not_found",
   "username_taken",
   "admin_account_required",
+  "user_disabled",
+  "team_not_found",
+  "team_admin_required",
+  "last_installation_admin",
+  "last_team_admin",
   "rate_limited",
   "internal_error",
 ]);

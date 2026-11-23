@@ -4,12 +4,14 @@ import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import { AtomRegistry } from "effect/reactivity";
 import { managedRelaySessionAtom } from "../relay/managedRelayState.ts";
+import type { WsConnectRelayData } from "../relay/wsConnectRelayStore.ts";
 import { wsConnectOriginAtom } from "../relay/wsConnectSession.ts";
 
 export interface TeamHostAccountSession {
   readonly generation: object;
   readonly accountId: string;
   readonly readAccessToken: () => Effect.Effect<string | null>;
+  readonly relayData?: WsConnectRelayData;
   readonly onUnauthorized?: (token: string) => void;
 }
 
@@ -43,6 +45,7 @@ export function teamHostPlatformFromAccount(
         generation: session,
         accountId: session.accountId,
         readAccessToken: session.readAccessToken,
+        ...(session.relayData ? { relayData: session.relayData } : {}),
         onUnauthorized: session.onUnauthorized,
       };
     },

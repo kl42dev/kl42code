@@ -97,6 +97,10 @@ import {
   RelayLinkProofRequest,
 } from "./relay.ts";
 import {
+  TeamHostApproveLinkRequest,
+  TeamHostApproveLinkResult,
+  TeamHostDetachLinkRequest,
+  TeamHostDetachLinkResult,
   TeamHostEnrollRequest,
   TeamHostEnrollResult,
   type TeamHostSession,
@@ -1073,6 +1077,13 @@ class EnvironmentConnectHttpApi extends HttpApiGroup.make("connect")
     }),
   ) {}
 
+export class EnvironmentTeamHostAdminAuth extends HttpApiMiddleware.Service<
+  EnvironmentTeamHostAdminAuth,
+  { provides: EnvironmentAuthenticatedPrincipal }
+>()("EnvironmentTeamHostAdminAuth", {
+  error: [...EnvironmentAuthenticationErrors, EnvironmentScopeRequiredError],
+}) {}
+
 class EnvironmentTeamHostHttpApi extends HttpApiGroup.make("teamHost")
   .add(
     HttpApiEndpoint.get("state", "/api/connect/team-host", {
@@ -1097,7 +1108,23 @@ class EnvironmentTeamHostHttpApi extends HttpApiGroup.make("teamHost")
       error: [...EnvironmentHttpCloudErrors, ...EnvironmentScopedOperationErrors],
     }),
   )
-  .middleware(EnvironmentAuthenticatedAuth) {}
+  .add(
+    HttpApiEndpoint.post("approveLink", "/api/connect/team-host/links/approve", {
+      headers: OptionalBearerHeaders,
+      payload: TeamHostApproveLinkRequest,
+      success: TeamHostApproveLinkResult,
+      error: [...EnvironmentHttpCloudErrors, ...EnvironmentScopedOperationErrors],
+    }),
+  )
+  .add(
+    HttpApiEndpoint.post("detachLink", "/api/connect/team-host/links/detach", {
+      headers: OptionalBearerHeaders,
+      payload: TeamHostDetachLinkRequest,
+      success: TeamHostDetachLinkResult,
+      error: [...EnvironmentHttpCloudErrors, ...EnvironmentScopedOperationErrors],
+    }),
+  )
+  .middleware(EnvironmentTeamHostAdminAuth) {}
 
 /**
  * What a linking environment asks of this one over its link, outside `/mcp`. The handler accepts

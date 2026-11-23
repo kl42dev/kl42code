@@ -12,6 +12,7 @@ import {
 import {
   TEAM_HOST_RELAY_PATH,
   TEAM_HOST_RELAY_PERMISSIONS,
+  teamHostScopedAssertionPath,
 } from "@t3tools/contracts/teamHostRelay";
 import { DpopPublicJwk, verifyDpopProof } from "@t3tools/shared/dpop";
 import * as Digest from "effect/crypto/Digest";
@@ -327,6 +328,170 @@ describe("team host wire transport", () => {
           .pipe(Effect.flip);
         expect(error).toMatchObject({ _tag: "ConnectionBlockedError", httpStatus: 307 });
         expect(calls).toBe(3);
+      }),
+  );
+
+  it.effect("binds the directory and signed assertions to the exact team path", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(FIXTURE_NOW);
+      const teamId = "11111111-1111-4111-8111-111111111111";
+      const keyPair = yield* Effect.promise(() =>
+        crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, [
+          "sign",
+          "verify",
+        ]),
+      );
+      const publicJwk = yield* Effect.promise(() =>
+        crypto.subtle.exportKey("jwk", keyPair.publicKey),
+      ).pipe(Effect.flatMap(decodeJwk));
+      const key: Dpop.DpopProofKey = {
+        publicJwk,
+        sign: (data) =>
+          Effect.promise(
+            async () =>
+              new Uint8Array(
+                await crypto.subtle.sign(
+                  { name: "ECDSA", hash: "SHA-256" },
+                  keyPair.privateKey,
+                  new Uint8Array(data),
+                ),
+              ),
+          ),
+      };
+      const thumbprint = yield* Dpop.thumbprint(key.publicJwk);
+      const requests: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+      const api = yield* TeamHostProtocol.pipe(
+        Effect.provide(
+          transport(async (input, init = {}) => {
+            const url = String(input);
+            requests.push({ url, init });
+            if (url === `${RELAY}/v1/ws-connect/teams/${teamId}/hosts`) {
+              return Response.json({
+                teamId,
+                hosts: [
+                  {
+                    environmentId: ENVIRONMENT,
+                    enrollmentId: ENROLLMENT,
+                    approvalId: "approval-1",
+                    origins: [HOST],
+                    grantId: "grant-beta",
+                    grantVersion: 1,
+                    profile: "viewer",
+                    permissions: TEAM_HOST_RELAY_PERMISSIONS.viewer,
+                  },
+                ],
+              });
+            }
+            if (url === `${RELAY}${teamHostScopedAssertionPath(teamId, ENROLLMENT)}`) {
+              return Response.json({ assertion: ASSERTION, leaseExpiresAt: DEADLINE });
+            }
+            return new Response(null, { status: 404 });
+          }),
+        ),
+      );
+      const scoped = yield* api.listScoped!({
+        issuer: RELAY,
+        bearer: BEARER,
+        teamId,
+        onUnauthorized: Effect.void,
+      });
+      expect(scoped.hosts[0]?.approvalId).toBe("approval-1");
+      yield* api.issue({
+        issuer: RELAY,
+        bearer: BEARER,
+        teamId,
+        scoped: true,
+        enrollmentId: ENROLLMENT,
+        environmentId: ENVIRONMENT,
+        onUnauthorized: Effect.void,
+        createProof: (url) =>
+          Dpop.createProof({ key, method: "POST", url, accessToken: BEARER }).pipe(
+            Effect.orDie,
+            Effect.provide(cryptoLayer),
+          ),
+      });
+      const issueRequest = requests[1]!;
+      const expectedScopedUrl = `${RELAY}${teamHostScopedAssertionPath(teamId, ENROLLMENT)}`;
+      expect(issueRequest.url).toBe(expectedScopedUrl);
+      expect(
+        verifyDpopProof({
+          proof: new Headers(issueRequest.init.headers).get("dpop")!,
+          method: "POST",
+          url: expectedScopedUrl,
+          expectedThumbprint: thumbprint,
+          expectedAccessToken: BEARER,
+          nowEpochSeconds: FIXTURE_NOW / 1_000,
+        }),
+      ).toMatchObject({ ok: true, thumbprint });
+    }).pipe(Effect.provide(cryptoLayer)),
+  );
+
+  it.effect(
+    "distinguishes team_host_proof_invalid from team_host_auth_invalid and treats typed team_host_internal as blocked while keeping bare 500 transient",
+    () =>
+      Effect.gen(function* () {
+        let unauthorizedCalls = 0;
+        const onUnauthorized = Effect.sync(() => {
+          unauthorizedCalls += 1;
+        });
+        const issueWith = (response: () => Response) =>
+          TeamHostProtocol.pipe(
+            Effect.provide(transport(async () => response())),
+            Effect.flatMap((api) =>
+              api.issue({
+                issuer: RELAY,
+                bearer: BEARER,
+                enrollmentId: ENROLLMENT,
+                environmentId: ENVIRONMENT,
+                createProof: () => Effect.succeed("fixture-proof"),
+                onUnauthorized,
+              }),
+            ),
+            Effect.flip,
+          );
+
+        const proofErr = yield* issueWith(() =>
+          Response.json({ code: "team_host_proof_invalid" }, { status: 401 }),
+        );
+        expect(proofErr).toMatchObject({
+          _tag: "ConnectionBlockedError",
+          reason: "authentication",
+          hop: "relay",
+          httpStatus: 401,
+          failureCause: "proof_invalid",
+        });
+        expect(unauthorizedCalls).toBe(0);
+
+        const authErr = yield* issueWith(() =>
+          Response.json({ code: "team_host_auth_invalid" }, { status: 401 }),
+        );
+        expect(authErr).toMatchObject({
+          _tag: "ConnectionBlockedError",
+          reason: "authentication",
+          hop: "relay",
+          httpStatus: 401,
+        });
+        expect(authErr.failureCause).toBeUndefined();
+        expect(unauthorizedCalls).toBe(1);
+
+        const typedInternal = yield* issueWith(() =>
+          Response.json({ code: "team_host_internal" }, { status: 500 }),
+        );
+        expect(typedInternal).toMatchObject({
+          _tag: "ConnectionBlockedError",
+          reason: "configuration",
+          hop: "relay",
+          httpStatus: 500,
+          failureCause: "relay_error",
+        });
+
+        const bare500 = yield* issueWith(() => new Response("upstream error", { status: 500 }));
+        expect(bare500).toMatchObject({
+          _tag: "ConnectionTransientError",
+          reason: "relay-unavailable",
+          hop: "relay",
+          httpStatus: 500,
+        });
       }),
   );
 });

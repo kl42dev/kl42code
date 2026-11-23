@@ -1,16 +1,24 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import {
+  teamHostDetachOutcomeAtom,
   type WsConnectAccountState,
   type WsConnectAddressSettings,
   type WsConnectSessionController,
   wsConnectAccountAtom,
   wsConnectAddressAtom,
+  wsConnectInstallationAdminAtom,
+  wsConnectMyTeamsAtom,
   wsConnectOriginAtom,
+  wsConnectSettingsCapabilitiesAtom,
+  wsConnectSettingsSessionAtom,
 } from "@t3tools/client-runtime/relay";
-import { WS_CONNECT_PASSWORD_MAX_BYTES } from "@t3tools/contracts/wsConnectAuth";
+import {
+  WS_CONNECT_PASSWORD_MAX_BYTES,
+  type WsConnectCapabilities,
+} from "@t3tools/contracts/wsConnectAuth";
 import { WS_CONNECT_URL_MAX_LENGTH } from "@t3tools/shared/relayUrl";
 import { useGT } from "gt-react";
-import { useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 
 import { isWsConnectAvailable } from "../../cloud/publicConfig";
 import { wsConnectAddressController, wsConnectController } from "../../cloud/wsConnect";
@@ -19,8 +27,16 @@ import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
+import { DetachResultBanner } from "./TeamHostAdminPanel";
 import { TeamHostManagement } from "./TeamHostManagement";
 import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
+import { WsConnectAccounts } from "./WsConnectAccounts";
+import { WsConnectActivation } from "./WsConnectActivation";
+import { WsConnectAudit } from "./WsConnectAudit";
+import { WsConnectClosedLibraries } from "./WsConnectClosedLibraries";
+import { WsConnectSessions } from "./WsConnectSessions";
+import { WsConnectIssueMessage } from "./WsConnectSettingsParts";
+import { WsConnectTeams } from "./WsConnectTeams";
 
 export function WsConnectAccountSettings() {
   const searchableSetting = useSearchableSetting();
@@ -28,6 +44,13 @@ export function WsConnectAccountSettings() {
   const address = useAtomValue(wsConnectAddressAtom);
   const origin = useAtomValue(wsConnectOriginAtom);
   const state = useAtomValue(wsConnectAccountAtom);
+  const accountId = state.account?.userId ?? null;
+  const isInstallationAdmin = useAtomValue(wsConnectInstallationAdminAtom);
+  const capabilities = useAtomValue(wsConnectSettingsCapabilitiesAtom);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Discover relay settings when this screen opens.
+  useEffect(() => {
+    if (origin) void wsConnectController.discoverSettings({ accountId });
+  }, [origin, accountId]);
   if (!isWsConnectAvailable()) return null;
 
   return (
@@ -46,7 +69,30 @@ export function WsConnectAccountSettings() {
             origin={origin}
             controller={wsConnectController}
             state={state}
+            capabilities={capabilities.value}
           />
+        ) : null}
+        {origin && capabilities.pending && !capabilities.value ? (
+          <p role="status" className="text-sm text-muted-foreground">
+            {gt("Checking which settings this relay supports…")}
+          </p>
+        ) : null}
+        {origin && capabilities.issue ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <WsConnectIssueMessage issue={capabilities.issue} />
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => void wsConnectController.discoverSettings()}
+            >
+              {gt("Retry checking settings")}
+            </Button>
+          </div>
+        ) : null}
+        {capabilities.legacyWriteBlocked && isInstallationAdmin ? (
+          <p role="status" className="text-sm">
+            {gt("Use an invitation to add a member or help them reset their password.")}
+          </p>
         ) : null}
         <AccountStatus state={state} onRestoreRetry={wsConnectController.refreshSession} />
       </div>
@@ -69,11 +115,11 @@ function RelayAddressForm({ settings }: { readonly settings: WsConnectAddressSet
       ensureLocalApi().dialogs.confirm(
         next === null
           ? gt(
-              "Remove the WS Connect relay address {previous}? This signs you out and disconnects Team Hosts.",
+              "Remove the WS Connect relay address {previous}? This signs you out and disconnects you from team servers.",
               { previous },
             )
           : gt(
-              "Change the WS Connect relay from {previous} to {next}? This signs you out and disconnects Team Hosts.",
+              "Change the WS Connect relay from {previous} to {next}? This signs you out and disconnects you from team servers.",
               { previous, next },
             ),
       ),
@@ -153,26 +199,53 @@ function AccountPanel({
   controller,
   origin,
   state,
+  capabilities,
 }: {
   readonly controller: WsConnectSessionController;
   readonly origin: string;
   readonly state: WsConnectAccountState;
+  readonly capabilities: WsConnectCapabilities | null;
 }) {
   const gt = useGT();
+  const detachOutcome = useAtomValue(teamHostDetachOutcomeAtom);
+  const setDetachOutcome = useAtomSet(teamHostDetachOutcomeAtom);
   const { account, pending } = state;
   const busy = pending !== null;
+  const signedOutDetach =
+    !account && state.error === "sessionExpired" && detachOutcome?.origin === origin
+      ? detachOutcome.outcome
+      : null;
+  const invitations = capabilities?.accountAdminV2 === true;
+  const settings = useAtomValue(wsConnectSettingsSessionAtom);
+  const teams = useAtomValue(wsConnectMyTeamsAtom).value?.teams;
+  const canManageTeamServers =
+    account?.role === "admin" ||
+    (capabilities?.teamHostLinksV1 === true &&
+      teams?.some(({ archivedAt, role }) => archivedAt === null && role === "admin"));
+  const isInstallationAdmin = useAtomValue(wsConnectInstallationAdminAtom);
+  const deviceLabel =
+    typeof window !== "undefined" && window.desktopBridge ? gt("Desktop app") : gt("Web browser");
   return (
     <>
+      {signedOutDetach ? (
+        <DetachResultBanner result={signedOutDetach} onDismiss={() => setDetachOutcome(null)} />
+      ) : null}
       {account ? (
         <div key={account.userId} className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-sm font-medium">
-              {account.username} · {account.role === "admin" ? gt("Admin") : gt("Member")}
+              {account.username} ·{" "}
+              {account.role === "admin" ? gt("Installation administrator") : gt("Member")}
             </p>
             <Button size="sm" variant="outline" onClick={() => void controller.signOut()}>
               {gt("Sign out")}
             </Button>
           </div>
+          {state.notice === "accessChanged" ? (
+            <p role="status" className="text-sm text-muted-foreground">
+              {gt("Your access changed.")}
+            </p>
+          ) : null}
           <AccountForm
             busy={busy}
             submitLabel={gt("Change password")}
@@ -186,45 +259,85 @@ function AccountPanel({
             <CredentialField label={gt("Current password")} name="currentPassword" />
             <CredentialField label={gt("New password")} name="newPassword" />
           </AccountForm>
+          {invitations && settings ? (
+            <WsConnectSessions
+              key={`sessions:${settings.key}`}
+              settings={settings}
+              accountId={capabilities?.teamsV1 ? account.userId : undefined}
+            />
+          ) : null}
+          {capabilities?.teamsV1 && settings ? (
+            <WsConnectTeams
+              key={`teams:${settings.key}`}
+              settings={settings}
+              userId={account.userId}
+              installationAdmin={isInstallationAdmin}
+              auditAvailable={capabilities.auditV1 === true}
+            />
+          ) : null}
           {origin.startsWith("https:") ? <TeamHostMemberPanel /> : null}
-          {account.role === "admin" ? (
+          {isInstallationAdmin ? (
             <>
-              <UsersPanel
-                controller={controller}
-                account={account}
-                users={state.users}
-                busy={busy}
-              />
-              <TeamHostManagement
-                users={state.users}
-                onLoadUsers={() => void controller.listUsers()}
-              />
+              {invitations && settings ? (
+                <div key={`accounts:${settings.key}`} className="space-y-4">
+                  <WsConnectAccounts settings={settings} />
+                  <WsConnectClosedLibraries
+                    settings={settings}
+                    teamsAvailable={capabilities?.teamsV1 === true}
+                  />
+                </div>
+              ) : null}
+              {capabilities && !invitations ? (
+                <LegacyUsersPanel
+                  controller={controller}
+                  account={account}
+                  users={state.users}
+                  busy={busy}
+                />
+              ) : null}
+              {capabilities?.auditV1 && settings ? (
+                <WsConnectAudit key={`audit:${settings.key}`} settings={settings} />
+              ) : null}
             </>
+          ) : null}
+          {origin.startsWith("https:") && canManageTeamServers ? (
+            <TeamHostManagement
+              users={state.users}
+              onLoadUsers={() => void controller.listUsers()}
+            />
           ) : null}
         </div>
       ) : (
         <div className="space-y-3">
           <p className="break-all text-sm">{gt("Signing in to {address}", { address: origin })}</p>
           <AccountForm
-            busy={busy}
+            busy={busy || state.retryAfterSeconds !== null}
             submitLabel={gt("Sign in")}
             onSubmit={(data) =>
               controller.signIn({
                 username: String(data.get("username") ?? ""),
                 password: String(data.get("password") ?? ""),
+                deviceLabel,
               })
             }
           >
             <CredentialField label={gt("Username")} name="username" />
             <CredentialField label={gt("Password")} name="password" />
           </AccountForm>
+          {invitations ? (
+            <WsConnectActivation
+              controller={controller}
+              deviceLabel={deviceLabel}
+              disabled={busy || state.restoreStatus === "checking"}
+            />
+          ) : null}
         </div>
       )}
     </>
   );
 }
 
-function UsersPanel({
+function LegacyUsersPanel({
   controller,
   account,
   users,
@@ -256,7 +369,8 @@ function UsersPanel({
             <li key={user.userId} className="space-y-2 py-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="break-all text-sm">
-                  {user.username} · {user.role === "admin" ? gt("Admin") : gt("Member")} ·{" "}
+                  {user.username} ·{" "}
+                  {user.role === "admin" ? gt("Installation administrator") : gt("Member")} ·{" "}
                   {user.enabled ? gt("Enabled") : gt("Disabled")}
                 </p>
                 {user.userId !== account.userId ? (
@@ -417,11 +531,10 @@ function AccountStatus({
     invalidCredentials: gt("Check your username and password."),
     currentPasswordIncorrect: gt("The current password is incorrect."),
     sessionExpired: gt("Your WS Connect session ended. Sign in again."),
-    accessDenied: gt("An admin account is required."),
+    accessDenied: gt("An installation administrator is required."),
     invalidInput: gt("Check the username and password requirements."),
     usernameTaken: gt("This username is already in use."),
     accountProtected: gt("This account is protected."),
-    rateLimited: gt("Too many attempts. Try again later."),
     invalidResponse: gt("WS Connect returned an unexpected response."),
     unavailable: gt("Could not reach WS Connect. Try again."),
     logoutFailed: gt("Signed out on this device. The server could not revoke this session."),
@@ -441,7 +554,16 @@ function AccountStatus({
   };
   return (
     <>
-      {state.error ? (
+      {state.error === "rateLimited" ? (
+        <WsConnectIssueMessage
+          issue={{
+            code: "rateLimited",
+            ...(state.retryAfterSeconds === null
+              ? {}
+              : { retryAfterSeconds: state.retryAfterSeconds }),
+          }}
+        />
+      ) : state.error ? (
         <p role="alert" className="text-sm text-destructive">
           {errors[state.error]}
         </p>
@@ -449,7 +571,7 @@ function AccountStatus({
       <div role="status" className="text-sm text-muted-foreground empty:hidden">
         {state.pending || state.restoreStatus === "checking"
           ? gt("Working…")
-          : state.notice
+          : state.notice && state.notice !== "accessChanged"
             ? notices[state.notice]
             : null}
       </div>
