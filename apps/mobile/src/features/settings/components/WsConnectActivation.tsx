@@ -77,7 +77,10 @@ function ActivationForm({
     if (attempt.signal.aborted) return;
     setBusy(false);
     if (result.status === "ok" && result.value) setTicket(result.value.ticket);
-    if (result.status === "error") setIssue(result.issue);
+    if (result.status === "error") {
+      if (ticket !== null && result.issue.code === "invalidInvitation") setTicket(null);
+      setIssue(result.issue);
+    }
   }
 
   const label = ticket ? gt("New password") : gt("Invitation code");
