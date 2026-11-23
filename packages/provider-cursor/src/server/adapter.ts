@@ -1609,7 +1609,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 toolCall.result.value.diffString !== undefined
                   ? { diffStr: toolCall.result.value.diffString }
                   : toolCall.result?.status === "error" && outputText.trim().length > 0
-                    ? { diffStr: outputText }
+                    ? { diffStr: stripProviderMediaText(outputText) }
                     : {}),
                 ...(toolCall.type === "write" ? { newStr: toolCall.args.fileText } : {}),
               };
