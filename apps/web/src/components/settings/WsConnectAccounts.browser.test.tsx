@@ -23,6 +23,12 @@ const member = {
   role: "member",
   enabled: true,
 };
+const inactiveAdmin = {
+  userId: "015b9d87-f2b3-4abc-b1ed-b9bebe5603ad",
+  username: "paused",
+  role: "admin",
+  enabled: false,
+};
 const expiry = "2099-09-15T00:00:00.000Z";
 const fixtureCode = "C".repeat(43);
 
@@ -43,7 +49,7 @@ async function fixture() {
     if (path.endsWith("/capabilities")) return Response.json({ accountAdminV2: true });
     if (path.endsWith("/login"))
       return Response.json({ account: admin, expiresAt: expiry, accessToken: "T".repeat(43) });
-    if (path.endsWith("/users")) return Response.json({ users: [admin, member] });
+    if (path.endsWith("/users")) return Response.json({ users: [admin, member, inactiveAdmin] });
     if (path.endsWith("/invitations") && init?.method === "POST") {
       return Response.json({ invitation, code: fixtureCode }, { status: 201 });
     }
@@ -108,6 +114,10 @@ it("explains closure before writing and keeps the last administrator protected",
   await expect
     .element(lastAdmin)
     .toHaveAccessibleDescription(/at least one enabled installation administrator/i);
+  const inactive = screen.getByRole("listitem").filter({ hasText: "paused" });
+  await expect
+    .element(inactive.getByRole("button", { name: "Remove administrator role" }))
+    .toBeEnabled();
   await closeMember.click();
   const dialog = page.getByRole("alertdialog");
   await expect

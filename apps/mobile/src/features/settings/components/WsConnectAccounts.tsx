@@ -144,6 +144,7 @@ function AccountRow({
   const protectedReason = lastAdmin
     ? gt("At least one enabled installation administrator must remain.")
     : undefined;
+  const promotionBlocked = !user.enabled && user.role === "member";
   const resetReason =
     user.role === "admin"
       ? gt("Reset invitations are available only for members.")
@@ -179,7 +180,7 @@ function AccountRow({
               ? gt("Remove administrator role")
               : gt("Make installation administrator")
           }
-          disabled={actions.disabled || lastAdmin || !user.enabled}
+          disabled={actions.disabled || lastAdmin || promotionBlocked}
           onPress={() =>
             void change(() =>
               settings.updateUser(user.userId, {
@@ -205,9 +206,9 @@ function AccountRow({
       {protectedReason ? (
         <Text className="text-xs text-foreground-muted">{protectedReason}</Text>
       ) : null}
-      {!user.enabled ? (
+      {promotionBlocked ? (
         <Text className="text-xs text-foreground-muted">
-          {gt("Enable this account before changing its role.")}
+          {gt("Enable this account before making it an installation administrator.")}
         </Text>
       ) : null}
       {resetReason ? <Text className="text-xs text-foreground-muted">{resetReason}</Text> : null}

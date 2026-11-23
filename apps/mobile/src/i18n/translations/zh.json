@@ -5983,7 +5983,7 @@
   "cbd170ccded178ee": "Remove administrator role",
   "e3e97d8dc98bd15b": "Make installation administrator",
   "68fc0148a49f5903": "Send reset invitation",
-  "b6f066deb4b2e9f5": "Enable this account before changing its role.",
+  "2f50328fa04c2be3": "Enable this account before making it an installation administrator.",
   "524e8dee0135c77e": "No active invitation.",
   "380bc22317d0e6eb": "Code used. Password setup expires {time}.",
   "d321d9027b6da9d9": "Code expires {time}.",
