@@ -10873,7 +10873,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               (message, index) =>
                 index <= lastCompleteFrame &&
                 !isClaudeEmptyTaskNotificationSuccess(message) &&
-                !(message.type === "system" && message.subtype === "task_started") &&
+                (message.type !== "system" || message.subtype === "task_notification") &&
                 parentToolUseIdFromSdkMessage(message) === null,
             );
             const reports = (yield* Ref.get(wakeReportsByNativeThread)).reports.get(nativeThreadId);
@@ -12438,6 +12438,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 parentToolUseId,
               }));
             const appOutput =
+              !fromClosedProcess &&
               parentToolUseId === null &&
               toolCall.runId !== null &&
               !isClaudeToolResultError(toolResult)
@@ -12458,6 +12459,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             // task tools update the parent turn's list. Failed or never-run
             // calls changed nothing.
             if (
+              !fromClosedProcess &&
               claudeToolNonExecutionKind(message, toolResult.tool_use_id) === undefined &&
               !isClaudeToolResultError(toolResult) &&
               CLAUDE_TASK_TOOL_NAMES.has(toolCall.toolName)
