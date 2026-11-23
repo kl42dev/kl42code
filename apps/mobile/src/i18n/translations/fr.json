@@ -7942,5 +7942,7 @@
   "2d54975e1bc251aa": "Approbation précédente",
   "3776cd138a436b6e": "Approbation suivante",
   "81e637a9e1eee50b": "Impossible de confirmer la réponse. Vérifiez le fil avant de réessayer.",
-  "70e5634eeb18b160": "L’hôte n’a pas pu arrêter cette exécution."
+  "70e5634eeb18b160": "L’hôte n’a pas pu arrêter cette exécution.",
+  "99d51127f573296b": "Autre compte",
+  "8ec2c57414669b79": "Connectez un second espace de travail ou utilisateur {tracker}."
 }

@@ -7942,5 +7942,7 @@
   "2d54975e1bc251aa": "Aprovação anterior",
   "3776cd138a436b6e": "Próxima aprovação",
   "81e637a9e1eee50b": "Não foi possível confirmar a resposta. Confira a conversa antes de tentar novamente.",
-  "70e5634eeb18b160": "O host não conseguiu parar esta execução."
+  "70e5634eeb18b160": "O host não conseguiu parar esta execução.",
+  "99d51127f573296b": "Outra conta",
+  "8ec2c57414669b79": "Conecte um segundo espaço de trabalho ou usuário do {tracker}."
 }
