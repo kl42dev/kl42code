@@ -568,7 +568,12 @@ describe("Sidebar Code / Chat mode", () => {
         </SidebarProvider>,
       );
       Object.assign(screen.router!.state.matches.at(-1)!.params, { draftId });
-      using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
+      const draftOpenWhenLeaving: boolean[] = [];
+      using navigate = vi.spyOn(screen.router!, "navigate").mockImplementation(async () => {
+        draftOpenWhenLeaving.push(
+          draftId in useComposerDraftStore.getState().draftThreadsByThreadKey,
+        );
+      });
       const api = localApi.readLocalApi()!;
       using _api = vi.spyOn(localApi, "readLocalApi").mockReturnValue({
         ...api,
@@ -587,6 +592,8 @@ describe("Sidebar Code / Chat mode", () => {
         params: { environmentId: ENV_A, threadId: conversation.id },
         replace: true,
       });
+      // The draft route sends a missing draft home, which would override a later navigation.
+      expect(draftOpenWhenLeaving).toEqual([true]);
     },
   );
 });

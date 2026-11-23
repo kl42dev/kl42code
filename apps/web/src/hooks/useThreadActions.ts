@@ -500,12 +500,13 @@ export function useThreadActions() {
 
   const discardDraft = async (draftId: DraftId) => {
     // The menu can outlive draft promotion.
-    const draft = useComposerDraftStore.getState().getDraftSession(draftId);
+    const drafts = useComposerDraftStore.getState();
+    const draft = drafts.getDraftSession(draftId);
     if (!draft || draft.promotedTo) return;
-    const departChat = planChatDeparture(draftId);
-    if (discardComposerDraft(draftId) && departChat !== null) {
-      await settlePromise(() => departChat(true));
-    }
+    // Leave first: the draft route sends a missing draft home, overriding a later navigation.
+    const departChat = drafts.draftsByThreadKey[draftId] ? planChatDeparture(draftId) : null;
+    if (departChat !== null) await settlePromise(() => departChat(true));
+    discardComposerDraft(draftId);
   };
 
   const unarchiveThread = async (target: ScopedThreadRef, opts: { navigate?: boolean } = {}) => {
