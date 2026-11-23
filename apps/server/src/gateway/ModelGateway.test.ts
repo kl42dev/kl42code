@@ -6,7 +6,7 @@ import * as NodeNet from "node:net";
 import * as NodeStreamConsumers from "node:stream/consumers";
 
 import { expect, it } from "@effect/vitest";
-import { ProviderInstanceId } from "@t3tools/contracts";
+import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -19,9 +19,13 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { vi } from "vite-plus/test";
 
+import * as PreviewTunnel from "../preview/PreviewTunnel.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
+
 import messages from "./fixtures/messages.json" with { type: "json" };
 import responses from "./fixtures/responses.json" with { type: "json" };
 import * as ModelGateway from "./ModelGateway.ts";
+import * as ModelGatewayPreviewTunnel from "./ModelGatewayPreviewTunnel.ts";
 
 type Gateway = ModelGateway.ModelGateway["Service"];
 type Grant = Effect.Success<ReturnType<Gateway["acquireGrant"]>>;
@@ -49,6 +53,24 @@ const jsonHandler: ModelGateway.GatewayHandler = ({ grant, path, body }) =>
 
 const fixtureLayer = (handler: ModelGateway.GatewayHandler = jsonHandler) =>
   ModelGateway.layerWith({ handlers: { responses: handler, messages: handler } });
+
+const previewSettings = { ...DEFAULT_SERVER_SETTINGS, enablePreviewTunnel: true };
+const previewLayer = (getSettings = Effect.succeed(previewSettings)) =>
+  ModelGatewayPreviewTunnel.layer.pipe(
+    Layer.provide(Layer.mock(ServerSettingsService, { managedPolicy: undefined, getSettings })),
+  );
+
+const listenFixture = (onConnection?: (socket: NodeNet.Socket) => void) =>
+  Effect.acquireDisposable(
+    Effect.promise(
+      () =>
+        new Promise<NodeNet.Server>((resolve, reject) => {
+          const server = NodeNet.createServer(onConnection);
+          server.on("error", reject);
+          server.listen(0, "127.0.0.1", () => resolve(server));
+        }),
+    ),
+  );
 
 const bearer = (grant: Grant) => "Bearer " + Redacted.value(grant.credential);
 
@@ -160,16 +182,7 @@ it.live(
 
 it.live("reports a cause-free bind error and permits a fresh acquisition", () =>
   Effect.gen(function* () {
-    const blocker = yield* Effect.acquireDisposable(
-      Effect.promise(
-        () =>
-          new Promise<NodeNet.Server>((resolve, reject) => {
-            const server = NodeNet.createServer();
-            server.on("error", reject);
-            server.listen(0, "127.0.0.1", () => resolve(server));
-          }),
-      ),
-    );
+    const blocker = yield* listenFixture();
     const address = blocker.address();
     if (!address || typeof address === "string") throw new Error("Fixture has no TCP port.");
 
@@ -192,6 +205,80 @@ it.live("reports a cause-free bind error and permits a fresh acquisition", () =>
     const grant = yield* gateway.acquireGrant(codexGrant);
     expect((yield* submit(grant, responses.request.path)).status).toBe(200);
   }).pipe(Effect.provide(fixtureLayer())),
+);
+
+it.live(
+  "refuses preview forwarding to the gateway port while allowing ordinary loopback servers",
+  () =>
+    Effect.gen(function* () {
+      const context = yield* Layer.build(previewLayer().pipe(Layer.provideMerge(fixtureLayer())));
+      const gateway = Context.get(context, ModelGateway.ModelGateway);
+      const tunnel = Context.get(context, PreviewTunnel.PreviewTunnel);
+      const grant = yield* gateway.acquireGrant(codexGrant);
+      const privatePort = Number(new URL(grant.baseUrl).port);
+
+      {
+        using dial = vi.spyOn(NodeNet.Socket.prototype, "connect").mockImplementation(() => {
+          throw new Error("The reserved port must be refused before any dial.");
+        });
+        const refused = yield* Effect.result(
+          tunnel.connect({ port: privatePort, servedPort: undefined }),
+        );
+        expect(refused).toMatchObject({
+          _tag: "Failure",
+          failure: { _tag: "PreviewTunnelPortRefusedError", port: privatePort },
+        });
+        expect(dial).not.toHaveBeenCalled();
+      }
+
+      const ordinary = yield* listenFixture((socket) => socket.end("preview fixture"));
+      const address = ordinary.address();
+      if (!address || typeof address === "string") throw new Error("Fixture has no TCP port.");
+      const bytes = yield* Effect.scoped(
+        tunnel
+          .connect({ port: address.port, servedPort: undefined })
+          .pipe(Effect.flatMap(({ reader }) => reader.pull)),
+      );
+      expect(Buffer.concat(bytes.map((chunk) => Buffer.from(chunk))).toString()).toBe(
+        "preview fixture",
+      );
+    }),
+);
+
+it.live("closes a preview dial when first use reserves its port during connection setup", () =>
+  Effect.gen(function* () {
+    const disconnected = Promise.withResolvers<void>();
+    const ordinary = yield* listenFixture((socket) => {
+      socket.on("error", () => {});
+      socket.once("close", () => disconnected.resolve());
+    });
+    const address = ordinary.address();
+    if (!address || typeof address === "string") throw new Error("Fixture has no TCP port.");
+    let reserved = false;
+    const context = yield* Layer.build(
+      previewLayer(
+        Effect.sync(() => {
+          reserved = true;
+          return previewSettings;
+        }),
+      ).pipe(
+        Layer.provide(
+          Layer.mock(ModelGateway.ModelGateway, {
+            ownsPort: (port) => Effect.sync(() => reserved && port === address.port),
+          }),
+        ),
+      ),
+    );
+    const tunnel = Context.get(context, PreviewTunnel.PreviewTunnel);
+    const refused = yield* Effect.result(
+      tunnel.connect({ port: address.port, servedPort: undefined }),
+    );
+    expect(refused).toMatchObject({
+      _tag: "Failure",
+      failure: { _tag: "PreviewTunnelPortRefusedError", port: address.port },
+    });
+    yield* Effect.promise(() => disconnected.promise);
+  }),
 );
 
 it.live("runs the startup guard before binding and rechecks it on a later attempt", () =>
