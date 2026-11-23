@@ -26,6 +26,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as NetAddress from "effect/net/NetAddress";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -40,6 +41,7 @@ import {
   type AuthAccessStreamEvent,
   AuthOrchestrationOperateScope,
   AuthProvidersManageScope,
+  GatewayConfigurationError,
   type AuthEnvironmentScope,
   type ScheduledTaskListResult,
   AuthSessionId,
@@ -1472,7 +1474,10 @@ export const layerWsRpc = (
   clientAnalyticsProps: Readonly<Record<string, unknown>>,
   serverBrowser: ServerBrowser.ServerBrowser["Service"],
   reportProfiles: ServerBrowser.ProfileReporter,
-  settingsClient: { readonly secretReferences: boolean },
+  settingsClient: {
+    readonly secretReferences: boolean;
+    readonly trustedGatewayKeyTransport?: boolean;
+  },
 ) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -2872,7 +2877,12 @@ export const layerWsRpc = (
               : serverSettings.updateProviderInstance(providerInstanceMutation, nextPatch);
             return ServerSettings.redactServerSettingsForClient(settings, settingsClient);
           }),
-        [WS_METHODS.serverConfigureModelGateway]: ModelGatewayConfiguration.configure,
+        [WS_METHODS.serverConfigureModelGateway]: (input) =>
+          settingsClient.trustedGatewayKeyTransport !== true &&
+          (input.operation === "replaceVendorKey" ||
+            (input.operation === "createPreset" && input.key !== undefined))
+            ? Effect.fail(new GatewayConfigurationError({ reason: "insecure-transport" }))
+            : ModelGatewayConfiguration.configure(input),
         [WS_METHODS.serverDiscoverSourceControl]: (_input) => sourceControlDiscovery.discover,
         [WS_METHODS.serverCheckSecretSource]: (input) => secretCheck.check(input.source),
         [WS_METHODS.serverGetTraceDiagnostics]: (_input) =>
@@ -3838,6 +3848,15 @@ export const WS_RPC_SERVER_OPTIONS = {
   disableFatalDefects: true,
 } as const;
 
+function trustedGatewayKeyTransport(request: HttpServerRequest.HttpServerRequest) {
+  if (request.protocol === "https") return true;
+  const peer = NodeHttpServerRequest.toIncomingMessage(request).socket.remoteAddress;
+  const address = NetAddress.ipFromString(peer ?? "");
+  return (
+    address._tag === "Success" && NetAddress.isLoopback(NetAddress.toCanonical(address.success))
+  );
+}
+
 const layerTeamHostRpcSerialization = Layer.succeed(RpcSerialization.RpcSerialization, {
   ...RpcSerialization.json,
   makeUnsafe: () => {
@@ -3953,13 +3972,10 @@ export const layer = Layer.unwrap(
           return httpEffect;
         }).pipe(
           Effect.provide(
-            layerWsRpc(
-              session,
-              clientAnalyticsProps,
-              serverBrowser,
-              reportProfiles,
-              readSettingsClient(url.value),
-            ).pipe(
+            layerWsRpc(session, clientAnalyticsProps, serverBrowser, reportProfiles, {
+              ...readSettingsClient(url.value),
+              trustedGatewayKeyTransport: trustedGatewayKeyTransport(request),
+            }).pipe(
               Layer.provideMerge(
                 teamHost === undefined ? RpcSerialization.layerJson : layerTeamHostRpcSerialization,
               ),

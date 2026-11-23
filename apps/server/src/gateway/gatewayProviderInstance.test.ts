@@ -15,6 +15,8 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Sink from "effect/Sink";
@@ -123,9 +125,18 @@ it.live("starts Codex with a scoped grant, a fixed local catalog, and a stable n
       const gateway = yield* ModelGateway.ModelGateway;
       const instance = yield* GatewayProviderInstance.create(instanceId, preset);
       const { openSession } = instance.orchestrationAdapter;
-      expect((yield* instance.snapshot.getSnapshot).availability).toBe("unavailable");
+      expect((yield* instance.snapshot.getSnapshot).gatewayStatus).toEqual({
+        preset: "glm",
+        keyConfigured: false,
+        readiness: "unavailable",
+        reason: "missing-key",
+      });
       yield* store.set("model-gateway-glm", new TextEncoder().encode(key));
-      expect((yield* instance.snapshot.refresh).unavailableReason).toContain("version");
+      expect((yield* instance.snapshot.refresh).gatewayStatus).toMatchObject({
+        keyConfigured: true,
+        readiness: "unavailable",
+        reason: "unsupported-version",
+      });
       yield* Effect.scoped(openSession(sessionInput)).pipe(Effect.flip);
       expect(gateway.boundPort()).toBeUndefined();
       expect(launches).toHaveLength(0);
@@ -134,6 +145,11 @@ it.live("starts Codex with a scoped grant, a fixed local catalog, and a stable n
       const ready = yield* instance.snapshot.refresh;
       expect(ready.models.map((model) => model.slug)).toEqual(["glm-5.3", "glm-5.3-flash"]);
       expect(ready.status).toBe("ready");
+      expect(ready.gatewayStatus).toEqual({
+        preset: "glm",
+        keyConfigured: true,
+        readiness: "ready",
+      });
       expect(gateway.boundPort()).toBeUndefined();
       yield* Effect.scoped(
         openSession({
@@ -164,6 +180,28 @@ it.live("starts Codex with a scoped grant, a fixed local catalog, and a stable n
         },
       ]);
       expect(launches[0]?.persistentHome).toBe(launches[1]?.persistentHome);
+      const unavailable = yield* Effect.forkChild(
+        instance.snapshot.streamChanges.pipe(
+          Stream.filter((snapshot) => snapshot.gatewayStatus?.readiness === "unavailable"),
+          Stream.runHead,
+        ),
+        { startImmediately: true },
+      );
+      const credentials = yield* GatewayCredentials.GatewayCredentials;
+      yield* credentials.update(
+        { operation: "clearVendorKey", vendor: "glm" },
+        gateway.revokeRoutes(["glm-5.3", "glm-5.3-flash"]),
+      );
+      const afterClear = Option.getOrThrow(yield* Fiber.join(unavailable));
+      expect(afterClear.gatewayStatus).toEqual({
+        preset: "glm",
+        keyConfigured: false,
+        readiness: "unavailable",
+        reason: "missing-key",
+      });
+      expect(afterClear.models.map((model) => model.slug)).toEqual(
+        ready.models.map((model) => model.slug),
+      );
     }).pipe(
       Effect.provide(
         Layer.mergeAll(

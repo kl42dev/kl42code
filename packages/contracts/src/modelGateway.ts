@@ -7,6 +7,28 @@ import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 const GatewayPreset = Schema.Literals(["kimi", "glm"]);
 export type GatewayPreset = typeof GatewayPreset.Type;
 
+const gatewayStatusFields = {
+  preset: GatewayPreset,
+  keyConfigured: Schema.Boolean,
+};
+const GatewayUnavailableReason = Schema.Literals([
+  "disabled",
+  "missing-key",
+  "runtime-missing",
+  "unsupported-version",
+  "managed-endpoint",
+  "managed-policy",
+]);
+export const GatewayStatus = Schema.Union([
+  Schema.Struct({ ...gatewayStatusFields, readiness: Schema.Literal("ready") }),
+  Schema.Struct({
+    ...gatewayStatusFields,
+    readiness: Schema.Literal("unavailable"),
+    reason: GatewayUnavailableReason,
+  }),
+]);
+export type GatewayStatus = typeof GatewayStatus.Type;
+
 const GatewayHarness = Schema.Literals(["codex", "claudeAgent"]);
 export const MODEL_GATEWAY_DRIVER = ProviderDriverKind.make("modelGateway");
 export const MODEL_GATEWAY_INSTANCE_PREFIX = "model-gateway-";
@@ -82,6 +104,7 @@ export class GatewayConfigurationError extends Schema.TaggedError<
     "key-already-configured",
     "preset-not-found",
     "preset-policy-blocked",
+    "insecure-transport",
   ]),
 }) {
   override get message() {

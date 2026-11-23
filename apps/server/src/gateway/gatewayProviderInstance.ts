@@ -3,6 +3,7 @@ import {
   CodexSettings,
   decodeGatewayPresetEntry,
   type GatewayPresetEntry,
+  type GatewayStatus,
   type ModelSelection,
   type ProviderInstanceId,
   ProviderDriverKind,
@@ -204,6 +205,10 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
     const runtime = entry.enabled && hasKey ? yield* probeRuntime() : undefined;
     const reason = !entry.enabled ? "disabled" : !hasKey ? "missing-key" : runtime?.reason;
     const version = runtime?.version ?? null;
+    const gatewayStatus: GatewayStatus =
+      reason === undefined
+        ? { preset, keyConfigured: hasKey, readiness: "ready" }
+        : { preset, keyConfigured: hasKey, readiness: "unavailable", reason };
     return {
       ...buildServerProvider({
         presentation: { displayName: entry.displayName, reportsContextWindow: true },
@@ -219,6 +224,7 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
       }),
       instanceId,
       driver,
+      gatewayStatus,
       supportsTextGeneration: false,
       ...(reason === undefined
         ? {}

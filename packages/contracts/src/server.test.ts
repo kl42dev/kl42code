@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import { describe, expect, it } from "vite-plus/test";
 
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
@@ -16,6 +17,9 @@ import { ServerSettings } from "./settings.ts";
 
 const decodeServerProvider = Schema.decodeUnknownSync(ServerProvider);
 const decodeServerProviders = Schema.decodeUnknownSync(ServerProviders);
+const decodeBeforeGateway = Schema.decodeUnknownSync(
+  ServerProvider.mapFields(Struct.omit(["gatewayStatus"])),
+);
 
 const baseProviderSnapshot = {
   instanceId: "codex",
@@ -30,6 +34,32 @@ const baseProviderSnapshot = {
 };
 
 describe("ServerProvider", () => {
+  it("keeps gateway readiness optional and readable by a pre-gateway client", () => {
+    const snapshot = {
+      ...baseProviderSnapshot,
+      instanceId: "model-gateway-fixture",
+      gatewayStatus: {
+        preset: "glm",
+        keyConfigured: false,
+        readiness: "unavailable",
+        reason: "missing-key",
+      },
+    };
+    expect(decodeServerProvider(baseProviderSnapshot).gatewayStatus).toBeUndefined();
+    expect(decodeServerProvider(snapshot).gatewayStatus).toEqual(snapshot.gatewayStatus);
+    expect(decodeBeforeGateway(snapshot)).toMatchObject({
+      instanceId: snapshot.instanceId,
+      driver: "codex",
+    });
+    expect(Object.hasOwn(decodeBeforeGateway(snapshot), "gatewayStatus")).toBe(false);
+    expect(
+      decodeServerProvider({
+        ...snapshot,
+        gatewayStatus: { ...snapshot.gatewayStatus, reason: "future-reason" },
+      }).gatewayStatus,
+    ).toBeUndefined();
+  });
+
   it("preserves installed-version presence through the provider wire codec", () => {
     const encode = Schema.encodeSync(ServerProvider);
     for (const installation of [{}, { installedVersion: null }, { installedVersion: "1.2.3" }]) {

@@ -202,6 +202,18 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           })
           .pipe(Effect.flip);
         assert.equal(overwrite.operation, "write-gateway-provider");
+        const bulkRemoval = yield* settings
+          .updateSettings({ providerInstances: {} })
+          .pipe(Effect.flip);
+        assert.equal(bulkRemoval.operation, "write-gateway-provider");
+        const reservedId = yield* settings
+          .updateProviderInstance({
+            operation: "create",
+            instanceId: ProviderInstanceId.make("model-gateway-foreign"),
+            instance: { driver: ProviderDriverKind.make("codex") },
+          })
+          .pipe(Effect.flip);
+        assert.equal(reservedId.operation, "write-gateway-provider");
         yield* ModelGatewayConfiguration.configure({
           operation: "setPresetEnabled",
           instanceId,
