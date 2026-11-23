@@ -166,6 +166,12 @@ const RESERVED_HEADER_NAMES = new Set([
   "connection",
 ]);
 
+const VALID_HTTP_HEADER_VALUE_PATTERN = /^[\t\x20-\x7e\x80-\xff]*$/;
+
+function isValidHttpHeaderValue(value: string): boolean {
+  return VALID_HTTP_HEADER_VALUE_PATTERN.test(value);
+}
+
 function getAllowedExtraHeaders(route: GatewayRoute): ReadonlySet<string> {
   if (route.wire === "messages") {
     return new Set([
@@ -531,6 +537,10 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
     if (key.length === 0) {
       return yield* Effect.fail<GatewayFailure>({ code: "missing-credential" });
     }
+    const authHeaderValue = `${route.authScheme} ${key}`;
+    if (!isValidHttpHeaderValue(key) || !isValidHttpHeaderValue(authHeaderValue)) {
+      return yield* Effect.fail<GatewayFailure>({ code: "authentication" });
+    }
 
     const allowedExtraHeaders = getAllowedExtraHeaders(route);
     const authHeaderLower = route.authHeader.toLowerCase();
@@ -541,7 +551,9 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
         if (
           RESERVED_HEADER_NAMES.has(lowerName) ||
           lowerName === authHeaderLower ||
-          !allowedExtraHeaders.has(lowerName)
+          !allowedExtraHeaders.has(lowerName) ||
+          typeof value !== "string" ||
+          !isValidHttpHeaderValue(value)
         ) {
           return yield* Effect.fail<GatewayFailure>({ code: "invalid-input" });
         }
@@ -550,7 +562,12 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
     }
 
     const limits = yield* GatewayUpstreamLimitsRef;
-    const serializedBody = encodeJsonValue(options.body);
+    let serializedBody: string;
+    try {
+      serializedBody = encodeJsonValue(options.body);
+    } catch {
+      return yield* Effect.fail<GatewayFailure>({ code: "invalid-input" });
+    }
     const bodyBytes = Buffer.from(serializedBody, "utf8");
     if (bodyBytes.byteLength > limits.maxRequestBytes) {
       return yield* Effect.fail<GatewayFailure>({ code: "invalid-input" });
@@ -568,7 +585,6 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
       "content-length": String(bodyBytes.byteLength),
       accept: "text/event-stream",
     };
-    const authHeaderValue = `${route.authScheme} ${key}`;
 
     const swallowError = () => {};
 
@@ -607,40 +623,49 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
           resume(Effect.fail({ code: "upstream-unavailable" }));
         };
 
-        const request =
-          destination.protocol === "https:"
-            ? NodeHttps.request(
-                destination,
-                {
-                  method: "POST",
-                  headers,
-                  agent: false,
-                  rejectUnauthorized: true,
-                  ca: BUNDLED_ROOT_CA_CERTS,
-                },
-                onResponse,
-              )
-            : NodeHttp.request(
-                destination,
-                {
-                  method: "POST",
-                  headers,
-                  agent: false,
-                },
-                onResponse,
-              );
-        outgoing = request;
-        // Set the vendor credential after request creation so Node's dial/debug options never carry it.
-        request.setHeader(route.authHeader, authHeaderValue);
-        // Keep error listeners attached on the request and socket until close (including interrupt/timeout teardown).
-        request.on("error", onError);
-        request.on("socket", (socket) => {
-          socket.on("error", swallowError);
-        });
-        if (request.socket !== null) {
-          request.socket.on("error", swallowError);
+        try {
+          const request =
+            destination.protocol === "https:"
+              ? NodeHttps.request(
+                  destination,
+                  {
+                    method: "POST",
+                    headers,
+                    agent: false,
+                    rejectUnauthorized: true,
+                    ca: BUNDLED_ROOT_CA_CERTS,
+                  },
+                  onResponse,
+                )
+              : NodeHttp.request(
+                  destination,
+                  {
+                    method: "POST",
+                    headers,
+                    agent: false,
+                  },
+                  onResponse,
+                );
+          outgoing = request;
+          // Keep error listeners attached on the request and socket until close (including interrupt/timeout teardown).
+          request.on("error", onError);
+          request.on("socket", (socket) => {
+            socket.on("error", swallowError);
+          });
+          if (request.socket !== null) {
+            request.socket.on("error", swallowError);
+          }
+          // Set the vendor credential after request creation so Node's dial/debug options never carry it.
+          request.setHeader(route.authHeader, authHeaderValue);
+          request.end(bodyBytes);
+        } catch {
+          if (!settled) {
+            settled = true;
+            destroyHandles();
+            resume(Effect.fail({ code: "upstream-unavailable" }));
+          }
+          return Effect.void;
         }
-        request.end(bodyBytes);
 
         return Effect.sync(() => {
           if (!settled) {

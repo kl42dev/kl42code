@@ -977,4 +977,42 @@ describe("messages frontend", () => {
         expect(overBufferFrames.some((f) => f.event === "message_stop")).toBe(false);
       }),
   );
+
+  it.live("returns a typed 401 error without defect when the stored credential is malformed", () =>
+    Effect.gen(function* () {
+      let stubReached = false;
+      const origin = yield* startHttpStub((_req, res) => {
+        stubReached = true;
+        res.writeHead(200, { "content-type": "text/event-stream" }).end();
+      });
+
+      const malformedSecret = `gw_${NodeCrypto.randomBytes(8).toString("hex")}\nline2`;
+      const result = yield* Effect.scoped(
+        executeMessagesExchange({
+          vendor: "glm",
+          path: "/v1/messages",
+          body: {
+            model: "glm-5.3",
+            max_tokens: 64,
+            stream: true,
+            messages: [{ role: "user", content: "hi" }],
+          },
+          apiKey: Redacted.make(malformedSecret),
+          upstream: callUpstreamMessages,
+        }),
+      ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+      expect(stubReached).toBe(false);
+      expect(result).toEqual({
+        kind: "error",
+        status: 401,
+        headers: { "content-type": "application/json; charset=utf-8" },
+        body: {
+          type: "error",
+          error: { type: "authentication_error", message: "Upstream authentication failed." },
+        },
+      });
+      expect(JSON.stringify(result).includes(malformedSecret.slice(0, 8))).toBe(false);
+    }),
+  );
 });

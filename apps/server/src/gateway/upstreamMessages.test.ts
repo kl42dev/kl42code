@@ -1347,4 +1347,78 @@ describe("upstreamMessages", () => {
       expect(httpSawAuth).toBe(true);
     }),
   );
+
+  it.live(
+    "encodes large same-role block arrays without RangeError and classifies malformed credentials without defects",
+    () =>
+      Effect.gen(function* () {
+        const manyBlocks = Array.from({ length: 140_000 }, () => ({
+          type: "text" as const,
+          text: "x",
+        }));
+        const encoded = encodeUpstreamMessagesBody(glmRoute.id, {
+          input: [
+            { role: "user", content: [{ type: "text", text: "first" }] },
+            { role: "user", content: manyBlocks },
+          ],
+          tools: [],
+        });
+        expect(Result.isSuccess(encoded)).toBe(true);
+        if (Result.isSuccess(encoded)) {
+          expect(encoded.success.messages[0]?.content).toHaveLength(140_001);
+        }
+
+        let stubReached = false;
+        const origin = yield* startHttpStub((_req, res) => {
+          stubReached = true;
+          res.writeHead(200, { "content-type": "text/event-stream" }).end();
+        });
+
+        const baseSecret = `gw_${NodeCrypto.randomBytes(8).toString("hex")}`;
+        for (const badSecret of [
+          `${baseSecret}\ninjected`,
+          `${baseSecret}\rinjected`,
+          `${baseSecret}\0null`,
+          `${baseSecret}\u0100nonlatin`,
+        ]) {
+          const exit = yield* Effect.exit(
+            Effect.scoped(
+              callUpstreamMessages(glmRoute.id, Redacted.make(badSecret), firstRoundRequest),
+            ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin)),
+          );
+          expect(Exit.isFailure(exit)).toBe(true);
+          if (Exit.isFailure(exit)) {
+            expect(exit.cause.reasons.some((r) => r._tag === "Die")).toBe(false);
+            const failReason = exit.cause.reasons.find((r) => r._tag === "Fail");
+            expect(failReason?._tag === "Fail" && failReason.error).toEqual({
+              code: "authentication",
+            });
+            expect(JSON.stringify(exit.cause).includes(baseSecret)).toBe(false);
+          }
+        }
+
+        const badHeaderExit = yield* Effect.exit(
+          Effect.scoped(
+            openUpstreamSseStream({
+              routeId: glmRoute.id,
+              wire: "messages",
+              apiKey: FIXTURE_KEY,
+              body: {},
+              extraHeaders: { "anthropic-version": "2023-06-01\r\nX-Injected: 1" },
+              decoder: { onEvent: () => ({ events: [], done: true }), onEof: () => [] },
+            }),
+          ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin)),
+        );
+        expect(Exit.isFailure(badHeaderExit)).toBe(true);
+        if (Exit.isFailure(badHeaderExit)) {
+          expect(badHeaderExit.cause.reasons.some((r) => r._tag === "Die")).toBe(false);
+          const failReason = badHeaderExit.cause.reasons.find((r) => r._tag === "Fail");
+          expect(failReason?._tag === "Fail" && failReason.error).toEqual({
+            code: "invalid-input",
+          });
+        }
+
+        expect(stubReached).toBe(false);
+      }),
+  );
 });

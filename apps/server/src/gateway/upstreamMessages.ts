@@ -86,9 +86,11 @@ function appendMessage(
   if (blocks.length === 0) return;
   const previous = messages.at(-1);
   if (previous !== undefined && previous.role === role) {
-    previous.content.push(...blocks);
+    for (const block of blocks) {
+      previous.content.push(block);
+    }
   } else {
-    messages.push({ role, content: [...blocks] });
+    messages.push({ role, content: blocks.slice() });
   }
 }
 
