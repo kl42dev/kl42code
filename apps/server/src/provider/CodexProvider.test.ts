@@ -180,6 +180,32 @@ it.effect("waits for a cold Codex helper's plugin startup before reading workspa
   }).pipe(Effect.provide(NodeFileSystem.layer)),
 );
 
+it.effect("requests Codex skills at the two-second cap while startup is still busy", () =>
+  Effect.gen(function* () {
+    const checking = yield* Deferred.make<void>();
+    const { helpers, spawner } = makeFakeCodexAppServers({
+      processGroup: Deferred.succeed(checking, undefined).pipe(Effect.as("900000002\n")),
+      ready: Effect.succeed(false),
+    });
+    const probe = yield* makeCodexSkillsProbe().pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
+    const read = yield* Effect.forkChild(
+      probe.read({ binaryPath: "codex", homePath: "/fixture-home", cwd: "/repo", environment: {} }),
+    );
+    yield* Deferred.await(checking);
+    yield* TestClock.adjust("1999 millis");
+    assert.deepEqual(helpers[0]?.requests, []);
+
+    yield* TestClock.adjust(1);
+    assert.deepEqual(helpers[0]?.requests, [{ cwds: ["/repo"], forceReload: true }]);
+    assert.deepEqual(
+      (yield* Fiber.join(read)).skills.map((skill) => skill.name),
+      ["early-skill"],
+    );
+  }).pipe(Effect.provide(NodeFileSystem.layer)),
+);
+
 it.effect("reuses one Codex skills helper per launch until it idles out", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
