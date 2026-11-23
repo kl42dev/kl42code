@@ -121,6 +121,14 @@ Each shared host also needs an approved HTTPS origin reachable by its members, w
 upgrades forwarded to T3. Members exchange relay assertions directly on that host.
 [Share a server in WS Connect](../../docs/user/remote-access.md#share-a-server-in-ws-connect)
 
+### Backup and restore
+
+For backup, `psql` and `pg_dump` must match the server's PostgreSQL major version.
+For restore, `psql` and `pg_restore` must match the target server's major version.
+
+Use the [WS backup and restore runbook](../../docs/operations/backup-restore.md#ws-connect-relay)
+to schedule encrypted backups, restore a relay, or reset its administrator password.
+
 ## Hosted Worker deployment
 
 The relay deploys with the Alchemy CLI (`vp run --filter t3code-relay deploy` is `alchemy deploy`
