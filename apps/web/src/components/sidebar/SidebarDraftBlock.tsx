@@ -1,4 +1,3 @@
-import { discardComposerDraft } from "../../lib/discardComposerDraft";
 import type { ContextMenuSource } from "@t3tools/contracts";
 import { contextMenuSourceOf } from "../../contextMenuSource";
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
@@ -220,6 +219,7 @@ export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
   projectDisplayNameByKey: ReadonlyMap<string, string>;
   routeDraftId: string | null;
   onNavigateToDraft: (draftId: DraftId) => void;
+  onDiscardDraft: (draftId: DraftId) => void;
   onDraftContextMenu: (
     draftId: DraftId,
     position: { x: number; y: number },
@@ -257,7 +257,7 @@ export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
             isActive={draftId === props.routeDraftId}
             jumpLabel={props.jumpLabelByDraftId?.get(draftId) ?? null}
             onNavigate={props.onNavigateToDraft}
-            onDiscard={discardComposerDraft}
+            onDiscard={props.onDiscardDraft}
             onContextMenu={props.onDraftContextMenu}
           />
         );

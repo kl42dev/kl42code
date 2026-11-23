@@ -19,6 +19,7 @@ function DraftBlock() {
       projectDisplayNameByKey={new Map()}
       routeDraftId={null}
       onNavigateToDraft={vi.fn()}
+      onDiscardDraft={vi.fn()}
       onDraftContextMenu={vi.fn()}
     />
   );

@@ -536,49 +536,57 @@ describe("Sidebar Code / Chat mode", () => {
     },
   );
 
-  it("advances within Chat when discarding the open draft", async () => {
-    using cleanup = new DisposableStack();
-    seedChatView(cleanup);
-    const draftId = DraftId.make("open-chat-draft");
-    const scratch = makeProject(ENV_A, "scratch-a", "/a/scratch", true);
-    const conversation = makeThreadFixture({
-      id: ThreadId.make("other-chat"),
-      environmentId: ENV_A,
-      projectId: scratch.id,
-    });
-    vi.mocked(useProjects).mockReturnValue([scratch]);
-    vi.mocked(useQuietThreadShells).mockReturnValue([conversation]);
-    using _shells = vi.spyOn(entities, "readQuietThreadShells").mockReturnValue([conversation]);
-    using _classification = vi.spyOn(chatMode, "readWebChatThreadContext").mockReturnValue({
-      projectByKey: new Map([[`${ENV_A}:${scratch.id}`, scratch]]),
-      serverConfigByEnvironmentId: new Map([[ENV_A, makeConfig(true, "/a/scratch")]]),
-      connectedEnvironmentIds: new Set([ENV_A]),
-    });
-    vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "draft", draftId });
-    const store = useComposerDraftStore.getState();
-    store.setProjectDraftThreadId({ environmentId: ENV_A, projectId: scratch.id }, draftId);
-    store.setPrompt(draftId, "Discard this draft");
-    cleanup.defer(() => useComposerDraftStore.getState().clearDraftThread(draftId));
+  it.each(["menu", "button"] as const)(
+    "advances within Chat when discarding the open draft from its %s",
+    async (via) => {
+      using cleanup = new DisposableStack();
+      seedChatView(cleanup);
+      const draftId = DraftId.make("open-chat-draft");
+      const scratch = makeProject(ENV_A, "scratch-a", "/a/scratch", true);
+      const conversation = makeThreadFixture({
+        id: ThreadId.make("other-chat"),
+        environmentId: ENV_A,
+        projectId: scratch.id,
+      });
+      vi.mocked(useProjects).mockReturnValue([scratch]);
+      vi.mocked(useQuietThreadShells).mockReturnValue([conversation]);
+      using _shells = vi.spyOn(entities, "readQuietThreadShells").mockReturnValue([conversation]);
+      using _classification = vi.spyOn(chatMode, "readWebChatThreadContext").mockReturnValue({
+        projectByKey: new Map([[`${ENV_A}:${scratch.id}`, scratch]]),
+        serverConfigByEnvironmentId: new Map([[ENV_A, makeConfig(true, "/a/scratch")]]),
+        connectedEnvironmentIds: new Set([ENV_A]),
+      });
+      vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "draft", draftId });
+      const store = useComposerDraftStore.getState();
+      store.setProjectDraftThreadId({ environmentId: ENV_A, projectId: scratch.id }, draftId);
+      store.setPrompt(draftId, "Discard this draft");
+      cleanup.defer(() => useComposerDraftStore.getState().clearDraftThread(draftId));
 
-    await using screen = await render(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-      </SidebarProvider>,
-    );
-    Object.assign(screen.router!.state.matches.at(-1)!.params, { draftId });
-    using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
-    const api = localApi.readLocalApi()!;
-    using _api = vi.spyOn(localApi, "readLocalApi").mockReturnValue({
-      ...api,
-      contextMenu: { ...api.contextMenu, show: vi.fn().mockResolvedValue("discard") },
-    });
-    await userEvent.click(screen.getByTestId("sidebar-draft-row"), { button: "right" });
+      await using screen = await render(
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>,
+      );
+      Object.assign(screen.router!.state.matches.at(-1)!.params, { draftId });
+      using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
+      const api = localApi.readLocalApi()!;
+      using _api = vi.spyOn(localApi, "readLocalApi").mockReturnValue({
+        ...api,
+        contextMenu: { ...api.contextMenu, show: vi.fn().mockResolvedValue("discard") },
+      });
+      if (via === "menu") {
+        await userEvent.click(screen.getByTestId("sidebar-draft-row"), { button: "right" });
+      } else {
+        await userEvent.hover(screen.getByTestId("sidebar-draft-row"));
+        await userEvent.click(screen.getByRole("button", { name: "Discard draft" }));
+      }
 
-    await expect.element(screen.getByTestId("sidebar-draft-row")).not.toBeInTheDocument();
-    expect(navigate).toHaveBeenCalledExactlyOnceWith({
-      to: "/$environmentId/$threadId",
-      params: { environmentId: ENV_A, threadId: conversation.id },
-      replace: true,
-    });
-  });
+      await expect.element(screen.getByTestId("sidebar-draft-row")).not.toBeInTheDocument();
+      expect(navigate).toHaveBeenCalledExactlyOnceWith({
+        to: "/$environmentId/$threadId",
+        params: { environmentId: ENV_A, threadId: conversation.id },
+        replace: true,
+      });
+    },
+  );
 });

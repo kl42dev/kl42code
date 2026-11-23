@@ -10,7 +10,9 @@ it("keeps new threads behind the view-aware entry point on each client", () => {
   const bypasses: string[] = [];
   for (const client of ["web", "mobile", "desktop"] as const) {
     const root = NodePath.join(apps, client, "src");
-    for (const file of NodeFS.readdirSync(root, { recursive: true }).map(String).sort()) {
+    for (const file of NodeFS.readdirSync(root, { recursive: true })
+      .map((entry) => String(entry).replaceAll("\\", "/"))
+      .sort()) {
       if (!/\.tsx?$/.test(file) || /\.(?:test|gen)\.tsx?$/.test(file)) continue;
       if (
         (client === "web" &&
@@ -24,7 +26,7 @@ it("keeps new threads behind the view-aware entry point on each client", () => {
       const source = NodeFS.readFileSync(NodePath.join(root, file), "utf8");
       const directCreation =
         client === "mobile"
-          ? /\b(?:createNewTaskDraft|requestMobileChatDraft)\b|\bdraft:\s*(?:\{\s*(?:\}|(?:requestId|draftId|environmentId|projectId|incomingShareId|branch|worktreePath|focusComposer)\b)|(?:params|draftParams)\b)/g
+          ? /\b(?:createNewTaskDraft|requestMobileChatDraft)\b|\bdraft:\s*(?:\{\s*(?:\}|(?:requestId|draftId|environmentId|projectId|incomingShareId|branch|worktreePath|focusComposer)\b)|(?:params|draftParams)\b)|"Thread",\s*\{[^}]*\bdraft\b/g
           : /\b(?:useNewThreadHandler|handleNewThread|createNewThreadHandler|startScratchThread|newDraftId|setLogicalProjectDraftThreadId|setProjectDraftThreadId)\b|to:\s*["']\/draft\/\$draftId["']/g;
       for (const match of source.matchAll(directCreation)) {
         if (
@@ -33,6 +35,7 @@ it("keeps new threads behind the view-aware entry point on each client", () => {
           match[0] === "requestMobileChatDraft"
         )
           continue;
+        if (match[0].includes("// Existing draft:")) continue;
         const beforeMatch = source.slice(0, match.index);
         const line = beforeMatch.split("\n").length;
         if (/(?:^|\n)[ \t]*\/\/ Existing draft:[^\n]*\n(?:[^\n]*\n){0,2}[^\n]*$/.test(beforeMatch))

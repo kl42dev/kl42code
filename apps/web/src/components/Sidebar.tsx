@@ -4268,6 +4268,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                           projectDisplayNameByKey={projectDisplayNameByKey}
                           routeDraftId={routeDraftIdForRows}
                           onNavigateToDraft={navigateToDraft}
+                          onDiscardDraft={(draftId) => void discardDraft(draftId)}
                           onDraftContextMenu={handleDraftContextMenu}
                         />,
                       ];

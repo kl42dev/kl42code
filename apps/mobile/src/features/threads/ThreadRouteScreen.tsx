@@ -1,3 +1,6 @@
+import { isScratchProject } from "@t3tools/client-runtime/state/projects";
+import { getMobileSidebarMode } from "../home/useChatMode";
+import { startMobileThread } from "./startMobileThread";
 import * as Dialog from "../../components/ui/Dialog";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useRememberThreadProject } from "./useRememberThreadProject";
@@ -102,7 +105,7 @@ import {
   EMPTY_ENVIRONMENT_THREAD_STATE,
   threadErrorText,
 } from "@t3tools/client-runtime/state/threads";
-import { useProjects } from "../../state/entities";
+import { useProjects, useServerConfigs } from "../../state/entities";
 import {
   projectThreadContentPresentation,
   threadSyncStatusLabel,
@@ -119,6 +122,7 @@ import {
   threadDetailErrorIsCurrent,
   threadRouteIsHydrating,
   threadRouteOpensDraft,
+  unavailableThreadReplacement,
 } from "./thread-route-hydration";
 import { ThreadHeader } from "./ThreadHeader";
 import { resumeThread } from "./resume-thread";
@@ -212,27 +216,39 @@ function ThreadUnavailableScreen(props: {
   );
 }
 
-/** A thread that can't load opens a new task in its environment instead of a dead end. */
+/** A thread that can't load leaves for the Chat list or a new Code task instead of a dead end. */
 function UnavailableThreadDraftRedirect(props: { readonly environmentId: EnvironmentId }) {
   const navigation = useNavigation();
   const projects = useProjects();
-  const openDraft = useEffectEvent(() => {
-    const project = projects.find((candidate) => candidate.environmentId === props.environmentId);
-    navigation.dispatch(
-      StackActions.replace("Thread", {
-        draft: project
-          ? {
-              requestId: uuidv4(),
-              environmentId: String(project.environmentId),
-              projectId: String(project.id),
-            }
-          : { requestId: uuidv4() },
-      }),
-    );
+  const serverConfigs = useServerConfigs();
+  const leave = useEffectEvent(() => {
+    const replacement = unavailableThreadReplacement({
+      mode: getMobileSidebarMode(),
+      environmentId: props.environmentId,
+      projects,
+      isScratch: (project) =>
+        isScratchProject(project, serverConfigs.get(project.environmentId)?.scratchWorkspaceRoot),
+    });
+    if (replacement.kind === "home") {
+      navigation.dispatch(StackActions.replace("Home"));
+      return;
+    }
+    const { project } = replacement;
+    startMobileThread({
+      mode: "code",
+      openThreadRoute: (params) => navigation.dispatch(StackActions.replace("Thread", params)),
+      code: project
+        ? {
+            requestId: uuidv4(),
+            environmentId: String(project.environmentId),
+            projectId: String(project.id),
+          }
+        : { requestId: uuidv4() },
+    });
   });
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- replaces this route with a new draft thread route for the environment's project on mount
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- replaces this route once on mount, since the thread it showed is gone
   useEffect(() => {
-    openDraft();
+    leave();
   }, []);
   return <OpeningThreadLoadingScreen />;
 }
