@@ -7,14 +7,16 @@ import * as NodeReadline from "node:readline";
 import * as NodeURL from "node:url";
 import { expect, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@t3tools/contracts";
+import { PiDurableChallenge, PiDurableReady } from "@t3tools/contracts/piDurableHost";
 import * as Effect from "effect/Effect";
 import { vi } from "vite-plus/test";
 
 import { makeIdleExit, IDLE_EXIT_MS } from "../host/idle.ts";
+import { serveHost } from "../host/main.ts";
 import * as HostPaths from "../paths.ts";
-import { hostSupported, readHostRecord, resolveHostPaths } from "../paths.ts";
-import { V1_OFFER } from "../protocol/management.ts";
-import { makeJsonlPeer } from "../protocol/peer.ts";
+import { hostSupported, readHostRecord, readPrivateFile, resolveHostPaths } from "../paths.ts";
+import { makeProof, V1_OFFER } from "../protocol/management.ts";
+import { decodeFrame, makeJsonlPeer } from "../protocol/peer.ts";
 import * as HostClient from "./hostClient.ts";
 import {
   makeHostSupervisor,
@@ -351,6 +353,85 @@ live("keeps management usable for newer and older data peers and refuses a bad p
     expect(found?.agreement.data.state).toBe("incompatible");
     await test.supervisor.stop(found!.status.epoch);
     expect(await test.handles[1]?.exit).toMatchObject({ code: 0 });
+  }),
+);
+
+live("refuses a replayed handshake and a reflected challenge on its private socket", () =>
+  Effect.promise(async () => {
+    await using test = fixture();
+    const host = await serveHost({ paths: test.paths, instanceId, runtime });
+    try {
+      const paths = resolveHostPaths(test.paths, instanceId);
+      const key = readPrivateFile(paths.key, 32);
+      if (key === undefined) throw new Error("Fixture key is missing");
+      const openPeer = () => makeJsonlPeer(NodeNet.createConnection(paths.socket));
+      const hello = {
+        kind: "hello",
+        instanceId,
+        epoch: host.record.epoch,
+        nonce: "a".repeat(64),
+        offer: V1_OFFER,
+      };
+
+      const original = openPeer();
+      original.send(hello);
+      const challenge = decodeFrame(PiDurableChallenge, await original.read());
+      const authenticate = {
+        kind: "authenticate",
+        proof: makeProof(key, "client", {
+          instanceId,
+          epoch: hello.epoch,
+          clientNonce: hello.nonce,
+          hostNonce: challenge.nonce,
+          clientOffer: hello.offer,
+          hostOffer: challenge.offer,
+        }),
+      };
+      original.send(authenticate);
+      expect(decodeFrame(PiDurableReady, await original.read()).agreement.management).toBe(1);
+      original.close();
+      await original.closed;
+
+      for (const useReplay of [true, false]) {
+        const peer = openPeer();
+        peer.send(hello);
+        const fresh = decodeFrame(PiDurableChallenge, await peer.read());
+        expect(fresh.nonce === challenge.nonce).toBe(false);
+        peer.send(useReplay ? authenticate : { kind: "authenticate", proof: fresh.proof });
+        await expect(peer.read()).rejects.toMatchObject({ code: "closed" });
+      }
+    } finally {
+      host.stop();
+      await host.finished;
+    }
+  }),
+);
+
+live("closes malformed and silent unauthenticated peers", () =>
+  Effect.promise(async () => {
+    await using test = fixture();
+    const host = await serveHost({ paths: test.paths, instanceId, runtime });
+    try {
+      const { socket: address } = resolveHostPaths(test.paths, instanceId);
+      const socket = NodeNet.createConnection(address);
+      const malformed = makeJsonlPeer(socket);
+      socket.write("{malformed\n");
+      await expect(malformed.read()).rejects.toMatchObject({ code: "closed" });
+
+      const deadline = new AbortController();
+      const listening = Promise.withResolvers<void>();
+      using _timeout = vi.spyOn(AbortSignal, "timeout").mockImplementationOnce(() => {
+        listening.resolve();
+        return deadline.signal;
+      });
+      const silent = makeJsonlPeer(NodeNet.createConnection(address));
+      await listening.promise;
+      deadline.abort();
+      await expect(silent.read()).rejects.toMatchObject({ code: "closed" });
+    } finally {
+      host.stop();
+      await host.finished;
+    }
   }),
 );
 

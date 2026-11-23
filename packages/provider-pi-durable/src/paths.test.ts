@@ -3,10 +3,24 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { expect, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@t3tools/contracts";
+import { vi } from "vite-plus/test";
 
 import { hostSupported, resolveHostPaths } from "./paths.ts";
 
+vi.mock("node:fs", { spy: true });
+
 const instanceId = ProviderInstanceId.make("pi-path-test");
+
+it.skipIf(!hostSupported)("refuses a filesystem outside the local lease policy", () => {
+  using temp = NodeFS.mkdtempDisposableSync(NodePath.join(NodeFS.realpathSync("/tmp"), "pd-"));
+  const stateDir = NodePath.join(temp.path, "userdata");
+  NodeFS.mkdirSync(stateDir, { mode: 0o700 });
+  const statfs = NodeFS.statfsSync(stateDir, { bigint: true });
+  using _remote = vi.spyOn(NodeFS, "statfsSync").mockReturnValueOnce({ ...statfs, type: -1n });
+  expect(() => resolveHostPaths({ baseDir: temp.path, stateDir }, instanceId)).toThrow(
+    expect.objectContaining({ code: "unsupported-filesystem" }),
+  );
+});
 
 it.skipIf(!hostSupported)("reports a missing home as a typed path error", () => {
   using temp = NodeFS.mkdtempDisposableSync(NodePath.join(NodeFS.realpathSync("/tmp"), "pd-"));
