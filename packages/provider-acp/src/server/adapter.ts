@@ -9302,13 +9302,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const previousPolicy = latestRuntimePolicy;
               const previousIdentityVersion = itemIdentityVersion;
               // Load/resume can invoke client methods under the incoming policy.
-              applyTurnPolicy();
-              try {
-                activated = yield* activateSession(requestedSessionId, turnInput.threadId);
-              } finally {
-                latestRuntimePolicy = previousPolicy;
-                itemIdentityVersion = previousIdentityVersion;
-              }
+              activated = yield* Effect.sync(applyTurnPolicy).pipe(
+                Effect.andThen(activateSession(requestedSessionId, turnInput.threadId)),
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    latestRuntimePolicy = previousPolicy;
+                    itemIdentityVersion = previousIdentityVersion;
+                  }),
+                ),
+              );
               yield* Ref.set(activeSessionId, activated.sessionId);
               yield* Ref.set(loadingSessionId, null);
               yield* setActiveSessionSetup(activated, hasImages);
