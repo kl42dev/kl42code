@@ -1,4 +1,12 @@
-import { TeamHostEnrollment, TeamHostEnrollmentId } from "@t3tools/contracts/teamHostAccess";
+import {
+  TeamHostApprovedLink,
+  TeamHostApprovalId,
+  TeamHostEnrollment,
+  TeamHostEnrollmentId,
+  TeamHostProfile,
+  TeamHostTeamId,
+  teamHostAllowsProfile,
+} from "@t3tools/contracts/teamHostAccess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -26,6 +34,35 @@ export class TeamHostEnrollments extends Context.Service<
       id: TeamHostEnrollmentId,
       now: DateTime.Utc,
     ) => Effect.Effect<boolean, PersistenceError>;
+    readonly listLinks: (
+      enrollmentId: TeamHostEnrollmentId,
+    ) => Effect.Effect<ReadonlyArray<TeamHostApprovedLink>, PersistenceError>;
+    readonly activeLink: (
+      enrollmentId: TeamHostEnrollmentId,
+      teamId: TeamHostTeamId,
+    ) => Effect.Effect<Option.Option<TeamHostApprovedLink>, PersistenceError>;
+    readonly isLinkActive: (input: {
+      readonly enrollmentId: TeamHostEnrollmentId;
+      readonly teamId: TeamHostTeamId;
+      readonly approvalId: TeamHostApprovalId;
+      readonly profile: TeamHostProfile;
+    }) => Effect.Effect<boolean, PersistenceError>;
+    readonly approveLink: (input: {
+      readonly link: TeamHostApprovedLink;
+      readonly challengeJti: string;
+      readonly challengeDigest: string;
+      readonly expiresAtSeconds: number;
+      readonly now: DateTime.Utc;
+    }) => Effect.Effect<
+      | { readonly status: "accepted"; readonly superseded: boolean }
+      | { readonly status: "expired" | "conflict" },
+      PersistenceError
+    >;
+    readonly detachLink: (input: {
+      readonly enrollmentId: TeamHostEnrollmentId;
+      readonly teamId: TeamHostTeamId;
+      readonly now: DateTime.Utc;
+    }) => Effect.Effect<"detached" | "absent" | "conflict", PersistenceError>;
     readonly consume: (input: {
       readonly kind: "assertion" | "dpop";
       readonly namespace: string;
@@ -39,9 +76,39 @@ export class TeamHostEnrollments extends Context.Service<
 const enrollmentJson = Schema.fromJsonString(TeamHostEnrollment);
 const encodeEnrollment = Schema.encodeEffect(enrollmentJson);
 const decodeEnrollment = Schema.decodeUnknownEffect(enrollmentJson);
+const permissionsJsonSchema = Schema.fromJsonString(TeamHostApprovedLink.fields.permissions);
+const encodePermissions = Schema.encodeEffect(permissionsJsonSchema);
+const decodePermissions = Schema.decodeUnknownEffect(permissionsJsonSchema);
+const decodeApprovedLink = Schema.decodeUnknownEffect(TeamHostApprovedLink);
+const isTeamHostProfile = Schema.is(TeamHostProfile);
 
 const sqlError = (operation: string) => (cause: unknown) =>
   new PersistenceSqlError({ operation, cause });
+
+interface LinkDbRow {
+  readonly enrollmentId: string;
+  readonly teamId: string;
+  readonly teamName: string;
+  readonly approvalId: string;
+  readonly profile: string;
+  readonly permissionsJson: string;
+  readonly approvedAt: string;
+}
+
+const decodeLinkRow = Effect.fnUntraced(function* (operation: string, row: LinkDbRow) {
+  const permissions = yield* decodePermissions(row.permissionsJson).pipe(
+    Effect.mapError((cause) => PersistenceDecodeError.fromSchemaError(operation, cause)),
+  );
+  return yield* decodeApprovedLink({
+    enrollmentId: row.enrollmentId,
+    teamId: row.teamId,
+    teamName: row.teamName,
+    approvalId: row.approvalId,
+    profile: row.profile,
+    permissions,
+    approvedAt: row.approvedAt,
+  }).pipe(Effect.mapError((cause) => PersistenceDecodeError.fromSchemaError(operation, cause)));
+});
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -57,6 +124,23 @@ const make = Effect.gen(function* () {
       Effect.mapError((cause) =>
         PersistenceDecodeError.fromSchemaError("TeamHostEnrollments.current", cause),
       ),
+    );
+  });
+
+  // Already covered by the enclosing write operation span.
+  const activeEnrollmentForWrite = Effect.fnUntraced(function* (
+    operation: string,
+    enrollmentId: TeamHostEnrollmentId,
+  ) {
+    const [row] = yield* sql<{ readonly enrollmentJson: string }>`
+        SELECT enrollment_json AS "enrollmentJson"
+        FROM auth_team_host_enrollments
+        WHERE enrollment_id = ${enrollmentId} AND removed_at IS NULL
+      `.pipe(Effect.mapError(sqlError(operation)));
+    if (row === undefined) return Option.none<TeamHostEnrollment>();
+    return yield* decodeEnrollment(row.enrollmentJson).pipe(
+      Effect.asSome,
+      Effect.mapError((cause) => PersistenceDecodeError.fromSchemaError(operation, cause)),
     );
   });
 
@@ -100,12 +184,170 @@ const make = Effect.gen(function* () {
     id: TeamHostEnrollmentId,
     now: DateTime.Utc,
   ) {
+    const removedAt = DateTime.formatIso(now);
     const rows = yield* sql`
       UPDATE auth_team_host_enrollments
-      SET removed_at = coalesce(removed_at, ${DateTime.formatIso(now)}), enrollment_json = 'null', challenge_digest = ''
+      SET removed_at = coalesce(removed_at, ${removedAt}), enrollment_json = 'null', challenge_digest = ''
       WHERE enrollment_id = ${id} RETURNING enrollment_id
     `.pipe(Effect.mapError(sqlError("TeamHostEnrollments.remove")));
+    if (rows.length === 1) {
+      yield* sql`
+        UPDATE auth_team_host_links
+        SET removed_at = coalesce(removed_at, ${removedAt})
+        WHERE enrollment_id = ${id} AND removed_at IS NULL
+      `.pipe(Effect.mapError(sqlError("TeamHostEnrollments.removeLinks")));
+    }
     return rows.length === 1;
+  });
+
+  const listLinks: TeamHostEnrollments["Service"]["listLinks"] = Effect.fn(
+    "TeamHostEnrollments.listLinks",
+  )(function* (enrollmentId) {
+    const rows = yield* sql<LinkDbRow>`
+      SELECT
+        enrollment_id AS "enrollmentId",
+        team_id AS "teamId",
+        team_name AS "teamName",
+        approval_id AS "approvalId",
+        profile AS "profile",
+        permissions_json AS "permissionsJson",
+        approved_at AS "approvedAt"
+      FROM auth_team_host_links
+      WHERE enrollment_id = ${enrollmentId} AND removed_at IS NULL
+      ORDER BY approved_at ASC, team_id ASC
+    `.pipe(NodeSqliteClient.readOnly, Effect.mapError(sqlError("TeamHostEnrollments.listLinks")));
+    return yield* Effect.forEach(rows, (row) =>
+      decodeLinkRow("TeamHostEnrollments.listLinks", row),
+    );
+  });
+
+  const activeLink: TeamHostEnrollments["Service"]["activeLink"] = Effect.fn(
+    "TeamHostEnrollments.activeLink",
+  )(function* (enrollmentId, teamId) {
+    const [row] = yield* sql<LinkDbRow>`
+      SELECT
+        enrollment_id AS "enrollmentId",
+        team_id AS "teamId",
+        team_name AS "teamName",
+        approval_id AS "approvalId",
+        profile AS "profile",
+        permissions_json AS "permissionsJson",
+        approved_at AS "approvedAt"
+      FROM auth_team_host_links
+      WHERE enrollment_id = ${enrollmentId} AND team_id = ${teamId} AND removed_at IS NULL
+    `.pipe(NodeSqliteClient.readOnly, Effect.mapError(sqlError("TeamHostEnrollments.activeLink")));
+    if (row === undefined) return Option.none();
+    return Option.some(yield* decodeLinkRow("TeamHostEnrollments.activeLink", row));
+  });
+
+  const isLinkActive: TeamHostEnrollments["Service"]["isLinkActive"] = Effect.fn(
+    "TeamHostEnrollments.isLinkActive",
+  )(function* ({ enrollmentId, teamId, approvalId, profile }) {
+    const [row] = yield* sql<{ readonly profile: string }>`
+      SELECT profile
+      FROM auth_team_host_links
+      WHERE enrollment_id = ${enrollmentId}
+        AND team_id = ${teamId}
+        AND approval_id = ${approvalId}
+        AND removed_at IS NULL
+    `.pipe(Effect.mapError(sqlError("TeamHostEnrollments.isLinkActive")));
+    return (
+      row !== undefined &&
+      isTeamHostProfile(row.profile) &&
+      teamHostAllowsProfile(row.profile, profile)
+    );
+  });
+
+  const approveLink: TeamHostEnrollments["Service"]["approveLink"] = Effect.fn(
+    "TeamHostEnrollments.approveLink",
+  )(function* ({ link, challengeJti, challengeDigest, expiresAtSeconds, now }) {
+    if (now.epochMilliseconds >= expiresAtSeconds * 1_000) {
+      return { status: "expired" as const };
+    }
+    const enrollment = yield* activeEnrollmentForWrite(
+      "TeamHostEnrollments.approveLink",
+      link.enrollmentId,
+    );
+    if (
+      Option.isNone(enrollment) ||
+      enrollment.value.teamId === link.teamId ||
+      !teamHostAllowsProfile(enrollment.value.profile, link.profile)
+    ) {
+      return { status: "conflict" as const };
+    }
+    const existingReuse = yield* sql`
+      SELECT 1 FROM auth_team_host_links
+      WHERE approval_id = ${link.approvalId}
+        OR (enrollment_id = ${link.enrollmentId} AND challenge_jti = ${challengeJti})
+        OR (enrollment_id = ${link.enrollmentId} AND challenge_digest = ${challengeDigest})
+      LIMIT 1
+    `.pipe(Effect.mapError(sqlError("TeamHostEnrollments.approveLink.reuse")));
+    if (existingReuse.length > 0) {
+      return { status: "conflict" as const };
+    }
+    const approvedAt = DateTime.formatIso(link.approvedAt);
+    const permissionsJson = yield* encodePermissions(link.permissions).pipe(
+      Effect.mapError((cause) =>
+        PersistenceDecodeError.fromSchemaError("TeamHostEnrollments.approveLink", cause),
+      ),
+    );
+    const supersededRows = yield* sql`
+      UPDATE auth_team_host_links
+      SET removed_at = ${DateTime.formatIso(now)}
+      WHERE enrollment_id = ${link.enrollmentId} AND team_id = ${link.teamId} AND removed_at IS NULL
+      RETURNING approval_id
+    `.pipe(Effect.mapError(sqlError("TeamHostEnrollments.approveLink.supersede")));
+    const inserted = yield* sql`
+      INSERT INTO auth_team_host_links (
+        enrollment_id,
+        approval_id,
+        team_id,
+        team_name,
+        profile,
+        permissions_json,
+        challenge_jti,
+        challenge_digest,
+        approved_at,
+        removed_at
+      )
+      VALUES (
+        ${link.enrollmentId},
+        ${link.approvalId},
+        ${link.teamId},
+        ${link.teamName},
+        ${link.profile},
+        ${permissionsJson},
+        ${challengeJti},
+        ${challengeDigest},
+        ${approvedAt},
+        NULL
+      )
+      ON CONFLICT DO NOTHING
+      RETURNING approval_id
+    `.pipe(Effect.mapError(sqlError("TeamHostEnrollments.approveLink.insert")));
+    if (inserted.length !== 1) {
+      return { status: "conflict" as const };
+    }
+    return { status: "accepted" as const, superseded: supersededRows.length > 0 };
+  });
+
+  const detachLink: TeamHostEnrollments["Service"]["detachLink"] = Effect.fn(
+    "TeamHostEnrollments.detachLink",
+  )(function* ({ enrollmentId, teamId, now }) {
+    const enrollment = yield* activeEnrollmentForWrite(
+      "TeamHostEnrollments.detachLink",
+      enrollmentId,
+    );
+    if (Option.isNone(enrollment) || enrollment.value.teamId === teamId) {
+      return "conflict" as const;
+    }
+    const rows = yield* sql`
+      UPDATE auth_team_host_links
+      SET removed_at = ${DateTime.formatIso(now)}
+      WHERE enrollment_id = ${enrollmentId} AND team_id = ${teamId} AND removed_at IS NULL
+      RETURNING approval_id
+    `.pipe(Effect.mapError(sqlError("TeamHostEnrollments.detachLink")));
+    return rows.length > 0 ? ("detached" as const) : ("absent" as const);
   });
 
   const consume: TeamHostEnrollments["Service"]["consume"] = Effect.fn(
@@ -127,7 +369,19 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return TeamHostEnrollments.of({ current, enroll, isActive, remove, consume, pruneReplay });
+  return TeamHostEnrollments.of({
+    current,
+    enroll,
+    isActive,
+    remove,
+    listLinks,
+    activeLink,
+    isLinkActive,
+    approveLink,
+    detachLink,
+    consume,
+    pruneReplay,
+  });
 });
 
 export const layer = Layer.effect(TeamHostEnrollments, make);

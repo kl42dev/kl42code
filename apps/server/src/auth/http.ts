@@ -142,7 +142,9 @@ export function failEnvironmentScopeRequired(requiredScope: AuthEnvironmentScope
   );
 }
 
-function failEnvironmentOperationForbidden(reason: EnvironmentOperationForbiddenError["reason"]) {
+export function failEnvironmentOperationForbidden(
+  reason: EnvironmentOperationForbiddenError["reason"],
+) {
   return currentEnvironmentTraceId.pipe(
     Effect.flatMap((traceId) =>
       Effect.fail(

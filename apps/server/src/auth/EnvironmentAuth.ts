@@ -882,6 +882,23 @@ export const make = Effect.gen(function* () {
       ) {
         return yield* rejected;
       }
+      if (session.teamHost.approvalId !== undefined) {
+        if (
+          session.teamHost.teamId === undefined ||
+          !(yield* teamHostEnrollments
+            .isLinkActive({
+              enrollmentId: session.teamHost.enrollmentId,
+              teamId: session.teamHost.teamId,
+              approvalId: session.teamHost.approvalId,
+              profile: session.teamHost.profile,
+            })
+            .pipe(
+              Effect.mapError((cause) => new ServerAuthSessionCredentialValidationError({ cause })),
+            ))
+        ) {
+          return yield* rejected;
+        }
+      }
       const observedNanos = yield* Clock.monotonicTimeNanos;
       const now = yield* DateTime.now;
       const remainingMs = session.expiresAt.epochMilliseconds - now.epochMilliseconds;
@@ -993,6 +1010,13 @@ export const make = Effect.gen(function* () {
                   teamHost: {
                     enrollmentId: session.teamHost.enrollmentId,
                     profile: session.teamHost.profile,
+                    ...(session.teamHost.teamId !== undefined &&
+                    session.teamHost.approvalId !== undefined
+                      ? {
+                          teamId: session.teamHost.teamId,
+                          approvalId: session.teamHost.approvalId,
+                        }
+                      : {}),
                   },
                 }
               : {}),
