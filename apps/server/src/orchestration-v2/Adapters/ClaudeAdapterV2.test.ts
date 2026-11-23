@@ -23774,9 +23774,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               event.providerTurn.status === "completed",
           ),
         );
-        const contTerminals = h.events
-          .filter((e) => e.type === "turn.terminal" && e.providerTurnId === activeTurnId)
-          .map((e) => e.status);
+        const contTerminals = h.events.flatMap((event) =>
+          event.type === "turn.terminal" && event.providerTurnId === activeTurnId
+            ? [event.status]
+            : [],
+        );
         assert.deepEqual(contTerminals, ["interrupted"]);
       }).pipe(
         Effect.provideService(WorkflowAgentTranscriptReadObserver, () =>
