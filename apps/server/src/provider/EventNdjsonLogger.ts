@@ -943,10 +943,16 @@ function sanitizePlainValue(
     }
     if (context === "cursor-user-message" && key === "images") childContext = "cursor-user-images";
     const binaryMime = OPAQUE_BASE64_KEYS.has(key) ? base64ImageMime(entry) : undefined;
-    const cleaned =
+    const binaryOmission =
       binaryMime !== undefined && typeof entry === "string"
         ? makeOmittedMedia(binaryMime, approxBase64Bytes(entry, 0, entry.length))
-        : sanitizePlainValue(entry, depth + 1, jsonDepth, childContext);
+        : undefined;
+    const cleaned =
+      binaryOmission === undefined
+        ? sanitizePlainValue(entry, depth + 1, jsonDepth, childContext)
+        : depth + 1 === MAX_RECORD_DEPTH
+          ? formatOmittedMediaPlaceholder(binaryOmission)
+          : binaryOmission;
     changed ||= cleaned !== entry;
     entries.push([safeKey, cleaned]);
   }
