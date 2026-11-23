@@ -22782,10 +22782,19 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         );
 
         yield* harness.offerAndWait(wakeNotification);
+        yield* harness.until(() =>
+          providerThreadRosterEvents(harness.events).some(
+            ({ providerThread }) => providerThread.status === "idle",
+          ),
+        );
         yield* harness.offerAndWait(wakeAssistant);
         if (wakeFinished) yield* harness.offerAndWait(wakeResult);
         const wake = yield* Queue.take(harness.continuationReceipts);
         assert.equal(wake.detail, WAKE_SUMMARY);
+        assert.deepInclude(wake.notification, {
+          source: { kind: "command" },
+          outcome: "completed",
+        });
         assert.isTrue(yield* harness.hasPendingBackgroundWork);
 
         const afterWake = harness.events.length;
@@ -22826,6 +22835,32 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         assert.deepEqual(publishedRoster(harness), []);
         assert.deepEqual(harness.continuationRequests, [wake]);
 
+        // The resumed process reports a task under the same id. Its own notification must close it.
+        yield* harness.offerAndWait(
+          claudeSdkFrame({ ...wakeTaskStarted, uuid: "replacement-task" }),
+        );
+        assert.isTrue(yield* harness.hasPendingBackgroundWork);
+        const finishReplacementTask = Effect.gen(function* () {
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              ...wakeNotification,
+              summary: "The resumed process finished its task.",
+              uuid: "replacement-notification",
+            }),
+          );
+          yield* harness.offerAndWait(
+            makeResultFrame({
+              uuid: "replacement-wake",
+              result: "Resumed output.",
+              origin: { kind: "task-notification" },
+            }),
+          );
+        });
+        if (!wakeFinished) {
+          yield* finishReplacementTask;
+          assert.lengthOf(harness.continuationRequests, 1);
+        }
+
         yield* harness.runtime.startTurn(
           makeClaudeTestTurnInput({
             threadId: harness.threadId,
@@ -22847,15 +22882,27 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
           wakeFinished,
         );
-        assert.equal(
-          harness.events.some(
-            (event) =>
-              event.type === "message.updated" && event.message.text === WAKE_ASSISTANT_TEXT,
-          ),
-          wakeFinished,
-        );
         assert.isFalse(harness.events.some((event) => event.type === "subagent.updated"));
-        assert.deepEqual(publishedRoster(harness), []);
+        assert.isFalse(
+          harness.events.some(
+            (event) => event.type === "message.updated" && event.message.text === "Resumed output.",
+          ),
+        );
+        if (wakeFinished) {
+          assert.deepEqual(
+            publishedRoster(harness).map((task) => task.taskId),
+            [WAKE_TASK_ID],
+          );
+          assert.isTrue(yield* harness.hasPendingBackgroundWork);
+          yield* finishReplacementTask;
+        }
+        const resumedWake = yield* Queue.take(harness.continuationReceipts);
+        assert.equal(resumedWake.detail, "The resumed process finished its task.");
+        assert.deepInclude(resumedWake.notification, {
+          source: { kind: "command" },
+          outcome: "completed",
+        });
+        yield* resumedWake.clearIfCurrent!();
         assert.isFalse(yield* harness.hasPendingBackgroundWork);
         assert.lengthOf(harness.offeredMessages, 2);
       }).pipe(
