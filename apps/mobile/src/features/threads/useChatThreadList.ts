@@ -34,6 +34,8 @@ import {
   THREAD_LIST_V2_SETTLED_INITIAL_COUNT,
   THREAD_LIST_V2_SETTLED_PAGE_COUNT,
   type ThreadListV2ListItem,
+  type ThreadListV2PendingListItem,
+  type ThreadListV2ThreadListItem,
 } from "./threadListV2";
 import { useThreadListV2 } from "./useThreadListV2";
 
@@ -213,6 +215,8 @@ export function useMobileChatThreadList(input: {
  */
 export function useMobileModeThreadList(input: {
   readonly sidebarMode: SidebarMode;
+  readonly savedConnections: Readonly<Record<string, { readonly environmentLabel: string }>>;
+  readonly showChatEnvironmentBadge: boolean;
   readonly threads: ReadonlyArray<EnvironmentThreadShell>;
   readonly projects: ReadonlyArray<EnvironmentProject>;
   readonly pendingTasks: ReadonlyArray<PendingNewTask>;
@@ -392,7 +396,18 @@ export function useMobileModeThreadList(input: {
         }
       : null;
 
+  const showEnvironmentBadge = isChatMode
+    ? input.showChatEnvironmentBadge
+    : Object.keys(input.savedConnections).length > 1;
+  const environmentLabelFor = (row: ThreadListV2ThreadListItem | ThreadListV2PendingListItem) => {
+    if (!showEnvironmentBadge) return null;
+    const environmentId =
+      row.type === "v2-thread" ? row.item.thread.environmentId : row.pendingTask.environmentId;
+    return input.savedConnections[environmentId]?.environmentLabel ?? null;
+  };
+
   return {
+    environmentLabelFor,
     activeThreads,
     threadSearch,
     searchMatches,

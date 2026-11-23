@@ -312,6 +312,10 @@ function modeListHarness() {
     connectedEnvironmentIds: envSet,
   };
 
+  const savedConnections = {
+    [envId]: { environmentLabel: "Chat environment" },
+    "code-only": { environmentLabel: "Code environment" },
+  };
   const seen: Array<ReturnType<typeof useMobileModeThreadList>> = [];
   type ProbeProps = {
     readonly mode: "code" | "chat";
@@ -331,6 +335,8 @@ function modeListHarness() {
   function Inner(props: ProbeProps) {
     const result = useMobileModeThreadList({
       sidebarMode: props.mode,
+      savedConnections,
+      showChatEnvironmentBadge: false,
       threads: props.threads ?? (props.hasLiveChat ? threads : [codeThread]),
       projects,
       pendingTasks: props.pendingTasks ?? [],
@@ -379,6 +385,12 @@ function modeListHarness() {
     render,
     rows,
     ids,
+    rowEnvironmentLabels: () =>
+      rows().flatMap((item) =>
+        item.type === "v2-thread" || item.type === "v2-pending"
+          ? [seen.at(-1)!.environmentLabelFor(item)]
+          : [],
+      ),
     envId,
     scratchId,
     chatThread,
@@ -440,13 +452,16 @@ it("keeps Chat drafts and queued tasks in one list until their live row is prese
   expect(pendingKinds()).toEqual([]);
   await list.render({ mode: "chat", pendingTasks: draftTasks });
   expect(pendingKinds()).toEqual(["draft"]);
+  expect(list.rowEnvironmentLabels()).toEqual([null]);
   await list.render({ mode: "chat", pendingTasks: queuedTasks });
   expect(pendingKinds()).toEqual(["pending"]);
+  expect(list.rowEnvironmentLabels()).toEqual([null]);
   await list.render({ mode: "chat", pendingTasks: queuedTasks, connected: false });
   expect(pendingKinds()).toEqual(["pending"]);
   await list.render({ mode: "chat", pendingTasks: queuedTasks, hasLiveChat: true });
   expect(pendingKinds()).toEqual([]);
   expect(list.ids()).toEqual([chatThread.id]);
+  expect(list.rowEnvironmentLabels()).toEqual([null]);
 });
 
 it("keeps an observed Working shelf return time across a switch to Chat", async () => {

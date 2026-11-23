@@ -436,8 +436,11 @@ function HomeThreadList(props: HomeScreenProps) {
     activeThreads,
     threadSearch,
     searchMatches: threadSearchMatchByKey,
+    environmentLabelFor,
   } = useMobileModeThreadList({
     sidebarMode: props.sidebarMode,
+    savedConnections: props.savedConnectionsById,
+    showChatEnvironmentBadge: props.chatEnvironments.showEnvironmentBadge,
     threads: props.threads,
     projects: props.projects,
     pendingTasks: props.pendingTasks,
@@ -525,12 +528,7 @@ function HomeThreadList(props: HomeScreenProps) {
                 selectedThreadKey)
           }
           project={projectByKey.get(pendingScopeKey) ?? null}
-          environmentLabel={
-            Object.keys(props.savedConnectionsById).length > 1
-              ? (props.savedConnectionsById[item.pendingTask.environmentId]?.environmentLabel ??
-                null)
-              : null
-          }
+          environmentLabel={environmentLabelFor(item)}
           environmentMachine={machineByEnvironmentId.get(item.pendingTask.environmentId)}
           showPendingDivider={item.showPendingDivider}
           showTrailingDivider={item.showTrailingDivider}
@@ -607,15 +605,7 @@ function HomeThreadList(props: HomeScreenProps) {
         project={projectByKey.get(scopedProjectKey(thread.environmentId, thread.projectId)) ?? null}
         providerInstance={resolveProviderInstance(thread)}
         providers={providersByEnvironmentId.get(thread.environmentId)}
-        environmentLabel={
-          (
-            isChatMode
-              ? props.chatEnvironments.showEnvironmentBadge
-              : Object.keys(props.savedConnectionsById).length > 1
-          )
-            ? (props.savedConnectionsById[thread.environmentId]?.environmentLabel ?? null)
-            : null
-        }
+        environmentLabel={environmentLabelFor(item)}
         environmentMachine={machineByEnvironmentId.get(thread.environmentId)}
         searchMatch={
           // Only rows listed for their messages show one and open at it.

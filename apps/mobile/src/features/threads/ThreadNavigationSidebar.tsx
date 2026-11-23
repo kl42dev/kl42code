@@ -283,8 +283,11 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
     footer: listFooter,
     threadSearch,
     searchMatches: threadSearchMatchByKey,
+    environmentLabelFor,
   } = useMobileModeThreadList({
     sidebarMode,
+    savedConnections: savedConnectionsById,
+    showChatEnvironmentBadge: chatEnvironments.showEnvironmentBadge,
     threads: launchingThreads,
     projects,
     pendingTasks,
@@ -418,11 +421,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
                 ) === selectedThreadKey)
             }
             project={projectByKey.get(pendingScopeKey) ?? null}
-            environmentLabel={
-              Object.keys(savedConnectionsById).length > 1
-                ? (savedConnectionsById[item.pendingTask.environmentId]?.environmentLabel ?? null)
-                : null
-            }
+            environmentLabel={environmentLabelFor(item)}
             environmentMachine={machineByEnvironmentId.get(item.pendingTask.environmentId)}
             pane="sidebar"
             showPendingDivider={item.showPendingDivider}
@@ -453,15 +452,7 @@ function ThreadNavigationSidebarPane(props: ThreadNavigationSidebarProps) {
             project={projectByKey.get(scopeKey) ?? null}
             providerInstance={resolveProviderInstance(thread)}
             providers={providersByEnvironmentId.get(thread.environmentId)}
-            environmentLabel={
-              (
-                isChatMode
-                  ? chatEnvironments.showEnvironmentBadge
-                  : Object.keys(savedConnectionsById).length > 1
-              )
-                ? (savedConnectionsById[thread.environmentId]?.environmentLabel ?? null)
-                : null
-            }
+            environmentLabel={environmentLabelFor(item)}
             environmentMachine={machineByEnvironmentId.get(thread.environmentId)}
             searchMatch={
               // Only rows listed for their messages show one and open at it.
