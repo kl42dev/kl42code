@@ -94,13 +94,10 @@ const selfHostedCapabilities = {
   publisherAttribution: true,
 } satisfies ConnectRegistryCapabilities;
 
-export const RegistryLocalRequest = Context.Reference<
-  | {
-      readonly credential: Redacted.Redacted<string>;
-      readonly admittedTeamRole: WsConnectTeamRole | undefined;
-    }
-  | undefined
->("t3code-relay/registry/RegistryLocalRequest", { defaultValue: () => undefined });
+export const RegistryLocalCredential = Context.Reference<Redacted.Redacted<string> | undefined>(
+  "t3code-relay/registry/RegistryLocalCredential",
+  { defaultValue: () => undefined },
+);
 
 interface SelfHostedRegistryScope {
   readonly membership: (
@@ -193,18 +190,14 @@ export const makeRegistryBodyAuthorization = Effect.gen(function* () {
     const space = yield* requestedSpace(scopePolicy !== undefined);
     if (space === "private") return;
     if (!scopePolicy) return yield* forbiddenSpace();
-    const { role } = yield* scopePolicy.withAccountSession(
-      credential,
-      { lock: "share" },
-      ({ actor }) =>
-        requireTeamMembership(
-          scopePolicy,
-          actor.userId,
-          space,
-          accessByEndpoint[endpoint] ?? "admin",
-        ),
+    yield* scopePolicy.withAccountSession(credential, { lock: "share" }, ({ actor }) =>
+      requireTeamMembership(
+        scopePolicy,
+        actor.userId,
+        space,
+        accessByEndpoint[endpoint] ?? "admin",
+      ),
     );
-    return role;
   });
 });
 
@@ -231,28 +224,25 @@ export const layerRegistryApi = HttpApiBuilder.group(
       }
       const { userId } = yield* RelayClientPrincipal;
       const space = yield* requestedSpace(scopePolicy !== undefined);
-      const localRequest = yield* RegistryLocalRequest;
-      if ((!scopePolicy && space !== "private") || (scopePolicy && !localRequest)) {
+      const credential = yield* RegistryLocalCredential;
+      if ((!scopePolicy && space !== "private") || (scopePolicy && !credential)) {
         return yield* forbiddenSpace();
       }
       // Recheck live authority after decoding and hold it through the storage operation.
       const scoped =
-        scopePolicy && localRequest
+        scopePolicy && credential
           ? scopePolicy.withAccountSession(
-              localRequest.credential,
+              credential,
               { lock: "share" },
               Effect.fnUntraced(function* ({ actor }) {
                 if (space === "private")
                   return yield* run(privateRegistryNamespace(actor.userId), space, actor);
-                const { teamId, role } = yield* requireTeamMembership(
+                const { teamId } = yield* requireTeamMembership(
                   scopePolicy,
                   actor.userId,
                   space,
                   access,
                 );
-                if (localRequest.admittedTeamRole === "admin" && role !== "admin") {
-                  return yield* forbiddenSpace();
-                }
                 const action = run(teamRegistryNamespace(teamId), space, actor);
                 return yield* access === "admin"
                   ? action.pipe(
