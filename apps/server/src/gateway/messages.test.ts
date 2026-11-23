@@ -1285,4 +1285,116 @@ describe("messages frontend", () => {
       expect(JSON.stringify(result).includes(malformedSecret.slice(0, 8))).toBe(false);
     }),
   );
+
+  it.live(
+    "forwards ordinary fragments identically on Messages and Chat and splits only at live credential prefix boundaries",
+    () =>
+      Effect.gen(function* () {
+        const suffix = SecureRandom.uuidV4Unsafe().replaceAll("-", "").slice(0, 23);
+        const nonPrefixKey = Redacted.make(`a${suffix}`);
+        const ePrefixKey = Redacted.make(`e${suffix}`);
+
+        const ordinaryParts = ["ordinary ", "text ", "🙂", " here"];
+        const mismatchParts = ["ordinary ", " here", "!"];
+
+        let nextSpec: { readonly wire: "messages" | "chat"; readonly parts: readonly string[] } = {
+          wire: "messages",
+          parts: ordinaryParts,
+        };
+
+        const origin = yield* startHttpStub((_req, res) => {
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          if (nextSpec.wire === "messages") {
+            const payloads = [
+              {
+                type: "message_start",
+                message: {
+                  id: "m_frag",
+                  type: "message",
+                  role: "assistant",
+                  content: [],
+                  usage: {},
+                },
+              },
+              { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+              ...nextSpec.parts.map((text) => ({
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "text_delta", text },
+              })),
+              { type: "content_block_stop", index: 0 },
+              { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: {} },
+              { type: "message_stop" },
+            ];
+            for (const payload of payloads) {
+              res.write(`event: ${payload.type}\ndata: ${JSON.stringify(payload)}\n\n`);
+            }
+          } else {
+            const payloads = [
+              ...nextSpec.parts.map((content) => ({
+                id: "c_frag",
+                object: "chat.completion.chunk",
+                choices: [{ index: 0, delta: { content }, finish_reason: null }],
+              })),
+              {
+                id: "c_frag",
+                object: "chat.completion.chunk",
+                choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+              },
+              "[DONE]",
+            ];
+            for (const payload of payloads) {
+              const data = typeof payload === "string" ? payload : JSON.stringify(payload);
+              res.write(`data: ${data}\n\n`);
+            }
+          }
+          res.end();
+        });
+
+        const collectTextDeltas = (
+          wire: "messages" | "chat",
+          apiKey: Redacted.Redacted<string>,
+          parts: readonly string[],
+        ) =>
+          Effect.scoped(
+            Effect.gen(function* () {
+              nextSpec = { wire, parts };
+              const res = yield* executeMessagesExchange({
+                vendor: "glm",
+                path: "/v1/messages",
+                body: {
+                  model: wire === "messages" ? "glm-5.3" : "glm-5.3-flash",
+                  max_tokens: 64,
+                  stream: true,
+                  messages: [{ role: "user", content: "hi" }],
+                },
+                apiKey,
+                upstream: wire === "messages" ? callUpstreamMessages : callUpstreamChatCompletions,
+              });
+              expect(res.kind).toBe("sse");
+              if (res.kind !== "sse") throw new Error("Expected SSE");
+              const frames = parseSseFrames(yield* Stream.runCollect(res.stream));
+              expect(frames.at(-1)?.event).toBe("message_stop");
+              return frames
+                .filter((f) => f.event === "content_block_delta")
+                .map((f) => (f.data as { readonly delta: { readonly text: string } }).delta.text);
+            }),
+          ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+        for (const wire of ["messages", "chat"] as const) {
+          expect(
+            yield* collectTextDeltas(wire, nonPrefixKey, ordinaryParts),
+            `${wire}:exact`,
+          ).toEqual(ordinaryParts);
+          expect(
+            yield* collectTextDeltas(wire, ePrefixKey, ordinaryParts),
+            `${wire}:trailing-prefix-flush`,
+          ).toEqual(["ordinary ", "text ", "🙂", " her", "e"]);
+          expect(
+            yield* collectTextDeltas(wire, ePrefixKey, mismatchParts),
+            `${wire}:midstream-mismatch-release`,
+          ).toEqual(["ordinary ", " her", "e!"]);
+        }
+      }),
+  );
 });
