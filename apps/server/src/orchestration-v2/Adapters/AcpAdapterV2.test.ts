@@ -10519,11 +10519,24 @@ describe("AcpAdapterV2", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
-  it.effect.each(["failure", "interruption"] as const)(
-    "restores the ACP thread identity after image activation %s",
-    (outcome) =>
+  it.effect.each([
+    { attachment: "text", method: "load", outcome: "failure", interactionMode: "default" },
+    { attachment: "text", method: "load", outcome: "interruption", interactionMode: "plan" },
+    { attachment: "image", method: "load", outcome: "failure", interactionMode: "plan" },
+    { attachment: "image", method: "resume", outcome: "interruption", interactionMode: "default" },
+  ] as const)(
+    "restores the original ACP session after $method $outcome ($attachment turn)",
+    ({ attachment, method, outcome, interactionMode }) =>
       Effect.gen(function* () {
-        const loadEntered = yield* Deferred.make<void>();
+        const activationEntered = yield* Deferred.make<void>();
+        const permissionState = yield* Deferred.make<
+          "waiting" | EffectAcpSchema.RequestPermissionResponse["outcome"],
+          EffectAcpErrors.AcpError
+        >();
+        type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
+        let requestPermission: Parameters<RuntimeService["handleRequestPermission"]>[0] | undefined;
+        let updateSession: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
+        let acknowledgeResponse: AcpAdapterV2RuntimeInput["onOutgoingResponse"];
         const instanceId = ProviderInstanceId.make("acp-activation-cleanup");
         const threadId = ThreadId.make("thread-acp-activation-cleanup");
         const modelSelection = { instanceId, model: "default" };
@@ -10532,29 +10545,65 @@ describe("AcpAdapterV2", () => {
           runtimeMode: "approval-required",
           interactionMode: "default",
         });
+        const mockActivation = () =>
+          Deferred.succeed(activationEntered, undefined).pipe(
+            Effect.andThen(
+              outcome === "failure"
+                ? Effect.fail(
+                    EffectAcpErrors.AcpRequestError.internalError("Mock activation failed"),
+                  )
+                : Effect.never,
+            ),
+          );
+        const makeRuntime = makeMockRuntime({
+          childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+          mockAgentPath: yield* bundledMockAgentPath,
+          wrapRuntime: (runtime) => ({
+            ...runtime,
+            handleRequestPermission: (handler) =>
+              Effect.sync(() => {
+                requestPermission = handler;
+              }).pipe(Effect.andThen(runtime.handleRequestPermission(handler))),
+            handleSessionUpdate: (handler) =>
+              Effect.sync(() => {
+                updateSession = handler;
+              }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+            prompt: () => Effect.succeed({ stopReason: "end_turn" }),
+            ...(method === "load"
+              ? { loadSession: mockActivation }
+              : {
+                  start: (...args) =>
+                    runtime.start(...args).pipe(
+                      Effect.map((started) => ({
+                        ...started,
+                        initializeResult: {
+                          ...started.initializeResult,
+                          agentCapabilities: {
+                            ...started.initializeResult.agentCapabilities,
+                            loadSession: false,
+                            sessionCapabilities: { resume: {} },
+                          },
+                        },
+                      })),
+                    ),
+                  resumeSession: mockActivation,
+                }),
+          }),
+        });
         const adapter = yield* makeAcpAdapterV2({
           instanceId,
           selfInvocation: yield* resolveSelfInvocation(),
+          continuationRequests: {
+            offer: () => Deferred.succeed(permissionState, "waiting").pipe(Effect.asVoid),
+          },
           flavor: {
             driver: ACP_TEST_DRIVER,
             capabilities: AcpProviderCapabilitiesV2,
-            makeRuntime: makeMockRuntime({
-              childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
-              mockAgentPath: yield* bundledMockAgentPath,
-              wrapRuntime: (runtime) => ({
-                ...runtime,
-                loadSession: () =>
-                  Deferred.succeed(loadEntered, undefined).pipe(
-                    Effect.andThen(
-                      outcome === "failure"
-                        ? Effect.fail(
-                            EffectAcpErrors.AcpRequestError.internalError("Mock load failed"),
-                          )
-                        : Effect.never,
-                    ),
-                  ),
-              }),
-            }),
+            followAgentWorkState: true,
+            makeRuntime: (input) =>
+              Effect.sync(() => {
+                acknowledgeResponse = input.onOutgoingResponse;
+              }).pipe(Effect.andThen(makeRuntime(input))),
           },
         });
         const runtime = yield* adapter.openSession({
@@ -10566,6 +10615,27 @@ describe("AcpAdapterV2", () => {
         const selection = { threadId, modelSelection, runtimePolicy };
         const original = yield* runtime.ensureThread(selection);
         assert.equal(original.nativeMetadata?.itemIdentityVersion, 2);
+        if (updateSession === undefined) return yield* Effect.die("Expected ACP session updates");
+        const now = yield* DateTime.now;
+        yield* runtime.startTurn(
+          makeTurnInput({ ...selection, instanceId, providerThread: original, now }),
+        );
+        yield* updateSession({
+          sessionId: "mock-session-1",
+          update: { sessionUpdate: "user_message_chunk", content: { type: "text", text: "test" } },
+        });
+        yield* updateSession({
+          sessionId: "mock-session-1",
+          update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" },
+        });
+        const terminal = Option.getOrThrow(
+          yield* runtime.events.pipe(
+            Stream.filter((event) => event.type === "turn.terminal"),
+            Stream.runHead,
+          ),
+        );
+        assert.equal(terminal.status, "completed");
+
         const { nativeMetadata: _legacy, ...legacyThread } = original;
         const input = makeTurnInput({
           ...selection,
@@ -10574,30 +10644,100 @@ describe("AcpAdapterV2", () => {
             ...legacyThread,
             nativeThreadRef: { ...original.nativeThreadRef!, nativeId: "mock-session-2" },
           },
-          now: yield* DateTime.now,
+          runtimePolicy: { ...runtimePolicy, runtimeMode: "full-access", interactionMode },
+          now,
+          ordinal: 2,
         });
         const start = runtime.startTurn({
           ...input,
           message: {
             ...input.message,
-            attachments: [
-              {
-                type: "image",
-                id: ChatAttachmentId.make("acp-activation-cleanup-image"),
-                name: "image.png",
-                mimeType: "image/png",
-                sizeBytes: 3,
-              },
-            ],
+            attachments:
+              attachment === "image"
+                ? [
+                    {
+                      type: "image",
+                      id: ChatAttachmentId.make("acp-activation-cleanup-image"),
+                      name: "image.png",
+                      mimeType: "image/png",
+                      sizeBytes: 3,
+                    },
+                  ]
+                : [],
           },
         });
-        const fiber = yield* start.pipe(Effect.forkScoped);
-        yield* Deferred.await(loadEntered);
-        if (outcome === "interruption") yield* Fiber.interrupt(fiber);
-        assert.isTrue(Exit.isFailure(yield* Fiber.await(fiber)));
+        const activationFiber = yield* start.pipe(Effect.forkScoped);
+        yield* Deferred.await(activationEntered);
+        if (outcome === "interruption") yield* Fiber.interrupt(activationFiber);
+        const activationExit = yield* Fiber.await(activationFiber);
+        assert(Exit.isFailure(activationExit));
+        assert.equal(Cause.hasInterrupts(activationExit.cause), outcome === "interruption");
+
+        if (requestPermission === undefined || acknowledgeResponse === undefined) {
+          return yield* Effect.die("Expected ACP permission and response handlers");
+        }
+        assert.isFalse(yield* Deferred.isDone(permissionState));
+        const permissionFiber = yield* requestPermission(
+          {
+            sessionId: "mock-session-1",
+            toolCall: {
+              toolCallId: "activation-cleanup-tool",
+              title: "Run tests",
+              kind: "execute",
+            },
+            options: [
+              { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+              { optionId: "reject-once", name: "Reject", kind: "reject_once" },
+            ],
+          },
+          { requestId: "activation-cleanup-request", method: "session/request_permission" },
+        ).pipe(
+          Effect.onExit((exit) =>
+            Deferred.done(
+              permissionState,
+              Exit.map(exit, ({ outcome }) => outcome),
+            ),
+          ),
+          Effect.forkScoped,
+        );
+        assert.equal(yield* Deferred.await(permissionState), "waiting");
+
         const restored = yield* runtime.ensureThread(selection);
         assert.deepEqual(restored.nativeThreadRef, original.nativeThreadRef);
         assert.equal(restored.nativeMetadata?.itemIdentityVersion, 2);
+
+        yield* runtime.startTurn(
+          makeTurnInput({
+            ...selection,
+            instanceId,
+            providerThread: restored,
+            now,
+            ordinal: 3,
+            messageCreatedBy: "agent",
+            messageCreationSource: "provider",
+          }),
+        );
+        const approval = Option.getOrThrow(
+          yield* runtime.events.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "runtime_request.updated" &&
+                event.runtimeRequest.status === "pending",
+            ),
+            Stream.runHead,
+          ),
+        );
+        if (approval.type !== "runtime_request.updated") {
+          return yield* Effect.die("Expected a pending ACP approval");
+        }
+        const responseFiber = yield* runtime
+          .respondToRuntimeRequest({ requestId: approval.runtimeRequest.id, decision: "decline" })
+          .pipe(Effect.forkScoped);
+        assert.deepEqual(yield* Fiber.join(permissionFiber), {
+          outcome: { outcome: "selected", optionId: "reject-once" },
+        });
+        yield* acknowledgeResponse("activation-cleanup-request");
+        yield* Fiber.join(responseFiber);
       }).pipe(Effect.provide(layerTest)),
   );
 
