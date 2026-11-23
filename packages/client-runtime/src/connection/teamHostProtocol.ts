@@ -206,7 +206,16 @@ const relayRequest = <A, E, R>(
             Effect.andThen(Effect.fail(teamHostStatusError("relay", 401))),
           );
         case "team_host_proof_invalid":
-          return Effect.fail(teamHostStatusError("relay", 401));
+          return Effect.fail(
+            new ConnectionBlockedError({
+              reason: "authentication",
+              detail:
+                "The device proof was rejected by the relay. Refresh and reconnect to try again.",
+              hop: "relay",
+              httpStatus: 401,
+              failureCause: "proof_invalid",
+            }),
+          );
         case "team_host_profile_forbidden":
         case "team_host_grant_required":
         case "team_host_admin_required":
@@ -219,7 +228,15 @@ const relayRequest = <A, E, R>(
         case "team_host_link_proof_invalid":
           return Effect.fail(teamHostStatusError("relay", 400));
         case "team_host_internal":
-          return Effect.fail(teamHostStatusError("relay", 500));
+          return Effect.fail(
+            new ConnectionBlockedError({
+              reason: "configuration",
+              detail: "The WS Connect relay returned an internal error. Refresh and try again.",
+              hop: "relay",
+              httpStatus: 500,
+              failureCause: "relay_error",
+            }),
+          );
         default:
           return Effect.fail(invalidResponse);
       }

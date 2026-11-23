@@ -20,7 +20,7 @@ import {
 import { importRelayPublicKey, verifyCompactRelaySignature } from "@t3tools/shared/relayJwt";
 import type * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientError, HttpClientRequest } from "effect/http";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import * as Jwk from "effect/jose/Jwk";
 import * as Jwt from "effect/jose/Jwt";
@@ -43,6 +43,13 @@ export function readTeamHostRelayErrorCode(error: unknown) {
     isRelayErrorCode(error.code)
     ? error.code
     : null;
+}
+
+export function readTeamHostRelayHttpStatus(error: unknown): number | null {
+  if (HttpClientError.isHttpClientError(error)) {
+    return error.response?.status ?? null;
+  }
+  return null;
 }
 
 const teamHostKeyFingerprint = Effect.fn("teamHostAdmin.keyFingerprint")(function* (pem: string) {
@@ -112,6 +119,10 @@ function makeTeamHostScopedAdminRelayClient(origin: string) {
 
 const relayHttpError = (status: number) => {
   switch (status) {
+    case 400:
+    case 413:
+    case 415:
+      return new TeamHostAdminError({ reason: "invalidRequest" });
     case 401:
       return { code: "team_host_auth_invalid" as const };
     case 403:

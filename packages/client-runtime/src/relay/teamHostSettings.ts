@@ -110,6 +110,8 @@ function rowPhase(
       return "retrying";
   }
   if (!problem) return "available";
+  if (problem.failureCause === "proof_invalid") return "proof-invalid";
+  if (problem.hop === "relay" && problem.failureCause === "relay_error") return "relay-internal";
   return problem.reason === "permission" || problem.reason === "authentication"
     ? "denied"
     : "unavailable";

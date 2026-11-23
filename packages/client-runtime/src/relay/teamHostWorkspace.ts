@@ -33,6 +33,8 @@ export type TeamHostWorkspacePhase =
   | "offline"
   | "retrying"
   | "denied"
+  | "proof-invalid"
+  | "relay-internal"
   | "unavailable";
 
 type TeamHostSendResult = "sent" | "unavailable" | "unconfirmed";

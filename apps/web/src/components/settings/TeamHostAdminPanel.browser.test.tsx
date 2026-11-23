@@ -59,6 +59,7 @@ function makeController(initial: Partial<TeamHostAdminState>) {
     pendingLink: null,
     hostLinkReview: null,
     detachResult: null,
+    selectionResetCount: 0,
     ...initial,
   };
   const controller: TeamHostAdminController = {

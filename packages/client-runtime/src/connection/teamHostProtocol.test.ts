@@ -462,6 +462,75 @@ describe("team host wire transport", () => {
         expect(yield* oldRelay.capabilities!({ issuer: RELAY })).toEqual({});
       }).pipe(Effect.provide(cryptoLayer)),
   );
+
+  it.effect(
+    "distinguishes team_host_proof_invalid from team_host_auth_invalid and treats typed team_host_internal as blocked while keeping bare 500 transient",
+    () =>
+      Effect.gen(function* () {
+        let unauthorizedCalls = 0;
+        const onUnauthorized = Effect.sync(() => {
+          unauthorizedCalls += 1;
+        });
+        const issueWith = (response: () => Response) =>
+          TeamHostProtocol.pipe(
+            Effect.provide(transport(async () => response())),
+            Effect.flatMap((api) =>
+              api.issue({
+                issuer: RELAY,
+                bearer: BEARER,
+                enrollmentId: ENROLLMENT,
+                environmentId: ENVIRONMENT,
+                createProof: () => Effect.succeed("fixture-proof"),
+                onUnauthorized,
+              }),
+            ),
+            Effect.flip,
+          );
+
+        const proofErr = yield* issueWith(() =>
+          Response.json({ code: "team_host_proof_invalid" }, { status: 401 }),
+        );
+        expect(proofErr).toMatchObject({
+          _tag: "ConnectionBlockedError",
+          reason: "authentication",
+          hop: "relay",
+          httpStatus: 401,
+          failureCause: "proof_invalid",
+        });
+        expect(unauthorizedCalls).toBe(0);
+
+        const authErr = yield* issueWith(() =>
+          Response.json({ code: "team_host_auth_invalid" }, { status: 401 }),
+        );
+        expect(authErr).toMatchObject({
+          _tag: "ConnectionBlockedError",
+          reason: "authentication",
+          hop: "relay",
+          httpStatus: 401,
+        });
+        expect(authErr.failureCause).toBeUndefined();
+        expect(unauthorizedCalls).toBe(1);
+
+        const typedInternal = yield* issueWith(() =>
+          Response.json({ code: "team_host_internal" }, { status: 500 }),
+        );
+        expect(typedInternal).toMatchObject({
+          _tag: "ConnectionBlockedError",
+          reason: "configuration",
+          hop: "relay",
+          httpStatus: 500,
+          failureCause: "relay_error",
+        });
+
+        const bare500 = yield* issueWith(() => new Response("upstream error", { status: 500 }));
+        expect(bare500).toMatchObject({
+          _tag: "ConnectionTransientError",
+          reason: "relay-unavailable",
+          hop: "relay",
+          httpStatus: 500,
+        });
+      }),
+  );
 });
 
 function awaitedBody(body: RequestInit["body"]): string {

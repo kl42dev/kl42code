@@ -197,6 +197,7 @@ export function TeamHostAdminPanel({
           teamName={activeTeam.name}
           isTeamAdmin={isTeamAdmin}
           busy={busy}
+          selectionResetCount={state.selectionResetCount}
           defaultEnrollmentId={
             installed && installed.teamId !== activeTeam.id ? installed.enrollmentId : ""
           }
@@ -430,6 +431,7 @@ function TeamAdminLinkSection({
   teamName,
   isTeamAdmin,
   busy,
+  selectionResetCount,
   defaultEnrollmentId,
   hostCeiling,
   pendingLink,
@@ -442,6 +444,7 @@ function TeamAdminLinkSection({
   readonly teamName: string;
   readonly isTeamAdmin: boolean;
   readonly busy: boolean;
+  readonly selectionResetCount: number;
   readonly defaultEnrollmentId: string;
   readonly hostCeiling: TeamHostAdminProfile;
   readonly pendingLink: PendingTeamLink | null;
@@ -452,12 +455,22 @@ function TeamAdminLinkSection({
 }) {
   const gt = useGT();
   const [draftEnrollmentId, setDraftEnrollmentId] = useState<string | null>(null);
-  const [profile, setProfile] = useState<TeamHostAdminProfile>("viewer");
+  const [profileSelection, setProfileSelection] = useState<{
+    readonly reset: number;
+    readonly value: TeamHostAdminProfile;
+  }>({ reset: selectionResetCount, value: "viewer" });
   const [proofDraft, setProofDraft] = useState("");
   const [copiedChallenge, setCopiedChallenge] = useState(false);
 
   const enrollmentId = draftEnrollmentId ?? defaultEnrollmentId;
-  const effectiveProfile = hostCeiling === "viewer" ? "viewer" : profile;
+  const selectedProfile =
+    profileSelection.reset === selectionResetCount ? profileSelection.value : null;
+  const effectiveProfile =
+    selectedProfile === null
+      ? null
+      : hostCeiling === "viewer" && selectedProfile === "trusted-operator"
+        ? null
+        : selectedProfile;
 
   const copyChallenge = () => {
     const token = controller.readPendingLinkChallenge();
@@ -640,23 +653,31 @@ function TeamAdminLinkSection({
               tone={effectiveProfile === "viewer" ? "primary" : "secondary"}
               disabled={busy || !isTeamAdmin}
               label={gt("Viewer")}
-              onPress={() => setProfile("viewer")}
+              onPress={() => setProfileSelection({ reset: selectionResetCount, value: "viewer" })}
             />
             <Button
               size="compact"
               tone={effectiveProfile === "trusted-operator" ? "primary" : "secondary"}
               disabled={busy || !isTeamAdmin || hostCeiling === "viewer"}
               label={gt("Trusted Operator")}
-              onPress={() => setProfile("trusted-operator")}
+              onPress={() =>
+                setProfileSelection({ reset: selectionResetCount, value: "trusted-operator" })
+              }
             />
           </View>
           <OperatorDetail />
           <Button
             size="compact"
             tone="primary"
-            disabled={busy || !isTeamAdmin || enrollmentId.trim().length === 0}
+            disabled={
+              busy || !isTeamAdmin || enrollmentId.trim().length === 0 || effectiveProfile === null
+            }
             label={gt("Start link")}
-            onPress={() => void controller.startLink(enrollmentId, effectiveProfile)}
+            onPress={() => {
+              if (effectiveProfile !== null) {
+                void controller.startLink(enrollmentId, effectiveProfile);
+              }
+            }}
           />
         </View>
       )}
@@ -1145,6 +1166,9 @@ function AdminError({ reason }: { readonly reason: TeamHostAdminErrorReason | nu
     ),
     unsupportedHost: gt("This environment does not support the requested team host feature."),
     invalidOrigins: gt("Enter distinct, canonical HTTPS origins."),
+    invalidRequest: gt(
+      "The relay rejected the request format or timed out reading it. Check your input and try again.",
+    ),
     invalidChallenge: gt(
       "The link challenge is invalid or does not match this host. Start a new challenge.",
     ),

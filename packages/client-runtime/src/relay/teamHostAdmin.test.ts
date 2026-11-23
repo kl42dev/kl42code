@@ -1310,4 +1310,145 @@ describe("team host administration", () => {
     expect(approveLink).toHaveBeenCalledOnce();
     expect(controller.getSnapshot().hostLinkReview?.approvedProofReady).toBe(true);
   });
+
+  it("refreshes roles on team_host_admin_required, discards spent challenges on 409, refreshes both sides on link proof invalid, and resets profile selection on profile forbidden", async () => {
+    const enrolledKeys = NodeCrypto.generateKeyPairSync("ed25519");
+    const enrolledPublicPem = enrolledKeys.publicKey.export({
+      type: "spki",
+      format: "pem",
+    }) as string;
+    const signChallenge = (approvalId: string, jti: string) => {
+      const header = Buffer.from(
+        JSON.stringify({ alg: "EdDSA", typ: TEAM_HOST_LINK_CHALLENGE_TYP }),
+      ).toString("base64url");
+      const payload = Buffer.from(
+        JSON.stringify({
+          iss: enrollment.relayIssuer,
+          aud: teamHostEnvironmentAudience(environmentId),
+          jti,
+          iat: 1000,
+          exp: 1300,
+          sub: user.userId,
+          teamId: teamB,
+          teamName: "Beta",
+          environmentId,
+          enrollmentId,
+          approvalId,
+          profile: "viewer",
+          permissions: TEAM_HOST_PERMISSIONS.viewer,
+        }),
+      ).toString("base64url");
+      const signature = NodeCrypto.sign(
+        null,
+        Buffer.from(`${header}.${payload}`),
+        enrolledKeys.privateKey,
+      ).toString("base64url");
+      return Redacted.make(`${header}.${payload}.${signature}`);
+    };
+
+    const teamA = "11111111-1111-4111-8111-111111111111";
+    const teamB = "22222222-2222-4222-8222-222222222222";
+    let betaRole: "admin" | "member" = "admin";
+    const { registry, session, relay: baseRelay, host: baseHost } = setup();
+    const listMyTeams = vi.fn(async () => [
+      { id: teamA, name: "Alpha", archivedAt: null, legacyDefault: true, role: "admin" as const },
+      { id: teamB, name: "Beta", archivedAt: null, legacyDefault: false, role: betaRole },
+    ]);
+    const hostStatus = vi.fn(async () => ({
+      enrollment: {
+        ...enrollment,
+        teamId: teamA,
+        relaySigningPublicKey: enrolledPublicPem,
+      },
+      hostKeyThumbprint,
+      links: [],
+    }));
+    const startLink = vi.fn<NonNullable<TeamHostRelayAdmin["startLink"]>>(
+      async (_headers, selectedTeamId, targetEnrollmentId, profile) => ({
+        teamId: selectedTeamId,
+        teamName: "Beta",
+        environmentId,
+        enrollmentId: targetEnrollmentId,
+        approvalId: "approval-conflict",
+        profile,
+        permissions: TEAM_HOST_PERMISSIONS[profile],
+        challenge: signChallenge("approval-conflict", "jti-conflict"),
+        challengeExpiresAt,
+      }),
+    );
+    const completeLink = vi.fn<NonNullable<TeamHostRelayAdmin["completeLink"]>>();
+    const relay: TeamHostRelayAdmin = {
+      ...baseRelay,
+      capabilities: vi.fn(async () => ({ teamsV1: true, teamHostLinksV1: true })),
+      listMyTeams,
+      listTeamMembers: vi.fn(async () => []),
+      listTeamDirectory: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        hosts: [],
+        links: [],
+      })),
+      listScopedEnrollments: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        enrollments: selectedTeamId === teamA ? [active] : [],
+      })),
+      listScopedGrants: vi.fn(async () => ({ approvalId: null, grants: [] })),
+      startLink,
+      completeLink,
+      keyFingerprint: vi.fn(async () => "relay-fingerprint"),
+    };
+    const host: TeamHostTrustedAdmin = {
+      ...baseHost,
+      supportsLinkApproval: true,
+      status: hostStatus,
+      approveLink: vi.fn(),
+    };
+
+    const controller = createTeamHostAdminController({
+      relay,
+      registry,
+      session,
+      host: () => host,
+    });
+    await controller.refresh();
+    await controller.select(environmentId);
+    await controller.selectTeam(teamB);
+
+    // 1. 409 team_host_conflict on completeLink must discard pendingLink AND hostLinkReview and refresh both sides.
+    await controller.startLink(enrollmentId, "viewer");
+    expect(controller.getSnapshot().pendingLink).not.toBeNull();
+    expect(controller.getSnapshot().hostLinkReview).not.toBeNull();
+    hostStatus.mockClear();
+    completeLink.mockRejectedValueOnce({ code: "team_host_conflict" });
+    await controller.completeLink("stale-proof");
+    expect(controller.getSnapshot().relayError).toBe("staleVersion");
+    expect(controller.getSnapshot().pendingLink).toBeNull();
+    expect(controller.getSnapshot().hostLinkReview).toBeNull();
+    expect(hostStatus).toHaveBeenCalled();
+
+    // 2. 400 team_host_link_proof_invalid refreshes BOTH relay and host and clears pending review.
+    await controller.startLink(enrollmentId, "viewer");
+    hostStatus.mockClear();
+    listMyTeams.mockClear();
+    completeLink.mockRejectedValueOnce({ code: "team_host_link_proof_invalid" });
+    await controller.completeLink("bad-proof");
+    expect(controller.getSnapshot().relayError).toBe("linkProofInvalid");
+    expect(controller.getSnapshot().pendingLink).toBeNull();
+    expect(controller.getSnapshot().hostLinkReview).toBeNull();
+    expect(hostStatus).toHaveBeenCalled();
+    expect(listMyTeams).toHaveBeenCalled();
+
+    // 3. 403 team_host_profile_forbidden refreshes both sides and bumps selectionResetCount.
+    const beforeReset = controller.getSnapshot().selectionResetCount;
+    startLink.mockRejectedValueOnce({ code: "team_host_profile_forbidden" });
+    await controller.startLink(enrollmentId, "trusted-operator");
+    expect(controller.getSnapshot().relayError).toBe("profileForbidden");
+    expect(controller.getSnapshot().selectionResetCount).toBeGreaterThan(beforeReset);
+
+    // 4. 403 team_host_admin_required refreshes teams so the demoted role updates to "member".
+    betaRole = "member";
+    startLink.mockRejectedValueOnce({ code: "team_host_admin_required" });
+    await controller.startLink(enrollmentId, "viewer");
+    expect(controller.getSnapshot().relayError).toBe("permissionDenied");
+    expect(controller.getSnapshot().teams?.find((t) => t.id === teamB)?.role).toBe("member");
+  });
 });

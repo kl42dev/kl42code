@@ -523,7 +523,9 @@ const make = Effect.gen(function* () {
                   if (Deferred.isDoneUnsafe(closed)) return;
                   if (
                     error.hop === "device" ||
-                    (error.hop === "relay" && error.reason === "authentication")
+                    (error.hop === "relay" &&
+                      error.reason === "authentication" &&
+                      error.failureCause !== "proof_invalid")
                   ) {
                     yield* closeAccount(owner, error);
                     return;

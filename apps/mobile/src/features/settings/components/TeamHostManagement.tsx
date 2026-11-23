@@ -45,9 +45,13 @@ const controllerAtom = Atom.make((get) => {
           }
           const token = yield* session.readAccessToken();
           if (!token || !relay.listMyTeams) return false;
-          const teams = yield* Effect.promise(() =>
-            relay.listMyTeams!({ authorization: `Bearer ${token}` }),
-          ).pipe(Effect.orElseSucceed(() => []));
+          const teams = yield* Effect.tryPromise({
+            try: () => relay.listMyTeams!({ authorization: `Bearer ${token}` }),
+            catch: (error) => {
+              if (relay.isUnauthorized(error)) session.onUnauthorized(token);
+              return error;
+            },
+          }).pipe(Effect.orElseSucceed(() => []));
           return teams.some((team) => team.archivedAt === null && team.role === "admin");
         }),
   );

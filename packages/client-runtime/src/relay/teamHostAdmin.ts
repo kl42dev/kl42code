@@ -46,6 +46,7 @@ import {
   readTeamHostChallenge,
   readTeamHostLinkChallenge,
   readTeamHostRelayErrorCode,
+  readTeamHostRelayHttpStatus,
   verifyTeamHostLinkChallenge,
 } from "./teamHostAdminRelay.ts";
 import {
@@ -242,6 +243,7 @@ const TeamHostAdminErrorReason = Schema.Literals([
   "hostAdminRequired",
   "unsupportedHost",
   "invalidOrigins",
+  "invalidRequest",
   "invalidChallenge",
   "reviewMismatch",
   "linkProofInvalid",
@@ -340,6 +342,7 @@ export interface TeamHostAdminState {
   readonly pendingLink: PendingTeamLink | null;
   readonly hostLinkReview: HostLinkApprovalReview | null;
   readonly detachResult: TeamHostDetachOutcome | null;
+  readonly selectionResetCount: number;
 }
 
 export type TeamHostAdminController = ReturnType<typeof createTeamHostAdminController>;
@@ -365,8 +368,11 @@ function describeError(error: unknown): TeamHostAdminErrorReason {
       return "reviewMismatch";
     case "team_host_link_proof_invalid":
       return "linkProofInvalid";
-    default:
+    default: {
+      const status = readTeamHostRelayHttpStatus(error);
+      if (status === 400 || status === 413 || status === 415) return "invalidRequest";
       return "unavailable";
+    }
   }
 }
 
@@ -442,6 +448,7 @@ export function createTeamHostAdminController(input: {
     pendingLink: null,
     hostLinkReview: null,
     detachResult: null,
+    selectionResetCount: 0,
   };
 
   let review: {
@@ -834,23 +841,52 @@ export function createTeamHostAdminController(input: {
       const reason = describeError(error);
       if (reason === "reviewMismatch" || (reason === "scopeChanged" && !review?.acceptance))
         expireReview();
-      if (reason === "linkProofInvalid") {
+      if (reason === "linkProofInvalid" || reason === "staleVersion" || reason === "notFound") {
         clearPendingLink();
         clearHostLinkReviewState();
+      } else if (reason === "permissionDenied") {
+        clearPendingLink();
       }
-      if (
+      const needsFreshSelection =
+        reason === "profileForbidden" ||
+        reason === "staleVersion" ||
+        reason === "linkProofInvalid" ||
+        reason === "permissionDenied" ||
+        reason === "notFound";
+      const refreshBoth =
+        reason === "linkProofInvalid" ||
+        reason === "reviewMismatch" ||
+        reason === "profileForbidden" ||
+        (reason === "staleVersion" && (state.multiTeamSupported || errorKey === "hostError"));
+      if (refreshBoth) {
+        await Promise.all([
+          loadRelay(),
+          state.environmentId !== null ? loadHost(state.environmentId) : Promise.resolve(),
+        ]);
+      } else if (
         reason === "staleVersion" ||
         reason === "unavailable" ||
-        reason === "reviewMismatch" ||
-        reason === "linkProofInvalid" ||
-        reason === "profileForbidden" ||
-        reason === "notFound"
+        reason === "notFound" ||
+        reason === "permissionDenied"
       ) {
-        if (errorKey === "hostError" && state.environmentId !== null)
-          await loadHost(state.environmentId);
-        else await loadRelay();
+        if (errorKey === "hostError" && state.environmentId !== null) {
+          await Promise.all([loadHost(state.environmentId), loadRelay()]);
+        } else {
+          await loadRelay();
+        }
       }
-      update({ [errorKey]: reason });
+      if (
+        (reason === "notFound" || reason === "permissionDenied") &&
+        state.selectedEnrollmentId !== null &&
+        !state.teamLinks?.some((link) => link.enrollmentId === state.selectedEnrollmentId) &&
+        !state.enrollments?.some((item) => item.enrollmentId === state.selectedEnrollmentId)
+      ) {
+        update({ selectedEnrollmentId: null });
+      }
+      update({
+        [errorKey]: reason,
+        ...(needsFreshSelection ? { selectionResetCount: state.selectionResetCount + 1 } : {}),
+      });
     } finally {
       mutating = false;
       update({ busy: false });

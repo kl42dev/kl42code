@@ -26,6 +26,12 @@ export function TeamHostWorkspace({
     offline: gt("This device is offline."),
     retrying: gt("Cannot reach the host. Check your LAN or NetBird connection."),
     denied: gt("Team access was denied. Refresh your grants or contact an administrator."),
+    "proof-invalid": gt(
+      "Device proof was rejected. Refresh team servers and reconnect to try again.",
+    ),
+    "relay-internal": gt(
+      "The relay reported an internal error. Refresh team servers and try again.",
+    ),
     unavailable: gt("The host could not be verified or reached. Check the approved HTTPS route."),
   };
 
