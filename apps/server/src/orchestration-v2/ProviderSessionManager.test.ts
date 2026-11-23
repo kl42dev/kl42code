@@ -143,6 +143,7 @@ const layerFlakyReleaseEventSink = (flaky: FlakyReleaseWrites) =>
 const layerPausingAttachEventSink = (pause: {
   readonly armed: Ref.Ref<boolean>;
   readonly paused: Deferred.Deferred<void>;
+  readonly finish?: Effect.Effect<void, EventSink.EventSinkWriteError>;
 }) =>
   Layer.effect(
     EventSink.EventSinkV2,
@@ -155,7 +156,7 @@ const layerPausingAttachEventSink = (pause: {
             const attach = input.events.some((event) => event.type === "provider-session.attached");
             if (attach && (yield* Ref.getAndSet(pause.armed, false))) {
               yield* Deferred.succeed(pause.paused, undefined);
-              return yield* Effect.never;
+              yield* pause.finish ?? Effect.never;
             }
             return yield* delegate.write(input);
           }),
@@ -522,6 +523,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly beforeUnload?: Effect.Effect<void>;
     readonly unloads?: Queue.Queue<string>;
     readonly archive?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+    readonly beforeReadSession?: () => void;
     readonly spawnBeforeOpen?: boolean;
     readonly scopeCloseReached?: Deferred.Deferred<void>;
     readonly eventStreamsEnded?: Queue.Queue<ProviderSessionId>;
@@ -604,6 +606,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
             ? {}
             : { normalizeThreadLoadModelSelection: options.normalizeThreadLoadModelSelection }),
           get providerSession() {
+            options.beforeReadSession?.();
             return session;
           },
           events: options.failEventStream
@@ -721,7 +724,9 @@ function layerTest(input: {
   readonly beforeUnload?: Effect.Effect<void>;
   readonly unloads?: Queue.Queue<string>;
   readonly archive?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+  readonly beforeReadSession?: () => void;
   readonly spawnBeforeOpen?: boolean;
+  readonly mcpRegistryLayer?: Layer.Layer<McpSessionRegistry.McpSessionRegistry>;
   readonly scopeCloseReached?: Deferred.Deferred<void>;
   readonly eventStreamsEnded?: Queue.Queue<ProviderSessionId>;
   readonly releaseRecorded?: Deferred.Deferred<void>;
@@ -775,6 +780,9 @@ function layerTest(input: {
       ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
       ...(input.unloads === undefined ? {} : { unloads: input.unloads }),
       ...(input.archive === undefined ? {} : { archive: input.archive }),
+      ...(input.beforeReadSession === undefined
+        ? {}
+        : { beforeReadSession: input.beforeReadSession }),
       ...(input.spawnBeforeOpen === undefined ? {} : { spawnBeforeOpen: input.spawnBeforeOpen }),
       ...(input.scopeCloseReached === undefined
         ? {}
@@ -791,7 +799,7 @@ function layerTest(input: {
   );
   const layerConfiguredMcpRegistry =
     input.pauseResolve === undefined
-      ? layerTestMcpRegistry
+      ? (input.mcpRegistryLayer ?? layerTestMcpRegistry)
       : layerPausingMcpRegistry(input.pauseResolve);
   const layerProviderEventIngestorTest = ProviderEventIngestor.layer.pipe(
     Layer.provide(
@@ -859,6 +867,22 @@ const layerTestMcpRegistry = Layer.effect(
   Layer.provide(Layer.succeed(ServerEnvironment.ServerEnvironment, fakeEnvironment)),
   Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
+
+const layerInterceptMcpIssue = (
+  intercept: (
+    issue: Effect.Effect<McpSessionRegistry.McpIssuedCredential>,
+  ) => Effect.Effect<McpSessionRegistry.McpIssuedCredential>,
+) =>
+  Layer.effect(
+    McpSessionRegistry.McpSessionRegistry,
+    Effect.gen(function* () {
+      const delegate = yield* McpSessionRegistry.McpSessionRegistry;
+      return McpSessionRegistry.McpSessionRegistry.of({
+        ...delegate,
+        issue: (request) => intercept(delegate.issue(request)),
+      });
+    }),
+  ).pipe(Layer.provide(layerTestMcpRegistry));
 
 const layerPausingMcpRegistry = (pause: {
   readonly armed: Ref.Ref<boolean>;
@@ -3687,6 +3711,234 @@ it.effect.each(["succeeds", "fails"] as const)(
         ),
       );
     }),
+);
+
+const mcpHandoffFixture = Effect.gen(function* () {
+  const eventSink = yield* EventSink.EventSinkV2;
+  const idAllocator = yield* IdAllocator.IdAllocatorV2;
+  const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+  const registry = yield* McpSessionRegistry.McpSessionRegistry;
+  const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+  const now = yield* DateTime.now;
+  const threadId = ThreadId.make("thread-mcp-handoff");
+  const owner = ThreadId.make("thread-mcp-shared-owner");
+  yield* eventSink.write({
+    events: [
+      yield* makeThreadCreatedEvent({ idAllocator, threadId, now }),
+      yield* makeThreadCreatedEvent({ idAllocator, threadId: owner, now }),
+    ],
+  });
+  const predecessor = yield* idAllocator.allocate.providerSession({
+    providerInstanceId: modelSelection.instanceId,
+    threadId,
+  });
+  const successor = yield* idAllocator.allocate.providerSession({
+    providerInstanceId: modelSelection.instanceId,
+    threadId: owner,
+  });
+  return {
+    manager,
+    registry,
+    threadId,
+    predecessor,
+    successor,
+    open: (providerSessionId: ProviderSessionId, target = threadId) =>
+      manager.open({ threadId: target, providerSessionId, modelSelection, runtimePolicy }),
+    config: mcpSessions.read(threadId, modelSelection.instanceId),
+    ownerConfig: mcpSessions.read(owner, modelSelection.instanceId),
+    owner,
+  };
+});
+
+const rawMcpToken = (config: McpProviderSession.McpProviderSessionConfig | undefined) => {
+  assert.isTrue(config !== undefined, "expected a credential configuration");
+  return config!.authorizationHeader.replace(/^Bearer\s+/, "");
+};
+
+it.effect.each(["predecessor", "same runtime"] as const)(
+  "ProviderSessionManagerV2 unwinds a failed shared MCP handoff from the %s",
+  (holder) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const armed = yield* Ref.make(false);
+      const paused = yield* Deferred.make<void>();
+      const finish = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const f = yield* mcpHandoffFixture;
+        yield* f.open(f.successor, f.owner);
+        const predecessor = holder === "predecessor" ? f.predecessor : f.successor;
+        yield* f.open(predecessor);
+        const token = rawMcpToken(yield* f.config);
+        yield* f.manager.detach({ providerSessionId: predecessor, threadId: f.threadId });
+
+        yield* Ref.set(armed, true);
+        const attach = yield* f.open(f.successor).pipe(Effect.exit, Effect.forkChild);
+        yield* Deferred.await(paused);
+        if (holder === "predecessor") yield* f.manager.close(predecessor);
+        assert.isTrue((yield* f.registry.resolve(token)) !== undefined);
+        yield* Deferred.succeed(finish, undefined);
+        assert.isTrue(Exit.isFailure(yield* Fiber.join(attach)));
+        assert.isTrue(yield* f.manager.isLive(f.successor));
+        const stillHeld = holder === "same runtime";
+        assert.equal((yield* f.registry.resolve(token)) !== undefined, stillHeld);
+        assert.equal((yield* f.config) !== undefined, stillHeld);
+        yield* f.manager.close(f.successor);
+        assert.isTrue((yield* f.registry.resolve(token)) === undefined);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            pauseAttachWrite: {
+              armed,
+              paused,
+              finish: Deferred.await(finish).pipe(
+                Effect.andThen(Effect.fail(new EventSink.EventSinkWriteError({ eventCount: 1 }))),
+              ),
+            },
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect.each(["close", "idle", "shutdown"] as const)(
+  "ProviderSessionManagerV2 rejects an MCP attachment racing %s during preparation",
+  (ending) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const armed = yield* Ref.make(false);
+      const issued = yield* Deferred.make<McpSessionRegistry.McpIssuedCredential>();
+      const finish = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const f = yield* mcpHandoffFixture;
+        yield* f.open(f.successor, f.owner);
+        const ownerToken = rawMcpToken(yield* f.ownerConfig);
+        yield* Ref.set(armed, true);
+        const attach = yield* f.open(f.successor).pipe(Effect.exit, Effect.forkChild);
+        const token = rawMcpToken((yield* Deferred.await(issued)).config);
+
+        switch (ending) {
+          case "close":
+            yield* f.manager.close(f.successor);
+            break;
+          case "idle":
+            yield* TestClock.adjust("1 second");
+            break;
+          case "shutdown":
+            yield* f.manager.shutdown;
+            break;
+        }
+        assert.isFalse(yield* f.manager.isLive(f.successor));
+        assert.isTrue((yield* f.registry.resolve(ownerToken)) === undefined);
+        assert.isTrue((yield* f.ownerConfig) === undefined);
+        yield* Deferred.succeed(finish, undefined);
+        const result = yield* Fiber.join(attach);
+        assert.isTrue((yield* f.registry.resolve(token)) === undefined, "orphaned credential");
+        assert.isTrue((yield* f.config) === undefined, "orphaned configuration");
+        assert.isTrue(Exit.isFailure(result), "attachment returned a released runtime");
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1_000,
+            mcpRegistryLayer: layerInterceptMcpIssue((issue) =>
+              issue.pipe(
+                Effect.tap((record) =>
+                  Ref.getAndSet(armed, false).pipe(
+                    Effect.flatMap((pause) =>
+                      pause
+                        ? Deferred.succeed(issued, record).pipe(
+                            Effect.andThen(Deferred.await(finish)),
+                          )
+                        : Effect.void,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect.each([
+  "issue",
+  "before adapter open",
+  "after adapter open",
+  "shared attach issue",
+] as const)("ProviderSessionManagerV2 drops the MCP reservation on interruption at %s", (phase) =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    const issued = yield* Deferred.make<McpSessionRegistry.McpIssuedCredential>();
+    let armed = false;
+    yield* Effect.gen(function* () {
+      const f = yield* mcpHandoffFixture;
+      const shared = phase === "shared attach issue";
+      if (shared) yield* f.open(f.successor, f.owner);
+
+      armed = true;
+      const opening = yield* f.open(f.successor).pipe(Effect.forkChild);
+      const result = yield* Fiber.await(opening);
+      assert.isTrue(Exit.isFailure(result) && Cause.hasInterruptsOnly(result.cause));
+      assert.equal(yield* f.manager.isLive(f.successor), shared);
+      const token = rawMcpToken((yield* Deferred.await(issued)).config);
+      assert.isTrue(
+        (yield* f.registry.resolve(token)) === undefined,
+        "interrupted credential still resolves",
+      );
+      assert.isTrue((yield* f.config) === undefined);
+      if (shared) yield* f.manager.close(f.successor);
+      if (phase === "after adapter open") assert.equal((yield* Ref.get(state)).closeCount, 1);
+      yield* f.open(f.predecessor);
+      const replacement = rawMcpToken(yield* f.config);
+      yield* f.manager.close(f.predecessor);
+      assert.isTrue((yield* f.registry.resolve(replacement)) === undefined);
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          state,
+          idleTimeoutMs: 60_000,
+          beforeReadSession: () => {
+            if (phase === "after adapter open" && armed) {
+              armed = false;
+              Fiber.getCurrent()?.interruptUnsafe();
+            }
+          },
+          mcpRegistryLayer: layerInterceptMcpIssue((issue) =>
+            issue.pipe(
+              Effect.tap((record) =>
+                !armed
+                  ? Effect.void
+                  : Deferred.succeed(issued, record).pipe(
+                      Effect.andThen(
+                        Effect.withFiber((fiber) =>
+                          Effect.sync(() => {
+                            if (phase === "issue" || phase === "shared attach issue") {
+                              armed = false;
+                              fiber.interruptUnsafe();
+                            }
+                          }),
+                        ),
+                      ),
+                    ),
+              ),
+            ),
+          ),
+        }),
+      ),
+      Effect.provideService(AgentScope, {
+        ...AgentScope.defaultValue(),
+        clear: () =>
+          Effect.suspend(() => {
+            if (phase !== "before adapter open" || !armed) return Effect.void;
+            armed = false;
+            return Effect.interrupt;
+          }),
+      }),
+    );
+  }),
 );
 
 it.effect("ProviderSessionManagerV2 terminal detach revokes the thread's MCP credential", () =>
