@@ -18,6 +18,8 @@ import {
   wsConnectTeamMembers as members,
   wsConnectTeams as teams,
 } from "../persistence/wsConnectTeamSchema.ts";
+import { wsTeamHostGrants } from "../persistence/wsTeamHostSchema.ts";
+import { revokeTeamHostGrants } from "../team-hosts/revokeTeamHostGrants.ts";
 import { requireEligibleTeamAdmin, requireInstallationAdmin } from "./AdminGuard.ts";
 import { type Failure, LocalAuthError, persisted } from "./AuthErrors.ts";
 import { appendAuditEvent } from "./AuditRecord.ts";
@@ -200,10 +202,7 @@ const make = Effect.gen(function* () {
       WITH revoked AS (DELETE FROM ws_team_host_link_challenges WHERE team_id = ${id} RETURNING 1)
       SELECT count(*)::integer AS count FROM revoked
     `;
-    const [grants] = yield* db.$client<{ readonly count: number }>`
-      WITH revoked AS (DELETE FROM ws_team_host_grants WHERE team_id = ${id} RETURNING 1)
-      SELECT count(*)::integer AS count FROM revoked
-    `;
+    const grantsRevoked = yield* revokeTeamHostGrants(db, eq(wsTeamHostGrants.teamId, id));
     // Keep the first-team anchor marker for the legacy enrollment and grant workflow.
     const [links] = yield* db.$client<{ readonly count: number }>`
       WITH revoked AS (
@@ -216,7 +215,7 @@ const make = Effect.gen(function* () {
       SELECT count(*)::integer AS count FROM revoked
     `;
     return {
-      grantsRevoked: grants?.count ?? 0,
+      grantsRevoked,
       linksRevoked: links?.count ?? 0,
       challengesRevoked: challenges?.count ?? 0,
     };
