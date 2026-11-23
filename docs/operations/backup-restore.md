@@ -127,7 +127,7 @@ unavailable, use the backup host's version records to choose the PostgreSQL majo
 ### Recover a forgotten administrator password
 
 Run the recovery command with `vp` from `infra/relay` on the relay host. Point
-`WS_CONNECT_DATABASE_URL` at the existing migrated relay database. Set
+`WS_CONNECT_DATABASE_URL` at the existing relay database. Set
 `admin_username` to the administrator's username and use `admin_password_file`
 for a private file containing one new UTF-8 password line of at least 12 Unicode
 characters and at most 256 bytes.
@@ -136,9 +136,11 @@ characters and at most 256 bytes.
 vp run self-hosted:reset-admin-password -- "$admin_username" --password-stdin < "$admin_password_file"
 ```
 
-The command changes that admin's password and revokes their sessions in one
-transaction. It refuses unknown usernames and member accounts. Remove the temporary
-password file after use and sign in again with the new password.
+The command applies pending relay migrations before checking the account. An
+enabled installation administrator with an active account can recover access.
+The command changes the password, revokes the administrator's sessions, and
+records the recovery in one transaction. Remove the temporary password file
+after use and sign in again with the new password.
 
 ## One T3 environment
 
