@@ -82,8 +82,18 @@ const IMAGE_TYPE_VALUES = new Set([
   "local_image",
 ]);
 const IMAGE_GENERATION_TYPE_VALUES = new Set(["imagegeneration", "image_generation_call"]);
-const IMAGE_PARENT_KEYS = new Set(["image", "inlinedata", "inline_data", "image_url", "imageurl"]);
-const OPAQUE_BASE64_KEYS = new Set(["dataBase64", "deltaBase64"]);
+const IMAGE_DESCRIPTOR_KEYS = new Set([
+  "source",
+  "file",
+  "url",
+  "uri",
+  "image",
+  "imageUrl",
+  "image_url",
+  "inlineData",
+  "inline_data",
+]);
+const OPAQUE_BASE64_KEYS = new Set(["dataBase64", "deltaBase64", "b64_json", "b64Json"]);
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const MIGHT_CONTAIN_MEDIA_JSON_HINT =
   /image|base64|data:|inlinedata|inline_data|b64_json|b64json|buffer|blob|\\u/i;
@@ -104,6 +114,7 @@ type OmittedMediaMetadata = {
   readonly mimeType?: string;
   readonly approxBytes?: number;
 };
+type ImageContext = "image" | "cursor-generation-result" | "cursor-generation-value";
 
 const OPAQUE_OMITTED_MEDIA = Object.freeze({ omittedMedia: true } as const);
 const UNREADABLE = Symbol("unreadable provider diagnostic");
@@ -825,8 +836,7 @@ function sanitizePlainValue(
   value: LogValue,
   depth = 0,
   jsonDepth = 0,
-  parentKey?: string,
-  inImageContext = false,
+  context?: ImageContext,
 ): LogValue {
   if (depth > MAX_RECORD_DEPTH) return OPAQUE_OMITTED_MEDIA;
   if (typeof value === "string") {
@@ -860,14 +870,12 @@ function sanitizePlainValue(
     (typeof value.uri === "string" ? base64ImageMime(value.blob) : undefined);
   const generation = IMAGE_GENERATION_TYPE_VALUES.has(type);
   const image =
-    inImageContext ||
-    (parentKey !== undefined && IMAGE_PARENT_KEYS.has(parentKey.toLowerCase())) ||
+    context === "image" ||
     IMAGE_TYPE_VALUES.has(type) ||
     mimeType !== undefined ||
-    value.b64_json !== undefined ||
-    value.b64Json !== undefined ||
-    value.imageData !== undefined ||
-    value.image_data !== undefined;
+    (context === "cursor-generation-value" &&
+      ((typeof value.imageData === "string" && value.imageData.length > 0) ||
+        (typeof value.image_data === "string" && value.image_data.length > 0)));
   let changed = false;
   let omitted: OmittedMediaMetadata | undefined;
   let reserved: Set<string> | undefined;
@@ -904,12 +912,17 @@ function sanitizePlainValue(
       reserved.add(safeKey);
     }
 
-    const imageChild = image && (key === "source" || key === "file");
+    let childContext: ImageContext | undefined;
+    if (image && IMAGE_DESCRIPTOR_KEYS.has(key)) childContext = "image";
+    if (type === "generateimage" && key === "result") childContext = "cursor-generation-result";
+    if (context === "cursor-generation-result" && key === "value") {
+      childContext = "cursor-generation-value";
+    }
     const binaryMime = OPAQUE_BASE64_KEYS.has(key) ? base64ImageMime(entry) : undefined;
     const cleaned =
       binaryMime !== undefined && typeof entry === "string"
         ? makeOmittedMedia(binaryMime, approxBase64Bytes(entry, 0, entry.length))
-        : sanitizePlainValue(entry, depth + 1, jsonDepth, key, imageChild);
+        : sanitizePlainValue(entry, depth + 1, jsonDepth, childContext);
     changed ||= cleaned !== entry;
     entries.push([safeKey, cleaned]);
   }
