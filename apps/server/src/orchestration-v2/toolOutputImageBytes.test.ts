@@ -507,7 +507,7 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       ...notice,
       title: "Notice: [image omitted]",
       message: "Notice: [image omitted]",
-      mcpSignIn: { server: "srv [image omitted]" },
+      mcpSignIn: notice.mcpSignIn,
     });
     expect(stripUnservedProviderTurnItemImageBytes(errorItem)).toEqual({
       ...errorItem,
@@ -537,22 +537,17 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
           ...userInput.questions[0],
           header: "Header [image omitted]",
           question: "Pick one: [image omitted]",
-          initialAnswer: "Init [image omitted]",
           options: [
             {
               label: "Opt [image omitted]",
               description: "Desc [image omitted]",
-              value: "val [image omitted]",
+              value: userInput.questions[0]?.options[0]?.value,
               preview: "[image omitted]",
             },
           ],
           formField: {
-            kind: "choice",
+            ...userInput.questions[0]?.formField,
             prompt: "Choose [image omitted]",
-            initialOptionValues: ["val [image omitted]"],
-            skipOptionValue: "skip [image omitted]",
-            unlabelledOptionValues: ["unlabelled [image omitted]"],
-            disabledOptionValues: ["disabled [image omitted]"],
           },
         },
         {

@@ -331,9 +331,8 @@ export function stripProviderSessionImageBytes(
     session.extensionStatuses === undefined
       ? undefined
       : stripArray(session.extensionStatuses, (entry) => {
-          const key = stripProviderMediaText(entry.key);
           const text = stripProviderMediaText(entry.text);
-          return key === entry.key && text === entry.text ? entry : { ...entry, key, text };
+          return text === entry.text ? entry : { ...entry, text };
         });
   return lastError === session.lastError && extensionStatuses === session.extensionStatuses
     ? session
@@ -413,58 +412,13 @@ function stripApprovalOption(option: ProviderApprovalOption): ProviderApprovalOp
 function stripUserInputQuestionOption(
   option: OrchestrationV2UserInputQuestion["options"][number],
 ): OrchestrationV2UserInputQuestion["options"][number] {
-  const label = stripProviderMediaText(option.label);
+  // Without an explicit value, both clients submit the visible label.
+  const label = option.value === undefined ? option.label : stripProviderMediaText(option.label);
   const description = stripProviderMediaText(option.description);
-  const value = stripOptionalText(option.value);
   const preview = stripOptionalText(option.preview);
-  return label === option.label &&
-    description === option.description &&
-    value === option.value &&
-    preview === option.preview
+  return label === option.label && description === option.description && preview === option.preview
     ? option
-    : {
-        ...option,
-        label,
-        description,
-        ...(value === undefined ? {} : { value }),
-        ...(preview === undefined ? {} : { preview }),
-      };
-}
-
-function stripUserInputFormField(
-  formField: NonNullable<OrchestrationV2UserInputQuestion["formField"]>,
-): NonNullable<OrchestrationV2UserInputQuestion["formField"]> {
-  const prompt = stripOptionalText(formField.prompt);
-  if (formField.kind === "text") {
-    return prompt === formField.prompt ? formField : { ...formField, prompt };
-  }
-  const initialOptionValues =
-    formField.initialOptionValues === undefined
-      ? undefined
-      : stripArray(formField.initialOptionValues, stripProviderMediaText);
-  const skipOptionValue = stripOptionalText(formField.skipOptionValue);
-  const unlabelledOptionValues =
-    formField.unlabelledOptionValues === undefined
-      ? undefined
-      : stripArray(formField.unlabelledOptionValues, stripProviderMediaText);
-  const disabledOptionValues =
-    formField.disabledOptionValues === undefined
-      ? undefined
-      : stripArray(formField.disabledOptionValues, stripProviderMediaText);
-  return prompt === formField.prompt &&
-    initialOptionValues === formField.initialOptionValues &&
-    skipOptionValue === formField.skipOptionValue &&
-    unlabelledOptionValues === formField.unlabelledOptionValues &&
-    disabledOptionValues === formField.disabledOptionValues
-    ? formField
-    : {
-        ...formField,
-        ...(prompt === undefined ? {} : { prompt }),
-        ...(initialOptionValues === undefined ? {} : { initialOptionValues }),
-        ...(skipOptionValue === undefined ? {} : { skipOptionValue }),
-        ...(unlabelledOptionValues === undefined ? {} : { unlabelledOptionValues }),
-        ...(disabledOptionValues === undefined ? {} : { disabledOptionValues }),
-      };
+    : { ...option, label, description, ...(preview === undefined ? {} : { preview }) };
 }
 
 function stripUserInputQuestion(
@@ -472,13 +426,14 @@ function stripUserInputQuestion(
 ): OrchestrationV2UserInputQuestion {
   const header = stripProviderMediaText(question.header);
   const text = stripProviderMediaText(question.question);
-  const initialAnswer = stripOptionalText(question.initialAnswer);
   const options = stripArray(question.options, stripUserInputQuestionOption);
+  const prompt = stripOptionalText(question.formField?.prompt);
   const formField =
-    question.formField === undefined ? undefined : stripUserInputFormField(question.formField);
+    question.formField === undefined || prompt === question.formField.prompt
+      ? question.formField
+      : { ...question.formField, prompt };
   return header === question.header &&
     text === question.question &&
-    initialAnswer === question.initialAnswer &&
     options === question.options &&
     formField === question.formField
     ? question
@@ -486,7 +441,6 @@ function stripUserInputQuestion(
         ...question,
         header,
         question: text,
-        ...(initialAnswer === undefined ? {} : { initialAnswer }),
         options,
         ...(formField === undefined ? {} : { formField }),
       };
@@ -575,23 +529,7 @@ export function stripUnservedProviderTurnItemImageBytes(
     case "system_notice": {
       const title = stripNullableText(item.title);
       const message = stripProviderMediaText(item.message);
-      const mcpSignIn =
-        item.mcpSignIn === undefined
-          ? undefined
-          : (() => {
-              const server = stripProviderMediaText(item.mcpSignIn.server);
-              return server === item.mcpSignIn.server
-                ? item.mcpSignIn
-                : { ...item.mcpSignIn, server };
-            })();
-      return title === item.title && message === item.message && mcpSignIn === item.mcpSignIn
-        ? item
-        : {
-            ...item,
-            title,
-            message,
-            ...(mcpSignIn === undefined ? {} : { mcpSignIn }),
-          };
+      return title === item.title && message === item.message ? item : { ...item, title, message };
     }
     case "compaction": {
       const title = stripNullableText(item.title);
