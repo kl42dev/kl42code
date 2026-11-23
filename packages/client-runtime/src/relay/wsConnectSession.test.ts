@@ -828,6 +828,37 @@ describe("WS Connect upgraded settings", () => {
     ]);
   });
 
+  it("decodes a closed Library deletion preview with a count of links", async () => {
+    const { controller, fetch, registry } = fixture();
+    const preview = {
+      library: {
+        userId: member.userId,
+        username: member.username,
+        closedAt: expiresAt,
+        disposition: "kept",
+      },
+      revisions: 1,
+      projects: 2,
+      placementsToUnlink: 3,
+      confirmation: "P".repeat(43),
+    };
+    fetch
+      .mockResolvedValueOnce(capabilities())
+      .mockResolvedValueOnce(auth(admin, firstToken))
+      .mockResolvedValueOnce(Response.json(preview));
+    await controller.discoverSettings();
+    await controller.signIn(credentials);
+
+    const settings = registry.get(wsConnectSettingsSessionAtom)!;
+    expect(await settings.previewLibraryDelete(member.userId)).toEqual({
+      status: "ok",
+      value: preview,
+    });
+    expect(fetch.mock.calls[2]?.[0]).toBe(
+      `${origin}/v1/ws-connect/admin/closed-libraries/${member.userId}/delete-preview`,
+    );
+  });
+
   it("scopes the action record route and cursor to the requested team and filters", async () => {
     const { controller, fetch, registry } = fixture();
     fetch

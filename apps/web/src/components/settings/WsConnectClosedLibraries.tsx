@@ -556,10 +556,13 @@ function LibraryDisposition({
               {review.kind === "transfer" ? <TransferDetails plan={review.plan} /> : null}
               <p className="text-sm">
                 {gt("{count} project links will be removed. Copies on other devices are kept.", {
-                  count: review.plan.placementsToUnlink.length,
+                  count:
+                    review.kind === "transfer"
+                      ? review.plan.placementsToUnlink.length
+                      : review.plan.placementsToUnlink,
                 })}
               </p>
-              {review.plan.placementsToUnlink.length > 0 ? (
+              {review.kind === "transfer" && review.plan.placementsToUnlink.length > 0 ? (
                 <WsConnectPagedList
                   items={review.plan.placementsToUnlink}
                   renderItem={(item) => (
