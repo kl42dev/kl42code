@@ -1,8 +1,12 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import {
   TEAM_HOST_CHALLENGE_TYP,
+  TEAM_HOST_LINK_CHALLENGE_TYP,
+  TEAM_HOST_PERMISSIONS,
   teamHostEnvironmentAudience,
+  teamHostLinkVisibilityNotice,
 } from "@t3tools/contracts/teamHostAccess";
+import * as DateTime from "effect/DateTime";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -240,6 +244,7 @@ describe("team host administration", () => {
         generation: 0,
         canApproveViewer: true,
         canApproveOperator: true,
+        supportsLinkApproval: false,
       });
       const registry = AtomRegistry.make();
       try {
@@ -469,5 +474,364 @@ describe("team host administration", () => {
       { expectedVersion: 0, enabled: true, profile: "viewer" },
       { expectedVersion: 2, enabled: false, profile: "viewer" },
     ]);
+  });
+
+  it("runs scoped extra-team link approval with visibility notice, updates grants by approvalId, and reports partial detach", async () => {
+    const teamA = "11111111-1111-4111-8111-111111111111";
+    const teamB = "22222222-2222-4222-8222-222222222222";
+    const memberUser = {
+      userId: "33333333-3333-4333-8333-333333333333",
+      username: "bob",
+      role: "member" as const,
+      enabled: true,
+    };
+    const makeLinkChallenge = (approvalId: string, profile: "viewer" | "trusted-operator") => {
+      const header = Buffer.from(
+        JSON.stringify({ alg: "EdDSA", typ: TEAM_HOST_LINK_CHALLENGE_TYP }),
+      ).toString("base64url");
+      const claims = Buffer.from(
+        JSON.stringify({
+          iss: enrollment.relayIssuer,
+          aud: teamHostEnvironmentAudience(environmentId),
+          jti: `jti-${approvalId}`,
+          iat: 1000,
+          exp: 1300,
+          sub: user.userId,
+          teamId: teamB,
+          teamName: "Beta",
+          environmentId,
+          enrollmentId,
+          approvalId,
+          profile,
+          permissions: TEAM_HOST_PERMISSIONS[profile],
+        }),
+      ).toString("base64url");
+      return Redacted.make(`${header}.${claims}.AA`);
+    };
+
+    const { registry, session, relay: baseRelay, host: baseHost } = setup();
+    let betaLink: {
+      readonly teamId: string;
+      readonly environmentId: EnvironmentId;
+      readonly enrollmentId: string;
+      readonly approvalId: string;
+      readonly profile: "viewer" | "trusted-operator";
+      readonly permissions:
+        | readonly ["orchestration:read"]
+        | readonly ["orchestration:read", "orchestration:operate"];
+    } | null = null;
+    const hostLinks: Array<{
+      readonly enrollmentId: string;
+      readonly teamId: string;
+      readonly teamName: string;
+      readonly approvalId: string;
+      readonly profile: "viewer" | "trusted-operator";
+      readonly permissions:
+        | readonly ["orchestration:read"]
+        | readonly ["orchestration:read", "orchestration:operate"];
+      readonly approvedAt: DateTime.Utc;
+    }> = [];
+    const anchorEnrollment = {
+      ...enrollment,
+      teamId: teamA,
+      profile: "trusted-operator" as const,
+      permissions: TEAM_HOST_PERMISSIONS["trusted-operator"],
+    };
+
+    const relay: TeamHostRelayAdmin = {
+      ...baseRelay,
+      capabilities: vi.fn(async () => ({ teamsV1: true, teamHostLinksV1: true })),
+      listMyTeams: vi.fn(async () => [
+        { id: teamA, name: "Alpha", archivedAt: null, legacyDefault: true, role: "admin" as const },
+        { id: teamB, name: "Beta", archivedAt: null, legacyDefault: false, role: "admin" as const },
+      ]),
+      listTeamMembers: vi.fn(async () => [memberUser]),
+      listTeamDirectory: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        hosts: [],
+        links:
+          selectedTeamId === teamA
+            ? [
+                {
+                  teamId: teamA,
+                  environmentId,
+                  enrollmentId,
+                  approvalId: null,
+                  profile: "trusted-operator" as const,
+                  permissions: TEAM_HOST_PERMISSIONS["trusted-operator"],
+                },
+              ]
+            : betaLink
+              ? [betaLink]
+              : [],
+      })),
+      listScopedEnrollments: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        enrollments: selectedTeamId === teamA ? [active] : [],
+      })),
+      startLink: vi.fn<NonNullable<TeamHostRelayAdmin["startLink"]>>(
+        async (_headers, selectedTeamId, targetEnrollmentId, profile) => ({
+          teamId: selectedTeamId,
+          teamName: "Beta",
+          environmentId,
+          enrollmentId: targetEnrollmentId,
+          approvalId: "approval-b-1",
+          profile,
+          permissions: TEAM_HOST_PERMISSIONS[profile],
+          challenge: makeLinkChallenge("approval-b-1", profile),
+          challengeExpiresAt,
+        }),
+      ),
+      completeLink: vi.fn<NonNullable<TeamHostRelayAdmin["completeLink"]>>(
+        async (_headers, selectedTeamId, targetEnrollmentId) => {
+          betaLink = {
+            teamId: selectedTeamId,
+            environmentId,
+            enrollmentId: targetEnrollmentId,
+            approvalId: "approval-b-1",
+            profile: "trusted-operator",
+            permissions: TEAM_HOST_PERMISSIONS["trusted-operator"],
+          };
+          return betaLink;
+        },
+      ),
+      detachLink: vi.fn<NonNullable<TeamHostRelayAdmin["detachLink"]>>(
+        async (_headers, selectedTeamId, targetEnrollmentId) => {
+          betaLink = null;
+          return { teamId: selectedTeamId, enrollmentId: targetEnrollmentId, detached: true };
+        },
+      ),
+      listScopedGrants: vi.fn<NonNullable<TeamHostRelayAdmin["listScopedGrants"]>>(
+        async (_headers, selectedTeamId) => ({
+          approvalId: selectedTeamId === teamB ? (betaLink?.approvalId ?? null) : null,
+          grants: [],
+        }),
+      ),
+      setScopedGrant: vi.fn<NonNullable<TeamHostRelayAdmin["setScopedGrant"]>>(
+        async (_headers, selectedTeamId, targetEnrollmentId, accountId, body) => ({
+          teamId: selectedTeamId,
+          enrollmentId: targetEnrollmentId,
+          approvalId: body.expectedApprovalId,
+          accountId,
+          grantId: "grant-b-1",
+          version: body.expectedVersion + 1,
+          enabled: body.enabled,
+          profile: body.profile ?? "viewer",
+          permissions: TEAM_HOST_PERMISSIONS[body.profile ?? "viewer"],
+        }),
+      ),
+      keyFingerprint: vi.fn(async () => "relay-fingerprint"),
+    };
+    const host: TeamHostTrustedAdmin = {
+      ...baseHost,
+      supportsLinkApproval: true,
+      status: vi.fn(async () => ({
+        enrollment: anchorEnrollment,
+        hostKeyThumbprint,
+        links: [...hostLinks],
+      })),
+      approveLink: vi.fn<NonNullable<TeamHostTrustedAdmin["approveLink"]>>(
+        async (_assertCurrent, request) => {
+          const link = {
+            enrollmentId: request.enrollmentId,
+            teamId: request.teamId,
+            teamName: request.teamName,
+            approvalId: "approval-b-1",
+            profile: request.profile,
+            permissions: TEAM_HOST_PERMISSIONS[request.profile],
+            approvedAt: DateTime.makeUnsafe("2026-11-23T00:00:00.000Z"),
+          };
+          hostLinks.push(link);
+          return {
+            link,
+            proof: Redacted.make("host-link-proof"),
+            visibility: teamHostLinkVisibilityNotice({
+              teamId: request.teamId,
+              teamName: request.teamName,
+              profile: request.profile,
+            }),
+          };
+        },
+      ),
+      detachLink: vi.fn<NonNullable<TeamHostTrustedAdmin["detachLink"]>>(
+        async (_assertCurrent, request) => ({
+          enrollmentId: request.enrollmentId,
+          teamId: request.teamId,
+          detached: true,
+        }),
+      ),
+    };
+
+    const controller = createTeamHostAdminController({
+      relay,
+      registry,
+      session,
+      host: () => host,
+    });
+    await controller.refresh();
+    await controller.select(environmentId);
+    await controller.selectTeam(teamB);
+
+    await controller.startLink(enrollmentId, "trusted-operator");
+    const pendingSnap = controller.getSnapshot();
+    expect(pendingSnap.pendingLink?.teamName).toBe("Beta");
+    expect(pendingSnap.hostLinkReview?.teamName).toBe("Beta");
+    expect(pendingSnap.hostLinkReview?.visibility.operatorRunsAgentsAsHostUser).toBe(true);
+    expect(pendingSnap.hostLinkReview?.visibility.sharedThreads).toBe(true);
+    expect(controller.readPendingLinkChallenge()).toBeTruthy();
+
+    await controller.approveLinkOnHost();
+    expect(controller.getSnapshot().pendingLink?.hostApproved).toBe(true);
+    expect(controller.readHostApprovalProof()).toBe("host-link-proof");
+
+    await controller.completeLink();
+    expect(controller.getSnapshot().pendingLink).toBeNull();
+    expect(controller.readPendingLinkChallenge()).toBeNull();
+    expect(controller.readHostApprovalProof()).toBeNull();
+    expect(controller.getSnapshot().grantsApprovalId).toBe("approval-b-1");
+
+    await controller.setGrant(enrollmentId, memberUser, 0, "viewer");
+    expect(relay.setScopedGrant).toHaveBeenCalledWith(
+      { authorization: "Bearer relay-session" },
+      teamB,
+      enrollmentId,
+      memberUser.userId,
+      {
+        expectedVersion: 0,
+        enabled: true,
+        profile: "viewer",
+        expectedApprovalId: "approval-b-1",
+      },
+    );
+
+    // Partial detach: host fails while relay succeeds -> reported explicitly as partial.
+    vi.mocked(host.detachLink!).mockRejectedValueOnce(
+      new TeamHostAdminError({ reason: "unavailable" }),
+    );
+    await controller.detachLink(enrollmentId, teamB, "Beta");
+    expect(controller.getSnapshot().detachResult).toEqual({
+      teamId: teamB,
+      teamName: "Beta",
+      enrollmentId,
+      relay: "detached",
+      host: "failed",
+      hostError: "unavailable",
+    });
+
+    // Retry detach when host recovers: relay already detached, host succeeds.
+    await controller.detachLink(enrollmentId, teamB, "Beta");
+    expect(controller.getSnapshot().detachResult).toEqual({
+      teamId: teamB,
+      teamName: "Beta",
+      enrollmentId,
+      relay: "detached",
+      host: "detached",
+    });
+  });
+
+  it("drops a late response from team A after switching to team B and rejects older hosts for extra links", async () => {
+    const teamA = "11111111-1111-4111-8111-111111111111";
+    const teamB = "22222222-2222-4222-8222-222222222222";
+    const teamADirectory =
+      Promise.withResolvers<
+        Awaited<ReturnType<NonNullable<TeamHostRelayAdmin["listTeamDirectory"]>>>
+      >();
+    const { registry, session, relay: baseRelay, host: baseHost } = setup();
+    const relay: TeamHostRelayAdmin = {
+      ...baseRelay,
+      capabilities: vi.fn(async () => ({ teamsV1: true, teamHostLinksV1: true })),
+      listMyTeams: vi.fn(async () => [
+        { id: teamA, name: "Alpha", archivedAt: null, legacyDefault: true, role: "admin" as const },
+        { id: teamB, name: "Beta", archivedAt: null, legacyDefault: false, role: "admin" as const },
+      ]),
+      listTeamMembers: vi.fn(async () => []),
+      listTeamDirectory: vi.fn(async (_headers, selectedTeamId) => {
+        if (selectedTeamId === teamA) return teamADirectory.promise;
+        return {
+          teamId: teamB,
+          hosts: [],
+          links: [
+            {
+              teamId: teamB,
+              environmentId,
+              enrollmentId,
+              approvalId: "approval-b-1",
+              profile: "viewer" as const,
+              permissions: TEAM_HOST_PERMISSIONS.viewer,
+            },
+          ],
+        };
+      }),
+      listScopedEnrollments: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        enrollments: [],
+      })),
+      listScopedGrants: vi.fn(async () => ({ approvalId: "approval-b-1", grants: [] })),
+    };
+    const host: TeamHostTrustedAdmin = {
+      ...baseHost,
+      supportsLinkApproval: false,
+      status: vi.fn(async () => ({
+        enrollment: { ...enrollment, teamId: teamA },
+        hostKeyThumbprint,
+      })),
+    };
+    const controller = createTeamHostAdminController({
+      relay,
+      registry,
+      session,
+      host: () => host,
+    });
+
+    const firstRefresh = controller.refresh();
+    await vi.waitFor(() => expect(controller.getSnapshot().selectedTeamId).toBe(teamA));
+    // Switch to teamB while teamA's directory response is still in flight.
+    await controller.selectTeam(teamB);
+    expect(controller.getSnapshot().teamLinks?.map((l) => l.teamId)).toEqual([teamB]);
+
+    // Now resolve the stale teamA response and verify it is dropped.
+    teamADirectory.resolve({
+      teamId: teamA,
+      hosts: [],
+      links: [
+        {
+          teamId: teamA,
+          environmentId,
+          enrollmentId: "enrollment-a",
+          approvalId: null,
+          profile: "viewer",
+          permissions: TEAM_HOST_PERMISSIONS.viewer,
+        },
+      ],
+    });
+    await firstRefresh;
+    expect(controller.getSnapshot().selectedTeamId).toBe(teamB);
+    expect(controller.getSnapshot().teamLinks?.map((l) => l.teamId)).toEqual([teamB]);
+
+    // Older host without supportsLinkApproval refuses reviewing an extra-team challenge.
+    await controller.select(environmentId);
+    const header = Buffer.from(
+      JSON.stringify({ alg: "EdDSA", typ: TEAM_HOST_LINK_CHALLENGE_TYP }),
+    ).toString("base64url");
+    const claims = Buffer.from(
+      JSON.stringify({
+        iss: enrollment.relayIssuer,
+        aud: teamHostEnvironmentAudience(environmentId),
+        jti: "jti-old-host",
+        iat: 1000,
+        exp: 1300,
+        sub: user.userId,
+        teamId: teamB,
+        teamName: "Beta",
+        environmentId,
+        enrollmentId,
+        approvalId: "approval-b-1",
+        profile: "viewer",
+        permissions: TEAM_HOST_PERMISSIONS.viewer,
+      }),
+    ).toString("base64url");
+    await controller.reviewLinkChallenge(`${header}.${claims}.AA`);
+    expect(controller.getSnapshot().hostError).toBe("unsupportedHost");
+    expect(controller.getSnapshot().hostLinkReview).toBeNull();
   });
 });

@@ -11,8 +11,12 @@ import {
 import {
   TEAM_HOST_ACCESS_VERSION,
   TEAM_HOST_ENROLLMENT_TYP,
+  TEAM_HOST_LINK_APPROVAL_TYP,
+  TEAM_HOST_LINK_APPROVAL_VERSION,
   TeamHostEnrollmentProofClaims,
+  TeamHostLinkApprovalProofClaims,
   teamHostEnvironmentAudience,
+  teamHostProfileForPermissions,
 } from "@t3tools/contracts/teamHostAccess";
 import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
 import { importRelayPublicKey, verifyCompactRelaySignature } from "@t3tools/shared/relayJwt";
@@ -88,6 +92,8 @@ export function createTeamHostAdminEnvironmentAccess<R, E>(
         generation: connection[0].generation,
         canApproveViewer: sessionGrantsScope(auth, AuthOrchestrationReadScope),
         canApproveOperator: sessionGrantsScope(auth, AuthOrchestrationOperateScope),
+        supportsLinkApproval:
+          prepared.descriptor.capabilities.teamHostLinkApproval === TEAM_HOST_LINK_APPROVAL_VERSION,
       };
     }),
   );
@@ -111,7 +117,8 @@ function captureTeamHostAdminEnvironment<R, E>(
       current.generation === reviewed.generation &&
       current.origin === reviewed.origin &&
       current.canApproveViewer === reviewed.canApproveViewer &&
-      current.canApproveOperator === reviewed.canApproveOperator
+      current.canApproveOperator === reviewed.canApproveOperator &&
+      current.supportsLinkApproval === reviewed.supportsLinkApproval
     );
   };
 
@@ -185,12 +192,14 @@ function captureTeamHostAdminEnvironment<R, E>(
     run,
     canApproveViewer: reviewed.canApproveViewer,
     canApproveOperator: reviewed.canApproveOperator,
+    supportsLinkApproval: reviewed.supportsLinkApproval,
   };
 }
 
 const isConflict = Schema.is(EnvironmentHttpConflictError);
 const isForbidden = Schema.is(EnvironmentHttpForbiddenError);
 const decodeProofClaims = Schema.decodeUnknownEffect(TeamHostEnrollmentProofClaims);
+const decodeLinkProofClaims = Schema.decodeUnknownEffect(TeamHostLinkApprovalProofClaims);
 const hostRequestOptions = {
   group: "teamHost",
   requestInit: { credentials: "omit", redirect: "error", cache: "no-store" },
@@ -236,6 +245,7 @@ export function createTeamHostTrustedAdmin<R, E>(input: {
     isCurrent: connection.isCurrent,
     canApproveViewer: connection.canApproveViewer,
     canApproveOperator: connection.canApproveOperator,
+    supportsLinkApproval: connection.supportsLinkApproval,
     status: (assertCurrent) =>
       connection.run(
         assertCurrent,
@@ -312,6 +322,79 @@ export function createTeamHostTrustedAdmin<R, E>(input: {
           Effect.asVoid,
           Effect.mapError((error) => hostRequestFailure(error)),
         ),
+      ),
+    approveLink: (assertCurrent, request, expectedRelayKeyThumbprint, expectedChallenge) =>
+      connection.run(
+        assertCurrent,
+        Effect.gen(function* () {
+          if (!connection.supportsLinkApproval) {
+            return yield* new TeamHostAdminError({ reason: "unsupportedHost" });
+          }
+          const approved = yield* executeConnectedEnvironmentHttpRequest({
+            ...hostRequestOptions,
+            method: "POST",
+            url: (urls) => urls.approveLink(),
+            request: ({ client, headers }) => client.approveLink({ headers, payload: request }),
+          }).pipe(Effect.mapError((error) => hostRequestFailure(error, true)));
+          const decoded = yield* Jwt.decodeUnverified(Redacted.value(approved.proof)).pipe(
+            Effect.filterOrFail(
+              (token) =>
+                token.protectedHeader.typ === TEAM_HOST_LINK_APPROVAL_TYP &&
+                token.protectedHeader.alg === "EdDSA",
+              () => new TeamHostAdminError({ reason: "linkProofInvalid" }),
+            ),
+            Effect.mapError(() => new TeamHostAdminError({ reason: "linkProofInvalid" })),
+          );
+          const proof = yield* decodeLinkProofClaims(decoded.claims).pipe(
+            Effect.mapError(() => new TeamHostAdminError({ reason: "linkProofInvalid" })),
+          );
+          const audience = teamHostEnvironmentAudience(environmentId);
+          if (
+            proof.iss !== audience ||
+            proof.aud !== expectedChallenge.iss ||
+            proof.sub !== environmentId ||
+            proof.environmentId !== environmentId ||
+            proof.enrollmentId !== request.enrollmentId ||
+            proof.teamId !== request.teamId ||
+            proof.teamName !== request.teamName ||
+            proof.approvalId !== expectedChallenge.approvalId ||
+            proof.jti !== expectedChallenge.approvalId ||
+            proof.accountId !== expectedChallenge.sub ||
+            proof.challengeId !== expectedChallenge.jti ||
+            proof.iat !== expectedChallenge.iat ||
+            proof.exp !== expectedChallenge.exp ||
+            proof.relayKeyThumbprint !== expectedRelayKeyThumbprint ||
+            proof.profile !== request.profile ||
+            teamHostProfileForPermissions(proof.permissions) !== request.profile ||
+            approved.link.enrollmentId !== request.enrollmentId ||
+            approved.link.teamId !== request.teamId ||
+            approved.link.teamName !== request.teamName ||
+            approved.link.approvalId !== expectedChallenge.approvalId ||
+            approved.link.profile !== request.profile ||
+            approved.visibility.teamId !== request.teamId ||
+            approved.visibility.teamName !== request.teamName ||
+            approved.visibility.profile !== request.profile ||
+            approved.visibility.sharedThreads !== true
+          ) {
+            return yield* new TeamHostAdminError({ reason: "linkProofInvalid" });
+          }
+          return approved;
+        }),
+      ),
+    detachLink: (assertCurrent, request) =>
+      connection.run(
+        assertCurrent,
+        Effect.gen(function* () {
+          if (!connection.supportsLinkApproval) {
+            return yield* new TeamHostAdminError({ reason: "unsupportedHost" });
+          }
+          return yield* executeConnectedEnvironmentHttpRequest({
+            ...hostRequestOptions,
+            method: "POST",
+            url: (urls) => urls.detachLink(),
+            request: ({ client, headers }) => client.detachLink({ headers, payload: request }),
+          }).pipe(Effect.mapError((error) => hostRequestFailure(error)));
+        }),
       ),
   };
 }

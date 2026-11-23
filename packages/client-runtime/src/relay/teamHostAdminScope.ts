@@ -17,8 +17,20 @@ export const teamHostAdminSessionAtom = Atom.make((get) => {
     : null;
 });
 
+const teamHostScopeSessionAtom = Atom.make((get) => {
+  const session = get(managedRelaySessionAtom);
+  const { account } = get(wsConnectAccountAtom);
+  return session?.kind === "ws-connect" && account && session.accountId === account.userId
+    ? { session, account }
+    : null;
+});
+
 export function readTeamHostAdminSession(registry: AtomRegistry.AtomRegistry) {
   return registry.get(teamHostAdminSessionAtom);
+}
+
+export function readTeamHostScopeSession(registry: AtomRegistry.AtomRegistry) {
+  return registry.get(teamHostScopeSessionAtom);
 }
 
 export class TeamHostAdminScopeError extends Schema.TaggedError<TeamHostAdminScopeError>()(
@@ -30,9 +42,14 @@ export function createTeamHostAdminScope(
   registry: AtomRegistry.AtomRegistry,
   session: WsConnectSession,
   isCurrentHost: () => boolean = () => true,
+  options?: { readonly requireInstallationAdmin?: boolean },
 ) {
+  const requireInstallationAdmin = options?.requireInstallationAdmin ?? true;
   const assertCurrent = () => {
-    if (readTeamHostAdminSession(registry) !== session || !isCurrentHost()) {
+    const active = requireInstallationAdmin
+      ? readTeamHostAdminSession(registry)
+      : (readTeamHostScopeSession(registry)?.session ?? null);
+    if (active !== session || !isCurrentHost()) {
       throw new TeamHostAdminScopeError({ reason: "scopeChanged" });
     }
   };
