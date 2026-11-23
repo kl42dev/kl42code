@@ -121,7 +121,10 @@ import * as ServerSettings from "../../serverSettings.ts";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
-import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import {
+  knownProviderFailureMessage,
+  makeProviderFailure,
+} from "@t3tools/provider-core/server/failure";
 import * as ClaudeAdapterV2 from "./ClaudeAdapterV2.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
@@ -2431,6 +2434,7 @@ describe("ClaudeAdapterV2 attachments", () => {
       "retained-documents",
       "later-images",
       "partial-images",
+      "concurrent-images",
       "cancelled-send",
       "cancelled-steer",
     ].map((budget) => ({
@@ -2442,15 +2446,15 @@ describe("ClaudeAdapterV2 attachments", () => {
       resumed: false,
       budget,
     })),
-    {
-      name: "ordinary text",
+    ...["ordinary text", "uppercase image MIME", "file-kind PNG"].map((name) => ({
+      name,
       prompt: "What’s in this image?",
       expectedText: "Ultrathink:\nWhat’s in this image?",
       command: undefined,
       ultrathink: true,
       resumed: false,
       budget: "none",
-    },
+    })),
     {
       name: "mid-sentence skill",
       prompt: "please $implement fixes\n\nThen report the result",
@@ -2480,7 +2484,7 @@ describe("ClaudeAdapterV2 attachments", () => {
     },
   ])(
     "preserves $name with native PDFs, images, and paths on sends and steering",
-    ({ prompt, expectedText, command, ultrathink, resumed, budget }) =>
+    ({ name, prompt, expectedText, command, ultrathink, resumed, budget }) =>
       Effect.gen(function* () {
         const fileSystem = yield* FileSystem.FileSystem;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -2507,12 +2511,20 @@ describe("ClaudeAdapterV2 attachments", () => {
         let failOffer = false;
         let cancelAfterQueue = false;
         const queued = yield* Deferred.make<void>();
+        const readingImage = yield* Deferred.make<void>();
+        let blockedImagePath: string | undefined;
         const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
           instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
           settings: { ...DEFAULT_CLAUDE_SETTINGS, homePath: claudeHome },
           environment: {},
           attachmentsDir,
-          fileSystem,
+          fileSystem: {
+            ...fileSystem,
+            readFile: (path) =>
+              path === blockedImagePath
+                ? Deferred.succeed(readingImage, undefined).pipe(Effect.andThen(Effect.never))
+                : fileSystem.readFile(path),
+          },
           path: yield* Path.Path,
           random: yield* SecureRandom.SecureRandom,
           idAllocator,
@@ -2588,15 +2600,25 @@ describe("ClaudeAdapterV2 attachments", () => {
           modelSelection,
           runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
         });
-        const attachment = ChatImageAttachment.make({
+        const image = ChatImageAttachment.make({
           type: "image",
           id: ChatAttachmentId.make(
             "thread-claude-attachments-12345678-1234-1234-1234-123456789abc",
           ),
           name: "diagram.png",
-          mimeType: "image/png",
+          mimeType: name === "uppercase image MIME" ? "IMAGE/PNG" : "image/png",
           sizeBytes: 4,
         });
+        const attachment =
+          name === "file-kind PNG"
+            ? ChatFileAttachment.make({
+                id: image.id,
+                name: image.name,
+                mimeType: image.mimeType,
+                sizeBytes: image.sizeBytes,
+                type: "file",
+              })
+            : image;
         const document = ChatFileAttachment.make({
           type: "file",
           id: ChatAttachmentId.make(
@@ -2693,7 +2715,7 @@ describe("ClaudeAdapterV2 attachments", () => {
           const imagePath = path.join(attachmentsDir, attachmentRelativePath(attachment)!);
           // The on-disk length deliberately disagrees with sizeBytes.
           yield* fileSystem.writeFile(imagePath, Buffer.alloc(4 * 1024 * 1024));
-          if (["later-images", "partial-images"].includes(budget)) {
+          if (["later-images", "partial-images", "concurrent-images"].includes(budget)) {
             const documentPath = path.join(attachmentsDir, attachmentRelativePath(document)!);
             yield* fileSystem.writeFile(
               documentPath,
@@ -2714,44 +2736,105 @@ describe("ClaudeAdapterV2 attachments", () => {
               JSON.stringify(offeredMessages[0]!.message.content),
               '"type":"document"',
             );
+            if (budget === "concurrent-images") {
+              const blocked = { ...attachment, id: ChatAttachmentId.make("blocked-image") };
+              const retry = { ...attachment, id: ChatAttachmentId.make("retry-image") };
+              blockedImagePath = path.join(attachmentsDir, attachmentRelativePath(blocked)!);
+              yield* fileSystem.writeFile(blockedImagePath, Uint8Array.of(1));
+              yield* fileSystem.writeFile(
+                path.join(attachmentsDir, attachmentRelativePath(retry)!),
+                Buffer.alloc(2 * 1024 * 1024),
+              );
+              const steer = (id: string, attachments: ReadonlyArray<ChatAttachment>) =>
+                runtime.steerTurn({
+                  threadId,
+                  runId: turnInput.runId,
+                  providerThread,
+                  providerTurnId,
+                  message: { ...turnInput.message, messageId: MessageId.make(id), attachments },
+                });
+              const preparing = yield* steer("held-image-steer", [attachment, blocked]).pipe(
+                Effect.forkScoped,
+              );
+              yield* Deferred.await(readingImage);
+              for (const id of ["rejected-steer", "second-rejected-steer"]) {
+                const refusal = yield* steer(id, [retry]).pipe(Effect.result);
+                assert.lengthOf(
+                  offeredMessages,
+                  1,
+                  "another steer owns the outstanding image reservation",
+                );
+                assert.match(
+                  knownProviderFailureMessage(
+                    refusal._tag === "Failure" ? refusal.failure : undefined,
+                  ) ?? "",
+                  /smaller image/i,
+                );
+              }
+              yield* Fiber.interrupt(preparing);
+              yield* steer("retry-image-steer", [retry]);
+              assert.lengthOf(offeredMessages, 2);
+              const retried = offeredMessages[1]!.message.content;
+              assert.isArray(retried);
+              assert.equal(
+                typeof retried === "string"
+                  ? 0
+                  : retried.filter((block) => block.type === "image").length,
+                1,
+              );
+              return;
+            }
             const message = { ...turnInput.message, attachments: [attachment, attachment] };
             yield* runtime.interruptTurn({ providerThread, providerTurnId });
             const laterAttemptId = RunAttemptId.make("attempt-claude-attachments-later");
-            yield* runtime.startTurn({
+            const later = {
               ...turnInput,
               attemptId: laterAttemptId,
               providerTurnOrdinal: 2,
               nativeThreadHasTurns: true,
               message,
-            });
-            const sent = offeredMessages.at(-1)!.message.content;
-            assert.isArray(sent);
-            assert.lengthOf(
-              typeof sent === "string" ? [] : sent.filter((block) => block.type === "image"),
-              budget === "partial-images" ? 1 : 0,
+            };
+            const refusedStart = yield* runtime.startTurn(later).pipe(Effect.result);
+            assert.lengthOf(offeredMessages, 1, "a refused send must not queue any SDK message");
+            assert.match(
+              knownProviderFailureMessage(
+                refusedStart._tag === "Failure" ? refusedStart.failure : undefined,
+              ) ?? "",
+              /smaller image/i,
             );
-            assert.include(JSON.stringify(sent), JSON.stringify(imagePath).slice(1, -1));
-            yield* runtime.steerTurn({
+            yield* runtime.startTurn({ ...later, message: { ...message, attachments: [] } });
+            const steer = {
               threadId,
-              runId: RunId.make("run-claude-attachments"),
+              runId: later.runId,
               providerThread,
               providerTurnId: idAllocator.derive.providerTurn({
                 driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
                 nativeTurnId: `turn:${laterAttemptId}`,
               }),
               message,
+            };
+            const refusedSteer = yield* runtime.steerTurn(steer).pipe(Effect.result);
+            assert.lengthOf(offeredMessages, 2, "a refused steer must not queue any SDK message");
+            assert.match(
+              knownProviderFailureMessage(
+                refusedSteer._tag === "Failure" ? refusedSteer.failure : undefined,
+              ) ?? "",
+              /smaller image/i,
+            );
+            if (budget === "later-images") {
+              yield* fileSystem.writeFile(imagePath, Buffer.alloc(1024 * 1024));
+            }
+            yield* runtime.steerTurn({
+              ...steer,
+              message: { ...message, attachments: [attachment] },
             });
-            const steered = offeredMessages.at(-1)!.message.content;
-            assert.isArray(steered);
+            const retried = offeredMessages.at(-1)!.message.content;
+            assert.isArray(retried);
             assert.lengthOf(
-              typeof steered === "string" ? [] : steered.filter((block) => block.type === "image"),
-              0,
+              typeof retried === "string" ? [] : retried.filter((block) => block.type === "image"),
+              1,
             );
-            assert.include(JSON.stringify(steered), JSON.stringify(imagePath).slice(1, -1));
-            assert.isBelow(
-              Buffer.byteLength(JSON.stringify(offeredMessages.map((message) => message.message))),
-              32_000_000,
-            );
+            assert.include(JSON.stringify(retried), JSON.stringify(imagePath).slice(1, -1));
             return;
           }
           if (budget === "retained-documents") {
@@ -2847,7 +2930,7 @@ describe("ClaudeAdapterV2 attachments", () => {
           attachmentRelativePath(attachment)!,
         );
         const expectedDocumentPath = path.join(attachmentsDir, attachmentRelativePath(document)!);
-        const attachmentNotes = `\n\n[Attached image "diagram.png" is saved at: ${expectedAttachmentPath}]${resumed ? "" : `\n\n[Attached file "requirements.pdf" is saved at: ${expectedDocumentPath}]`}`;
+        const attachmentNotes = `\n\n[Attached ${attachment.type} "diagram.png" is saved at: ${expectedAttachmentPath}]${resumed ? "" : `\n\n[Attached file "requirements.pdf" is saved at: ${expectedDocumentPath}]`}`;
         const requestBlock = { type: "text" as const, text: expectedText + attachmentNotes };
         const expectedContent = command
           ? [
@@ -5179,22 +5262,33 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           path.join(resumed.attachmentsDir, attachmentRelativePath(image)!),
           Buffer.alloc(image.sizeBytes, 1),
         );
-        yield* resumed.runtime.startTurn({
+        const native = outcome === "legacy" || outcome === "compacted";
+        const nextTurn = {
           ...makeClaudeTestTurnInput({
             threadId: resumed.threadId,
             providerThread,
             now: yield* DateTime.now,
             attemptId: RunAttemptId.make("resume-attachment-budget"),
-            text: "Read the PDF and both images.",
-            attachments:
-              outcome === "fork-bytes"
-                ? [image, image]
-                : outcome === "fork-pages"
-                  ? [document]
-                  : [document, image, image],
+            text: "Read the attachments.",
+            attachments: native ? [document, image, image] : [document],
           }),
           nativeThreadHasTurns: true,
-        });
+        };
+        if (!native && outcome !== "fork-pages") {
+          const result = yield* resumed.runtime
+            .startTurn({
+              ...nextTurn,
+              message: { ...nextTurn.message, attachments: [document, image, image] },
+            })
+            .pipe(Effect.result);
+          assert.isEmpty(resumed.offeredMessages);
+          assert.match(
+            knownProviderFailureMessage(result._tag === "Failure" ? result.failure : undefined) ??
+              "",
+            /smaller image/i,
+          );
+        }
+        yield* resumed.runtime.startTurn(nextTurn);
         assert.equal(
           resumed.getOpenedOptions()?.resume,
           fork ? "forked-native-session" : WAKE_NATIVE_SESSION,
@@ -5202,7 +5296,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const content = resumed.offeredMessages[0]?.message.content;
         assert.isArray(content);
         if (!Array.isArray(content)) return;
-        const native = outcome === "legacy" || outcome === "compacted";
         assert.equal(content.filter((block) => block.type === "document").length, native ? 1 : 0);
         assert.equal(content.filter((block) => block.type === "image").length, native ? 2 : 0);
         assert.isBelow(Buffer.byteLength(encodeJsonString(content)), 32_000_000);

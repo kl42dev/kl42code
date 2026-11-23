@@ -5,6 +5,7 @@ import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { MspError } from "@muse-code/sdk";
 import {
+  ChatAttachmentId,
   MUSE_DEFAULT_MODEL,
   EnvironmentId,
   MessageId,
@@ -30,6 +31,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
@@ -42,6 +44,8 @@ import type { MuseItem, MuseSubscriptionUsage } from "./protocol.ts";
 import type { MuseSdkHost, MuseSdkHostOptions } from "./sdk.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
 import type { ProviderUsageLimitsReport } from "@t3tools/provider-core/server/snapshot";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeMuseAdapterV2, type MuseAdapterV2Options } from "./adapter.ts";
@@ -1436,6 +1440,78 @@ describe("MuseAdapterV2", () => {
         (event) => event.runtimeRequest.status === "resolved",
       );
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.each(["native", "start", "steer"] as const)(
+    "prepares Muse image input before the native request (%s)",
+    (delivery) =>
+      Effect.gen(function* () {
+        const host = yield* ProviderHost.ProviderHost;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const fake = yield* makeFakeMuse();
+        const harness = yield* makeHarness(fake);
+        const input = yield* turnInput(harness.providerThread);
+        const png = {
+          type: "file" as const,
+          id: ChatAttachmentId.make("muse-image"),
+          name: "diagram.png",
+          mimeType: "IMAGE/PNG",
+          sizeBytes: 3,
+        };
+        const unsupported = {
+          ...png,
+          type: "image" as const,
+          id: ChatAttachmentId.make("muse-image-svg"),
+          name: "diagram.svg",
+          mimeType: "image/svg+xml",
+        };
+        const path = host.resolveAttachmentPath(png)!;
+        yield* fileSystem.writeFile(path, Uint8Array.from([1, 2, 3]));
+        const message = { ...input.message, attachments: [png] };
+        const rejected = { ...message, attachments: [png, unsupported] };
+        if (delivery === "start") {
+          const refusal = yield* harness.runtime
+            .startTurn({ ...input, message: rejected })
+            .pipe(Effect.result);
+          assert.isFalse(fake.calls.some((call) => call.method === "turn/start"));
+          assert.match(
+            knownProviderFailureMessage(refusal._tag === "Failure" ? refusal.failure : undefined) ??
+              "",
+            /image format/i,
+          );
+        }
+        yield* harness.runtime.startTurn({ ...input, message });
+        const sent = yield* fake.takeCall("turn/start");
+        const active = yield* harness.takeEvent(
+          "provider_turn.updated",
+          (event) => event.providerTurn.status === "running",
+        );
+        const steer = { ...input, providerTurnId: active.providerTurn.id, message };
+        if (delivery === "steer") {
+          const refusal = yield* harness.runtime
+            .steerTurn({ ...steer, message: rejected })
+            .pipe(Effect.result);
+          assert.isFalse(fake.calls.some((call) => call.method === "turn/steer"));
+          assert.match(
+            knownProviderFailureMessage(refusal._tag === "Failure" ? refusal.failure : undefined) ??
+              "",
+            /image format/i,
+          );
+        }
+        yield* harness.runtime.steerTurn(steer);
+        const steered = yield* fake.takeCall("turn/steer");
+        const expected = [
+          {
+            type: "text",
+            text: `Hello Muse\n\n[Attached file "diagram.png" is saved at: ${path}]`,
+          },
+          { type: "image", base64Data: "AQID", mediaType: "image/png" },
+        ];
+        assert.isArray(sent.params.input);
+        if (Array.isArray(sent.params.input))
+          assert.deepEqual(sent.params.input.slice(-2), expected);
+        assert.deepEqual(steered.params.input, expected);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
   it.effect("steers only the active native turn and waits for confirmed interruption", () =>

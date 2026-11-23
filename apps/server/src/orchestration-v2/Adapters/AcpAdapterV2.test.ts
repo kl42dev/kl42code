@@ -19,6 +19,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { assert, beforeAll, describe, it } from "@effect/vitest";
 import {
+  ChatAttachmentId,
   CheckpointId,
   EnvironmentId,
   type ModelSelection,
@@ -78,6 +79,8 @@ import {
 } from "@t3tools/provider-grok/testing";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
 import { makeTurnInput } from "./AcpAdapterV2.testkit.ts";
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
@@ -1128,6 +1131,167 @@ const optionValues = (question: OrchestrationV2UserInputQuestion | undefined) =>
 
 describe("AcpAdapterV2", () => {
   beforeAll(() => bundleAgents);
+
+  it.live.each([
+    { image: false, steeringMode: "native", override: false },
+    { image: false, steeringMode: "prompt", override: false },
+    { image: true, steeringMode: "native", override: false },
+    { image: true, steeringMode: "prompt", override: false },
+    { image: false, steeringMode: "native", override: true },
+  ] as const)(
+    "guards ACP image delivery with advertised image support $image, $steeringMode steer and override $override",
+    ({ image, steeringMode, override }) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const host = yield* ProviderHost.ProviderHost;
+        const instanceId = ProviderInstanceId.make("acp-image-delivery");
+        const threadId = ThreadId.make("thread-acp-image-delivery");
+        const modelSelection = { instanceId, model: "default" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          cwd: host.paths.cwd,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        const prompts: Array<ReadonlyArray<EffectAcpSchema.ContentBlock>> = [];
+        const steers: typeof prompts = [];
+        const promptStarted = yield* Deferred.make<void>();
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            supportsImagePrompts: override,
+            ...(steeringMode === "prompt"
+              ? { steersWithPrompt: () => true }
+              : {
+                  steering: {
+                    send: (_runtime, _sessionId, text, images) =>
+                      Effect.sync(() => {
+                        steers.push([{ type: "text", text }, ...images]);
+                        return undefined;
+                      }),
+                  },
+                }),
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+              mockAgentPath: yield* bundledMockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                start: () =>
+                  runtime.start().pipe(
+                    Effect.map((started) => ({
+                      ...started,
+                      initializeResult: {
+                        ...started.initializeResult,
+                        agentCapabilities: {
+                          ...started.initializeResult.agentCapabilities,
+                          promptCapabilities: { image },
+                        },
+                      },
+                    })),
+                  ),
+                prompt: (payload, options) =>
+                  Effect.gen(function* () {
+                    prompts.push(payload.prompt);
+                    if (options?.dispatched) yield* Deferred.succeed(options.dispatched, undefined);
+                    yield* Deferred.succeed(promptStarted, undefined);
+                    return yield* Effect.never;
+                  }),
+              }),
+            }),
+          },
+        });
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("acp-image-delivery-session"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const input = makeTurnInput({
+          threadId,
+          instanceId,
+          providerThread,
+          runtimePolicy,
+          now: yield* DateTime.now,
+        });
+        const png = {
+          type: "file" as const,
+          id: ChatAttachmentId.make("acp-test-png"),
+          name: "attachment.png",
+          mimeType: "IMAGE/PNG",
+          sizeBytes: 3,
+        };
+        const unsupported = {
+          ...png,
+          id: ChatAttachmentId.make("acp-test-svg"),
+          name: "attachment.svg",
+          mimeType: "image/svg+xml",
+        };
+        const path = host.resolveAttachmentPath(png)!;
+        yield* fileSystem.writeFile(path, new Uint8Array([1, 2, 3]));
+        const rejected = {
+          ...input.message,
+          text: "Read both attachments.",
+          attachments: [png, unsupported],
+        };
+        const accepted = { ...input.message, text: "Read the attachment.", attachments: [png] };
+        const reason = image || override ? /image format/i : /image attachments.*not supported/i;
+        const start = yield* runtime.startTurn({ ...input, message: rejected }).pipe(Effect.result);
+        assert.isEmpty(prompts);
+        assert.match(
+          knownProviderFailureMessage(start._tag === "Failure" ? start.failure : undefined) ?? "",
+          reason,
+        );
+        yield* runtime.startTurn({
+          ...input,
+          message: image || override ? accepted : input.message,
+        });
+        yield* Deferred.await(promptStarted);
+        const ids = yield* IdAllocator.IdAllocatorV2;
+        const providerTurnId = ids.derive.providerTurn({
+          driver: ACP_TEST_DRIVER,
+          nativeTurnId: acpScopedNativeId(
+            instanceId,
+            `${providerThread.nativeThreadRef?.nativeId}:turn:1`,
+          ),
+        });
+        const steerInput = {
+          threadId,
+          runId: input.runId,
+          providerThread,
+          providerTurnId,
+          message: rejected,
+        };
+        const steer = yield* runtime.steerTurn(steerInput).pipe(Effect.result);
+        assert.lengthOf(prompts, 1, "a refused steer must not send another prompt");
+        assert.isEmpty(steers, "a refused steer must not send any native steering input");
+        assert.match(
+          knownProviderFailureMessage(steer._tag === "Failure" ? steer.failure : undefined) ?? "",
+          reason,
+        );
+        if (image || override) {
+          const check = (blocks: ReadonlyArray<EffectAcpSchema.ContentBlock>) => {
+            assert.deepInclude(blocks, { type: "image", data: "AQID", mimeType: "image/png" });
+            assert.isTrue(
+              blocks.some(
+                (block) =>
+                  block.type === "text" &&
+                  block.text.includes(`[Attached file "attachment.png" is saved at: ${path}]`),
+              ),
+            );
+          };
+          check(prompts[0]!);
+          yield* runtime.steerTurn({ ...steerInput, message: accepted });
+          check(steeringMode === "native" ? steers[0]! : prompts[1]!);
+        }
+      }).pipe(Effect.provide(layerTest)),
+  );
 
   it.live("keeps a completed tool's status when its linked ACP terminal streams output", () =>
     Effect.gen(function* () {

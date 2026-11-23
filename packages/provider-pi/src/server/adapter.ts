@@ -45,7 +45,11 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
-import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
+import {
+  isImageAttachment,
+  providerMessageTextWithAttachmentPaths,
+  readProviderImageAttachments,
+} from "@t3tools/provider-core/server/attachmentPrompt";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { parsePiCompactCommand, type PiCompactCommand } from "./commands.ts";
@@ -3305,26 +3309,19 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         text: string,
         attachments: ReadonlyArray<ChatAttachment>,
       ) {
-        const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
+        const images = yield* readProviderImageAttachments({
+          driver: PI_PROVIDER,
+          attachments,
+          resolveAttachmentPath: host.resolveAttachmentPath,
+          fileSystem,
+        });
         const message = yield* providerMessageTextWithAttachmentPaths({
           text,
           attachments,
           resolveAttachmentPath: host.resolveAttachmentPath,
           resolveExtractedTextPath: host.resolveExtractedTextPath,
         });
-        for (const attachment of attachments) {
-          const path = host.resolveAttachmentPath(attachment);
-          if (path === null) continue;
-          if (attachment.mimeType.startsWith("image/")) {
-            const bytes = yield* fileSystem.readFile(path);
-            images.push({
-              type: "image",
-              data: Buffer.from(bytes).toString("base64"),
-              mimeType: attachment.mimeType,
-            });
-          }
-        }
-        return { message, images };
+        return { message, images: images.map((image) => ({ type: "image" as const, ...image })) };
       });
 
       const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
@@ -3415,6 +3412,21 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             const continuation =
               turnInput.message.createdBy === "agent" &&
               turnInput.message.creationSource === "provider";
+            // applySelection can send a service-tier prompt, so validate attachments first.
+            const compactCommand = continuation
+              ? null
+              : parsePiCompactCommand(turnInput.message.text);
+
+            if (compactCommand !== null && turnInput.message.attachments.some(isImageAttachment)) {
+              return yield* ProviderAdapter.ProviderAdapterProtocolError.imageAttachment(
+                PI_PROVIDER,
+                "image_attachment_unsupported_mode",
+              );
+            }
+            const payload =
+              !continuation && compactCommand === null
+                ? yield* resolvePromptPayload(turnInput.message.text, turnInput.message.attachments)
+                : null;
             if (!continuation) yield* applySelection(turnInput.modelSelection);
             if (turnInput.appThread.title !== appliedSessionName) {
               yield* request({
@@ -3427,15 +3439,6 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 Effect.ignore,
               );
             }
-            // Resolve attachments before turn installation so failures cannot strand activeTurn.
-            // Inject instructions through before_agent_start; wrapping user text breaks slash-command expansion.
-            const compactCommand = continuation
-              ? null
-              : parsePiCompactCommand(turnInput.message.text);
-            const payload =
-              !continuation && compactCommand === null
-                ? yield* resolvePromptPayload(turnInput.message.text, turnInput.message.attachments)
-                : null;
             const startedAt = yield* DateTime.now;
             const syntheticNativeTurnId = `${state.providerThread.id}:attempt:${turnInput.attemptId}`;
             const providerTurn: OrchestrationV2ProviderTurn = {
@@ -3593,6 +3596,13 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               return yield* protocolError(`Pi turn ${steerInput.providerTurnId} is not active`);
             }
             const compactCommand = parsePiCompactCommand(steerInput.message.text);
+
+            if (compactCommand !== null && steerInput.message.attachments.some(isImageAttachment)) {
+              return yield* ProviderAdapter.ProviderAdapterProtocolError.imageAttachment(
+                PI_PROVIDER,
+                "image_attachment_unsupported_mode",
+              );
+            }
             const payload =
               compactCommand === null
                 ? yield* resolvePromptPayload(

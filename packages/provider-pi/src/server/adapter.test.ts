@@ -3,6 +3,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CheckpointId,
   ChatAttachmentId,
+  MessageId,
   EnvironmentId,
   NodeId,
   ProviderInstanceId,
@@ -43,6 +44,7 @@ import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { handoffBudget } from "@t3tools/provider-core/server/handoffBudget";
@@ -1079,31 +1081,133 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("keeps native image bytes and the saved path in the prompt", () =>
-    Effect.gen(function* () {
-      const host = yield* ProviderHost.ProviderHost;
-      const fileSystem = yield* FileSystem.FileSystem;
-      const attachment: ChatAttachment = {
-        id: ChatAttachmentId.make("image"),
-        type: "image",
-        name: "image.png",
-        mimeType: "image/png",
-        sizeBytes: 3,
-      };
-      const path = host.resolveAttachmentPath(attachment)!;
-      yield* fileSystem.writeFile(path, new Uint8Array([1, 2, 3]));
-      const fake = yield* makeFakePi;
-      const { runtime } = yield* openRuntime(fake);
-      const providerThread = yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* startTurn(runtime, providerThread, "default", [attachment]);
-      const prompt = yield* fake.takeRequest("prompt");
-      assert.include(String(prompt["message"]), path);
-      assert.deepEqual(prompt["images"], [{ type: "image", data: "AQID", mimeType: "image/png" }]);
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  it.effect.each(["native", "unresolved", "missing", "unsupported", "compact"] as const)(
+    "prepares the whole Pi prompt and steer before sending (%s)",
+    (scenario) =>
+      Effect.gen(function* () {
+        const host = yield* ProviderHost.ProviderHost;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const file: ChatAttachment = {
+          id: ChatAttachmentId.make("notes"),
+          type: "file",
+          name: "notes.txt",
+          mimeType: "text/plain",
+          sizeBytes: 3,
+        };
+        const image: ChatAttachment = {
+          id: ChatAttachmentId.make("diagram"),
+          type: "file",
+          name: "image.png",
+          mimeType: "IMAGE/PNG",
+          sizeBytes: 3,
+        };
+        const badImage: ChatAttachment = {
+          ...image,
+          type: "image",
+          id: ChatAttachmentId.make(`image-${scenario}`),
+          mimeType: scenario === "unsupported" ? "image/svg+xml" : "image/png",
+        };
+        const imagePath = host.resolveAttachmentPath(image)!;
+        const filePath = host.resolveAttachmentPath(file)!;
+        yield* fileSystem.writeFile(imagePath, Uint8Array.from([1, 2, 3]));
+        yield* fileSystem.writeFileString(filePath, "abc");
+        if (scenario === "unsupported") {
+          yield* fileSystem.writeFileString(host.resolveAttachmentPath(badImage)!, "<svg/>");
+        }
+        const fake = yield* makeFakePi;
+        const { runtime, takeEvent } = yield* openRuntime(fake).pipe(
+          Effect.provideService(ProviderHost.ProviderHost, {
+            ...host,
+            resolveAttachmentPath: (attachment) =>
+              scenario === "unresolved" && attachment.id === badImage.id
+                ? null
+                : host.resolveAttachmentPath(attachment),
+          }),
+        );
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        const refused = [file, image, scenario === "compact" ? image : badImage];
+        const reason =
+          scenario === "unsupported"
+            ? /image format/i
+            : scenario === "compact"
+              ? /image attachments.*not supported/i
+              : /reattach/i;
+        const rejectedText = scenario === "compact" ? "/compact" : "Read all attachments.";
+        if (scenario !== "native") {
+          const result = yield* startTurn(
+            runtime,
+            providerThread,
+            "default",
+            refused,
+            rejectedText,
+            scenario === "unsupported"
+              ? {
+                  ...modelSelection("default"),
+                  options: [{ id: "serviceTier", value: "priority" }],
+                }
+              : undefined,
+          ).pipe(Effect.result);
+          assert.match(
+            knownProviderFailureMessage(result._tag === "Failure" ? result.failure : undefined) ??
+              "",
+            reason,
+          );
+          assert.isFalse(
+            fake.allRequests().some((request) => request["type"] === "prompt"),
+            "image preparation must also precede the service-tier command",
+          );
+        }
+        yield* startTurn(runtime, providerThread, "default", [file, image], "Read the image.");
+        const started = yield* fake.takeRequest("prompt");
+        assert.equal(
+          started["message"],
+          `Read the image.\n\n[Attached file "notes.txt" is saved at: ${filePath}]\n\n[Attached file "image.png" is saved at: ${imagePath}]`,
+        );
+        const expectedImages = [{ type: "image", data: "AQID", mimeType: "image/png" }];
+        assert.deepEqual(started["images"], expectedImages);
+
+        const running = yield* takeEvent((event) => event.type === "provider_turn.updated");
+        if (running.type !== "provider_turn.updated")
+          return yield* Effect.die("Missing provider turn");
+        const steer = {
+          threadId: THREAD_ID,
+          runId: RunId.make(`run:${THREAD_ID}:1`),
+          providerThread,
+          providerTurnId: running.providerTurn.id,
+          message: {
+            messageId: MessageId.make("image-steer"),
+            text: "Focus on the image.",
+            attachments: [image],
+            createdBy: "user",
+            creationSource: "web",
+          },
+        } as const;
+        if (scenario !== "native") {
+          const result = yield* runtime
+            .steerTurn({
+              ...steer,
+              message: { ...steer.message, text: rejectedText, attachments: refused },
+            })
+            .pipe(Effect.result);
+          assert.match(
+            knownProviderFailureMessage(result._tag === "Failure" ? result.failure : undefined) ??
+              "",
+            reason,
+          );
+        }
+        yield* runtime.steerTurn(steer);
+        const steered = yield* fake.takeRequest("prompt");
+        assert.equal(steered["streamingBehavior"], "steer");
+        assert.equal(
+          steered["message"],
+          `Focus on the image.\n\n[Attached file "image.png" is saved at: ${imagePath}]`,
+        );
+        assert.deepEqual(steered["images"], expectedImages);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("lists unavailable attachments alongside resolvable files in the native prompt", () =>
@@ -1138,13 +1242,6 @@ describe("PiAdapterV2", () => {
           sizeBytes: 1,
         },
         {
-          id: ChatAttachmentId.make("missing-image"),
-          type: "image",
-          name: "missing.png",
-          mimeType: "image/png",
-          sizeBytes: 1,
-        },
-        {
           id: ChatAttachmentId.make("missing-future"),
           type: "future",
           name: "future.bin",
@@ -1161,7 +1258,7 @@ describe("PiAdapterV2", () => {
         assert.include(message, attachment.name);
         assert.include(message, attachment.id);
       }
-      assert.equal((message.match(/unavailable/g) ?? []).length, 3);
+      assert.equal((message.match(/unavailable/g) ?? []).length, 2);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

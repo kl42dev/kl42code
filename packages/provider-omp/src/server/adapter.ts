@@ -51,7 +51,11 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
-import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
+import {
+  isImageAttachment,
+  providerMessageTextWithAttachmentPaths,
+  readProviderImageAttachments,
+} from "@t3tools/provider-core/server/attachmentPrompt";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { parseOmpCompactCommand, type OmpCompactCommand } from "./commands.ts";
@@ -3647,26 +3651,19 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         text: string,
         attachments: ReadonlyArray<ChatAttachment>,
       ) {
-        const images: Array<{ type: "image"; data: string; mimeType: string }> = [];
+        const images = yield* readProviderImageAttachments({
+          driver: OMP_PROVIDER,
+          attachments,
+          resolveAttachmentPath: host.resolveAttachmentPath,
+          fileSystem,
+        });
         const message = yield* providerMessageTextWithAttachmentPaths({
           text,
           attachments,
           resolveAttachmentPath: host.resolveAttachmentPath,
           resolveExtractedTextPath: host.resolveExtractedTextPath,
         });
-        for (const attachment of attachments) {
-          const path = host.resolveAttachmentPath(attachment);
-          if (path === null) continue;
-          if (attachment.mimeType.startsWith("image/")) {
-            const bytes = yield* fileSystem.readFile(path);
-            images.push({
-              type: "image",
-              data: Buffer.from(bytes).toString("base64"),
-              mimeType: attachment.mimeType,
-            });
-          }
-        }
-        return { message, images };
+        return { message, images: images.map((image) => ({ type: "image" as const, ...image })) };
       });
 
       const runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime = {
@@ -3894,6 +3891,16 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             const compactCommand = continuation
               ? null
               : parseOmpCompactCommand(turnInput.message.text);
+
+            if (
+              (compactCommand !== null || openPlanReview) &&
+              turnInput.message.attachments.some(isImageAttachment)
+            ) {
+              return yield* ProviderAdapter.ProviderAdapterProtocolError.imageAttachment(
+                OMP_PROVIDER,
+                "image_attachment_unsupported_mode",
+              );
+            }
             const payload =
               !continuation && compactCommand === null && !openPlanReview
                 ? yield* resolvePromptPayload(turnInput.message.text, turnInput.message.attachments)
@@ -4061,6 +4068,13 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               return yield* protocolError(`Omp turn ${steerInput.providerTurnId} is not active`);
             }
             const compactCommand = parseOmpCompactCommand(steerInput.message.text);
+
+            if (compactCommand !== null && steerInput.message.attachments.some(isImageAttachment)) {
+              return yield* ProviderAdapter.ProviderAdapterProtocolError.imageAttachment(
+                OMP_PROVIDER,
+                "image_attachment_unsupported_mode",
+              );
+            }
             const payload =
               compactCommand === null
                 ? yield* resolvePromptPayload(

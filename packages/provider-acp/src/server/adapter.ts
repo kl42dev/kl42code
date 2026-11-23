@@ -133,8 +133,9 @@ import {
 } from "@t3tools/provider-core/server/failure";
 import { acpSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import {
-  isProviderNativeImageAttachment,
+  isImageAttachment,
   providerMessageTextWithAttachmentPaths,
+  readProviderImageAttachments,
 } from "@t3tools/provider-core/server/attachmentPrompt";
 import {
   makeSubagentChildThread,
@@ -384,7 +385,10 @@ export interface AcpAdapterV2Flavor {
     readonly attachments: ReadonlyArray<ChatAttachment>;
     readonly resolveAttachmentPath: (attachment: ChatAttachment) => string | null;
     readonly promptCapabilities: EffectAcpSchema.AgentCapabilities["promptCapabilities"];
-  }) => Effect.Effect<ReadonlyArray<EffectAcpSchema.ContentBlock>, EffectAcpErrors.AcpError>;
+  }) => Effect.Effect<
+    ReadonlyArray<EffectAcpSchema.ContentBlock>,
+    EffectAcpErrors.AcpError | ProviderAdapter.ProviderAdapterProtocolError
+  >;
   readonly promptFailure?: (cause: unknown) => OrchestrationV2ProviderFailure;
   /** The flavor's runtime refuses a version the policy rates broken when it starts. */
   readonly checksVersionAtHandshake?: boolean;
@@ -8023,12 +8027,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const canLoadSession = started.initializeResult.agentCapabilities?.loadSession === true;
         const canResumeSession =
           started.initializeResult.agentCapabilities?.sessionCapabilities?.resume != null;
-        const supportsImagePrompts = acpSupportsImagePrompts({
-          flavorSupportsImagePrompts: flavor.supportsImagePrompts,
-          negotiatedImage:
-            started.initializeResult.agentCapabilities?.promptCapabilities?.image === true,
-        });
-
         const activateSession = Effect.fnUntraced(function* (
           sessionId: string,
           threadId: ThreadId | null,
@@ -8876,65 +8874,49 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
         });
 
-        const imageAttachmentBlocks = Effect.fnUntraced(function* (
-          attachments: ReadonlyArray<ChatAttachment>,
-        ) {
-          const blocks: Array<EffectAcpSchema.ContentBlock> = [];
-          for (const attachment of attachments.filter(isProviderNativeImageAttachment)) {
-            const path = host.resolveAttachmentPath(attachment as ChatAttachment);
-            if (path === null) {
-              return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                driver,
-                detail: `Invalid attachment id '${attachment.id}'`,
-              });
-            }
-            const bytes = yield* fileSystem.readFile(path).pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterProtocolError({
-                    driver,
-                    detail: `Failed to read attachment '${attachment.id}'`,
-                    reason: "attachment_unreadable",
-                    payload: cause,
-                  }),
-              ),
-            );
-            blocks.push({
-              type: "image",
-              data: Buffer.from(bytes).toString("base64"),
-              mimeType: attachment.mimeType,
-            });
-          }
-          return blocks;
-        });
-
         const promptAttachmentBlocks = Effect.fnUntraced(function* (
           messageText: string,
           attachments: ReadonlyArray<ChatAttachment>,
         ) {
-          if (!supportsImagePrompts && attachments.some(isProviderNativeImageAttachment)) {
-            return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-              driver,
-              detail: "ACP driver did not negotiate image prompt support",
-            });
-          }
-          if (!flavor.buildAttachmentPrompt) return yield* imageAttachmentBlocks(attachments);
           const setup = yield* Ref.get(activeSessionSetup);
+          const promptCapabilities = setup?.initializeResult.agentCapabilities?.promptCapabilities;
+          if (
+            attachments.some(isImageAttachment) &&
+            !acpSupportsImagePrompts({
+              flavorSupportsImagePrompts: flavor.supportsImagePrompts,
+              negotiatedImage: promptCapabilities?.image,
+            })
+          ) {
+            return yield* ProviderAdapter.ProviderAdapterProtocolError.imageAttachment(
+              driver,
+              "image_attachment_unsupported_mode",
+            );
+          }
+          if (!flavor.buildAttachmentPrompt) {
+            const images = yield* readProviderImageAttachments({
+              driver,
+              attachments,
+              resolveAttachmentPath: host.resolveAttachmentPath,
+              fileSystem,
+            });
+            return images.map((image) => ({ type: "image" as const, ...image }));
+          }
           return yield* flavor
             .buildAttachmentPrompt({
               text: messageText,
               attachments,
               resolveAttachmentPath: host.resolveAttachmentPath,
-              promptCapabilities: setup?.initializeResult.agentCapabilities?.promptCapabilities,
+              promptCapabilities,
             })
             .pipe(
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterProtocolError({
-                    driver,
-                    detail: "Failed to build ACP attachment prompt",
-                    payload: cause,
-                  }),
+              Effect.mapError((cause) =>
+                cause._tag === "ProviderAdapterProtocolError"
+                  ? cause
+                  : new ProviderAdapter.ProviderAdapterProtocolError({
+                      driver,
+                      detail: "Failed to build ACP attachment prompt",
+                      payload: cause,
+                    }),
               ),
             );
         });
@@ -10092,7 +10074,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 runtime,
                 context.nativeThreadId,
                 text,
-                yield* imageAttachmentBlocks(turnInput.message.attachments),
+                yield* promptAttachmentBlocks(text, turnInput.message.attachments),
               );
               if (steerId === undefined) return;
               const injected = steerInjection(steerId);

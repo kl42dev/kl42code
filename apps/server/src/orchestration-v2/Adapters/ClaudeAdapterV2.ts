@@ -252,7 +252,11 @@ import {
   providerProcessExitGuidance,
 } from "@t3tools/provider-core/server/failure";
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
-import { providerMessageTextWithAttachmentPaths } from "@t3tools/provider-core/server/attachmentPrompt";
+import {
+  isImageAttachment,
+  providerMessageTextWithAttachmentPaths,
+  readProviderImageAttachment,
+} from "@t3tools/provider-core/server/attachmentPrompt";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import {
   ProviderAdapterDriverCreateError,
@@ -3460,6 +3464,8 @@ const makeClaudeUserMessageWithAttachments = Effect.fnUntraced(function* (input:
     return message;
   }
 
+  const resolveSavedPath = (attachment: ChatAttachment) =>
+    resolveAttachmentPath({ attachmentsDir: input.attachmentsDir, attachment });
   const textWithAttachmentPaths = yield* providerMessageTextWithAttachmentPaths({
     text: input.text,
     attachments: input.attachments,
@@ -3467,8 +3473,7 @@ const makeClaudeUserMessageWithAttachments = Effect.fnUntraced(function* (input:
       DocumentText.resolveExtractedTextPath(path).pipe(
         Effect.provideService(FileSystem.FileSystem, input.fileSystem),
       ),
-    resolveAttachmentPath: (attachment) =>
-      resolveAttachmentPath({ attachmentsDir: input.attachmentsDir, attachment }),
+    resolveAttachmentPath: resolveSavedPath,
   });
 
   const dispatch =
@@ -3502,49 +3507,45 @@ const makeClaudeUserMessageWithAttachments = Effect.fnUntraced(function* (input:
   input.pdfReservation.budget.pending.bytes += textBytes;
   input.pdfReservation.bytes += textBytes;
   for (const [index, attachment] of input.attachments.entries()) {
-    if (attachment.type !== "image") continue;
-    if (!isSupportedClaudeImageMimeType(attachment.mimeType)) {
-      return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+    if (!isImageAttachment(attachment)) continue;
+    const mimeType = attachment.mimeType.toLowerCase();
+    if (!isSupportedClaudeImageMimeType(mimeType)) {
+      return yield* ProviderAdapter.ProviderAdapterProtocolError.imageAttachment(
         driver,
-        detail: `Unsupported Claude image attachment type '${attachment.mimeType}'`,
-      });
+        "image_attachment_unsupported_format",
+      );
     }
-    const attachmentPath = resolveAttachmentPath({
-      attachmentsDir: input.attachmentsDir,
+    const bytes = yield* readProviderImageAttachment({
+      driver,
       attachment,
+      fileSystem: input.fileSystem,
+      resolveAttachmentPath: resolveSavedPath,
     });
-    if (attachmentPath === null) {
-      return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-        driver,
-        detail: `Invalid attachment id '${attachment.id}'`,
-      });
-    }
-    const bytes = yield* input.fileSystem.readFile(attachmentPath).pipe(
-      Effect.mapError(
-        (cause) =>
-          new ProviderAdapter.ProviderAdapterProtocolError({
-            driver,
-            detail: `Failed to read attachment '${attachment.id}'`,
-            reason: "attachment_unreadable",
-            payload: cause,
-          }),
-      ),
-    );
     const retainedBytes = 4 * Math.ceil(bytes.length / 3) + 128;
-    if (retainedBytes > input.pdfReservation.budget.remainingBytes) continue;
+    if (retainedBytes > input.pdfReservation.budget.remainingBytes) {
+      return yield* ProviderAdapter.ProviderAdapterProtocolError.imageAttachment(
+        driver,
+        "image_attachment_budget_exhausted",
+      );
+    }
     input.pdfReservation.budget.pending.bytes += retainedBytes;
     input.pdfReservation.bytes += retainedBytes;
     const block: ClaudeUserContentBlock = {
       type: "image",
       source: {
         type: "base64",
-        media_type: attachment.mimeType,
+        media_type: mimeType,
         data: Buffer.from(bytes).toString("base64"),
       },
     };
     images.set(index, block);
   }
   for (const [index, attachment] of input.attachments.entries()) {
+    const image = images.get(index);
+    if (image !== undefined) {
+      content.push(image);
+      continue;
+    }
     if (attachment.type === "file") {
       if (
         input.pdfReservation.budget.remainingPages <= 0 ||
@@ -3552,10 +3553,7 @@ const makeClaudeUserMessageWithAttachments = Effect.fnUntraced(function* (input:
         ("source" in attachment && attachment.source?._tag === "pasted-text")
       )
         continue;
-      const attachmentPath = resolveAttachmentPath({
-        attachmentsDir: input.attachmentsDir,
-        attachment,
-      });
+      const attachmentPath = resolveSavedPath(attachment);
       if (attachmentPath === null) continue;
       const remainingBytes = Math.min(
         PROVIDER_SEND_TURN_MAX_FILE_BYTES,
@@ -3596,10 +3594,7 @@ const makeClaudeUserMessageWithAttachments = Effect.fnUntraced(function* (input:
       input.pdfReservation.budget.pending.bytes += retainedBytes;
       input.pdfReservation.bytes += retainedBytes;
       content.push(block);
-      continue;
     }
-    const image = images.get(index);
-    if (image !== undefined) content.push(image);
   }
 
   // Images must precede the command block for skill expansion.
