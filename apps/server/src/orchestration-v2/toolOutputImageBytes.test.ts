@@ -341,6 +341,21 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
 
   it.each([
     [
+      "a namespace host inside a percent-encoded SVG",
+      "icon: data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%3E%3Crect%2F%3E%3C%2Fsvg%3E done",
+      "icon: [image omitted] done",
+    ],
+    [
+      "a sentence period after a percent-encoded SVG",
+      "See data:image/svg+xml,%3Csvg%2F%3E. Next sentence.",
+      "See [image omitted]. Next sentence.",
+    ],
+  ])("strips the whole body of %s", (_label, text, expected) => {
+    expect(stripProviderMediaText(text)).toBe(expected);
+  });
+
+  it.each([
+    [
       "JSON-escaped newline prefix",
       '{"stdout":"line1\\ndata:image/png;base64,RVNDQVBF=="}',
       '{"stdout":"line1\\n[image omitted]"}',
