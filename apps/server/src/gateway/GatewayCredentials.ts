@@ -54,31 +54,39 @@ export class GatewayCredentials extends Context.Service<
 
 const make = Effect.gen(function* () {
   const store = yield* ServerSecretStore.ServerSecretStore;
-  const generation = yield* Semaphore.make(1);
+  // One vendor's slow key write must not stall the other vendor's running turns.
+  const generations = {
+    kimi: yield* Semaphore.make(1),
+    glm: yield* Semaphore.make(1),
+  } satisfies Record<GatewayPreset, Semaphore.Semaphore>;
   const unavailable = new Set<GatewayPreset>();
   const changes = yield* Effect.acquireRelease(PubSub.unbounded<GatewayPreset>(), PubSub.shutdown);
   const vendorChanged = (vendor: GatewayPreset) =>
     PubSub.publish(changes, vendor).pipe(Effect.asVoid);
   const subscribeChanges = PubSub.subscribe(changes).pipe(Effect.map(Stream.fromSubscription));
 
-  const isConfigured = Effect.fn("GatewayCredentials.isConfigured")(function* (
-    vendor: GatewayPreset,
-  ) {
-    if (unavailable.has(vendor) || store.has === undefined) return false;
-    return yield* store.has(gatewayCredentialSlot(vendor)).pipe(Effect.orElseSucceed(() => false));
-  }, generation.withPermit);
+  const isConfigured = Effect.fn("GatewayCredentials.isConfigured")(
+    function* (vendor: GatewayPreset) {
+      if (unavailable.has(vendor) || store.has === undefined) return false;
+      return yield* store
+        .has(gatewayCredentialSlot(vendor))
+        .pipe(Effect.orElseSucceed(() => false));
+    },
+    (effect, vendor) => generations[vendor].withPermit(effect),
+  );
 
-  const readForRequest = Effect.fn("GatewayCredentials.readForRequest")(function* (
-    vendor: GatewayPreset,
-  ) {
-    if (unavailable.has(vendor)) return undefined;
-    const stored = yield* store
-      .get(gatewayCredentialSlot(vendor))
-      .pipe(Effect.orElseSucceed(() => Option.none()));
-    return Option.isSome(stored) && stored.value.byteLength > 0
-      ? Redacted.make(decoder.decode(stored.value))
-      : undefined;
-  }, generation.withPermit);
+  const readForRequest = Effect.fn("GatewayCredentials.readForRequest")(
+    function* (vendor: GatewayPreset) {
+      if (unavailable.has(vendor)) return undefined;
+      const stored = yield* store
+        .get(gatewayCredentialSlot(vendor))
+        .pipe(Effect.orElseSucceed(() => Option.none()));
+      return Option.isSome(stored) && stored.value.byteLength > 0
+        ? Redacted.make(decoder.decode(stored.value))
+        : undefined;
+    },
+    (effect, vendor) => generations[vendor].withPermit(effect),
+  );
 
   // The public mutations already own the spans for this transaction.
   const writeKey = Effect.fnUntraced(
@@ -133,7 +141,7 @@ const make = Effect.gen(function* () {
       return result.value;
     },
     Effect.uninterruptible,
-    generation.withPermit,
+    (effect, mutation) => generations[mutation.vendor].withPermit(effect),
   );
 
   return GatewayCredentials.of({
