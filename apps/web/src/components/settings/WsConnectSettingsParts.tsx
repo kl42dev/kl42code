@@ -1,5 +1,42 @@
-import { wsConnectIssueText, type WsConnectSettingsIssue } from "@t3tools/client-runtime/relay";
-import { useMessages } from "gt-react";
+import {
+  wsConnectIssueText,
+  type WsConnectSettingsIssue,
+  type WsConnectSettingsResult,
+} from "@t3tools/client-runtime/relay";
+import { useGT, useMessages } from "gt-react";
+import { useRef, useState, type FormEvent, type ReactNode } from "react";
+
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+} from "../ui/alert-dialog";
+import { Button } from "../ui/button";
+import {
+  Dialog,
+  DialogClose,
+  DialogFooter,
+  DialogHeader,
+  DialogPanel,
+  DialogPopup,
+  DialogTitle,
+  DialogTrigger,
+} from "../ui/dialog";
+import { Input } from "../ui/input";
+
+const pageSize = 20;
+const dateTimeFormat = new Intl.DateTimeFormat(undefined, {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+
+export function wsConnectTime(value: string) {
+  return dateTimeFormat.format(Date.parse(value));
+}
 
 export function WsConnectIssueMessage({
   issue,
@@ -12,4 +49,208 @@ export function WsConnectIssueMessage({
       {wsConnectIssueText(issue, m)}
     </p>
   ) : null;
+}
+
+export function useWsConnectRequest() {
+  const [busy, setBusy] = useState(false);
+  const [issue, setIssue] = useState<WsConnectSettingsIssue | null>(null);
+  const inFlight = useRef(false);
+
+  async function run<A>(operation: () => Promise<WsConnectSettingsResult<A>>) {
+    if (inFlight.current) return { status: "stale" } as const;
+    inFlight.current = true;
+    setBusy(true);
+    setIssue(null);
+    const result = await operation();
+    inFlight.current = false;
+    setBusy(false);
+    if (result.status === "error") setIssue(result.issue);
+    return result;
+  }
+
+  return { busy, issue, run };
+}
+
+export function WsConnectPagedList<Item>({
+  items,
+  renderItem,
+}: {
+  readonly items: readonly Item[];
+  readonly renderItem: (item: Item) => ReactNode;
+}) {
+  const gt = useGT();
+  const [visible, setVisible] = useState(pageSize);
+  return (
+    <>
+      <ul className="divide-y divide-border">{items.slice(0, visible).map(renderItem)}</ul>
+      {visible < items.length ? (
+        <Button size="sm" variant="outline" onClick={() => setVisible(visible + pageSize)}>
+          {gt("Load more")}
+        </Button>
+      ) : null}
+    </>
+  );
+}
+
+export function WsConnectConfirmButton({
+  label,
+  title,
+  description,
+  disabled,
+  describedBy,
+  onConfirm,
+}: {
+  readonly label: string;
+  readonly title: string;
+  readonly description: string;
+  readonly disabled: boolean;
+  readonly describedBy?: string | undefined;
+  readonly onConfirm: () => void;
+}) {
+  const gt = useGT();
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  return (
+    <>
+      <Button
+        ref={trigger}
+        size="sm"
+        variant="outline"
+        disabled={disabled}
+        aria-haspopup="dialog"
+        aria-describedby={describedBy}
+        onClick={() => setOpen(true)}
+      >
+        {label}
+      </Button>
+      <AlertDialog open={open} onOpenChange={setOpen}>
+        <AlertDialogPopup initialFocus={cancel} finalFocus={trigger}>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{title}</AlertDialogTitle>
+            <AlertDialogDescription>{description}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogClose render={<Button ref={cancel} size="sm" variant="outline" />}>
+              {gt("Cancel")}
+            </AlertDialogClose>
+            <Button
+              size="sm"
+              variant="destructive"
+              onClick={() => {
+                setOpen(false);
+                onConfirm();
+              }}
+            >
+              {label}
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
+    </>
+  );
+}
+
+export function WsConnectTextAction({
+  label,
+  title,
+  field,
+  initialValue = "",
+  maxLength,
+  description,
+  disabled,
+  onSubmit,
+}: {
+  readonly label: string;
+  readonly title: string;
+  readonly field: string;
+  readonly initialValue?: string;
+  readonly maxLength: number;
+  readonly description?: string;
+  readonly disabled: boolean;
+  readonly onSubmit: (value: string) => Promise<WsConnectSettingsResult<unknown>>;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger render={<Button variant="outline" size="sm" disabled={disabled} />}>
+        {label}
+      </DialogTrigger>
+      {open ? (
+        <WsConnectTextForm
+          label={label}
+          title={title}
+          field={field}
+          initialValue={initialValue}
+          maxLength={maxLength}
+          description={description}
+          onSubmit={onSubmit}
+          onDone={() => setOpen(false)}
+        />
+      ) : null}
+    </Dialog>
+  );
+}
+
+function WsConnectTextForm({
+  label,
+  title,
+  field,
+  initialValue,
+  maxLength,
+  description,
+  onSubmit,
+  onDone,
+}: {
+  readonly label: string;
+  readonly title: string;
+  readonly field: string;
+  readonly initialValue: string;
+  readonly maxLength: number;
+  readonly description: string | undefined;
+  readonly onSubmit: (value: string) => Promise<WsConnectSettingsResult<unknown>>;
+  readonly onDone: () => void;
+}) {
+  const gt = useGT();
+  const { busy, issue, run } = useWsConnectRequest();
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const value = String(new FormData(event.currentTarget).get("value") ?? "").trim();
+    const result = await run(() => onSubmit(value));
+    if (result.status === "ok") onDone();
+  }
+  return (
+    <DialogPopup showCloseButton={false}>
+      <DialogHeader>
+        <DialogTitle>{title}</DialogTitle>
+      </DialogHeader>
+      <form
+        method="post"
+        className="flex min-h-0 min-w-0 flex-col"
+        onSubmit={(event) => void submit(event)}
+      >
+        <DialogPanel>
+          <label className="block space-y-1 text-sm">
+            <span>{field}</span>
+            <Input
+              name="value"
+              required
+              maxLength={maxLength}
+              defaultValue={initialValue}
+              disabled={busy}
+              autoComplete="off"
+            />
+          </label>
+          {description ? <p className="text-sm text-muted-foreground">{description}</p> : null}
+          <WsConnectIssueMessage issue={issue} />
+        </DialogPanel>
+        <DialogFooter>
+          <DialogClose render={<Button size="sm" variant="outline" />}>{gt("Cancel")}</DialogClose>
+          <Button type="submit" size="sm" disabled={busy}>
+            {label}
+          </Button>
+        </DialogFooter>
+      </form>
+    </DialogPopup>
+  );
 }

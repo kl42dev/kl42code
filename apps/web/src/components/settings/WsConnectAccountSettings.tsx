@@ -7,6 +7,7 @@ import {
   wsConnectAddressAtom,
   wsConnectOriginAtom,
   wsConnectSettingsCapabilitiesAtom,
+  wsConnectSettingsSessionAtom,
 } from "@t3tools/client-runtime/relay";
 import {
   WS_CONNECT_PASSWORD_MAX_BYTES,
@@ -25,6 +26,7 @@ import { SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 import { TeamHostManagement } from "./TeamHostManagement";
 import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
+import { WsConnectAccounts } from "./WsConnectAccounts";
 import { WsConnectActivation } from "./WsConnectActivation";
 
 export function WsConnectAccountSettings() {
@@ -175,6 +177,7 @@ function AccountPanel({
   const { account, pending } = state;
   const busy = pending !== null;
   const invitations = capabilities?.accountAdminV2 === true;
+  const settings = useAtomValue(wsConnectSettingsSessionAtom);
   const deviceLabel =
     typeof window !== "undefined" && window.desktopBridge ? gt("Desktop app") : gt("Web browser");
   return (
@@ -205,6 +208,9 @@ function AccountPanel({
           {origin.startsWith("https:") ? <TeamHostMemberPanel /> : null}
           {account.role === "admin" ? (
             <>
+              {invitations && settings ? (
+                <WsConnectAccounts key={settings.key} settings={settings} />
+              ) : null}
               {capabilities && !invitations ? (
                 <UsersPanel
                   controller={controller}
