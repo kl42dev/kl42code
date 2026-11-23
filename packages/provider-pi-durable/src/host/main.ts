@@ -35,7 +35,7 @@ import {
   MANAGEMENT_TIMEOUT_MS,
   type JsonlPeer,
 } from "../protocol/peer.ts";
-import { NATIVE_SESSIONS_FEATURE } from "../protocol/session.ts";
+import { NATIVE_SESSIONS_FEATURE, NATIVE_SESSION_OFFER } from "../protocol/session.ts";
 import type { HostLaunchInput } from "../server/hostSupervisor.ts";
 import { hasWork, makeIdleExit } from "./idle.ts";
 import { acquireHostOwnership, HOST_BUSY_EXIT } from "./ownership.ts";
@@ -64,17 +64,13 @@ interface Controller {
   readonly data: ReturnType<SessionProtocol["controller"]> | undefined;
 }
 
-const nativeOffer: PiDurableVersionOffer = {
-  ...V1_OFFER,
-  data: [{ major: 1, minor: 1, features: [NATIVE_SESSIONS_FEATURE] }],
-};
 const isProtocolError = Schema.is(PiDurableProtocolErrorCode);
 
 export async function serveHost(
   input: HostLaunchInput,
   {
     native,
-    offer = native === undefined ? V1_OFFER : nativeOffer,
+    offer = native === undefined ? V1_OFFER : NATIVE_SESSION_OFFER,
     work: suppliedWork,
   }: { offer?: PiDurableVersionOffer; work?: HostWork; native?: NativeRuntime } = {},
 ) {

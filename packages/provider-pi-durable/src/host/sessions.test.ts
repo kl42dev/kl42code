@@ -46,8 +46,7 @@ live("finds a withdrawn steer by delivery identity after reopening its storage",
     const sessions = makeNativeSessions(owner, runtime);
     try {
       const { binding } = await sessions.create(fixtureStorageId);
-      await sessions.configure(binding, runtime.model);
-      const start = await sessions.submit(binding, fixtureInput);
+      const start = await sessions.submit(binding, { ...fixtureInput, model: runtime.model });
       await entered.promise;
       const steer = {
         ...fixtureInput,

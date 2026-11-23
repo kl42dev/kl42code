@@ -15,7 +15,7 @@ import type {
   PiDurableTaskView,
 } from "@t3tools/contracts/piDurableHost";
 
-import { historyEntry, jsonBytes } from "./history.ts";
+import { historyEntry, jsonBytes, taskOutcome } from "./history.ts";
 import { NativeBindings, publicReceipt } from "./nativeBinding.ts";
 import type { NativeSession } from "./sessions.ts";
 
@@ -161,14 +161,6 @@ function pendingCommit() {
     overflow: false,
   };
 }
-
-const positiveField = (value: unknown, key: string) => {
-  const candidate =
-    value !== null && typeof value === "object" ? Reflect.get(value, key) : undefined;
-  return typeof candidate === "number" && Number.isSafeInteger(candidate) && candidate > 0
-    ? candidate
-    : undefined;
-};
 
 export async function makeNativeFeed(
   session: NativeSession,
@@ -344,18 +336,8 @@ export async function makeNativeFeed(
           continue;
         remember(captured.receipts, change.value.id, publicReceipt(change.value));
       } else if (change.type === "task" && change.value.conversationId === id) {
-        const record = change.value;
-        if (record.state.status !== "terminal") continue;
-        const { outcome } = record.state;
-        const entry = positiveField(outcome.result, "entryId");
-        const submission = positiveField(outcome.result, "submissionId");
-        remember(captured.tasks, record.id, {
-          id: record.id,
-          kind: record.kind.slice(0, 128),
-          status: outcome.status,
-          ...(entry === undefined ? {} : { entry }),
-          ...(submission === undefined ? {} : { submission }),
-        });
+        const outcome = taskOutcome(change.value);
+        if (outcome !== undefined) remember(captured.tasks, outcome.id, outcome);
       } else if (change.type === "conversation" && change.value.owner?.conversationId === id) {
         remember(captured.children, change.value.id, {
           conversationId: change.value.id,

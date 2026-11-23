@@ -93,6 +93,7 @@ async function attach(
       admission,
       agreement: client.agreement,
       request: client.request,
+      onFeed: client.onFeed,
       close: client.close,
       closed: client.closed,
       async detach() {
@@ -161,10 +162,15 @@ export function makeHostSupervisor(roots: HostRootPaths, instanceId: ProviderIns
     }
   }
 
-  async function attachExisting(pin: PiDurableRuntimePin, offer = V1_OFFER) {
+  async function attachExisting(
+    pin: PiDurableRuntimePin,
+    offer = V1_OFFER,
+    expectedEpoch?: string,
+  ) {
     const paths = resolveHostPaths(roots, instanceId);
     const record = readHostRecord(paths);
-    if (record === undefined) return undefined;
+    if (record === undefined || (expectedEpoch !== undefined && record.epoch !== expectedEpoch))
+      return undefined;
     const client = await connectHost(paths, record, offer);
     return attach(client, record, pin, "existing-work");
   }

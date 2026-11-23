@@ -11,3 +11,8 @@ export {
   type LaunchHost,
 } from "./server/hostSupervisor.ts";
 export { isHostError } from "./protocol/management.ts";
+
+export { makePiDurableSessionRuntime } from "./server/adapter.ts";
+export { PI_DURABLE_DRIVER } from "./server/nativeIds.ts";
+export { makePiDurableHostPeer, type PiDurablePeer } from "./server/hostPeer.ts";
+export { NATIVE_SESSION_OFFER, TURN_DELIVERY_FEATURE } from "./protocol/session.ts";

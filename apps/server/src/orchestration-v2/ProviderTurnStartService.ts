@@ -247,6 +247,7 @@ export interface ProviderTurnStartServiceV2Shape {
     readonly threadId: ThreadId;
     readonly runId: RunId;
     readonly willRetry?: boolean;
+    readonly deliveryRequestId?: string;
   }) => Effect.Effect<void, ProviderTurnStartError>;
   readonly failStartingRun: (input: {
     readonly threadId: ThreadId;
@@ -526,6 +527,7 @@ export const layer: Layer.Layer<
         readonly threadId: ThreadId;
         readonly runId: RunId;
         readonly willRetry?: boolean;
+        readonly deliveryRequestId?: string;
       },
       captureStartingRun: (run: OrchestrationV2Run) => void,
     ) {
@@ -2141,7 +2143,8 @@ export const layer: Layer.Layer<
           );
         },
         Effect.mapError((cause) =>
-          cause._tag === "ProviderAdapterTurnStartError"
+          cause._tag === "ProviderAdapterTurnStartError" ||
+          cause._tag === "ProviderAdapterDeliveryUnknownError"
             ? cause
             : new ProviderAdapter.ProviderAdapterTurnStartError({
                 driver: session.driver,
@@ -2164,6 +2167,9 @@ export const layer: Layer.Layer<
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
+        ...(input.deliveryRequestId === undefined
+          ? {}
+          : { deliveryRequestId: input.deliveryRequestId }),
         providerSessionId,
         session: deliverySession,
         run: runningRun,

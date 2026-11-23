@@ -7,6 +7,8 @@ import {
   UserEntry,
   type EntryId,
   type EntryRecord,
+  type TaskId,
+  type TaskRecord,
   type UsageState,
 } from "@earendil-works/pi-durable";
 import type {
@@ -14,6 +16,7 @@ import type {
   PiDurableHistoryPage,
   PiDurableHistoryQuery,
   PiDurableUsage,
+  PiDurableTaskOutcome,
   PiDurableUsageCounters,
 } from "@t3tools/contracts/piDurableHost";
 import * as Option from "effect/Option";
@@ -288,14 +291,49 @@ export async function readUsage(
   };
 }
 
-export async function inspectSession({ harness, conversation, context }: NativeSession) {
+export function taskOutcome(
+  record: TaskRecord<unknown, unknown, unknown>,
+): PiDurableTaskOutcome | undefined {
+  if (record.state.status !== "terminal") return undefined;
+  const { outcome } = record.state;
+  const field = (key: string) => {
+    const result = outcome.result;
+    const value =
+      result !== null && typeof result === "object" ? Reflect.get(result, key) : undefined;
+    return typeof value === "number" && Number.isSafeInteger(value) && value > 0
+      ? value
+      : undefined;
+  };
+  const entry = field("entryId");
+  const submission = field("submissionId");
+  return {
+    id: record.id,
+    kind: record.kind.slice(0, 128),
+    status: outcome.status,
+    ...(entry === undefined ? {} : { entry }),
+    ...(submission === undefined ? {} : { submission }),
+  };
+}
+
+export async function inspectSession(
+  { harness, conversation, context }: NativeSession,
+  taskId?: number,
+) {
   const inspection = await harness.inspect(context);
   const tasks = inspection.tasks.filter(({ record }) => record.conversationId === conversation.id);
   const submissions = inspection.submissions.filter(
     (record) => record.conversationId === conversation.id,
   );
+  const outcome =
+    taskId === undefined
+      ? undefined
+      : await conversation.commit(async (tx) => {
+          const task = await tx.task(taskId as TaskId);
+          return task?.conversationId === conversation.id ? taskOutcome(task) : undefined;
+        }, context);
   return {
     scheduling: inspection.scheduling,
+    ...(outcome === undefined ? {} : { taskOutcome: outcome }),
     tasks: tasks.slice(0, 32).map(({ record, state }) => ({
       id: record.id,
       kind: record.kind.slice(0, 128),

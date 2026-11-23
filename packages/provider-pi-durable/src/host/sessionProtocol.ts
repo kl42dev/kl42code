@@ -165,7 +165,11 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
           case "inspect":
             return {
               method: command.method,
-              inspection: await sessions.withSession(command.body.binding, inspectSession, guard),
+              inspection: await sessions.withSession(
+                command.body.binding,
+                (session) => inspectSession(session, command.body.taskId),
+                guard,
+              ),
             };
           case "usage":
             return {

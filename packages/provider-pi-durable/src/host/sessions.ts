@@ -483,22 +483,32 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
       use(
         binding,
         async (session, storage) => {
-          const { conversation, harness, instanceId } = session;
+          const { conversation, instanceId } = session;
           const allowNewWork = admission === "open";
-          const model = allowNewWork
-            ? (await harness.snapshot(AgentDoc, conversation.id, context))?.model
-            : undefined;
           if (allowNewWork) await observe(session, storage);
-          await conversation.commit(
-            (tx) =>
-              admitNativeInput(tx, conversation, binding, instanceId, input, () => {
+          await conversation.commit(async (tx) => {
+            const current = await tx.doc(AgentDoc, conversation.id);
+            const model = input.model ?? current.model;
+            const admitted = await admitNativeInput(
+              tx,
+              conversation,
+              binding,
+              instanceId,
+              input,
+              () => {
                 guard();
                 if (!allowNewWork) throw new HostError({ code: "replacement-blocked" });
                 assertReady(storage);
+                if (input.mode === "steer" && input.model !== undefined) {
+                  throw new HostError({ code: "session-busy" });
+                }
                 if (!acceptsModel(model)) throw new HostError({ code: "model-unavailable" });
-              }),
-            context,
-          );
+              },
+            );
+            if (admitted && input.model !== undefined) {
+              await configure(tx, conversation.id, { model: input.model });
+            }
+          }, context);
           const receipt = await conversation.commit(
             (tx) => lookupNativeAdmission(tx, conversation, input.identity.deliveryId),
             context,

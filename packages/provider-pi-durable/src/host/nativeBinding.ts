@@ -114,7 +114,7 @@ export async function admitNativeInput(
   input: PiDurableInput,
   authorizeAdmission: () => void,
 ) {
-  const { identity, mode, text } = input;
+  const { identity, mode, text, model } = input;
   const fingerprint = NodeCrypto.createHash("sha256")
     .update(
       JSON.stringify([
@@ -128,6 +128,7 @@ export async function admitNativeInput(
         identity.providerTurnId,
         identity.messageId,
         text,
+        ...(model === undefined ? [] : [[model.provider, model.modelId]]),
       ]),
     )
     .digest("hex");
@@ -136,7 +137,7 @@ export async function admitNativeInput(
     if (previous.admission.fingerprint !== fingerprint) {
       throw new HostError({ code: "admission-conflict" });
     }
-    return;
+    return false;
   }
 
   authorizeAdmission();
@@ -204,4 +205,5 @@ export async function admitNativeInput(
       entry: entry.id,
     });
   }
+  return true;
 }

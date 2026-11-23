@@ -5,6 +5,7 @@ import type { ProviderInstanceId } from "@t3tools/contracts";
 import {
   PI_DURABLE_CONTROL_DIRECTORY,
   type PiDurableRuntime,
+  type PiDurableVersionOffer,
 } from "@t3tools/contracts/piDurableHost";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import {
@@ -13,6 +14,10 @@ import {
   hostSupported,
   listHostInstances,
   makeHostSupervisor,
+  makePiDurableHostPeer,
+  NATIVE_SESSION_OFFER,
+  TURN_DELIVERY_FEATURE,
+  type PiDurablePeer,
   V1_OFFER,
   type HostController,
   type HostLaunchHandle,
@@ -20,6 +25,7 @@ import {
 } from "@t3tools/provider-pi-durable/server";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -47,7 +53,14 @@ export class PiDurableHostLifecycle extends Context.Service<
       readonly instanceId: ProviderInstanceId;
       readonly enabled: boolean;
       readonly staged: StagedRuntime;
+      readonly offer?: PiDurableVersionOffer;
     }) => Effect.Effect<HostController | undefined, HostError>;
+    readonly connectNative: (input: {
+      readonly instanceId: ProviderInstanceId;
+      readonly enabled: boolean;
+      readonly staged: StagedRuntime;
+      readonly expectedEpoch?: string;
+    }) => Effect.Effect<PiDurablePeer, HostError>;
     readonly status: (
       instanceId: ProviderInstanceId,
     ) => Effect.Effect<Awaited<ReturnType<Supervisor["status"]>>, HostError>;
@@ -99,6 +112,8 @@ const make = Effect.gen(function* () {
       : { XDG_RUNTIME_DIR: environment.XDG_RUNTIME_DIR }),
   };
   const controllers = new Set<HostController>();
+  const nativePeers = new Map<ProviderInstanceId, PiDurablePeer>();
+  const nativePeerLocks = yield* KeyedLock.make<ProviderInstanceId>();
   const supervisors = new Map<ProviderInstanceId, Supervisor>();
   let closing = false;
   function supervisor(instanceId: ProviderInstanceId) {
@@ -137,6 +152,7 @@ const make = Effect.gen(function* () {
     instanceId,
     enabled,
     staged,
+    offer,
   }: Parameters<PiDurableHostLifecycle["Service"]["startOrAttach"]>[0]) {
     if (!enabled) return undefined;
     if (!hostSupported) return yield* new HostError({ code: "unsupported-platform" });
@@ -148,7 +164,7 @@ const make = Effect.gen(function* () {
     return yield* Effect.tryPromise({
       try: async (signal) => {
         const controller = await supervisor(instanceId).startOrAttach(
-          { enabled, runtime: staged.runtime },
+          { enabled, runtime: staged.runtime, ...(offer === undefined ? {} : { offer }) },
           (input) => runLaunch(launchHost(staged, input, signal), { signal }),
         );
         if (controller === undefined) return undefined;
@@ -163,6 +179,47 @@ const make = Effect.gen(function* () {
       catch: (cause) => (isHostError(cause) ? cause : new HostError({ code: "launch-failed" })),
     });
   });
+
+  const connectNative: PiDurableHostLifecycle["Service"]["connectNative"] = Effect.fn(
+    "PiDurableHostLifecycle.connectNative",
+  )(
+    function* ({ instanceId, enabled, staged, expectedEpoch }) {
+      if (!enabled || closing) return yield* new HostError({ code: "stopping" });
+      const current = nativePeers.get(instanceId);
+      if (current !== undefined && !current.isClosed()) {
+        if (expectedEpoch === undefined || expectedEpoch === current.epoch) return current;
+        return yield* new HostError({ code: "stale-epoch" });
+      }
+      const offer = { ...NATIVE_SESSION_OFFER, requiredFeatures: [TURN_DELIVERY_FEATURE] };
+      const controller =
+        expectedEpoch === undefined
+          ? yield* startOrAttach({ instanceId, enabled, staged, offer })
+          : yield* Effect.tryPromise({
+              try: () =>
+                supervisor(instanceId).attachExisting(staged.runtime.pin, offer, expectedEpoch),
+              catch: (cause) =>
+                isHostError(cause) ? cause : new HostError({ code: "unreachable" }),
+            });
+      if (controller === undefined) return yield* new HostError({ code: "unreachable" });
+      if (closing) {
+        controller.close();
+        return yield* new HostError({ code: "stopping" });
+      }
+      const peer = yield* Effect.try({
+        try: () => makePiDurableHostPeer(controller),
+        catch: (cause) =>
+          isHostError(cause) ? cause : new HostError({ code: "incompatible-data" }),
+      });
+      controllers.add(controller);
+      nativePeers.set(instanceId, peer);
+      void peer.closed.then(() => {
+        controllers.delete(controller);
+        if (nativePeers.get(instanceId) === peer) nativePeers.delete(instanceId);
+      });
+      return peer;
+    },
+    (operation, input) => nativePeerLocks.withLock(input.instanceId, operation),
+  );
 
   const status = Effect.fn("PiDurableHostLifecycle.status")((instanceId: ProviderInstanceId) =>
     Effect.tryPromise({
@@ -224,7 +281,7 @@ const make = Effect.gen(function* () {
   );
 
   yield* Effect.addFinalizer(() => shutdown(Effect.succeed("detach")));
-  return PiDurableHostLifecycle.of({ startOrAttach, status, stop, shutdown });
+  return PiDurableHostLifecycle.of({ startOrAttach, connectNative, status, stop, shutdown });
 });
 
 export const layer = Layer.effect(PiDurableHostLifecycle, make);

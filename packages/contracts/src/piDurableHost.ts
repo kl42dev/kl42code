@@ -102,19 +102,26 @@ export const PiDurableBinding = Schema.Struct({
 });
 export type PiDurableBinding = typeof PiDurableBinding.Type;
 
+const DeliveryId = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(2048));
 export const PiDurableDeliveryIdentity = Schema.Struct({
-  deliveryId: Id,
-  runId: Id,
-  attemptId: Id,
-  providerTurnId: Id,
-  messageId: Id,
+  deliveryId: DeliveryId,
+  runId: DeliveryId,
+  attemptId: DeliveryId,
+  providerTurnId: DeliveryId,
+  messageId: DeliveryId,
 });
 export type PiDurableDeliveryIdentity = typeof PiDurableDeliveryIdentity.Type;
+
+const ModelRef = Schema.Struct({
+  provider: Id,
+  modelId: Schema.String.check(Schema.isMaxLength(256)),
+});
 
 export const PiDurableInput = Schema.Struct({
   mode: Schema.Literals(["start", "steer"]),
   identity: PiDurableDeliveryIdentity,
   text: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(16_384)),
+  model: Schema.optionalKey(ModelRef),
 });
 export type PiDurableInput = typeof PiDurableInput.Type;
 
@@ -204,7 +211,7 @@ export type PiDurableFeedCursor = typeof PiDurableFeedCursor.Type;
 
 const Receipt = Schema.Struct({
   id: Positive,
-  deliveryId: Schema.optionalKey(Id),
+  deliveryId: Schema.optionalKey(DeliveryId),
   status: Schema.Literals(["queued", "placed", "done", "unanswered"]),
   entry: Schema.optionalKey(Positive),
   answer: Schema.optionalKey(Positive),
@@ -272,18 +279,19 @@ const LiveView = Schema.Struct({
 });
 export type PiDurableLiveView = typeof LiveView.Type;
 
+const TaskOutcome = Schema.Struct({
+  id: Positive,
+  kind: shortText(128),
+  status: shortText(40),
+  entry: Schema.optionalKey(Positive),
+  submission: Schema.optionalKey(Positive),
+});
+export type PiDurableTaskOutcome = typeof TaskOutcome.Type;
+
 const FeedCommit = Schema.Struct({
   type: Schema.Literal("commit"),
   receipts: Schema.Array(Receipt).check(Schema.isMaxLength(48)),
-  tasks: Schema.Array(
-    Schema.Struct({
-      id: Positive,
-      kind: shortText(128),
-      status: shortText(40),
-      entry: Schema.optionalKey(Positive),
-      submission: Schema.optionalKey(Positive),
-    }),
-  ).check(Schema.isMaxLength(48)),
+  tasks: Schema.Array(TaskOutcome).check(Schema.isMaxLength(48)),
   children: Schema.Array(
     Schema.Struct({
       conversationId: Positive,
@@ -312,7 +320,6 @@ export const PiDurableSessionRequest = Schema.Struct({
 export type PiDurableSessionRequest = typeof PiDurableSessionRequest.Type;
 
 const bindingField = { binding: PiDurableBinding };
-const ModelRef = Schema.Struct({ provider: Id, modelId: shortText(256) });
 const command = <const Method extends string, const Fields extends Schema.Struct.Fields>(
   method: Method,
   fields: Fields,
@@ -324,11 +331,11 @@ export const PiDurableSessionCommand = Schema.Union([
   command("release", bindingField),
   command("configure", { ...bindingField, model: ModelRef }),
   command("submit", { ...bindingField, input: PiDurableInput }),
-  command("lookup-admission", { ...bindingField, deliveryId: Id }),
+  command("lookup-admission", { ...bindingField, deliveryId: DeliveryId }),
   command("abort", { ...bindingField, background: Schema.optionalKey(Schema.Boolean) }),
   command("compact", { ...bindingField, instructions: Schema.optionalKey(shortText(4096)) }),
   command("resume", bindingField),
-  command("inspect", bindingField),
+  command("inspect", { ...bindingField, taskId: Schema.optionalKey(Positive) }),
   command("usage", {
     ...bindingField,
     scope: Schema.optionalKey(Schema.Literals(["conversation", "storage"])),
@@ -353,6 +360,7 @@ const InstanceInspection = Schema.Struct({
   scheduling: Schema.Literals(["paused", "running", "closing"]),
   ...TaskView.fields,
   submissions: Schema.Array(Receipt).check(Schema.isMaxLength(32)),
+  taskOutcome: Schema.optionalKey(TaskOutcome),
 });
 const SessionResult = Schema.Union([
   result("create", opened),

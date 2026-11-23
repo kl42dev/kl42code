@@ -24,6 +24,7 @@ import type {
   PiDurableHistoryEntry,
   PiDurableLiveView,
   PiDurableSessionResult,
+  PiDurableTaskView,
   PiDurableUsageCounters,
 } from "@t3tools/contracts/piDurableHost";
 import * as DateTime from "effect/DateTime";
@@ -995,6 +996,14 @@ export function makeNativeStateProjector(
     get turnId() {
       return root.turn.id;
     },
+    get readyToSettle() {
+      return (
+        root.active &&
+        (manualOutcome !== undefined ||
+          (rootReceipt !== undefined && terminalReceipt(rootReceipt))) &&
+        ![...steers.values()].some(({ receipt }) => !terminalReceipt(receipt))
+      );
+    },
     get receipt() {
       return rootReceipt;
     },
@@ -1031,11 +1040,19 @@ export function makeNativeStateProjector(
       cursor: PiDurableFeedCursor,
       view: PiDurableLiveView,
       now: DateTime.Utc,
+      receipts: ReadonlyArray<Receipt> = [],
+      graph?: PiDurableTaskView,
     ): Event[] {
       const conversation = getConversation(binding);
       if (conversation === undefined) return [];
       conversation.cursor = cursor;
-      return applyView(conversation, view, now);
+      return [
+        ...(conversation === root ? receipts.flatMap(updateReceipt) : []),
+        ...applyView(conversation, view, now),
+        ...(graph?.tasks.flatMap((task) =>
+          (task.children ?? []).flatMap((id) => addChild(conversation, id, task.id, now)),
+        ) ?? []),
+      ];
     },
     apply(frame: PiDurableFeedFrame, now: DateTime.Utc): Event[] {
       if (frame.kind !== "feed") return [];

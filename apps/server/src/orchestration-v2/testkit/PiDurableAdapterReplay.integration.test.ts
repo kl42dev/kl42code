@@ -1,0 +1,277 @@
+import { assert, it } from "@effect/vitest";
+import { ProviderInstanceId, type ProviderReplayTranscript } from "@t3tools/contracts";
+import {
+  PiDurableFeedFrame,
+  type PiDurableDeliveryIdentity,
+  type PiDurableSessionCommand,
+  type PiDurableSessionResult,
+} from "@t3tools/contracts/piDurableHost";
+import * as CoreAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import {
+  makeProviderFailure,
+  makeProviderRetryTurnItem,
+} from "@t3tools/provider-core/server/failure";
+import { derive } from "@t3tools/provider-core/server/IdAllocator";
+import { makeSubagentChildThread } from "@t3tools/provider-core/server/subagentProjection";
+import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
+import {
+  HostError,
+  PI_DURABLE_DRIVER,
+  makePiDurableSessionRuntime,
+  type PiDurablePeer,
+} from "@t3tools/provider-pi-durable/server";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Stream from "effect/Stream";
+import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import * as Schema from "effect/Schema";
+
+import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
+import * as Orchestrator from "../Orchestrator.ts";
+import { EffectOutboxV2 } from "../EffectOutbox.ts";
+import { readReplayFixtureTranscript } from "./ProviderReplayFixtures.ts";
+import {
+  layerProviderReplay,
+  type OrchestratorV2ProviderReplayHarness,
+} from "./ProviderReplayHarness.ts";
+import { provideDeterministicTestRuntime } from "./DeterministicRuntime.ts";
+import { materializeFixtureInput } from "./fixtures/shared.ts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+
+const modelSelection = { instanceId: ProviderInstanceId.make("piDurable"), model: "offline" };
+const workspace = new URL(
+  "../../../../../packages/provider-pi-durable/src/testkit/traces/",
+  import.meta.url,
+);
+const projection = {
+  derive,
+  makeProviderFailure,
+  makeProviderRetryTurnItem,
+  makeSubagentChildThread,
+};
+const isFeed = Schema.is(PiDurableFeedFrame);
+const epoch = "00000000-0000-4000-8000-000000000001";
+
+function replayPeer(
+  transcript: ProviderReplayTranscript,
+  loss: "none" | "reply" | "connection" | "refusal",
+) {
+  const frames = transcript.entries.flatMap((entry) =>
+    entry.type === "emit_inbound" && isFeed(entry.frame) ? [entry.frame] : [],
+  );
+  const listeners = new Set<(frame: PiDurableFeedFrame) => void>();
+  const called: PiDurableDeliveryIdentity[] = [];
+  const lookedUp: string[] = [];
+  let receipt: Extract<PiDurableSessionResult, { method: "submit" }>["receipt"] | undefined;
+  let subscriptionId: string | undefined;
+  let binding: Extract<PiDurableSessionResult, { method: "create" }>["binding"] | undefined;
+
+  function execute(command: PiDurableSessionCommand): PiDurableSessionResult {
+    switch (command.method) {
+      case "create":
+        binding = { storageId: command.body.storageId, conversationId: 1 };
+        return { method: "create", binding, nativeThreadId: `${binding.storageId}#1` };
+      case "inspect":
+        return {
+          method: "inspect",
+          inspection: { scheduling: "running", tasks: [], submissions: [], truncated: false },
+        };
+      case "subscribe":
+        subscriptionId = command.body.subscriptionId;
+        return {
+          method: "subscribe",
+          status: "snapshot",
+          cursor: { epoch, sequence: 1 },
+          committedEntry: 0,
+          view: { tools: [], compactions: [], inbox: [], truncated: false },
+          graph: { tasks: [], truncated: false },
+          receipts: [],
+        };
+      case "submit": {
+        assert.isDefined(
+          subscriptionId,
+          "the runtime must install the listener and barrier before dispatch",
+        );
+        assert.isNotEmpty([...listeners]);
+        assert.isDefined(binding);
+        const identity = command.body.input.identity;
+        called.push(identity);
+        if (loss === "refusal") throw new HostError({ code: "model-unavailable" });
+        receipt = {
+          id: 9,
+          entry: 8,
+          mode: "start",
+          status: "placed",
+          afterEntry: 0,
+          deliveryId: identity.deliveryId,
+          identity,
+        };
+        for (const frame of loss === "connection" ? [] : frames) {
+          if (frame.kind !== "feed") continue;
+          const body =
+            frame.body.type === "entries"
+              ? {
+                  ...frame.body,
+                  entries: frame.body.entries.map((row) =>
+                    row.identity === undefined ? row : { ...row, identity },
+                  ),
+                }
+              : frame.body.type === "commit"
+                ? {
+                    ...frame.body,
+                    receipts: frame.body.receipts.map((row) => ({
+                      ...row,
+                      deliveryId: identity.deliveryId,
+                    })),
+                  }
+                : frame.body;
+          for (const listener of listeners) listener({ ...frame, body, binding, subscriptionId });
+        }
+        if (loss !== "none") throw new HostError({ code: "timeout" });
+        return { method: "submit", receipt };
+      }
+      case "lookup-admission":
+        lookedUp.push(command.body.deliveryId);
+        if (loss === "connection") throw new HostError({ code: "unreachable" });
+        return { method: "lookup-admission", receipt: receipt ?? null };
+      case "unsubscribe":
+        return { method: "unsubscribe" };
+      case "release":
+        return { method: "release" };
+      default:
+        throw new Error(`Unexpected fixture command ${command.method}`);
+    }
+  }
+  const peer: PiDurablePeer = {
+    epoch,
+    isClosed: () => false,
+    closed: new Promise<void>(() => {}),
+    onFeed(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    request: async (command) => execute(command) as never,
+  };
+  return { peer, called, lookedUp };
+}
+
+const prompt = "An offline fixture prompt.";
+
+it.effect.each([
+  ["offline-text", "none"],
+  ["offline-text-folded", "reply"],
+  ["offline-text", "connection"],
+  ["offline-text", "refusal"],
+] as const)("replays %s with %s through the outbox and ingestion", ([name, loss]) =>
+  Effect.gen(function* () {
+    const transcript = yield* readReplayFixtureTranscript(new URL(`${name}.jsonl`, workspace));
+    const cwd = yield* checkpointWorkspace(name);
+    const fixture = yield* materializeFixtureInput({
+      scenario: name,
+      driver: PI_DURABLE_DRIVER,
+      modelSelection,
+      fixtureInput: {
+        steps:
+          loss === "connection"
+            ? [
+                { type: "message", text: prompt },
+                { type: "queue_message", text: "A queued prompt." },
+              ]
+            : [{ type: "message", text: prompt }],
+      },
+    }).pipe(Effect.provide(IdAllocator.layer), provideDeterministicTestRuntime);
+
+    const { peer, called, lookedUp } = replayPeer(transcript, loss);
+    const harness: OrchestratorV2ProviderReplayHarness = {
+      driver: PI_DURABLE_DRIVER,
+      decodeTranscript: (input) => Effect.succeed(input),
+      makeProviderAdapterRegistryLayer: () =>
+        ProviderAdapterRegistry.layerSingle({
+          driver: PI_DURABLE_DRIVER,
+          instanceId: modelSelection.instanceId,
+          getCapabilities: () => Effect.succeed(makePiDurableSessionRuntime.capabilities),
+          planSelectionTransition: () => Effect.succeed(turnScopedSelectionTransition()),
+          openSession: (input) =>
+            makePiDurableSessionRuntime(input, {
+              core: CoreAdapter,
+              projection,
+              instanceId: modelSelection.instanceId,
+              peer: () => Effect.succeed(peer),
+              resolveModel: () => ({ provider: "faux", modelId: "offline" }),
+            }),
+        }),
+    };
+    const scenario = {
+      name: `${name}-${loss}`,
+      transcript,
+      commands: fixture.commands,
+      runtimePolicyOverride: { cwd, runtimeMode: "full-access" as const },
+    };
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const outbox = yield* EffectOutboxV2;
+      const settled = yield* orchestrator.streamStoredEvents.pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "checkpoint.captured" &&
+            event.payload.status === "ready" &&
+            event.payload.appRunOrdinal === 1,
+        ),
+        Stream.runHead,
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      for (const step of fixture.steps) {
+        if (step.type !== "dispatch") continue;
+        yield* orchestrator.dispatch(step.command);
+        if (step.command.type === "message.dispatch" && step.command.text === prompt) {
+          const state = yield* orchestrator.getThreadProjection(step.command.threadId);
+          yield* outbox.awaitSettled(
+            `effect:${step.command.commandId}:provider-turn.start:${state.runs[0]!.id}`,
+          );
+        }
+      }
+      if (loss === "none" || loss === "reply") yield* Fiber.join(settled);
+      const result = yield* orchestrator.getThreadProjection(fixture.projectionThreadIds[0]!);
+      assert.lengthOf(called, 1);
+      assert.include(called[0]!.deliveryId, "provider-turn.start");
+      if (loss === "connection") {
+        assert.deepEqual(
+          result.runs.map((run) => run.status),
+          ["running", "queued"],
+        );
+        assert.isEmpty(result.providerTurns);
+        assert.deepEqual(lookedUp, [called[0]!.deliveryId]);
+        return;
+      }
+      if (loss === "refusal") {
+        assert.deepEqual(
+          result.runs.map((run) => run.status),
+          ["failed"],
+        );
+        assert.isEmpty(lookedUp);
+        return;
+      }
+      assert.deepEqual(
+        result.runs.map((run) => run.status),
+        ["completed"],
+      );
+      assert.deepEqual(
+        result.messages.map((message) => message.text),
+        [prompt, "A committed offline answer."],
+      );
+      assert.lengthOf(result.providerTurns, 1);
+      assert.equal(result.providerTurns[0]!.status, "completed");
+      assert.isTrue(
+        result.checkpoints.some(
+          (checkpoint) => checkpoint.appRunOrdinal === 1 && checkpoint.status === "ready",
+        ),
+      );
+      assert.deepEqual(lookedUp, loss === "reply" ? [called[0]!.deliveryId] : []);
+    }).pipe(
+      Effect.provide(layerProviderReplay(scenario, harness)),
+      provideDeterministicTestRuntime,
+    );
+  }).pipe(Effect.scoped),
+);
