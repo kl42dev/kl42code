@@ -302,6 +302,15 @@ export function presentAgentPanel(panel: AgentPanel, locale: string, resolve: MF
     ...(stats.lastTurn.usageStatus === "partial"
       ? [resolve(msg("The last turn reported partial token usage."))]
       : []),
+    ...(stats.codingPlanSubscription
+      ? [
+          resolve(
+            msg(
+              "Coding plan presets are billed as a subscription. T3 shows an estimate only when a matching model rate is configured.",
+            ),
+          ),
+        ]
+      : []),
   ];
   return { sessionRows, contextRows, contextMeter, statsRows, statsNotes };
 }

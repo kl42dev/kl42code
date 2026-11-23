@@ -1,4 +1,5 @@
 import {
+  isModelGatewayInstanceId,
   PROVIDER_DISPLAY_NAMES,
   type ExecutionEnvironmentCapabilities,
   type ModelSelection,
@@ -38,7 +39,14 @@ function reading<Value>(value: Value | null | undefined, supported = true): Read
 
 type Provider = Pick<
   ServerProvider,
-  "instanceId" | "driver" | "displayName" | "auth" | "usageLimits" | "models" | "capabilities"
+  | "instanceId"
+  | "driver"
+  | "displayName"
+  | "auth"
+  | "usageLimits"
+  | "models"
+  | "capabilities"
+  | "gatewayStatus"
 >;
 
 export interface AgentPanelConfig {
@@ -294,12 +302,13 @@ export function selectAgentPanel(
   const lastProviderThread = providerThreads.find(
     (candidate) => candidate.id === lastTurn?.providerThreadId,
   );
-  const lastCapabilities =
+  const lastProvider =
     lastTurn === undefined
-      ? provider?.capabilities
+      ? provider
       : config?.providers.find(
           (entry) => entry.instanceId === lastProviderThread?.providerInstanceId,
-        )?.capabilities;
+        );
+  const lastCapabilities = lastProvider?.capabilities;
   const totalsInstances = new Set([
     instanceId,
     ...(shell?.providerInstanceHistory ?? []),
@@ -308,6 +317,10 @@ export function selectAgentPanel(
   const totalsCapabilities = [...totalsInstances].map(
     (id) => config?.providers.find((entry) => entry.instanceId === id)?.capabilities?.usage?.tokens,
   );
+  const codingPlanSubscription =
+    provider?.gatewayStatus !== undefined ||
+    lastProvider?.gatewayStatus !== undefined ||
+    [...totalsInstances].some((id) => isModelGatewayInstanceId(id));
   const costs = usageTotalsSupported && lastTurn?.cost ? [lastTurn.cost] : undefined;
   const usage = usageTotalsSupported ? lastTurn?.turnTokenUsage : undefined;
   const stats = {
@@ -324,6 +337,7 @@ export function selectAgentPanel(
       duration: reading(turnDuration(lastTurn)),
       toolUses: reading(observedToolUses(projection, lastTurn)),
     },
+    codingPlanSubscription,
   };
   return { session, context, stats };
 }

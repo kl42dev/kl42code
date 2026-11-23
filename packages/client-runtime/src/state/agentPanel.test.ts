@@ -492,4 +492,180 @@ describe("selectAgentPanel", () => {
       serverConfig === null ? "unknown" : "known",
     );
   });
+
+  it("presents gateway preset capabilities, tokens-only subscription note, and T3 estimates", () => {
+    const gatewayInstance = ProviderInstanceId.make("model-gateway-codex-kimi");
+    const gatewaySelection = { instanceId: gatewayInstance, model: "kimi-k3.1-pro" };
+    const gatewayProviderThread: OrchestrationV2ProviderThread = {
+      ...providerThread,
+      providerInstanceId: gatewayInstance,
+    };
+    const gatewayProvider = {
+      ...config.providers[0]!,
+      instanceId: gatewayInstance,
+      displayName: "Codex · Kimi",
+      gatewayStatus: {
+        preset: "kimi" as const,
+        keyConfigured: true,
+        readiness: "ready" as const,
+      },
+      models: [
+        {
+          slug: "kimi-k3.1-pro",
+          name: "Kimi K3.1 Pro",
+          isCustom: false,
+          isDefault: true,
+          capabilities: { optionDescriptors: [] },
+        },
+      ],
+      capabilities: {
+        context: {
+          usageReporting: "live" as const,
+          manualCompaction: false,
+          autoCompaction: { mode: "native" as const },
+        },
+        usage: {
+          tokens: {
+            input: true,
+            output: true,
+            cacheRead: true,
+            cacheWrite: false,
+            reasoning: false,
+          },
+          costSource: "model-priced" as const,
+        },
+      },
+    };
+    const gatewayConfig: AgentPanelConfig = {
+      ...config,
+      providers: [gatewayProvider],
+    };
+    const { cost: _fixtureCost, ...finishedWithoutCost } = finishedTurn;
+    const gatewayTurn: OrchestrationV2ProviderTurn = {
+      ...finishedWithoutCost,
+      model: "kimi-k3.1-pro",
+      turnTokenUsage: {
+        usageStatus: "complete",
+        usageScope: "main_agent",
+        hasSubagents: false,
+        inputTokens: 1200,
+        cachedInputTokens: 400,
+        outputTokens: 300,
+      },
+    };
+    const baseGatewayProjection: OrchestrationV2ThreadProjection = {
+      ...projection,
+      thread: {
+        ...projection.thread,
+        providerInstanceId: gatewayInstance,
+        modelSelection: gatewaySelection,
+      },
+      providerThreads: [gatewayProviderThread],
+      providerTurns: [gatewayTurn],
+      usageTotals: {
+        inputTokens: 1200,
+        cachedInputTokens: 400,
+        outputTokens: 300,
+        hasUnpricedTurns: true,
+      },
+    };
+
+    // 1. Default coding plan preset: tokens only, unsupported wire rows from capabilities, subscription note.
+    const unpricedPanel = selectAgentPanel({
+      shell: {
+        title: "Gateway thread",
+        modelSelection: gatewaySelection,
+        activeProviderThreadId: activeThreadId,
+        pendingBackgroundTasks: [],
+        providerInstanceHistory: [gatewayInstance],
+      },
+      projection: baseGatewayProjection,
+      config: gatewayConfig,
+      projectPath: "/repo",
+      environmentLabel: "This machine",
+    })!;
+    expect(unpricedPanel.context.manualCompaction).toBe(false);
+    const unpricedPresented = presentAgentPanel(unpricedPanel, "en", mFallback);
+    expect(unpricedPresented.statsRows.find(({ id }) => id === "cacheWrite")).toMatchObject({
+      total: "Not supported by this provider",
+      last: "Not supported by this provider",
+    });
+    expect(unpricedPresented.statsRows.find(({ id }) => id === "reasoning")).toMatchObject({
+      total: "Not supported by this provider",
+      last: "Not supported by this provider",
+    });
+    expect(unpricedPresented.statsRows.find(({ id }) => id === "cost")).toMatchObject({
+      total: "Unknown",
+      last: "Unknown",
+    });
+    expect(unpricedPresented.statsNotes).toEqual([
+      "Totals cover recorded measurements. Input includes cache tokens and output includes reasoning tokens.",
+      "Cost is unknown for some finished turns.",
+      "Coding plan presets are billed as a subscription. T3 shows an estimate only when a matching model rate is configured.",
+    ]);
+
+    // 2. Priced gateway preset (override or verified rate, partial coverage): Estimated by T3 + subscription note.
+    const pricedPanel = selectAgentPanel({
+      shell: {
+        title: "Gateway thread",
+        modelSelection: gatewaySelection,
+        activeProviderThreadId: activeThreadId,
+        pendingBackgroundTasks: [],
+        providerInstanceHistory: [gatewayInstance],
+      },
+      projection: {
+        ...baseGatewayProjection,
+        providerTurns: [
+          {
+            ...gatewayTurn,
+            cost: { amount: 0.015, currency: "USD", source: "modelPriced" },
+          },
+        ],
+        usageTotals: {
+          inputTokens: 1200,
+          cachedInputTokens: 400,
+          outputTokens: 300,
+          costs: [{ amount: 0.015, currency: "USD", source: "modelPriced" }],
+          hasUnpricedTurns: true,
+        },
+      },
+      config: gatewayConfig,
+      projectPath: "/repo",
+      environmentLabel: "This machine",
+    })!;
+    const pricedPresented = presentAgentPanel(pricedPanel, "en", mFallback);
+    expect(pricedPresented.statsRows.find(({ id }) => id === "cost")).toMatchObject({
+      total: "At least 0.015 USD · Estimated by T3",
+      last: "0.015 USD · Estimated by T3",
+    });
+    expect(pricedPresented.statsNotes).toContain(
+      "Coding plan presets are billed as a subscription. T3 shows an estimate only when a matching model rate is configured.",
+    );
+
+    // 3. Linked environment (no provider config): detects gateway preset by instance id.
+    const linkedPanel = selectAgentPanel({
+      connection: "linked",
+      projection: baseGatewayProjection,
+      environmentLabel: "Remote box",
+    })!;
+    expect(presentAgentPanel(linkedPanel, "en", mFallback).statsNotes).toContain(
+      "Coding plan presets are billed as a subscription. T3 shows an estimate only when a matching model rate is configured.",
+    );
+
+    // 4. Direct provider control: shows providerReported cost and NO subscription note.
+    const directPanel = select({
+      ...projection,
+      usageTotals: {
+        costs: [{ amount: 0.25, currency: "USD", source: "providerReported" }],
+        hasUnpricedTurns: false,
+      },
+    })!;
+    const directPresented = presentAgentPanel(directPanel, "en", mFallback);
+    expect(directPresented.statsRows.find(({ id }) => id === "cost")?.total).toBe(
+      "0.25 USD · Reported by the provider",
+    );
+    expect(directPresented.statsNotes).not.toContain(
+      "Coding plan presets are billed as a subscription. T3 shows an estimate only when a matching model rate is configured.",
+    );
+  });
 });
