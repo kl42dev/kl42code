@@ -52,16 +52,21 @@ const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
 const decodeServerSettingsJson = Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings));
 const decodeServerSettingsPatch = Schema.decodeUnknownEffect(ServerSettingsPatch);
 
-const layerServerSettings = (policy?: ManagedPolicyDocument) =>
+const layerServerSettings = (policy?: ManagedPolicyDocument, devEnablePiDurable = false) =>
   ServerSettingsModule.layer.pipe(
     Layer.provide(ServerSecretStore.layer),
     Layer.provide(ManagedPolicy.layerTest(policy)),
     Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory)),
     Layer.provideMerge(
       Layer.fresh(
-        ServerConfig.layerTest(process.cwd(), {
-          prefix: "t3code-server-settings-test-",
-        }),
+        Layer.effect(
+          ServerConfig.ServerConfig,
+          Effect.map(ServerConfig.ServerConfig, (config) => ({ ...config, devEnablePiDurable })),
+        ).pipe(
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3code-server-settings-test-" }),
+          ),
+        ),
       ),
     ),
   );
@@ -584,6 +589,51 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         });
         assert.isFalse(resolveProviderInstanceEnabled(saved.providerInstances[instanceId]!));
         assert.isUndefined(deriveProviderInstanceConfigMap(saved, false)[instanceId]);
+
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({
+            providerInstances: { [instanceId]: { driver, enabled: true } },
+            projectSettingsOverrides: {
+              [projectId]: { providerInstances: { [instanceId]: { enabled: true } } },
+            },
+          }),
+        );
+        const unrelated = yield* service.updateSettings({ responseStreamingMode: "turn" });
+        assert.isFalse(unrelated.providerInstances[instanceId]?.enabled);
+        for (const write of [
+          service.updateProviderInstance({
+            operation: "upsert",
+            instanceId,
+            instance: { driver, enabled: true, displayName: "Edited while development is off" },
+          }),
+          service.updateSettings({
+            providerInstances: {
+              [instanceId]: { driver, enabled: true, displayName: "Also edited" },
+            },
+          }),
+          service.updateSettings({
+            projectSettingsOverrides: {
+              [projectId]: {
+                defaultAutoPull: true,
+                providerInstances: { [instanceId]: { enabled: true } },
+              },
+            },
+          }),
+        ]) {
+          const result = yield* Effect.result(write);
+          assert.equal(result._tag, "Failure");
+          if (result._tag === "Failure") assert.equal(result.failure.managedHostReason, reason);
+        }
+        const stored = yield* fs
+          .readFileString(config.settingsPath)
+          .pipe(Effect.flatMap(decodeServerSettingsJson));
+        assert.isTrue(stored.providerInstances[instanceId]?.enabled);
+        assert.isUndefined(stored.providerInstances[instanceId]?.displayName);
+        assert.isFalse(
+          (yield* service.updateProviderInstance({ operation: "upsert", instanceId, instance }))
+            .providerInstances[instanceId]?.enabled,
+        );
       }).pipe(
         Effect.provide(layerServerSettings()),
         Effect.provideService(HostProcess.Platform, platform),
@@ -924,6 +974,31 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       assert.equal(next.textGenerationModelSelection.instanceId, "claudeAgent");
       assert.equal(next.textGenerationModelSelection.model, "claude-haiku-5-5");
     }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("skips enabled Pi Durable instances when selecting text generation", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const driver = ProviderDriverKind.make("piDurable");
+      const instance = { driver, enabled: true };
+      const instanceId = ProviderInstanceId.make("durable-writer");
+      const codexId = ProviderInstanceId.make("codex");
+      const settings = yield* service.updateSettings({
+        providerInstances: { [instanceId]: instance },
+        textGenerationModelSelection: { instanceId, model: "example-model" },
+      });
+      assert.isTrue(settings.providerInstances[instanceId]?.enabled);
+      assert.equal(settings.textGenerationModelSelection.instanceId, codexId);
+
+      const fallback = yield* service.updateSettings({
+        providerInstances: { [codexId]: instance },
+      });
+      assert.equal(fallback.textGenerationModelSelection.instanceId, "claudeAgent");
+    }).pipe(
+      Effect.provide(layerServerSettings(undefined, true)),
+      Effect.provideService(HostProcess.Platform, "darwin"),
+      Effect.provideService(HostProcess.Architecture, "arm64"),
+    ),
   );
 
   // A backend behind a custom model may refuse the built-in default.

@@ -280,6 +280,8 @@ function refusedPiDurableWrite(
   next: ServerSettings,
   reason: ManagedProviderHostReason,
   settingsPath: string,
+  patch: ServerSettingsPatch,
+  mutation: ProviderInstanceMutation | undefined,
 ) {
   const failure = (id: string) =>
     new ServerSettingsError({
@@ -291,20 +293,24 @@ function refusedPiDurableWrite(
   for (const [id, instance] of Object.entries(next.providerInstances)) {
     if (instance.driver !== "piDurable") continue;
     const previous = current.providerInstances[id as ProviderInstanceId];
+    const touched = mutation?.instanceId === id || Object.hasOwn(patch.providerInstances ?? {}, id);
     if (
       previous?.driver !== instance.driver ||
-      (resolveProviderInstanceEnabled(instance) && !resolveProviderInstanceEnabled(previous))
+      (resolveProviderInstanceEnabled(instance) &&
+        (touched || !resolveProviderInstanceEnabled(previous)))
     )
       return failure(id);
   }
   for (const [projectId, overrides] of Object.entries(next.projectSettingsOverrides)) {
+    const patchedOverrides = patch.projectSettingsOverrides?.[projectId as ProjectId];
     for (const [id, override] of Object.entries(overrides?.providerInstances ?? {})) {
       if (
         override.enabled === true &&
         next.providerInstances[id as ProviderInstanceId]?.driver === "piDurable" &&
-        current.projectSettingsOverrides[projectId as ProjectId]?.providerInstances?.[
-          id as ProviderInstanceId
-        ]?.enabled !== true
+        (Object.hasOwn(patchedOverrides?.providerInstances ?? {}, id) ||
+          current.projectSettingsOverrides[projectId as ProjectId]?.providerInstances?.[
+            id as ProviderInstanceId
+          ]?.enabled !== true)
       )
         return failure(id);
     }
@@ -569,7 +575,8 @@ function selectionSupportsTextGeneration(
   settings: ServerSettings,
   selection: ModelSelection,
 ): boolean {
-  return settings.providerInstances[selection.instanceId]?.driver !== ACP_REGISTRY_DRIVER;
+  const driver = settings.providerInstances[selection.instanceId]?.driver;
+  return driver !== ACP_REGISTRY_DRIVER && driver !== "piDurable";
 }
 
 type DriverAllowed = (driver: ProviderDriverKind) => boolean;
@@ -598,6 +605,7 @@ function fallbackTextGenerationProvider(
     settings.providerInstances,
     (instanceId, driver) =>
       // A default instance id can be configured with another driver.
+      settings.providerInstances[instanceId]?.driver !== "piDurable" &&
       isDriverAllowed(settings.providerInstances[instanceId]?.driver ?? driver) &&
       resolveProviderInstanceEnabled(
         settings.providerInstances[instanceId] ?? { driver, config: {} },
@@ -1270,6 +1278,7 @@ const make = Effect.gen(function* () {
   const updateAndPersistSettings = (
     patch: ServerSettingsPatch,
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
+    mutation?: ProviderInstanceMutation,
   ): Effect.Effect<ServerSettings, ServerSettingsError> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
@@ -1321,6 +1330,8 @@ const make = Effect.gen(function* () {
             vettedProviders.settings,
             piDurableGate,
             settingsPath,
+            patch,
+            mutation,
           );
           if (refused !== undefined) return yield* refused;
         }
@@ -1552,13 +1563,16 @@ const make = Effect.gen(function* () {
         ),
       ),
     updateProviderInstance: (mutation, patch = {}) =>
-      updateAndPersistSettings(patch, (current) =>
-        Effect.gen(function* () {
-          yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
-          yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
-          const patched = applyServerSettingsPatch(current, patch);
-          return applyProviderInstanceMutation(patched, mutation);
-        }),
+      updateAndPersistSettings(
+        patch,
+        (current) =>
+          Effect.gen(function* () {
+            yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
+            yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
+            const patched = applyServerSettingsPatch(current, patch);
+            return applyProviderInstanceMutation(patched, mutation);
+          }),
+        mutation,
       ),
     withSettingsSnapshot,
     get streamChanges() {
