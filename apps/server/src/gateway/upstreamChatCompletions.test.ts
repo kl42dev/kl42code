@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -7,7 +8,6 @@ import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
-import * as NodeCrypto from "node:crypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run loopback HTTP/TLS stubs to verify fixed-origin upstream behavior.
 import * as NodeHttp from "node:http";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run a loopback HTTPS stub with a self-signed certificate to verify TLS refusal.
@@ -648,7 +648,7 @@ describe("upstreamChatCompletions", () => {
     "blocks reflected credentials across Chat fields and chunk splits while forwarding ordinary text unchanged",
     () =>
       Effect.gen(function* () {
-        const syntheticSecret = `gw_${NodeCrypto.randomBytes(12).toString("hex")}`;
+        const syntheticSecret = `gw_${SecureRandom.uuidV4Unsafe().replaceAll("-", "").slice(0, 24)}`;
         const syntheticKey = Redacted.make(syntheticSecret);
         const chunk = (delta: Record<string, unknown>, finishReason: string | null = null) => ({
           id: "c_ref",

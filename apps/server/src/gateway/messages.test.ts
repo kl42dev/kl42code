@@ -1,10 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Sse from "effect/encoding/Sse";
 import * as Stream from "effect/Stream";
-import * as NodeCrypto from "node:crypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run loopback stubs to verify Messages frontend end-to-end across both upstream wire families.
 import * as NodeHttp from "node:http";
 import * as NodeStreamConsumers from "node:stream/consumers";
@@ -660,7 +660,7 @@ describe("messages frontend", () => {
     "blocks reflected credentials in non-streaming JSON responses including escaped JSON",
     () =>
       Effect.gen(function* () {
-        const syntheticSecret = `gw_${NodeCrypto.randomBytes(10).toString("hex")}`;
+        const syntheticSecret = `gw_${SecureRandom.uuidV4Unsafe().replaceAll("-", "").slice(0, 20)}`;
         const syntheticKey = Redacted.make(syntheticSecret);
         const escapedFirstChar = `\\u${syntheticSecret.charCodeAt(0).toString(16).padStart(4, "0")}${syntheticSecret.slice(1)}`;
 
@@ -1006,7 +1006,7 @@ describe("messages frontend", () => {
         res.writeHead(200, { "content-type": "text/event-stream" }).end();
       });
 
-      const malformedSecret = `gw_${NodeCrypto.randomBytes(8).toString("hex")}\nline2`;
+      const malformedSecret = `gw_${SecureRandom.uuidV4Unsafe().replaceAll("-", "").slice(0, 16)}\nline2`;
       const result = yield* Effect.scoped(
         executeMessagesExchange({
           vendor: "glm",

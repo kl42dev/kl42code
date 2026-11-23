@@ -562,12 +562,10 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
     }
 
     const limits = yield* GatewayUpstreamLimitsRef;
-    let serializedBody: string;
-    try {
-      serializedBody = encodeJsonValue(options.body);
-    } catch {
-      return yield* Effect.fail<GatewayFailure>({ code: "invalid-input" });
-    }
+    const serializedBody = yield* Effect.try({
+      try: () => encodeJsonValue(options.body),
+      catch: (): GatewayFailure => ({ code: "invalid-input" }),
+    });
     const bodyBytes = Buffer.from(serializedBody, "utf8");
     if (bodyBytes.byteLength > limits.maxRequestBytes) {
       return yield* Effect.fail<GatewayFailure>({ code: "invalid-input" });

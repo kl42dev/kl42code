@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -9,7 +10,6 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests spawn child Node processes to observe process survival on pre-header abort and timeout.
 import * as NodeChildProcess from "node:child_process";
-import * as NodeCrypto from "node:crypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run loopback HTTP/TLS stubs to verify fixed-origin upstream behavior.
 import * as NodeHttp from "node:http";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run a loopback HTTPS stub with a self-signed certificate to verify TLS refusal.
@@ -818,7 +818,7 @@ describe("upstreamMessages", () => {
     "blocks reflected credentials across fields and chunk splits while forwarding ordinary text unchanged",
     () =>
       Effect.gen(function* () {
-        const syntheticSecret = `gw_${NodeCrypto.randomBytes(12).toString("hex")}`;
+        const syntheticSecret = `gw_${SecureRandom.uuidV4Unsafe().replaceAll("-", "").slice(0, 24)}`;
         const syntheticKey = Redacted.make(syntheticSecret);
         const msgStart = {
           type: "message_start",
@@ -1280,7 +1280,7 @@ describe("upstreamMessages", () => {
 
   it.live("does not emit the vendor credential to stderr under NODE_DEBUG=http,https,net,tls", () =>
     Effect.gen(function* () {
-      const syntheticSecret = `gw_${NodeCrypto.randomBytes(16).toString("hex")}`;
+      const syntheticSecret = `gw_${SecureRandom.uuidV4Unsafe().replaceAll("-", "")}`;
       let httpSawAuth = false;
       const httpOrigin = yield* startHttpStub((req, res) => {
         httpSawAuth = req.headers.authorization === `Bearer ${syntheticSecret}`;
@@ -1374,7 +1374,7 @@ describe("upstreamMessages", () => {
           res.writeHead(200, { "content-type": "text/event-stream" }).end();
         });
 
-        const baseSecret = `gw_${NodeCrypto.randomBytes(8).toString("hex")}`;
+        const baseSecret = `gw_${SecureRandom.uuidV4Unsafe().replaceAll("-", "").slice(0, 16)}`;
         for (const badSecret of [
           `${baseSecret}\ninjected`,
           `${baseSecret}\rinjected`,
