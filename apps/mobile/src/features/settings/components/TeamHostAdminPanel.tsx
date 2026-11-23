@@ -1,5 +1,6 @@
 import {
   classifyLinkTargetSupport,
+  deriveTeamHostLinkPanelVisibility,
   formatTeamHostShortTeamId,
   isolateTeamDisplayName,
   splitTeamHostVisibilitySummary,
@@ -43,6 +44,7 @@ export function TeamHostAdminPanel({
   readonly onLoadUsers: () => void;
 }) {
   const gt = useGT();
+  const [linkManagementExpanded, setLinkManagementExpanded] = useState(false);
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot);
   const {
     busy,
@@ -62,7 +64,6 @@ export function TeamHostAdminPanel({
 
   const activeTeam =
     selectedTeamId === null ? null : (teams?.find((team) => team.id === selectedTeamId) ?? null);
-  const showTeamPicker = multiTeamSupported && teams !== null && teams.length > 1;
   const isTeamAdmin = activeTeam?.role === "admin";
 
   const relay = enrollments?.find((entry) => entry.environmentId === environmentId);
@@ -90,17 +91,25 @@ export function TeamHostAdminPanel({
       ? null
       : (teamLinks?.find((link) => link.enrollmentId === activeEnrollmentId) ?? null);
 
-  const showHostLinkedTeams =
-    host !== null &&
-    installed !== null &&
-    (hostLinks.length > 0 || (multiTeamSupported && state.hostSupportsLinkApproval));
-  const showHostLinkApproval =
-    host !== null &&
-    installed !== null &&
-    approved !== undefined &&
-    state.hostSupportsLinkApproval &&
-    (multiTeamSupported || hostLinkReview !== null);
-  const showTeamLinkSection = multiTeamSupported && activeTeam !== null;
+  const {
+    showTeamPicker,
+    showTeamLinkSection,
+    showHostLinkedTeams,
+    showHostLinkApproval,
+    showExpandLinkManagementToggle,
+  } = deriveTeamHostLinkPanelVisibility({
+    multiTeamSupported,
+    teamCount: teams?.length ?? 0,
+    hasActiveTeam: activeTeam !== null,
+    hostInstalled: host !== null && installed !== null,
+    hostApproved: approved !== undefined,
+    hostSupportsLinkApproval: state.hostSupportsLinkApproval,
+    hostLinksCount: hostLinks.length,
+    hasExtraTeamLinks: teamLinks?.some((link) => link.approvalId !== null) ?? false,
+    hasPendingLink: pendingLink !== null,
+    hasHostLinkReview: hostLinkReview !== null,
+    linkManagementExpanded,
+  });
 
   const confirm = (message: string, label: string, action: () => Promise<void>) =>
     Alert.alert(message, undefined, [
@@ -133,7 +142,7 @@ export function TeamHostAdminPanel({
         <DetachResultBanner result={detachResult} onDismiss={controller.clearDetachResult} />
       ) : null}
 
-      {showTeamPicker ? (
+      {showTeamPicker && teams ? (
         <View className="gap-1">
           <Text className="text-xs text-foreground-muted">{gt("Team")}</Text>
           <View className="flex-row flex-wrap gap-2">
@@ -191,7 +200,21 @@ export function TeamHostAdminPanel({
         )
       ) : null}
 
-      {showTeamLinkSection ? (
+      {showExpandLinkManagementToggle ? (
+        <View className="flex-row">
+          <Button
+            size="compact"
+            label={
+              linkManagementExpanded
+                ? gt("Hide additional team links")
+                : gt("Additional team links")
+            }
+            onPress={() => setLinkManagementExpanded((expanded) => !expanded)}
+          />
+        </View>
+      ) : null}
+
+      {showTeamLinkSection && activeTeam ? (
         <TeamAdminLinkSection
           key={activeTeam.id}
           controller={controller}
@@ -264,7 +287,7 @@ export function TeamHostAdminPanel({
             </View>
           ) : null}
 
-          {showHostLinkedTeams ? (
+          {showHostLinkedTeams && installed ? (
             <View className="gap-2 border-t border-border-subtle pt-3">
               <Text className="text-sm font-t3-semibold text-foreground">
                 {gt("Linked teams on this host")}
@@ -312,7 +335,7 @@ export function TeamHostAdminPanel({
             </View>
           ) : null}
 
-          {showHostLinkApproval ? (
+          {showHostLinkApproval && approved ? (
             <HostLinkApprovalSection
               controller={controller}
               review={hostLinkReview}

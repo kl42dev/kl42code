@@ -11553,6 +11553,8 @@
   "b6247681c0deb1b7": "You are a member of {team}. Only team administrators can link hosts or manage grants for this team.",
   "8a4036bebbc2856a": "Pour inscrire un environnement, connectez-vous avec les autorisations de gestion des accès et du relais.",
   "ec54027d36931e30": "Choisir un environnement",
+  "22cf65996d4c8ff8": "Hide additional team links",
+  "445224cce5187ea0": "Additional team links",
   "83c2afb3ab27868f": "État du relais inconnu",
   "e73f591fd6b444d8": "Linked to {team}",
   "943612445c2e262e": "Accès via le relais actif",

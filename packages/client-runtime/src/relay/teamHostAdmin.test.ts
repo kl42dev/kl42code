@@ -31,10 +31,12 @@ import type { RpcSession } from "../rpc/session.ts";
 import { executeAtomQuery, squashAtomCommandFailure } from "../state/runtime.ts";
 import { managedRelaySessionAtom } from "./managedRelayState.ts";
 import {
+  canShowTeamHostManagement,
   classifyLinkTargetSupport,
   createTeamHostAdminController,
   createTeamHostRelayAdmin,
   createTeamHostTrustedAdmin,
+  probeTeamHostManagementAccess,
   TeamHostAdminError,
   teamHostDetachOutcomeAtom,
   type TeamHostRelayAdmin,
@@ -1717,4 +1719,62 @@ describe("team host administration", () => {
     expect(listTeamDirectory).toHaveBeenCalledOnce();
     expect(listScopedGrants).toHaveBeenCalledOnce();
   });
+
+  it.effect(
+    "hides Manage team servers on older relays for non-installation admins and reports 401 from the bootstrap role probe",
+    () =>
+      Effect.gen(function* () {
+        const onUnauthorized = vi.fn();
+        const session = {
+          readAccessToken: () => Effect.succeed("relay-token"),
+          onUnauthorized,
+        };
+
+        // Older relay (no teamHostLinksV1): member with a connected host must NOT see Manage team servers.
+        const oldRelayAccess = yield* probeTeamHostManagementAccess(
+          {
+            capabilities: async () => ({}),
+            listMyTeams: vi.fn(),
+            isUnauthorized: () => false,
+          },
+          session,
+          false,
+        );
+        expect(oldRelayAccess).toEqual({ multiTeamSupported: false, isTeamAdmin: false });
+        expect(
+          canShowTeamHostManagement({
+            isInstallationAdmin: false,
+            multiTeamSupported: oldRelayAccess.multiTeamSupported,
+            isTeamAdmin: oldRelayAccess.isTeamAdmin,
+            hasLinkCapableHost: true,
+          }),
+        ).toBe(false);
+        expect(
+          canShowTeamHostManagement({
+            isInstallationAdmin: true,
+            multiTeamSupported: false,
+            isTeamAdmin: false,
+            hasLinkCapableHost: false,
+          }),
+        ).toBe(true);
+
+        // Capable relay returning 401 during bootstrap role probe invokes onUnauthorized.
+        yield* probeTeamHostManagementAccess(
+          {
+            capabilities: async () => ({ teamHostLinksV1: true }),
+            listMyTeams: async () => {
+              throw { code: "team_host_auth_invalid" };
+            },
+            isUnauthorized: (error) =>
+              typeof error === "object" &&
+              error !== null &&
+              "code" in error &&
+              error.code === "team_host_auth_invalid",
+          },
+          session,
+          false,
+        );
+        expect(onUnauthorized).toHaveBeenCalledExactlyOnceWith("relay-token");
+      }),
+  );
 });

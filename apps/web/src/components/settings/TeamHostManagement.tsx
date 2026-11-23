@@ -1,14 +1,15 @@
 import { useAtomValue } from "@effect/atom-react";
 import { wsConnectOriginAtom } from "@t3tools/client-runtime/relay";
 import {
+  canShowTeamHostManagement,
   createTeamHostAdminController,
   createTeamHostAdminEnvironmentAccess,
   createTeamHostRelayAdmin,
   createTeamHostTrustedAdmin,
+  probeTeamHostManagementAccess,
   teamHostScopeSessionAtom,
 } from "@t3tools/client-runtime/relay/team-host-admin";
 import type { WsConnectAdminUser } from "@t3tools/contracts/wsConnectAuth";
-import * as Effect from "effect/Effect";
 import { AsyncResult, Atom } from "effect/reactivity";
 import type { ComponentProps } from "react";
 
@@ -34,31 +35,12 @@ const controllerAtom = Atom.make((get) => {
     environmentSession,
     origin,
   );
-  const hasTeamAdminRole = connectionAtomRuntime.atom(
-    account.role === "admin"
-      ? Effect.succeed(true)
-      : Effect.gen(function* () {
-          const capabilities = yield* Effect.promise(() =>
-            relay.capabilities ? relay.capabilities() : Promise.resolve({}),
-          ).pipe(Effect.orElseSucceed(() => ({}) as const));
-          if (!("teamHostLinksV1" in capabilities) || capabilities.teamHostLinksV1 !== true) {
-            return false;
-          }
-          const token = yield* session.readAccessToken();
-          if (!token || !relay.listMyTeams) return false;
-          const teams = yield* Effect.tryPromise({
-            try: () => relay.listMyTeams!({ authorization: `Bearer ${token}` }),
-            catch: (error) => {
-              if (relay.isUnauthorized(error)) session.onUnauthorized(token);
-              return error;
-            },
-          }).pipe(Effect.orElseSucceed(() => []));
-          return teams.some((team) => team.archivedAt === null && team.role === "admin");
-        }),
+  const managementAccess = connectionAtomRuntime.atom(
+    probeTeamHostManagementAccess(relay, session, account.role === "admin"),
   );
   return {
     isInstallationAdmin: account.role === "admin",
-    hasTeamAdminRole,
+    managementAccess,
     accessByHosts: environmentAtomList("team-host-admin:environments", access),
     controller: createTeamHostAdminController({
       registry: get.registry,
@@ -91,7 +73,7 @@ export function TeamHostManagement({
 
 function ConnectedHostManagement({
   isInstallationAdmin,
-  hasTeamAdminRole,
+  managementAccess,
   accessByHosts,
   ...props
 }: Pick<ComponentProps<typeof TeamHostAdminPanel>, "users" | "onLoadUsers"> &
@@ -100,13 +82,26 @@ function ConnectedHostManagement({
   const states = useAtomValue(
     accessByHosts(environmentIdsKey(environments.map(({ environmentId }) => environmentId))),
   );
-  const isTeamAdmin = AsyncResult.getOrElse(useAtomValue(hasTeamAdminRole), () => false);
+  const accessState = AsyncResult.getOrElse(useAtomValue(managementAccess), () => ({
+    multiTeamSupported: false,
+    isTeamAdmin: false,
+  }));
   const hosts = new Map(
     environments.flatMap(({ environmentId, label }, index) => {
       const permissions = states[index];
       return permissions ? [[environmentId, { label, ...permissions }] as const] : [];
     }),
   );
-  if (!isInstallationAdmin && !isTeamAdmin && hosts.size === 0) return null;
+  const hasLinkCapableHost = [...hosts.values()].some((host) => host.supportsLinkApproval === true);
+  if (
+    !canShowTeamHostManagement({
+      isInstallationAdmin,
+      multiTeamSupported: accessState.multiTeamSupported,
+      isTeamAdmin: accessState.isTeamAdmin,
+      hasLinkCapableHost,
+    })
+  ) {
+    return null;
+  }
   return <TeamHostAdminPanel {...props} hosts={hosts} />;
 }

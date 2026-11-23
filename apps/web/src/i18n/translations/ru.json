@@ -11554,6 +11554,8 @@
   "b6247681c0deb1b7": "You are a member of {team}. Only team administrators can link hosts or manage grants for this team.",
   "8a4036bebbc2856a": "Чтобы зарегистрировать окружение, подключитесь к нему с правами управления доступом и ретранслятором.",
   "ec54027d36931e30": "Выберите окружение",
+  "22cf65996d4c8ff8": "Hide additional team links",
+  "445224cce5187ea0": "Additional team links",
   "83c2afb3ab27868f": "Состояние ретранслятора неизвестно",
   "e73f591fd6b444d8": "Linked to {team}",
   "943612445c2e262e": "Доступ через ретранслятор активен",

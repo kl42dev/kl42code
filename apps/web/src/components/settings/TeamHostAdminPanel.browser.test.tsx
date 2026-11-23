@@ -306,4 +306,55 @@ describe("TeamHostAdminPanel", () => {
       expect(button.getBoundingClientRect().right).toBeLessThanOrEqual(360);
     }
   });
+
+  it("keeps link management collapsed for a single-team host without extra links and hides it on older relays", async () => {
+    const hosts = new Map([
+      [
+        environmentId,
+        {
+          label: "Lab Host",
+          canApproveViewer: true,
+          canApproveOperator: true,
+          supportsLinkApproval: true,
+        },
+      ],
+    ]);
+    const singleTeam = makeController({
+      isInstallationAdmin: true,
+      multiTeamSupported: true,
+      teams: [{ id: teamA, name: "Alpha", archivedAt: null, legacyDefault: true, role: "admin" }],
+      selectedTeamId: teamA,
+      teamLinks: [
+        {
+          teamId: teamA,
+          environmentId,
+          enrollmentId,
+          approvalId: null,
+          profile: "trusted-operator",
+          permissions: TEAM_HOST_PERMISSIONS["trusted-operator"],
+        },
+      ],
+    });
+
+    // Panel uses only controller props and renders standalone without router context.
+    await using screen = await render(
+      <TeamHostAdminPanel
+        controller={singleTeam.controller}
+        hosts={hosts}
+        users={null}
+        onLoadUsers={() => {}}
+      />,
+      { router: false },
+    );
+
+    expect(screen.container.textContent).not.toContain("Linked teams on this host");
+    expect(screen.container.textContent).not.toContain("Approve an additional team");
+    expect(screen.container.textContent).not.toContain("Link an additional host");
+
+    const toggle = screen.getByRole("button", { name: "Additional team links" });
+    await expect.element(toggle).toBeVisible();
+    await userEvent.click(toggle);
+    await expect.element(screen.getByText("Linked teams on this host")).toBeVisible();
+    await expect.element(screen.getByText("Approve an additional team")).toBeVisible();
+  });
 });

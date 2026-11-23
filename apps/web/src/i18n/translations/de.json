@@ -11554,6 +11554,8 @@
   "b6247681c0deb1b7": "You are a member of {team}. Only team administrators can link hosts or manage grants for this team.",
   "8a4036bebbc2856a": "Verbinde dich mit einer Umgebung, für die du Zugriff und Relay verwalten darfst, um sie zu registrieren.",
   "ec54027d36931e30": "Umgebung auswählen",
+  "22cf65996d4c8ff8": "Hide additional team links",
+  "445224cce5187ea0": "Additional team links",
   "83c2afb3ab27868f": "Relay-Status unbekannt",
   "e73f591fd6b444d8": "Linked to {team}",
   "943612445c2e262e": "Relay-Zugriff aktiv",

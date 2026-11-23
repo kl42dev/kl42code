@@ -243,8 +243,9 @@ export function createTeamHostSettings<R, E>(
           handle,
           state,
           workspace: connected?.workspace ?? null,
+          multiTeam,
         } satisfies TeamHostDirectoryRow &
-          Record<"target" | "handle" | "state" | "workspace", unknown>;
+          Record<"target" | "handle" | "state" | "workspace" | "multiTeam", unknown>;
       }),
     };
   });
@@ -374,7 +375,7 @@ export function createTeamHostSettings<R, E>(
       if (!handle || !workspace) return null;
       return {
         label: row.label,
-        teamName: row.teamName,
+        teamName: row.multiTeam ? row.teamName : null,
         ...workspace,
         phase,
         canSend:

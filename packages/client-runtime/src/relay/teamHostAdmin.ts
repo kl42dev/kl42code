@@ -115,6 +115,93 @@ export function classifyLinkTargetSupport(input: {
   return "unknown";
 }
 
+export function probeTeamHostManagementAccess(
+  relay: Pick<TeamHostRelayAdmin, "capabilities" | "listMyTeams" | "isUnauthorized">,
+  session: Pick<
+    NonNullable<ReturnType<typeof readTeamHostAdminSession>>,
+    "readAccessToken" | "onUnauthorized"
+  >,
+  isInstallationAdmin: boolean,
+): Effect.Effect<{ readonly multiTeamSupported: boolean; readonly isTeamAdmin: boolean }> {
+  if (isInstallationAdmin) {
+    return Effect.succeed({ multiTeamSupported: true, isTeamAdmin: true });
+  }
+  return Effect.gen(function* () {
+    const capabilities = yield* Effect.promise(() =>
+      relay.capabilities ? relay.capabilities() : Promise.resolve({}),
+    ).pipe(Effect.orElseSucceed(() => ({}) as const));
+    if (!("teamHostLinksV1" in capabilities) || capabilities.teamHostLinksV1 !== true) {
+      return { multiTeamSupported: false, isTeamAdmin: false };
+    }
+    const token = yield* session.readAccessToken();
+    if (!token || !relay.listMyTeams) {
+      return { multiTeamSupported: true, isTeamAdmin: false };
+    }
+    const teams = yield* Effect.tryPromise({
+      try: () => relay.listMyTeams!({ authorization: `Bearer ${token}` }),
+      catch: (error) => {
+        if (relay.isUnauthorized(error)) session.onUnauthorized(token);
+        return error;
+      },
+    }).pipe(Effect.orElseSucceed(() => []));
+    return {
+      multiTeamSupported: true,
+      isTeamAdmin: teams.some((team) => team.archivedAt === null && team.role === "admin"),
+    };
+  });
+}
+
+export function canShowTeamHostManagement(input: {
+  readonly isInstallationAdmin: boolean;
+  readonly multiTeamSupported: boolean;
+  readonly isTeamAdmin: boolean;
+  readonly hasLinkCapableHost: boolean;
+}): boolean {
+  if (input.isInstallationAdmin) return true;
+  if (!input.multiTeamSupported) return false;
+  return input.isTeamAdmin || input.hasLinkCapableHost;
+}
+
+export function deriveTeamHostLinkPanelVisibility(input: {
+  readonly multiTeamSupported: boolean;
+  readonly teamCount: number;
+  readonly hasActiveTeam: boolean;
+  readonly hostInstalled: boolean;
+  readonly hostApproved: boolean;
+  readonly hostSupportsLinkApproval: boolean;
+  readonly hostLinksCount: number;
+  readonly hasExtraTeamLinks: boolean;
+  readonly hasPendingLink: boolean;
+  readonly hasHostLinkReview: boolean;
+  readonly linkManagementExpanded: boolean;
+}) {
+  const hasMultipleTeams = input.multiTeamSupported && input.teamCount > 1;
+  const hasExtraTeamActivity =
+    input.hostLinksCount > 0 ||
+    input.hasExtraTeamLinks ||
+    input.hasPendingLink ||
+    input.hasHostLinkReview;
+  const expanded = hasMultipleTeams || hasExtraTeamActivity || input.linkManagementExpanded;
+  return {
+    showTeamPicker: hasMultipleTeams,
+    showTeamLinkSection: input.multiTeamSupported && input.hasActiveTeam && expanded,
+    showHostLinkedTeams:
+      input.hostInstalled &&
+      (input.hostLinksCount > 0 ||
+        (input.multiTeamSupported && input.hostSupportsLinkApproval && expanded)),
+    showHostLinkApproval:
+      input.hostInstalled &&
+      input.hostApproved &&
+      input.hostSupportsLinkApproval &&
+      (input.hasHostLinkReview || (input.multiTeamSupported && expanded)),
+    showExpandLinkManagementToggle:
+      input.multiTeamSupported &&
+      !hasMultipleTeams &&
+      !hasExtraTeamActivity &&
+      (input.hasActiveTeam || (input.hostInstalled && input.hostSupportsLinkApproval)),
+  };
+}
+
 interface ApprovedHost {
   readonly origins: ReadonlyArray<string>;
   readonly profile: TeamHostAdminProfile;

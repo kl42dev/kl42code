@@ -472,4 +472,26 @@ describe("team host settings", () => {
         expect(connect).toHaveBeenCalledOnce();
       }),
   );
+
+  it.effect(
+    "omits teamName from the workspace view for a single-team user on a capable relay",
+    () =>
+      Effect.gen(function* () {
+        const { registry, settings, directory, when } = yield* setup();
+        const singleTeamTarget: TeamHostTarget = {
+          ...target,
+          teamId: "11111111-1111-4111-8111-111111111111",
+          teamName: "Alpha",
+          approvalId: null,
+          scoped: true,
+          multiTeam: false,
+        };
+        yield* SubscriptionRef.set(directory, [singleTeamTarget]);
+        const listed = yield* when((view) => view.rows[0]?.target === singleTeamTarget);
+        expect(listed.multiTeam).toBe(false);
+        yield* Effect.promise(() => settings.connect(registry, listed.rows[0]!.target));
+        const connected = yield* when((view) => view.rows[0]?.handle !== undefined);
+        expect(settings.workspace(registry, connected.rows[0]!)?.teamName).toBeNull();
+      }),
+  );
 });

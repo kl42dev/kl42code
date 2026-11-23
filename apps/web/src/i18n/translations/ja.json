@@ -11504,6 +11504,8 @@
   "b6247681c0deb1b7": "You are a member of {team}. Only team administrators can link hosts or manage grants for this team.",
   "8a4036bebbc2856a": "環境を登録するには、アクセス管理権限とリレー管理権限を持つセッションで接続してください。",
   "ec54027d36931e30": "環境を選択",
+  "22cf65996d4c8ff8": "Hide additional team links",
+  "445224cce5187ea0": "Additional team links",
   "83c2afb3ab27868f": "リレーの状態は不明",
   "e73f591fd6b444d8": "Linked to {team}",
   "943612445c2e262e": "リレーアクセス有効",

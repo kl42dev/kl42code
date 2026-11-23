@@ -11504,6 +11504,8 @@
   "b6247681c0deb1b7": "You are a member of {team}. Only team administrators can link hosts or manage grants for this team.",
   "8a4036bebbc2856a": "환경을 등록하려면 접근 및 릴레이 관리 권한으로 환경에 연결하세요.",
   "ec54027d36931e30": "환경 선택",
+  "22cf65996d4c8ff8": "Hide additional team links",
+  "445224cce5187ea0": "Additional team links",
   "83c2afb3ab27868f": "릴레이 상태를 알 수 없음",
   "e73f591fd6b444d8": "Linked to {team}",
   "943612445c2e262e": "릴레이 접근 활성화됨",

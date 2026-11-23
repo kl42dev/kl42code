@@ -5775,6 +5775,8 @@
   "7c199cc23479c21d": "Miembro",
   "b6247681c0deb1b7": "You are a member of {team}. Only team administrators can link hosts or manage grants for this team.",
   "8a4036bebbc2856a": "Conéctate a un entorno con permisos para gestionar el acceso y el relé para poder registrarlo.",
+  "22cf65996d4c8ff8": "Hide additional team links",
+  "445224cce5187ea0": "Additional team links",
   "83c2afb3ab27868f": "Estado del relé desconocido",
   "e73f591fd6b444d8": "Linked to {team}",
   "943612445c2e262e": "Acceso por el relé activo",
