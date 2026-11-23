@@ -12,6 +12,7 @@ import {
   type WsConnectClosedLibraryListResponse,
   WsConnectClosedLibraryTransferPreview,
 } from "@t3tools/contracts/connectRegistry";
+import type { WsConnectTeamRole } from "@t3tools/contracts/wsConnectAuth";
 import { asc, eq } from "drizzle-orm";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -315,8 +316,8 @@ const make = Effect.gen(function* () {
       return yield* new WsConnectClosedLibraryError({
         code: "closed_library_unpublished_selection",
       });
-    const members = yield* sql<{ userId: string }>`
-      SELECT member.user_id AS "userId" FROM ws_connect_team_members member
+    const members = yield* sql<{ userId: string; role: WsConnectTeamRole }>`
+      SELECT member.user_id AS "userId", member.role FROM ws_connect_team_members member
       JOIN ws_connect_users account ON account.user_id = member.user_id
       WHERE member.team_id = ${team.teamId} AND account.enabled ORDER BY member.user_id
     `.pipe(persisted("closedLibrariesAudience"));

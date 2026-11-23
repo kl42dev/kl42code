@@ -1873,17 +1873,30 @@ describe("Closed Library custody", () => {
           expect(
             (yield* call("POST", transferPath, { ...administrator, raw: "x".repeat(4097) })).status,
           ).toBe(413);
-          const { confirmation } = expectOk(
-            WsConnectClosedLibraryTransferPreview,
-            yield* call("GET", `${transferPath}/preview`, administrator),
-          );
+          const preview = call("GET", `${transferPath}/preview`, administrator);
+          const { confirmation } = expectOk(WsConnectClosedLibraryTransferPreview, yield* preview);
           const bob = localAccounts.get("user-b")!.userId;
+          const memberPath = `/v1/ws-connect/teams/${teamId}/members/${bob}`;
+          expect(
+            yield* call("PUT", memberPath, { ...administrator, body: { role: "admin" } }),
+          ).toMatchObject({ status: 200, json: { member: { role: "admin" } } });
+          const stale = yield* call("POST", transferPath, {
+            ...administrator,
+            body: { confirmation },
+          });
+          expect(stale.status).toBe(409);
+          expect(stale.json).toEqual({ code: "closed_library_preview_stale" });
+
+          const { confirmation: currentConfirmation } = expectOk(
+            WsConnectClosedLibraryTransferPreview,
+            yield* preview,
+          );
           const rejected = yield* changeDuringUpload(
             handle,
             transferPath,
             administrator,
-            { confirmation },
-            call("DELETE", `/v1/ws-connect/teams/${teamId}/members/${bob}`, administrator).pipe(
+            { confirmation: currentConfirmation },
+            call("DELETE", memberPath, administrator).pipe(
               Effect.tap(({ status }) => Effect.sync(() => expect(status).toBe(204))),
             ),
           );
