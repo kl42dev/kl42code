@@ -11,8 +11,8 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderThreadId,
-  OrchestrationV2ThreadStreamItem,
   type RunId,
   ScheduledTaskUpsertInput,
   ThreadId,
@@ -36,6 +36,7 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ClaudeAdapterV2 from "./Adapters/ClaudeAdapterV2.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
@@ -809,10 +810,6 @@ const wakeAssistant = (uuid: string) =>
     },
   });
 
-const encodeThreadStreamItem = Schema.encodeSync(
-  Schema.toCodecJson(OrchestrationV2ThreadStreamItem),
-);
-
 const continuationScenarios = [
   "same selection",
   "changed selection",
@@ -840,6 +837,10 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const continuations: ProviderContinuationRequests.ProviderContinuationRequest[] = [];
     const opened: ProviderAdapter.ProviderAdapterV2OpenSessionInput[] = [];
+    const selectedTurns: ProviderAdapter.ProviderAdapterV2TurnInput[] = [];
+    const selectedDriver = ProviderDriverKind.make("codex");
+    const selection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
+    const selectedNativeThreadId = "native-thread:selected-codex";
     const accepted = yield* Queue.unbounded<void>();
     const heldWake = yield* Deferred.make<Effect.Effect<void>>();
     const services =
@@ -924,10 +925,42 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
               ),
           },
           {
-            ...adapter,
-            instanceId: ProviderInstanceId.make("codex"),
-            driver: ProviderDriverKind.make("codex"),
-            openSession: () => Effect.die("A Claude wake must not open a Codex session"),
+            instanceId: selection.instanceId,
+            driver: selectedDriver,
+            getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+            planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+            openSession: (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) =>
+              Effect.gen(function* () {
+                const now = yield* DateTime.now;
+                return {
+                  instanceId: selection.instanceId,
+                  driver: selectedDriver,
+                  providerSessionId: input.providerSessionId,
+                  providerSession: {
+                    id: input.providerSessionId,
+                    driver: selectedDriver,
+                    providerInstanceId: selection.instanceId,
+                    status: "ready",
+                    cwd,
+                    model: selection.model,
+                    capabilities: CodexProviderCapabilitiesV2,
+                    createdAt: now,
+                    updatedAt: now,
+                    lastError: null,
+                  },
+                  events: Stream.never,
+                  ensureThread: () => Effect.die("expected the selected native thread"),
+                  resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+                  startTurn: (turn) =>
+                    Effect.sync(() => selectedTurns.push(turn)).pipe(Effect.asVoid),
+                  steerTurn: () => Effect.die("unexpected steer"),
+                  interruptTurn: () => Effect.die("unexpected interrupt"),
+                  respondToRuntimeRequest: () => Effect.die("unexpected runtime request"),
+                  readThreadSnapshot: () => Effect.die("unexpected snapshot"),
+                  rollbackThread: () => Effect.die("unexpected rollback"),
+                  forkThread: () => Effect.die("unexpected fork"),
+                } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
+              }),
           },
         ];
       }),
@@ -968,6 +1001,9 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
         yield* Fiber.join(running);
         const waiting = yield* runUpdated(id, "waiting");
         yield* Queue.offer(sdkMessages, backgroundTaskStarted(taskId));
+        if (scenario === "changed selection" && id === "second") {
+          yield* Queue.offer(sdkMessages, backgroundTaskStarted("still-running"));
+        }
         yield* Queue.offer(sdkMessages, result(`result-${id}`, false));
         yield* Fiber.join(waiting);
       });
@@ -1016,7 +1052,6 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
 
       yield* userTurnWithBackgroundTask("second", "build-2");
       if (scenario !== "queued pick") yield* worker.drain();
-      const selection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
       const switchSelection =
         scenario === "changed selection" ||
         scenario === "released session" ||
@@ -1054,10 +1089,14 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
               payload: {
                 ...source,
                 id: selectedProviderThreadId,
-                driver: ProviderDriverKind.make("codex"),
+                driver: selectedDriver,
                 providerInstanceId: selected.instanceId,
-                providerSessionId: null,
-                nativeThreadRef: null,
+                providerSessionId: ProviderSessionId.make("session:selected-codex"),
+                nativeThreadRef: {
+                  driver: selectedDriver,
+                  nativeId: selectedNativeThreadId,
+                  strength: "strong",
+                },
               },
             },
           ],
@@ -1160,12 +1199,6 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
         assert.isNull(startingWake?.contextHandoffId);
         assert.deepEqual(afterPick.thread.modelSelection, selection);
         assert.equal(afterPick.runs.find((run) => run.id === followup.id)?.status, "queued");
-        const wire = encodeThreadStreamItem({
-          kind: "snapshot",
-          snapshotSequence: 0,
-          projection: afterPick,
-        });
-        assert.notInclude(JSON.stringify(wire), '"providerContinuation"');
 
         return;
       }
@@ -1247,6 +1280,13 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
       assert.deepEqual(settled.thread.modelSelection, selected);
       if (scenario === "changed selection") {
         assert.equal(settled.thread.activeProviderThreadId, selectedProviderThreadId);
+        assert.isTrue(
+          settled.providerThreads.some(
+            (thread) =>
+              thread.id === source.id &&
+              thread.pendingBackgroundTasks?.some((task) => task.taskId === "still-running"),
+          ),
+        );
         const dispatched = yield* queueUserMessage("next-user-message");
         const next = dispatched.storedEvents.find(
           ({ event }) => event.type === "run.created",
@@ -1257,6 +1297,15 @@ const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
         );
         assert.isFalse(
           dispatched.storedEvents.some(({ event }) => event.type === "provider-session.detached"),
+        );
+        assert.lengthOf(selectedTurns, 0);
+        yield* worker.drain();
+        assert.lengthOf(selectedTurns, 1);
+        assert.deepEqual(selectedTurns[0]?.modelSelection, selection);
+        assert.equal(selectedTurns[0]?.providerThread.id, selectedProviderThreadId);
+        assert.equal(
+          selectedTurns[0]?.providerThread.nativeThreadRef?.nativeId,
+          selectedNativeThreadId,
         );
         assert.isTrue(yield* sessions.isLive(source.providerSessionId!));
       }

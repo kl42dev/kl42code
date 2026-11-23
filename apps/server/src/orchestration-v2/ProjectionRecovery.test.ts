@@ -223,13 +223,14 @@ it.effect.each(["startup", "shutdown"] as const)(
         assert.isNotNull(projection.runs[0]?.completedAt);
         assert.isNull(projection.runs[0]?.queuePosition);
         assert.equal(projection.runs[1]?.status, "completed");
-        assert.equal(
-          projection.visibleTurnItems.some(
-            ({ item }) =>
-              item.type === "notification" && item.summary === "Background activity updated",
-          ),
-          continuationThreads.has(threadId),
+        const notices = projection.visibleTurnItems.filter(
+          ({ item }) =>
+            item.type === "notification" && item.summary === "Background activity updated",
         );
+        assert.lengthOf(notices, continuationThreads.has(threadId) ? 1 : 0);
+        if (continuationThreads.has(threadId)) {
+          assert.equal(notices[0]?.item.runId, projection.runs[1]?.id);
+        }
       }
       for (const threadId of durableThreads) {
         const projection = yield* projections.getThreadProjection(threadId);
