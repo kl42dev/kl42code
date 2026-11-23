@@ -1,6 +1,10 @@
 import { ConnectRegistryPlacementKind } from "@t3tools/contracts/connectRegistry";
 import { TeamHostEnrollmentStatus, TeamHostRelayProfile } from "@t3tools/contracts/teamHostRelay";
-import { WsConnectInvitationPurpose, WsConnectRole } from "@t3tools/contracts/wsConnectAuth";
+import {
+  WsConnectInvitationPurpose,
+  WsConnectLibraryDisposition,
+  WsConnectRole,
+} from "@t3tools/contracts/wsConnectAuth";
 import { sql } from "drizzle-orm";
 import { index, jsonb, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-core";
 import * as Schema from "effect/Schema";
@@ -11,6 +15,7 @@ const AuditState = Schema.Struct({
   role: Schema.optionalKey(WsConnectRole),
   enabled: Schema.optionalKey(Schema.Boolean),
   accountState: Schema.optionalKey(Schema.Literals(["pending", "active", "closed"])),
+  libraryDisposition: Schema.optionalKey(WsConnectLibraryDisposition),
   archivedAt: Schema.optionalKey(Schema.NullOr(Schema.String)),
   status: Schema.optionalKey(TeamHostEnrollmentStatus),
   profile: Schema.optionalKey(TeamHostRelayProfile),
@@ -24,6 +29,7 @@ export const AuditDetails = Schema.Struct({
   after: Schema.optionalKey(Schema.NullOr(AuditState)),
   sessionsRevoked: Schema.optionalKey(Schema.Int),
   invitationsRevoked: Schema.optionalKey(Schema.Int),
+  membershipsRemoved: Schema.optionalKey(Schema.Int),
   linksRevoked: Schema.optionalKey(Schema.Int),
   grantsRevoked: Schema.optionalKey(Schema.Int),
   accountId: Schema.optionalKey(Schema.String),

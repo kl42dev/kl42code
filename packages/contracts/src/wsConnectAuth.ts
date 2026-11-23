@@ -150,6 +150,25 @@ export const WsConnectSetUserStatusRequest = Schema.Struct({ enabled: Schema.Boo
 export type WsConnectSetUserStatusRequest = typeof WsConnectSetUserStatusRequest.Type;
 export const WsConnectSetUserRoleRequest = Schema.Struct({ role: WsConnectRole });
 export type WsConnectSetUserRoleRequest = typeof WsConnectSetUserRoleRequest.Type;
+export const WsConnectUpdateUserRequest = Schema.Struct({
+  username: Schema.optionalKey(WsConnectUsername),
+  role: Schema.optionalKey(WsConnectSetUserRoleRequest.fields.role),
+}).check(
+  Schema.makeFilter(({ username, role }) => username !== undefined || role !== undefined, {
+    expected: "a username or installation role",
+  }),
+);
+export type WsConnectUpdateUserRequest = typeof WsConnectUpdateUserRequest.Type;
+
+export const WsConnectClosedAccount = Schema.Struct({
+  userId: WsConnectUserId,
+  username: WsConnectUsername,
+  closedAt: utcTimestamp,
+  libraryDisposition: WsConnectLibraryDisposition,
+});
+export type WsConnectClosedAccount = typeof WsConnectClosedAccount.Type;
+export const WsConnectClosedAccountResponse = Schema.Struct({ account: WsConnectClosedAccount });
+export type WsConnectClosedAccountResponse = typeof WsConnectClosedAccountResponse.Type;
 
 export const WsConnectIssueInvitationRequest = Schema.Union([
   Schema.Struct({ purpose: Schema.Literal("activate"), username: WsConnectUsername }),

@@ -2,6 +2,7 @@ import {
   RelayAuthInvalidError,
   RelayClientAuth,
   RelayClientPrincipal,
+  RelayInternalError,
 } from "@t3tools/contracts/relay";
 import type { WsConnectError } from "@t3tools/contracts/wsConnectAuth";
 import * as Effect from "effect/Effect";
@@ -128,7 +129,33 @@ export const layerRegistryClientAuth = Layer.effect(
             userId: account.userId,
             token: Redacted.value(credential),
           }),
-          Effect.provideService(RegistryApi.RegistryLocalPrincipal, account),
+          Effect.provideService(RegistryApi.RegistryLocalPrincipal, {
+            userId: account.userId,
+            lockSession: auth.lockSessionAccount(credential, account.userId).pipe(
+              Effect.catchTags({
+                LocalAuthError: () =>
+                  Effect.flatMap(traceId, (traceId) =>
+                    Effect.fail(
+                      new RelayAuthInvalidError({
+                        code: "auth_invalid",
+                        reason: "invalid_bearer",
+                        traceId,
+                      }),
+                    ),
+                  ),
+                LocalAuthSystemError: () =>
+                  Effect.flatMap(traceId, (traceId) =>
+                    Effect.fail(
+                      new RelayInternalError({
+                        code: "internal_error",
+                        reason: "database_unavailable",
+                        traceId,
+                      }),
+                    ),
+                  ),
+              }),
+            ),
+          }),
         );
       }),
     };

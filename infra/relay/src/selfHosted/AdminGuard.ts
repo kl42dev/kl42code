@@ -22,6 +22,8 @@ const accountColumns = {
   role: users.role,
   enabled: users.enabled,
   state: users.state,
+  closedAt: users.closedAt,
+  libraryDisposition: users.libraryDisposition,
   legacyTeamJoinOnEnable: users.legacyTeamJoinOnEnable,
 };
 

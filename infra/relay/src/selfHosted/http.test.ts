@@ -6,6 +6,7 @@ import {
   WS_CONNECT_TEAM_PATHS,
   WsConnectAuthResponse,
   WsConnectCapabilities,
+  WsConnectClosedAccountResponse,
   WsConnectIssueInvitationResponse,
   WsConnectListInvitationsResponse,
   WsConnectRedeemInvitationResponse,
@@ -33,7 +34,7 @@ import { makeSelfHostedRoutes } from "./http.ts";
 import { withSelfHostedPrincipal } from "./httpAuth.ts";
 import * as LocalAuth from "./LocalAuth.ts";
 import { activateTestUser } from "./testAccounts.ts";
-import { layerTestDatabase } from "./testDatabase.ts";
+import { layerNativeTeamDatabase, layerTestDatabase } from "./testDatabase.ts";
 
 const credentials = { username: "test-admin", password: "test admin passphrase" };
 
@@ -82,7 +83,12 @@ const makeFixture = Effect.fn("SelfHostedHttpTest.makeFixture")(function* (
   return { account, send };
 });
 
-const withDatabase = Effect.provide(LocalAuth.layer.pipe(Layer.provideMerge(layerTestDatabase)));
+const realPostgres = process.env["TEAM_HOST_TEST_POSTGRES_PORT"] !== undefined;
+const withDatabase = Effect.provide(
+  LocalAuth.layer.pipe(
+    Layer.provideMerge(realPostgres ? layerNativeTeamDatabase : layerTestDatabase),
+  ),
+);
 const json = (body: unknown, headers?: Record<string, string>) => ({
   method: "POST",
   body: JSON.stringify(body),
@@ -187,6 +193,135 @@ describe("self-hosted HTTP routes", () => {
       );
       expect(revoke.status).toBe(204);
     }).pipe(withDatabase),
+  );
+
+  it.effect("renames and closes accounts by UUID with the same username reserved at closure", () =>
+    Effect.gen(function* () {
+      const { send } = yield* makeFixture();
+      const auth = yield* LocalAuth.LocalAuth;
+      const paths = WS_CONNECT_AUTH_PATHS;
+      const admin = yield* readAuth(yield* send(paths.login, json(credentials)));
+      const headers = { authorization: `Bearer ${admin.accessToken}` };
+      const username = "new-name";
+      const original = { username: "rename-test", password: credentials.password };
+      const member = yield* activateTestUser(auth, Redacted.make(admin.accessToken), {
+        ...original,
+        password: Redacted.make(original.password),
+      });
+      const { userId } = member.account;
+      const path = paths.user.replace(":userId", userId);
+      const read = (response: Response) => Effect.promise(() => response.json());
+      const patch = (data: unknown) => send(path, { ...json(data, headers), method: "PATCH" });
+      expect((yield* patch({})).status).toBe(400);
+      const duplicate = yield* patch({ username: credentials.username });
+      expect(duplicate.status).toBe(409);
+      expect(yield* read(duplicate)).toEqual({ code: "username_taken" });
+      const renamed = yield* patch({ username, role: "admin" });
+      expect(renamed.status).toBe(200);
+      expect(yield* decodeUserResponse(yield* read(renamed))).toEqual({
+        user: { userId, username, role: "admin", enabled: true },
+      });
+      const memberHeaders = { authorization: `Bearer ${Redacted.value(member.accessToken)}` };
+      expect(yield* read(yield* send(paths.session, { headers: memberHeaders }))).toMatchObject({
+        account: { userId, username, role: "admin" },
+      });
+      expect((yield* send(paths.login, json(original))).status).toBe(401);
+      expect((yield* send(paths.login, json({ ...original, username }))).status).toBe(200);
+      const closed = yield* send(path, { method: "DELETE", headers });
+      expect(closed.status).toBe(200);
+      const tombstone = yield* read(closed).pipe(
+        Effect.flatMap(
+          Schema.decodeUnknownEffect(WsConnectClosedAccountResponse, { onExcessProperty: "error" }),
+        ),
+      );
+      expect(tombstone).toEqual({
+        account: { userId, username, closedAt: expect.any(String), libraryDisposition: "kept" },
+      });
+      expect(yield* read(yield* send(path, { method: "DELETE", headers }))).toEqual(tombstone);
+      expect((yield* send(paths.login, json({ ...original, username }))).status).toBe(401);
+      expect((yield* send(paths.session, { headers: memberHeaders })).status).toBe(401);
+      expect(
+        (yield* send(paths.userStatus.replace(":userId", userId), json({ enabled: true }, headers)))
+          .status,
+      ).toBe(404);
+      expect(yield* read(yield* send(paths.users, { headers }))).toEqual({
+        users: [{ ...admin.account, enabled: true }],
+      });
+      const reused = yield* send(
+        paths.invitations,
+        json({ purpose: "activate", username }, headers),
+      );
+      expect(reused.status).toBe(409);
+      expect(yield* read(reused)).toEqual({ code: "username_taken" });
+    }).pipe(withDatabase),
+  );
+
+  it.effect.each(["disable", "closure"] as const)(
+    "rechecks Registry writes admitted before account %s",
+    (operation) =>
+      Effect.gen(function* () {
+        const { send } = yield* makeFixture();
+        const auth = yield* LocalAuth.LocalAuth;
+        const { $client: sql } = yield* RelayDb.RelayDb;
+        const admin = yield* readAuth(yield* send(WS_CONNECT_AUTH_PATHS.login, json(credentials)));
+        const member = yield* activateTestUser(auth, Redacted.make(admin.accessToken), {
+          username: "registry-writer",
+          password: Redacted.make(credentials.password),
+        });
+        const memberHeaders = { authorization: `Bearer ${Redacted.value(member.accessToken)}` };
+        const registration = {
+          projectId: "kept-project",
+          name: "Existing project",
+          gitReference: null,
+          desiredSelection: [],
+        };
+        expect(
+          (yield* send("/v1/registry/projects", json(registration, memberHeaders))).status,
+        ).toBe(200);
+        const reading = yield* Deferred.make<ReadableStreamDefaultController<Uint8Array>>();
+        const request = yield* send("/v1/registry/projects", {
+          method: "POST",
+          headers: {
+            ...memberHeaders,
+            "content-type": "application/json",
+          },
+          body: new ReadableStream<Uint8Array>(
+            {
+              pull: (controller) => {
+                Deferred.doneUnsafe(reading, Effect.succeed(controller));
+              },
+            },
+            { highWaterMark: 0 },
+          ),
+          duplex: "half",
+        }).pipe(Effect.forkScoped);
+        const upload = yield* Deferred.await(reading);
+        const adminToken = Redacted.make(admin.accessToken);
+        if (operation === "disable") {
+          yield* auth.setUserStatus(adminToken, member.account.userId, false);
+        } else {
+          yield* auth.closeUser(adminToken, member.account.userId);
+        }
+        upload.enqueue(
+          new TextEncoder().encode(
+            JSON.stringify({
+              projectId: "late-write",
+              name: "Late write",
+              gitReference: null,
+              desiredSelection: [],
+            }),
+          ),
+        );
+        upload.close();
+        const response = yield* Fiber.join(request);
+        expect(response.status).toBe(401);
+        expect(yield* Effect.promise(() => response.json())).toMatchObject({
+          code: "auth_invalid",
+        });
+        expect(
+          yield* sql`SELECT 1 FROM relay_registry_projects WHERE project_id = 'late-write'`,
+        ).toEqual([]);
+      }).pipe(withDatabase),
   );
 
   it.live("keeps installation authority separate from team membership and team authority", () =>

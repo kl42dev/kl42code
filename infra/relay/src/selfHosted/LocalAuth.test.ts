@@ -96,6 +96,85 @@ describe("LocalAuth", () => {
           }),
         ),
     );
+
+    it.live("rejects activation that waits behind account closure in PostgreSQL", () =>
+      withDatabase(
+        Effect.gen(function* () {
+          const auth = yield* makeAuth;
+          const { $client: sql } = yield* RelayDb.RelayDb;
+          yield* auth.bootstrapAdmin(admin);
+          const { accessToken } = yield* auth.login(admin);
+          const { invitation, code } = yield* auth.issueInvitation(accessToken, {
+            purpose: "activate",
+            username: member.username,
+          });
+          const { ticket } = yield* auth.redeemInvitation(code);
+          const { userId } = invitation;
+          const closed = yield* Deferred.make<number>();
+          const commit = yield* Deferred.make<void>();
+          const attempting = yield* Deferred.make<number>();
+          const closure = yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                const [backend] = yield* sql<{ pid: number }>`SELECT pg_backend_pid() AS pid`;
+                if (!backend) return yield* Effect.die("Expected a PostgreSQL backend ID");
+                const account = yield* auth.closeUser(accessToken, userId);
+                yield* Deferred.succeed(closed, backend.pid);
+                yield* Deferred.await(commit);
+                return account;
+              }),
+            )
+            .pipe(Effect.forkScoped);
+          const closedPid = yield* Effect.raceFirst(
+            Deferred.await(closed),
+            Fiber.join(closure).pipe(
+              Effect.andThen(Effect.die("Closure ended before its lock was inspected")),
+            ),
+          );
+          const activation = yield* sql
+            .withTransaction(
+              Effect.gen(function* () {
+                const [backend] = yield* sql<{ pid: number }>`SELECT pg_backend_pid() AS pid`;
+                if (!backend) return yield* Effect.die("Expected a PostgreSQL backend ID");
+                return yield* auth.completeActivation(ticket, initial).pipe(
+                  Effect.asVoid,
+                  Effect.provideService(Statement.CurrentTransformer, (statement) =>
+                    statement.compile()[0].toLowerCase().includes("for update")
+                      ? Deferred.succeed(attempting, backend.pid).pipe(Effect.as(statement))
+                      : Effect.succeed(statement),
+                  ),
+                  Effect.result,
+                );
+              }),
+            )
+            .pipe(Effect.forkScoped);
+          yield* Effect.gen(function* () {
+            const activatingPid = yield* Effect.raceFirst(
+              Deferred.await(attempting),
+              Fiber.join(activation).pipe(
+                Effect.andThen(Effect.die("Activation did not reach the account lock")),
+              ),
+            );
+            expect(activatingPid).not.toBe(closedPid);
+            expect(
+              yield* Effect.result(sql`
+              SELECT 1 FROM ws_connect_users WHERE user_id = ${userId} FOR UPDATE NOWAIT
+            `),
+            ).toMatchObject({ failure: { reason: { cause: { code: "55P03" } } } });
+          }).pipe(Effect.ensuring(Deferred.succeed(commit, undefined)));
+          expect(yield* Fiber.join(closure)).toMatchObject({ userId, libraryDisposition: "kept" });
+          expect(yield* Fiber.join(activation)).toMatchObject({
+            failure: { code: "invalid_activation_ticket" },
+          });
+          expect(yield* sql`SELECT 1 FROM ws_connect_sessions WHERE user_id = ${userId}`).toEqual(
+            [],
+          );
+          expect(
+            yield* sql`SELECT 1 FROM ws_connect_team_members WHERE user_id = ${userId}`,
+          ).toEqual([]);
+        }),
+      ),
+    );
   }
 
   it.live("commits only one bootstrap across competing service instances", () =>
@@ -203,6 +282,13 @@ describe("LocalAuth", () => {
         expect(yield* sql`SELECT 1 FROM ws_connect_team_members WHERE user_id = ${userId}`).toEqual(
           [],
         );
+        const pendingUsername = "renamed-pending";
+        expect(yield* auth.updateUser(accessToken, userId, { username: pendingUsername })).toEqual({
+          userId,
+          username: pendingUsername,
+          enabled: false,
+          role: "member",
+        });
         const [stored] = yield* sql<{ code_digest: string; issued_by: string }>`
           SELECT code_digest, issued_by FROM ws_connect_invitations WHERE user_id = ${userId}
         `;
@@ -253,13 +339,13 @@ describe("LocalAuth", () => {
           },
         );
         expect(yield* auth.listInvitations(accessToken)).toEqual({
-          pendingUsers: [{ userId, username: member.username }],
+          pendingUsers: [{ userId, username: pendingUsername }],
           invitations: [],
         });
         const fifth = yield* reissue;
         const { ticket } = yield* auth.redeemInvitation(fifth.code);
         const activated = yield* auth.completeActivation(ticket, initial);
-        expect(activated.account.userId).toBe(userId);
+        expect(activated.account).toEqual({ userId, username: pendingUsername, role: "member" });
         const [record] = yield* sql<{ actions: string[]; details: string }>`
           SELECT array_agg(DISTINCT action::text) AS actions, string_agg(details::text, ' ') AS details
           FROM ws_connect_audit_events

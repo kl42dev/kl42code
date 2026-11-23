@@ -23,6 +23,8 @@ export type AuditEvent = {
     | "account.bootstrap"
     | "account.create"
     | "account.activate"
+    | "account.rename"
+    | "account.close"
     | "account.role"
     | "account.status"
     | "account.password_change"

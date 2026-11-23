@@ -54,6 +54,7 @@ describe("WS Connect administrator guard", () => {
           teams.removeMember(second.accessToken, team.id, target),
           teams.putMember(second.accessToken, team.id, target, { role: "member" }),
           disable,
+          auth.closeUser(first.accessToken, target),
         ]) {
           expect(yield* Effect.result(change.pipe(Effect.asVoid))).toMatchObject({
             failure: { code: "last_team_admin" },
@@ -120,6 +121,9 @@ describe("WS Connect administrator guard", () => {
         expect(
           yield* Effect.result(auth.setUserRole(first.accessToken, firstId, "member")),
         ).toMatchObject({ failure: { code: "last_installation_admin" } });
+        expect(yield* Effect.result(auth.closeUser(first.accessToken, firstId))).toMatchObject({
+          failure: { code: "last_installation_admin" },
+        });
       }),
     ),
   );
@@ -130,6 +134,28 @@ describe("WS Connect administrator guard", () => {
         const { auth, teams, first, second } = yield* fixture;
         const token = first.accessToken;
         const team = yield* teams.createTeam(token, { name: "Managed roster" });
+        const { invitation } = yield* auth.issueInvitation(token, {
+          purpose: "activate",
+          username: "pending-roster-entry",
+        });
+        for (const attempt of [
+          teams
+            .createTeam(token, {
+              name: "Pending administrator",
+              initialAdminUserId: invitation.userId,
+            })
+            .pipe(Effect.asVoid),
+          teams
+            .putMember(token, team.id, invitation.userId, { role: "member" })
+            .pipe(Effect.asVoid),
+          teams
+            .putMember(token, team.id, invitation.userId, { role: "admin", recovery: true })
+            .pipe(Effect.asVoid),
+        ]) {
+          expect(yield* Effect.result(attempt)).toMatchObject({
+            failure: { code: "user_not_found" },
+          });
+        }
         const { account: outsider } = yield* activateTestUser(auth, token, {
           username: "disabled-outsider",
           password,
@@ -237,11 +263,11 @@ describe("WS Connect administrator guard", () => {
   );
 
   it.live(
-    "revokes only the archived team's grants and preserves host links and Library data on restore",
+    "preserves host links and Library data on archive and removes all grants atomically at closure",
     () =>
       withServices(
         Effect.gen(function* () {
-          const { teams, first, second } = yield* fixture;
+          const { auth, teams, first, second } = yield* fixture;
           const { $client: sql } = yield* RelayDb.RelayDb;
           const [legacy] = yield* teams.listMyTeams(first.accessToken);
           if (!legacy?.legacyDefault) return yield* Effect.die("Expected the original team");
@@ -308,6 +334,87 @@ describe("WS Connect administrator guard", () => {
           expect(
             yield* sql`SELECT revision_clock FROM relay_registry_accounts WHERE user_id = ${namespace}`,
           ).toEqual([{ revision_clock: 17 }]);
+
+          const ownerNamespace = `ws-connect:private:${member}`;
+          yield* sql`
+            INSERT INTO relay_registry_accounts (user_id, revision_clock) VALUES (${ownerNamespace}, 19)
+          `;
+          yield* sql`
+            INSERT INTO ws_team_host_grants (enrollment_id, team_id, account_id, grant_id, version, enabled, profile)
+            VALUES
+              (${enrollment}, ${legacy.id}, ${member}, 'disabled-grant', 4, false, 'viewer'),
+              (${enrollment}, ${legacy.id}, ${first.account.userId}, 'kept-grant', 1, true, 'viewer')
+          `;
+          const { code } = yield* auth.issueInvitation(first.accessToken, {
+            purpose: "reset",
+            userId: member,
+          });
+          const { ticket } = yield* auth.redeemInvitation(code);
+          const close = auth.closeUser(first.accessToken, member);
+          yield* sql`ALTER TABLE ws_connect_audit_events ADD CONSTRAINT reject_fixture_closure CHECK (action <> 'account.close')`;
+          expect(yield* Effect.result(close)).toMatchObject({
+            failure: { _tag: "LocalAuthSystemError" },
+          });
+          expect((yield* auth.session(second.accessToken)).account.userId).toBe(member);
+          expect(yield* grantRows).toHaveLength(3);
+          yield* auth.authorizeActivation(ticket);
+          expect(yield* teams.listMyTeams(second.accessToken)).toHaveLength(2);
+          yield* sql`ALTER TABLE ws_connect_audit_events DROP CONSTRAINT reject_fixture_closure`;
+
+          expect(yield* close).toMatchObject({ userId: member, libraryDisposition: "kept" });
+          expect(
+            yield* sql`
+            SELECT state, enabled, password_hash IS NULL AS password_cleared, library_disposition
+            FROM ws_connect_users WHERE user_id = ${member}
+          `,
+          ).toEqual([
+            {
+              state: "closed",
+              enabled: false,
+              password_cleared: true,
+              library_disposition: "kept",
+            },
+          ]);
+          expect(yield* Effect.result(auth.session(second.accessToken))).toMatchObject({
+            failure: { code: "invalid_session" },
+          });
+          expect(yield* Effect.result(auth.authorizeActivation(ticket))).toMatchObject({
+            failure: { code: "invalid_activation_ticket" },
+          });
+          expect(
+            yield* sql`SELECT 1 FROM ws_connect_invitations WHERE user_id = ${member}`,
+          ).toEqual([]);
+          expect(
+            yield* sql`SELECT 1 FROM ws_connect_team_members WHERE user_id = ${member}`,
+          ).toEqual([]);
+          expect(yield* grantRows).toEqual([{ grant_id: "kept-grant", enabled: true, version: 1 }]);
+          expect(yield* linkRows).toEqual(originalLinks);
+          expect(
+            yield* sql`SELECT revision_clock FROM relay_registry_accounts WHERE user_id = ${ownerNamespace}`,
+          ).toEqual([{ revision_clock: 19 }]);
+          expect(
+            yield* sql`SELECT details FROM ws_connect_audit_events WHERE action = 'account.close' AND target_id = ${member}`,
+          ).toEqual([
+            {
+              details: {
+                before: {
+                  accountState: "active",
+                  enabled: true,
+                  username: second.account.username,
+                },
+                after: {
+                  accountState: "closed",
+                  enabled: false,
+                  username: second.account.username,
+                  libraryDisposition: "kept",
+                },
+                sessionsRevoked: 1,
+                invitationsRevoked: 1,
+                membershipsRemoved: 2,
+                grantsRevoked: 2,
+              },
+            },
+          ]);
         }),
       ),
   );

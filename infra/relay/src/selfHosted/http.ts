@@ -7,6 +7,7 @@ import {
   type WsConnectAuthResponse,
   type WsConnectCapabilities,
   WsConnectChangePasswordRequest,
+  type WsConnectClosedAccountResponse,
   WsConnectCompleteActivationRequest,
   WsConnectCreateTeamRequest,
   WsConnectInvitationId,
@@ -21,11 +22,11 @@ import {
   type WsConnectRedeemInvitationResponse,
   WsConnectRenameTeamRequest,
   WsConnectSetTeamArchiveRequest,
-  WsConnectSetUserRoleRequest,
   WsConnectSetUserStatusRequest,
   WsConnectTeamId,
   type WsConnectTeamMemberResponse,
   type WsConnectTeamResponse,
+  WsConnectUpdateUserRequest,
   WsConnectUserId,
   type WsConnectUserResponse,
 } from "@t3tools/contracts/wsConnectAuth";
@@ -126,7 +127,7 @@ const body = Effect.fn("wsConnect.http.identityBody")(
 const loginBody = body(jsonDecoder(WsConnectLoginRequest), LOGIN_BODY_DEADLINE);
 const changePasswordBody = body(jsonDecoder(WsConnectChangePasswordRequest));
 const setUserStatusBody = body(jsonDecoder(WsConnectSetUserStatusRequest));
-const setUserRoleBody = body(jsonDecoder(WsConnectSetUserRoleRequest), LOGIN_BODY_DEADLINE);
+const updateUserBody = body(jsonDecoder(WsConnectUpdateUserRequest), LOGIN_BODY_DEADLINE);
 const issueInvitationBody = body(jsonDecoder(WsConnectIssueInvitationRequest), LOGIN_BODY_DEADLINE);
 const completeActivationBody = body(
   jsonDecoder(WsConnectCompleteActivationRequest),
@@ -392,9 +393,19 @@ const layerIdentityRoutes = HttpRouter.use(
       Effect.gen(function* () {
         const { token } = yield* authenticatedAdmin;
         const id = yield* routeUserId;
-        const { role } = yield* setUserRoleBody;
-        const user = yield* auth.setUserRole(token, id, role);
+        const input = yield* updateUserBody;
+        const user = yield* auth.updateUser(token, id, input);
         return HttpServerResponse.jsonUnsafe({ user } satisfies WsConnectUserResponse);
+      }).pipe(mapAuthErrors, Effect.map(closeRejectedCredentialRequest)),
+    );
+    yield* router.add(
+      "DELETE",
+      WS_CONNECT_AUTH_PATHS.user,
+      Effect.gen(function* () {
+        const { token } = yield* authenticatedAdmin;
+        const id = yield* routeUserId;
+        const account = yield* auth.closeUser(token, id);
+        return HttpServerResponse.jsonUnsafe({ account } satisfies WsConnectClosedAccountResponse);
       }).pipe(mapAuthErrors),
     );
   }),

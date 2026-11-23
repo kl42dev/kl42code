@@ -135,7 +135,10 @@ const layerFixtureLocalClientAuth = Layer.succeed(RelayClientAuth, {
     }
     return effect.pipe(
       Effect.provideService(RelayClientPrincipal, { userId: account.userId, token }),
-      Effect.provideService(RegistryApi.RegistryLocalPrincipal, account),
+      Effect.provideService(RegistryApi.RegistryLocalPrincipal, {
+        ...account,
+        lockSession: Effect.void,
+      }),
     );
   },
 });

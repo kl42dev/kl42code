@@ -21,7 +21,12 @@ import {
   ConnectRegistrySpaceForbiddenError,
 } from "@t3tools/contracts/connectRegistry";
 import { LIBRARY_PORTABLE_SCHEMA_VERSION } from "@t3tools/contracts/libraryPortable";
-import { RelayApi, RelayClientPrincipal, RelayInternalError } from "@t3tools/contracts/relay";
+import {
+  RelayApi,
+  RelayAuthInvalidError,
+  RelayClientPrincipal,
+  RelayInternalError,
+} from "@t3tools/contracts/relay";
 
 import * as RelayConfiguration from "../Config.ts";
 import * as RelayDb from "../db.ts";
@@ -80,10 +85,13 @@ const teamCapabilities = {
   teamLibrary: true,
 } satisfies ConnectRegistryCapabilities;
 
-export const RegistryLocalPrincipal = Context.Reference<{ readonly userId: string } | undefined>(
-  "t3code-relay/registry/RegistryLocalPrincipal",
-  { defaultValue: () => undefined },
-);
+export const RegistryLocalPrincipal = Context.Reference<
+  | {
+      readonly userId: string;
+      readonly lockSession: Effect.Effect<void, RelayAuthInvalidError | RelayInternalError>;
+    }
+  | undefined
+>("t3code-relay/registry/RegistryLocalPrincipal", { defaultValue: () => undefined });
 
 type RegistryAccess = "member" | "admin";
 
@@ -238,6 +246,7 @@ export const layerRegistryApi = HttpApiBuilder.group(
         }
         const account = yield* RegistryLocalPrincipal;
         if (account?.userId !== userId) return yield* forbiddenSpace();
+        yield* account.lockSession;
         if (space === "private") return yield* run(`ws-connect:private:${userId}`, space, userId);
         const membership = yield* requireTeamMembership(scopePolicy, userId, access);
         const action = run(`ws-connect:team:${membership.teamId}`, space, userId);
@@ -250,17 +259,16 @@ export const layerRegistryApi = HttpApiBuilder.group(
             )
           : action;
       });
-      // Hold the membership decision through the Team Library operation.
-      const scoped =
-        scopePolicy && space === "team"
-          ? scopePolicy
-              .withTransaction(operation)
-              .pipe(
-                Effect.mapError((error) =>
-                  isSqlError(error) ? scopePersistenceError(error) : error,
-                ),
-              )
-          : operation;
+      // Keep the account and membership checks locked through the self-hosted operation.
+      const scoped = scopePolicy
+        ? scopePolicy
+            .withTransaction(operation)
+            .pipe(
+              Effect.mapError((error) =>
+                isSqlError(error) ? scopePersistenceError(error) : error,
+              ),
+            )
+        : operation;
       const traceId = yield* currentTraceId;
       return yield* scoped.pipe(
         Effect.tapError((error) =>
@@ -280,7 +288,9 @@ export const layerRegistryApi = HttpApiBuilder.group(
               })
             : (error as
                 | Exclude<E, ConnectRegistry.ConnectRegistryPersistenceError>
-                | ConnectRegistrySpaceForbiddenError),
+                | ConnectRegistrySpaceForbiddenError
+                | RelayAuthInvalidError
+                | RelayInternalError),
         ),
       );
     });
@@ -292,11 +302,7 @@ export const layerRegistryApi = HttpApiBuilder.group(
           return yield* forSpace("member", (_storageKey, space, userId) =>
             Effect.gen(function* () {
               const teamLibrary =
-                scopePolicy &&
-                (space === "team" ||
-                  (yield* scopePolicy
-                    .withTransaction(scopePolicy.membership(userId))
-                    .pipe(Effect.mapError(scopePersistenceError))));
+                scopePolicy && (space === "team" || (yield* scopePolicy.membership(userId)));
               return teamLibrary ? teamCapabilities : capabilities;
             }),
           );
