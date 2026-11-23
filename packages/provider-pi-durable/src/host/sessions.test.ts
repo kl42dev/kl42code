@@ -352,6 +352,7 @@ live("reopens a killed host's unfinished input paused until explicit resume", ()
           scheduling: "paused",
           submissions: [{ status: "placed" }],
         });
+        expect(await sessions.isIdle()).toBe(true);
         const receipt = await sessions.lookupAdmission(
           binding,
           fixtureInput.identity.deliveryId,

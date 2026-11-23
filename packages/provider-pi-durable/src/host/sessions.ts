@@ -480,7 +480,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
       const idle = await Promise.all(
         [...slots].map(([id, slot]) =>
           enqueue(id, slot, async () => {
-            if (slot.storage === undefined) return true;
+            if (slot.storage === undefined || slot.storage.requiresResume) return true;
             const { tasks, submissions } = await slot.storage.harness.inspect(context);
             return tasks.length === 0 && submissions.length === 0;
           }),
