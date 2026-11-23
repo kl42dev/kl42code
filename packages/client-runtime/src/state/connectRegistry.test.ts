@@ -2149,6 +2149,139 @@ describe("createConnectRegistryWorkflow", () => {
   );
 
   it.effect(
+    "evicts a team slot when a late 403 refusal arrives for an operation or pagination after switching away",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const alphaTeam: WsConnectMyTeam = {
+            id: "11111111-1111-4111-8111-111111111111",
+            name: "Alpha",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "admin",
+          };
+          const betaTeam: WsConnectMyTeam = {
+            id: "22222222-2222-4222-8222-222222222222",
+            name: "Beta",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "member",
+          };
+          const alphaScope = connectRegistryTeamScope(alphaTeam.id);
+          const betaScope = connectRegistryTeamScope(betaTeam.id);
+          const revisionsStarted = Promise.withResolvers<void>();
+          const revisionsReply = Promise.withResolvers<Response>();
+          const pageStarted = Promise.withResolvers<void>();
+          const pageReply = Promise.withResolvers<Response>();
+
+          const forbiddenResponse = () =>
+            json(403, {
+              _tag: "ConnectRegistrySpaceForbiddenError",
+              code: "registry_space_forbidden",
+            });
+
+          const { workflow, signIn, requests, registry } = yield* harness({
+            "GET /v1/registry": () =>
+              json(200, { ...capabilities, teamScopes: true, publisherAttribution: true }),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () =>
+              json(200, { teams: [alphaTeam, betaTeam] }),
+            "GET /v1/registry/packages": (_, url, space) => {
+              if (space === alphaScope && url.searchParams.has("cursor")) {
+                pageStarted.resolve();
+                return pageReply.promise;
+              }
+              return json(200, {
+                packages: [
+                  {
+                    packageId: (space === alphaScope ? packageId : "beta.pkg") as LibraryPackageId,
+                    revisionCount: 1,
+                    latestPublishedAt: summary.publishedAt,
+                  },
+                ],
+                nextCursor: space === alphaScope ? "cursor:alpha" : null,
+              });
+            },
+            [`GET /v1/registry/packages/${packageId}/revisions`]: (_, __, space) => {
+              if (space === alphaScope) {
+                revisionsStarted.resolve();
+                return revisionsReply.promise;
+              }
+              return json(200, { revisions: [summary], nextCursor: null });
+            },
+            "GET /v1/registry/projects": (_, __, space) =>
+              json(200, {
+                projects: [project(1, { name: space ?? "private" })],
+                nextCursor: null,
+              }),
+          });
+
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, alphaScope),
+          );
+          const alphaVersion = workflow.getSnapshot().scopeVersion;
+
+          // 1. Start opening Alpha's revisions, switch to Beta, then deliver 403 for Alpha.
+          const openAlphaRevisions = workflow.openPackage(alphaVersion, packageId);
+          yield* Effect.promise(() => revisionsStarted.promise);
+
+          yield* Effect.promise(() => workflow.selectSpace(alphaVersion, betaScope));
+          const betaVersion = workflow.getSnapshot().scopeVersion;
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: betaScope,
+            projects: { items: [project(1, { name: betaScope })] },
+          });
+
+          revisionsReply.resolve(forbiddenResponse());
+          yield* Effect.promise(() => openAlphaRevisions);
+
+          // Alpha is evicted; Beta stays active without error or version bump.
+          expect(getConnectRegistryStore(registry).getSpaceSnapshot(alphaScope)).toMatchObject({
+            availability: { status: "unknown" },
+            packages: null,
+            projects: null,
+            revisions: null,
+          });
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: betaScope,
+            scopeVersion: betaVersion,
+            error: null,
+            projects: { items: [project(1, { name: betaScope })] },
+          });
+
+          // Revisiting Alpha must fetch again rather than using stale cached data.
+          const requestsBeforeRevisit = requests.length;
+          yield* Effect.promise(() => workflow.selectSpace(betaVersion, alphaScope));
+          expect(requests.length).toBeGreaterThan(requestsBeforeRevisit);
+
+          // 2. Same for pagination: start loading next page in Alpha, switch to Beta, deliver 403.
+          const alphaVersion2 = workflow.getSnapshot().scopeVersion;
+          const loadAlphaPage = workflow.loadMorePackages(alphaVersion2);
+          yield* Effect.promise(() => pageStarted.promise);
+
+          yield* Effect.promise(() => workflow.selectSpace(alphaVersion2, betaScope));
+          const betaVersion2 = workflow.getSnapshot().scopeVersion;
+
+          pageReply.resolve(forbiddenResponse());
+          yield* Effect.promise(() => loadAlphaPage);
+
+          expect(getConnectRegistryStore(registry).getSpaceSnapshot(alphaScope)).toMatchObject({
+            availability: { status: "unknown" },
+            packages: null,
+            projects: null,
+            revisions: null,
+          });
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: betaScope,
+            scopeVersion: betaVersion2,
+            error: null,
+          });
+        }),
+      ),
+  );
+
+  it.effect(
     "clears the view and returns to Private when the selected team disappears from GET /v1/ws-connect/teams",
     () =>
       Effect.scoped(

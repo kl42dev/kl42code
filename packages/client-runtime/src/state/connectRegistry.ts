@@ -622,6 +622,7 @@ interface SharedStoreLoadInput {
 
 const STALE = Symbol("connect-registry-stale");
 const ORIGIN_CHANGED = Symbol("connect-registry-origin-changed");
+const SPACE_FORBIDDEN_HANDLED = Symbol("connect-registry-space-forbidden-handled");
 
 /**
  * Shared read state for Connect registry spaces per AtomRegistry, keyed by account, origin, and
@@ -725,13 +726,48 @@ class ConnectRegistrySharedStore {
     this.emit();
   }
 
+  getSlotGeneration(account: RegistryAccount, spaceKey: ConnectRegistrySpaceKey): number | null {
+    if (!sameAccountIdentity(this.account, account)) return null;
+    const key = connectRegistryStoreKey({
+      accountId: account.id,
+      origin: account.origin,
+      spaceKey,
+    });
+    return this.entries.get(key)?.generation ?? null;
+  }
+
   applySpaceForbidden(
     account: RegistryAccount,
     forbiddenSpace: ConnectRegistryScope,
     failure: ConnectRegistryFailure = { kind: "space-forbidden" },
+    guard?: {
+      readonly expectedOrigin?: string | null;
+      readonly expectedSlotGeneration?: number | null;
+    },
   ): void {
     if (!sameAccountIdentity(this.account, account)) return;
     const selection = this.registry.get(registrySelectionAtom);
+    if (
+      guard?.expectedOrigin !== undefined &&
+      guard.expectedOrigin !== null &&
+      selection.origin !== null &&
+      selection.origin !== guard.expectedOrigin
+    ) {
+      return;
+    }
+    const key = connectRegistryStoreKey({
+      accountId: account.id,
+      origin: account.origin,
+      spaceKey: forbiddenSpace,
+    });
+    const existing = this.entries.get(key);
+    if (
+      guard?.expectedSlotGeneration !== undefined &&
+      guard.expectedSlotGeneration !== null &&
+      (!existing || existing.generation !== guard.expectedSlotGeneration)
+    ) {
+      return;
+    }
     if (forbiddenSpace === "private") {
       this.version += 1;
       const slot = this.getOrCreateSlot(account, "private");
@@ -741,15 +777,9 @@ class ConnectRegistrySharedStore {
       this.emit();
       return;
     }
-    const key = connectRegistryStoreKey({
-      accountId: account.id,
-      origin: account.origin,
-      spaceKey: forbiddenSpace,
-    });
-    const evicted = this.entries.get(key);
-    if (evicted) {
-      evicted.generation += 1;
-      evicted.inFlight = null;
+    if (existing) {
+      existing.generation += 1;
+      existing.inFlight = null;
       this.entries.delete(key);
     }
     if (selection.space === forbiddenSpace) {
@@ -1378,8 +1408,8 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     ) => {
       guard();
       const exit = await options.run(effect);
-      guard();
       if (Exit.isFailure(exit)) throw Cause.squash(exit.cause);
+      guard();
       return exit.value;
     };
     const withRegistry = <A, E>(
@@ -1407,7 +1437,23 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       mode?: "write",
     ) => {
       if (!ready() || !isSelectableScope(activeSelection, space)) throw STALE;
-      return (await withRegistry(request, space, mode)).value;
+      const expectedSlotGeneration = sharedStore.getSlotGeneration(owner, space);
+      try {
+        return (await withRegistry(request, space, mode)).value;
+      } catch (error) {
+        if (error !== STALE && error !== ORIGIN_CHANGED) {
+          const failure = classifyConnectRegistryFailure(error);
+          if (failure.kind === "space-forbidden") {
+            sharedStore.applySpaceForbidden(owner, space, failure, {
+              expectedOrigin,
+              expectedSlotGeneration,
+            });
+            sync();
+            throw SPACE_FORBIDDEN_HANDLED;
+          }
+        }
+        throw error;
+      }
     };
     const context: Context = {
       call: scopedCall,
@@ -1440,7 +1486,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       guard();
       return await operation(context);
     } catch (error) {
-      if (error === STALE || !isCurrent(scopeVersion)) return;
+      if (error === STALE || error === SPACE_FORBIDDEN_HANDLED || !isCurrent(scopeVersion)) return;
       if (error === ORIGIN_CHANGED) {
         sharedStore.applyOriginChanged(owner);
         return;
