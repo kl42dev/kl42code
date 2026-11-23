@@ -585,7 +585,10 @@ export const layer: Layer.Layer<
                   type: "turn-item.updated",
                   threadId: input.event.turnItem.threadId,
                   payload: boundFileChangeForStorage(
-                    stripUnservedProviderTurnItemImageBytes(input.event.turnItem),
+                    stripUnservedProviderTurnItemImageBytes(
+                      input.event.turnItem,
+                      input.event.toolNameMirrorsTitle,
+                    ),
                   ),
                   runId: input.event.turnItem.runId,
                   nodeId: input.event.turnItem.nodeId,

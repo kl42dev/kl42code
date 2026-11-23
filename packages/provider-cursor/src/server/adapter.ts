@@ -48,6 +48,7 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { backgroundWorkNotification } from "@t3tools/provider-core/server/notification";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
+import { stripProviderMediaText } from "@t3tools/provider-core/server/providerMediaText";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import { CursorTransportFailure } from "./transportFailure.ts";
@@ -1641,7 +1642,12 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                       : pattern;
               const results =
                 toolCall.result?.status === "error" && outputText.trim().length > 0
-                  ? [{ fileName: searchPath?.trim() || ".", preview: outputText }]
+                  ? [
+                      {
+                        fileName: searchPath?.trim() || ".",
+                        preview: stripProviderMediaText(outputText),
+                      },
+                    ]
                   : cursorToolSearchResults(toolCall, path);
               turnItem = {
                 ...base,

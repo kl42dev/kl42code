@@ -201,6 +201,8 @@ export const ProviderAdapterV2Event = Schema.Union([
     type: Schema.Literal("turn_item.updated"),
     driver: ProviderDriverKind,
     turnItem: OrchestrationV2TurnItem,
+    /** This adapter copied a display title into dynamic_tool.toolName. */
+    toolNameMirrorsTitle: Schema.optional(Schema.Literal(true)),
     /** Persist recovered activity independently of a run subscription. */
     sessionScoped: Schema.optional(Schema.Boolean),
   }),

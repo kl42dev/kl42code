@@ -481,6 +481,7 @@ function stripUserInputQuestionAnswer(
 
 export function stripUnservedProviderTurnItemImageBytes(
   item: OrchestrationV2TurnItem,
+  toolNameMirrorsTitle = false,
 ): OrchestrationV2TurnItem {
   switch (item.type) {
     case "dynamic_tool": {
@@ -488,9 +489,10 @@ export function stripUnservedProviderTurnItemImageBytes(
       const input = strip(item.input, budget, 0);
       const output = stripToolOutput(item.output, budget);
       const title = stripNullableText(item.title, budget);
+      const toolName = toolNameMirrorsTitle && item.toolName === item.title ? title : item.toolName;
       return input === item.input && output === item.output && title === item.title
         ? item
-        : { ...item, input, output, title };
+        : { ...item, input, output, title, toolName };
     }
     case "command_execution": {
       const budget = inspectionBudget();

@@ -76,6 +76,11 @@ import { isWorkspaceImagePreviewPath } from "@t3tools/shared/mediaPreview";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { makeAcpMcpOverAcpBridge, type AcpMcpOverAcpBridge } from "./mcpOverAcpBridge.ts";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
+import {
+  providerMediaTextBudget,
+  stripProviderMediaText,
+  type ProviderMediaTextBudget,
+} from "@t3tools/provider-core/server/providerMediaText";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import {
@@ -1466,6 +1471,7 @@ function pathFromToolCall(toolCall: AcpToolCallState): string | undefined {
 function acpBackendWebSearch(
   rawInput: Record<string, unknown> | undefined,
   rawOutput: unknown,
+  budget: ProviderMediaTextBudget,
   title?: string | null,
 ):
   | { readonly query: string | undefined; readonly results: OrchestrationV2WebSearchResult[] }
@@ -1512,14 +1518,19 @@ function acpBackendWebSearch(
   const urls = new Set<string>();
   for (const source of Array.isArray(action?.sources) ? action.sources : []) {
     const url = unknownRecord(source)?.url;
-    if (typeof url === "string" && url.trim().length > 0) urls.add(url.trim());
+    if (typeof url !== "string") continue;
+    const trimmed = url.trim();
+    if (trimmed && stripProviderMediaText(trimmed, budget) === trimmed) urls.add(trimmed);
   }
   if (urls.size === 0) {
     for (const match of textFromUnknown(rawOutput)?.matchAll(/https?:\/\/[^\s<>"]+/gu) ?? []) {
       urls.add(trimCitationUrl(match[0]));
     }
   }
-  return { query, results: [...urls].map((url) => ({ url })) };
+  return {
+    query: query === undefined ? undefined : stripProviderMediaText(query, budget),
+    results: [...urls].map((url) => ({ url })),
+  };
 }
 
 // Prose citations end in punctuation or a closing bracket that is not part of the URL.
@@ -3559,6 +3570,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* emitProviderEvent({
             type: "turn_item.updated",
             driver,
+            ...(mcpIdentity === undefined && merged.title != null
+              ? { toolNameMirrorsTitle: true }
+              : {}),
             turnItem: {
               id: providerTurnItemId(key),
               threadId: subagent.childThreadId,
@@ -4800,19 +4814,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 };
                 break;
               case "search": {
+                const budget = providerMediaTextBudget();
                 const backendSearch = acpBackendWebSearch(
                   rawInputRecord,
                   rawOutput,
+                  budget,
                   typeof toolCall.data.title === "string" ? toolCall.data.title : title,
                 );
                 if (backendSearch !== undefined) {
-                  const label = nonEmptyText(toolCall.data.title, title ?? "Web search")
-                    .replace(/:\s*$/u, "")
-                    // Antigravity titles the call "Running search_web".
-                    .replace(
-                      /^\s*(?:run(?:ning)?\s+)?(?:web_search|search_web)\s*$/iu,
-                      "Web search",
-                    );
+                  const label = stripProviderMediaText(
+                    nonEmptyText(toolCall.data.title, title ?? "Web search")
+                      .replace(/:\s*$/u, "")
+                      // Antigravity titles the call "Running search_web".
+                      .replace(
+                        /^\s*(?:run(?:ning)?\s+)?(?:web_search|search_web)\s*$/iu,
+                        "Web search",
+                      ),
+                    budget,
+                  );
                   turnItem = {
                     ...base,
                     title:
@@ -4830,6 +4849,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   break;
                 }
                 const pathIsQuery = resolvedPathInfo(toolCall)?.fromQuery === true;
+                const searchText = textFromUnknown(rawOutput);
+                const preview =
+                  searchText === undefined || status !== "failed"
+                    ? searchText
+                    : stripProviderMediaText(searchText, budget);
                 turnItem = {
                   ...base,
                   title:
@@ -4840,16 +4864,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     }) ?? title,
                   type: "file_search",
                   ...(path === undefined ? {} : { pattern: path }),
-                  ...(path === undefined ||
-                  (pathIsQuery && textFromUnknown(rawOutput) === undefined)
+                  ...(path === undefined || (pathIsQuery && preview === undefined)
                     ? {}
                     : {
                         results: [
                           {
                             fileName: path,
-                            ...(textFromUnknown(rawOutput) === undefined
-                              ? {}
-                              : { preview: textFromUnknown(rawOutput) }),
+                            ...(preview === undefined ? {} : { preview }),
                           },
                         ],
                       }),
@@ -4885,18 +4906,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               }
               case "fetch": {
                 // Grok rawOutput.Content is unreadable by textFromUnknown; bounded content blocks duplicate it.
-                const snippet =
+                const outputText =
                   textFromUnknown(toolCall.data.content) ?? textFromUnknown(rawOutput);
+                const budget = providerMediaTextBudget();
+                const pattern =
+                  path === undefined ? undefined : stripProviderMediaText(path, budget);
+                const snippet =
+                  outputText === undefined ? undefined : stripProviderMediaText(outputText, budget);
                 turnItem = {
                   ...base,
+                  title: title === null ? null : stripProviderMediaText(title, budget),
                   type: "web_search",
-                  ...(path === undefined ? {} : { patterns: [path] }),
-                  ...(path === undefined
+                  ...(pattern === undefined ? {} : { patterns: [pattern] }),
+                  ...(path === undefined || (path !== pattern && snippet === undefined)
                     ? {}
                     : {
                         results: [
                           {
-                            url: path,
+                            ...(path === pattern ? { url: path } : {}),
                             ...(snippet === undefined ? {} : { snippet }),
                           },
                         ],
@@ -4928,7 +4955,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 }
             }
           }
-          yield* emitProviderEvent({ type: "turn_item.updated", driver, turnItem });
+          yield* emitProviderEvent({
+            type: "turn_item.updated",
+            driver,
+            turnItem,
+            ...(turnItem.type === "dynamic_tool" &&
+            mcpIdentity === undefined &&
+            title !== null &&
+            turnItem.toolName === title
+              ? { toolNameMirrorsTitle: true }
+              : {}),
+          });
           yield* rearmDeferredFinalize(context);
         });
 
