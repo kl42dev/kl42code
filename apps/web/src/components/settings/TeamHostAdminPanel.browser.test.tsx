@@ -566,12 +566,29 @@ describe("TeamHostAdminPanel", () => {
         environmentId,
         status: "staleVersion",
         error: "staleVersion",
+        listReloaded: true,
       },
     });
     await expect
       .element(screen.getByRole("alert"))
       .toHaveTextContent(
         "Could not disable Lab Host because its enrollment changed. The host list has been reloaded. Review the current state before trying again.",
+      );
+
+    setState({
+      installationHosts: null,
+      disableResult: {
+        enrollmentId,
+        environmentId,
+        status: "staleVersion",
+        error: "staleVersion",
+        listReloaded: false,
+      },
+    });
+    await expect
+      .element(screen.getByRole("alert"))
+      .toHaveTextContent(
+        "Could not disable Lab Host because its enrollment changed. The host list could not be reloaded. Refresh to try again.",
       );
 
     // Role gone: list and disable control leave while refusal message stays visible.

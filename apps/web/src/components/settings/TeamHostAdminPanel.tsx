@@ -1134,10 +1134,15 @@ function DisableResultBanner({
           host,
         })
       : result.status === "staleVersion"
-        ? gt(
-            "Could not disable {host} because its enrollment changed. The host list has been reloaded. Review the current state before trying again.",
-            { host },
-          )
+        ? result.listReloaded
+          ? gt(
+              "Could not disable {host} because its enrollment changed. The host list has been reloaded. Review the current state before trying again.",
+              { host },
+            )
+          : gt(
+              "Could not disable {host} because its enrollment changed. The host list could not be reloaded. Refresh to try again.",
+              { host },
+            )
         : result.status === "permissionDenied"
           ? gt(
               "Could not disable {host} because you no longer have installation administrator access.",

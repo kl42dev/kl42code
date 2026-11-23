@@ -5939,6 +5939,7 @@
   "395d07d38f18a567": "Host: not reachable from here. Detach on the host to end active sessions immediately.",
   "505848593f02632b": "Disabled relay access for {host}. New relay access is stopped for every team.",
   "51d2a3e580ebfded": "Could not disable {host} because its enrollment changed. The host list has been reloaded. Review the current state before trying again.",
+  "4ebc181d74b3c7b0": "Could not disable {host} because its enrollment changed. The host list could not be reloaded. Refresh to try again.",
   "df2a801e78b534e6": "Could not disable {host} because you no longer have installation administrator access.",
   "022bf6b435f69e88": "Could not disable {host} because that enrollment is no longer present. The host list has been reloaded.",
   "797fcdd1c39d8367": "Could not disable {host}. Check the current status before trying again.",

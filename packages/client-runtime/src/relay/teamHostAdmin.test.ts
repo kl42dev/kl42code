@@ -2432,6 +2432,7 @@ describe("team host administration", () => {
       environmentId,
       status: "staleVersion",
       error: "staleVersion",
+      listReloaded: true,
     });
 
     // 2. 403 team_host_admin_required hides the list and controls and does not retry the route.
@@ -2530,6 +2531,37 @@ describe("team host administration", () => {
     expect(listRefusalController.getSnapshot().installationHostsNextCursor).toBeNull();
     leave();
     leaveList();
+  });
+
+  it("reports a stale enrollment separately from a failed installation list reload", async () => {
+    const row = {
+      environmentId,
+      enrollmentId,
+      status: "active" as const,
+      revision: 2,
+      anchorTeam: alphaAnchor,
+      links: [{ ...alphaAnchor, approvalId: null }],
+    };
+    const listInstallationHosts = vi
+      .fn<NonNullable<TeamHostRelayAdmin["listInstallationHosts"]>>()
+      .mockResolvedValueOnce({ hosts: [row], nextCursor: null })
+      .mockRejectedValueOnce({ code: "team_host_internal" });
+    const { controller } = setupInstallation({
+      listInstallationHosts,
+      disableGlobal: async () => {
+        throw { code: "team_host_conflict" };
+      },
+    });
+    const leave = controller.subscribe(() => {});
+    await controller.refresh();
+    await controller.disable(enrollmentId, row.revision);
+
+    expect(controller.getSnapshot()).toMatchObject({
+      installationHosts: null,
+      installationHostsError: "unavailable",
+      disableResult: { status: "staleVersion", listReloaded: false },
+    });
+    leave();
   });
 
   it.each(["list", "disable"] as const)(

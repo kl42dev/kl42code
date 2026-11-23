@@ -474,6 +474,7 @@ export interface TeamHostDisableOutcome {
   readonly environmentId: EnvironmentId;
   readonly status: "disabled" | "staleVersion" | "permissionDenied" | "failed";
   readonly error?: TeamHostAdminErrorReason;
+  readonly listReloaded?: boolean;
 }
 
 export interface TeamHostAdminState {
@@ -1001,7 +1002,11 @@ export function createTeamHostAdminController(input: {
     }
   }
 
-  async function loadInstallationHostsPage(epoch: number, screen: number, cursor?: string) {
+  async function loadInstallationHostsPage(
+    epoch: number,
+    screen: number,
+    cursor?: string,
+  ): Promise<boolean> {
     const authorityEpoch = installationAuthorityEpoch;
     const current = () =>
       screen === screenEpoch &&
@@ -1011,14 +1016,14 @@ export function createTeamHostAdminController(input: {
       isSessionCurrent() &&
       isInstallationAdminNow();
     const list = relay.listInstallationHosts;
-    if (!current() || state.installationHostsDenied || !list) return;
+    if (!current() || state.installationHostsDenied || !list) return false;
     try {
       const page = await relayScope.relay(
         async (headers) =>
           current() ? list(headers, cursor === undefined ? {} : { cursor }) : null,
         (error) => current() && relay.isUnauthorized(error),
       );
-      if (!page || !current()) return;
+      if (!page || !current()) return false;
       update({
         installationHosts:
           cursor === undefined
@@ -1028,17 +1033,17 @@ export function createTeamHostAdminController(input: {
         installationHostsError: null,
         installationHostsDenied: false,
       });
+      return true;
     } catch (error) {
-      if (!current()) return;
+      if (!current()) return false;
       const reason = describeError(error);
       if (reason === "permissionDenied") {
         await refuseInstallationAccess(error);
-        return;
+        return false;
       }
       if (reason === "invalidRequest" && cursor !== undefined) {
         // Restart from the first page once when a pagination cursor is rejected.
-        await loadInstallationHostsPage(epoch, screen);
-        return;
+        return loadInstallationHostsPage(epoch, screen);
       }
       if (reason === "sessionExpired") {
         update({
@@ -1046,28 +1051,29 @@ export function createTeamHostAdminController(input: {
           installationHostsNextCursor: null,
           installationHostsError: null,
         });
-        return;
+        return false;
       }
       update({
         installationHosts: null,
         installationHostsNextCursor: null,
         installationHostsError: reason,
       });
+      return false;
     }
   }
 
-  async function loadRelay(epoch: number, screen: number) {
+  async function loadRelay(epoch: number, screen: number): Promise<boolean> {
     if (!state.installationHostsDenied || isInstallationAdminNow()) update({ relayError: null });
     try {
       const capabilities = relay.capabilities ? await relay.capabilities() : {};
-      if (epoch !== scopeEpoch) return;
+      if (epoch !== scopeEpoch) return false;
       const multiTeam =
         capabilities.teamHostLinksV1 === true &&
         relay.listMyTeams !== undefined &&
         relay.listTeamDirectory !== undefined;
       if (multiTeam) {
         const myTeams = await relayScope.relay(relay.listMyTeams!, relay.isUnauthorized);
-        if (epoch !== scopeEpoch) return;
+        if (epoch !== scopeEpoch) return false;
         const activeTeams = myTeams.filter((team) => team.archivedAt === null);
         const existingTeam = activeTeams.find((team) => team.id === state.selectedTeamId);
         const nextTeam =
@@ -1095,8 +1101,11 @@ export function createTeamHostAdminController(input: {
                 grantsApprovalId: null,
               }),
             );
-        await Promise.all([loadTeamWork, loadInstallationHostsPage(epoch, screen)]);
-        return;
+        const [, listReloaded] = await Promise.all([
+          loadTeamWork,
+          loadInstallationHostsPage(epoch, screen),
+        ]);
+        return listReloaded;
       }
 
       if (!isInstallationAdminNow()) {
@@ -1114,10 +1123,10 @@ export function createTeamHostAdminController(input: {
           grants: null,
           grantsApprovalId: null,
         });
-        return;
+        return false;
       }
       const result = await relayScope.relay(relay.list, relay.isUnauthorized);
-      if (epoch !== scopeEpoch) return;
+      if (epoch !== scopeEpoch) return false;
       legacyTeamId = result.teamId;
       update({
         multiTeamSupported: false,
@@ -1141,7 +1150,7 @@ export function createTeamHostAdminController(input: {
       }
       await loadGrants(epoch);
     } catch (error) {
-      if (epoch !== scopeEpoch) return;
+      if (epoch !== scopeEpoch) return false;
       update({
         enrollments: null,
         installationHosts: null,
@@ -1154,6 +1163,7 @@ export function createTeamHostAdminController(input: {
         relayError: describeError(error),
       });
     }
+    return false;
   }
 
   async function runLoad(action: (epoch: number, screen: number) => Promise<void>) {
@@ -1686,7 +1696,7 @@ export function createTeamHostAdminController(input: {
               return;
             }
             if (reason === "staleVersion") {
-              await Promise.all([
+              const [listReloaded] = await Promise.all([
                 loadRelay(scopeEpoch, screen),
                 state.environmentId !== null ? loadHost(state.environmentId) : Promise.resolve(),
               ]);
@@ -1696,6 +1706,7 @@ export function createTeamHostAdminController(input: {
                   environmentId: target.environmentId,
                   status: "staleVersion",
                   error: "staleVersion",
+                  listReloaded,
                 },
               });
               return;
