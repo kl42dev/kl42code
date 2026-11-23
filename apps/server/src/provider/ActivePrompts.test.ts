@@ -37,11 +37,13 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ActivePrompts from "./ActivePrompts.ts";
 import { KnownWorkspaces } from "../workspace/KnownWorkspaces.ts";
 import {
+  cursorManagedSkillRoots,
   cursorPersonalSkillRoots,
   discoverCursorSkills,
 } from "@t3tools/provider-cursor/server/skills";
 import { discoverAntigravitySkills } from "./Drivers/AntigravitySkills.ts";
-import { discoverClaudeSkills } from "./Drivers/ClaudeSkills.ts";
+import { claudeManagedSkillRoots, discoverClaudeSkills } from "./Drivers/ClaudeSkills.ts";
+import { codexManagedSkillRoots } from "./Drivers/CodexHomeLayout.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
@@ -2129,12 +2131,44 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
   );
 
   it.effect.each([
-    { driver: "codex", directory: ".codex/plugins/cache", managed: "plugin", linked: false },
-    { driver: "claudeAgent", directory: ".claude/plugins/synced", managed: "plugin", linked: true },
-    { driver: "cursor", directory: ".cursor/skills-cursor", managed: "builtIn", linked: false },
+    {
+      driver: "codex",
+      listing: "codex",
+      directory: ".codex/plugins/cache",
+      managed: "plugin",
+      linked: false,
+    },
+    {
+      driver: "codex",
+      listing: "cursor",
+      directory: ".codex/skills/.system",
+      managed: "builtIn",
+      linked: false,
+    },
+    {
+      driver: "claudeAgent",
+      listing: "fx",
+      directory: ".claude/plugins/synced",
+      managed: "plugin",
+      linked: true,
+    },
+    {
+      driver: "claudeAgent",
+      listing: "fx",
+      directory: ".claude/plugins/marketplaces",
+      managed: "plugin",
+      linked: true,
+    },
+    {
+      driver: "cursor",
+      listing: "cursor",
+      directory: ".cursor/skills-cursor",
+      managed: "builtIn",
+      linked: false,
+    },
   ] as const)(
     "keeps provider-managed skills under $directory read-only",
-    ({ driver, directory, managed, linked }) =>
+    ({ driver, listing, directory, managed, linked }) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
@@ -2153,17 +2187,39 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         const alias = path.join(workspace, "rule");
         if (linked) yield* fs.symlink(skill.directory, alias);
         const locator = linked ? alias : skill.file;
-        // A second provider can list the same managed file through a project alias.
-        const provider = withSnapshot(providerOf(linked ? "fx" : driver, {}), workspace, [
-          { name: "rule", path: locator, enabled: true },
-        ]);
-        const instances = [driver, ...(linked ? ["fx"] : [])].map((id) => ({
+        const environment = { HOME: home, ProgramFiles: path.join(root, "program-files") };
+        const skills =
+          listing === "cursor" && driver === "codex"
+            ? yield* discoverCursorSkills(workspace, environment)
+            : [{ name: "rule", path: locator, enabled: true }];
+        const provider = withSnapshot(providerOf(listing, {}), workspace, skills);
+        const ownerRoots = (cwd: string | null) =>
+          driver === "codex"
+            ? Effect.succeed(
+                codexManagedSkillRoots(path, {
+                  mode: "direct",
+                  sharedHomePath: path.join(home, ".codex"),
+                  effectiveHomePath: undefined,
+                  continuationKey: "fixture",
+                }),
+              )
+            : (driver === "claudeAgent"
+                ? claudeManagedSkillRoots(
+                    { homePath: path.join(home, ".claude") },
+                    cwd,
+                    environment,
+                  )
+                : cursorManagedSkillRoots(environment)
+              ).pipe(
+                Effect.provideService(Path.Path, path),
+                Effect.provideService(HostProcess.Platform, "win32"),
+              );
+        const instances = [...new Set([driver, listing])].map((id) => ({
           instanceId: ProviderInstanceId.make(id),
           snapshotForCwd: () => Effect.succeed(provider),
           ...(id === driver
             ? {
-                managedSkillRoots: () =>
-                  Effect.succeed([{ directory: managedRoot, kind: managed }]),
+                managedSkillRoots: ownerRoots,
               }
             : {}),
         })) as unknown as ReadonlyArray<ProviderInstance>;

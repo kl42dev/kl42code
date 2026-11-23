@@ -84,6 +84,7 @@ export function codexManagedSkillRoots(
   return [...homes].flatMap((home) => [
     { directory: path.join(home, "plugins", "cache"), kind: "plugin" },
     { directory: path.join(home, ".tmp", "bundled-marketplaces"), kind: "plugin" },
+    { directory: path.join(home, "skills", ".system"), kind: "builtIn" },
   ]);
 }
 

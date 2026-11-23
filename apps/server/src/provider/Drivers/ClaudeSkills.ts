@@ -578,6 +578,7 @@ export const claudeManagedSkillRoots = Effect.fn("claudeManagedSkillRoots")(func
   const configDir = yield* resolveClaudeConfigDirPath(config, environment, cwd ?? undefined);
   const roots: Array<ProviderManagedSkillRoot> = [
     { directory: path.join(configDir, "plugins", "cache"), kind: "plugin" },
+    { directory: path.join(configDir, "plugins", "marketplaces"), kind: "plugin" },
     { directory: path.join(configDir, "plugins", "synced"), kind: "plugin" },
   ];
   if (environment.CLAUDE_CODE_PLUGIN_CACHE_DIR) {

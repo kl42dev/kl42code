@@ -1,4 +1,5 @@
 import { ProviderDriverKind } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { GrokSettings } from "../settings.ts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -165,6 +166,12 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
     const host = yield* ProviderHost.ProviderHost;
     const { cwd } = host.paths;
     const processEnv = yield* mergeProviderInstanceEnvironment(environment);
+    const grokHome =
+      processEnv.GROK_HOME?.trim() ||
+      path.join(
+        processEnv.HOME || processEnv.USERPROFILE || (yield* HostProcess.HomeDirectory),
+        ".grok",
+      );
     const continuationIdentity = defaultProviderContinuationIdentity({
       driverKind: DRIVER_KIND,
       instanceId,
@@ -297,6 +304,10 @@ export const GrokDriver: ProviderDriver<GrokSettings, GrokDriverEnv, Path.Path> 
       snapshot,
       snapshotForCwd,
       machineSkillDiscovery: "neutral-directory",
+      managedSkillRoots: () =>
+        Effect.succeed([
+          { directory: path.resolve(grokHome, "installed-plugins"), kind: "plugin" },
+        ]),
       orchestrationAdapter,
       textGeneration,
     } satisfies ProviderInstance;

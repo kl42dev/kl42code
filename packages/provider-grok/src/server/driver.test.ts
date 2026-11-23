@@ -279,4 +279,22 @@ it.layer(layerTest)("GrokDriver", (it) => {
       expect((yield* instance.snapshot.resolveMaintenance()).update).toBeNull();
     }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawner)),
   );
+
+  it.effect("declares the configured Grok home's installed plugins before discovery", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-grok-plugins-" });
+      const instance = yield* GrokDriver.create({
+        instanceId: ProviderInstanceId.make("grok-plugins"),
+        displayName: "Grok plugins",
+        enabled: false,
+        environment: [{ name: "GROK_HOME", value: home, sensitive: false }],
+        config: GrokDriver.defaultConfig(),
+      });
+      expect(yield* instance.managedSkillRoots?.(null) ?? Effect.succeed([])).toEqual([
+        { directory: path.join(home, "installed-plugins"), kind: "plugin" },
+      ]);
+    }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawner)),
+  );
 });
