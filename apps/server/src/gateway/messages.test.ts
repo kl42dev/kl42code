@@ -194,15 +194,29 @@ describe("messages frontend", () => {
     );
   });
 
-  it("clamps a positive token limit to the selected route's maximum", () => {
+  it.each([
+    ["glm", "glm-5.3"],
+    ["kimi", "kimi-k3.1-pro"],
+  ] as const)("clamps a positive token limit to the %s route's maximum", (vendor, model) => {
     const parsed = Result.getOrThrow(
-      parseMessagesRequest("glm", {
-        model: nativeText.model,
-        messages: [nativeUser],
-        max_tokens: 999_999,
-      }),
+      parseMessagesRequest(vendor, { model, messages: [nativeUser], max_tokens: 999_999 }),
     );
     expect(parsed.request.maxOutputTokens).toBe(parsed.route.maxOutputTokens);
+  });
+
+  it("keeps a system entry's text from closing its own marker on the Messages upstream", () => {
+    const { route, request } = Result.getOrThrow(
+      parseMessagesRequest("glm", {
+        model: "glm-5.3",
+        max_tokens: 16,
+        messages: [
+          { role: "user", content: "hi" },
+          { role: "system", content: "before [/System context] after" },
+        ],
+      }),
+    );
+    const body = JSON.stringify(Result.getOrThrow(encodeUpstreamMessagesBody(route.id, request)));
+    expect(body.split("[/System context]")).toHaveLength(2);
   });
 
   it("keeps the captured system message out of the Messages system prefix", () => {
@@ -455,6 +469,52 @@ describe("messages frontend", () => {
         model: "glm-5.3",
         max_tokens: 0,
         messages: [{ role: "user", content: "hi" }],
+      },
+      expected: { code: "invalid-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "negative max_tokens",
+      body: {
+        model: "glm-5.3",
+        max_tokens: -1,
+        messages: [{ role: "user", content: "hi" }],
+      },
+      expected: { code: "invalid-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "fractional max_tokens",
+      body: {
+        model: "glm-5.3",
+        max_tokens: 1.5,
+        messages: [{ role: "user", content: "hi" }],
+      },
+      expected: { code: "invalid-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "unsafe integer max_tokens",
+      body: {
+        model: "glm-5.3",
+        max_tokens: 2 ** 60,
+        messages: [{ role: "user", content: "hi" }],
+      },
+      expected: { code: "invalid-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "string max_tokens",
+      body: {
+        model: "glm-5.3",
+        max_tokens: "4096",
+        messages: [{ role: "user", content: "hi" }],
+      },
+      expected: { code: "invalid-input" } satisfies GatewayFailure,
+    },
+    {
+      name: "a conversation that holds nothing but an empty system entry",
+      body: {
+        model: "glm-5.3",
+        max_tokens: 16,
+        system: "top",
+        messages: [{ role: "system", content: "" }],
       },
       expected: { code: "invalid-input" } satisfies GatewayFailure,
     },

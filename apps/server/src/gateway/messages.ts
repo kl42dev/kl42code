@@ -511,6 +511,14 @@ export function parseMessagesRequest(
   if (pendingToolCallIds.size > 0) {
     return Result.fail({ code: "invalid-input" });
   }
+  if (
+    !input.some(
+      (message) =>
+        message.role === "user" || message.role === "assistant" || message.inConversation,
+    )
+  ) {
+    return Result.fail({ code: "invalid-input" });
+  }
 
   return Result.succeed({
     route,

@@ -127,9 +127,10 @@ export function encodeUpstreamMessagesBody(
         appendMessage(
           messages,
           "user",
+          // Messages has no system role inside a conversation, so this marker is advisory: user text can imitate it.
           message.content.map(({ text }) => ({
             type: "text",
-            text: `[System context]\n${text}\n[/System context]`,
+            text: `[System context]\n${text.replaceAll("[/System context]", "[/System-context]")}\n[/System context]`,
           })),
         );
       } else {
