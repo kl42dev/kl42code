@@ -3867,6 +3867,24 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               turnInput.message.creationSource === "provider";
             const openPlanReview =
               nativePlanReview && !continuation && turnInput.message.text.trim() === "/plan-review";
+            const compactCommand = continuation
+              ? null
+              : parseOmpCompactCommand(turnInput.message.text);
+            if (
+              (compactCommand !== null || openPlanReview) &&
+              turnInput.message.attachments.some(isImageAttachment)
+            ) {
+              return yield* ProviderAdapter.ProviderAdapterProtocolError.imageAttachment(
+                OMP_PROVIDER,
+                "image_attachment_unsupported_mode",
+              );
+            }
+            // Inject instructions through before_agent_start; wrapping user text breaks slash-command expansion.
+            const payload =
+              !continuation && compactCommand === null && !openPlanReview
+                ? yield* resolvePromptPayload(turnInput.message.text, turnInput.message.attachments)
+                : null;
+
             if (!continuation) {
               yield* applySelection(turnInput.modelSelection);
               if (nativePlanReview && !openPlanReview)
@@ -3886,25 +3904,6 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 Effect.ignore,
               );
             }
-            // Resolve attachments before turn installation so failures cannot strand activeTurn.
-            // Inject instructions through before_agent_start; wrapping user text breaks slash-command expansion.
-            const compactCommand = continuation
-              ? null
-              : parseOmpCompactCommand(turnInput.message.text);
-
-            if (
-              (compactCommand !== null || openPlanReview) &&
-              turnInput.message.attachments.some(isImageAttachment)
-            ) {
-              return yield* ProviderAdapter.ProviderAdapterProtocolError.imageAttachment(
-                OMP_PROVIDER,
-                "image_attachment_unsupported_mode",
-              );
-            }
-            const payload =
-              !continuation && compactCommand === null && !openPlanReview
-                ? yield* resolvePromptPayload(turnInput.message.text, turnInput.message.attachments)
-                : null;
             const todoState = yield* request({ type: "get_state" });
             setActiveModel(
               recordField(todoState, "model"),
