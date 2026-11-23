@@ -3917,6 +3917,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       }[];
     };
     readonly freshQueueOnReopen?: boolean;
+    readonly beforeOpen?: (index: number) => Effect.Effect<void>;
     readonly forkSession?: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape["forkSession"];
     readonly allocateSessionId?: Effect.Effect<string>;
     readonly offer?: (message: SDKUserMessage) => Effect.Effect<void>;
@@ -4011,6 +4012,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           open: (input) =>
             Effect.gen(function* () {
               openedOptions = input.options;
+              yield* options?.beforeOpen?.(openedQueries.length) ?? Effect.void;
               openedQueries.push(input.options);
               const processMessages =
                 options?.freshQueueOnReopen === true && processQueues.length > 0
@@ -22882,7 +22884,20 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
           wakeFinished,
         );
-        assert.isFalse(harness.events.some((event) => event.type === "subagent.updated"));
+        assert.isFalse(
+          harness.events.some(
+            (event) =>
+              event.type === "subagent.updated" ||
+              (event.type === "node.updated" && event.node.kind === "subagent"),
+          ),
+        );
+        assert.isFalse(
+          harness.events.some(
+            (event) =>
+              event.type !== "provider_thread.updated" &&
+              JSON.stringify(event).includes(WAKE_TASK_ID),
+          ),
+        );
         assert.isFalse(
           harness.events.some(
             (event) => event.type === "message.updated" && event.message.text === "Resumed output.",
@@ -23008,6 +23023,772 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       );
       assert.equal(ended?.type === "subagent.updated" && ended.subagent.status, "cancelled");
       assert.isFalse(yield* harness.hasPendingBackgroundWork);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  const replacementTurn = (input: {
+    threadId: ThreadId;
+    providerThread: OrchestrationV2ProviderThread;
+    now: DateTime.Utc;
+    attemptId: string;
+    text: string;
+    ordinal: number;
+    modelSelection?: ModelSelection;
+    continuation?: boolean;
+  }) =>
+    makeClaudeTestTurnInput({
+      ...input,
+      attemptId: RunAttemptId.make(input.attemptId),
+      providerTurnOrdinal: input.ordinal,
+      attachments: [],
+      ...(input.continuation
+        ? { messageCreatedBy: "agent", messageCreationSource: "provider" }
+        : {}),
+    });
+
+  it.effect("keeps a completed subagent terminal after replaying a replaced query", () =>
+    Effect.gen(function* () {
+      const h = yield* makeWakeHarnessWithOptions({
+        freshQueueOnReopen: true,
+        close: Queue.shutdown,
+      });
+      const now = yield* DateTime.now;
+      const S = WAKE_NATIVE_SESSION;
+      const taskId = "subagent-reopen-stuck";
+      const toolUseId = "toolu-subagent-reopen-stuck";
+
+      yield* h.runtime.startTurn(
+        replacementTurn({
+          threadId: h.threadId,
+          providerThread: h.providerThread,
+          now,
+          attemptId: "p1-t1",
+          text: "Run subagent",
+          ordinal: 1,
+        }),
+      );
+      const start1 = claudeSdkFrame({
+        type: "system",
+        subtype: "task_started",
+        task_id: taskId,
+        tool_use_id: toolUseId,
+        description: "Audit subagent",
+        is_backgrounded: true,
+        task_type: "local_agent",
+        uuid: "p1-start-1",
+        session_id: S,
+      });
+      const notif1 = claudeSdkFrame({
+        type: "system",
+        subtype: "task_notification",
+        task_id: taskId,
+        tool_use_id: toolUseId,
+        status: "completed",
+        output_file: "/tmp/s1.out",
+        summary: "First run done",
+        uuid: "p1-notif-1",
+        session_id: S,
+      });
+      yield* h.offerAndWait(start1);
+      yield* h.offerAndWait(notif1);
+      yield* h.offerAndWait(makeResultFrame({ uuid: "p1-res-1", result: "Turn 1 done" }));
+      yield* h.awaitTerminal(1);
+
+      const start2 = claudeSdkFrame({ ...start1, uuid: "p1-start-2" });
+      const notif2 = claudeSdkFrame({ ...notif1, uuid: "p1-notif-2", summary: "Second run done" });
+      yield* h.offerAndWait(start2);
+      const wake = yield* Queue.take(h.continuationReceipts);
+      yield* h.offerAndWait(notif2);
+      yield* h.offerAndWait(makeAssistantTextFrame({ uuid: "p1-asst-2", text: "Wake reply" }));
+      yield* h.offerAndWait(
+        makeResultFrame({
+          uuid: "p1-res-2",
+
+          result: "Wake reply",
+          origin: { kind: "task-notification" },
+        }),
+      );
+
+      const lastThread = h.events
+        .filter((e) => e.type === "provider_thread.updated")
+        .at(-1)!.providerThread;
+      yield* h.runtime.startTurn(
+        replacementTurn({
+          threadId: h.threadId,
+          providerThread: lastThread,
+          now,
+          attemptId: "p1-t2",
+          text: "Switch model",
+          ordinal: 2,
+          modelSelection: CLAUDE_TEST_RESTART_MODEL_SELECTION,
+        }),
+      );
+      yield* h.offerAndWait(makeResultFrame({ uuid: "p1-res-t2", result: "Turn 2 done" }));
+      yield* h.awaitTerminal(2);
+
+      yield* h.runtime.startTurn(
+        replacementTurn({
+          threadId: h.threadId,
+          providerThread: lastThread,
+          now,
+          attemptId: "p1-cont",
+          text: wake.detail ?? "Continue",
+          ordinal: 3,
+          modelSelection: CLAUDE_TEST_RESTART_MODEL_SELECTION,
+          continuation: true,
+        }),
+      );
+      yield* h.awaitTerminal(3);
+
+      const subagentStatuses = h.events
+        .filter(
+          (e): e is Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "subagent.updated" }> =>
+            e.type === "subagent.updated" && e.subagent.nativeTaskRef?.nativeId === taskId,
+        )
+        .map((e) => e.subagent.status);
+      const pendingAfterCont = yield* h.hasPendingBackgroundWork;
+
+      const switchExit = yield* Effect.exit(
+        h.runtime.startTurn(
+          replacementTurn({
+            threadId: h.threadId,
+            providerThread: lastThread,
+            now,
+            attemptId: "p1-t4-switch",
+            text: "Switch back to model A",
+            ordinal: 4,
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+          }),
+        ),
+      );
+      assert.equal(subagentStatuses.at(-1), "completed");
+      assert.isFalse(pendingAfterCont);
+      assert.isTrue(Exit.isSuccess(switchExit));
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("keeps a later wake separate after two query replacements", () =>
+    Effect.gen(function* () {
+      const h = yield* makeWakeHarnessWithOptions({
+        freshQueueOnReopen: true,
+        close: Queue.shutdown,
+      });
+      const now = yield* DateTime.now;
+      const S = WAKE_NATIVE_SESSION;
+
+      const bashStart = (id: string, uuid: string) =>
+        claudeSdkFrame({
+          type: "system",
+          subtype: "task_started",
+          task_id: id,
+          tool_use_id: `toolu-${id}`,
+          description: `cmd ${id}`,
+          is_backgrounded: true,
+          task_type: "local_bash",
+          uuid,
+          session_id: S,
+        });
+      const bashNotif = (id: string, summary: string, uuid: string) =>
+        claudeSdkFrame({
+          type: "system",
+          subtype: "task_notification",
+          task_id: id,
+          tool_use_id: `toolu-${id}`,
+          status: "completed",
+          output_file: `/tmp/${id}.out`,
+          summary,
+          uuid,
+          session_id: S,
+        });
+
+      yield* h.runtime.startTurn(
+        replacementTurn({
+          threadId: h.threadId,
+          providerThread: h.providerThread,
+          now,
+          attemptId: "p2-t1",
+          text: "Run T1",
+          ordinal: 1,
+        }),
+      );
+      yield* h.offerAndWait(bashStart("t1", "p2-s1"));
+      yield* h.offerAndWait(makeResultFrame({ uuid: "p2-r1", result: "Started T1" }));
+      yield* h.awaitTerminal(1);
+
+      yield* h.offerAndWait(bashNotif("t1", "T1 finished", "p2-n1"));
+      yield* h.offerAndWait(makeAssistantTextFrame({ uuid: "p2-a1", text: "T1_WAKE_OUT" }));
+      yield* h.offerAndWait(
+        makeResultFrame({
+          uuid: "p2-wr1",
+
+          result: "T1_WAKE_OUT",
+          origin: { kind: "task-notification" },
+        }),
+      );
+      const c1 = yield* Queue.take(h.continuationReceipts);
+
+      yield* h.runtime.startTurn(
+        replacementTurn({
+          threadId: h.threadId,
+          providerThread: h.providerThread,
+          now,
+          attemptId: "p2-t2",
+          text: "Switch to P2 and run T2",
+          ordinal: 2,
+          modelSelection: CLAUDE_TEST_RESTART_MODEL_SELECTION,
+        }),
+      );
+      yield* h.offerAndWait(bashStart("t2", "p2-s2"));
+      yield* h.offerAndWait(makeResultFrame({ uuid: "p2-r2", result: "Started T2" }));
+      yield* h.awaitTerminal(2);
+
+      yield* h.offerAndWait(bashNotif("t2", "T2 finished", "p2-n2"));
+      yield* h.offerAndWait(makeAssistantTextFrame({ uuid: "p2-a2", text: "T2_PARTIAL" }));
+
+      yield* h.runtime.startTurn(
+        replacementTurn({
+          threadId: h.threadId,
+          providerThread: h.providerThread,
+          now,
+          attemptId: "p2-t3",
+          text: "Switch to P3",
+          ordinal: 3,
+          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        }),
+      );
+      yield* h.offerAndWait(makeResultFrame({ uuid: "p2-r3", result: "Turn 3 done" }));
+      yield* h.awaitTerminal(3);
+
+      yield* h.runtime.startTurn(
+        replacementTurn({
+          threadId: h.threadId,
+          providerThread: h.providerThread,
+          now,
+          attemptId: "p2-c1",
+          text: c1.detail ?? "Continue",
+          ordinal: 4,
+          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+          continuation: true,
+        }),
+      );
+      yield* h.awaitTerminal(4);
+
+      yield* h.runtime.startTurn(
+        replacementTurn({
+          threadId: h.threadId,
+          providerThread: h.providerThread,
+          now,
+          attemptId: "p2-t4",
+          text: "Run T3",
+          ordinal: 5,
+          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        }),
+      );
+      yield* h.offerAndWait(bashStart("t3", "p2-s3"));
+      yield* h.offerAndWait(makeResultFrame({ uuid: "p2-r4", result: "Started T3" }));
+      yield* h.awaitTerminal(5);
+
+      yield* h.offerAndWait(bashNotif("t3", "T3 finished", "p2-n3"));
+      yield* h.offerAndWait(makeAssistantTextFrame({ uuid: "p2-a3", text: "T3_LIVE_OUT" }));
+      yield* h.offerAndWait(
+        makeResultFrame({
+          uuid: "p2-wr3",
+
+          result: "T3_LIVE_OUT",
+          origin: { kind: "task-notification" },
+        }),
+      );
+      const c3 = yield* Queue.take(h.continuationReceipts);
+
+      const beforeC3 = h.events.length;
+      yield* h.runtime.startTurn(
+        replacementTurn({
+          threadId: h.threadId,
+          providerThread: h.providerThread,
+          now,
+          attemptId: "p2-c3",
+          text: c3.detail ?? "Continue",
+          ordinal: 6,
+          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+          continuation: true,
+        }),
+      );
+      yield* h.awaitTerminal(6);
+      const c3Messages = h.events
+        .slice(beforeC3)
+        .filter((e) => e.type === "message.updated")
+        .map((e) => e.message.text);
+      const extraContinuations = h.continuationRequests.slice(2).map((r) => ({
+        detail: r.detail,
+        notification: r.notification,
+      }));
+      assert.equal(c3.detail, "T3 finished");
+      assert.deepInclude(c3.notification, { source: { kind: "command" }, outcome: "completed" });
+      assert.include(c3Messages, "T3_LIVE_OUT");
+      assert.deepEqual(extraContinuations, []);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("publishes a background command failure before a wake starts on replacement", () =>
+    Effect.gen(function* () {
+      const h = yield* makeWakeHarnessWithOptions({
+        freshQueueOnReopen: true,
+        close: Queue.shutdown,
+      });
+      const now = yield* DateTime.now;
+      const S = WAKE_NATIVE_SESSION;
+
+      yield* h.runtime.startTurn(
+        replacementTurn({
+          threadId: h.threadId,
+          providerThread: h.providerThread,
+          now,
+          attemptId: "p3-t1",
+          text: "Run tests in background",
+          ordinal: 1,
+        }),
+      );
+      yield* h.offerAndWait(
+        claudeSdkFrame({
+          type: "system",
+          subtype: "task_started",
+          task_id: "cmd-test-1",
+          tool_use_id: "toolu-cmd-1",
+          description: "Run test suite",
+          is_backgrounded: true,
+          task_type: "local_bash",
+          uuid: "p3-s1",
+          session_id: S,
+        }),
+      );
+      yield* h.offerAndWait(makeResultFrame({ uuid: "p3-r1", result: "Running tests." }));
+      yield* h.awaitTerminal(1);
+
+      yield* h.offerAndWait(
+        claudeSdkFrame({
+          type: "system",
+          subtype: "task_notification",
+          task_id: "cmd-test-1",
+          tool_use_id: "toolu-cmd-1",
+          status: "failed",
+          output_file: "/tmp/cmd-test-1.out",
+          summary: 'Background command "Run test suite" failed (exit code 1)',
+          uuid: "p3-n1",
+          session_id: S,
+        }),
+      );
+
+      const eventsBeforeReplace = h.events.length;
+
+      const exit = yield* Effect.exit(
+        h.runtime.startTurn(
+          replacementTurn({
+            threadId: h.threadId,
+            providerThread: h.providerThread,
+            now,
+            attemptId: "p3-t2",
+            text: "Quick unrelated question on Haiku",
+            ordinal: 2,
+            modelSelection: CLAUDE_TEST_RESTART_MODEL_SELECTION,
+          }),
+        ),
+      );
+      if (Exit.isSuccess(exit)) {
+        yield* h.offerAndWait(makeResultFrame({ uuid: "p3-r2", result: "Unrelated answer." }));
+        yield* h.awaitTerminal(2);
+      }
+      const postEvents = h.events.slice(eventsBeforeReplace);
+      const lastRoster = h.events.filter((e) => e.type === "provider_thread.updated").at(-1)
+        ?.providerThread.pendingBackgroundTasks;
+      assert.isTrue(Exit.isSuccess(exit));
+      assert.isTrue(
+        postEvents.some(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "system_notice" &&
+            event.turnItem.message.includes("exit code 1"),
+        ),
+      );
+      assert.deepEqual(lastRoster, []);
+      assert.isFalse(yield* h.hasPendingBackgroundWork);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("settles a sibling subagent from buffered completion during replacement", () =>
+    Effect.gen(function* () {
+      const releaseSecondOpen = yield* Deferred.make<void>();
+      const enteredSecondOpen = yield* Deferred.make<void>();
+      let allocated = 0;
+      let firstQueue: Queue.Queue<SDKMessage> | undefined;
+      const h = yield* makeWakeHarnessWithOptions({
+        freshQueueOnReopen: true,
+        allocateSessionId: Effect.sync(() =>
+          allocated++ === 0 ? WAKE_NATIVE_SESSION : "native-session-n2",
+        ),
+        close: (q) =>
+          firstQueue === undefined || firstQueue === q
+            ? Effect.sync(() => {
+                firstQueue = q;
+              })
+            : Queue.shutdown(q),
+        beforeOpen: (idx) =>
+          idx === 1
+            ? Deferred.succeed(enteredSecondOpen, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseSecondOpen)),
+              )
+            : Effect.void,
+      });
+      const now = yield* DateTime.now;
+      const N1 = WAKE_NATIVE_SESSION;
+      const taskId = "subagent-sibling-switch";
+      const toolUseId = "toolu-sibling-switch";
+
+      yield* h.runtime.startTurn(
+        replacementTurn({
+          threadId: h.threadId,
+          providerThread: h.providerThread,
+          now,
+          attemptId: "p4-t1",
+          text: "Start subagent on N1",
+          ordinal: 1,
+        }),
+      );
+      const start1 = claudeSdkFrame({
+        type: "system",
+        subtype: "task_started",
+        task_id: taskId,
+        tool_use_id: toolUseId,
+        description: "Sibling subagent",
+        is_backgrounded: true,
+        task_type: "local_agent",
+        uuid: "p4-s1",
+        session_id: N1,
+      });
+      const notif1 = claudeSdkFrame({
+        type: "system",
+        subtype: "task_notification",
+        task_id: taskId,
+        tool_use_id: toolUseId,
+        status: "completed",
+        output_file: "/tmp/p4.out",
+        summary: "Run 1 done",
+        uuid: "p4-n1",
+        session_id: N1,
+      });
+      yield* h.offerAndWait(start1);
+      yield* h.offerAndWait(notif1);
+      yield* h.offerAndWait(makeResultFrame({ uuid: "p4-r1", result: "Turn 1 done" }));
+      yield* h.awaitTerminal(1);
+
+      yield* h.offerAndWait(claudeSdkFrame({ ...start1, uuid: "p4-s2" }));
+      yield* Queue.take(h.continuationReceipts);
+      yield* h.offerAndWait(
+        claudeSdkFrame({ ...notif1, uuid: "p4-n2", summary: "Run 2 completed cleanly!" }),
+      );
+
+      const thread2 = yield* h.runtime.ensureThread({
+        threadId: ThreadId.make("thread-qa-probe-2"),
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        runtimePolicy: CLAUDE_TEST_RUNTIME_POLICY,
+      });
+
+      const turn2Fiber = yield* h.runtime
+        .startTurn(
+          replacementTurn({
+            threadId: ThreadId.make("thread-qa-probe-2"),
+            providerThread: thread2,
+            now,
+            attemptId: "p4-t2",
+            text: "Switch to N2",
+            ordinal: 1,
+          }),
+        )
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(enteredSecondOpen);
+      yield* Queue.shutdown(firstQueue!);
+      yield* h.until(
+        () =>
+          h.events.filter(
+            (event) =>
+              event.type === "subagent.updated" &&
+              event.subagent.nativeTaskRef?.nativeId === taskId,
+          ).length >= 3,
+      );
+      yield* Deferred.succeed(releaseSecondOpen, undefined);
+      yield* Fiber.join(turn2Fiber);
+      yield* h.offerAndWait(
+        claudeSdkFrame({
+          ...makeResultFrame({ uuid: "p4-r2", result: "N2 done" }),
+          session_id: "native-session-n2",
+        }),
+      );
+      yield* h.awaitTerminal(2);
+
+      const statuses = h.events
+        .filter(
+          (e): e is Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "subagent.updated" }> =>
+            e.type === "subagent.updated" && e.subagent.nativeTaskRef?.nativeId === taskId,
+        )
+        .map((e) => ({ status: e.subagent.status, result: e.subagent.result }));
+      assert.deepEqual(statuses.at(-1), {
+        status: "completed",
+        result: "Run 2 completed cleanly!",
+      });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("settles an absorbed continuation once when Stop interrupts replay", () =>
+    Effect.gen(function* () {
+      const readStarted = yield* Deferred.make<void>();
+      const releaseRead = yield* Deferred.make<void>();
+      let shouldPause = false;
+
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const p = yield* Path.Path;
+        const configDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-qa-wf-cfg-" });
+        const transcriptDir = p.join(configDir, "projects", "workflow");
+        yield* fs.makeDirectory(transcriptDir, { recursive: true });
+        yield* fs.writeFileString(
+          p.join(transcriptDir, "agent-a1.jsonl"),
+          `{"type":"assistant","effort":"xhigh","uuid":"wf-line-1-qa","message":{"role":"assistant","stop_reason":"end_turn","id":"msg_a1","usage":{"speed":"standard"},"content":[{"type":"text","text":"A1 from the transcript"}]}}\n`,
+        );
+        const h = yield* makeWakeHarnessWithOptions({
+          freshQueueOnReopen: true,
+          environment: { CLAUDE_CONFIG_DIR: configDir },
+          close: Queue.shutdown,
+        });
+        const now = yield* DateTime.now;
+        const S = WAKE_NATIVE_SESSION;
+        const wf2 = "task-wf-absorbed";
+        const wf2Tool = "toolu-wf-absorbed";
+        yield* h.runtime.startTurn(
+          replacementTurn({
+            threadId: h.threadId,
+            providerThread: h.providerThread,
+            now,
+            attemptId: "p5-t1",
+            text: "Launch workflow",
+            ordinal: 1,
+          }),
+        );
+        yield* h.offerAndWait(
+          claudeSdkFrame({
+            type: "assistant",
+            message: {
+              model: "claude-sonnet-4-6",
+              content: [
+                {
+                  type: "tool_use",
+                  id: wf2Tool,
+                  name: "Workflow",
+                  input: { script: "alpha.js" },
+                },
+              ],
+            },
+            parent_tool_use_id: null,
+            uuid: "p5-tu1",
+            session_id: S,
+          }),
+        );
+        yield* h.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "task_started",
+            task_id: wf2,
+            tool_use_id: wf2Tool,
+            description: "Workflow",
+            is_backgrounded: true,
+            task_type: "local_workflow",
+            workflow_name: "demo-wf",
+            uuid: "p5-s1",
+            session_id: S,
+          }),
+        );
+        yield* h.offerAndWait(
+          claudeSdkFrame({
+            type: "user",
+            message: {
+              role: "user",
+              content: [
+                {
+                  type: "tool_result",
+                  tool_use_id: wf2Tool,
+                  content: [{ type: "text", text: "Workflow launched." }],
+                },
+              ],
+            },
+            parent_tool_use_id: null,
+            uuid: "p5-ack1",
+            session_id: S,
+            tool_use_result: {
+              taskType: "local_workflow",
+              runId: "wf_probe",
+              transcriptDir,
+            },
+          }),
+        );
+        yield* h.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "task_progress",
+            task_id: wf2,
+            tool_use_id: wf2Tool,
+            description: "Alpha: alpha:one",
+            workflow_progress: [
+              { type: "workflow_phase", index: 1, title: "Alpha" },
+              {
+                type: "workflow_agent",
+                index: 1,
+                label: "alpha:one",
+                agentId: "a1",
+                state: "start",
+                phaseIndex: 1,
+                phaseTitle: "Alpha",
+                model: "claude-opus-5[1m]",
+                promptPreview: "Do A1",
+                startedAt: 0,
+              },
+            ],
+            uuid: "p5-prog1",
+            session_id: S,
+          }),
+        );
+        yield* h.offerAndWait(makeResultFrame({ uuid: "p5-r1", result: "Launched wf" }));
+        yield* h.awaitTerminal(1);
+
+        yield* h.offerAndWait(
+          claudeSdkFrame({
+            type: "system",
+            subtype: "task_notification",
+            task_id: wf2,
+            tool_use_id: wf2Tool,
+            status: "completed",
+            output_file: "/tmp/wf2.out",
+            summary: "WF2 completed",
+            uuid: "p5-n1",
+            session_id: S,
+          }),
+        );
+        const wake2 = yield* Queue.take(h.continuationReceipts);
+        yield* h.offerAndWait(makeAssistantTextFrame({ uuid: "p5-a1", text: "WF2 partial" }));
+
+        yield* h.runtime.startTurn(
+          replacementTurn({
+            threadId: h.threadId,
+            providerThread: h.providerThread,
+            now,
+            attemptId: "p5-t2-absorb",
+            text: "Absorb wake2",
+            ordinal: 2,
+          }),
+        );
+        yield* h.offerAndWait(makeResultFrame({ uuid: "p5-r2", result: "Absorbed." }));
+        yield* h.awaitTerminal(2);
+
+        shouldPause = true;
+        const cont2Fiber = yield* h.runtime
+          .startTurn(
+            replacementTurn({
+              threadId: h.threadId,
+              providerThread: h.providerThread,
+              now,
+              attemptId: "p5-cont2",
+              text: wake2.detail ?? "Continue",
+              ordinal: 3,
+              continuation: true,
+            }),
+          )
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(readStarted);
+        const activeTurnId = h.events.filter((e) => e.type === "provider_turn.updated").at(-1)!
+          .providerTurn.id;
+        yield* h.runtime.interruptTurn({
+          providerThread: h.providerThread,
+          providerTurnId: activeTurnId,
+        });
+        yield* Deferred.succeed(releaseRead, undefined);
+        yield* Fiber.join(cont2Fiber);
+        yield* h.runtime.startTurn(
+          replacementTurn({
+            threadId: h.threadId,
+            providerThread: h.providerThread,
+            now,
+            attemptId: "p5-after-stop",
+            ordinal: 4,
+            text: "Follow up",
+          }),
+        );
+        yield* h.offerAndWait(makeResultFrame({ uuid: "p5-after-stop-result", result: "Done." }));
+        const lastAttempt = RunAttemptId.make("p5-after-stop");
+        yield* h.until(() =>
+          h.events.some(
+            (event) =>
+              event.type === "provider_turn.updated" &&
+              event.providerTurn.runAttemptId === lastAttempt &&
+              event.providerTurn.status === "completed",
+          ),
+        );
+        const contTerminals = h.events
+          .filter((e) => e.type === "turn.terminal" && e.providerTurnId === activeTurnId)
+          .map((e) => e.status);
+        assert.deepEqual(contTerminals, ["interrupted"]);
+      }).pipe(
+        Effect.provideService(WorkflowAgentTranscriptReadObserver, () =>
+          Effect.gen(function* () {
+            if (shouldPause) {
+              shouldPause = false;
+              yield* Deferred.succeed(readStarted, undefined);
+              yield* Deferred.await(releaseRead);
+            }
+          }),
+        ),
+      );
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
