@@ -356,6 +356,30 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
     }),
   );
 
+  it.effect("requires both the Pi Durable startup option and a development URL", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-durable-dev-" });
+      for (const [enabled, development] of [
+        [false, true],
+        [true, false],
+        [true, true],
+      ]) {
+        const flags = {
+          ...minimalDesktopFlags(baseDir),
+          devUrl: development ? Option.some(new URL("http://127.0.0.1:5173")) : Option.none(),
+        };
+        const env = enabled ? { T3CODE_DEV_ENABLE_PI_DURABLE: "true" } : {};
+        const resolved = yield* resolveServerConfig(flags, Option.none()).pipe(
+          Effect.provide(
+            Layer.mergeAll(ConfigProvider.layer(ConfigProvider.fromEnv({ env })), NetService.layer),
+          ),
+        );
+        expect(resolved.devEnablePiDurable).toBe(enabled && development ? true : undefined);
+      }
+    }),
+  );
+
   it.effect("preserves explicit false CLI boolean flags over env and bootstrap values", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;

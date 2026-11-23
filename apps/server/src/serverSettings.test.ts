@@ -39,6 +39,7 @@ import { sourceControlHostSecretName } from "./sourceControl/sourceControlHostSe
 import * as ServerConfig from "./config.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerSettingsModule from "./serverSettings.ts";
 import { SECRET_REDACTED } from "./settingsSecrets.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
@@ -518,63 +519,75 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
-  it.effect("keeps Pi Durable closed through every settings write path by default", () =>
-    Effect.gen(function* () {
-      const service = yield* ServerSettingsModule.ServerSettingsService;
-      const config = yield* ServerConfig.ServerConfig;
-      const fs = yield* FileSystem.FileSystem;
-      const instanceId = ProviderInstanceId.make("durable-work");
-      const driver = ProviderDriverKind.make("piDurable");
-      const instance = { driver, enabled: false };
-      const projectId = ProjectId.make("durable-project");
+  it.effect.each([
+    ["darwin", "arm64", "development-disabled"],
+    ["linux", "x64", "development-disabled"],
+    ["darwin", "x64", "unsupported-platform"],
+    ["linux", "arm64", "unsupported-platform"],
+    ["win32", "x64", "unsupported-platform"],
+  ] as const)(
+    "keeps Pi Durable closed through every settings write path on %s %s",
+    ([platform, arch, reason]) =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const instanceId = ProviderInstanceId.make("durable-work");
+        const driver = ProviderDriverKind.make("piDurable");
+        const instance = { driver, enabled: false };
+        const projectId = ProjectId.make("durable-project");
 
-      for (const write of [
-        service.updateProviderInstance({ operation: "create", instanceId, instance }),
-        service.updateProviderInstance({ operation: "upsert", instanceId, instance }),
-        service.updateSettings({ providerInstances: { [instanceId]: instance } }),
-      ]) {
-        const error = yield* Effect.flip(write);
-        assert.equal(error.managedHostReason, "development-disabled");
-      }
-      assert.isUndefined((yield* service.getSettings).providerInstances[instanceId]);
-      assert.notInclude(
-        Object.values(deriveProviderInstanceConfigMap(yield* service.getSettings)).map(
-          (entry) => entry.driver,
-        ),
-        driver,
-      );
+        for (const write of [
+          service.updateProviderInstance({ operation: "create", instanceId, instance }),
+          service.updateProviderInstance({ operation: "upsert", instanceId, instance }),
+          service.updateSettings({ providerInstances: { [instanceId]: instance } }),
+        ]) {
+          const error = yield* Effect.flip(write);
+          assert.equal(error.managedHostReason, reason);
+        }
+        assert.isUndefined((yield* service.getSettings).providerInstances[instanceId]);
+        assert.notInclude(
+          Object.values(deriveProviderInstanceConfigMap(yield* service.getSettings)).map(
+            (entry) => entry.driver,
+          ),
+          driver,
+        );
 
-      yield* fs.writeFileString(
-        config.settingsPath,
-        JSON.stringify({
-          providerInstances: { [instanceId]: { ...instance, config: { future: "keep" } } },
-        }),
-      );
-      for (const write of [
-        service.updateProviderInstance({
-          operation: "upsert",
-          instanceId,
-          instance: { driver, enabled: true },
-        }),
-        service.updateSettings({
-          providerInstances: { [instanceId]: { driver, config: { enabled: true } } },
-        }),
-        service.updateSettings({
-          projectSettingsOverrides: {
-            [projectId]: { providerInstances: { [instanceId]: { enabled: true } } },
-          },
-        }),
-      ]) {
-        const error = yield* Effect.flip(write);
-        assert.equal(error.managedHostReason, "development-disabled");
-      }
-      const saved = yield* service.updateSettings({ responseStreamingMode: "turn" });
-      assert.deepEqual(saved.providerInstances[instanceId], {
-        ...instance,
-        config: { future: "keep" },
-      });
-      assert.isFalse(resolveProviderInstanceEnabled(saved.providerInstances[instanceId]!));
-    }).pipe(Effect.provide(layerServerSettings())),
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({
+            providerInstances: { [instanceId]: { ...instance, config: { future: "keep" } } },
+          }),
+        );
+        for (const write of [
+          service.updateProviderInstance({
+            operation: "upsert",
+            instanceId,
+            instance: { driver, enabled: true },
+          }),
+          service.updateSettings({
+            providerInstances: { [instanceId]: { driver, config: { enabled: true } } },
+          }),
+          service.updateSettings({
+            projectSettingsOverrides: {
+              [projectId]: { providerInstances: { [instanceId]: { enabled: true } } },
+            },
+          }),
+        ]) {
+          const error = yield* Effect.flip(write);
+          assert.equal(error.managedHostReason, reason);
+        }
+        const saved = yield* service.updateSettings({ responseStreamingMode: "turn" });
+        assert.deepEqual(saved.providerInstances[instanceId], {
+          ...instance,
+          config: { future: "keep" },
+        });
+        assert.isFalse(resolveProviderInstanceEnabled(saved.providerInstances[instanceId]!));
+      }).pipe(
+        Effect.provide(layerServerSettings()),
+        Effect.provideService(HostProcess.Platform, platform),
+        Effect.provideService(HostProcess.Architecture, arch),
+      ),
   );
 
   it.effect("creates provider instances atomically without overwriting a concurrent add", () =>

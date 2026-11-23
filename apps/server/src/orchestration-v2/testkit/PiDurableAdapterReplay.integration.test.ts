@@ -746,9 +746,8 @@ it.effect.each([
           controllerAttached: true,
         };
         const alreadyStopped = yield* Deferred.make<void>();
-        const service = yield* PiDurableProviderManagement.PiDurableProviderManagement.pipe(
-          Effect.provide(PiDurableProviderManagement.layer),
-          Effect.provide(
+        const managementLayer = PiDurableProviderManagement.layer.pipe(
+          Layer.provide(
             Layer.mergeAll(
               Layer.mock(ServerSettings.ServerSettingsService)({
                 withSettingsSnapshot: (use) => use(settings),
@@ -791,6 +790,9 @@ it.effect.each([
               }),
             ),
           ),
+        );
+        const service = yield* PiDurableProviderManagement.PiDurableProviderManagement.pipe(
+          Effect.provide(managementLayer),
         );
         const input = { instanceId, expectedEpoch: epoch };
         assert.equal(

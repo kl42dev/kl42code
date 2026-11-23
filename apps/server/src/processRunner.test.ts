@@ -94,7 +94,7 @@ describe("runProcess", () => {
         extendEnv: false,
       });
       expect(output.stdout).toBe("true");
-    }).pipe(Effect.provide(ProcessRunner.layer), Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provide(NodeServices.layer)))),
   );
 
   it.effect("resolves and escapes Windows command shims before spawning", () => {
