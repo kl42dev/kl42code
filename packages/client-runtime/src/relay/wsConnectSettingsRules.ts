@@ -1,6 +1,8 @@
 import type { WsConnectAdminUser } from "@t3tools/contracts/wsConnectAuth";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
 
-import type { WsConnectSettingsResult } from "./wsConnectSettings.ts";
+import type { WsConnectSettingsIssue, WsConnectSettingsResult } from "./wsConnectSettings.ts";
 
 type RoleAndStatus = Pick<WsConnectAdminUser, "role" | "enabled">;
 
@@ -21,4 +23,16 @@ export function isWsConnectTeamAccessLost(result: WsConnectSettingsResult<unknow
     result.status === "error" &&
     (result.issue.code === "teamUnavailable" || result.issue.code === "teamAdminRequired")
   );
+}
+
+export function wsConnectWaitSeconds(issue: WsConnectSettingsIssue | null) {
+  return issue?.code === "rateLimited" ? issue.retryAfterSeconds : undefined;
+}
+
+export function scheduleWsConnectWait(seconds: number | undefined, onElapsed: () => void) {
+  if (seconds === undefined) return;
+  const timer = Effect.runFork(
+    Effect.sleep(Duration.seconds(seconds)).pipe(Effect.andThen(Effect.sync(onElapsed))),
+  );
+  return () => timer.interruptUnsafe();
 }

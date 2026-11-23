@@ -61,6 +61,26 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers());
 
 describe("WS Connect account session", () => {
+  it("keeps the sign-in wait duration and allows sign-in after it ends", async () => {
+    const { controller, fetch, state } = fixture();
+    fetch
+      .mockResolvedValueOnce(
+        Response.json({ code: "rate_limited" }, { status: 429, headers: { "retry-after": "42" } }),
+      )
+      .mockResolvedValueOnce(auth(admin, firstToken));
+
+    await controller.signIn(credentials);
+    expect(state()).toMatchObject({ error: "rateLimited", retryAfterSeconds: 42 });
+    await controller.signIn(credentials);
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    await vi.advanceTimersByTimeAsync(42_000);
+    expect(state()).toMatchObject({ error: null, retryAfterSeconds: null });
+    await controller.signIn(credentials);
+    expect(state().account).toEqual(admin);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
   it.effect("ends the old account before activating a different relay", () =>
     Effect.gen(function* () {
       const next = "https://next.example.test";

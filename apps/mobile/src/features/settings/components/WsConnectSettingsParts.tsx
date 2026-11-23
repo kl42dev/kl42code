@@ -1,10 +1,12 @@
 import {
+  scheduleWsConnectWait,
   wsConnectIssueText,
+  wsConnectWaitSeconds,
   type WsConnectSettingsIssue,
   type WsConnectSettingsResult,
 } from "@t3tools/client-runtime/relay";
 import { useGT, useMessages } from "gt-react-native";
-import { useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { KeyboardAvoidingView, Modal, Platform, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -19,11 +21,12 @@ export function WsConnectIssueMessage({
   readonly issue: WsConnectSettingsIssue | null;
 }) {
   const m = useMessages();
+  const wait = issue?.code === "rateLimited";
   return issue ? (
     <Text
-      accessibilityRole="alert"
+      role={wait ? "status" : "alert"}
       accessibilityLiveRegion="polite"
-      className="text-sm text-danger-foreground"
+      className={wait ? "text-sm text-foreground-muted" : "text-sm text-danger-foreground"}
     >
       {wsConnectIssueText(issue, m)}
     </Text>
@@ -89,9 +92,23 @@ export function wsConnectTime(value: string) {
   return dateTimeFormat.format(Date.parse(value));
 }
 
+export function useWsConnectIssue() {
+  const [issue, setIssue] = useState<WsConnectSettingsIssue | null>(null);
+  const seconds = wsConnectWaitSeconds(issue);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Clear the wait when the relay's Retry-After window ends.
+  useEffect(
+    () =>
+      scheduleWsConnectWait(seconds, () =>
+        setIssue((current) => (current === issue ? null : current)),
+      ),
+    [issue, seconds],
+  );
+  return { issue, setIssue, waiting: seconds !== undefined };
+}
+
 export function useWsConnectRequest() {
   const [busy, setBusy] = useState(false);
-  const [issue, setIssue] = useState<WsConnectSettingsIssue | null>(null);
+  const { issue, setIssue } = useWsConnectIssue();
   const inFlight = useRef(false);
 
   async function run<A>(operation: () => Promise<WsConnectSettingsResult<A>>) {

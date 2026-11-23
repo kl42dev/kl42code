@@ -30,6 +30,7 @@ import {
   type WsConnectSettingsResult,
   type WsConnectSettingsSession,
 } from "./wsConnectSettings.ts";
+import { scheduleWsConnectWait, wsConnectWaitSeconds } from "./wsConnectSettingsRules.ts";
 
 type UserId = WsConnectAccount["userId"];
 type PendingAction =
@@ -60,6 +61,7 @@ export interface WsConnectAccountState {
   readonly users: ReadonlyArray<WsConnectAdminUser> | null;
   readonly pending: PendingAction | null;
   readonly error: AccountError | null;
+  readonly retryAfterSeconds: number | null;
   readonly notice:
     | "accessChanged"
     | "passwordChanged"
@@ -83,6 +85,7 @@ const emptyState: WsConnectAccountState = {
   users: null,
   pending: null,
   error: null,
+  retryAfterSeconds: null,
   notice: null,
   storageIssue: null,
   restoreStatus: null,
@@ -172,6 +175,7 @@ export function createWsConnectSessionController({
   let discovery: Promise<WsConnectSettingsResult<WsConnectCapabilities>> | undefined;
   let rejectedDuringChange = false;
   let expiry: Fiber.Fiber<void> | undefined;
+  let cancelRetryWait: (() => void) | undefined;
   let canRestore = false;
   let storageQueue = Promise.resolve();
   let savedSession: {
@@ -222,6 +226,10 @@ export function createWsConnectSessionController({
   }
   const update = (patch: Partial<WsConnectAccountState>) =>
     registry.set(wsConnectAccountAtom, { ...state(), ...patch });
+  const clearRetryWait = () => {
+    cancelRetryWait?.();
+    cancelRetryWait = undefined;
+  };
   const setStorageIssue = (issue: WsConnectAccountState["storageIssue"]) => {
     if (state().storageIssue !== issue) update({ storageIssue: issue });
   };
@@ -257,6 +265,7 @@ export function createWsConnectSessionController({
     rejectedDuringChange = false;
     expiry?.interruptUnsafe();
     expiry = undefined;
+    clearRetryWait();
     registry.set(managedRelaySessionAtom, null);
     registry.set(wsConnectSettingsSessionAtom, null);
     if (capabilities().legacyWriteBlocked) {
@@ -396,7 +405,8 @@ export function createWsConnectSessionController({
     if (state().pending) return;
     const started = revision;
     const current = () => started === revision;
-    update({ pending: action, error: null, notice: null });
+    clearRetryWait();
+    update({ pending: action, error: null, retryAfterSeconds: null, notice: null });
     try {
       await operation(current);
     } catch (error) {
@@ -420,9 +430,16 @@ export function createWsConnectSessionController({
           legacyWriteBlocked: true,
         });
       } else {
+        const waitSeconds =
+          status === 429 ? wsConnectWaitSeconds(wsConnectSettingsIssue(error)) : undefined;
         update({
           error: describeError(status, action),
+          retryAfterSeconds: waitSeconds ?? null,
           ...(status === 403 ? { users: null } : {}),
+        });
+        cancelRetryWait = scheduleWsConnectWait(waitSeconds, () => {
+          cancelRetryWait = undefined;
+          if (current()) update({ error: null, retryAfterSeconds: null });
         });
       }
     } finally {
@@ -634,7 +651,14 @@ export function createWsConnectSessionController({
       const { client, origin } = binding;
       const started = ++revision;
       const current = () => started === revision && !signal?.aborted;
-      update({ pending: "completeActivation", error: null, notice: null, restoreStatus: null });
+      clearRetryWait();
+      update({
+        pending: "completeActivation",
+        error: null,
+        retryAfterSeconds: null,
+        notice: null,
+        restoreStatus: null,
+      });
       try {
         const auth = await client.completeActivation(ticket, input, signal);
         if (!current()) return wsConnectSettingsStale;
@@ -651,7 +675,9 @@ export function createWsConnectSessionController({
     },
     refreshSession,
     signIn: (input: WsConnectLoginRequest) => {
-      if (!binding || active || state().pending) return Promise.resolve();
+      if (!binding || active || state().pending || state().retryAfterSeconds !== null) {
+        return Promise.resolve();
+      }
       const { client, origin } = binding;
       revision += 1;
       if (state().restoreStatus === "checking") update({ restoreStatus: "failed" });

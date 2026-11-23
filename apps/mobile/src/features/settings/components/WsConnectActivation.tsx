@@ -1,7 +1,4 @@
-import type {
-  WsConnectSessionController,
-  WsConnectSettingsIssue,
-} from "@t3tools/client-runtime/relay";
+import type { WsConnectSessionController } from "@t3tools/client-runtime/relay";
 import { WS_CONNECT_PASSWORD_MAX_BYTES } from "@t3tools/contracts/wsConnectAuth";
 import { useGT } from "gt-react-native";
 import { useEffect, useRef, useState } from "react";
@@ -10,7 +7,7 @@ import { View } from "react-native";
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { useAppActive } from "../../../lib/appState";
-import { WsConnectIssueMessage, WsConnectSheet } from "./WsConnectSettingsParts";
+import { useWsConnectIssue, WsConnectIssueMessage, WsConnectSheet } from "./WsConnectSettingsParts";
 
 export function WsConnectActivation({
   controller,
@@ -55,20 +52,12 @@ function ActivationForm({
   const appActive = useAppActive();
   const [ticket, setTicket] = useState<string | null>(null);
   const [credential, setCredential] = useState("");
-  const [issue, setIssue] = useState<WsConnectSettingsIssue | null>(null);
+  const { issue, setIssue, waiting } = useWsConnectIssue();
   const [busy, setBusy] = useState(false);
-  const [waiting, setWaiting] = useState(false);
   const request = useRef<AbortController | null>(null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Cancel the credential request when the sheet unmounts.
   useEffect(() => () => request.current?.abort(), []);
-  const waitSeconds = issue?.retryAfterSeconds;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Respect the relay's Retry-After window.
-  useEffect(() => {
-    if (!waiting || waitSeconds === undefined) return;
-    const timer = setTimeout(() => setWaiting(false), waitSeconds * 1000);
-    return () => clearTimeout(timer);
-  }, [waiting, waitSeconds]);
 
   async function submit() {
     if (request.current || waiting || !credential) return;
@@ -88,10 +77,7 @@ function ActivationForm({
     if (attempt.signal.aborted) return;
     setBusy(false);
     if (result.status === "ok" && result.value) setTicket(result.value.ticket);
-    if (result.status === "error") {
-      setIssue(result.issue);
-      setWaiting(result.issue.retryAfterSeconds !== undefined);
-    }
+    if (result.status === "error") setIssue(result.issue);
   }
 
   const label = ticket ? gt("New password") : gt("Invitation code");

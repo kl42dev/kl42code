@@ -42,7 +42,21 @@ vi.mock("react-native-safe-area-context", () => ({
   useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
 }));
 vi.mock("../../../components/ui/AppText", () => ({
-  AppText: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
+  AppText: ({
+    children,
+    role,
+    accessibilityRole,
+    className,
+  }: {
+    children?: ReactNode;
+    role?: string;
+    accessibilityRole?: string;
+    className?: string;
+  }) => (
+    <span role={role ?? accessibilityRole} className={className}>
+      {children}
+    </span>
+  ),
   AppTextInput: ({
     accessibilityLabel,
     value,
@@ -243,4 +257,35 @@ it("covers the typed invitation and password without closing activation, then cl
     screen.host.querySelector<HTMLInputElement>('input[aria-label="Invitation code"]')?.value,
   ).toBe("");
   expect(screen.host.querySelector('input[aria-label="New password"]')).toBeNull();
+});
+
+it("shows the activation wait as a status and clears it when the wait ends", async () => {
+  const controller = await activationController(() =>
+    Response.json({ code: "rate_limited" }, { status: 429, headers: { "retry-after": "42" } }),
+  );
+  await using screen = setup();
+  await screen.render(
+    <WsConnectActivation controller={controller} disabled={false} deviceLabel="iOS app" />,
+  );
+  vi.useFakeTimers();
+  try {
+    await screen.click("Use an invitation code");
+    await screen.fill("Invitation code", "C".repeat(43));
+    await screen.click("Continue");
+    const status = screen.host.querySelector('[role="status"]');
+    expect(status?.textContent).toContain("Wait 42 seconds");
+    expect(status?.classList.contains("text-foreground-muted")).toBe(true);
+    expect(screen.host.querySelector('[role="alert"]')).toBeNull();
+
+    await act(() => vi.advanceTimersByTimeAsync(42_000));
+    expect(screen.host.querySelector('[role="status"]')).toBeNull();
+    await screen.fill("Invitation code", "C".repeat(43));
+    expect(
+      [...screen.host.querySelectorAll("button")].find(
+        (button) => button.textContent === "Continue",
+      )?.disabled,
+    ).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
 });

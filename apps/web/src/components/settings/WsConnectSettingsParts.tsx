@@ -1,10 +1,12 @@
 import {
+  scheduleWsConnectWait,
   wsConnectIssueText,
+  wsConnectWaitSeconds,
   type WsConnectSettingsIssue,
   type WsConnectSettingsResult,
 } from "@t3tools/client-runtime/relay";
 import { useGT, useMessages } from "gt-react";
-import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 
 import {
   AlertDialog,
@@ -44,16 +46,38 @@ export function WsConnectIssueMessage({
   readonly issue: WsConnectSettingsIssue | null;
 }) {
   const m = useMessages();
+  const wait = issue?.code === "rateLimited";
   return issue ? (
-    <p role="alert" className="wrap-anywhere text-sm text-destructive">
+    <p
+      role={wait ? "status" : "alert"}
+      className={
+        wait
+          ? "wrap-anywhere text-sm text-muted-foreground"
+          : "wrap-anywhere text-sm text-destructive"
+      }
+    >
       {wsConnectIssueText(issue, m)}
     </p>
   ) : null;
 }
 
+export function useWsConnectIssue() {
+  const [issue, setIssue] = useState<WsConnectSettingsIssue | null>(null);
+  const seconds = wsConnectWaitSeconds(issue);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Clear the wait when the relay's Retry-After window ends.
+  useEffect(
+    () =>
+      scheduleWsConnectWait(seconds, () =>
+        setIssue((current) => (current === issue ? null : current)),
+      ),
+    [issue, seconds],
+  );
+  return { issue, setIssue, waiting: seconds !== undefined };
+}
+
 export function useWsConnectRequest() {
   const [busy, setBusy] = useState(false);
-  const [issue, setIssue] = useState<WsConnectSettingsIssue | null>(null);
+  const { issue, setIssue } = useWsConnectIssue();
   const inFlight = useRef(false);
 
   async function run<A>(operation: () => Promise<WsConnectSettingsResult<A>>) {

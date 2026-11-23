@@ -282,7 +282,7 @@ function AccountPanel({
         <div className="space-y-3">
           <p className="break-all text-sm">{gt("Signing in to {address}", { address: origin })}</p>
           <AccountForm
-            busy={busy}
+            busy={busy || state.retryAfterSeconds !== null}
             submitLabel={gt("Sign in")}
             onSubmit={(data) =>
               controller.signIn({
@@ -505,7 +505,6 @@ function AccountStatus({
     invalidInput: gt("Check the username and password requirements."),
     usernameTaken: gt("This username is already in use."),
     accountProtected: gt("This account is protected."),
-    rateLimited: gt("Too many attempts. Try again later."),
     invalidResponse: gt("WS Connect returned an unexpected response."),
     unavailable: gt("Could not reach WS Connect. Try again."),
     logoutFailed: gt("Signed out on this device. The server could not revoke this session."),
@@ -526,7 +525,16 @@ function AccountStatus({
   };
   return (
     <>
-      {state.error ? (
+      {state.error === "rateLimited" ? (
+        <WsConnectIssueMessage
+          issue={{
+            code: "rateLimited",
+            ...(state.retryAfterSeconds === null
+              ? {}
+              : { retryAfterSeconds: state.retryAfterSeconds }),
+          }}
+        />
+      ) : state.error ? (
         <p role="alert" className="text-sm text-destructive">
           {errors[state.error]}
         </p>

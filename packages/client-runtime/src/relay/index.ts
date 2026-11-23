@@ -24,4 +24,6 @@ export {
   isWsConnectEligibleAdmin,
   isWsConnectLastEligibleAdmin,
   isWsConnectTeamAccessLost,
+  scheduleWsConnectWait,
+  wsConnectWaitSeconds,
 } from "./wsConnectSettingsRules.ts";

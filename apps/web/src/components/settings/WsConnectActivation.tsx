@@ -1,7 +1,4 @@
-import {
-  type WsConnectSessionController,
-  type WsConnectSettingsIssue,
-} from "@t3tools/client-runtime/relay";
+import { type WsConnectSessionController } from "@t3tools/client-runtime/relay";
 import { WS_CONNECT_PASSWORD_MAX_BYTES } from "@t3tools/contracts/wsConnectAuth";
 import { useGT } from "gt-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
@@ -19,7 +16,7 @@ import {
   DialogTrigger,
 } from "../ui/dialog";
 import { Input } from "../ui/input";
-import { WsConnectIssueMessage } from "./WsConnectSettingsParts";
+import { useWsConnectIssue, WsConnectIssueMessage } from "./WsConnectSettingsParts";
 
 export function WsConnectActivation({
   controller,
@@ -56,20 +53,12 @@ function ActivationForm({
 }) {
   const gt = useGT();
   const [ticket, setTicket] = useState<string | null>(null);
-  const [issue, setIssue] = useState<WsConnectSettingsIssue | null>(null);
+  const { issue, setIssue, waiting } = useWsConnectIssue();
   const [busy, setBusy] = useState(false);
-  const [waiting, setWaiting] = useState(false);
   const request = useRef<AbortController | null>(null);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Cancel the credential request when the dialog unmounts.
   useEffect(() => () => request.current?.abort(), []);
-  const waitSeconds = issue?.retryAfterSeconds;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Respect the relay's Retry-After window.
-  useEffect(() => {
-    if (!waiting || waitSeconds === undefined) return;
-    const timer = setTimeout(() => setWaiting(false), waitSeconds * 1000);
-    return () => clearTimeout(timer);
-  }, [waiting, waitSeconds]);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -92,10 +81,7 @@ function ActivationForm({
     if (attempt.signal.aborted) return;
     setBusy(false);
     if (result.status === "ok" && result.value) setTicket(result.value.ticket);
-    if (result.status === "error") {
-      setIssue(result.issue);
-      setWaiting(result.issue.retryAfterSeconds !== undefined);
-    }
+    if (result.status === "error") setIssue(result.issue);
   }
 
   return (
