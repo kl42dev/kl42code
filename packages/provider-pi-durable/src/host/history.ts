@@ -319,12 +319,17 @@ export function taskOutcome(
 export async function inspectSession(
   { harness, conversation, context }: NativeSession,
   taskId?: number,
+  scope: "conversation" | "storage" = "conversation",
 ) {
   const inspection = await harness.inspect(context);
-  const tasks = inspection.tasks.filter(({ record }) => record.conversationId === conversation.id);
-  const submissions = inspection.submissions.filter(
-    (record) => record.conversationId === conversation.id,
-  );
+  const tasks =
+    scope === "storage"
+      ? inspection.tasks
+      : inspection.tasks.filter(({ record }) => record.conversationId === conversation.id);
+  const submissions =
+    scope === "storage"
+      ? inspection.submissions
+      : inspection.submissions.filter((record) => record.conversationId === conversation.id);
   const result =
     taskId === undefined
       ? undefined

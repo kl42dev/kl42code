@@ -1,3 +1,4 @@
+import { runUsesPiDurable } from "@t3tools/provider-pi-durable/server";
 import type {
   OrchestrationV2ThreadLinkMetadata,
   GuestShareId,
@@ -3568,9 +3569,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer"),
     );
     if (unread.length === 0) return;
-    const projection = yield* projectionStore.getThreadRecords(threadId, ["runs", "messages"], {
-      messageIds: unread.flatMap((item) => (item.type === "user_message" ? [item.messageId] : [])),
-    });
+    const projection = yield* projectionStore.getThreadRecords(
+      threadId,
+      ["runs", "messages", "providerThreads"],
+      {
+        messageIds: unread.flatMap((item) =>
+          item.type === "user_message" ? [item.messageId] : [],
+        ),
+      },
+    );
     const placed = [];
     for (const item of unread) {
       const run = projection.runs.find((candidate) => candidate.id === item.runId);
@@ -3581,6 +3588,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           candidate.runId === item.runId,
       );
       if (run === undefined || message === undefined || isActiveRun(run)) continue;
+      if (runUsesPiDurable(run, projection.providerThreads)) {
+        const now = yield* DateTime.now;
+        yield* writeSystemEvents([
+          {
+            type: "turn-item.updated",
+            threadId,
+            runId: run.id,
+            ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: { ...item, status: "cancelled", completedAt: now, updatedAt: now },
+          },
+        ]);
+        continue;
+      }
       // Stop drops a steer it reached; say so, as the adapter does for steers it still held.
       if (yield* projectionStore.hasRunInterruptRequest(threadId, run.id)) {
         const now = yield* DateTime.now;
@@ -7467,6 +7489,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const source = projection.runs.find((run) => run.id === command.restartContinuationOfRunId);
       if (
         !source ||
+        runUsesPiDurable(source, projection.providerThreads) ||
         !(
           isRestartContinuationSource(source, projection.providerTurns) ||
           continuationFailedBeforePrompt(source, projection.providerTurns)

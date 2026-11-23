@@ -445,6 +445,16 @@ live(
       ))!;
       const other = makeHostSupervisor(test.paths, instanceId);
       await controller.detach();
+      await expect(
+        other.startOrAttach(
+          {
+            ...start,
+            requireIdle: true,
+          },
+          test.launch,
+        ),
+      ).rejects.toMatchObject({ code: "resume-required" });
+      expect((await other.status())?.status.controllerAttached).toBe(false);
       const existing = (await other.attachExisting(runtime.pin))!;
       expect(existing.admission).toBe("existing-work-only");
       const waiting = await other.status(V1_OFFER);

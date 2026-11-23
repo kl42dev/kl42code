@@ -1,3 +1,4 @@
+import { PI_DURABLE_DRIVER } from "@t3tools/provider-pi-durable/server";
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
@@ -1688,7 +1689,8 @@ export const layer: Layer.Layer<
         // session here would silently split the conversation from it.
         if (
           resumed._tag === "Failure" &&
-          resumed.failure._tag === "ProviderAdapterThreadInUseError"
+          (session.driver === PI_DURABLE_DRIVER ||
+            resumed.failure._tag === "ProviderAdapterThreadInUseError")
         ) {
           return yield* loadFromProvider(Effect.fail(resumed.failure));
         }

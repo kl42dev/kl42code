@@ -180,6 +180,7 @@ export function makeHostSupervisor(roots: HostRootPaths, instanceId: ProviderIns
       readonly enabled: boolean;
       readonly runtime: PiDurableRuntime;
       readonly offer?: PiDurableVersionOffer;
+      readonly requireIdle?: boolean;
     },
     launch: LaunchHost,
   ) {
@@ -188,10 +189,24 @@ export function makeHostSupervisor(roots: HostRootPaths, instanceId: ProviderIns
     const paths = resolveHostPaths(roots, instanceId);
     const { record: previous, corrupt } = discoverHost(paths);
     let recovering = corrupt;
+    async function attachCurrent(client: HostClient, record: PiDurableHostRecord) {
+      try {
+        if (input.requireIdle) {
+          const status = await client.status();
+          if (status.phase === "running") throw new HostError({ code: "resume-required" });
+          if (status.phase !== "idle") throw new HostError({ code: "stopping" });
+        }
+        return await attach(client, record, input.runtime.pin, "current");
+      } catch (cause) {
+        client.close();
+        throw cause;
+      }
+    }
+
     const attachPublished = async (record: PiDurableHostRecord) => {
       const client = await connectHost(paths, record, offer);
       try {
-        return await attach(client, record, input.runtime.pin, "current");
+        return await attachCurrent(client, record);
       } catch (cause) {
         // Recovery can discover the winner after another server took its controller.
         if (recovering && isHostError(cause) && cause.code === "controller-busy") return undefined;
@@ -218,7 +233,7 @@ export function makeHostSupervisor(roots: HostRootPaths, instanceId: ProviderIns
       }
       if (client !== undefined) {
         if (sameRuntimePin(input.runtime.pin, previous.runtime.pin)) {
-          return attach(client, previous, input.runtime.pin, "current");
+          return attachCurrent(client, previous);
         }
         try {
           const state = await client.status();

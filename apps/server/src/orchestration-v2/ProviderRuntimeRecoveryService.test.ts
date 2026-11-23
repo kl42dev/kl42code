@@ -529,14 +529,20 @@ it.effect.each([
   "starting-other-request",
   "starting-own-request",
   "starting-scheduled",
+  "starting-durable-scheduled",
   "starting-steered",
   "running",
   "running-delegated",
+  "running-durable-delegated",
   "running-delegated-capped",
   "running-delegated-snoozed",
   "running-delegated-stopped",
   "running-resume",
 ] as const)("recovers $0 work after restart", (scenario) => {
+  const durable = scenario.includes("-durable-");
+  const providerThreadId = ProviderThreadId.make("provider-thread:durable-recovery");
+  const instanceId = ProviderInstanceId.make(durable ? "fixture-durable" : "codex");
+  const queuedId = RunId.make("run:durable-follow-up");
   const status = scenario.startsWith("starting")
     ? "starting"
     : scenario.startsWith("running")
@@ -546,6 +552,7 @@ it.effect.each([
   const terminalized =
     status === "preparing" ||
     scenario === "starting-own-request" ||
+    scenario === "running-durable-delegated" ||
     scenario === "starting-steered" ||
     scenario === "running-delegated-capped" ||
     scenario === "running-delegated-snoozed" ||
@@ -598,7 +605,19 @@ it.effect.each([
         ]
       : [],
     providerSessions: [],
-    providerThreads: [],
+    providerThreads: durable
+      ? [
+          {
+            id: providerThreadId,
+            appThreadId: threadId,
+            ownerNodeId: null,
+            providerInstanceId: instanceId,
+            driver: ProviderDriverKind.make("piDurable"),
+            status: "active",
+            providerSessionId: null,
+          },
+        ]
+      : [],
     providerTurns:
       scenario === "starting-steered"
         ? [
@@ -618,7 +637,8 @@ it.effect.each([
         activeAttemptId: attemptId,
         userMessageId: MessageId.make("message_queued_restart"),
         queuePosition: 1,
-        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerInstanceId: instanceId,
+        ...(durable ? { providerThreadId } : {}),
         ...(scenario === "running-resume"
           ? { usageLimitContinuationOfRunId: RunId.make("run_queued_restart_limited") }
           : {}),
@@ -632,6 +652,18 @@ it.effect.each([
             }
           : {}),
       },
+      ...(scenario === "running-durable-delegated"
+        ? [
+            {
+              id: queuedId,
+              status: "queued",
+              startedAt: null,
+              queuePosition: 1,
+              userMessageId: MessageId.make("message:durable-follow-up"),
+              providerInstanceId: instanceId,
+            },
+          ]
+        : []),
     ],
     attempts: [
       ...(scenario === "starting-steered"
@@ -668,12 +700,12 @@ it.effect.each([
         ? [
             {
               id: MessageId.make("message_queued_restart"),
-              ...(scenario.startsWith("running-delegated")
+              ...(scenario.includes("delegated")
                 ? { createdBy: "agent", creationSource: "mcp" }
                 : scenario === "running-resume"
                   ? { createdBy: "agent", creationSource: "server" }
                   : { createdBy: "user" }),
-              ...(scenario === "starting-scheduled" ? { scheduledTaskId: "scheduled-task" } : {}),
+              ...(scenario.endsWith("-scheduled") ? { scheduledTaskId: "scheduled-task" } : {}),
             },
           ]
         : [],
@@ -749,12 +781,28 @@ it.effect.each([
     const command = committedInput;
     assert.isNotNull(command);
     if (command === null) return;
-    const runEvent = command.events.find((event) => event.type === "run.updated");
+    const runEvent = command.events.find(
+      (event) => event.type === "run.updated" && event.payload.id === runId,
+    );
+    if (scenario === "running-durable-delegated") {
+      const held = command.events.find(
+        (event) => event.type === "run.updated" && event.payload.id === queuedId,
+      );
+      assert.deepInclude(held?.payload, { status: "queued", queueHeld: true });
+      assert.isTrue(
+        command.events.some(
+          (event) => event.type === "turn-item.updated" && event.payload.type === "system_notice",
+        ),
+      );
+    }
     const attemptEvent = command.events.find((event) => event.type === "run-attempt.updated");
     const nodeEvent = command.events.find((event) => event.type === "node.updated");
     assert.deepInclude(runEvent?.type === "run.updated" ? runEvent.payload : null, {
       status: terminalized ? "cancelled" : resent ? "starting" : "queued",
-      startedAt: scenario === "starting-steered" ? startedAt : null,
+      startedAt:
+        scenario === "starting-steered" || scenario === "running-durable-delegated"
+          ? startedAt
+          : null,
     });
     assert.isEmpty(command.effects);
     assert.deepEqual(

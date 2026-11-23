@@ -3,6 +3,8 @@ import * as NodeCrypto from "node:crypto";
 import {
   ProviderDriverKind,
   type OrchestrationV2ProviderRef,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2Run,
   type ProviderInstanceId,
   type RunAttemptId,
   type RunId,
@@ -67,3 +69,21 @@ export const nativeItemKey = (
   conversationId: number,
   ...parts: ReadonlyArray<number | string>
 ) => `${nativeTurnId}:${conversationId}:${JSON.stringify(parts)}`;
+
+export function runUsesPiDurable(
+  run: Pick<OrchestrationV2Run, "providerThreadId" | "providerInstanceId">,
+  threads: ReadonlyArray<
+    Pick<OrchestrationV2ProviderThread, "id" | "driver" | "providerInstanceId">
+  >,
+  configuredDriver?: ProviderDriverKind,
+) {
+  const bound = threads.find((thread) => thread.id === run.providerThreadId);
+  if (bound !== undefined) return bound.driver === PI_DURABLE_DRIVER;
+  return (
+    configuredDriver === PI_DURABLE_DRIVER ||
+    threads.some(
+      (thread) =>
+        thread.providerInstanceId === run.providerInstanceId && thread.driver === PI_DURABLE_DRIVER,
+    )
+  );
+}

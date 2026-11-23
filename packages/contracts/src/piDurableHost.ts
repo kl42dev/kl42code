@@ -350,7 +350,11 @@ export const PiDurableSessionCommand = Schema.Union([
     maintenance: Schema.optionalKey(MaintenanceInput),
   }),
   command("resume", bindingField),
-  command("inspect", { ...bindingField, taskId: Schema.optionalKey(Positive) }),
+  command("inspect", {
+    ...bindingField,
+    taskId: Schema.optionalKey(Positive),
+    scope: Schema.optionalKey(Schema.Literals(["conversation", "storage"])),
+  }),
   command("usage", {
     ...bindingField,
     scope: Schema.optionalKey(Schema.Literals(["conversation", "storage"])),

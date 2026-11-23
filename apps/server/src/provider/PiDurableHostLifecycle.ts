@@ -54,6 +54,7 @@ export class PiDurableHostLifecycle extends Context.Service<
       readonly enabled: boolean;
       readonly staged: StagedRuntime;
       readonly offer?: PiDurableVersionOffer;
+      readonly requireIdle?: boolean;
     }) => Effect.Effect<HostController | undefined, HostError>;
     readonly connectNative: (input: {
       readonly instanceId: ProviderInstanceId;
@@ -153,6 +154,7 @@ const make = Effect.gen(function* () {
     enabled,
     staged,
     offer,
+    requireIdle,
   }: Parameters<PiDurableHostLifecycle["Service"]["startOrAttach"]>[0]) {
     if (!enabled) return undefined;
     if (!hostSupported) return yield* new HostError({ code: "unsupported-platform" });
@@ -164,7 +166,12 @@ const make = Effect.gen(function* () {
     return yield* Effect.tryPromise({
       try: async (signal) => {
         const controller = await supervisor(instanceId).startOrAttach(
-          { enabled, runtime: staged.runtime, ...(offer === undefined ? {} : { offer }) },
+          {
+            enabled,
+            runtime: staged.runtime,
+            ...(offer === undefined ? {} : { offer }),
+            ...(requireIdle === undefined ? {} : { requireIdle }),
+          },
           (input) => runLaunch(launchHost(staged, input, signal), { signal }),
         );
         if (controller === undefined) return undefined;
@@ -193,7 +200,7 @@ const make = Effect.gen(function* () {
       const offer = { ...NATIVE_SESSION_OFFER, requiredFeatures: [TURN_DELIVERY_FEATURE] };
       const controller =
         expectedEpoch === undefined
-          ? yield* startOrAttach({ instanceId, enabled, staged, offer })
+          ? yield* startOrAttach({ instanceId, enabled, staged, offer, requireIdle: true })
           : yield* Effect.tryPromise({
               try: () =>
                 supervisor(instanceId).attachExisting(staged.runtime.pin, offer, expectedEpoch),

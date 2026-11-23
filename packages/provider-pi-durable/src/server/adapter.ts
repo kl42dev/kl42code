@@ -561,7 +561,9 @@ export const makePiDurableSessionRuntime = Object.assign(
         updatedAt: now,
       };
       const inspected = yield* Effect.result(
-        hostRequest(() => peer.request({ method: "inspect", body: { binding: opened.binding } })),
+        hostRequest(() =>
+          peer.request({ method: "inspect", body: { binding: opened.binding, scope: "storage" } }),
+        ),
       );
       if (inspected._tag === "Failure" || !isIdle(inspected.success.inspection)) {
         yield* hostRequest(() =>
@@ -580,18 +582,29 @@ export const makePiDurableSessionRuntime = Object.assign(
       "PiDurable.ensureThread",
     )(
       function* (input) {
-        if (input.forceNewNativeThread && current !== undefined) {
+        const existing =
+          input.existingProviderThread?.nativeThreadRef?.nativeId ?? open.initialNativeThreadId;
+        if (input.forceNewNativeThread) {
           if (
             active !== undefined &&
             (!active.projector.terminal || active.projector.pendingChildren)
           ) {
             return yield* new HostError({ code: "resume-required" });
           }
+          if (current === undefined && existing !== undefined) {
+            yield* useBinding({
+              threadId: input.threadId,
+              nativeId: existing,
+              allowCreate: false,
+              now: yield* DateTime.now,
+              ...(input.existingProviderThread === undefined
+                ? {}
+                : { previous: input.existingProviderThread }),
+            });
+          }
           yield* hostRequest(releaseCurrent);
         }
-        const nativeId = input.forceNewNativeThread
-          ? undefined
-          : (input.existingProviderThread?.nativeThreadRef?.nativeId ?? open.initialNativeThreadId);
+        const nativeId = input.forceNewNativeThread ? undefined : existing;
         return yield* useBinding({
           threadId: input.threadId,
           allowCreate: true,
