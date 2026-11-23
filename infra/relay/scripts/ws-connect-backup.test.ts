@@ -809,7 +809,7 @@ if (available.length > 0) {
             rowCounts: expect.arrayContaining([
               ["public", "ws_connect_teams", "1"],
               ["public", "ws_connect_team_members", "1"],
-              ["public", "ws_connect_audit_events", "1"],
+              ["public", "ws_connect_audit_events", "2"],
               ["public", "ws_connect_invitations", "0"],
               ["public", "ws_team_host_enrollment_teams", "0"],
               ["public", "ws_team_host_link_challenges", "0"],
@@ -874,9 +874,9 @@ if (available.length > 0) {
         expect(sql(restoredDatabase, "SELECT count(*) FROM ws_connect_sessions")).toBe(
           mode === "passphrase" ? "0" : "1",
         );
-        expect(sql(restoredDatabase, "SELECT action FROM ws_connect_audit_events")).toBe(
-          schema === "current" ? "account.bootstrap" : "",
-        );
+        expect(
+          sql(restoredDatabase, "SELECT action FROM ws_connect_audit_events ORDER BY action"),
+        ).toBe(schema === "current" ? "account.bootstrap\nmembership.set" : "");
         if (legacyTeamId !== undefined) {
           expect(
             sql(restoredDatabase, "SELECT id FROM ws_connect_teams WHERE legacy_default"),
