@@ -11,3 +11,4 @@ export type {
   WsConnectSettingsResult,
   WsConnectSettingsSession,
 } from "./wsConnectSettings.ts";
+export { wsConnectIssueText } from "./wsConnectSettingsLabels.ts";

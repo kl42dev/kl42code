@@ -6,11 +6,15 @@ import {
   wsConnectAccountAtom,
   wsConnectAddressAtom,
   wsConnectOriginAtom,
+  wsConnectSettingsCapabilitiesAtom,
 } from "@t3tools/client-runtime/relay";
-import { WS_CONNECT_PASSWORD_MAX_BYTES } from "@t3tools/contracts/wsConnectAuth";
+import {
+  WS_CONNECT_PASSWORD_MAX_BYTES,
+  type WsConnectCapabilities,
+} from "@t3tools/contracts/wsConnectAuth";
 import { WS_CONNECT_URL_MAX_LENGTH } from "@t3tools/shared/relayUrl";
 import { useGT } from "gt-react";
-import { useId, useState, type ReactNode } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 
 import { isWsConnectAvailable } from "../../cloud/publicConfig";
 import { wsConnectAddressController, wsConnectController } from "../../cloud/wsConnect";
@@ -21,6 +25,7 @@ import { SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
 import { TeamHostManagement } from "./TeamHostManagement";
 import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
+import { WsConnectActivation } from "./WsConnectActivation";
 
 export function WsConnectAccountSettings() {
   const searchableSetting = useSearchableSetting();
@@ -28,6 +33,11 @@ export function WsConnectAccountSettings() {
   const address = useAtomValue(wsConnectAddressAtom);
   const origin = useAtomValue(wsConnectOriginAtom);
   const state = useAtomValue(wsConnectAccountAtom);
+  const capabilities = useAtomValue(wsConnectSettingsCapabilitiesAtom);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Discover relay settings when this screen opens.
+  useEffect(() => {
+    if (origin) void wsConnectController.discoverSettings();
+  }, [origin]);
   if (!isWsConnectAvailable()) return null;
 
   return (
@@ -46,6 +56,7 @@ export function WsConnectAccountSettings() {
             origin={origin}
             controller={wsConnectController}
             state={state}
+            capabilities={capabilities.value}
           />
         ) : null}
         <AccountStatus state={state} onRestoreRetry={wsConnectController.refreshSession} />
@@ -153,14 +164,19 @@ function AccountPanel({
   controller,
   origin,
   state,
+  capabilities,
 }: {
   readonly controller: WsConnectSessionController;
   readonly origin: string;
   readonly state: WsConnectAccountState;
+  readonly capabilities: WsConnectCapabilities | null;
 }) {
   const gt = useGT();
   const { account, pending } = state;
   const busy = pending !== null;
+  const invitations = capabilities?.accountAdminV2 === true;
+  const deviceLabel =
+    typeof window !== "undefined" && window.desktopBridge ? gt("Desktop app") : gt("Web browser");
   return (
     <>
       {account ? (
@@ -189,12 +205,14 @@ function AccountPanel({
           {origin.startsWith("https:") ? <TeamHostMemberPanel /> : null}
           {account.role === "admin" ? (
             <>
-              <UsersPanel
-                controller={controller}
-                account={account}
-                users={state.users}
-                busy={busy}
-              />
+              {capabilities && !invitations ? (
+                <UsersPanel
+                  controller={controller}
+                  account={account}
+                  users={state.users}
+                  busy={busy}
+                />
+              ) : null}
               <TeamHostManagement
                 users={state.users}
                 onLoadUsers={() => void controller.listUsers()}
@@ -212,12 +230,20 @@ function AccountPanel({
               controller.signIn({
                 username: String(data.get("username") ?? ""),
                 password: String(data.get("password") ?? ""),
+                deviceLabel,
               })
             }
           >
             <CredentialField label={gt("Username")} name="username" />
             <CredentialField label={gt("Password")} name="password" />
           </AccountForm>
+          {invitations ? (
+            <WsConnectActivation
+              controller={controller}
+              deviceLabel={deviceLabel}
+              disabled={busy || state.restoreStatus === "checking"}
+            />
+          ) : null}
         </div>
       )}
     </>
