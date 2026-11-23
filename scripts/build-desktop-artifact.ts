@@ -3854,7 +3854,6 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     options.version ?? resolveTaggedSourceVersion(repoRoot, serverPackageJson.version);
   const piDurable = yield* readPiDurableBuildInput(
     runtimeTarget(options.platform === "mac" ? "darwin" : options.platform, options.arch),
-    isWsReleaseVersion(appVersion),
   );
   if (piDurable?.target === "darwin-arm64" && hostPlatform === "darwin") {
     yield* verifyMacPiDurableRuntimeSignatures(piDurable.directory, piDurable.manifest);

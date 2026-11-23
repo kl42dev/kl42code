@@ -77,7 +77,7 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 
-it.effect("maps the Pi Durable resource from its parent so Electron keeps its node_modules", () =>
+it.effect.each([false, true])("maps Pi Durable resources only when bundled (%s)", (bundled) =>
   Effect.gen(function* () {
     const config = yield* createBuildConfig(
       "mac",
@@ -89,13 +89,21 @@ it.effect("maps the Pi Durable resource from its parent so Electron keeps its no
       undefined,
       false,
       "arm64",
-      true,
+      bundled,
     );
-    assert.deepInclude(config.extraResources as ReadonlyArray<unknown>, {
+    const resource = {
       from: "apps/desktop/prod-resources",
       to: ".",
       filter: ["pi-durable/**/*"],
-    });
+    };
+    const resources = config.extraResources as ReadonlyArray<unknown>;
+    if (bundled) {
+      assert.deepInclude(resources, resource);
+      assert.deepPropertyVal(config.mac, "signIgnore", ["/Contents/Resources/pi-durable/"]);
+    } else {
+      assert.notDeepInclude(resources, resource);
+      assert.notProperty(config.mac, "signIgnore");
+    }
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 

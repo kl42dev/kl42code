@@ -16,6 +16,9 @@ import { isPiDurableRuntimeUnavailable } from "../../packages/provider-pi-durabl
 export const PI_DURABLE_RUNTIME_DIR_ENV = "T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR";
 export const PI_DURABLE_RUNTIME_TARGET_ENV = "T3CODE_BUILD_PI_DURABLE_TARGET";
 export const PI_DURABLE_MANIFEST_DIGEST_ENV = "T3CODE_BUILD_PI_DURABLE_MANIFEST_SHA256";
+export const requirePiDurableRuntime = Config.Boolean("T3CODE_BUILD_REQUIRE_PI_DURABLE").pipe(
+  Config.withDefault(false),
+);
 
 class PiDurableBuildInputError extends Schema.TaggedError<
   PiDurableBuildInputError,
@@ -48,13 +51,12 @@ export const checkPiDurableBuildResource = Effect.fn("piDurableBuild.checkResour
 
 export const readPiDurableBuildInput = Effect.fn("piDurableBuild.readInput")(function* (
   target: Target | undefined,
-  required = false,
 ) {
   if (target === undefined) return undefined;
   const configured = yield* Config.String(PI_DURABLE_RUNTIME_DIR_ENV).pipe(Config.option);
   const directory = Option.getOrUndefined(configured)?.trim();
   if (!directory) {
-    if (!required) return undefined;
+    if (!(yield* requirePiDurableRuntime)) return undefined;
     return yield* new PiDurableBuildInputError({
       detail: `Set ${PI_DURABLE_RUNTIME_DIR_ENV} to the prepared ${target} runtime.`,
     });

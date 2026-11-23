@@ -56,9 +56,12 @@ Signing and Apple notarization are separate checks; a valid signature does not e
 
 ### Pi Durable host runtime
 
-WS CLI and Desktop builds for macOS arm64 and Linux x64 need the matching
-companion in `T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR`. Prepare it from the same
-frozen checkout using
+Pi Durable is omitted by default. When D3 enables the provider, set
+`T3CODE_BUILD_REQUIRE_PI_DURABLE=1` in the WS build environment.
+
+To include the companion in a macOS arm64 or Linux x64 build, point
+`T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR` at the matching runtime. Prepare it from
+the same frozen checkout using
 [`scripts/build-pi-durable-runtime.ts`](../../scripts/build-pi-durable-runtime.ts).
 Use the regular Node binary and license from the Node release named in
 [`runtime/pin.json`](../../packages/provider-pi-durable/runtime/pin.json).
@@ -83,7 +86,7 @@ It takes precedence over `T3CODE_BUILD_PI_DURABLE_TARGET`, which falls back to
 the build host if unset. Use the matching prepared companion in each recipe.
 Set `APP_VERSION="$version"` in the build environment for the CLI executable.
 
-On macOS arm64, build and package the native CLI and Desktop on the Mac:
+Use these commands for the native CLI and Desktop on macOS arm64.
 
 ```sh
 export T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR="$build_dir/inputs/pi-durable-darwin-arm64"
@@ -95,7 +98,7 @@ node scripts/build-desktop-artifact.ts --platform mac --arch arm64 --target dir 
   --build-version "$version" --output-dir "$build_dir/desktop"
 ```
 
-On Linux x64, build and package the native CLI and Desktop on Linux:
+Use these commands for the native CLI and Desktop on Linux x64.
 
 ```sh
 export T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR="$build_dir/inputs/pi-durable-linux-x64"
@@ -107,8 +110,8 @@ node scripts/build-desktop-artifact.ts --platform linux --arch x64 --target AppI
   --build-version "$version" --output-dir "$build_dir/desktop"
 ```
 
-On a Mac packaging the Linux x64 CLI, use the companion and libatomic inputs
-prepared for Linux and the Linux x64 resource monitor:
+To package the Linux x64 CLI on a Mac, use the companion, libatomic bundle,
+and resource monitor prepared for Linux x64.
 
 ```sh
 export T3CODE_BUILD_PI_DURABLE_RUNTIME_DIR="$build_dir/inputs/pi-durable-linux-x64"

@@ -11,11 +11,14 @@ import type * as PlatformError from "effect/PlatformError";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { FetchHttpClient } from "effect/http";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NetService from "@t3tools/shared/Net";
 
 import {
   awaitCliNotarization,
+  buildCliArchive,
   cliArchiveTarArgs,
   dereferenceHardLinks,
   LINUX_LIBATOMIC_DIR_ENV,
@@ -24,6 +27,9 @@ import {
   signMacArchiveContents,
   stagePreparedLinuxLibatomic,
 } from "./build-cli-archive.ts";
+import { smokeCliArchive } from "./smoke-cli-archive.ts";
+
+const wsVersion = "0.1.12-nightly.20261121.ws-900011.1";
 
 const signedEnv = {
   T3CODE_CLI_MAC_SIGN_IDENTITY: "Developer ID Application: Test (TEAM)",
@@ -85,6 +91,82 @@ const makeContent = Effect.fn("test.makeContent")(function* () {
 
 const notarySubcommands = (calls: ReadonlyArray<ReadonlyArray<string>>) =>
   calls.filter((argv) => argv[1] === "notarytool").map((argv) => argv.slice(2));
+
+it.layer(Layer.merge(NodeServices.layer, Digest.layerWebCrypto))(
+  "CLI archive without a Pi Durable companion",
+  (it) => {
+    it.effect.each([{}, { T3CODE_BUILD_REQUIRE_PI_DURABLE: "1" }])(
+      "uses the opt-in switch for archive inputs (%j)",
+      (env) =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-inputs-" });
+          const build = buildCliArchive({
+            platform: "mac",
+            arch: "arm64",
+            version: wsVersion,
+            outputDir: root,
+            resourceMonitorDir: Option.none(),
+            notarySubmissionFile: Option.none(),
+          }).pipe(
+            Effect.provideService(Path.Path, { ...path, fromFileUrl: () => Effect.succeed(root) }),
+            Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env }))),
+          );
+          assert.propertyVal(
+            yield* Effect.flip(build),
+            "_tag",
+            env.T3CODE_BUILD_REQUIRE_PI_DURABLE
+              ? "PiDurableBuildInputError"
+              : "CliArchiveInputMissingError",
+          );
+        }),
+    );
+
+    it.effect.each([{}, { T3CODE_BUILD_REQUIRE_PI_DURABLE: "1" }])(
+      "uses the opt-in switch for native smoke (%j)",
+      (env) =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-cli-layout-" });
+          yield* fs.makeDirectory(path.join(root, "extracted"));
+          const smoke = smokeCliArchive({
+            archive: "fixture",
+            expectVersion: wsVersion,
+            piDurableSha256: Option.none(),
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              makeTempDirectory: () => Effect.succeed(root),
+            }),
+            Effect.provideService(HostProcess.Platform, "darwin"),
+            Effect.provideService(HostProcess.Architecture, "arm64"),
+            Effect.provide([NetService.layer, FetchHttpClient.layer]),
+          );
+          const error = yield* Effect.flip(
+            withStubs(
+              smoke,
+              stubSpawner(() => ({ exitCode: 1 })),
+              env,
+            ),
+          );
+          assert.propertyVal(
+            error,
+            "step",
+            env.T3CODE_BUILD_REQUIRE_PI_DURABLE
+              ? "checking the Pi Durable companion"
+              : "checking the archive layout",
+          );
+          assert.propertyVal(
+            error,
+            "detail",
+            env.T3CODE_BUILD_REQUIRE_PI_DURABLE ? "missing pi-durable" : "missing t3",
+          );
+        }),
+    );
+  },
+);
 
 it.layer(NodeServices.layer)("build-cli-archive notarization", (it) => {
   it.effect("records a deferred submission without waiting, then gates on Accepted", () =>
