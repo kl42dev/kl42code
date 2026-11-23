@@ -9290,32 +9290,40 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               useProviderThreadIdentity(turnInput.providerThread);
               latestRuntimePolicy = turnInput.runtimePolicy;
             };
-            if (!hasImages) applyTurnPolicy();
-            const requestedSessionId = yield* nativeThreadId(driver, turnInput.providerThread);
-            const restartAfterInterrupt = yield* restartRuntimeAfterTeardownIfRequired(
-              turnInput.threadId,
-            );
-            const needsSessionActivation =
-              (yield* Ref.get(activeSessionId)) !== requestedSessionId || restartAfterInterrupt;
-            let activated: AcpSessionRuntime.AcpSessionRuntimeStartResult | undefined;
-            if (needsSessionActivation) {
-              const previousPolicy = latestRuntimePolicy;
-              const previousIdentityVersion = itemIdentityVersion;
+            const previousPolicy = latestRuntimePolicy;
+            const previousIdentityVersion = itemIdentityVersion;
+            const { requestedSessionId, activated } = yield* Effect.gen(function* () {
+              if (!hasImages) applyTurnPolicy();
+              const requestedSessionId = yield* nativeThreadId(driver, turnInput.providerThread);
+              const restartAfterInterrupt = yield* restartRuntimeAfterTeardownIfRequired(
+                turnInput.threadId,
+              );
+              if (
+                (yield* Ref.get(activeSessionId)) === requestedSessionId &&
+                !restartAfterInterrupt
+              )
+                return { requestedSessionId, activated: undefined };
               // Load/resume can invoke client methods under the incoming policy.
-              activated = yield* Effect.sync(applyTurnPolicy).pipe(
-                Effect.andThen(activateSession(requestedSessionId, turnInput.threadId)),
-                Effect.ensuring(
-                  Effect.sync(() => {
+              if (hasImages) applyTurnPolicy();
+              const activated = yield* activateSession(requestedSessionId, turnInput.threadId);
+              return { requestedSessionId, activated };
+            }).pipe(
+              Effect.onExit((exit) =>
+                Effect.gen(function* () {
+                  // An image turn can still be refused after activation.
+                  if (hasImages || Exit.isFailure(exit)) {
                     latestRuntimePolicy = previousPolicy;
                     itemIdentityVersion = previousIdentityVersion;
-                  }),
-                ),
-              );
-              yield* Ref.set(activeSessionId, activated.sessionId);
-              yield* Ref.set(loadingSessionId, null);
-              yield* setActiveSessionSetup(activated, hasImages);
-              if (hasImages) yield* Ref.set(activeSelection, null);
-            }
+                  }
+                  const activated = Exit.isSuccess(exit) ? exit.value.activated : undefined;
+                  if (activated === undefined) return;
+                  yield* Ref.set(activeSessionId, activated.sessionId);
+                  yield* Ref.set(loadingSessionId, null);
+                  yield* setActiveSessionSetup(activated, hasImages);
+                  if (hasImages) yield* Ref.set(activeSelection, null);
+                }),
+              ),
+            );
             // Continuations consume existing wake traffic without re-prompting ACP.
             const isContinuationTurn =
               (postSettleContinuationEnabled || followsAgentWorkState) &&
