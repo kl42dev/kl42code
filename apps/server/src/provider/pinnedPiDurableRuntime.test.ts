@@ -11,6 +11,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { stagePiDurableRuntime, verifyRetainedPiDurableRuntime } from "./pinnedPiDurableRuntime.ts";
 
 const target = "darwin-arm64";
+const alteredHostEntry = "export { };";
 
 const digest = (contents: string | Buffer) =>
   NodeCrypto.createHash("sha256").update(contents).digest("hex");
@@ -133,7 +134,7 @@ it.each([
       candidate = await fixture.publish();
       break;
     case "payload-digest":
-      await NodeFSP.writeFile(payload, "wrong");
+      await NodeFSP.writeFile(payload, alteredHostEntry);
       break;
     case "payload-missing":
       await NodeFSP.unlink(payload);
@@ -217,14 +218,14 @@ it("refuses a corrupt installed pin without overwriting it", async () => {
   const input = await resource(base.dir);
   const staged = await stagePiDurableRuntime(base.dir, input, target);
   await NodeFSP.chmod(staged.entry, 0o600);
-  await NodeFSP.writeFile(staged.entry, "changed");
+  await NodeFSP.writeFile(staged.entry, alteredHostEntry);
   await expect(stagePiDurableRuntime(base.dir, input, target)).rejects.toMatchObject({
     reason: "corrupt-stage",
   });
   await expect(
     verifyRetainedPiDurableRuntime(base.dir, staged.runtime, target),
   ).rejects.toMatchObject({ reason: "corrupt-stage" });
-  expect(await NodeFSP.readFile(staged.entry, "utf8")).toBe("changed");
+  expect(await NodeFSP.readFile(staged.entry, "utf8")).toBe(alteredHostEntry);
 });
 
 it("rejects a linked stage parent before copying payloads", async () => {
