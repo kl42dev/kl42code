@@ -87,3 +87,51 @@ it("protects the last enabled team administrator and leaves disabled administrat
     await expect.element(paused.getByRole("button", { name })).toBeEnabled();
   }
 });
+
+it.each([
+  { action: "Load roster", route: "members", code: "team_admin_required", status: 403 },
+  { action: "Show action record", route: "audit", code: "team_not_found", status: 404 },
+])("withdraws team controls and refreshes roles once after $action is refused", async (refusal) => {
+  const requests: string[] = [];
+  const otherTeam = { ...team, id: "501b2509-bfdf-4a10-9634-3e897bc324f2", name: "Support" };
+  const settings = await fixture(({ pathname }) => {
+    requests.push(pathname);
+    if (pathname === teamsPath) {
+      return Response.json({
+        teams: [
+          { ...team, role: requests.length === 1 ? "admin" : "member" },
+          { ...otherTeam, role: "member" },
+        ],
+      });
+    }
+    if (pathname === `${teamsPath}/${team.id}/${refusal.route}`) {
+      return Response.json({ code: refusal.code }, { status: refusal.status });
+    }
+    return new Response(null, { status: 404 });
+  });
+  // The teams panel does not use route data.
+  await using screen = await render(
+    <WsConnectTeams
+      settings={settings}
+      userId={account.userId}
+      installationAdmin={false}
+      auditAvailable
+    />,
+    { router: false },
+  );
+  await screen.getByRole("button", { name: "Manage roster" }).click();
+  await screen.getByRole("button", { name: refusal.action }).click();
+
+  await expect.element(screen.getByRole("status")).toHaveTextContent("Your access changed.");
+  await expect.element(screen.getByText("Research", { exact: true })).toBeVisible();
+  for (const name of [
+    "Hide roster",
+    "Manage roster",
+    "Rename",
+    "Load roster",
+    "Show action record",
+  ]) {
+    expect(screen.getByRole("button", { name }).query()).toBeNull();
+  }
+  expect(requests).toEqual([teamsPath, `${teamsPath}/${team.id}/${refusal.route}`, teamsPath]);
+});

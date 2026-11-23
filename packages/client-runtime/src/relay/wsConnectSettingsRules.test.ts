@@ -4,6 +4,7 @@ import {
   isWsConnectAdminPromotionBlocked,
   isWsConnectEligibleAdmin,
   isWsConnectLastEligibleAdmin,
+  isWsConnectTeamAccessLost,
 } from "./wsConnectSettingsRules.ts";
 
 const enabledAdmin = { role: "admin", enabled: true } as const;
@@ -20,4 +21,14 @@ it("protects the only enabled administrator, even with disabled administrators p
   ]);
   expect(isWsConnectLastEligibleAdmin(enabledAdmin, count + 1)).toBe(false);
   expect(people.map(isWsConnectAdminPromotionBlocked)).toEqual([false, false, true]);
+});
+
+it.each([
+  ["teamUnavailable", true],
+  ["teamAdminRequired", true],
+  ["accessDenied", false],
+  ["sessionExpired", false],
+  ["unavailable", false],
+] as const)("decides whether %s calls for a team-role refresh", (code, lost) => {
+  expect(isWsConnectTeamAccessLost({ status: "error", issue: { code } })).toBe(lost);
 });

@@ -2,8 +2,8 @@ import {
   isWsConnectAdminPromotionBlocked,
   isWsConnectEligibleAdmin,
   isWsConnectLastEligibleAdmin,
+  isWsConnectTeamAccessLost,
   wsConnectIssueText,
-  type WsConnectSettingsIssue,
   type WsConnectSettingsResult,
   type WsConnectSettingsSession,
 } from "@t3tools/client-runtime/relay";
@@ -13,7 +13,9 @@ import type {
   WsConnectTeamMember,
 } from "@t3tools/contracts/wsConnectAuth";
 import { useGT, useMessages } from "gt-react";
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+
+import { useStableCallback } from "~/hooks/useStableCallback";
 
 import { Button } from "../ui/button";
 import { WsConnectAudit } from "./WsConnectAudit";
@@ -24,10 +26,6 @@ import {
   WsConnectPagedList,
   WsConnectTextAction,
 } from "./WsConnectSettingsParts";
-
-const isTeamAccessLost = (result: WsConnectSettingsResult<unknown>) =>
-  result.status === "error" &&
-  (result.issue.code === "teamUnavailable" || result.issue.code === "teamAdminRequired");
 
 export function WsConnectTeams({
   settings,
@@ -46,18 +44,25 @@ export function WsConnectTeams({
   );
   const [all, setAll] = useState<readonly WsConnectTeam[] | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [accessChanged, setAccessChanged] = useState(false);
+  const myTeamsRequest = useRef(0);
   const { busy, issue, run } = useWsConnectRequest();
+
+  const loadMyTeams = useStableCallback(async (session: WsConnectSettingsSession) => {
+    const started = ++myTeamsRequest.current;
+    const result = await session.listMyTeams();
+    if (started !== myTeamsRequest.current) return { status: "stale" } as const;
+    setMine(result);
+    return result;
+  });
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Load team roles when WS Connect settings opens.
   useEffect(() => {
-    let mounted = true;
-    void settings.listMyTeams().then((result) => {
-      if (mounted) setMine(result);
-    });
+    void loadMyTeams(settings);
     return () => {
-      mounted = false;
+      myTeamsRequest.current += 1;
     };
-  }, [settings]);
+  }, [loadMyTeams, settings]);
 
   const myTeams = mine?.status === "ok" ? mine.value.teams : [];
   const visibleTeams = installationAdmin && all ? all : myTeams;
@@ -68,8 +73,7 @@ export function WsConnectTeams({
   async function refresh(loadAll?: boolean) {
     const includeInstallation = loadAll ?? all !== null;
     await run<unknown>(async () => {
-      const result = await settings.listMyTeams();
-      setMine(result);
+      const result = await loadMyTeams(settings);
       if (result.status !== "ok" || !installationAdmin || !includeInstallation) return result;
       const installation = await settings.listAdminTeams();
       if (installation.status === "ok") setAll(installation.value.teams);
@@ -79,7 +83,23 @@ export function WsConnectTeams({
     });
   }
 
-  if (!showSection && mine?.status !== "error") return null;
+  function handleAccessLost(teamId: string) {
+    setAccessChanged(true);
+    setSelectedId((current) => (current === teamId ? null : current));
+    setMine((current) =>
+      current?.status === "ok"
+        ? { status: "ok", value: { teams: current.value.teams.filter(({ id }) => id !== teamId) } }
+        : current,
+    );
+    void loadMyTeams(settings);
+  }
+
+  const accessNotice = accessChanged ? (
+    <p role="status" className="text-sm text-muted-foreground">
+      {gt("Your access changed.")}
+    </p>
+  ) : null;
+  if (!showSection && mine?.status !== "error") return accessNotice;
 
   return (
     <section className="space-y-3 border-t border-border pt-4">
@@ -112,6 +132,7 @@ export function WsConnectTeams({
           ) : null}
         </div>
       </div>
+      {accessNotice}
       <WsConnectIssueMessage issue={issue ?? (mine?.status === "error" ? mine.issue : null)} />
       {visibleTeams.length > 0 ? (
         <WsConnectPagedList
@@ -125,6 +146,7 @@ export function WsConnectTeams({
               installationAdmin={installationAdmin}
               busy={busy}
               onChanged={() => void refresh()}
+              onAccessLost={() => handleAccessLost(team.id)}
               selected={selected?.id === team.id}
               onSelect={() => setSelectedId(selected?.id === team.id ? null : team.id)}
             />
@@ -137,12 +159,19 @@ export function WsConnectTeams({
             team={selected}
             settings={settings}
             userId={userId}
+            onAccessLost={() => handleAccessLost(selected.id)}
             onSelfMembershipChanged={() => {
               setSelectedId(null);
               void refresh();
             }}
           />
-          {auditAvailable ? <WsConnectAudit settings={settings} team={selected} /> : null}
+          {auditAvailable ? (
+            <WsConnectAudit
+              settings={settings}
+              team={selected}
+              onAccessLost={() => handleAccessLost(selected.id)}
+            />
+          ) : null}
         </div>
       ) : null}
     </section>
@@ -158,6 +187,7 @@ function TeamRow({
   selected,
   onSelect,
   onChanged,
+  onAccessLost,
 }: {
   readonly team: WsConnectTeam;
   readonly settings: WsConnectSettingsSession;
@@ -167,6 +197,7 @@ function TeamRow({
   readonly selected: boolean;
   readonly onSelect: () => void;
   readonly onChanged: () => void;
+  readonly onAccessLost: () => void;
 }) {
   const gt = useGT();
   const archived = team.archivedAt !== null;
@@ -202,7 +233,8 @@ function TeamRow({
               disabled={disabled}
               onSubmit={async (name) => {
                 const result = await settings.renameTeam(team.id, name);
-                if (result.status === "ok" || isTeamAccessLost(result)) onChanged();
+                if (result.status === "ok") onChanged();
+                if (isWsConnectTeamAccessLost(result)) onAccessLost();
                 return result;
               }}
             />
@@ -266,25 +298,25 @@ function TeamRoster({
   settings,
   userId,
   onSelfMembershipChanged,
+  onAccessLost,
 }: {
   readonly team: WsConnectTeam;
   readonly settings: WsConnectSettingsSession;
   readonly userId: string;
   readonly onSelfMembershipChanged: () => void;
+  readonly onAccessLost: () => void;
 }) {
   const gt = useGT();
   const m = useMessages();
   const reasonPrefix = useId();
-  const [accessIssue, setAccessIssue] = useState<WsConnectSettingsIssue | null>(null);
   const [members, setMembers] = useState<readonly WsConnectTeamMember[] | null>(null);
   const { busy, issue, run } = useWsConnectRequest();
   const adminCount = members?.filter(isWsConnectEligibleAdmin).length ?? 0;
 
   async function load() {
-    setAccessIssue(null);
     const result = await run(() => settings.listTeamMembers(team.id));
     if (result.status === "ok") setMembers(result.value.members);
-    if (isTeamAccessLost(result)) setMembers(null);
+    if (isWsConnectTeamAccessLost(result)) onAccessLost();
   }
 
   async function add(id: string) {
@@ -295,10 +327,7 @@ function TeamRoster({
     if (result.status === "ok") {
       setMembers((old) => [...(old ?? []), result.value.member]);
     }
-    if (result.status === "error" && isTeamAccessLost(result)) {
-      setMembers(null);
-      setAccessIssue(result.issue);
-    }
+    if (isWsConnectTeamAccessLost(result)) onAccessLost();
     return result;
   }
 
@@ -317,7 +346,7 @@ function TeamRoster({
       }
       return result;
     });
-    if (isTeamAccessLost(result)) setMembers(null);
+    if (isWsConnectTeamAccessLost(result)) onAccessLost();
     if (result.status !== "ok") return;
     if (member.userId === userId && member.role === "admin") {
       onSelfMembershipChanged();
@@ -351,7 +380,7 @@ function TeamRoster({
           ) : null}
         </div>
       </div>
-      <WsConnectIssueMessage issue={issue ?? accessIssue} />
+      <WsConnectIssueMessage issue={issue} />
       {members ? (
         <WsConnectPagedList
           items={members}

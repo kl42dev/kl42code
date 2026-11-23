@@ -790,6 +790,51 @@ describe("WS Connect upgraded settings", () => {
     },
   );
 
+  it("refreshes the account once when installation administration is refused", async () => {
+    const { controller, fetch, registry, state, relaySession } = fixture();
+    const demoted = { ...admin, role: "member" } as const;
+    fetch
+      .mockResolvedValueOnce(capabilities())
+      .mockResolvedValueOnce(auth(admin, firstToken))
+      .mockResolvedValueOnce(Response.json({ code: "admin_required" }, { status: 403 }))
+      .mockResolvedValueOnce(Response.json({ account: demoted, expiresAt }));
+    await controller.discoverSettings();
+    await controller.signIn(credentials);
+
+    const oldSettings = registry.get(wsConnectSettingsSessionAtom)!;
+    expect(await oldSettings.listUsers()).toEqual({
+      status: "error",
+      issue: { code: "accessDenied" },
+    });
+    expect(state()).toMatchObject({ account: demoted, notice: "accessChanged" });
+    expect(relaySession()).toMatchObject({ registryRole: "member" });
+    expect(registry.get(wsConnectSettingsSessionAtom)?.key).not.toBe(oldSettings.key);
+    expect(await oldSettings.listInvitations()).toEqual({ status: "stale" });
+    expect(fetch.mock.calls.slice(2).map(([url]) => new URL(String(url)).pathname)).toEqual([
+      "/v1/ws-connect/admin/users",
+      "/v1/ws-connect/auth/session",
+    ]);
+  });
+
+  it("does not retry a rejected access refresh or end the session on a 403", async () => {
+    const { controller, fetch, registry, state } = fixture();
+    fetch
+      .mockResolvedValueOnce(capabilities())
+      .mockResolvedValueOnce(auth(admin, firstToken))
+      .mockResolvedValueOnce(Response.json({ code: "admin_required" }, { status: 403 }))
+      .mockResolvedValueOnce(Response.json({ code: "admin_required" }, { status: 403 }));
+    await controller.discoverSettings();
+    await controller.signIn(credentials);
+
+    const settings = registry.get(wsConnectSettingsSessionAtom)!;
+    await settings.listUsers();
+    expect(state()).toMatchObject({ account: admin, notice: "accessChanged" });
+    expect(fetch.mock.calls.slice(2).map(([url]) => new URL(String(url)).pathname)).toEqual([
+      "/v1/ws-connect/admin/users",
+      "/v1/ws-connect/auth/session",
+    ]);
+  });
+
   it("refreshes a stale Library transfer preview without replaying the write", async () => {
     const { controller, fetch, registry } = fixture();
     const confirmation = "P".repeat(43);

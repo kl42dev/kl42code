@@ -511,6 +511,7 @@ function AccountStatus({
     logoutFailed: gt("Signed out on this device. The server could not revoke this session."),
   };
   const notices = {
+    accessChanged: gt("Your access changed."),
     passwordChanged: gt("Password changed."),
     userCreated: gt("User created."),
     userStatusChanged: gt("User status updated."),

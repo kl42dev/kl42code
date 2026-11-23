@@ -61,6 +61,7 @@ export interface WsConnectAccountState {
   readonly pending: PendingAction | null;
   readonly error: AccountError | null;
   readonly notice:
+    | "accessChanged"
     | "passwordChanged"
     | "userCreated"
     | "userStatusChanged"
@@ -119,6 +120,10 @@ export type WsConnectSessionController = ReturnType<typeof createWsConnectSessio
 
 function requestStatus(error: unknown) {
   return isWsConnectRequestError(error) ? error.status : "unavailable";
+}
+
+function isInstallationAdminRefusal(error: unknown) {
+  return isWsConnectRequestError(error) && error.status === 403 && error.code === "admin_required";
 }
 
 function describeError(
@@ -406,6 +411,8 @@ export function createWsConnectSessionController({
         update({ error: "currentPasswordIncorrect" });
       } else if (status === 401 && action !== "signIn") {
         await expire();
+      } else if (isInstallationAdminRefusal(error) && action !== "signIn") {
+        await refreshAfterAccessChange();
       } else if (isWsConnectRequestError(error) && error.code === "invitation_required") {
         registry.set(wsConnectSettingsCapabilitiesAtom, {
           ...capabilities(),
@@ -461,7 +468,11 @@ export function createWsConnectSessionController({
         } catch (error) {
           if (!current()) return wsConnectSettingsStale;
           const issue = wsConnectSettingsIssue(error);
-          if (issue.code === "sessionExpired") await rejectSession();
+          if (requestStatus(error) === 401 || issue.code === "sessionExpired") {
+            await rejectSession();
+          } else if (isInstallationAdminRefusal(error)) {
+            await refreshAfterAccessChange();
+          }
           return { status: "error", issue };
         }
       },
@@ -564,6 +575,29 @@ export function createWsConnectSessionController({
     }
   }
 
+  function refreshSession() {
+    if (!binding) return Promise.resolve();
+    const token = active?.token;
+    if (token === undefined && (!canRestore || state().pending !== null)) {
+      return Promise.resolve();
+    }
+    const started = revision;
+    if (refreshing?.revision === started && refreshing.token === token) return refreshing.request;
+    const current = () => started === revision && active?.token === token;
+    const request = verifySession(binding, token, started, current).finally(() => {
+      if (refreshing?.revision === started && refreshing.token === token) {
+        refreshing = undefined;
+      }
+    });
+    refreshing = { revision: started, token, request };
+    return request;
+  }
+
+  function refreshAfterAccessChange() {
+    update({ notice: "accessChanged", users: null });
+    return refreshSession();
+  }
+
   return {
     setOrigin,
     discoverSettings: () => {
@@ -615,23 +649,7 @@ export function createWsConnectSessionController({
         if (started === revision) update({ pending: null });
       }
     },
-    refreshSession: () => {
-      if (!binding) return Promise.resolve();
-      const token = active?.token;
-      if (token === undefined && (!canRestore || state().pending !== null)) {
-        return Promise.resolve();
-      }
-      const started = revision;
-      if (refreshing?.revision === started && refreshing.token === token) return refreshing.request;
-      const current = () => started === revision && active?.token === token;
-      const request = verifySession(binding, token, started, current).finally(() => {
-        if (refreshing?.revision === started && refreshing.token === token) {
-          refreshing = undefined;
-        }
-      });
-      refreshing = { revision: started, token, request };
-      return request;
-    },
+    refreshSession,
     signIn: (input: WsConnectLoginRequest) => {
       if (!binding || active || state().pending) return Promise.resolve();
       const { client, origin } = binding;

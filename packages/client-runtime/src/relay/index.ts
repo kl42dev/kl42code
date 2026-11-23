@@ -23,4 +23,5 @@ export {
   isWsConnectAdminPromotionBlocked,
   isWsConnectEligibleAdmin,
   isWsConnectLastEligibleAdmin,
+  isWsConnectTeamAccessLost,
 } from "./wsConnectSettingsRules.ts";

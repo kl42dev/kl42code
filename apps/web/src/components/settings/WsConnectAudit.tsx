@@ -1,4 +1,5 @@
 import {
+  isWsConnectTeamAccessLost,
   wsConnectAuditActionText,
   wsConnectAuditFilters,
   wsConnectAuditTargetName,
@@ -26,9 +27,11 @@ import {
 export function WsConnectAudit({
   settings,
   team,
+  onAccessLost,
 }: {
   readonly settings: WsConnectSettingsSession;
   readonly team?: { readonly id: string; readonly name: string };
+  readonly onAccessLost?: () => void;
 }) {
   const gt = useGT();
   const [open, setOpen] = useState(false);
@@ -38,7 +41,14 @@ export function WsConnectAudit({
 
   function load(query: WsConnectAuditAdminQuery, more: boolean) {
     return list.load(
-      (cursor) => settings.listAudit(team?.id ?? null, { ...query, ...(cursor && { cursor }) }),
+      async (cursor) => {
+        const result = await settings.listAudit(team?.id ?? null, {
+          ...query,
+          ...(cursor && { cursor }),
+        });
+        if (team && isWsConnectTeamAccessLost(result)) onAccessLost?.();
+        return result;
+      },
       (page) => page.events,
       more,
     );
