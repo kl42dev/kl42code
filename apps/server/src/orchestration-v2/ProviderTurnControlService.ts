@@ -53,6 +53,24 @@ export class ProviderTurnControlError extends Schema.TaggedError<ProviderTurnCon
 
 const isProviderTurnControlError = Schema.is(ProviderTurnControlError);
 const isProviderAdapterProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
+const isProviderAdapterSteerRunError = Schema.is(ProviderAdapter.ProviderAdapterSteerRunError);
+
+function imageSteerRefusalReason(cause: unknown) {
+  const refusal = isProviderAdapterSteerRunError(cause) ? cause.cause : cause;
+  return isProviderAdapterProtocolError(refusal) &&
+    ProviderAdapter.isImageAttachmentFailureReason(refusal.reason)
+    ? refusal.reason
+    : undefined;
+}
+
+export function isPermanentImageSteerRefusal(error: ProviderTurnControlError): boolean {
+  const reason = imageSteerRefusalReason(error.cause);
+  return (
+    reason === "image_attachment_unsupported_format" ||
+    reason === "image_attachment_unsupported_mode" ||
+    reason === "image_attachment_external_server"
+  );
+}
 
 export interface ProviderTurnControlServiceV2Shape {
   readonly interrupt: (input: {
@@ -488,13 +506,8 @@ export const layer: Layer.Layer<
             .pipe(
               Effect.tapError((cause) =>
                 Effect.gen(function* () {
-                  const refusal =
-                    cause._tag === "ProviderAdapterSteerRunError" ? cause.cause : cause;
-                  if (
-                    !isProviderAdapterProtocolError(refusal) ||
-                    !ProviderAdapter.isImageAttachmentFailureReason(refusal.reason)
-                  )
-                    return;
+                  const reason = imageSteerRefusalReason(cause);
+                  if (reason === undefined) return;
                   const id = IdAllocator.derive.runSignalTurnItem({
                     runId: run.id,
                     signal: `image-steer-refused:${message.id}`,
@@ -529,7 +542,7 @@ export const layer: Layer.Layer<
                           status: "completed",
                           level: "warning",
                           title: "Steer could not be sent",
-                          message: ProviderAdapter.imageAttachmentFailureMessage(refusal.reason),
+                          message: ProviderAdapter.imageAttachmentFailureMessage(reason),
                           startedAt: now,
                           completedAt: now,
                           updatedAt: now,

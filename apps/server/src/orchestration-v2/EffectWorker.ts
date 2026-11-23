@@ -396,8 +396,9 @@ export const layerExecutor: Layer.Layer<
                 ),
                 Effect.catch((error) =>
                   Effect.gen(function* () {
+                    if (!isProviderTurnControlError(error)) return yield* error;
+                    if (ProviderTurnControlService.isPermanentImageSteerRefusal(error)) return;
                     if (
-                      !isProviderTurnControlError(error) ||
                       (!error.turnCompleted && !error.steerDeclined) ||
                       effect.request.type !== "provider-turn.steer"
                     ) {
