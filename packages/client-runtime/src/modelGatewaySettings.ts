@@ -36,6 +36,7 @@ export const gatewayHarnessNames: Record<GatewayHarness, string> = {
 export const gatewayVendorNames: Record<GatewayPreset, string> = { kimi: "Kimi", glm: "GLM" };
 
 export const gatewayPresetsTitle = msg("Gateway presets");
+export const gatewayPresetRemovedMessage = msg("This preset no longer exists on the environment.");
 export const addGatewayPresetLabel = msg("Add gateway preset");
 export const gatewayUnsupportedMessage = msg(
   "This environment's version of T3 does not support gateway presets.",
@@ -236,7 +237,7 @@ const gatewayMutationMessages = {
   "key-already-configured": msg(
     "This environment already has a key for this vendor. Use the existing key or explicitly replace it.",
   ),
-  "preset-not-found": msg("This preset no longer exists on the environment."),
+  "preset-not-found": gatewayPresetRemovedMessage,
   "preset-policy-blocked": msg("This environment's policy blocks this preset."),
   "insecure-transport": msg(
     "Connect over HTTPS, through a secure tunnel, or from the environment itself to save a key.",

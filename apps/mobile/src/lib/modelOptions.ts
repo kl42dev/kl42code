@@ -6,6 +6,7 @@ import {
 import { msg } from "gt-react-native";
 import {
   gatewayImagesUnavailableMessage,
+  gatewayPresetRemovedMessage,
   gatewayUnavailableMessage,
   isGatewayProvider,
 } from "@t3tools/client-runtime/model-gateway-settings";
@@ -237,7 +238,19 @@ export function describeUnavailableModelSelection(
     (candidate) => candidate.instanceId === selection.instanceId,
   );
   const driver = selectionDriver(config, selection.instanceId);
-  if (isDriverDisallowed(config, driver)) {
+  const gateway =
+    isModelGatewayInstanceId(selection.instanceId) || provider?.gatewayStatus !== undefined;
+  const disallowed = isDriverDisallowed(config, driver);
+  if (
+    (gateway || !disallowed) &&
+    isDisabledForProject(config, provider, selection.instanceId, projectId)
+  ) {
+    return {
+      title: m(msg("Model turned off for this project")),
+      detail: m(msg("Turn it back on from web or desktop, or choose another model.")),
+    };
+  }
+  if (disallowed) {
     const label = providerDisplayLabel({
       driver: driver ?? selection.instanceId,
       displayName:
@@ -254,29 +267,30 @@ export function describeUnavailableModelSelection(
       ),
     };
   }
-  if (isModelGatewayInstanceId(selection.instanceId) || provider?.gatewayStatus !== undefined) {
+  if (gateway) {
+    const removed =
+      !provider &&
+      config?.settings !== undefined &&
+      !Object.hasOwn(config.settings.providerInstances, selection.instanceId);
     return {
       title: m(msg("Gateway preset unavailable")),
       detail: m(
-        provider?.gatewayStatus?.readiness === "ready"
-          ? msg("Choose a model that is available on this preset.")
-          : gatewayUnavailableMessage(provider?.gatewayStatus),
+        removed
+          ? gatewayPresetRemovedMessage
+          : provider?.gatewayStatus?.readiness === "ready"
+            ? msg("Choose a model that is available on this preset.")
+            : gatewayUnavailableMessage(provider?.gatewayStatus),
       ),
     };
   }
-  return isDisabledForProject(config, provider, selection.instanceId, projectId)
-    ? {
-        title: m(msg("Model turned off for this project")),
-        detail: m(msg("Turn it back on from web or desktop, or choose another model.")),
-      }
-    : {
-        title: m(msg("{provider} model unavailable", { provider: "Antigravity" })),
-        detail: m(
-          msg("Set up {provider} on web or desktop, or choose another model.", {
-            provider: "Antigravity",
-          }),
-        ),
-      };
+  return {
+    title: m(msg("{provider} model unavailable", { provider: "Antigravity" })),
+    detail: m(
+      msg("Set up {provider} on web or desktop, or choose another model.", {
+        provider: "Antigravity",
+      }),
+    ),
+  };
 }
 
 export function resolveSelectableModelSelection(
