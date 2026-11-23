@@ -131,6 +131,8 @@ const browserTestProject = {
       "fast-xml-parser",
       "entities",
       "dompurify",
+      "effect/http/HttpClientRequest",
+      "effect/http/HttpClientResponse",
       "effect/reactivity/Atom",
       "heic-to/csp",
       "jszip",
