@@ -6,6 +6,7 @@ import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderL
 import { assert, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
+  activePromptCopyListing,
   type ActivePromptListSkillsResult,
   type OrchestrationV2AppThread,
   ProjectId,
@@ -1777,6 +1778,7 @@ const layerFixture = <E = never>(
         ServerSettings.layerTest({ activePromptsEnabled: true }),
         Layer.mock(ProviderRegistry)({
           getProviders: Effect.sync(() => fixture.providers),
+          refreshInstance: () => Effect.sync(() => fixture.providers),
           refreshMachineSkills: (id, refresh) =>
             Effect.sync(() => {
               if (refresh) fixture.machineRefreshes.push(id);
@@ -1793,6 +1795,8 @@ const layerFixture = <E = never>(
             }),
           workspaceSkillInventory: ({ instanceId: id, cwd }) =>
             Effect.sync(() => heldInventory(fixture, id, cwd)),
+          invalidateWorkspaceCatalogs: () => Effect.void,
+          personalSkillReaders: () => Effect.succeed(new Set()),
         }),
         Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
           listInstances: Effect.sync(() => {
@@ -2409,6 +2413,98 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
             },
           );
         }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect.each(["file", "link"] as const)(
+    "keeps a Grok bundled skill listed by its $0 read-only through Cursor",
+    (locator) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "t3-bundled-skill-" }),
+        );
+        const home = path.join(root, "home");
+        const cwd = path.join(root, "repo");
+        const bundled = yield* writeSkill(
+          path.join(home, ".local/share/grok/bundled/skills"),
+          "internal-helper",
+          "Grok bundled instructions.",
+        );
+        const cursorFolder = path.join(cwd, ".cursor/skills");
+        const cursorLink = path.join(cursorFolder, "internal-helper");
+        const grokLink = path.join(home, "grok-bundled-link");
+        yield* fs.makeDirectory(cursorFolder, { recursive: true });
+        yield* fs.symlink(bundled.directory, cursorLink);
+        if (locator === "link") yield* fs.symlink(bundled.directory, grokLink);
+        const cursor = ProviderInstanceId.make("cursor");
+        const fixture = registryFixture({
+          discovering: ["cursor", "grok"],
+          providers: [
+            withSnapshot(providerOf("cursor", {}), cwd, [
+              { name: "internal-helper", path: cursorLink, scope: "project", enabled: true },
+            ]),
+            withSnapshot(providerOf("grok", {}), cwd, [
+              {
+                name: "internal-helper",
+                path: locator === "file" ? bundled.file : grokLink,
+                scope: "bundled",
+                enabled: false,
+              },
+            ]),
+          ],
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const catalog = yield* service.listSkills({ cwd });
+          const copies = catalog.skills[0]?.copies ?? [];
+          assert.lengthOf(copies, 1);
+          const copy = copies[0]!;
+          assert.equal(copy.managed, "builtIn");
+          const listing = activePromptCopyListing(copy, ProviderInstanceId.make("grok"));
+          assert.equal(listing?.instanceId, cursor);
+
+          const at = { instanceId: cursor, cwd, skillName: "internal-helper" };
+          const preview = yield* service.readSkill(at);
+          const save = yield* service
+            .writeSkill({ ...at, expectedRevision: preview.revision!, content: "Edited." })
+            .pipe(Effect.result);
+          const remove = yield* service.deleteSkill(at).pipe(Effect.result);
+          const refusal = (result: typeof save | typeof remove) =>
+            result._tag === "Failure" ? [result.failure.code, result.failure.detail] : "changed";
+          const managed = [
+            "not_editable",
+            "Skill 'internal-helper' is managed by its provider, so it cannot be changed here.",
+          ];
+          assert.deepEqual(
+            {
+              preview: [preview.managed, preview.editable, preview.deletable],
+              save: refusal(save),
+              remove: refusal(remove),
+              contents: yield* fs.readFileString(bundled.file),
+            },
+            {
+              preview: ["builtIn", false, false],
+              save: managed,
+              remove: managed,
+              contents: "Grok bundled instructions.",
+            },
+          );
+        }).pipe(
+          Effect.provide(
+            layerFixture(
+              fixture,
+              Layer.mergeAll(
+                Layer.succeed(HostProcess.HomeDirectory, home),
+                Layer.succeed(HostProcess.Environment, { HOME: home }),
+                Layer.mock(KnownWorkspaces)({
+                  contains: (real) => Effect.succeed(real === cwd),
+                }),
+              ),
+            ),
+          ),
+        );
       }),
   );
 

@@ -701,10 +701,55 @@ export const layer = Layer.effect(
       file: { readonly file: string; readonly real: string },
       cwd: string | null,
     ) {
-      return (
-        activePromptManagedSkillKind(skill) ??
-        managedKindAtPath(yield* managedSkillRoots(cwd), file.file, file.real)
-      );
+      const marked = activePromptManagedSkillKind(skill);
+      if (marked !== undefined) return marked;
+      const roots = yield* managedSkillRoots(cwd);
+      const atRoot = managedKindAtPath(roots, file.file, file.real);
+      if (atRoot !== undefined || Option.isNone(providerRegistry)) return atRoot;
+
+      const registry = providerRegistry.value;
+      const held = (yield* registry.getProviders).flatMap((provider) => [
+        provider.skills,
+        ...(provider.workspaceSnapshots ?? []).map((snapshot) => snapshot.skills),
+      ]);
+      if (Option.isSome(instanceRegistry)) {
+        for (const instance of yield* instanceRegistry.value.listInstances) {
+          if (instance.machineSkillDiscovery === undefined) continue;
+          const inventory = yield* registry.workspaceSkillInventory({
+            instanceId: instance.instanceId,
+            cwd: null,
+          });
+          if (inventory.outcome !== "unsupported" && inventory.machineSkills !== undefined) {
+            held.push(inventory.machineSkills);
+          }
+        }
+      }
+
+      const identityPath = (value: string) => {
+        const normalized = path.normalize(value);
+        return ignorePathCase ? normalized.toLowerCase() : normalized;
+      };
+      const real = identityPath(file.real);
+      let managed: ActivePromptManagedSkillKind | undefined;
+      // Other listings are checked in memory. Only the catalog resolves their aliases on disk.
+      for (const list of held) {
+        for (const candidate of list) {
+          const candidateKind = activePromptManagedSkillKind(candidate);
+          const id = copyIdentities.get(candidate);
+          if (candidateKind === undefined && id === undefined) continue;
+          if (!path.isAbsolute(candidate.path)) continue;
+          const identity = id ?? activePromptLexicalCopyId(candidate.path);
+          if (
+            !identity.startsWith("file:") ||
+            identityPath(identity.slice("file:".length)) !== real
+          )
+            continue;
+          const kind = candidateKind ?? managedKindAtPath(roots, candidate.path, file.real);
+          if (kind === "plugin") return kind;
+          if (kind !== undefined) managed = kind;
+        }
+      }
+      return managed;
     });
 
     const readBytesBounded = (file: string) =>
