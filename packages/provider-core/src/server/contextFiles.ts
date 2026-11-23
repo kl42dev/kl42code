@@ -5,7 +5,6 @@ import * as Path from "effect/Path";
 import {
   ContextFilePaths,
   ContextPathBlocked,
-  contextFilePathsSupported,
   isContextPathBlocked,
   isWithinRoot,
   type ContextFilePath,
@@ -445,13 +444,15 @@ export const resolveContextFiles = Effect.fn("contextFiles.resolve")(function* (
   const empty = { ruleUnknown, truncated: false, hostEntriesWithheld, files: [] };
   const blocked = { ...empty, ruleUnknown: true, unavailableReason: "blocked" as const };
   if (input.declaration.rules.length === 0) return empty;
-  if (!contextFilePathsSupported(input.platform)) {
+  const descriptorRelative = input.platform === "linux";
+  // Only sessions with filesystem read may list context files without descriptor-relative lookups.
+  if (!descriptorRelative && hostEntriesWithheld) {
     return { ...empty, ruleUnknown: true, unavailableReason: "unsupported-platform" };
   }
 
   return yield* Effect.promise(async (signal): Promise<ResolvedContextFilesResult> => {
     const budget = new ScanBudget(signal, maxFiles, maxDirectoryEntries);
-    const files = new ContextFilePaths(path, signal);
+    const files = new ContextFilePaths(path, signal, descriptorRelative);
     const home = path.resolve(input.homeDirectory);
     const cwd = path.resolve(input.cwd);
     const projectRoot = input.projectRoot ? path.resolve(input.projectRoot) : null;

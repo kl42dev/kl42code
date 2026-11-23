@@ -16,6 +16,7 @@ import {
   UNKNOWN_CONTEXT_FILES_DECLARATION,
   type ContextFileRule,
   type DriverContextFilesDeclaration,
+  type ResolveContextFilesInput,
 } from "./contextFiles.ts";
 
 const withTempFixture = <A, E, R>(fn: (root: string) => Effect.Effect<A, E, R>) =>
@@ -59,8 +60,11 @@ const rulesRequiringContainedLookup = [
   { scope: "cwd", pattern: { kind: "file", relativePath: ".rules/AGENTS.md" } },
 ] as const satisfies ReadonlyArray<ContextFileRule>;
 
+const hostPlatform = HostProcess.Platform.defaultValue();
+const portablePlatform = hostPlatform === "linux" ? "darwin" : hostPlatform;
+
 it.effect.each(rulesRequiringContainedLookup)(
-  "omits $scope/$pattern.kind rules when contained filesystem operations are unavailable",
+  "requires file-read access for $scope/$pattern.kind rules without descriptor-relative lookups",
   (rule) =>
     withTempFixture((root) =>
       Effect.gen(function* () {
@@ -72,17 +76,18 @@ it.effect.each(rulesRequiringContainedLookup)(
         using opens = spyOnFilesystem("open");
         using directoryOpens = spyOnFilesystem("opendir");
         using stats = spyOnFilesystem("lstat");
-        const result = yield* resolveContextFiles({
+        const input: ResolveContextFilesInput = {
           cwd: repo,
           homeDirectory: NodePath.join(root, "home"),
-          platform: "darwin",
+          platform: portablePlatform,
           declaration: {
             status: "known",
             rules: [rule],
             precedence: ["cwd"],
             sizeLimit: { kind: "none" },
           },
-        });
+        };
+        const result = yield* resolveContextFiles(input);
         expect(result).toEqual({
           ruleUnknown: true,
           unavailableReason: "unsupported-platform",
@@ -93,8 +98,147 @@ it.effect.each(rulesRequiringContainedLookup)(
         expect(opens.spy).not.toHaveBeenCalled();
         expect(directoryOpens.spy).not.toHaveBeenCalled();
         expect(stats.spy).not.toHaveBeenCalled();
+
+        expect(yield* resolveContextFiles({ ...input, includeHostEntries: true })).toEqual({
+          ruleUnknown: false,
+          truncated: false,
+          hostEntriesWithheld: false,
+          files: [
+            {
+              path: NodePath.join(repo, ".rules", "AGENTS.md"),
+              scope: "cwd",
+              sizeBytes: 15,
+              applicability: "expected",
+              truncated: false,
+              skipped: false,
+              ruleUnknown: false,
+            },
+          ],
+        });
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("lists all scopes through linked root ancestors and refuses links out of a root", () =>
+  withTempFixture((root) =>
+    Effect.gen(function* () {
+      const physical = NodePath.join(root, "physical");
+      const alias = NodePath.join(root, "alias");
+      const outside = NodePath.join(root, "outside");
+      const systemRoot = NodePath.join(root, "system");
+      const repo = NodePath.join(alias, "repo");
+      const cwd = NodePath.join(repo, "sub");
+      yield* Effect.promise(async () => {
+        await NodeFSP.mkdir(NodePath.join(physical, "repo", ".git"), { recursive: true });
+        await NodeFSP.symlink(physical, alias, "junction");
+        await writeFixtureFile(NodePath.join(repo, "AGENTS.md"), "parent rules");
+        await writeFixtureFile(NodePath.join(cwd, "AGENTS.md"), "workspace rules");
+        await writeFixtureFile(NodePath.join(cwd, ".rules", "nested", "team.md"), "team rules");
+        await writeFixtureFile(NodePath.join(alias, "home", "AGENTS.md"), "home rules");
+        await writeFixtureFile(NodePath.join(systemRoot, "AGENTS.md"), "system rules");
+        await writeFixtureFile(NodePath.join(outside, "present.md"), "outside rules");
+        await NodeFSP.symlink(outside, NodePath.join(cwd, "linked"), "junction");
+      });
+
+      const result = yield* resolveContextFiles({
+        cwd,
+        projectRoot: repo,
+        homeDirectory: NodePath.join(alias, "home"),
+        platform: portablePlatform,
+        systemRoots: [systemRoot],
+        includeHostEntries: true,
+        declaration: {
+          status: "known",
+          rules: [
+            { scope: "system", pattern: { kind: "file", relativePath: "AGENTS.md" } },
+            { scope: "user", pattern: { kind: "file", relativePath: "AGENTS.md" } },
+            { scope: "ancestors", pattern: { kind: "file", relativePath: "AGENTS.md" } },
+            rulesRequiringContainedLookup[0],
+            { scope: "cwd", pattern: { kind: "file", relativePath: "linked/present.md" } },
+            { scope: "cwd", pattern: { kind: "file", relativePath: "linked/missing.md" } },
+          ],
+          precedence: ["system", "user", "ancestor", "cwd"],
+          sizeLimit: { kind: "none" },
+        },
+      });
+
+      expect(result.hostEntriesWithheld).toBe(false);
+      expect(result.unavailableReason).toBeUndefined();
+      expect(
+        result.files.map(({ path, scope, sizeBytes, skipReason }) => [
+          path,
+          scope,
+          sizeBytes,
+          skipReason,
+        ]),
+      ).toEqual([
+        [NodePath.join(systemRoot, "AGENTS.md"), "system", 12, undefined],
+        ["~/AGENTS.md", "user", 10, undefined],
+        [NodePath.join(repo, "AGENTS.md"), "ancestor", 12, undefined],
+        [NodePath.join(cwd, "AGENTS.md"), "cwd", 15, undefined],
+        [NodePath.join(cwd, ".rules", "nested", "team.md"), "cwd", 10, undefined],
+        [NodePath.join(cwd, "linked", "present.md"), "cwd", null, "outside-allowed-roots"],
+        [NodePath.join(cwd, "linked", "missing.md"), "cwd", null, "outside-allowed-roots"],
+      ]);
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("caps the portable scan by directory entries, files and bytes", () =>
+  withTempFixture((root) =>
+    Effect.gen(function* () {
+      const repo = NodePath.join(root, "repo");
+      yield* Effect.promise(async () => {
+        await NodeFSP.mkdir(NodePath.join(repo, ".git"), { recursive: true });
+        await writeFixtureFile(NodePath.join(repo, "noise", "first.txt"), "noise");
+        await writeFixtureFile(NodePath.join(repo, "noise", "second.txt"), "noise");
+        await writeFixtureFile(NodePath.join(repo, "noise", "third.txt"), "noise");
+        await writeFixtureFile(NodePath.join(repo, ".rules", "first.md"), "long rule");
+        await writeFixtureFile(NodePath.join(repo, ".rules", "second.md"), "long rule");
+      });
+
+      const input: ResolveContextFilesInput = {
+        cwd: repo,
+        homeDirectory: NodePath.join(root, "home"),
+        platform: portablePlatform,
+        includeHostEntries: true,
+        declaration: {
+          status: "known",
+          rules: [rulesRequiringContainedLookup[0]],
+          precedence: ["cwd"],
+          sizeLimit: { kind: "none" },
+        },
+      };
+      const entryCapped = yield* resolveContextFiles({
+        ...input,
+        declaration: {
+          ...input.declaration,
+          rules: [
+            {
+              scope: "cwd",
+              pattern: {
+                kind: "directory-glob",
+                directory: "noise",
+                extensions: [".md"],
+                recursive: true,
+              },
+            },
+          ],
+        },
+        limits: { maxDirectoryEntries: 2 },
+      });
+      expect(entryCapped).toMatchObject({ truncated: true, files: [] });
+
+      const fileCapped = yield* resolveContextFiles({
+        ...input,
+        limits: { maxFiles: 1, maxFileBytes: 8 },
+      });
+      expect(fileCapped).toMatchObject({
+        truncated: true,
+        files: [{ sizeBytes: 9, skipped: true, skipReason: "too-large" }],
+      });
+    }),
+  ).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("returns a blocked inventory when Linux cannot verify a directory descriptor", () =>

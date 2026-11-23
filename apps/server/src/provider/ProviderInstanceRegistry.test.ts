@@ -416,20 +416,15 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
           sharedUserConfigDir: sharedHome,
         });
 
-        const platform = yield* HostProcess.Platform;
         const list = resolveContextFiles({
           cwd,
           homeDirectory: home,
-          platform,
+          platform: yield* HostProcess.Platform,
           declaration: instance!.contextFiles!,
           ...instance!.contextFilesConfig,
           includeHostEntries: true,
         });
         const result = yield* list;
-        if (platform !== "linux") {
-          expect(result).toMatchObject({ unavailableReason: "unsupported-platform", files: [] });
-          return;
-        }
         expect(result.files).toMatchObject([
           {
             scope: "user",

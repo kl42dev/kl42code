@@ -9,9 +9,6 @@ const DIRECTORY_FLAGS = NodeFS.constants.O_RDONLY | (NodeFS.constants.O_DIRECTOR
 const FILE_FLAGS = NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NONBLOCK ?? 0);
 const MAX_LINKS = 32;
 
-// Linux uses procfs descriptor-relative lookups. Node cannot bind these lookups to a directory handle on Darwin or Windows.
-export const contextFilePathsSupported = (platform: NodeJS.Platform) => platform === "linux";
-
 interface PathIdentity {
   readonly path: string;
   readonly stat: NodeFS.BigIntStats;
@@ -72,11 +69,13 @@ function descriptorPath(handle: NodeFSP.FileHandle): string {
 export class ContextFilePaths {
   readonly #path: Path.Path;
   readonly #signal: AbortSignal;
+  readonly #descriptorRelative: boolean;
   readonly #roots = new Map<string, Promise<ContextFileRoot>>();
 
-  constructor(path: Path.Path, signal: AbortSignal) {
+  constructor(path: Path.Path, signal: AbortSignal, descriptorRelative = true) {
     this.#path = path;
     this.#signal = signal;
+    this.#descriptorRelative = descriptorRelative;
   }
 
   root(requested: string): Promise<ContextFileRoot> {
@@ -184,6 +183,38 @@ export class ContextFilePaths {
     if (!sameEntry(stat, expected)) throw new ContextPathBlocked();
   }
 
+  async #readStep(
+    parent: string,
+    name: string,
+    directory: string,
+    children?: DirectoryLookup["children"],
+  ): Promise<PathStep> {
+    const path = this.#path;
+    const lookup = path.join(directory, name);
+    this.#signal.throwIfAborted();
+    const stat = await NodeFSP.lstat(lookup, { bigint: true }).catch((error: unknown) => {
+      if (children !== undefined && !isMissing(error)) throw new ContextPathBlocked();
+      throw error;
+    });
+    children?.set(name, stat);
+    if (!stat.isSymbolicLink()) return { path: path.join(parent, name), stat };
+    this.#signal.throwIfAborted();
+    const link = await NodeFSP.readlink(lookup).catch(() => {
+      throw new ContextPathBlocked();
+    });
+    await this.#verifyEntry(lookup, stat);
+    // Normalizing an embedded ".." could bypass a link in the preceding component.
+    const parts = path.sep === "\\" ? link.split(/[\\/]/) : link.split(path.sep);
+    const firstName = parts.findIndex((part) => part !== "" && part !== "." && part !== "..");
+    if (firstName >= 0 && parts.slice(firstName + 1).includes("..")) {
+      throw new Error("Unsupported context link path");
+    }
+    return {
+      redirect: path.resolve(parent, link),
+      requiresDirectory: parts.at(-1) === "" || parts.at(-1) === ".",
+    };
+  }
+
   async #step(
     parent: PathIdentity,
     name: string,
@@ -197,32 +228,8 @@ export class ContextFilePaths {
         : undefined;
     await using owned = opened?.handle;
     const directory = existing?.handle ?? owned ?? root.handle;
-    const path = this.#path;
-    const target = path.join(parent.path, name);
-    const lookup = path.join(descriptorPath(directory), name);
     try {
-      this.#signal.throwIfAborted();
-      const stat = await NodeFSP.lstat(lookup, { bigint: true }).catch((error: unknown) => {
-        if (existing !== undefined && !isMissing(error)) throw new ContextPathBlocked();
-        throw error;
-      });
-      existing?.children.set(name, stat);
-      if (!stat.isSymbolicLink()) return { path: target, stat };
-      this.#signal.throwIfAborted();
-      const link = await NodeFSP.readlink(lookup).catch(() => {
-        throw new ContextPathBlocked();
-      });
-      await this.#verifyEntry(lookup, stat);
-      // Normalizing an embedded ".." could bypass a link in the preceding component.
-      const parts = link.split(path.sep);
-      const firstName = parts.findIndex((part) => part !== "" && part !== "." && part !== "..");
-      if (firstName >= 0 && parts.slice(firstName + 1).includes("..")) {
-        throw new Error("Unsupported context link path");
-      }
-      return {
-        redirect: path.resolve(parent.path, link),
-        requiresDirectory: parts.at(-1) === "" || parts.at(-1) === ".",
-      };
+      return await this.#readStep(parent.path, name, descriptorPath(directory), existing?.children);
     } finally {
       await this.#verifyPath(parent.path, directory);
     }
@@ -266,14 +273,19 @@ export class ContextFilePaths {
         target = location.target;
         const existing = origin?.root.path === rootPath ? origin.root : undefined;
         await using owned =
-          existing === undefined ? await this.#openPhysical(rootPath, DIRECTORY_FLAGS) : undefined;
-        const handle = owned ?? existing!.handle;
+          this.#descriptorRelative && existing === undefined
+            ? await this.#openPhysical(rootPath, DIRECTORY_FLAGS)
+            : undefined;
+        const handle = owned ?? existing?.handle;
         this.#signal.throwIfAborted();
-        const root = {
-          path: rootPath,
-          stat: existing?.stat ?? (await handle.stat({ bigint: true })),
-        };
-        const scope = { ...root, handle };
+        const stat =
+          existing?.stat ??
+          (handle === undefined
+            ? await this.#lstatNoFollow(rootPath)
+            : await handle.stat({ bigint: true }));
+        if (!stat?.isDirectory()) return "missing";
+        const root = { path: rootPath, stat };
+        const scope = handle === undefined ? undefined : { ...root, handle };
         try {
           if (target === rootPath) return { ...root, root };
           const start =
@@ -283,7 +295,10 @@ export class ContextFilePaths {
           let parent: PathIdentity = start ?? root;
           const parts = path.relative(parent.path, target).split(path.sep);
           for (const [index, part] of parts.entries()) {
-            const step = await this.#step(parent, part, scope, start);
+            const step =
+              scope === undefined
+                ? await this.#readStep(parent.path, part, parent.path)
+                : await this.#step(parent, part, scope, start);
             if ("redirect" in step) {
               if (rootFor(step.redirect) === undefined) return "outside-allowed-roots";
               requiresDirectory ||= step.requiresDirectory && index === parts.length - 1;
@@ -297,7 +312,7 @@ export class ContextFilePaths {
             parent = step;
           }
         } finally {
-          await this.#verifyPath(rootPath, handle);
+          if (handle !== undefined) await this.#verifyPath(rootPath, handle);
         }
       }
     } catch (error) {
@@ -307,18 +322,24 @@ export class ContextFilePaths {
     return "unreadable";
   }
 
+  async #lstatNoFollow(target: string): Promise<NodeFS.BigIntStats | undefined> {
+    const path = this.#path;
+    let current = path.parse(target).root;
+    let stat: NodeFS.BigIntStats | undefined;
+    for (const name of path.relative(current, target).split(path.sep)) {
+      if (stat !== undefined && !stat.isDirectory()) return undefined;
+      this.#signal.throwIfAborted();
+      current = path.join(current, name);
+      stat = await NodeFSP.lstat(current, { bigint: true });
+    }
+    return stat;
+  }
+
   async isWorkspaceDirectory(directory: string, root: ContextFileRoot): Promise<boolean> {
     const path = this.#path;
     const target = path.join(root.path, path.relative(root.requested, directory));
     try {
-      // This only selects a configured folder. Inventory lookups reopen it through descriptors.
-      let current = path.parse(target).root;
-      for (const name of path.relative(current, target).split(path.sep)) {
-        this.#signal.throwIfAborted();
-        current = path.join(current, name);
-        if (!(await NodeFSP.lstat(current)).isDirectory()) return false;
-      }
-      return true;
+      return (await this.#lstatNoFollow(target))?.isDirectory() === true;
     } catch {
       return false;
     }
@@ -326,6 +347,18 @@ export class ContextFilePaths {
 
   async readFileStat(entry: ContextFilePath): Promise<NodeFS.BigIntStats | null> {
     try {
+      if (!this.#descriptorRelative) {
+        const current = await this.#lstatNoFollow(entry.path);
+        if (!current?.isFile() || !sameEntry(entry.stat, current)) return null;
+        this.#signal.throwIfAborted();
+        await using file = await NodeFSP.open(
+          entry.path,
+          FILE_FLAGS | (NodeFS.constants.O_NOFOLLOW ?? 0),
+        );
+        this.#signal.throwIfAborted();
+        const stat = await file.stat({ bigint: true });
+        return stat.isFile() && sameEntry(entry.stat, stat) ? stat : null;
+      }
       const openedRoot = await this.#reopen(entry.root, DIRECTORY_FLAGS);
       await using root = openedRoot.handle;
       const opened = await this.#reopen(entry, FILE_FLAGS, { ...entry.root, handle: root });
@@ -339,6 +372,11 @@ export class ContextFilePaths {
     }
   }
 
+  async #verifyPortableDirectory(entry: PathIdentity) {
+    const stat = await this.#lstatNoFollow(entry.path).catch(() => undefined);
+    if (!stat?.isDirectory() || !sameEntry(entry.stat, stat)) throw new ContextPathBlocked();
+  }
+
   async readDirectory<A>(
     entry: ContextFilePath,
     roots: ReadonlyArray<ContextFileRoot>,
@@ -347,6 +385,20 @@ export class ContextFilePaths {
       lookup: (name: string) => Promise<ContextFilePath | ContextPathFailure>,
     ) => Promise<A>,
   ): Promise<A> {
+    if (!this.#descriptorRelative) {
+      await this.#verifyPortableDirectory(entry);
+      this.#signal.throwIfAborted();
+      const directory = await NodeFSP.opendir(entry.path, { bufferSize: 1 });
+      try {
+        const result = await read(directory, (name) =>
+          this.find(this.#path.join(entry.path, name), roots),
+        );
+        await this.#verifyPortableDirectory(entry);
+        return result;
+      } finally {
+        await directory.close();
+      }
+    }
     const openedRoot = await this.#reopen(entry.root, DIRECTORY_FLAGS);
     await using rootHandle = openedRoot.handle;
     const root = { ...entry.root, handle: rootHandle };

@@ -123,7 +123,7 @@ describe("ThreadContextFiles", () => {
   it.effect("uses the worktree when present and falls back when it is missing or a link", () =>
     withTempFixture((root) =>
       Effect.gen(function* () {
-        const supported = (yield* HostProcess.Platform) === "linux";
+        const hasDescriptorLookups = (yield* HostProcess.Platform) === "linux";
         const home = NodePath.join(root, "home");
         const projectRoot = NodePath.join(root, "project");
         const worktree = NodePath.join(root, "worktree");
@@ -155,17 +155,11 @@ describe("ThreadContextFiles", () => {
         expect(liveWorktreeResult.driver).toBe("codex");
         expect(liveWorktreeResult.cwd).toBe(worktree);
         expect(liveWorktreeResult.ruleUnknown).toBe(true);
-        expect(liveWorktreeResult.unavailableReason).toBe(
-          supported ? undefined : "unsupported-platform",
-        );
-        expect(liveWorktreeResult.files.map((file) => [file.scope, file.path])).toEqual(
-          supported
-            ? [
-                ["user", "~/custom-codex/AGENTS.md"],
-                ["cwd", NodePath.join(worktree, "AGENTS.md")],
-              ]
-            : [],
-        );
+        expect(liveWorktreeResult.unavailableReason).toBeUndefined();
+        expect(liveWorktreeResult.files.map((file) => [file.scope, file.path])).toEqual([
+          ["user", "~/custom-codex/AGENTS.md"],
+          ["cwd", NodePath.join(worktree, "AGENTS.md")],
+        ]);
         expect(liveWorktreeResult.hostEntriesWithheld).toBe(false);
         expect(liveWorktreeResult.files.every((file) => !("sha256Prefix" in file))).toBe(true);
 
@@ -179,8 +173,11 @@ describe("ThreadContextFiles", () => {
         const fallbackResult = yield* listWithoutHostEntries;
 
         expect(fallbackResult.cwd).toBe(projectRoot);
+        expect(fallbackResult.unavailableReason).toBe(
+          hasDescriptorLookups ? undefined : "unsupported-platform",
+        );
         expect(fallbackResult.files.map((file) => [file.scope, file.path])).toEqual(
-          supported ? [["cwd", NodePath.join(projectRoot, "AGENTS.md")]] : [],
+          hasDescriptorLookups ? [["cwd", NodePath.join(projectRoot, "AGENTS.md")]] : [],
         );
         expect(fallbackResult.hostEntriesWithheld).toBe(true);
         yield* Effect.promise(() => NodeFSP.symlink(customCodexHome, worktree, "dir"));
