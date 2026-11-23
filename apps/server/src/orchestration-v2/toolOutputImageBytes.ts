@@ -29,8 +29,10 @@ const BASE64_BODY = /^[A-Za-z0-9+/_-]+={0,2}$/;
 const WRAPPED_BASE64_PREFIX_LINE = /^[A-Za-z0-9+/_-]{16,}$/;
 const WRAPPED_BASE64_CHARS = /^[A-Za-z0-9+/_=\r\n-]+$/;
 const PREVIEW_BASE64_BODY = /^[A-Za-z0-9+/_=\s-]*$/;
+const RAW_SVG_DATA_URL_CLOSED =
+  /(?:(?<=\\(?:[nrt]|u000[9aAdD]))|\b)data:image\/svg\+xml(?:;[^\s,;'"<>\x60()[\]{}\\]+)*,[ \t]*<(?:svg\b|\?xml\b)(?:[^<]|<(?!\/svg\b))*<\/svg>/gi;
 const IMAGE_DATA_URL =
-  /\bdata:image\/[\w!#$&^.+-]+(?:;[^\s,;'"<>\x60()[\]{}\\]+)*,[^\s'"<>\x60()[\]{}\\]*[^\s.,;:!?'"<>\x60()[\]{}\\]/gi;
+  /(?:(?<=\\(?:[nrt]|u000[9aAdD]))|\b)data:image\/(?:svg\+xml(?:;[^\s,;'"<>\x60()[\]{}\\]+)*,[ \t]*<(?:svg\b|\?xml\b)[^\r\n]*|[\w!#$&^.+-]+(?:;[^\s,;'"<>\x60()[\]{}\\]+)*,[^\s'"<>\x60()[\]{}\\]*[^\s.,;:!?'"<>\x60()[\]{}\\])/gi;
 
 const IMAGE_OMITTED = "[image omitted]";
 const DATA_OMITTED = "[data omitted]";
@@ -105,7 +107,20 @@ function spendText(value: string, budget: InspectionBudget): boolean {
 }
 
 function stripImageDataUrls(value: string): string {
-  return value.replace(IMAGE_DATA_URL, (url) =>
+  let result = value;
+  if (/data:image\/svg\+xml/i.test(result)) {
+    // Only scan up to the last closing </svg>, guaranteeing linear time on unclosed payloads.
+    const lastClose = result.toLowerCase().lastIndexOf("</svg>");
+    if (lastClose !== -1) {
+      const end = lastClose + "</svg>".length;
+      const prefix = result.slice(0, end);
+      const replaced = prefix.replace(RAW_SVG_DATA_URL_CLOSED, IMAGE_OMITTED);
+      if (replaced !== prefix) {
+        result = replaced + result.slice(end);
+      }
+    }
+  }
+  return result.replace(IMAGE_DATA_URL, (url) =>
     url.length < IMAGE_OMITTED.length ? "[image]" : IMAGE_OMITTED,
   );
 }
