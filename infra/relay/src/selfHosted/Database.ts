@@ -46,6 +46,7 @@ export const migrate = Effect.gen(function* () {
     "20261122222600_ws_connect_administrators",
     "20261122223420_ws_connect_audit_events",
     "20261123000556_ws_connect_accounts",
+    "20261123001621_registry_publishers",
   ]) {
     yield* fs.access(path.join(directory, migration, "migration.sql"));
   }

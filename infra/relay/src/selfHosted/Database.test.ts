@@ -1,6 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
 import type * as PgClient from "@effect/sql-pg/PgClient";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Redacted from "effect/Redacted";
 
 import * as RelayDb from "../db.ts";
@@ -134,6 +137,38 @@ const seedAdminSession = Effect.fn("TeamsUpgradeFixture.seedAdminSession")(funct
 });
 
 describe("self-hosted teams migration", () => {
+  it.effect("refuses to migrate if the publisher migration is missing", () =>
+    Effect.gen(function* () {
+      const sql = yield* seedBaseline();
+      const before = yield* journal(sql);
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const missing = yield* path.fromFileUrl(
+        new URL(
+          "../../migrations/postgres/20261123001621_registry_publishers/migration.sql",
+          import.meta.url,
+        ),
+      );
+      const error = PlatformError.systemError({
+        _tag: "NotFound",
+        module: "FileSystem",
+        method: "access",
+        pathOrDescriptor: missing,
+      });
+      const fileSystem = FileSystem.make({
+        ...fs,
+        access: (name, options) =>
+          name === missing ? Effect.fail(error) : fs.access(name, options),
+      });
+      const result = yield* Database.migrate.pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.result,
+      );
+      expect(result).toMatchObject({ _tag: "Failure", failure: error });
+      expect(yield* journal(sql)).toEqual(before);
+    }).pipe(Effect.provide(layerTestDatabase)),
+  );
+
   it.effect("disables the statement timeout only while applying the migration", () =>
     Effect.gen(function* () {
       const sql = yield* seedBaseline();
