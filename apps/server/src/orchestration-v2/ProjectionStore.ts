@@ -6870,33 +6870,37 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     `;
 
     type RunFilter = (runIdColumn: string) => Statement.Fragment;
-    const toolImageAttachmentIds = Effect.fn("ProjectionStore.toolImageAttachmentIds")(function* (
+    const isToolImage = Schema.is(
+      Schema.Struct({ type: Schema.Literal("image"), id: Schema.String }),
+    );
+    const toolImageAttachmentRefs = Effect.fn("ProjectionStore.toolImageAttachmentRefs")(function* (
       threadId: ThreadId,
       includesRun: RunFilter,
     ) {
       const segment = toSafeThreadAttachmentSegment(threadId);
       if (segment === null) return [];
-      const rows = yield* sql<{ id: string }>`
-        SELECT DISTINCT json_extract(item.payload_json, attachment.fullkey || '.id') AS id
-        FROM orchestration_v2_projection_turn_items AS item,
+      const rows = yield* sql<{ id: string; ordinal: number }>`
+        SELECT DISTINCT json_extract(item.payload_json, attachment.fullkey || '.id') AS id,
+          COALESCE(run.ordinal, -1) AS ordinal
+        FROM orchestration_v2_projection_turn_items AS item
+        LEFT JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id,
           json_each(item.payload_json, '$.output.attachments') AS attachment
         WHERE item.thread_id = ${threadId}
           AND item.type = 'dynamic_tool'
+          AND item.payload_json LIKE '%"attachments"%'
           AND json_type(item.payload_json, '$.output.attachments') = 'array'
           AND json_extract(item.payload_json, attachment.fullkey || '.type') = 'image'
           AND json_type(item.payload_json, attachment.fullkey || '.id') = 'text'
           AND ${includesRun("item.run_id")}
       `;
-      return rows.flatMap(({ id }) =>
-        parseThreadSegmentFromAttachmentId(id) === segment ? [id] : [],
-      );
+      return rows.filter(({ id }) => parseThreadSegmentFromAttachmentId(id) === segment);
     });
 
     const runAttachmentIds = Effect.fn("ProjectionStore.runAttachmentIds")(function* (
       threadId: ThreadId,
       includesRun: RunFilter,
     ) {
-      const [messages, renders, answerFiles, toolImages] = yield* Effect.all([
+      const [messages, toolRows, answerFiles] = yield* Effect.all([
         sql<{ id: string }>`
       SELECT DISTINCT json_extract(attachment.value, '$.id') AS id
       FROM orchestration_v2_projection_messages AS message,
@@ -6911,7 +6915,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         AND item.type = 'dynamic_tool'
         AND (item.payload_json LIKE '%htmlRender%'
           OR item.payload_json LIKE ${`%${MCP_APP_OUTPUT_KEY}%`}
-          OR item.payload_json LIKE '%preview_recording_stop%')
+          OR item.payload_json LIKE '%preview_recording_stop%'
+          OR item.payload_json LIKE '%"attachments"%')
         AND ${includesRun("item.run_id")}
     `,
         sql<{ id: string }>`
@@ -6923,22 +6928,38 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         AND item.type = 'user_input_request'
         AND ${includesRun("item.run_id")}
     `,
-        toolImageAttachmentIds(threadId, includesRun),
       ]);
+      const tools = toolRows.map(({ payload_json }) => {
+        const item = parseEncodedPayload(payload_json);
+        return {
+          toolName: typeof item.toolName === "string" ? item.toolName : null,
+          output: item.output,
+        };
+      });
+      const segment = toSafeThreadAttachmentSegment(threadId);
+      const toolImages =
+        segment === null
+          ? []
+          : tools.flatMap(({ output }) => {
+              if (
+                output === null ||
+                typeof output !== "object" ||
+                !("attachments" in output) ||
+                !Array.isArray(output.attachments)
+              )
+                return [];
+              return output.attachments.flatMap((attachment: unknown) =>
+                isToolImage(attachment) &&
+                parseThreadSegmentFromAttachmentId(attachment.id) === segment
+                  ? [attachment.id]
+                  : [],
+              );
+            });
       return [
         ...messages.map((row) => row.id),
         ...answerFiles.map((row) => row.id),
         ...toolImages,
-        ...threadHtmlRenderAttachmentIds(
-          threadId,
-          renders.map((row) => {
-            const item = parseEncodedPayload(row.payload_json);
-            return {
-              toolName: typeof item.toolName === "string" ? item.toolName : null,
-              output: item.output,
-            };
-          }),
-        ),
+        ...threadHtmlRenderAttachmentIds(threadId, tools),
       ];
     });
 
@@ -6957,29 +6978,32 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       return candidates.filter((id) => !retained.has(id));
     });
 
-    const unreferencedToolImageAttachmentIds = Effect.fn(
-      "ProjectionStore.unreferencedToolImageAttachmentIds",
-    )(function* (threadId: ThreadId, discardsRun: RunFilter) {
-      const candidates = yield* toolImageAttachmentIds(threadId, discardsRun);
-      if (candidates.length === 0) return candidates;
-      const retained = new Set(
-        yield* runAttachmentIds(threadId, (col) => sql`NOT COALESCE((${discardsRun(col)}), 0)`),
-      );
-      return candidates.filter((id) => !retained.has(id));
-    });
+    const unreferencedAttachmentIds = Effect.fn("ProjectionStore.unreferencedAttachmentIds")(
+      function* (threadId: ThreadId, candidates: ReadonlyArray<string>, discardsRun: RunFilter) {
+        if (candidates.length === 0) return candidates;
+        const retained = new Set(
+          yield* runAttachmentIds(threadId, (col) => sql`NOT COALESCE((${discardsRun(col)}), 0)`),
+        );
+        return [...new Set(candidates)].filter((id) => !retained.has(id));
+      },
+    );
 
     const getRollbackToolImageAttachmentIds: ProjectionStoreV2Shape["getRollbackToolImageAttachmentIds"] =
       Effect.fn("ProjectionStore.getRollbackToolImageAttachmentIds")(
         function* (threadId, runIds) {
           if (runIds.length === 0) return [];
-          const { with_fork: shownThrough } = yield* lastRunsShownByLiveForks(threadId, threadId);
           const discarded = encodeIdList(runIds);
-          return yield* unreferencedToolImageAttachmentIds(
+          const discardedRun: RunFilter = (col) =>
+            sql`${sql.literal(col)} IN (SELECT value FROM json_each(${discarded}))`;
+          const candidates = yield* toolImageAttachmentRefs(threadId, discardedRun);
+          if (candidates.length === 0) return [];
+          const { with_fork: shownThrough } = yield* lastRunsShownByLiveForks(threadId, threadId);
+          const through = shownThrough ?? -1;
+          return yield* unreferencedAttachmentIds(
             threadId,
-            (col) => sql`
-            ${sql.literal(col)} IN (SELECT value FROM json_each(${discarded}))
-            AND ${runOrdinalBetween(col, (shownThrough ?? -1) + 1, Number.MAX_SAFE_INTEGER)}
-          `,
+            candidates.flatMap(({ id, ordinal }) => (ordinal > through ? [id] : [])),
+            (col) =>
+              sql`${discardedRun(col)} AND ${runOrdinalBetween(col, through + 1, Number.MAX_SAFE_INTEGER)}`,
           );
         },
         (effect, threadId) => effect.pipe(Effect.mapError(controlReadError(threadId))),
@@ -7008,6 +7032,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           SELECT thread.thread_id, thread.deleted_at
           FROM source
           JOIN orchestration_v2_projection_threads AS thread USING (thread_id)
+          WHERE thread.deleted_at IS NOT NULL OR EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_runs AS run
+            WHERE run.thread_id = thread.thread_id AND run.status = 'rolled_back'
+          )
         `;
         const afterRun = (ordinal: number | null) => (ordinal === null ? -1 : ordinal + 1);
         const own = yield* lastRunsShownByLiveForks(threadId, threadId);
@@ -7019,15 +7047,21 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 const from = afterRun(without_fork);
                 if (through === null || from > through) return Effect.succeed([]);
                 if (deleted_at !== null) return unshownRunAttachmentIds(source, from, through);
-                return unreferencedToolImageAttachmentIds(
-                  source,
-                  (col) => sql`
+                const discardsRun: RunFilter = (col) => sql`
                   ${runOrdinalBetween(col, from, through)}
                   AND EXISTS (
                     SELECT 1 FROM orchestration_v2_projection_runs AS run
                     WHERE run.run_id = ${sql.literal(col)} AND run.status = 'rolled_back'
                   )
-                `,
+                `;
+                return toolImageAttachmentRefs(source, discardsRun).pipe(
+                  Effect.flatMap((refs) =>
+                    unreferencedAttachmentIds(
+                      source,
+                      refs.map(({ id }) => id),
+                      discardsRun,
+                    ),
+                  ),
                 );
               }),
             ),

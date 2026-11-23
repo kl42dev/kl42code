@@ -30,6 +30,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Option from "effect/Option";
 import * as Layer from "effect/Layer";
+import * as Tracer from "effect/Tracer";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerConfig from "../config.ts";
@@ -916,16 +917,22 @@ const layerRollbackHistory = ProjectionStore.layer.pipe(
   Layer.provideMerge(SqlitePersistence.layerMemory),
 );
 
-it.effect("queues cleanup for tool images from discarded runs", () =>
+it.effect.each([true, false])("cleans up discarded runs (tool images: %s)", (withImages) =>
   Effect.gen(function* () {
     const history = yield* seedRollbackHistory;
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`UPDATE orchestration_v2_projection_runs
+      SET status = 'completed', payload_json = json_set(payload_json, '$.status', 'completed')
+      WHERE run_id = ${history.runId(7)}`;
     const kept = createDeterministicAttachmentId(history.threadId, "kept")!;
     const discarded = createDeterministicAttachmentId(history.threadId, "discarded")!;
     const shownByFork = createDeterministicAttachmentId(history.threadId, "forked")!;
     const otherThread = createDeterministicAttachmentId("another-thread", "copied")!;
-    yield* history.recordToolImages(2, [kept]);
-    yield* history.recordToolImages(3, [kept, shownByFork]);
-    yield* history.recordToolImages(4, [kept, discarded, otherThread]);
+    if (withImages) {
+      yield* history.recordToolImages(2, [kept]);
+      yield* history.recordToolImages(3, [kept, shownByFork]);
+      yield* history.recordToolImages(4, [kept, discarded, otherThread]);
+    }
     const { store, now, threadId, runId, providerInstanceId } = history;
     const forkId = ThreadId.make("rollback-image-fork");
     yield* store.apply({
@@ -969,14 +976,40 @@ it.effect("queues cleanup for tool images from discarded runs", () =>
       },
     });
 
-    yield* history.rollback(2, false);
+    const statements: string[] = [];
+    const tracer = Tracer.make({
+      span(options) {
+        const span = new Tracer.NativeSpan(options);
+        const end = span.end.bind(span);
+        span.end = (endTime, exit) => {
+          end(endTime, exit);
+          const query = span.attributes.get("db.query.text");
+          if (typeof query === "string") statements.push(query);
+        };
+        return span;
+      },
+    });
+    assert.deepEqual(
+      yield* store.getThreadAttachmentIds(forkId).pipe(Effect.withTracer(tracer)),
+      [],
+    );
+    const deleteQueries = statements.length;
+    statements.length = 0;
+    yield* history.rollback(2, false).pipe(Effect.withTracer(tracer));
+    if (!withImages) {
+      assert.isFalse(
+        statements.some((query) => query.includes("WITH RECURSIVE showing")),
+        "rollback should only read forks if there are tool images to clean up",
+      );
+    }
+    assert.equal(deleteQueries, 6, "deleting a fork of a live source adds no attachment queries");
     yield* history.rollback(2, false);
 
     assert.deepEqual(
       history.queued.map(({ request }) => request),
-      [{ type: "attachment.cleanup", attachmentIds: [discarded] }],
+      withImages ? [{ type: "attachment.cleanup", attachmentIds: [discarded] }] : [],
     );
-    assert.deepEqual(yield* store.getThreadAttachmentIds(forkId), [shownByFork]);
+    assert.deepEqual(yield* store.getThreadAttachmentIds(forkId), withImages ? [shownByFork] : []);
   }).pipe(Effect.provide(layerRollbackHistory)),
 );
 

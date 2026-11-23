@@ -558,6 +558,7 @@ export const layer: Layer.Layer<
           }
         }),
       );
+      // Provider item writes bypass the thread lock, so an early image read cannot rule out fork cleanup.
       yield* runsToRollback.length === 0
         ? commitRollback
         : threadCommands.withDeletionLock(commitRollback);
