@@ -286,6 +286,7 @@ import {
 import { SidebarContent, SidebarGroup, useSidebar } from "./ui/sidebar";
 import {
   buildModeOlderSettledScopes,
+  buildThreadListSearchInput,
   dateFromLocalCalendarDayKey,
   filterChatViewThreads,
   groupChatThreadsByDate,
@@ -1070,7 +1071,8 @@ function useChatSidebarThreads(input: {
       })
     : EMPTY_CHAT_DATE_GROUPS;
   const orderedThreads = enabled ? dateGroups.flatMap((group) => group.threads) : EMPTY_THREADS;
-  const unloadedCount = enabled ? olderSettled.unloadedCount(chatThreads) : 0;
+  // The server counts settled children even when the sidebar renders them under a parent.
+  const unloadedCount = enabled ? olderSettled.unloadedCount(threads, { onlyPageable: true }) : 0;
   return {
     chatThreads,
     dateGroups,
@@ -1490,14 +1492,6 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const unavailableChatDestination = livePrompt?.status === "ready" ? null : livePrompt;
   if (chatOfflinePrompt !== null && unavailableChatDestination === null) setChatOfflinePrompt(null);
 
-  const chatScratchProjectRefs =
-    isChatMode && threadSearchQuery.trim().length > 0
-      ? projects
-          .filter((project) =>
-            shouldHideScratchProjectInCodeView(project, chatClassificationContext),
-          )
-          .map((project) => scopeProjectRef(project.environmentId, project.id))
-      : [];
   const codeListedThreads = isChatMode
     ? EMPTY_THREADS
     : listedThreads.filter((thread) => isCodeViewThread(thread, chatClassificationContext));
@@ -1587,16 +1581,18 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     readonly environmentId: EnvironmentId;
     readonly projectId: ProjectId;
   }) => isDraftInSidebarMode(draft, sidebarMode, chatClassificationContext);
+  const threadSearchInput = buildThreadListSearchInput({
+    mode: sidebarMode,
+    query: threadSearchQuery,
+    selectedEnvironmentId: null,
+    selectedProjectRefs: scopedProjectRefs.length === 0 ? null : scopedProjectRefs,
+    projects,
+    context: chatClassificationContext,
+  });
   const threadSearch = useThreadSearch(
-    connectedEnvironmentIds,
+    threadSearchInput.environmentIds,
     threadSearchQuery,
-    isChatMode
-      ? chatScratchProjectRefs.length === 0
-        ? {}
-        : { projectIds: chatScratchProjectRefs.map((projectRef) => projectRef.projectId) }
-      : scopedProjectGroups.length === 0
-        ? {}
-        : { projectIds: scopedProjectRefs.map((projectRef) => projectRef.projectId) },
+    threadSearchInput.scope,
   );
   const visibleDraftSessionCount = useComposerDraftStore((store) => {
     let count = 0;

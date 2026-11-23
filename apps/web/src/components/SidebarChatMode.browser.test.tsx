@@ -11,6 +11,7 @@ import {
   selectProjectGroupingSettings,
 } from "@t3tools/client-runtime/state/project-grouping";
 import { useUiStateStore } from "../uiStateStore";
+import { Atom } from "effect/reactivity";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
@@ -23,7 +24,12 @@ import { useNowMinute } from "../hooks/useNowMinute";
 import { createScratchProjectActions } from "../hooks/useScratchProject";
 import { __setClientSettingsForTests, getClientSettings } from "../hooks/useSettings";
 import { useThreadRouteTarget } from "../hooks/useThreadRouteTarget";
-import { useProjects, useQuietThreadShells, useServerConfigs } from "../state/entities";
+import {
+  useDelegatedUnderParent,
+  useProjects,
+  useQuietThreadShells,
+  useServerConfigs,
+} from "../state/entities";
 import {
   type EnvironmentPresentation,
   readEnvironments,
@@ -32,11 +38,14 @@ import {
   useEnvironments,
   usePrimaryEnvironmentId,
 } from "../state/environments";
+import * as queries from "../state/queries";
+import { olderSettledThreads } from "../state/threads";
 import type { Project } from "../types";
 import Sidebar from "./Sidebar";
 import { SidebarProvider } from "./ui/sidebar";
 
 vi.mock("../state/entities", { spy: true });
+vi.mock("../state/queries", { spy: true });
 vi.mock("../state/environments", { spy: true });
 vi.mock("../hooks/useHandleNewThread", { spy: true });
 vi.mock("../hooks/useNowMinute", { spy: true });
@@ -114,6 +123,44 @@ function makeProject(
 
 function localIso(localDateTime: string): string {
   return DateTime.toDate(DateTime.makeUnsafe(Date.parse(localDateTime))).toISOString();
+}
+
+function seedChatView(cleanup: DisposableStack) {
+  const previousSettings = getClientSettings();
+  cleanup.defer(() => {
+    __resetWindowSidebarModeForTests();
+    __setClientSettingsForTests(previousSettings);
+  });
+  __resetWindowSidebarModeForTests();
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    sidebarMode: "chat",
+    primaryChatEnvironmentId: ENV_A,
+  });
+  const configA = makeConfig(true, "/a/scratch");
+  const configB = makeConfig(true, "/b/scratch");
+  const configDev = makeConfig(false, "/dev/scratch");
+  const environments = [
+    makeEnvPresentation(ENV_A, "MacBook", "connected", configA),
+    makeEnvPresentation(ENV_B, "Workstation", "connected", configB),
+    makeEnvPresentation(ENV_DEV, "BuildBox", "connected", configDev),
+  ];
+  vi.mocked(useThreadRouteTarget).mockReturnValue(null);
+  vi.mocked(useConnectedEnvironmentIds).mockReturnValue([ENV_A, ENV_B, ENV_DEV]);
+  vi.mocked(useEnvironmentIdentities).mockReturnValue(
+    environments.map(({ environmentId, label }) => ({ environmentId, label })),
+  );
+  vi.mocked(useEnvironments).mockReturnValue({
+    environments,
+    isReady: true,
+  } as ReturnType<typeof useEnvironments>);
+  vi.mocked(useServerConfigs).mockReturnValue(
+    new Map([
+      [ENV_A, configA],
+      [ENV_B, configB],
+      [ENV_DEV, configDev],
+    ]),
+  );
 }
 
 describe("Sidebar Code / Chat mode", () => {
@@ -387,4 +434,100 @@ describe("Sidebar Code / Chat mode", () => {
     await expect.element(screen.getByText(chat.title, { exact: true })).toBeInTheDocument();
     expect(useUiStateStore.getState().sidebarProjectScopeKeys).toEqual([scope]);
   });
+
+  it("searches remotely only for Chat projects on offering environments", async () => {
+    using cleanup = new DisposableStack();
+    seedChatView(cleanup);
+    const scratch = makeProject(ENV_A, "scratch-a", "/a/scratch", true);
+    vi.mocked(useProjects).mockReturnValue([
+      scratch,
+      makeProject(ENV_DEV, "scratch-dev", "/dev/scratch", true),
+      makeProject(ENV_B, "repository", "/b/repo"),
+    ]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([]);
+    using query = vi.spyOn(queries, "useThreadSearch").mockReturnValue({
+      matches: [],
+      query: "",
+      isPending: false,
+      failed: false,
+    });
+    const routeReveal = { observedKey: null, pendingKey: null };
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={routeReveal} />
+      </SidebarProvider>,
+    );
+    await screen.getByRole("combobox", { name: "Search chats" }).fill("conversation");
+    expect(query).toHaveBeenLastCalledWith([ENV_A], "conversation", { projectIds: [scratch.id] });
+
+    vi.mocked(useProjects).mockReturnValue([makeProject(ENV_A, "repo-a", "/a/repo")]);
+    await screen.rerender(
+      <SidebarProvider>
+        <Sidebar routeReveal={routeReveal} />
+      </SidebarProvider>,
+    );
+    expect(query.mock.lastCall?.[0]).toEqual([]);
+  });
+
+  it.each(["loaded child", "exhausted shelf"] as const)(
+    "does not advertise an older Chat page for the %s",
+    async (scenario) => {
+      using cleanup = new DisposableStack();
+      seedChatView(cleanup);
+      const scratch = makeProject(ENV_A, "scratch-a", "/a/scratch", true);
+      const visible = makeThreadFixture({
+        environmentId: ENV_A,
+        projectId: scratch.id,
+        id: ThreadId.make("visible"),
+        title: "Visible chat",
+      });
+      const delegated = makeThreadFixture({
+        environmentId: ENV_A,
+        projectId: scratch.id,
+        id: ThreadId.make("delegated"),
+        title: "Delegated child",
+        settledOverride: "settled",
+        settledAt: "2026-09-01T12:00:00.000Z",
+      });
+      vi.mocked(useProjects).mockReturnValue([scratch]);
+      vi.mocked(useQuietThreadShells).mockReturnValue(
+        scenario === "loaded child" ? [visible, delegated] : [visible],
+      );
+      vi.mocked(useDelegatedUnderParent).mockReturnValue(new Set([`${ENV_A}:${delegated.id}`]));
+      cleanup.defer(() => vi.mocked(useDelegatedUnderParent).mockReset());
+      const before = "2026-10-01T00:00:00.000Z";
+      const shelf = Atom.make(
+        new Map([
+          [
+            ENV_A,
+            {
+              older: { before, beforeMs: Date.parse(before), counts: new Map([[scratch.id, 1]]) },
+              pages: {
+                reads: [],
+                frontier: scenario === "loaded child" ? { settledAt: before } : null,
+                status: "pending" as const,
+              },
+            },
+          ],
+        ]),
+      );
+      const emptyShelf = Atom.make(new Map());
+      using _shelf = vi
+        .spyOn(olderSettledThreads, "shelfAtom")
+        .mockImplementation((scopes) => (scopes.length === 0 ? emptyShelf : shelf));
+
+      await using screen = await render(
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>,
+      );
+      await expect.element(screen.getByText(visible.title, { exact: true })).toBeInTheDocument();
+      await expect
+        .element(screen.getByText(delegated.title, { exact: true }))
+        .not.toBeInTheDocument();
+      await expect
+        .element(screen.getByRole("button", { name: "Show 1 more" }))
+        .not.toBeInTheDocument();
+    },
+  );
 });

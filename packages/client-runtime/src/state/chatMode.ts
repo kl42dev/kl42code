@@ -1,6 +1,7 @@
 import type {
   EnvironmentId,
   ProjectId,
+  ScopedProjectRef,
   ScopedThreadRef,
   ServerConfig,
   ServerSettings,
@@ -25,6 +26,7 @@ import type { EnvironmentCatalogState } from "./connections.ts";
 import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
 import type { OlderSettledScope } from "./olderSettledThreads.ts";
 import { isScratchProject } from "./projects.ts";
+import type { ThreadSearchScope } from "./threadSearch.ts";
 import { resolveListedAncestorThreadRef } from "./threadShell.ts";
 import { resolveThreadActivityTimestamp, toSortableTimestamp } from "./threadSort.ts";
 
@@ -487,6 +489,39 @@ export function isDraftInSidebarMode(
  * Builds older-settled history scopes that match the exact Code/Chat project partition, so Code
  * never counts or pages hidden Chat scratch projects and Chat pages only connected Chat projects.
  */
+export function buildThreadListSearchInput(input: {
+  readonly mode: SidebarMode;
+  readonly query: string;
+  readonly selectedEnvironmentId: EnvironmentId | null;
+  readonly selectedProjectRefs: ReadonlyArray<ScopedProjectRef> | null;
+  readonly projects: ReadonlyArray<EnvironmentProject>;
+  readonly context: ChatThreadClassificationContext;
+}): { readonly environmentIds: ReadonlyArray<EnvironmentId>; readonly scope: ThreadSearchScope } {
+  if (input.query.trim().length === 0) return { environmentIds: [], scope: {} };
+  const connected = [...input.context.connectedEnvironmentIds];
+  if (input.mode === "chat") {
+    const chatScopes = buildModeOlderSettledScopes({
+      mode: "chat",
+      environmentIds: connected,
+      projects: input.projects,
+      context: input.context,
+    });
+    return {
+      environmentIds: chatScopes.map((entry) => entry.environmentId),
+      scope: { projectIds: chatScopes.flatMap((entry) => entry.projectIds ?? []) },
+    };
+  }
+
+  const environmentIds = connected.filter(
+    (environmentId) =>
+      (input.selectedEnvironmentId === null || input.selectedEnvironmentId === environmentId) &&
+      (input.selectedProjectRefs === null ||
+        input.selectedProjectRefs.some((ref) => ref.environmentId === environmentId)),
+  );
+  const projectIds = input.selectedProjectRefs?.map((ref) => ref.projectId);
+  return { environmentIds, scope: projectIds?.length ? { projectIds } : {} };
+}
+
 export function buildModeOlderSettledScopes(input: {
   readonly mode: SidebarMode;
   readonly environmentIds: ReadonlyArray<EnvironmentId>;

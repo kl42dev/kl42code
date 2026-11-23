@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { Atom } from "effect/reactivity";
 import {
   buildModeOlderSettledScopes,
+  buildThreadListSearchInput,
   dateFromLocalCalendarDayKey,
   filterChatViewThreads,
   filterChatDateGroups,
@@ -24,7 +25,6 @@ import { useMemo, useState } from "react";
 import { scopedProjectKey, scopedThreadKey } from "../../lib/scopedEntities";
 import { useOlderSettledShelf, useOlderSettledShelfGrowth } from "../../state/olderSettledShelf";
 import { useFormattingLocale } from "../../i18n/I18nProvider";
-import { homeThreadSearchInput } from "../home/homeThreadList";
 import { useThreadSearch } from "../../state/queries";
 import { useThreadListSearchMatches } from "./useThreadListSearchMatches";
 import { steadyThreadListShells } from "../../state/threads";
@@ -251,7 +251,7 @@ export function useMobileModeThreadList(input: {
         : input.threads.filter((thread) => isCodeViewThread(thread, input.classificationContext)),
     [input.classificationContext, input.threads, isChatMode],
   );
-  const searchInput = homeThreadSearchInput({
+  const searchInput = buildThreadListSearchInput({
     mode: input.sidebarMode,
     query: input.searchQuery,
     selectedEnvironmentId: input.selectedEnvironmentId,

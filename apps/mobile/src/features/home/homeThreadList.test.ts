@@ -1,3 +1,4 @@
+import { buildThreadListSearchInput } from "@t3tools/client-runtime/state/chat-mode";
 import type {
   EnvironmentProject,
   EnvironmentThreadShell,
@@ -11,11 +12,7 @@ import {
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import {
-  buildHomeProjectScopes,
-  findHomeProjectScope,
-  homeThreadSearchInput,
-} from "./homeThreadList";
+import { buildHomeProjectScopes, findHomeProjectScope } from "./homeThreadList";
 import { makeThreadShellFixture } from "../../test-fixtures";
 import { buildThreadListV2Items } from "../threads/threadListV2";
 
@@ -265,17 +262,17 @@ describe("thread list search input", () => {
     },
   };
   it("searches the offering Chat projects across hosts despite a saved Code filter", () => {
-    expect(homeThreadSearchInput({ ...shared, mode: "chat", query: "message" })).toEqual({
+    expect(buildThreadListSearchInput({ ...shared, mode: "chat", query: "message" })).toEqual({
       environmentIds: [local, remote],
       scope: { projectIds: [localScratch.id, remoteScratch.id] },
     });
-    expect(homeThreadSearchInput({ ...shared, mode: "code", query: "message" })).toEqual({
+    expect(buildThreadListSearchInput({ ...shared, mode: "code", query: "message" })).toEqual({
       environmentIds: [local],
       scope: { projectIds: [repo.id] },
     });
   });
   it("leaves remote search idle until there is a query", () => {
-    expect(homeThreadSearchInput({ ...shared, mode: "chat", query: " " })).toEqual({
+    expect(buildThreadListSearchInput({ ...shared, mode: "chat", query: " " })).toEqual({
       environmentIds: [],
       scope: {},
     });
