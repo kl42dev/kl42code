@@ -23334,6 +23334,53 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     }).pipe(Effect.provide(closedWakeTestServices)),
   );
 
+  it.effect("preserves an offered child failure and reports the child left running on exit", () =>
+    Effect.gen(function* () {
+      const h = yield* makeClosedWakeHarness();
+      const failed = "child-failed";
+      const running = "child-running";
+      yield* h.start(1);
+      yield* h.settle(1, "First answer.");
+      for (const taskId of [failed, running]) {
+        yield* h.offerAndWait(
+          claudeSdkFrame({
+            ...makeSubagentTaskStartedFrame({ taskId, toolUseId: `toolu-${taskId}`, uuid: taskId }),
+            description: taskId,
+          }),
+        );
+      }
+      const failure = "Helper exited with code 137.";
+      yield* h.offerAndWait(
+        claudeSdkFrame({
+          ...makeSubagentNotificationFrame({
+            taskId: failed,
+            toolUseId: `toolu-${failed}`,
+            uuid: "child-failure",
+            summary: failure,
+          }),
+          status: "failed",
+        }),
+      );
+      const continuation = yield* Queue.take(h.continuationReceipts);
+      yield* Queue.shutdown(h.processQueues[0]!);
+      yield* h.start(2);
+      yield* h.settle(2, "Replacement answer.");
+      yield* h.start(3, { continuation });
+      yield* h.awaitTerminal(3);
+      assert.equal(continuation.detail, failure);
+      assert.deepInclude(continuation.notification, {
+        source: { kind: "subagent" },
+        outcome: "failed",
+      });
+      assert.deepEqual(
+        h.notices().map(({ title, runId }) => ({ title, runId })),
+        [{ title: 'Subagent "child-running" was stopped', runId: null }],
+      );
+      assert.lengthOf(h.continuationRequests, 1);
+      assert.isFalse(yield* h.hasPendingBackgroundWork);
+    }).pipe(Effect.provide(closedWakeTestServices)),
+  );
+
   it.effect.each(["crash", "Stop"] as const)(
     "attaches a closed command notice to the active run on %s",
     (reason) =>
@@ -23363,7 +23410,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           h.notices().map(({ runId, providerTurnId, title }) => ({ runId, providerTurnId, title })),
           [
             {
-              runId: "run-closed-wake-2",
+              runId: RunId.make("run-closed-wake-2"),
               providerTurnId: active.id,
               title: 'Command "Active command" was stopped',
             },
@@ -23471,16 +23518,21 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       yield* h.start(3, { modelSelection, continuation });
       yield* h.awaitTerminal(3);
       const replayed = h.events.slice(before.events);
+      const replayCounts = {
+        limits: limitUpdates.length - before.limits,
+        mcpCalls: mcpCalls - before.mcpCalls,
+      };
       const [liveChildReply] = makeSubagentAssistantFrames({
         parentToolUseId: liveChildTool,
         uuid: "live-child-reply",
         text: "Current subagent reply.",
       });
       yield* h.offerAndWait(liveChildReply!);
+      yield* h.start(4, { modelSelection });
+      yield* h.settle(4, "Fourth answer.");
       assert.deepEqual(
         {
-          limits: limitUpdates.length - before.limits,
-          mcpCalls: mcpCalls - before.mcpCalls,
+          ...replayCounts,
           usage: replayed.flatMap((event) =>
             event.type === "provider_turn.updated" && event.providerTurn.tokenUsage != null
               ? [event.providerTurn.tokenUsage.usedTokens]
@@ -23513,7 +23565,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             event.turnItem.text === "Historical reasoning.",
         ),
       );
-      assert.equal(h.terminalEvents().at(-1)?.status, "failed");
+      assert.equal(h.terminalEvents()[2]?.status, "failed");
       assert.isTrue(yield* h.hasPendingBackgroundWork);
     }).pipe(Effect.provide(closedWakeTestServices)),
   );
