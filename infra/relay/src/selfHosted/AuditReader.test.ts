@@ -1,15 +1,22 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- NodeHttp creates an ephemeral loopback listener for startup tests.
+import * as NodeHttp from "node:http";
+
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import { describe, expect, it } from "@effect/vitest";
 import {
   WsConnectAuditAction,
   WsConnectAuditPage,
   type WsConnectAuditTargetType,
 } from "@t3tools/contracts/wsConnectAudit";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as HttpClient from "effect/http/HttpClient";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as HttpServer from "effect/http/HttpServer";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
@@ -17,8 +24,9 @@ import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as RelayDb from "../db.ts";
+import { pruneExpiredAuditEvents } from "./AuditRecord.ts";
 import * as Database from "./Database.ts";
-import { makeSelfHostedRoutes } from "./http.ts";
+import { makeSelfHostedRoutes, startSelfHostedServer } from "./http.ts";
 import * as LocalAuth from "./LocalAuth.ts";
 import { activateTestUser } from "./testAccounts.ts";
 import { layerNativeTeamDatabase, layerTestDatabase } from "./testDatabase.ts";
@@ -481,7 +489,7 @@ describe("WS Connect audit reads", () => {
   it.effect(
     "keeps the 365-day boundary and prunes expired audit rows in bounded batches after sign-in",
     () =>
-      TestClock.setTime(Date.parse("2026-11-23T00:00:00.000Z")).pipe(
+      TestClock.setTime(Date.parse("2026-11-22T00:00:00.000Z")).pipe(
         Effect.andThen(
           Effect.gen(function* () {
             const { send, append, sql } = yield* fixture();
@@ -491,6 +499,8 @@ describe("WS Connect audit reads", () => {
               password: Redacted.make("fixture passphrase"),
             };
             yield* activateTestUser(auth, Redacted.make(token(installationAdmin)), credentials);
+            yield* auth.awaitAuditCleanup;
+            yield* TestClock.adjust("24 hours");
 
             yield* sql`
         INSERT INTO ws_connect_audit_events (occurred_at, actor_name, action, target_type, target_id, details)
@@ -532,6 +542,7 @@ describe("WS Connect audit reads", () => {
         REFERENCING OLD TABLE AS deleted FOR EACH STATEMENT EXECUTE FUNCTION record_audit_prune_batch()
       `;
             yield* auth.login(credentials);
+            yield* auth.awaitAuditCleanup;
             expect(
               yield* sql`SELECT rows_removed FROM audit_prune_batches ORDER BY rows_removed`,
             ).toEqual([{ rows_removed: 1 }, { rows_removed: 4096 }]);
@@ -542,6 +553,187 @@ describe("WS Connect audit reads", () => {
       `,
             ).toEqual([{ id: id(30) }, { id: id(31) }]);
           }).pipe(withDatabase),
+        ),
+      ),
+  );
+
+  it.effect(
+    "runs audit cleanup at most once per 24 hours without blocking concurrent sign-ins",
+    () =>
+      TestClock.setTime(Date.parse("2026-11-22T00:00:00.000Z")).pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            const db = yield* RelayDb.RelayDb;
+            const started = yield* Deferred.make<void>();
+            const release = yield* Deferred.make<void>();
+            let cleanupStarts = 0;
+            let gateNext = false;
+            const customAuthLayer = LocalAuth.makeLayer({
+              prune: Effect.gen(function* () {
+                cleanupStarts += 1;
+                if (gateNext) {
+                  yield* Deferred.succeed(started, undefined);
+                  yield* Deferred.await(release);
+                }
+                yield* pruneExpiredAuditEvents(db);
+              }),
+            });
+
+            yield* Effect.gen(function* () {
+              const { sql } = yield* fixture();
+              const auth = yield* LocalAuth.LocalAuth;
+              const adminToken = Redacted.make(token(installationAdmin));
+              const user1 = {
+                username: "signin-one",
+                password: Redacted.make("fixture passphrase 1"),
+              };
+              yield* activateTestUser(auth, adminToken, user1);
+              yield* auth.awaitAuditCleanup;
+              const invite2 = yield* auth.issueInvitation(adminToken, {
+                purpose: "activate",
+                username: "signin-two",
+              });
+              const ticket2 = yield* auth.redeemInvitation(invite2.code);
+              const invite3 = yield* auth.issueInvitation(adminToken, {
+                purpose: "activate",
+                username: "signin-three",
+              });
+              const ticket3 = yield* auth.redeemInvitation(invite3.code);
+
+              yield* TestClock.adjust("24 hours");
+              yield* sql`
+                INSERT INTO ws_connect_audit_events (occurred_at, actor_name, action, target_type, target_id, details)
+                VALUES ('2025-11-22T00:00:00Z', 'local operator', 'account.close', 'account', ${closed}, '{}')
+              `;
+              cleanupStarts = 0;
+              gateNext = true;
+
+              const grants = yield* Effect.all(
+                [
+                  auth.login(user1),
+                  auth.completeActivation(ticket2.ticket, Redacted.make("fixture passphrase 2")),
+                  auth.completeActivation(ticket3.ticket, Redacted.make("fixture passphrase 3")),
+                ],
+                { concurrency: "unbounded" },
+              );
+              expect(grants).toHaveLength(3);
+              // All three sign-ins returned before the gated cleanup finished and started only one run.
+              yield* Deferred.await(started);
+              expect(cleanupStarts).toBe(1);
+              expect(
+                yield* sql`SELECT count(*)::integer AS count FROM ws_connect_audit_events WHERE occurred_at < '2025-11-23T00:00:00Z'`,
+              ).toEqual([{ count: 1 }]);
+
+              gateNext = false;
+              yield* Deferred.succeed(release, undefined);
+              yield* auth.awaitAuditCleanup;
+              expect(
+                yield* sql`SELECT count(*)::integer AS count FROM ws_connect_audit_events WHERE occurred_at < '2025-11-23T00:00:00Z'`,
+              ).toEqual([{ count: 0 }]);
+
+              yield* TestClock.adjust("23 hours");
+              yield* auth.login(user1);
+              yield* auth.awaitAuditCleanup;
+              expect(cleanupStarts).toBe(1);
+
+              yield* TestClock.adjust("1 hour");
+              yield* auth.login(user1);
+              yield* auth.awaitAuditCleanup;
+              expect(cleanupStarts).toBe(2);
+            }).pipe(Effect.provide(customAuthLayer));
+          }).pipe(Effect.provide(realPostgres ? layerNativeTeamDatabase : layerTestDatabase)),
+        ),
+      ),
+  );
+
+  it.effect(
+    "listens before startup cleanup finishes, caps batches, and keeps running when delete fails",
+    () =>
+      TestClock.setTime(Date.parse("2026-11-23T00:00:00.000Z")).pipe(
+        Effect.andThen(
+          Effect.gen(function* () {
+            const db = yield* RelayDb.RelayDb;
+            const started = yield* Deferred.make<void>();
+            const release = yield* Deferred.make<void>();
+            const customAuthLayer = LocalAuth.makeLayer({
+              prune: Effect.gen(function* () {
+                yield* Deferred.succeed(started, undefined);
+                yield* Deferred.await(release);
+                yield* pruneExpiredAuditEvents(db, { batchRows: 5, maxBatches: 2 });
+              }),
+            });
+
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                const { sql } = yield* fixture();
+                const auth = yield* LocalAuth.LocalAuth;
+                yield* sql`
+                  INSERT INTO ws_connect_audit_events (occurred_at, actor_name, action, target_type, target_id, details)
+                  SELECT '2025-11-22T00:00:00Z', 'local operator', 'account.close', 'account', ${closed}, '{}'
+                  FROM generate_series(1, 15)
+                `;
+                const built = yield* startSelfHostedServer(
+                  NodeHttpServer.layer(() => NodeHttp.createServer(), {
+                    host: "127.0.0.1",
+                    port: 0,
+                  }),
+                );
+                const server = Context.get(built, HttpServer.HttpServer);
+                if (!("port" in server.address)) {
+                  return yield* Effect.die("Expected a TCP address");
+                }
+                const origin = `http://127.0.0.1:${server.address.port}`;
+                const client = yield* HttpClient.HttpClient;
+                yield* Deferred.await(started);
+                const health = yield* client.get(`${origin}/health`);
+                expect(health.status).toBe(200);
+                // Listener is serving while all 15 expired rows are still awaiting cleanup release.
+                expect(
+                  yield* sql`SELECT count(*)::integer AS count FROM ws_connect_audit_events WHERE occurred_at < '2025-11-23T00:00:00Z'`,
+                ).toEqual([{ count: 15 }]);
+                // Reader cutoff still hides expired rows before cleanup completes.
+                const auditWhilePruning = yield* client
+                  .get(`${origin}${installationPath}`, {
+                    headers: { authorization: `Bearer ${token(installationAdmin)}` },
+                  })
+                  .pipe(
+                    Effect.tap((response) => {
+                      expect(response.status).toBe(200);
+                      expect(response.headers["cache-control"]).toBe("no-store");
+                      return Effect.void;
+                    }),
+                    Effect.flatMap((response) => response.json),
+                    Effect.flatMap(decodePage),
+                  );
+                expect(auditWhilePruning.events).toEqual([]);
+
+                yield* Deferred.succeed(release, undefined);
+                yield* auth.awaitAuditCleanup;
+                // Fixed cap (2 batches of 5) removes 10 rows and stops with 5 left for a later run.
+                expect(
+                  yield* sql`SELECT count(*)::integer AS count FROM ws_connect_audit_events WHERE occurred_at < '2025-11-23T00:00:00Z'`,
+                ).toEqual([{ count: 5 }]);
+
+                // A failing delete during startup or sign-in cleanup never stops the relay.
+                yield* sql`
+                  CREATE FUNCTION fail_audit_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+                  BEGIN
+                    RAISE EXCEPTION 'simulated audit delete failure';
+                  END
+                  $$
+                `;
+                yield* sql`
+                  CREATE TRIGGER fail_audit_delete
+                  BEFORE DELETE ON ws_connect_audit_events
+                  FOR EACH STATEMENT EXECUTE FUNCTION fail_audit_delete()
+                `;
+                yield* auth.startAuditCleanup;
+                yield* auth.awaitAuditCleanup;
+                const healthAfterFailure = yield* client.get(`${origin}/health`);
+                expect(healthAfterFailure.status).toBe(200);
+              }),
+            ).pipe(Effect.provide(Layer.merge(customAuthLayer, FetchHttpClient.layer)));
+          }).pipe(Effect.provide(realPostgres ? layerNativeTeamDatabase : layerTestDatabase)),
         ),
       ),
   );

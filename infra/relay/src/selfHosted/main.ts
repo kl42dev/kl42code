@@ -21,15 +21,12 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
-import * as HttpRouter from "effect/http/HttpRouter";
 import * as NetAddress from "effect/net/NetAddress";
 
-import * as RelayDb from "../db.ts";
 import * as TeamHostAccessApi from "../team-hosts/TeamHostAccessApi.ts";
 import * as TeamHostSigning from "../team-hosts/TeamHostSigning.ts";
-import { pruneExpiredAuditEvents } from "./AuditRecord.ts";
 import * as Database from "./Database.ts";
-import { makeSelfHostedRoutes } from "./http.ts";
+import { startSelfHostedServer } from "./http.ts";
 import * as LocalAuth from "./LocalAuth.ts";
 
 const usage =
@@ -195,28 +192,11 @@ const serve = Effect.fn("wsConnect.cli.serve")(function* () {
     Effect.andThen(
       Effect.scoped(
         Effect.gen(function* () {
-          const db = yield* RelayDb.RelayDb;
-          yield* pruneExpiredAuditEvents(db).pipe(
-            Effect.mapError(
-              () => new CommandError({ message: "WS Connect audit cleanup failed." }),
-            ),
-          );
           const auth = yield* LocalAuth.LocalAuth;
-          yield* auth.pruneExpiredSessions.pipe(
-            Effect.catch(() => Effect.logError("WS Connect session cleanup failed")),
-            Effect.repeat(Schedule.spaced("1 hour")),
-            Effect.forkScoped,
-          );
-          return yield* Layer.launch(
-            HttpRouter.serve(
-              makeSelfHostedRoutes({
-                teamHostRoutes:
-                  teamHostSigning && TeamHostAccessApi.layerConfigured(teamHostSigning),
-                trustedProxy,
-              }),
-              { disableLogger: true },
-            ).pipe(Layer.provide(http)),
-          ).pipe(
+          yield* startSelfHostedServer(http, {
+            teamHostRoutes: teamHostSigning && TeamHostAccessApi.layerConfigured(teamHostSigning),
+            trustedProxy,
+          }).pipe(
             Effect.mapError(
               (error) =>
                 new CommandError({
@@ -227,6 +207,12 @@ const serve = Effect.fn("wsConnect.cli.serve")(function* () {
                 }),
             ),
           );
+          yield* auth.pruneExpiredSessions.pipe(
+            Effect.catch(() => Effect.logError("WS Connect session cleanup failed")),
+            Effect.repeat(Schedule.spaced("1 hour")),
+            Effect.forkScoped,
+          );
+          return yield* Effect.never;
         }),
       ),
     ),

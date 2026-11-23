@@ -52,7 +52,12 @@ import {
   requireOtherInstallationAdmin,
 } from "./AdminGuard.ts";
 import { type Failure, LocalAuthError, LocalAuthSystemError, persisted } from "./AuthErrors.ts";
-import { type AuditEvent, appendAuditEvent, pruneExpiredAuditEvents } from "./AuditRecord.ts";
+import {
+  type AuditEvent,
+  type AuditPrunerOptions,
+  appendAuditEvent,
+  makeAuditPruner,
+} from "./AuditRecord.ts";
 import { activeLegacyTeam } from "./LegacyTeam.ts";
 
 export { type Failure, LocalAuthError } from "./AuthErrors.ts";
@@ -137,6 +142,8 @@ export class LocalAuth extends Context.Service<
       userId: string,
     ) => Effect.Effect<WsConnectClosedAccount, Failure>;
     readonly pruneExpiredSessions: Effect.Effect<void, LocalAuthSystemError>;
+    readonly startAuditCleanup: Effect.Effect<boolean>;
+    readonly awaitAuditCleanup: Effect.Effect<void>;
   }
 >()("t3code-relay/selfHosted/LocalAuth") {}
 
@@ -235,8 +242,9 @@ const verifyPassword = Effect.fn("wsConnect.auth.verifyPassword")(function* (
   return expected.length === derived.length && NodeCrypto.timingSafeEqual(expected, derived);
 });
 
-const make = Effect.gen(function* () {
+const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOptions) {
   const db = yield* RelayDb.RelayDb;
+  const auditPruner = yield* makeAuditPruner(db, options);
   const loginWork = yield* Semaphore.make(1);
   const passwordWork = yield* Semaphore.make(2);
   const sessionLookups = yield* Semaphore.make(8);
@@ -543,9 +551,7 @@ const make = Effect.gen(function* () {
     );
   }, persisted("resetAdminPassword"));
 
-  const pruneAuditAfterSignIn = pruneExpiredAuditEvents(db).pipe(
-    Effect.catch(() => Effect.logError("WS Connect audit cleanup failed")),
-  );
+  const pruneAuditAfterSignIn = auditPruner.start("activity").pipe(Effect.asVoid);
 
   const login = Effect.fn("wsConnect.auth.login")(
     function* (input: DeviceLogin) {
@@ -714,7 +720,12 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         yield* requireInstallationAdmin(actor);
         const rows = yield* db
-          .select({ userId, username, state: wsConnectUsers.state, invitation: invitationColumns })
+          .select({
+            userId,
+            username,
+            state: wsConnectUsers.state,
+            invitation: invitationColumns,
+          })
           .from(wsConnectUsers)
           .leftJoin(invitations, eq(userId, invitations.userId))
           .where(or(eq(wsConnectUsers.state, "pending"), isNotNull(invitations.invitationId)))
@@ -802,7 +813,11 @@ const make = Effect.gen(function* () {
             action: "invitation.issue",
             targetType: "invitation",
             targetId: row.invitationId,
-            details: { accountId: row.userId, invitationPurpose: row.purpose, invitationsRevoked },
+            details: {
+              accountId: row.userId,
+              invitationPurpose: row.purpose,
+              invitationsRevoked,
+            },
           });
           return { invitation: invitationView(row, account.username), code: Redacted.make(code) };
         }),
@@ -907,7 +922,11 @@ const make = Effect.gen(function* () {
 
   const lockInvitationAccount = Effect.fn("wsConnect.auth.lockInvitationAccount")(function* (
     kind: InvitationCredential,
-    candidate: { readonly userId: string; readonly invitationId: string; readonly digest: string },
+    candidate: {
+      readonly userId: string;
+      readonly invitationId: string;
+      readonly digest: string;
+    },
   ) {
     const account = yield* lockUser(candidate.userId);
     const row = yield* lookupInvitation(kind, candidate.digest, candidate.invitationId);
@@ -1238,7 +1257,10 @@ const make = Effect.gen(function* () {
     updateUser,
     closeUser,
     pruneExpiredSessions,
+    startAuditCleanup: auditPruner.start("startup"),
+    awaitAuditCleanup: auditPruner.awaitIdle,
   });
 });
 
-export const layer = Layer.effect(LocalAuth, make);
+export const makeLayer = (options?: AuditPrunerOptions) => Layer.effect(LocalAuth, make(options));
+export const layer = makeLayer();
