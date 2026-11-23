@@ -8,6 +8,11 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { cn } from "~/lib/utils";
 import type { MessageResolver } from "../../i18n/messages";
 import {
+  gatewayImagesUnavailableMessage,
+  gatewayUnavailableMessage,
+  isGatewayProvider,
+} from "@t3tools/client-runtime/model-gateway-settings";
+import {
   isProviderInstancePickerReady,
   shouldShowInstanceBadge,
   type ProviderInstanceEntry,
@@ -21,6 +26,10 @@ function describeUnavailableInstance(
   // An unavailable instance (a driver this build lacks or the policy leaves out) says why instead.
   if ((!entry.enabled && entry.isAvailable) || entry.status === "disabled") {
     return resolve(msg("{label}: Disabled in settings.", { label }));
+  }
+  if (isGatewayProvider(entry.snapshot)) {
+    const message = resolve(gatewayUnavailableMessage(entry.snapshot.gatewayStatus));
+    return resolve(msg("{label}: Unavailable. {message}", { label, message }));
   }
   if (entry.status === "ready" && entry.isAvailable) {
     return label;
@@ -157,7 +166,9 @@ export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
               ? describeUnavailableInstance(entry, m)
               : isContextDisabled
                 ? (props.getDisabledInstanceTooltip?.(entry) ?? entry.displayName)
-                : entry.displayName;
+                : isGatewayProvider(entry.snapshot)
+                  ? `${entry.displayName} · ${m(gatewayImagesUnavailableMessage)}`
+                  : entry.displayName;
 
             const button = (
               <Toolbar.Button

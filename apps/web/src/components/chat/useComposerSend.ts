@@ -1,5 +1,6 @@
 import { msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { gatewayImageBlockReason } from "@t3tools/client-runtime/model-gateway-settings";
 import { m } from "~/i18n/messages";
 import { isClearComposerCommand, parseSideChatCommand } from "@t3tools/shared/composerTrigger";
 import { readWorktreeBaseBranch } from "../../worktreeRepositoryChoiceStore";
@@ -627,6 +628,14 @@ export function useComposerSend(input: ComposerSendInput) {
         sendableTerminalContexts,
         replyTo,
       });
+      const imageBlockReason = gatewayImageBlockReason(
+        sendCtx.selectedModelSelection.instanceId,
+        snapshot.images.length > 0,
+      );
+      if (imageBlockReason) {
+        setThreadError(activeThread.id, m(imageBlockReason));
+        return;
+      }
       const capabilities = liveAttachmentCapabilities(environmentId, snapshot.files);
       if (capabilities.fileBlockReason !== null) {
         setThreadError(activeThread.id, capabilities.fileBlockReason);
@@ -783,6 +792,14 @@ export function useComposerSend(input: ComposerSendInput) {
         previewAnnotations: sendContextPreviewAnnotations,
         direct: directAnnotation,
       });
+    const imageBlockReason = gatewayImageBlockReason(
+      ctxSelectedModelSelection.instanceId,
+      composerImages.length > 0,
+    );
+    if (multipleModelSelections === null && imageBlockReason) {
+      setThreadError(activeThread.id, m(imageBlockReason));
+      return;
+    }
     // A direct "send annotation" writes the draft and sends in the same tick; the reference
     // must be in the text now, not after the next render.
     const draftPrompt = directAnnotation
@@ -1043,6 +1060,14 @@ export function useComposerSend(input: ComposerSendInput) {
     })) {
       if ("error" in resolved) {
         setThreadError(threadIdForSend, resolved.error);
+        return;
+      }
+      const imageBlockReason = gatewayImageBlockReason(
+        resolved.selection.instanceId,
+        sendSnapshot.images.length > 0,
+      );
+      if (imageBlockReason) {
+        setThreadError(threadIdForSend, m(imageBlockReason));
         return;
       }
       if (composerRef.current?.validateProviderInput(resolved.text) === false) return;
