@@ -3596,6 +3596,72 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       }),
   );
 
+  it.effect(
+    "uses a pending foreign provider's held personal skill without waiting for its scan",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pending-foreign-skill-" });
+        const cwd = path.join(root, "repo");
+        const personal = yield* writeSkill(root, "ag-rule", "Held personal instructions.");
+        const project = yield* writeSkill(
+          root,
+          "ag-project",
+          "A different project's instructions.",
+        );
+        const foreign = withSnapshot(
+          providerOf("antigravity", {
+            skills: [
+              { name: "ag-rule", path: personal.file, scope: "user", enabled: true },
+              { name: "ag-project", path: project.file, scope: "project", enabled: true },
+            ],
+          }),
+          cwd,
+          [],
+        );
+        const started = yield* Deferred.make<void>();
+        const finish = yield* Deferred.make<void>();
+        const codex = ProviderInstanceId.make("codex");
+        const fixture = registryFixture({
+          discovering: ["codex", "antigravity"],
+          providers: [
+            withSnapshot(providerOf("codex", {}), cwd, []),
+            {
+              ...foreign,
+              workspaceSnapshots: [{ ...foreign.workspaceSnapshots![0]!, skillsPending: true }],
+            },
+          ],
+          onScan: (id) =>
+            id === "antigravity"
+              ? Deferred.succeed(started, undefined).pipe(Effect.andThen(Deferred.await(finish)))
+              : undefined,
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ActivePrompts.ActivePrompts;
+          const turn = service.forTurn({
+            appThread: { id: threadId, activePromptSkills: ["ag-rule", "ag-project"] },
+            instanceId: codex,
+            cwd,
+            conversationHasEarlierTurns: false,
+          });
+          const before = yield* Clock.currentTimeMillis;
+          const block = yield* turn;
+          assert.include(block, "Held personal instructions.");
+          assert.notInclude(block, "A different project's instructions.");
+          assert.equal(yield* Clock.currentTimeMillis, before);
+          assert.isTrue(yield* Deferred.isDone(started));
+          assert.isFalse(yield* Deferred.isDone(finish));
+
+          assert.include(yield* turn, "Held personal instructions.");
+          assert.deepEqual(
+            fixture.scans.map(({ instanceId }) => instanceId),
+            ["antigravity"],
+          );
+        }).pipe(Effect.provide(layerFixture(fixture)));
+      }),
+  );
+
   it.effect("binds an edit or delete to the file previewed and reports what still lists it", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

@@ -910,7 +910,13 @@ export const layer = Layer.effect(
             cold.push(provider);
             continue;
           }
-          if (snapshot !== undefined && isProviderWorkspaceSnapshotCurrent(snapshot, now)) continue;
+          if (
+            snapshot !== undefined &&
+            !isProviderSkillListPending(snapshot) &&
+            isProviderWorkspaceSnapshotCurrent(snapshot, now)
+          ) {
+            continue;
+          }
           const last = backgroundRefreshes.get(instanceKey(provider.instanceId));
           if (last !== undefined && now - last < PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS) continue;
           backgroundRefreshes.set(instanceKey(provider.instanceId), now);
@@ -932,7 +938,7 @@ export const layer = Layer.effect(
             .map((provider) => ({
               instanceId: provider.instanceId,
               status: "ready" as const,
-              skills: heldSkills(provider, cwd, scanCwd ?? undefined, now).filter((skill) =>
+              skills: heldSkills(provider, cwd, scanCwd ?? undefined, now, true).filter((skill) =>
                 lookup.has(activePromptSkillKey(skill.name)),
               ),
             })),
