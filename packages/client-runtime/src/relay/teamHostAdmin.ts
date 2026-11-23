@@ -414,6 +414,8 @@ interface TeamScopeCache {
   links: ReadonlyArray<TeamHostScopedLink> | null;
   members: ReadonlyArray<WsConnectTeamMember> | null;
   enrollments: ReadonlyArray<TeamHostEnrollmentRecord> | null;
+  readonly loadedRole: WsConnectMyTeam["role"];
+  readonly loadedAsInstallationAdmin: boolean;
 }
 
 export function createTeamHostAdminController(input: {
@@ -576,13 +578,10 @@ export function createTeamHostAdminController(input: {
       enrollment,
     ];
     if (state.multiTeamSupported && state.selectedTeamId !== null) {
-      const cached = teamCache.get(state.selectedTeamId) ?? {
-        links: state.teamLinks,
-        members: state.teamMembers,
-        enrollments: null,
-      };
-      cached.enrollments = nextEnrollments;
-      teamCache.set(state.selectedTeamId, cached);
+      const cached = teamCache.get(state.selectedTeamId);
+      if (cached) {
+        cached.enrollments = nextEnrollments;
+      }
     }
     update({ enrollments: nextEnrollments });
   };
@@ -620,7 +619,7 @@ export function createTeamHostAdminController(input: {
     }
   }
 
-  async function loadGrants(epoch = scopeEpoch) {
+  async function loadGrants(epoch = scopeEpoch, force = false) {
     if (state.multiTeamSupported) {
       const team = selectedTeam();
       const enrollmentId = activeEnrollmentId();
@@ -639,6 +638,9 @@ export function createTeamHostAdminController(input: {
       const cached = grantCache.get(key);
       if (cached && cached.approvalId !== link.approvalId) {
         grantCache.delete(key);
+      } else if (!force && cached && cached.approvalId === link.approvalId) {
+        update({ grants: cached.grants, grantsApprovalId: cached.approvalId, grantError: null });
+        return;
       }
       update({ grants: null, grantsApprovalId: null, grantError: null });
       try {
@@ -693,7 +695,13 @@ export function createTeamHostAdminController(input: {
   async function loadScopedTeam(team: WsConnectMyTeam, epoch: number) {
     const isAdmin = team.role === "admin";
     const isInstallAdmin = isInstallationAdminNow();
-    const cacheEntry: TeamScopeCache = { links: null, members: null, enrollments: null };
+    const cacheEntry: TeamScopeCache = {
+      links: null,
+      members: null,
+      enrollments: null,
+      loadedRole: team.role,
+      loadedAsInstallationAdmin: isInstallAdmin,
+    };
     try {
       const [directoryResult, membersResult, enrollmentsResult] = await Promise.all([
         isAdmin && relay.listTeamDirectory
@@ -755,7 +763,7 @@ export function createTeamHostAdminController(input: {
       if (pendingLinkSecret && pendingLinkSecret.teamId !== team.id) {
         clearPendingLink();
       }
-      await loadGrants(epoch);
+      await loadGrants(epoch, true);
     } catch (error) {
       if (epoch !== scopeEpoch || state.selectedTeamId !== team.id) return;
       const reason = describeError(error);
@@ -1041,6 +1049,8 @@ export function createTeamHostAdminController(input: {
     },
     refresh: () =>
       runLoad(async (epoch) => {
+        teamCache.clear();
+        grantCache.clear();
         if (review && !review.acceptance && !review.host.isCurrent()) expireReview();
         await Promise.all([
           loadRelay(epoch),
@@ -1056,17 +1066,25 @@ export function createTeamHostAdminController(input: {
         expireReview();
         clearPendingLink();
         const cached = teamCache.get(team.id);
+        const cacheCurrent =
+          cached !== undefined &&
+          cached.loadedRole === team.role &&
+          cached.loadedAsInstallationAdmin === isInstallationAdminNow();
         update({
           selectedTeamId: team.id,
-          teamLinks: cached?.links ?? null,
-          teamMembers: cached?.members ?? null,
-          enrollments: cached?.enrollments ?? null,
+          teamLinks: cacheCurrent ? cached.links : null,
+          teamMembers: cacheCurrent ? cached.members : null,
+          enrollments: cacheCurrent ? cached.enrollments : null,
           grants: null,
           grantsApprovalId: null,
           grantError: null,
           relayError: null,
           detachResult: null,
         });
+        if (cacheCurrent) {
+          await loadGrants(epoch, false);
+          return;
+        }
         await loadScopedTeam(team, epoch);
       }),
     select: (environmentId: EnvironmentId) =>
@@ -1564,13 +1582,10 @@ export function createTeamHostAdminController(input: {
           ...(state.teamLinks ?? []).filter((link) => link.enrollmentId !== completed.enrollmentId),
           completed,
         ];
-        const cached = teamCache.get(team.id) ?? {
-          links: nextLinks,
-          members: state.teamMembers,
-          enrollments: state.enrollments,
-        };
-        cached.links = nextLinks;
-        teamCache.set(team.id, cached);
+        const cached = teamCache.get(team.id);
+        if (cached) {
+          cached.links = nextLinks;
+        }
         update({
           teamLinks: nextLinks,
           selectedEnrollmentId: completed.enrollmentId,

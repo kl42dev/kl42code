@@ -746,6 +746,7 @@ describe("team host administration", () => {
   it("drops a late response from team A after switching to team B and rejects older hosts for extra links", async () => {
     const teamA = "11111111-1111-4111-8111-111111111111";
     const teamB = "22222222-2222-4222-8222-222222222222";
+    const teamADirectoryStarted = Promise.withResolvers<void>();
     const teamADirectory =
       Promise.withResolvers<
         Awaited<ReturnType<NonNullable<TeamHostRelayAdmin["listTeamDirectory"]>>>
@@ -760,7 +761,10 @@ describe("team host administration", () => {
       ]),
       listTeamMembers: vi.fn(async () => []),
       listTeamDirectory: vi.fn(async (_headers, selectedTeamId) => {
-        if (selectedTeamId === teamA) return teamADirectory.promise;
+        if (selectedTeamId === teamA) {
+          teamADirectoryStarted.resolve();
+          return teamADirectory.promise;
+        }
         return {
           teamId: teamB,
           hosts: [],
@@ -798,7 +802,8 @@ describe("team host administration", () => {
     });
 
     const firstRefresh = controller.refresh();
-    await vi.waitFor(() => expect(controller.getSnapshot().selectedTeamId).toBe(teamA));
+    await teamADirectoryStarted.promise;
+    expect(controller.getSnapshot().selectedTeamId).toBe(teamA);
     // Switch to teamB while teamA's directory response is still in flight.
     await controller.selectTeam(teamB);
     expect(controller.getSnapshot().teamLinks?.map((l) => l.teamId)).toEqual([teamB]);
@@ -1605,5 +1610,111 @@ describe("team host administration", () => {
     await controller.setGrant(enrollmentId, memberUser, 0, "viewer");
     expect(setScopedGrant).toHaveBeenCalledOnce();
     expect(setScopedGrant.mock.calls[0]?.[4].expectedApprovalId).toBe("approval-B");
+  });
+
+  it("reuses loaded team and grant caches when switching between loaded teams without repeating reads", async () => {
+    const teamA = "11111111-1111-4111-8111-111111111111";
+    const teamB = "22222222-2222-4222-8222-222222222222";
+    const { registry, session, relay: baseRelay, host: baseHost } = setup();
+    const listTeamDirectory = vi.fn(
+      async (_headers: { authorization: string }, selectedTeamId: string) => ({
+        teamId: selectedTeamId,
+        hosts: [],
+        links: [
+          {
+            teamId: selectedTeamId,
+            environmentId,
+            enrollmentId,
+            approvalId: selectedTeamId === teamA ? null : "approval-b-1",
+            profile: "viewer" as const,
+            permissions: TEAM_HOST_PERMISSIONS.viewer,
+          },
+        ],
+      }),
+    );
+    const listTeamMembers = vi.fn(async () => []);
+    const listScopedEnrollments = vi.fn(
+      async (_headers: { authorization: string }, selectedTeamId: string) => ({
+        teamId: selectedTeamId,
+        enrollments: selectedTeamId === teamA ? [active] : [],
+      }),
+    );
+    const listScopedGrants = vi.fn(
+      async (_headers: { authorization: string }, selectedTeamId: string) => ({
+        approvalId: selectedTeamId === teamA ? null : "approval-b-1",
+        grants: [
+          {
+            teamId: selectedTeamId,
+            enrollmentId,
+            approvalId: selectedTeamId === teamA ? null : "approval-b-1",
+            accountId: user.userId,
+            grantId: `grant-${selectedTeamId}`,
+            version: 1,
+            enabled: true,
+            profile: "viewer" as const,
+            permissions: TEAM_HOST_PERMISSIONS.viewer,
+          },
+        ],
+      }),
+    );
+    const relay: TeamHostRelayAdmin = {
+      ...baseRelay,
+      capabilities: vi.fn(async () => ({ teamsV1: true, teamHostLinksV1: true })),
+      listMyTeams: vi.fn(async () => [
+        { id: teamA, name: "Alpha", archivedAt: null, legacyDefault: true, role: "admin" as const },
+        { id: teamB, name: "Beta", archivedAt: null, legacyDefault: false, role: "admin" as const },
+      ]),
+      listTeamDirectory,
+      listTeamMembers,
+      listScopedEnrollments,
+      listScopedGrants,
+    };
+    const host: TeamHostTrustedAdmin = {
+      ...baseHost,
+      supportsLinkApproval: true,
+      status: vi.fn(async () => ({
+        enrollment: { ...enrollment, teamId: teamA },
+        hostKeyThumbprint,
+        links: [],
+      })),
+    };
+
+    const controller = createTeamHostAdminController({
+      relay,
+      registry,
+      session,
+      host: () => host,
+    });
+    await controller.refresh();
+    await controller.select(environmentId);
+    await controller.selectTeam(teamB);
+
+    listTeamDirectory.mockClear();
+    listTeamMembers.mockClear();
+    listScopedEnrollments.mockClear();
+    listScopedGrants.mockClear();
+
+    // Switching back to Alpha and then to Beta must send zero relay reads.
+    await controller.selectTeam(teamA);
+    expect(controller.getSnapshot().selectedTeamId).toBe(teamA);
+    expect(controller.getSnapshot().teamLinks?.[0]?.teamId).toBe(teamA);
+    expect(controller.getSnapshot().grants?.[0]?.grantId).toBe(`grant-${teamA}`);
+    expect(controller.getSnapshot().grantsApprovalId).toBeNull();
+
+    await controller.selectTeam(teamB);
+    expect(controller.getSnapshot().selectedTeamId).toBe(teamB);
+    expect(controller.getSnapshot().teamLinks?.[0]?.teamId).toBe(teamB);
+    expect(controller.getSnapshot().grants?.[0]?.grantId).toBe(`grant-${teamB}`);
+    expect(controller.getSnapshot().grantsApprovalId).toBe("approval-b-1");
+
+    expect(listTeamDirectory).not.toHaveBeenCalled();
+    expect(listTeamMembers).not.toHaveBeenCalled();
+    expect(listScopedEnrollments).not.toHaveBeenCalled();
+    expect(listScopedGrants).not.toHaveBeenCalled();
+
+    // Explicit refresh invalidates caches and fetches fresh data.
+    await controller.refresh();
+    expect(listTeamDirectory).toHaveBeenCalledOnce();
+    expect(listScopedGrants).toHaveBeenCalledOnce();
   });
 });
