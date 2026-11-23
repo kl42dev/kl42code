@@ -632,7 +632,7 @@ export const openResponses = Effect.fn("GatewayResponses.open")(function* (
     decodeResponsesRequest(body, options.vendor),
   );
   const upstream = yield* Effect.suspend(() =>
-    options.upstream(route, options.apiKey, request),
+    options.upstream(route.id, options.apiKey, request),
   ).pipe(
     Effect.mapError(sanitizeFailure),
     Effect.catchDefect(() => Effect.fail(invalidUpstream)),

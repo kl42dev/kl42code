@@ -10,11 +10,12 @@ import * as Sse from "effect/encoding/Sse";
 import * as NodeHttp from "node:http";
 import * as NodeStreamConsumers from "node:stream/consumers";
 
-import { GatewayUpstreamDestination } from "./catalog.ts";
+import { findGatewayRouteById } from "./catalog.ts";
 import type { GatewayEvent, GatewayFailure, GatewayUpstream } from "./exchange.ts";
 import terminalFixture from "./fixtures/responses-terminal.json" with { type: "json" };
 import responses from "./fixtures/responses.json" with { type: "json" };
 import { decodeResponsesRequest, encodeResponsesError, openResponses } from "./responses.ts";
+import { GatewayUpstreamTestLoopbackOrigin } from "./upstreamHttp.ts";
 
 const [firstRound, secondRound] = responses.exchanges;
 if (!firstRound || !secondRound) throw new Error("Expected two Responses exchanges");
@@ -312,10 +313,11 @@ const startLoopbackStub = Effect.fn("GatewayResponsesFixture.startStub")(functio
 
   const unavailable = { code: "upstream-unavailable" } as const;
   const upstream: GatewayUpstream = Effect.fn("GatewayResponsesFixture.upstream")(
-    function* (route, apiKey, request) {
-      const resolve = yield* GatewayUpstreamDestination;
-      const destination = resolve(route);
-      if (destination.origin !== origin) return yield* Effect.fail(unavailable);
+    function* (routeId, apiKey, request) {
+      const loopback = yield* GatewayUpstreamTestLoopbackOrigin;
+      const route = findGatewayRouteById(routeId);
+      if (loopback !== origin || Result.isFailure(route)) return yield* Effect.fail(unavailable);
+      const destination = new URL(route.success.path, loopback);
       const response = yield* Effect.acquireRelease(
         Effect.tryPromise({
           try: (signal) =>
@@ -367,7 +369,7 @@ const startLoopbackStub = Effect.fn("GatewayResponsesFixture.startStub")(functio
       metadata: { id: `resp_${string}`; createdAt: number } = fixtureMetadata,
     ) =>
       openResponses(body, { vendor: "glm", apiKey: fixtureApiKey, metadata, upstream }).pipe(
-        Effect.provideService(GatewayUpstreamDestination, (route) => new URL(route.path, origin)),
+        Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin),
       ),
   };
 });
