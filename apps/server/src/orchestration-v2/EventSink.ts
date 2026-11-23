@@ -38,10 +38,6 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
-import {
-  stripProviderSessionImageBytes,
-  stripUnservedProviderTurnItemImageBytes,
-} from "./toolOutputImageBytes.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 
 export class EventSinkWriteError extends Schema.TaggedError<EventSinkWriteError>()(
@@ -418,15 +414,8 @@ const layerBase: Layer.Layer<
       return Effect.forEach(
         events,
         (event): Effect.Effect<OrchestrationV2DomainEvent, unknown> => {
-          if (event.type === "provider-session.updated") {
-            const payload = stripProviderSessionImageBytes(event.payload);
-            return Effect.succeed(payload === event.payload ? event : { ...event, payload });
-          }
           if (event.type === "turn-item.updated") {
-            const payload =
-              event.payload.type === "error"
-                ? stripUnservedProviderTurnItemImageBytes(event.payload)
-                : event.payload;
+            const payload = event.payload;
             return turnItemPositions
               .normalize(
                 payload,
