@@ -437,17 +437,26 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
           }, context),
         guard,
       ),
-    submit: (binding: PiDurableBinding, input: PiDurableInput, guard: Guard = unguarded) =>
+    submit: (
+      binding: PiDurableBinding,
+      input: PiDurableInput,
+      guard: Guard = unguarded,
+      admission: "open" | "existing-work-only" = "open",
+    ) =>
       use(
         binding,
         async (session, storage) => {
           const { conversation, harness, instanceId } = session;
-          const model = (await harness.snapshot(AgentDoc, conversation.id, context))?.model;
-          await observe(session, storage);
+          const allowNewWork = admission === "open";
+          const model = allowNewWork
+            ? (await harness.snapshot(AgentDoc, conversation.id, context))?.model
+            : undefined;
+          if (allowNewWork) await observe(session, storage);
           await conversation.commit(
             (tx) =>
               admitNativeInput(tx, conversation, binding, instanceId, input, () => {
                 guard();
+                if (!allowNewWork) throw new HostError({ code: "replacement-blocked" });
                 assertReady(storage);
                 if (!acceptsModel(model)) throw new HostError({ code: "model-unavailable" });
               }),

@@ -114,10 +114,14 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
             await sessions.configure(command.body.binding, command.body.model, guard);
             return { method: command.method };
           case "submit":
-            assertAdmission();
             return {
               method: command.method,
-              receipt: await sessions.submit(command.body.binding, command.body.input, guard),
+              receipt: await sessions.submit(
+                command.body.binding,
+                command.body.input,
+                guard,
+                admission,
+              ),
             };
           case "lookup-admission":
             return {
@@ -143,7 +147,6 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
               ),
             };
           case "resume":
-            assertAdmission();
             return {
               method: command.method,
               resumed: await sessions.resume(command.body.binding, guard),
