@@ -179,3 +179,41 @@ live("allows retry and explicit resume while an existing-work controller drains 
     }
   }),
 );
+
+live("drops a conversation's replay buffer when its last subscriber leaves", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const host = await serveHost(home.input, { native: await offlineRuntime([]) });
+    try {
+      const paths = resolveHostPaths(home.input.paths, home.input.instanceId);
+      await using controller = await attach(paths, host.record);
+      const created = await controller.request("create", { storageId: fixtureStorageId });
+      if (created.method !== "create") throw new Error("Expected a created binding");
+      const { binding } = created;
+      const first = await controller.request("subscribe", { binding, subscriptionId: "first" });
+      if (first.method !== "subscribe" || first.status !== "snapshot") {
+        throw new Error("Expected the initial snapshot");
+      }
+      const { cursor } = first;
+      await expect(
+        controller.request("subscribe", { binding, subscriptionId: "second", cursor }),
+      ).resolves.toMatchObject({ status: "replay", cursor });
+      await controller.request("unsubscribe", { subscriptionId: "first" });
+      await expect(
+        controller.request("subscribe", { binding, subscriptionId: "third", cursor }),
+      ).resolves.toMatchObject({ status: "replay", cursor });
+      await controller.request("unsubscribe", { subscriptionId: "second" });
+      await controller.request("unsubscribe", { subscriptionId: "third" });
+
+      await expect(
+        controller.request("subscribe", { binding, subscriptionId: "fresh", cursor }),
+      ).resolves.toEqual({ method: "subscribe", status: "resync-required" });
+      await expect(
+        controller.request("subscribe", { binding, subscriptionId: "fresh" }),
+      ).resolves.toMatchObject({ status: "snapshot" });
+    } finally {
+      host.stop();
+      await host.finished;
+    }
+  }),
+);

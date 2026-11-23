@@ -13,7 +13,11 @@ import type { NativeFeed } from "./nativeState.ts";
 import { makeNativeSessions, type NativeRuntime } from "./sessions.ts";
 
 type Owner = Parameters<typeof makeNativeSessions>[0];
-type Subscription = { binding: PiDurableBinding; cancel: AbortController };
+type Subscription = {
+  binding: PiDurableBinding;
+  cancel: AbortController;
+  release: () => Promise<void>;
+};
 type Guard = () => void;
 const MAX_SUBSCRIPTIONS = 32;
 
@@ -24,25 +28,26 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
     const subscriptions = new Map<string, Subscription>();
     let writing = Promise.resolve();
 
-    function unsubscribe(id: string) {
+    async function unsubscribe(id: string) {
       const subscription = subscriptions.get(id);
+      if (subscription === undefined) return;
       subscriptions.delete(id);
-      subscription?.cancel.abort();
+      subscription.cancel.abort();
+      await subscription.release();
     }
 
     function close() {
-      for (const id of subscriptions.keys()) unsubscribe(id);
+      void Promise.all([...subscriptions.keys()].map(unsubscribe)).catch(() => peer.close());
     }
     void peer.closed.then(close);
 
     function follow(
       id: string,
-      binding: PiDurableBinding,
+      subscription: Subscription,
       feed: NativeFeed,
       after: PiDurableFeedCursor,
     ) {
-      const cancel = new AbortController();
-      subscriptions.set(id, { binding, cancel });
+      const { binding, cancel } = subscription;
       void (async () => {
         let cursor = after;
         while (!cancel.signal.aborted) {
@@ -65,10 +70,10 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
           cursor = frame.cursor;
         }
       })()
-        .catch(() => peer.close())
-        .finally(() => {
-          if (subscriptions.get(id)?.cancel === cancel) unsubscribe(id);
-        });
+        .finally(async () => {
+          if (subscriptions.get(id) === subscription) await unsubscribe(id);
+        })
+        .catch(() => peer.close());
     }
 
     async function dispatch(
@@ -78,10 +83,16 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
     ) {
       const command = decodeFrame(Command, request);
       let start: (() => void) | undefined;
-      const result = await run();
-      guard();
-      peer.send({ kind: "session-reply", id: request.id, result });
-      start?.();
+      let pendingSubscriptionId: string | undefined;
+      try {
+        const result = await run();
+        guard();
+        peer.send({ kind: "session-reply", id: request.id, result });
+        start?.();
+      } catch (cause) {
+        if (pendingSubscriptionId !== undefined) await unsubscribe(pendingSubscriptionId);
+        throw cause;
+      }
 
       async function run(): Promise<PiDurableSessionResult> {
         const assertAdmission = () => {
@@ -105,7 +116,7 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
                 binding.storageId === command.body.binding.storageId &&
                 binding.conversationId === command.body.binding.conversationId
               )
-                unsubscribe(id);
+                await unsubscribe(id);
             }
             await sessions.release(command.body.binding, guard);
             return { method: command.method };
@@ -179,15 +190,20 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
             if (subscriptions.has(subscriptionId) || subscriptions.size >= MAX_SUBSCRIPTIONS) {
               throw new HostError({ code: "session-busy" });
             }
-            const feed = await sessions.observe(binding, guard);
+            const { feed, release } = await sessions.observe(binding, guard);
+            const subscription = { binding, cancel: new AbortController(), release };
+            subscriptions.set(subscriptionId, subscription);
+            pendingSubscriptionId = subscriptionId;
             const subscribed = feed.subscribe(cursor);
-            if (subscribed.status !== "resync-required") {
-              start = () => follow(subscriptionId, binding, feed, subscribed.cursor);
+            if (subscribed.status === "resync-required") {
+              await unsubscribe(subscriptionId);
+            } else {
+              start = () => follow(subscriptionId, subscription, feed, subscribed.cursor);
             }
             return { method: command.method, ...subscribed };
           }
           case "unsubscribe":
-            unsubscribe(command.body.subscriptionId);
+            await unsubscribe(command.body.subscriptionId);
             return { method: command.method };
         }
       }

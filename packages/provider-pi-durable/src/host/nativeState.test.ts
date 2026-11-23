@@ -104,7 +104,7 @@ live("closes a feed only after its active drain finishes without starting anothe
 );
 
 live(
-  "replays a live turn after detach and reports its receipt after committed answer entries",
+  "resyncs a live turn after detach and reports its receipt after committed answer entries",
   () =>
     Effect.promise(async () => {
       using home = nativeHome();
@@ -178,15 +178,32 @@ live(
         const observed = capture(replacement.client);
         try {
           await replacement.request("open", { binding });
-          const resumed = await replacement.request("subscribe", {
+          const expired = await replacement.request("subscribe", {
             binding,
             subscriptionId: "replacement",
             cursor: snapshot.cursor,
           });
-          expect(resumed).toMatchObject({
+          expect(expired).toEqual({
             method: "subscribe",
-            status: "replay",
-            cursor: snapshot.cursor,
+            status: "resync-required",
+          });
+          const resumed = await replacement.request("subscribe", {
+            binding,
+            subscriptionId: "replacement",
+          });
+          if (resumed.method !== "subscribe" || resumed.status !== "snapshot") {
+            throw new Error("Expected a new subscription barrier");
+          }
+          const recovered = await replacement.request("history", {
+            binding,
+            query: {
+              order: "ascending",
+              after: snapshot.committedEntry,
+              through: resumed.committedEntry,
+            },
+          });
+          expect(recovered).toMatchObject({
+            page: { rows: [{ entry: { kind: "user", identity: fixtureInput.identity } }] },
           });
           finish.resolve("A committed offline answer.");
           await observed.until(
@@ -238,7 +255,7 @@ live(
       const sessions = makeNativeSessions(owner, await offlineRuntime([]));
       try {
         const { binding } = await sessions.create(fixtureStorageId);
-        const feed = await sessions.observe(binding);
+        const { feed } = await sessions.observe(binding);
         const initial = feed.subscribe();
         if (initial.status !== "snapshot") throw new Error("Expected initial snapshot");
         const { signal } = new AbortController();
@@ -289,7 +306,7 @@ live(
         await sessions.release(binding);
         expect(feed.subscribe()).toEqual({ status: "resync-required" });
         await sessions.open(binding);
-        const reopened = await sessions.observe(binding);
+        const { feed: reopened } = await sessions.observe(binding);
         expect(reopened.subscribe(snapshot.cursor)).toEqual({ status: "resync-required" });
 
         const child = await sessions.withSession(
@@ -322,6 +339,9 @@ live(
             )
           ).scheduling,
         ).toBe("paused");
+        const { feed: childFeed } = await sessions.observe(childBinding);
+        await sessions.release(childBinding);
+        expect(childFeed.subscribe()).toEqual({ status: "resync-required" });
       } finally {
         await sessions.interruptAndClose();
         owner.release();

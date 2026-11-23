@@ -68,12 +68,17 @@ export interface NativeSession {
   ) => ReturnType<NativeStorage["findLatestHeadMarker"]>;
 }
 
+interface ObservedFeed {
+  readonly feed: NativeFeed;
+  subscribers: number;
+}
+
 interface Storage {
   readonly harness: Harness;
   readonly db: NativeStorage;
   readonly graph: TaskGraphWatch;
   readonly graphListeners: Set<(value: TaskGraph) => void>;
-  readonly feeds: Map<number, Promise<NativeFeed>>;
+  readonly feeds: Map<number, ObservedFeed>;
   readonly bound: Set<number>;
   requiresResume: boolean;
 }
@@ -183,9 +188,18 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     return result;
   }
 
+  async function closeFeed(storage: Storage, conversationId: number) {
+    const observed = storage.feeds.get(conversationId);
+    storage.feeds.delete(conversationId);
+    await observed?.feed.close();
+  }
+
+  function closeFeeds(storage: Storage) {
+    return Promise.all([...storage.feeds.keys()].map((id) => closeFeed(storage, id)));
+  }
+
   async function closeStorage(slot: Slot, storage: Storage) {
-    const feeds = await Promise.all(storage.feeds.values());
-    await Promise.all(feeds.map((feed) => feed.close()));
+    await closeFeeds(storage);
     await storage.graph.stop();
     await storage.harness.close(context);
     slot.storage = undefined;
@@ -231,7 +245,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
         db,
         graph,
         graphListeners: new Set<(graph: TaskGraph) => void>(),
-        feeds: new Map<number, Promise<NativeFeed>>(),
+        feeds: new Map<number, ObservedFeed>(),
         bound: new Set<number>(),
         requiresResume: tasks.length > 0 || submissions.length > 0,
       };
@@ -328,12 +342,12 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     if (storage.requiresResume) throw new HostError({ code: "resume-required" });
   }
 
-  function observe(session: NativeSession, storage: Storage) {
+  async function observe(session: NativeSession, storage: Storage) {
     const id = session.conversation.id;
     const existing = storage.feeds.get(id);
     if (existing !== undefined) return existing;
     if (storage.feeds.size >= 64) throw new HostError({ code: "session-busy" });
-    const opening = makeNativeFeed(
+    const feed = await makeNativeFeed(
       session,
       {
         value: () => storage.graph.value,
@@ -345,12 +359,10 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
         },
       },
       () => ({ epoch: owner.record.epoch, sequence: ++feedSequence }),
-    ).catch((cause) => {
-      storage.feeds.delete(id);
-      throw cause;
-    });
-    storage.feeds.set(id, opening);
-    return opening;
+    );
+    const observed = { feed, subscribers: 0 };
+    storage.feeds.set(id, observed);
+    return observed;
   }
 
   function interruptAndClose() {
@@ -388,7 +400,30 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     create: (storageId: string, guard: Guard = unguarded) =>
       bind({ storageId, conversationId: ROOT_CONVERSATION_ID }, true, guard),
     open: (binding: PiDurableBinding, guard: Guard = unguarded) => bind(binding, false, guard),
-    observe: (binding: PiDurableBinding, guard: Guard = unguarded) => use(binding, observe, guard),
+    observe: (binding: PiDurableBinding, guard: Guard = unguarded) =>
+      use(
+        binding,
+        async (session, storage) => {
+          const observed = await observe(session, storage);
+          observed.subscribers++;
+          let released = false;
+          return {
+            feed: observed.feed,
+            async release() {
+              if (released) return;
+              released = true;
+              const { storageId, conversationId } = binding;
+              const slot = slots.get(storageId);
+              if (slot?.storage !== storage) return;
+              await enqueue(storageId, slot, async () => {
+                if (storage.feeds.get(conversationId) !== observed) return;
+                if (--observed.subscribers === 0) await closeFeed(storage, conversationId);
+              });
+            },
+          };
+        },
+        guard,
+      ),
     detach() {
       return Promise.all(
         [...slots].map(([id, slot]) =>
@@ -396,6 +431,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
             const storage = slot.storage;
             if (storage === undefined) return;
             storage.bound.clear();
+            await closeFeeds(storage);
             await closeIfIdle(slot, storage);
           }),
         ),
@@ -409,6 +445,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
         const storage = slot.storage;
         if (storage === undefined) return;
         storage.bound.delete(binding.conversationId);
+        await closeFeed(storage, binding.conversationId);
         await closeIfIdle(slot, storage);
       });
     },
