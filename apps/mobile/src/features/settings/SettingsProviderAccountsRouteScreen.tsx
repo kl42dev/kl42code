@@ -16,7 +16,7 @@ import {
 } from "@t3tools/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { useIsFocused } from "@react-navigation/native";
-import { useRef, useState } from "react";
+import { useRef, useState, type ComponentRef } from "react";
 import { Pressable, ScrollView, TextInput, useWindowDimensions, View } from "react-native";
 import { tryOpenExternalUrl } from "../../lib/openExternalUrl";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -55,13 +55,22 @@ export function SettingsProviderAccountsRouteScreen() {
   const [gatewayEditorEnvironment, setGatewayEditorEnvironment] = useState<EnvironmentId | null>(
     null,
   );
+  const scrollView = useRef<ComponentRef<typeof ScrollView>>(null);
   const scope = JSON.stringify(selectedTargets.map((target) => target.environmentId).sort());
   const permittedEnvironments = useEnvironmentsWithScope(selectedTargets, AuthProvidersManageScope);
   const providersByEnvironment = useAtomValue(environmentPresentations.providersByEnvironmentAtom);
   const insets = useSafeAreaInsets();
+  function revealGatewayPreset(card: ComponentRef<typeof View>) {
+    const scroll = scrollView.current;
+    const content = scroll?.getInnerViewRef();
+    if (scroll && content) {
+      card.measureLayout(content, (_x, y) => scroll.scrollTo({ y, animated: true }));
+    }
+  }
   return (
     <SettingsScreen title={gt("Providers")} menus={[environmentMenu]}>
       <ScreenScrollView
+        ref={scrollView}
         className="flex-1"
         contentInsetAdjustmentBehavior="automatic"
         contentContainerClassName="gap-6 px-5 pt-4"
@@ -98,6 +107,7 @@ export function SettingsProviderAccountsRouteScreen() {
                 providers={providersByEnvironment.get(environment.environmentId) ?? []}
                 editorActive={focused && gatewayEditorEnvironment === environment.environmentId}
                 onOpenEditor={() => setGatewayEditorEnvironment(environment.environmentId)}
+                onRevealPreset={revealGatewayPreset}
               />
             </SettingsSection>
           ))

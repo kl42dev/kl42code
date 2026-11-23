@@ -1,4 +1,4 @@
-import { GatewayStatus } from "./modelGateway.ts";
+import { GatewayPreset, GatewayStatus } from "./modelGateway.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { AcpRegistryUrlAuthAction } from "./acpRegistry.ts";
@@ -870,6 +870,8 @@ export const ServerEventLoopStall = Schema.Struct({
 });
 export type ServerEventLoopStall = typeof ServerEventLoopStall.Type;
 
+const ModelGatewayConfiguredVendors = Schema.optionalKey(ForwardCompatibleArray(GatewayPreset));
+
 export const ServerConfig = Schema.Struct({
   libraryPortable: Schema.optionalKey(Schema.Literal(1)),
   libraryManagement: Schema.optionalKey(Schema.Literal(1)),
@@ -892,6 +894,8 @@ export const ServerConfig = Schema.Struct({
   directEndpoints: Schema.optionalKey(ForwardCompatibleArray(ServerDirectEndpoint)),
   observability: ServerObservability,
   settings: ServerSettings,
+  /** Credential presence by vendor, including keys kept after the last preset was removed. */
+  modelGatewayConfiguredVendors: ModelGatewayConfiguredVendors,
   /** Present when an administrator's policy file manages this environment. */
   managedPolicy: Schema.optionalKey(ManagedPolicySummary),
   shellResumeCompletionMarker: Schema.optionalKey(Schema.Boolean),
@@ -1007,6 +1011,7 @@ export type ServerConfigProviderStatusDeltasPayload =
 
 export const ServerConfigSettingsUpdatedPayload = Schema.Struct({
   settings: ServerSettings,
+  modelGatewayConfiguredVendors: ModelGatewayConfiguredVendors,
 });
 export type ServerConfigSettingsUpdatedPayload = typeof ServerConfigSettingsUpdatedPayload.Type;
 

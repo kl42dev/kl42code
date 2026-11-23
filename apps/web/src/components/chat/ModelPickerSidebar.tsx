@@ -28,7 +28,9 @@ function describeUnavailableInstance(
     return resolve(msg("{label}: Disabled in settings.", { label }));
   }
   if (isGatewayProvider(entry.snapshot)) {
-    const message = resolve(gatewayUnavailableMessage(entry.snapshot.gatewayStatus));
+    const message = resolve(
+      gatewayUnavailableMessage(entry.snapshot.gatewayStatus, entry.snapshot.driver),
+    );
     return resolve(msg("{label}: Unavailable. {message}", { label, message }));
   }
   if (entry.status === "ready" && entry.isAvailable) {

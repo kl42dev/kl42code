@@ -19,6 +19,7 @@ import {
   gatewayPresetRows,
   gatewayPresetStatusMessage,
   gatewayVendorKeyConfigured,
+  gatewayVendorRows,
   modelGatewaySettingsAccess,
   takeGatewayKey,
 } from "./modelGatewaySettings.ts";
@@ -98,11 +99,40 @@ describe("gateway settings", () => {
     expect(mFallback(gatewayPresetStatusMessage(preset!))).toMatch(/waiting for/i);
   });
 
+  it("prefers a reported preset key status and falls back to vendor presence", () => {
+    const [present] = gatewayPresetRows(instances, [
+      { instanceId: codexId, driver: ProviderDriverKind.make("codex"), gatewayStatus: configured },
+    ]);
+    const pending = { ...present!, status: undefined };
+    const missing = {
+      ...present!,
+      status: {
+        preset: "kimi",
+        readiness: "unavailable",
+        reason: "missing-key",
+        keyConfigured: false,
+      } satisfies GatewayStatus,
+    };
+
+    expect(gatewayVendorKeyConfigured([present!], "kimi", [])).toBe(true);
+    expect(gatewayVendorKeyConfigured([missing], "kimi", ["kimi"])).toBe(false);
+    expect(gatewayVendorKeyConfigured([pending], "kimi", ["kimi"])).toBe(true);
+    expect(gatewayVendorKeyConfigured([pending], "kimi", ["glm"])).toBe(false);
+    expect(gatewayVendorKeyConfigured([pending], "kimi")).toBeUndefined();
+  });
+
+  it("lists stored keys without presets and omits vendors with neither", () => {
+    expect(gatewayVendorRows([], ["glm"])).toEqual([
+      { vendor: "glm", presets: [], keyConfigured: true },
+    ]);
+    expect(gatewayVendorRows([], [])).toEqual([]);
+    expect(gatewayVendorRows([])).toEqual([]);
+  });
+
   it.each([
     ["disabled", /enable/i],
     ["missing-key", /coding plan key/i],
     ["runtime-missing", /install/i],
-    ["unsupported-version", /version/i],
     ["managed-endpoint", /endpoint/i],
     ["managed-policy", /policy/i],
   ] as const)("explains %s readiness", (reason, message) => {
@@ -115,6 +145,25 @@ describe("gateway settings", () => {
     ]);
     expect(mFallback(gatewayPresetStatusMessage(preset!))).toMatch(message);
   });
+
+  it.each([
+    ["codex", "Codex 0.171.0-alpha.13", "Claude Code"],
+    ["claudeAgent", "Claude Code 2.1.330 with Agent SDK 0.3.321", "Codex"],
+  ] as const)(
+    "uses only the %s pin when the preset's runtime is unsupported",
+    (harness, pin, other) => {
+      const [preset] = gatewayPresetRows({ [codexId]: entry(harness, true) }, [
+        {
+          instanceId: codexId,
+          driver: ProviderDriverKind.make(harness),
+          gatewayStatus: { ...configured, readiness: "unavailable", reason: "unsupported-version" },
+        },
+      ]);
+      const message = mFallback(gatewayPresetStatusMessage(preset!));
+      expect(message).toContain(pin);
+      expect(message).not.toContain(other);
+    },
+  );
 
   it("creates a named preset and omits the mutation key when reusing an existing key", () => {
     const key = Redacted.make("fixture-key");

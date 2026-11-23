@@ -1,5 +1,6 @@
 import {
   EnvironmentId,
+  GatewayMutation,
   type AuthEnvironmentScope,
   ProviderDriverKind,
   ServerSelfUpdateError,
@@ -100,6 +101,7 @@ const snapshotEvent = (config: ServerConfig): ServerConfigStreamEvent => ({
   type: "snapshot",
   config,
 });
+const encodeGatewayMutation = Schema.encodeEffect(GatewayMutation);
 
 const TARGET = new PrimaryConnectionTarget({
   environmentId: EnvironmentId.make("environment-1"),
@@ -148,11 +150,13 @@ describe("gateway preset configuration commands", () => {
             wsBaseUrl: `wss://${destination.id}.example.test`,
           });
           const client = {
-            [WS_METHODS.serverConfigureModelGateway]: () =>
-              Effect.sync(() => {
-                writes.push(target.environmentId);
-                return {};
-              }),
+            [WS_METHODS.serverConfigureModelGateway]: (input: GatewayMutation) =>
+              encodeGatewayMutation(input).pipe(
+                Effect.map(() => {
+                  writes.push(target.environmentId);
+                  return {};
+                }),
+              ),
           } as unknown as WsRpcProtocolClient;
           const config = {
             ...CONFIG,
@@ -233,14 +237,19 @@ describe("gateway preset configuration commands", () => {
         Effect.sync(() => value.dispose()),
       );
       const configure = atoms.configureModelGateway;
-      const run = (id: string, withKey = true) => {
+      const run = (
+        id: string,
+        input: GatewayMutation = {
+          operation: "replaceVendorKey",
+          vendor: "kimi",
+          key: Redacted.make("fixture-key"),
+        },
+      ) => {
         const environmentId = EnvironmentId.make(id);
         return configure
           .run(registry, {
             environmentId,
-            input: withKey
-              ? { operation: "replaceVendorKey", vendor: "kimi", key: Redacted.make("fixture-key") }
-              : { operation: "clearVendorKey", vendor: "kimi" },
+            input,
           })
           .pipe(
             Effect.exit,
@@ -252,8 +261,20 @@ describe("gateway preset configuration commands", () => {
       expect(yield* run("no-providers")).toMatchObject({ reason: "read-only" });
       expect(yield* run("older")).toMatchObject({ reason: "unsupported" });
       expect(yield* run("plaintext")).toMatchObject({ reason: "insecure-transport" });
-      expect(yield* run("plaintext", false)).toMatchObject({ kind: "success" });
-      expect(writes).toEqual(["allowed", "plaintext"]);
+      expect(
+        yield* run("plaintext", { operation: "clearVendorKey", vendor: "kimi" }),
+      ).toMatchObject({
+        kind: "success",
+      });
+      const keylessCreate = {
+        operation: "createPreset",
+        harness: "codex",
+        preset: "kimi",
+        label: "Codex · Kimi",
+        key: undefined,
+      } as unknown as GatewayMutation;
+      expect(yield* run("plaintext", keylessCreate)).toMatchObject({ kind: "success" });
+      expect(writes).toEqual(["allowed", "plaintext", "plaintext"]);
     }),
   );
 });
@@ -1137,6 +1158,36 @@ describe("server state projection", () => {
       config: CONFIG,
     });
     expect(Option.getOrThrow(afterReconnect).config.environmentThemes).toEqual(themes);
+  });
+
+  it("applies key presence updates without losing them on ordinary settings changes", () => {
+    const initial = applyServerConfigProjection(Option.none(), snapshotEvent(CONFIG));
+    const updated = applyServerConfigProjection(initial, {
+      version: 1,
+      type: "settingsUpdated",
+      payload: { settings: CONFIG.settings, modelGatewayConfiguredVendors: ["kimi"] },
+    });
+    const settingsOnly = applyServerConfigProjection(updated, {
+      version: 1,
+      type: "settingsUpdated",
+      payload: { settings: { ...CONFIG.settings, defaultAutoPull: true } },
+    });
+    expect(Option.getOrThrow(settingsOnly).config).toMatchObject({
+      modelGatewayConfiguredVendors: ["kimi"],
+      settings: { defaultAutoPull: true },
+    });
+    const cleared = applyServerConfigProjection(settingsOnly, {
+      version: 1,
+      type: "settingsUpdated",
+      payload: {
+        settings: Option.getOrThrow(settingsOnly).config.settings,
+        modelGatewayConfiguredVendors: [],
+      },
+    });
+    expect(Option.getOrThrow(cleared).config).toMatchObject({ modelGatewayConfiguredVendors: [] });
+    expect(
+      Option.getOrThrow(applyServerConfigProjection(cleared, snapshotEvent(CONFIG))).config,
+    ).not.toHaveProperty("modelGatewayConfiguredVendors");
   });
 
   it("keeps a current welcome on ready and rejects a buffered welcome from the old session", () => {

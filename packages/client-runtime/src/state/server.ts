@@ -1551,8 +1551,12 @@ export function createServerEnvironmentAtoms<R, E>(
             ...translatableMessage(gatewayUnsupportedMessage),
           });
         }
-        if ("key" in input && session.secureOrLoopback !== true) {
+        if ("key" in input && input.key !== undefined && session.secureOrLoopback !== true) {
           return yield* new GatewayConfigurationError({ reason: "insecure-transport" });
+        }
+        if (input.operation === "createPreset" && "key" in input && input.key === undefined) {
+          const { key: _key, ...keyless } = input;
+          return yield* requestInSession(session, WS_METHODS.serverConfigureModelGateway, keyless);
         }
         return yield* requestInSession(session, WS_METHODS.serverConfigureModelGateway, input);
       }),

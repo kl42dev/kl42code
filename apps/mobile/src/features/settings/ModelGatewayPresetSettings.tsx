@@ -7,7 +7,6 @@ import {
   gatewayClearMessage,
   gatewayEndpointLabel,
   gatewayHarnessNames,
-  gatewayKeyMissingMessage,
   gatewayKeyProtectionMessage,
   gatewayKeySetMessage,
   gatewayKeyStorageMessage,
@@ -24,7 +23,9 @@ import {
   gatewaySetupShowsKey,
   gatewayUnsupportedMessage,
   gatewayVendorKeyConfigured,
+  gatewayVendorKeyStatusMessage,
   gatewayVendorNames,
+  gatewayVendorRows,
   gatewayVendors,
   modelGatewaySettingsAccess,
   type GatewayHarness,
@@ -33,10 +34,11 @@ import {
 } from "@t3tools/client-runtime/model-gateway-settings";
 import type { GatewayMutation, GatewayPreset, ServerProvider } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react-native";
-import { useRef, useState } from "react";
+import { useRef, useState, type ComponentRef } from "react";
 import { View } from "react-native";
 import { AppText as Text } from "../../components/ui/AppText";
 import { ControlPill } from "../../components/ui/ControlPill";
+import { ListActionRow } from "../../components/ui/ListActionRow";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { GatewayKeyField } from "./components/GatewayKeyField";
@@ -80,11 +82,61 @@ function GatewayKeyNotice({ environment }: { readonly environment: SettingsTarge
   );
 }
 
+function GatewayClearKeyConfirmation({
+  environment,
+  vendor,
+  presets,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  readonly environment: SettingsTarget;
+  readonly vendor: GatewayPreset;
+  readonly presets: readonly GatewayPresetRow[];
+  readonly busy: boolean;
+  readonly onCancel: () => void;
+  readonly onConfirm: () => void;
+}) {
+  const gt = useGT();
+  const m = useMessages();
+  return (
+    <>
+      <Text className="font-t3-medium text-foreground">
+        {m(gatewayClearMessage, {
+          vendor: gatewayVendorNames[vendor],
+          environment: environment.label,
+        })}
+      </Text>
+      {presets.length > 0 ? (
+        <>
+          <Text textRole="footnote" className="text-foreground-muted">
+            {m(gatewayClearImpactMessage)}
+          </Text>
+          {presets.map((preset) => (
+            <Text key={preset.instanceId} textRole="footnote" className="text-foreground-muted">
+              {preset.label}
+            </Text>
+          ))}
+        </>
+      ) : null}
+      <View className="flex-row flex-wrap justify-end gap-2">
+        <ControlPill variant="pill" label={gt("Cancel")} disabled={busy} onPress={onCancel} />
+        <ControlPill variant="pill" label={gt("Clear key")} disabled={busy} onPress={onConfirm} />
+      </View>
+    </>
+  );
+}
+
 type Editor =
   | { readonly kind: "create" }
   | {
-      readonly kind: "key" | "clear" | "remove";
+      readonly kind: "key" | "remove";
       readonly instanceId: GatewayPresetRow["instanceId"];
+    }
+  | {
+      readonly kind: "clear";
+      readonly vendor: GatewayPreset;
+      readonly instanceId?: GatewayPresetRow["instanceId"];
     };
 
 export function ModelGatewayPresetSettings({
@@ -92,11 +144,13 @@ export function ModelGatewayPresetSettings({
   providers,
   editorActive,
   onOpenEditor,
+  onRevealPreset,
 }: {
   readonly environment: SettingsTarget;
   readonly providers: readonly ServerProvider[];
   readonly editorActive: boolean;
   readonly onOpenEditor: () => void;
+  readonly onRevealPreset: (card: ComponentRef<typeof View>) => void;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -108,7 +162,9 @@ export function ModelGatewayPresetSettings({
     allowed,
   );
   const presets = gatewayPresetRows(environment.serverConfig.settings.providerInstances, providers);
+  const configuredVendors = environment.serverConfig.modelGatewayConfiguredVendors;
   const harnesses = availableGatewayHarnesses(environment.serverConfig.managedPolicy);
+  const presetCards = useRef(new Map<GatewayPresetRow["instanceId"], ComponentRef<typeof View>>());
   const [editor, setEditor] = useState<Editor | null>(null);
   const { busy, error, setError, run } = usePresetWrite(environment);
   const editing = editorActive && access === "editable" ? editor : null;
@@ -123,6 +179,10 @@ export function ModelGatewayPresetSettings({
   async function submit(input: GatewayMutation) {
     const result = await run(input);
     if (result?.kind === "success") setEditor(null);
+  }
+
+  function clearVendorKey(vendor: GatewayPreset) {
+    void submit({ operation: "clearVendorKey", vendor });
   }
 
   return (
@@ -156,14 +216,72 @@ export function ModelGatewayPresetSettings({
           onClose={() => setEditor((current) => (current === editing ? null : current))}
         />
       )}
+      {gatewayVendorRows(presets, configuredVendors).map(
+        ({ vendor, keyConfigured, presets: vendorPresets }) => (
+          <View key={vendor} className="gap-1 border-t border-border-subtle pt-3">
+            <Text className="font-t3-medium text-foreground">{gatewayVendorNames[vendor]}</Text>
+            <Text textRole="footnote" className="text-foreground-muted">
+              {m(gatewayVendorKeyStatusMessage(keyConfigured))}
+            </Text>
+            {vendorPresets.map((preset) => (
+              <ListActionRow
+                key={preset.instanceId}
+                label={preset.label}
+                description={m(gatewayPresetStatusMessage(preset))}
+                onPress={() => {
+                  if (
+                    editor &&
+                    (editor.kind === "create" || editor.instanceId !== preset.instanceId)
+                  ) {
+                    open(null);
+                  }
+                  const card = presetCards.current.get(preset.instanceId);
+                  if (card) onRevealPreset(card);
+                }}
+              />
+            ))}
+            {vendorPresets.length === 0 && access === "editable" ? (
+              editing?.kind === "clear" &&
+              editing.vendor === vendor &&
+              editing.instanceId === undefined ? (
+                <GatewayClearKeyConfirmation
+                  environment={environment}
+                  vendor={vendor}
+                  presets={vendorPresets}
+                  busy={busy}
+                  onCancel={() => open(null)}
+                  onConfirm={() => clearVendorKey(vendor)}
+                />
+              ) : (
+                <View className="flex-row flex-wrap">
+                  <ControlPill
+                    variant="pill"
+                    label={gt("Clear key")}
+                    disabled={busy}
+                    onPress={() => open({ kind: "clear", vendor })}
+                  />
+                </View>
+              )
+            ) : null}
+          </View>
+        ),
+      )}
       {presets.map((preset) => {
-        const keyConfigured = gatewayVendorKeyConfigured(presets, preset.vendor);
+        const keyConfigured = gatewayVendorKeyConfigured(presets, preset.vendor, configuredVendors);
         const action =
           editing?.kind !== "create" && editing?.instanceId === preset.instanceId
             ? editing.kind
             : null;
         return (
-          <View key={preset.instanceId} className="gap-2 border-t border-border-subtle pt-3">
+          <View
+            key={preset.instanceId}
+            collapsable={false}
+            ref={(card) => {
+              if (card) presetCards.current.set(preset.instanceId, card);
+              else presetCards.current.delete(preset.instanceId);
+            }}
+            className="gap-2 border-t border-border-subtle pt-3"
+          >
             <Text className="font-t3-medium text-foreground">{preset.label}</Text>
             <Text textRole="footnote" className="text-foreground-muted">
               {m(gatewayEndpointLabel)} · {m(gatewayPresetStatusMessage(preset))}
@@ -173,7 +291,7 @@ export function ModelGatewayPresetSettings({
             </Text>
             {keyConfigured !== undefined ? (
               <Text textRole="footnote" className="text-foreground-muted">
-                {m(keyConfigured ? gatewayKeySetMessage : gatewayKeyMissingMessage)}
+                {m(gatewayVendorKeyStatusMessage(keyConfigured))}
               </Text>
             ) : null}
             {access === "editable" && action === null ? (
@@ -197,12 +315,14 @@ export function ModelGatewayPresetSettings({
                   disabled={busy}
                   onPress={() => open({ kind: "key", instanceId: preset.instanceId })}
                 />
-                {keyConfigured !== false ? (
+                {keyConfigured === true ? (
                   <ControlPill
                     variant="pill"
                     label={gt("Clear key")}
                     disabled={busy}
-                    onPress={() => open({ kind: "clear", instanceId: preset.instanceId })}
+                    onPress={() =>
+                      open({ kind: "clear", vendor: preset.vendor, instanceId: preset.instanceId })
+                    }
                   />
                 ) : null}
                 <ControlPill
@@ -226,52 +346,39 @@ export function ModelGatewayPresetSettings({
                   }}
                 />
               </>
-            ) : action !== null ? (
+            ) : action === "clear" ? (
+              <GatewayClearKeyConfirmation
+                environment={environment}
+                vendor={preset.vendor}
+                presets={presets.filter((row) => row.vendor === preset.vendor)}
+                busy={busy}
+                onCancel={() => open(null)}
+                onConfirm={() => clearVendorKey(preset.vendor)}
+              />
+            ) : action === "remove" ? (
               <>
                 <Text className="font-t3-medium text-foreground">
-                  {action === "clear"
-                    ? m(gatewayClearMessage, {
-                        vendor: gatewayVendorNames[preset.vendor],
-                        environment: environment.label,
-                      })
-                    : gt("Remove {preset} from {environment}?", {
-                        preset: preset.label,
-                        environment: environment.label,
-                      })}
+                  {gt("Remove {preset} from {environment}?", {
+                    preset: preset.label,
+                    environment: environment.label,
+                  })}
                 </Text>
                 <Text textRole="footnote" className="text-foreground-muted">
-                  {m(action === "clear" ? gatewayClearImpactMessage : gatewayRemoveMessage)}
+                  {m(gatewayRemoveMessage)}
                 </Text>
-                {action === "clear"
-                  ? presets
-                      .filter((row) => row.vendor === preset.vendor)
-                      .map((row) => (
-                        <Text
-                          key={row.instanceId}
-                          textRole="footnote"
-                          className="text-foreground-muted"
-                        >
-                          {row.label}
-                        </Text>
-                      ))
-                  : null}
                 <View className="flex-row flex-wrap justify-end">
                   <ControlPill
                     variant="pill"
-                    label={action === "clear" ? gt("Clear key") : gt("Remove preset")}
+                    label={gt("Remove preset")}
                     disabled={busy}
                     onPress={() =>
-                      void submit(
-                        action === "clear"
-                          ? { operation: "clearVendorKey", vendor: preset.vendor }
-                          : { operation: "removePreset", instanceId: preset.instanceId },
-                      )
+                      void submit({ operation: "removePreset", instanceId: preset.instanceId })
                     }
                   />
                 </View>
               </>
             ) : null}
-            {action !== null ? (
+            {action === "key" || action === "remove" ? (
               <View className="flex-row flex-wrap justify-end">
                 <ControlPill
                   variant="pill"
@@ -312,7 +419,11 @@ function GatewayCreateForm({
   const [vendor, setVendor] = useState<GatewayPreset>("kimi");
   const [step, setStep] = useState<GatewaySetupStep>("create");
   const { busy, error, setError, run } = usePresetWrite(environment);
-  const keyConfigured = gatewayVendorKeyConfigured(presets, vendor);
+  const keyConfigured = gatewayVendorKeyConfigured(
+    presets,
+    vendor,
+    environment.serverConfig.modelGatewayConfiguredVendors,
+  );
   const showKey = gatewaySetupShowsKey(step, keyConfigured);
 
   function changeStep(next: typeof step) {
@@ -412,7 +523,15 @@ function GatewayCreateForm({
           />
         </View>
       )}
-      <View className="flex-row flex-wrap justify-end">
+      <View className="flex-row flex-wrap justify-end gap-2">
+        {step === "replace" ? (
+          <ControlPill
+            variant="pill"
+            label={gt("Back")}
+            disabled={busy}
+            onPress={() => changeStep("conflict")}
+          />
+        ) : null}
         <ControlPill variant="pill" label={gt("Cancel")} disabled={busy} onPress={onClose} />
       </View>
     </View>

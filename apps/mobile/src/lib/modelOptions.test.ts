@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   DEFAULT_SERVER_SETTINGS,
+  MODEL_GATEWAY_DRIVER,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -77,6 +78,49 @@ describe("mobile model options", () => {
     });
     expect(isModelSelectionUnavailable(missingKey, selection, null)).toBe(true);
     expect(resolveSelectableModelSelection(missingKey, selection, null)).toBeNull();
+
+    const projectId = ProjectId.make("project-gateway");
+    const projectDisabled: ServerConfig = {
+      ...ready,
+      settings: {
+        ...DEFAULT_SERVER_SETTINGS,
+        providerInstances: {
+          [selection.instanceId]: { driver: MODEL_GATEWAY_DRIVER, enabled: true },
+        },
+        projectSettingsOverrides: {
+          [projectId]: { providerInstances: { [selection.instanceId]: { enabled: false } } },
+        },
+      },
+    };
+    expect(isModelSelectionUnavailable(projectDisabled, selection, projectId)).toBe(true);
+    expect(describeUnavailableModelSelection(projectDisabled, selection, projectId).title).toBe(
+      "Model turned off for this project",
+    );
+  });
+
+  it("distinguishes removed presets from presets waiting on a status", () => {
+    const selection = {
+      instanceId: ProviderInstanceId.make("model-gateway-removed"),
+      model: "glm-5.3",
+    };
+    const removed = { providers: [], settings: DEFAULT_SERVER_SETTINGS } as unknown as ServerConfig;
+    expect(isModelSelectionUnavailable(removed, selection, null)).toBe(true);
+    expect(describeUnavailableModelSelection(removed, selection, null).detail).toBe(
+      "This preset no longer exists on the environment.",
+    );
+
+    const pending: ServerConfig = {
+      ...removed,
+      settings: {
+        ...removed.settings,
+        providerInstances: {
+          [selection.instanceId]: { driver: MODEL_GATEWAY_DRIVER, enabled: true },
+        },
+      },
+    };
+    expect(describeUnavailableModelSelection(pending, selection, null).detail).toBe(
+      "Waiting for the environment to report preset status.",
+    );
   });
 
   it("keeps OMP models on their OMP instance with an honest fallback label", () => {

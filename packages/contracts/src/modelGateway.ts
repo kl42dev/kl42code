@@ -4,7 +4,7 @@ import * as SchemaIssue from "effect/SchemaIssue";
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 
-const GatewayPreset = Schema.Literals(["kimi", "glm"]);
+export const GatewayPreset = Schema.Literals(["kimi", "glm"]);
 export type GatewayPreset = typeof GatewayPreset.Type;
 
 const gatewayStatusFields = {

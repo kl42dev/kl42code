@@ -73,7 +73,8 @@ reasoning. Images and app-generated text such as review guides are unavailable.
 T3 Code stores one key per vendor on the selected environment. An agent with
 full access on that machine can reach the keys. Clearing a vendor's key stops
 all of its presets there. Removing a preset keeps its thread history and the
-shared key.
+shared key. After removing the vendor's last preset, you can still choose
+**Clear key** under that vendor in **Gateway presets**.
 
 ## Compact long conversations
 

@@ -8,7 +8,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type GatewayMutation,
-  type GatewayPreset,
+  GatewayPreset,
   type GatewayStatus,
   type ServerConfig,
   type ServerProvider,
@@ -28,7 +28,7 @@ import {
 export type GatewayHarness = Extract<GatewayMutation, { operation: "createPreset" }>["harness"];
 export type GatewaySetupStep = "create" | "conflict" | "replace" | "reuse";
 const gatewayHarnesses = ["codex", "claudeAgent"] as const satisfies readonly GatewayHarness[];
-export const gatewayVendors = ["kimi", "glm"] as const satisfies readonly GatewayPreset[];
+export const gatewayVendors = GatewayPreset.literals;
 export const gatewayHarnessNames: Record<GatewayHarness, string> = {
   codex: "Codex",
   claudeAgent: "Claude Code",
@@ -36,6 +36,7 @@ export const gatewayHarnessNames: Record<GatewayHarness, string> = {
 export const gatewayVendorNames: Record<GatewayPreset, string> = { kimi: "Kimi", glm: "GLM" };
 
 export const gatewayPresetsTitle = msg("Gateway presets");
+export const gatewayPresetRemovedMessage = msg("This preset no longer exists on the environment.");
 export const addGatewayPresetLabel = msg("Add gateway preset");
 export const gatewayUnsupportedMessage = msg(
   "This environment's version of T3 does not support gateway presets.",
@@ -59,7 +60,7 @@ export const gatewayKeyStorageMessage = msg(
 );
 export const gatewayKeyLabel = msg("Coding plan key");
 export const gatewayKeySetMessage = msg("A key is set");
-export const gatewayKeyMissingMessage = msg("No key is set");
+const gatewayKeyMissingMessage = msg("No key is set");
 export const gatewayEndpointLabel = msg("T3 managed gateway");
 export const gatewayOptionalKeyMessage = msg(
   "Leave the key blank to reuse a saved key or add one later.",
@@ -144,6 +145,7 @@ export function gatewayPresetRows(
 export function gatewayVendorKeyConfigured(
   presets: readonly GatewayPresetRow[],
   vendor: GatewayPreset,
+  configuredVendors?: readonly GatewayPreset[],
 ): boolean | undefined {
   let configured: boolean | undefined;
   for (const preset of presets) {
@@ -151,25 +153,56 @@ export function gatewayVendorKeyConfigured(
     if (preset.status.keyConfigured) return true;
     configured = false;
   }
-  return configured;
+  return configured ?? configuredVendors?.includes(vendor);
 }
 
 const waitingForStatus = msg("Waiting for the environment to report preset status.");
+
+export function gatewayVendorRows(
+  presets: readonly GatewayPresetRow[],
+  configuredVendors?: readonly GatewayPreset[],
+) {
+  return gatewayVendors.flatMap((vendor) => {
+    const vendorPresets = presets.filter((preset) => preset.vendor === vendor);
+    const keyConfigured = gatewayVendorKeyConfigured(vendorPresets, vendor, configuredVendors);
+    if (vendorPresets.length === 0 && keyConfigured !== true) return [];
+    return [{ vendor, presets: vendorPresets, keyConfigured }];
+  });
+}
+
+export function gatewayVendorKeyStatusMessage(keyConfigured: boolean | undefined): string {
+  if (keyConfigured === undefined) return waitingForStatus;
+  return keyConfigured ? gatewayKeySetMessage : gatewayKeyMissingMessage;
+}
+
 const unavailableMessages = {
   disabled: msg("Enable the preset to use it again."),
   "missing-key": msg("Add this vendor's coding plan key on this environment."),
   "runtime-missing": msg("Install a compatible harness on this environment."),
-  "unsupported-version": msg(
-    "This harness version cannot run the preset. Use Codex 0.171.0-alpha.13 or Claude Code 2.1.330 with Agent SDK 0.3.321.",
-  ),
+  "unsupported-version": msg("This harness version cannot run the preset."),
   "managed-endpoint": msg("Managed provider settings override the preset's endpoint."),
   "managed-policy": msg("This environment's policy prevents the preset from running."),
 } satisfies Record<Extract<GatewayStatus, { readiness: "unavailable" }>["reason"], string>;
 
-export function gatewayUnavailableMessage(status: GatewayStatus | undefined): string {
-  return status?.readiness === "unavailable"
-    ? unavailableMessages[status.reason]
-    : waitingForStatus;
+const unsupportedVersionMessages = {
+  codex: msg("This harness version cannot run the preset. Use Codex 0.171.0-alpha.13."),
+  claudeAgent: msg(
+    "This harness version cannot run the preset. Use Claude Code 2.1.330 with Agent SDK 0.3.321.",
+  ),
+} satisfies Record<GatewayHarness, string>;
+
+export function gatewayUnavailableMessage(
+  status: GatewayStatus | undefined,
+  harness: string | undefined,
+): string {
+  if (status?.readiness !== "unavailable") return waitingForStatus;
+  if (
+    status.reason === "unsupported-version" &&
+    (harness === "codex" || harness === "claudeAgent")
+  ) {
+    return unsupportedVersionMessages[harness];
+  }
+  return unavailableMessages[status.reason];
 }
 
 export function gatewayPresetStatusMessage(preset: GatewayPresetRow): string {
@@ -179,7 +212,7 @@ export function gatewayPresetStatusMessage(preset: GatewayPresetRow): string {
   }
   return preset.status?.reason === "disabled"
     ? waitingForStatus
-    : gatewayUnavailableMessage(preset.status);
+    : gatewayUnavailableMessage(preset.status, preset.harness);
 }
 
 export function gatewaySetupShowsKey(step: GatewaySetupStep, keyConfigured: boolean | undefined) {
@@ -236,7 +269,7 @@ const gatewayMutationMessages = {
   "key-already-configured": msg(
     "This environment already has a key for this vendor. Use the existing key or explicitly replace it.",
   ),
-  "preset-not-found": msg("This preset no longer exists on the environment."),
+  "preset-not-found": gatewayPresetRemovedMessage,
   "preset-policy-blocked": msg("This environment's policy blocks this preset."),
   "insecure-transport": msg(
     "Connect over HTTPS, through a secure tunnel, or from the environment itself to save a key.",
