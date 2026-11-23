@@ -47,6 +47,7 @@ import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProjectionReplay from "./testkit/ProjectionReplay.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
@@ -592,6 +593,162 @@ it.effect("skips pricing for presets even when the same model has an ordinary ra
     assert.deepEqual(pricedInstances, [directInstanceId]);
   }).pipe(Effect.provide(layerTest.pipe(Layer.provide(layerPricing))));
 });
+
+it.effect("removes a stale subscription cost on correction and projection replay", () =>
+  Effect.gen(function* () {
+    const now = DateTime.makeUnsafe("2026-01-01T00:00:00Z");
+    const sink = yield* EventSink.EventSinkV2;
+    const events = yield* EventStore.EventStoreV2;
+    const projection = yield* ProjectionStore.ProjectionStoreV2;
+    const replay = yield* ProjectionReplay.ProjectionReplay;
+    const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+    const idAllocator = yield* IdAllocator.IdAllocatorV2;
+    const sql = yield* SqlClient.SqlClient;
+    const created = yield* threadCreatedEvent(now);
+    const { threadId } = created;
+    const driver = ProviderDriverKind.make("claudeAgent");
+    const preset = ProviderInstanceId.make("model-gateway-qa-claude");
+    const direct = ProviderInstanceId.make("claude-direct");
+    yield* sink.write({ events: [created] });
+
+    const registerProviderThread = Effect.fnUntraced(function* (
+      providerInstanceId: ProviderInstanceId,
+    ) {
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId,
+        threadId,
+      });
+      const providerThreadId = ProviderThreadId.make(`provider-thread:${providerInstanceId}`);
+      yield* ingestor.ingestNormalized({
+        providerSessionId,
+        providerInstanceId,
+        threadId,
+        event: {
+          type: "provider_thread.updated",
+          driver,
+          providerThread: {
+            id: providerThreadId,
+            driver,
+            providerInstanceId,
+            providerSessionId,
+            appThreadId: threadId,
+            ownerNodeId: null,
+            nativeThreadRef: null,
+            nativeConversationHeadRef: null,
+            status: "idle",
+            firstRunOrdinal: null,
+            lastRunOrdinal: null,
+            handoffIds: [],
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+      });
+      return { providerSessionId, providerInstanceId, providerThreadId, threadId };
+    });
+    const directThread = yield* registerProviderThread(direct);
+    const presetThread = yield* registerProviderThread(preset);
+    const makeTurn = (providerThreadId: ProviderThreadId) =>
+      ({
+        id: ProviderTurnId.make(`turn:${providerThreadId}`),
+        providerThreadId,
+        nodeId: NodeId.make(`node:${providerThreadId}`),
+        runAttemptId: null,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "completed",
+        startedAt: now,
+        completedAt: now,
+        model: "glm-5.3",
+        turnTokenUsage: {
+          usageScope: "main_agent",
+          usageStatus: "complete",
+          hasSubagents: false,
+          inputTokens: 13,
+          outputTokens: 5,
+        },
+      }) as const;
+    const directTurn = makeTurn(directThread.providerThreadId);
+    const presetTurn = makeTurn(presetThread.providerThreadId);
+    const directCost = { amount: 0.25, currency: "USD", source: "providerReported" } as const;
+    const staleCost = { ...directCost, amount: 9.99 };
+    const staleEvent = {
+      id: yield* idAllocator.allocate.event({ threadId }),
+      type: "provider-turn.updated",
+      threadId,
+      occurredAt: now,
+      payload: { ...presetTurn, cost: staleCost },
+    } as const;
+
+    yield* events.append({ events: [staleEvent] });
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_provider_turns
+        (provider_turn_id, thread_id, provider_thread_id, node_id, ordinal, status, payload_json)
+      VALUES (${presetTurn.id}, ${threadId}, ${presetTurn.providerThreadId}, ${presetTurn.nodeId},
+        1, 'completed', ${JSON.stringify(staleEvent.payload)})
+    `;
+    yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET usage_totals_json = ${JSON.stringify({ inputTokens: 13, outputTokens: 5, costs: [staleCost], hasUnpricedTurns: false })}
+      WHERE thread_id = ${threadId}
+    `;
+
+    const [corrected] = yield* ingestor.ingestNormalized({
+      ...presetThread,
+      event: { type: "provider_turn.updated", driver, providerTurn: presetTurn },
+    });
+    const subscriptionTotals = { inputTokens: 13, outputTokens: 5, hasUnpricedTurns: false };
+    assert(corrected?.event.type === "provider-turn.updated");
+    assert.isUndefined(corrected.event.payload.cost);
+    assert.deepEqual(corrected.event.usageTotals, subscriptionTotals);
+
+    const live = yield* sink.write({
+      events: [
+        {
+          ...staleEvent,
+          id: yield* idAllocator.allocate.event({ threadId }),
+          usageTotals: { ...subscriptionTotals, costs: [staleCost] },
+        },
+      ],
+    });
+    assert(live[0]?.event.type === "provider-turn.updated");
+    assert.isUndefined(live[0].event.payload.cost);
+    assert.isUndefined(live[0].event.usageTotals?.costs);
+
+    for (const cost of [
+      directCost,
+      { ...directCost, amount: 0.5, source: "modelPriced" as const },
+    ]) {
+      yield* ingestor.ingestNormalized({
+        ...directThread,
+        event: { type: "provider_turn.updated", driver, providerTurn: { ...directTurn, cost } },
+      });
+    }
+    const expected = {
+      inputTokens: 26,
+      outputTokens: 10,
+      costs: [directCost],
+      hasUnpricedTurns: false,
+    };
+    const snapshot = yield* projection.getThreadProjection(threadId);
+    assert.isUndefined(snapshot.providerTurns.find(({ id }) => id === presetTurn.id)?.cost);
+    assert.deepEqual(
+      snapshot.providerTurns.find(({ id }) => id === directTurn.id)?.cost,
+      directCost,
+    );
+    assert.deepEqual(snapshot.usageTotals, expected);
+
+    assert.isTrue((yield* replay.rebuild).valid);
+    const rebuilt = yield* projection.getThreadProjection(threadId);
+    assert.deepEqual(rebuilt.providerTurns, snapshot.providerTurns);
+    assert.deepEqual(rebuilt.usageTotals, expected);
+    const bounded = yield* projection.getThreadSnapshotWindow(threadId, { rowLimit: 0 });
+    assert.deepEqual(bounded.projection.usageTotals, expected);
+  }).pipe(
+    Effect.provide(Layer.merge(layerTest, ProjectionReplay.layer.pipe(Layer.provide(layerTest)))),
+  ),
+);
 
 it.effect("uses the same cleared usage totals in a correction and its snapshots", () =>
   Effect.gen(function* () {

@@ -64,16 +64,11 @@ saved totals first, then updates them when Cursor's API responds.
 If recent work is missing or a new model shows no cost, refresh to rescan session history and
 update model pricing.
 
-Model gateway coding-plan presets (Kimi and GLM) report observed token totals in the thread Agent
-panel from upstream response usage, counted once per completed turn. Breakdowns that the harness
-wire or upstream protocol does not carry (such as cache writes on Codex presets, cache writes on
-GLM-5.3 Flash, or reasoning tokens on routes that do not report them) are left omitted or shown as
-unsupported rather than filled in with zeros. Coding-plan presets are billed as subscriptions, so T3
-discards local harness cost estimates and never labels them **Reported by the provider**. By
-default, turns show tokens only with unknown cost; T3 displays **Estimated by T3** only when a
-matching rate is configured under **Usage → Model prices** and the turn includes the full billable
-token split. Gateway presets cannot report actual vendor billing, remaining subscription quotas, or
-usage limits, and their isolated preset homes are not merged into the global **Usage** overview.
+For Kimi and GLM coding-plan presets, open the thread's **Agent** panel to see observed token
+usage. The available breakdowns depend on the provider and model. Coding plans are subscriptions.
+Preset turns contribute tokens to the thread totals and have no per-turn price. Billing and
+remaining quotas are available from the subscription provider. The global **Usage** overview
+covers regular provider history.
 
 ## Set custom model prices
 

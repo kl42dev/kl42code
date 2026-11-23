@@ -2,6 +2,7 @@ import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwarene
 import {
   MODEL_GATEWAY_INSTANCE_PREFIX,
   applyOrchestrationV2ThreadVisit,
+  isModelGatewayInstanceId,
   pendingGuestMessageCount,
 } from "@t3tools/contracts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
@@ -114,7 +115,11 @@ import {
   JAVASCRIPT_TRIM_WHITESPACE,
 } from "./deferredCommandMessage.ts";
 import { readableSearchText } from "./messageSearchIndex.ts";
-import { isTerminalProviderTurn, makeThreadUsageTotals } from "./threadUsageTotals.ts";
+import {
+  isTerminalProviderTurn,
+  makeThreadUsageTotals,
+  withoutProviderTurnCost,
+} from "./threadUsageTotals.ts";
 import {
   isFoldableWorkItem,
   isThreadHistoryUserTurn,
@@ -978,7 +983,12 @@ function attributePendingBackgroundTasks(
 function mergeProviderTurn(
   current: OrchestrationV2ProviderTurn | undefined,
   next: OrchestrationV2ProviderTurn,
+  subscription: boolean,
 ): OrchestrationV2ProviderTurn {
+  if (subscription) {
+    next = withoutProviderTurnCost(next);
+    if (current !== undefined) current = withoutProviderTurnCost(current);
+  }
   const tokenUsage = next.tokenUsage ?? current?.tokenUsage;
   if (!isTerminalProviderTurn(next)) {
     return tokenUsage === undefined ? next : { ...next, tokenUsage };
@@ -1199,7 +1209,11 @@ export function applyToProjection(
           ),
         ),
       };
-    case "provider-turn.updated":
+    case "provider-turn.updated": {
+      const instanceId =
+        event.providerInstanceId ??
+        base.providerThreads.find((thread) => thread.id === event.payload.providerThreadId)
+          ?.providerInstanceId;
       return {
         ...base,
         ...(event.usageTotals === undefined ? {} : { usageTotals: event.usageTotals }),
@@ -1208,9 +1222,11 @@ export function applyToProjection(
           mergeProviderTurn(
             base.providerTurns.find((turn) => turn.id === event.payload.id),
             event.payload,
+            instanceId !== undefined && isModelGatewayInstanceId(instanceId),
           ),
         ),
       };
+    }
     case "runtime-request.updated":
       return {
         ...base,
@@ -2501,7 +2517,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             if (cached.index.threadIds.includes(event.threadId)) timelineIndexes.delete(key);
           }
           const batch = yield* ProviderBatchProjectionState;
-          let terminalUpdate:
+          let providerTurnUpdate:
             | {
                 readonly payload: OrchestrationV2ProviderTurn;
                 readonly usageTotals?: ThreadUsageTotals;
@@ -3012,6 +3028,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             }
             case "provider-turn.updated": {
               const terminal = isTerminalProviderTurn(event.payload);
+              const instanceId =
+                event.providerInstanceId ??
+                (terminal || event.payload.cost !== undefined
+                  ? (yield* sql<{ readonly provider_instance_id: ProviderInstanceId | null }>`
+                    SELECT provider_instance_id FROM orchestration_v2_projection_provider_threads
+                    WHERE provider_thread_id = ${event.payload.providerThreadId}
+                  `)[0]?.provider_instance_id
+                  : undefined);
+              const subscription = instanceId != null && isModelGatewayInstanceId(instanceId);
               const existingRows =
                 terminal || event.payload.tokenUsage === undefined
                   ? yield* sql<PayloadRow>`
@@ -3026,7 +3051,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 existing === undefined
                   ? undefined
                   : yield* decodeProviderTurnPayload(existing.payload_json);
-              const providerTurn = mergeProviderTurn(current, event.payload);
+              const providerTurn = mergeProviderTurn(current, event.payload, subscription);
               const payloadJson = yield* encodeProviderTurnPayload(providerTurn);
               const payload = parseEncodedPayload(payloadJson);
               yield* sql`
@@ -3071,11 +3096,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   event.threadId,
                   current,
                   providerTurn,
+                  subscription,
                 );
-                terminalUpdate =
+                providerTurnUpdate =
                   usageTotals === undefined
                     ? { payload: providerTurn }
                     : { payload: providerTurn, usageTotals };
+              } else if (subscription && event.payload.cost !== undefined) {
+                providerTurnUpdate = { payload: withoutProviderTurnCost(event.payload) };
               }
               break;
             }
@@ -3438,7 +3466,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             if (batch !== undefined) batch.threadTouches.set(event.threadId, updatedAt);
             else yield* writeThreadTouches(sql, new Map([[event.threadId, updatedAt]]));
           }
-          return terminalUpdate;
+          return providerTurnUpdate;
         },
         (effect, event) =>
           effect.pipe(

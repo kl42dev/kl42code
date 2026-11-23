@@ -731,7 +731,7 @@
   "0eb8cb19daf61b59": "{ms}ms",
   "39d81537a3b31373": "Totals cover recorded measurements. Input includes cache tokens and output includes reasoning tokens.",
   "5d044fecdf8000dc": "The last turn reported partial token usage.",
-  "254d3f0dab886d18": "Coding plan presets are billed as a subscription. T3 shows an estimate only when a matching model rate is configured.",
+  "701f182753d92734": "Coding plans are subscriptions. T3 shows token usage.",
   "e5fd422e445391fc": "アップロードに失敗しました。タップして再試行してください。",
   "b2bc6bd92ea24e5c": "{size} MB",
   "88f84178edbb7f57": "{size} KB",

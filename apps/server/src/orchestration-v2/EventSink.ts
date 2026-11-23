@@ -458,18 +458,18 @@ const layerBase: Layer.Layer<
     ) {
       const append = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
         eventStore.append({ ...(commandId === undefined ? {} : { commandId }), events });
-      const terminal = (event: OrchestrationV2DomainEvent) =>
-        event.type === "provider-turn.updated" && isTerminalProviderTurn(event.payload);
+      const projectFirst = (event: OrchestrationV2DomainEvent) =>
+        event.type === "provider-turn.updated" &&
+        (isTerminalProviderTurn(event.payload) || event.payload.cost !== undefined);
       let storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>;
-      if (events.some(terminal)) {
+      if (events.some(projectFirst)) {
         const stored: Array<OrchestrationV2StoredEvent> = [];
         for (const event of events) {
-          // Compute totals from the same projection state the terminal event will describe.
-          if (event.type === "provider-turn.updated" && isTerminalProviderTurn(event.payload)) {
+          if (event.type === "provider-turn.updated" && projectFirst(event)) {
+            // Cost and totals come from the projection of this write.
+            const { usageTotals: _incomingTotals, ...turnEvent } = event;
             const update = yield* projectionStore.apply(event);
-            stored.push(
-              ...(yield* append([update === undefined ? event : { ...event, ...update }])),
-            );
+            stored.push(...(yield* append([{ ...turnEvent, ...update }])));
           } else {
             const items = yield* append([event]);
             stored.push(...items);

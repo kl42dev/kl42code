@@ -268,12 +268,16 @@ export function presentAgentPanel(panel: AgentPanel, locale: string, resolve: MF
       total: formatReading(measurement, formatNumber, resolve),
       last: formatReading(stats.lastTurn.tokens[index]!.measurement, formatNumber, resolve),
     })),
-    {
-      id: "cost",
-      label: resolve(msg("Cost")),
-      total: totalCost.value,
-      last: formatAgentPanelCosts(stats.lastTurn.cost, locale, resolve).value,
-    },
+    ...(stats.totals.cost.kind === "unsupported"
+      ? []
+      : [
+          {
+            id: "cost",
+            label: resolve(msg("Cost")),
+            total: totalCost.value,
+            last: formatAgentPanelCosts(stats.lastTurn.cost, locale, resolve).value,
+          },
+        ]),
     {
       id: "tools",
       label: resolve(msg("Observed tool uses")),
@@ -303,13 +307,7 @@ export function presentAgentPanel(panel: AgentPanel, locale: string, resolve: MF
       ? [resolve(msg("The last turn reported partial token usage."))]
       : []),
     ...(stats.codingPlanSubscription
-      ? [
-          resolve(
-            msg(
-              "Coding plan presets are billed as a subscription. T3 shows an estimate only when a matching model rate is configured.",
-            ),
-          ),
-        ]
+      ? [resolve(msg("Coding plans are subscriptions. T3 shows token usage."))]
       : []),
   ];
   return { sessionRows, contextRows, contextMeter, statsRows, statsNotes };

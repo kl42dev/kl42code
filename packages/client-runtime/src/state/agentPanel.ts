@@ -317,23 +317,28 @@ export function selectAgentPanel(
   const totalsCapabilities = [...totalsInstances].map(
     (id) => config?.providers.find((entry) => entry.instanceId === id)?.capabilities?.usage?.tokens,
   );
+  const subscriptionOnly = [...totalsInstances].every(isModelGatewayInstanceId);
   const codingPlanSubscription =
     provider?.gatewayStatus !== undefined ||
     lastProvider?.gatewayStatus !== undefined ||
     [...totalsInstances].some((id) => isModelGatewayInstanceId(id));
-  const costs = usageTotalsSupported && lastTurn?.cost ? [lastTurn.cost] : undefined;
+  const lastTurnSubscription = isModelGatewayInstanceId(
+    lastProviderThread?.providerInstanceId ?? instanceId,
+  );
+  const costs =
+    usageTotalsSupported && !lastTurnSubscription && lastTurn?.cost ? [lastTurn.cost] : undefined;
   const usage = usageTotalsSupported ? lastTurn?.turnTokenUsage : undefined;
   const stats = {
     totals: {
       tokens: tokenReadings(totals, (key) =>
         totalsCapabilities.every((capability) => capability?.[key] === false),
       ),
-      cost: readThreadCosts(totals),
+      cost: subscriptionOnly ? reading<Costs>(undefined, false) : readThreadCosts(totals),
     },
     lastTurn: {
       tokens: tokenReadings(usage, (key) => lastCapabilities?.usage?.tokens?.[key] === false),
       usageStatus: usage?.usageStatus,
-      cost: reading(costs),
+      cost: reading(costs, !lastTurnSubscription),
       duration: reading(turnDuration(lastTurn)),
       toolUses: reading(observedToolUses(projection, lastTurn)),
     },
