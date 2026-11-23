@@ -705,6 +705,11 @@ interface SpaceSlot {
   readonly pendingPages: WeakSet<object>;
 }
 
+interface SpaceSlotRef {
+  readonly slot: SpaceSlot;
+  readonly generation: number;
+}
+
 interface SharedStoreLoadInput {
   readonly account: RegistryAccount;
   readonly spaceKey: ConnectRegistrySpaceKey;
@@ -851,14 +856,15 @@ class ConnectRegistrySharedStore {
     this.emit();
   }
 
-  getSlotGeneration(account: RegistryAccount, spaceKey: ConnectRegistrySpaceKey): number | null {
+  getSlotRef(account: RegistryAccount, spaceKey: ConnectRegistrySpaceKey): SpaceSlotRef | null {
     if (!sameAccountIdentity(this.account, account)) return null;
     const key = connectRegistryStoreKey({
       accountId: account.id,
       origin: account.origin,
       spaceKey,
     });
-    return this.entries.get(key)?.generation ?? null;
+    const slot = this.entries.get(key);
+    return slot ? { slot, generation: slot.generation } : null;
   }
 
   applySpaceForbidden(
@@ -867,7 +873,7 @@ class ConnectRegistrySharedStore {
     failure: ConnectRegistryFailure = { kind: "space-forbidden" },
     guard?: {
       readonly expectedOrigin?: string | null;
-      readonly expectedSlotGeneration?: number | null;
+      readonly expectedSlot?: SpaceSlotRef | null;
       readonly initiatorPanelId?: symbol;
     },
   ): void {
@@ -888,9 +894,9 @@ class ConnectRegistrySharedStore {
     });
     const existing = this.entries.get(key);
     if (
-      guard?.expectedSlotGeneration !== undefined &&
-      guard.expectedSlotGeneration !== null &&
-      (!existing || existing.generation !== guard.expectedSlotGeneration)
+      guard?.expectedSlot !== undefined &&
+      (guard.expectedSlot === null ||
+        !this.isSlotCurrent(guard.expectedSlot.slot, guard.expectedSlot.generation))
     ) {
       return;
     }
@@ -1492,14 +1498,12 @@ class ConnectRegistrySharedStore {
           return;
         }
         if (probed && failure.kind === "space-forbidden") {
-          this.applySpaceForbidden(
-            account,
-            spaceKey,
-            failure,
-            input.initiatorPanelId !== undefined
+          this.applySpaceForbidden(account, spaceKey, failure, {
+            expectedSlot: { slot, generation },
+            ...(input.initiatorPanelId !== undefined
               ? { initiatorPanelId: input.initiatorPanelId }
-              : undefined,
-          );
+              : {}),
+          });
           return;
         }
         this.updateSlot(slot, generation, {
@@ -1849,7 +1853,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
       mode?: "write",
     ) => {
       if (!ready() || !isSelectableScope(activeSelection, space)) throw STALE;
-      const expectedSlotGeneration = sharedStore.getSlotGeneration(owner, space);
+      const expectedSlot = sharedStore.getSlotRef(owner, space);
       try {
         return (await withRegistry(request, space, mode)).value;
       } catch (error) {
@@ -1858,7 +1862,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
           if (failure.kind === "space-forbidden") {
             sharedStore.applySpaceForbidden(owner, space, failure, {
               expectedOrigin,
-              expectedSlotGeneration,
+              expectedSlot,
               initiatorPanelId: panelId,
             });
             sync();

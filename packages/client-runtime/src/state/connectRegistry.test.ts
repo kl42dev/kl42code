@@ -2284,6 +2284,75 @@ describe("createConnectRegistryWorkflow", () => {
   );
 
   it.effect(
+    "ignores a late 403 refusal for an earlier slot after the team slot has been evicted and reloaded",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const alphaTeam: WsConnectMyTeam = {
+            id: "11111111-1111-4111-8111-111111111111",
+            name: "Alpha",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "admin",
+          };
+          const alphaScope = connectRegistryTeamScope(alphaTeam.id);
+          const started = Promise.withResolvers<void>();
+          const reply = Promise.withResolvers<Response>();
+          let denyAlphaLists = false;
+          const forbiddenResponse = () =>
+            json(403, {
+              _tag: "ConnectRegistrySpaceForbiddenError",
+              code: "registry_space_forbidden",
+            });
+
+          const { workflow, makeWorkflow, signIn } = yield* harness({
+            "GET /v1/registry": () =>
+              json(200, { ...capabilities, teamScopes: true, publisherAttribution: true }),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: [alphaTeam] }),
+            [`GET ${publishRoute}`]: () => {
+              started.resolve();
+              return reply.promise;
+            },
+            "GET /v1/registry/packages": (_, __, space) =>
+              space === alphaScope && denyAlphaLists
+                ? forbiddenResponse()
+                : json(200, { packages: [], nextCursor: null }),
+            "GET /v1/registry/projects": (_, __, space) =>
+              json(200, {
+                projects: [project(1, { name: space ?? "private" })],
+                nextCursor: null,
+              }),
+          });
+          const other = makeWorkflow();
+          const version = () => workflow.getSnapshot().scopeVersion;
+
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.ensureLoaded(version()));
+          yield* Effect.promise(() => workflow.selectSpace(version(), alphaScope));
+
+          const opening = workflow.openPackage(version(), packageId);
+          yield* Effect.promise(() => started.promise);
+
+          // Evict the original Alpha slot via a second workflow's 403 refresh.
+          denyAlphaLists = true;
+          yield* Effect.promise(() => other.refresh(other.getSnapshot().scopeVersion));
+          expect(workflow.getSnapshot().space).toBe("private");
+
+          // Reload Alpha into a fresh replacement slot (which also starts at generation 0).
+          denyAlphaLists = false;
+          yield* Effect.promise(() => workflow.selectSpace(version(), alphaScope));
+          expect(workflow.getSnapshot().projects?.items[0]?.name).toBe(alphaScope);
+
+          // Late 403 from the original slot must not evict the replacement slot.
+          reply.resolve(forbiddenResponse());
+          yield* Effect.promise(() => opening);
+          expect(workflow.getSnapshot().space).toBe(alphaScope);
+          expect(workflow.getSnapshot().projects?.items[0]?.name).toBe(alphaScope);
+        }),
+      ),
+  );
+
+  it.effect(
     "keeps Private Library working when GET /v1/ws-connect/teams fails (503 or 403), supports team retry, and still revokes on 401",
     () =>
       Effect.scoped(
