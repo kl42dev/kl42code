@@ -663,7 +663,12 @@ function activePromptWorkspaceSkills(
   provider: ServerProvider,
   snapshot: ReturnType<typeof resolveProviderWorkspaceSnapshot>,
 ) {
-  if (snapshot?.skillsObservedInWorkspace) return snapshot.skills;
+  if (
+    snapshot !== undefined &&
+    (snapshot.skillsObservedInWorkspace || !isProviderWorkspaceSnapshotPending(snapshot))
+  ) {
+    return snapshot.skills;
+  }
   // Older servers can send the status list as a workspace snapshot.
   return (snapshot?.skills ?? provider.skills).filter(
     (skill) =>
@@ -688,7 +693,11 @@ export function localActivePromptCatalog(
       .map((provider) => {
         const snapshot = cwd === null ? undefined : resolveProviderWorkspaceSnapshot(provider, cwd);
         const read =
-          cwd === null || (snapshot !== undefined && !isProviderSkillListPending(snapshot));
+          cwd === null ||
+          (snapshot !== undefined &&
+            (snapshot.skillsObservedInWorkspace
+              ? !isProviderSkillListPending(snapshot)
+              : !isProviderWorkspaceSnapshotPending(snapshot)));
         return {
           instanceId: provider.instanceId,
           status: read ? ("ready" as const) : ("pending" as const),

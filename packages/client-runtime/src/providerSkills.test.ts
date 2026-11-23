@@ -1009,7 +1009,7 @@ describe("environment skill catalog", () => {
           cwd: "/repo",
           checkedAt: "2026-06-11T00:00:00.000Z",
           slashCommands: [],
-          skillsPending: true,
+          slashCommandsPending: true,
           skills: [
             { name: "zeta", path: "/repo/.agents/skills/zeta", enabled: true },
             { name: "alpha", path: "/repo/.agents/skills/alpha", enabled: true },
@@ -1065,10 +1065,36 @@ describe("environment skill catalog", () => {
     expect(nowhere).toMatchObject({ delivery: "unknown", available: true });
   });
 
-  it("builds the same catalog from a client's own lists, for an older server", () => {
+  it("keeps parent-folder and worktree-source skills in an older server's complete snapshot", () => {
+    const cwd = "/workspace/project-a";
+    const snapshot = provider.workspaceSnapshots[0]!;
+    const completed = {
+      ...provider,
+      workspaceSnapshots: [
+        {
+          ...snapshot,
+          skills: [
+            ...provider.skills,
+            ...snapshot.skills,
+            {
+              name: "parent",
+              path: "/workspace/.agents/skills/parent",
+              scope: "repo",
+              enabled: true,
+            },
+            {
+              name: "source",
+              path: "/checkout/.agents/skills/source",
+              scope: "repo",
+              enabled: true,
+            },
+          ],
+        },
+      ],
+    };
     const local = localActivePromptCatalog(
-      [provider, { ...provider, instanceId: claude, workspaceSnapshots: [] }],
-      "/workspace/project-a",
+      [completed, { ...provider, instanceId: claude, workspaceSnapshots: [] }],
+      cwd,
     );
     expect(local.instances).toEqual([
       { instanceId: codex, status: "ready" },
@@ -1078,7 +1104,22 @@ describe("environment skill catalog", () => {
       local.skills.map((skill) => [skill.name, skill.copies.map((copy) => copy.scope)]),
     ).toEqual([
       ["global", ["personal"]],
+      ["parent", ["project"]],
       ["project", ["project"]],
+      ["source", ["project"]],
+    ]);
+    const choices = activePromptManagerChoices({
+      catalogCapability: false,
+      catalog: null,
+      pinned: ["parent", "source"],
+      providers: [completed],
+      provider: completed,
+      cwd,
+      instanceId: codex,
+    });
+    expect(choices.slice(0, 2).map(({ name, delivery }) => [name, delivery])).toEqual([
+      ["parent", "own"],
+      ["source", "own"],
     ]);
   });
 
@@ -1106,13 +1147,9 @@ describe("environment skill catalog", () => {
     expect(initial.skills.map(({ name }) => name)).toEqual(["personal"]);
   });
 
-  it.each([
-    { pending: "slashCommandsPending", status: "ready" },
-    { pending: "modelsPending", status: "ready" },
-    { pending: "skillsPending", status: "pending" },
-  ] as const)(
-    "keeps held project skills in the folder that listed them ($pending)",
-    ({ pending, status }) => {
+  it.each(["slashCommandsPending", "modelsPending", "skillsPending"] as const)(
+    "keeps held project skills in the folder that listed them (%s)",
+    (pending) => {
       const cwd = "/workspace/project-a";
       const otherCwd = "/workspace/project-b";
       const skills = [
@@ -1141,7 +1178,7 @@ describe("environment skill catalog", () => {
       expect(local(cwd)).toEqual(["launch-project", ...shared]);
       expect(local(otherCwd)).toEqual(shared);
       expect(local("/workspace/not-yet-read")).toEqual(shared);
-      expect(localActivePromptCatalog([held], cwd).instances[0]?.status).toBe(status);
+      expect(localActivePromptCatalog([held], cwd).instances[0]?.status).toBe("pending");
       const legacyChoices = (directory: string, pinned: ReadonlyArray<string> = []) =>
         activePromptManagerChoices({
           catalogCapability: false,
@@ -1162,29 +1199,36 @@ describe("environment skill catalog", () => {
     },
   );
 
-  it("keeps a project skill outside cwd when the workspace scan listed it", () => {
-    const cwd = "/workspace/project-a";
-    const inherited = {
-      name: "shared-project-skill",
-      path: "/workspace/.agents/skills/shared/SKILL.md",
-      scope: "project",
-      enabled: true,
-    };
-    const scanned: ServerProvider = {
-      ...provider,
-      workspaceSnapshots: [
-        {
-          ...provider.workspaceSnapshots[0]!,
-          skills: [inherited],
-          skillsObservedInWorkspace: true,
-          skillsPending: true,
-        },
-      ],
-    };
-    expect(localActivePromptCatalog([scanned], cwd).skills.map(({ name }) => name)).toEqual([
-      inherited.name,
-    ]);
-  });
+  it.each([
+    { pending: "slashCommandsPending", status: "ready" },
+    { pending: "modelsPending", status: "ready" },
+    { pending: "skillsPending", status: "pending" },
+  ] as const)(
+    "keeps an observed project skill outside cwd with $pending",
+    ({ pending, status }) => {
+      const cwd = "/workspace/project-a";
+      const inherited = {
+        name: "shared-project-skill",
+        path: "/workspace/.agents/skills/shared/SKILL.md",
+        scope: "project",
+        enabled: true,
+      };
+      const scanned: ServerProvider = {
+        ...provider,
+        workspaceSnapshots: [
+          {
+            ...provider.workspaceSnapshots[0]!,
+            skills: [inherited],
+            skillsObservedInWorkspace: true,
+            [pending]: true,
+          },
+        ],
+      };
+      const local = localActivePromptCatalog([scanned], cwd);
+      expect(local.skills.map(({ name }) => name)).toEqual([inherited.name]);
+      expect(local.instances[0]?.status).toBe(status);
+    },
+  );
 
   it("hides file mutations for managed skills even when an older preview offers them", () => {
     const oldPreview = { editable: true, deletable: true };
