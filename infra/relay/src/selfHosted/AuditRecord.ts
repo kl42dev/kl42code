@@ -16,6 +16,7 @@ export type AuditEvent = {
     | "membership"
     | "host_enrollment"
     | "host_grant"
+    | "closed_library"
     | "library_revision"
     | "library_project"
     | "library_placement";
@@ -45,6 +46,8 @@ export type AuditEvent = {
     | "host.complete"
     | "host.disable"
     | "host.grant_set"
+    | "library.transfer"
+    | "library.delete"
     | "library.revision_remove"
     | "library.project_create"
     | "library.project_update"

@@ -84,7 +84,6 @@ export class LocalAuth extends Context.Service<
     readonly listSessions: (
       token: Secret,
     ) => Effect.Effect<ReadonlyArray<WsConnectActiveSession>, Failure>;
-    readonly lockSessionAccount: (token: Secret, userId: string) => Effect.Effect<void, Failure>;
     readonly withAccountSession: <A, E, R>(
       token: Secret,
       options: AccountLock,
@@ -318,17 +317,6 @@ const make = Effect.gen(function* () {
     }
     return account;
   });
-
-  // The caller runs this and the Registry operation in the same transaction.
-  const lockSessionAccount = Effect.fn("wsConnect.auth.lockSessionAccount")(function* (
-    token: Secret,
-    userId: string,
-  ) {
-    const value = Redacted.value(token);
-    if (!isAccessToken(value)) return yield* new LocalAuthError({ code: "invalid_session" });
-    const [account] = yield* lockAccounts(db, [userId], "share");
-    yield* requireSessionForAccount(account, digestToken(value));
-  }, persisted("lockSessionAccount"));
 
   const withLockedAccounts = Effect.fn("wsConnect.auth.withLockedAccounts")(function* <A, E, R>(
     identity: { readonly account: WsConnectAccount; readonly digest: string },
@@ -1226,7 +1214,6 @@ const make = Effect.gen(function* () {
     login,
     session,
     listSessions,
-    lockSessionAccount,
     withAccountSession,
     logout,
     logoutAll,

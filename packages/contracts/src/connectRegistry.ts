@@ -15,6 +15,13 @@ import {
   LIBRARY_PORTABLE_SCHEMA_VERSION,
   LibraryPortableRevision,
 } from "./libraryPortable.ts";
+import {
+  WsConnectLibraryDisposition,
+  WsConnectTeamId,
+  WsConnectTeamName,
+  WsConnectUserId,
+  WsConnectUsername,
+} from "./wsConnectAuth.ts";
 
 // The optional Connect WS registry: account-scoped package revisions and logical projects. The
 // Relay API registers these endpoints in `relay.ts`; an old or disabled relay answers 404.
@@ -24,6 +31,16 @@ export const CONNECT_REGISTRY_SCHEMA_VERSION = 1;
 export const CONNECT_REGISTRY_SPACE_HEADER = "x-ws-connect-registry-scope";
 export const ConnectRegistrySpace = Schema.Literals(["private", "team"]);
 export type ConnectRegistrySpace = typeof ConnectRegistrySpace.Type;
+const isTeamId = Schema.is(WsConnectTeamId);
+export const ConnectRegistryScope = Schema.Union([
+  ConnectRegistrySpace,
+  Schema.TemplateLiteral(["team:", Schema.String]).check(
+    Schema.makeFilter((scope) => isTeamId(scope.slice("team:".length)), {
+      expected: "team:<uuid>",
+    }),
+  ),
+]);
+export type ConnectRegistryScope = typeof ConnectRegistryScope.Type;
 
 export const CONNECT_REGISTRY_LIMITS = {
   revisionDecodedBytes: LIBRARY_PORTABLE_MAX_DECODED_BYTES,
@@ -56,6 +73,8 @@ export const ConnectRegistryCapabilities = Schema.Struct({
   portableSchemaVersion: Schema.Literal(LIBRARY_PORTABLE_SCHEMA_VERSION),
   limits: ConnectRegistryLimits,
   teamLibrary: Schema.optionalKey(Schema.Literal(true)),
+  teamScopes: Schema.optionalKey(Schema.Literal(true)),
+  publisherAttribution: Schema.optionalKey(Schema.Literal(true)),
 });
 export type ConnectRegistryCapabilities = typeof ConnectRegistryCapabilities.Type;
 
@@ -86,6 +105,10 @@ export const ConnectRegistryRevisionSummary = Schema.Struct({
   /** Nonsecret provenance the publisher asserted; never verified by the registry. */
   sourceEnvironmentId: Schema.NullOr(StoredEnvironmentId),
   publishedAt: IsoDateTime,
+  /** Authenticated self-hosted publisher at publication time. Absent for historical revisions. */
+  publisher: Schema.optionalKey(
+    Schema.Struct({ userId: WsConnectUserId, username: WsConnectUsername }),
+  ),
 });
 export type ConnectRegistryRevisionSummary = typeof ConnectRegistryRevisionSummary.Type;
 
@@ -322,7 +345,7 @@ export class ConnectRegistryInvalidSpaceError extends Schema.TaggedError<Connect
   { httpApiStatus: 400 },
 ) {
   override get message(): string {
-    return "The Connect registry space must be private or team";
+    return "The Connect registry scope must be private, team or team:<uuid>";
   }
 }
 
@@ -427,5 +450,106 @@ export class ConnectRegistryLimitExceededError extends Schema.TaggedError<Connec
 ) {
   override get message(): string {
     return `Connect registry limit reached: ${this.limit} (max ${this.max})`;
+  }
+}
+
+const closedLibrariesPath = "/v1/ws-connect/admin/closed-libraries";
+const closedLibraryPath = `${closedLibrariesPath}/:userId`;
+const closedTransferPath = `${closedLibraryPath}/transfer/:teamId`;
+const closedPackagesPath = `${closedLibraryPath}/packages`;
+const closedRevisionsPath = `${closedPackagesPath}/:packageId/revisions`;
+export const WS_CONNECT_CLOSED_LIBRARY_PATHS = {
+  libraries: closedLibrariesPath,
+  library: closedLibraryPath,
+  packages: closedPackagesPath,
+  revisions: closedRevisionsPath,
+  revision: `${closedRevisionsPath}/:revisionId`,
+  projects: `${closedLibraryPath}/projects`,
+  transferPreview: `${closedTransferPath}/preview`,
+  transfer: closedTransferPath,
+  deletePreview: `${closedLibraryPath}/delete-preview`,
+} as const;
+
+export const WsConnectClosedLibrary = Schema.Struct({
+  userId: WsConnectUserId,
+  username: WsConnectUsername,
+  closedAt: IsoDateTime,
+  disposition: WsConnectLibraryDisposition,
+});
+export type WsConnectClosedLibrary = typeof WsConnectClosedLibrary.Type;
+
+export const WsConnectClosedLibraryResponse = Schema.Struct({ library: WsConnectClosedLibrary });
+export const WsConnectClosedLibraryListQuery = Schema.Struct({
+  cursor: Schema.optionalKey(WsConnectUserId),
+  limit: ConnectRegistryPageQuery.fields.limit,
+});
+export type WsConnectClosedLibraryListQuery = typeof WsConnectClosedLibraryListQuery.Type;
+export const WsConnectClosedLibraryListResponse = Schema.Struct({
+  libraries: Schema.Array(WsConnectClosedLibrary),
+  nextCursor: Schema.NullOr(WsConnectUserId),
+});
+export type WsConnectClosedLibraryListResponse = typeof WsConnectClosedLibraryListResponse.Type;
+
+const ClosedLibraryPlacement = Schema.Struct({
+  projectId: ConnectRegistryProjectId,
+  environmentId: StoredEnvironmentId,
+  localProjectId: StoredLocalProjectId,
+  kind: ConnectRegistryPlacementKind,
+});
+const ClosedLibraryConfirmation = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u));
+
+export const WsConnectClosedLibraryConfirmRequest = Schema.Struct({
+  confirmation: ClosedLibraryConfirmation,
+});
+export const WsConnectClosedLibraryTransferPreview = Schema.Struct({
+  library: WsConnectClosedLibrary,
+  visibility: Schema.Struct({
+    teamId: WsConnectTeamId,
+    name: WsConnectTeamName,
+    audience: Schema.Literal("active_team_members"),
+    memberCount: NonNegativeInt,
+  }),
+  revisions: Schema.Array(
+    Schema.Struct({
+      packageId: LibraryPackageId,
+      revisionId: LibraryRevisionId,
+      version: Schema.NullOr(Schema.String),
+      name: Schema.NullOr(Schema.String),
+      action: Schema.Literals(["move", "deduplicate"]),
+    }),
+  ),
+  projects: Schema.Array(Schema.Struct({ projectId: ConnectRegistryProjectId, name: ShortText })),
+  /** Registry links removed by the disposition. Environment-local copies stay in place. */
+  placementsToUnlink: Schema.Array(ClosedLibraryPlacement),
+  confirmation: ClosedLibraryConfirmation,
+});
+export type WsConnectClosedLibraryTransferPreview =
+  typeof WsConnectClosedLibraryTransferPreview.Type;
+
+export const WsConnectClosedLibraryDeletePreview = Schema.Struct({
+  library: WsConnectClosedLibrary,
+  revisions: NonNegativeInt,
+  projects: NonNegativeInt,
+  placementsToUnlink: Schema.Array(ClosedLibraryPlacement),
+  confirmation: ClosedLibraryConfirmation,
+});
+export type WsConnectClosedLibraryDeletePreview = typeof WsConnectClosedLibraryDeletePreview.Type;
+
+export class WsConnectClosedLibraryError extends Schema.TaggedError<
+  WsConnectClosedLibraryError,
+  { readonly brand: unique symbol }
+>()("WsConnectClosedLibraryError", {
+  code: Schema.Literals([
+    "closed_libraries_unavailable",
+    "closed_library_not_found",
+    "closed_library_disposed",
+    "closed_library_preview_stale",
+    "closed_library_project_collision",
+    "closed_library_revision_collision",
+    "closed_library_unpublished_selection",
+  ]),
+}) {
+  override get message(): string {
+    return "WS Connect closed Library request rejected";
   }
 }

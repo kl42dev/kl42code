@@ -38,6 +38,10 @@ export const AuditDetails = Schema.Struct({
   packageId: Schema.optionalKey(Schema.String),
   projectId: Schema.optionalKey(Schema.String),
   environmentId: Schema.optionalKey(Schema.String),
+  revisions: Schema.optionalKey(Schema.Int),
+  deduplicatedRevisions: Schema.optionalKey(Schema.Int),
+  projects: Schema.optionalKey(Schema.Int),
+  placementsUnlinked: Schema.optionalKey(Schema.Int),
 });
 export type AuditDetails = typeof AuditDetails.Type;
 

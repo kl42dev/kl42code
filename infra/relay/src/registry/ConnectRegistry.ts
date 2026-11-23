@@ -39,7 +39,6 @@ import { LIBRARY_PORTABLE_SCHEMA_VERSION } from "@t3tools/contracts/libraryPorta
 
 import * as RelayDb from "../db.ts";
 import {
-  relayRegistryAccounts,
   relayRegistryPlacements,
   relayRegistryProjects,
   relayRegistryRevisionFiles,
@@ -47,6 +46,7 @@ import {
 } from "../persistence/schema.ts";
 import { type AuditEvent, appendAuditEvent } from "../selfHosted/AuditRecord.ts";
 import { verifyPortableRevision } from "./portableRevision.ts";
+import { lockRegistryNamespaces, reserveRegistryRevisions } from "./RegistryStorage.ts";
 
 export class ConnectRegistryPersistenceError extends Schema.TaggedError<ConnectRegistryPersistenceError>()(
   "ConnectRegistryPersistenceError",
@@ -74,6 +74,17 @@ const isDomainError = Schema.is(
 
 // Rows are typed as plain strings; decoding restores the contract brands and rejects corrupt rows.
 const decodeSummary = Schema.decodeUnknownEffect(ConnectRegistryRevisionSummary);
+const decodeStoredSummary = ({
+  publisherUserId,
+  publisherUsername,
+  ...summary
+}: Omit<typeof relayRegistryRevisions.$inferSelect, "userId">) =>
+  decodeSummary({
+    ...summary,
+    ...(publisherUserId === null || publisherUsername === null
+      ? {}
+      : { publisher: { userId: publisherUserId, username: publisherUsername } }),
+  });
 const decodeProject = Schema.decodeUnknownEffect(ConnectRegistryProject);
 const decodePlacement = Schema.decodeUnknownEffect(ConnectRegistryPlacement);
 const decodeFile = Schema.decodeUnknownEffect(LibraryRevisionFile);
@@ -114,6 +125,7 @@ export class ConnectRegistry extends Context.Service<
       input: Account & {
         readonly packageId: LibraryPackageId;
         readonly request: ConnectRegistryPublishRequest;
+        readonly publisher?: ConnectRegistryRevisionSummary["publisher"];
       },
     ) => Effect.Effect<
       ConnectRegistryPublishResponse,
@@ -225,7 +237,7 @@ const conflict = (
 const notFound = (resource: ConnectRegistryNotFoundError["resource"]) =>
   new ConnectRegistryNotFoundError({ code: "registry_not_found", resource });
 
-const limitExceeded = (limit: ConnectRegistryLimitExceededError["limit"], max: number) =>
+export const limitExceeded = (limit: ConnectRegistryLimitExceededError["limit"], max: number) =>
   new ConnectRegistryLimitExceededError({ code: "registry_limit_exceeded", limit, max });
 
 const make = Effect.gen(function* () {
@@ -255,25 +267,10 @@ const make = Effect.gen(function* () {
 
   /** One writer per account at a time, so quota checks and compare-and-set reads stay current. */
   const inAccountTransaction = <A, E, R>(userId: string, effect: Effect.Effect<A, E, R>) =>
-    withTransaction(
-      db
-        .execute(
-          sql`select pg_advisory_xact_lock(hashtextextended(${`connect-registry:${userId}`}, 0))`,
-        )
-        .pipe(Effect.andThen(effect)),
-    );
+    withTransaction(lockRegistryNamespaces(db, [userId]).pipe(Effect.andThen(effect)));
 
   /** Issues the account's next project or placement revision. Call inside the account lock. */
-  const nextRevision = (userId: string) =>
-    db
-      .insert(relayRegistryAccounts)
-      .values({ userId, revisionClock: 1 })
-      .onConflictDoUpdate({
-        target: relayRegistryAccounts.userId,
-        set: { revisionClock: sql`${relayRegistryAccounts.revisionClock} + 1` },
-      })
-      .returning({ revision: relayRegistryAccounts.revisionClock })
-      .pipe(Effect.map((rows) => rows[0]!.revision));
+  const nextRevision = (userId: string) => reserveRegistryRevisions(db, userId);
 
   const revisionColumns = {
     packageId: relayRegistryRevisions.packageId,
@@ -284,6 +281,8 @@ const make = Effect.gen(function* () {
     totalBytes: relayRegistryRevisions.totalBytes,
     sourceEnvironmentId: relayRegistryRevisions.sourceEnvironmentId,
     publishedAt: relayRegistryRevisions.publishedAt,
+    publisherUserId: relayRegistryRevisions.publisherUserId,
+    publisherUsername: relayRegistryRevisions.publisherUsername,
   };
 
   const findRevision = (userId: string, packageId: string, revisionId: string) =>
@@ -298,7 +297,9 @@ const make = Effect.gen(function* () {
         ),
       )
       .limit(1)
-      .pipe(Effect.flatMap((rows) => (rows[0] ? decodeSummary(rows[0]) : Effect.succeed(null))));
+      .pipe(
+        Effect.flatMap((rows) => (rows[0] ? decodeStoredSummary(rows[0]) : Effect.succeed(null))),
+      );
 
   // Check under the same namespace lock that protects revision deletion.
   const checkPublishedSelection = Effect.fn("relay.registry.check_published_selection")(function* (
@@ -395,7 +396,7 @@ const make = Effect.gen(function* () {
       .orderBy(desc(relayRegistryRevisions.publishedAt), asc(relayRegistryRevisions.revisionId))
       .limit(limit + 1)
       .pipe(persisted("list-revisions"));
-    const page = yield* Effect.forEach(rows.slice(0, limit), (row) => decodeSummary(row)).pipe(
+    const page = yield* Effect.forEach(rows.slice(0, limit), decodeStoredSummary).pipe(
       persisted("list-revisions-decode"),
     );
     const last = page.at(-1);
@@ -454,6 +455,8 @@ const make = Effect.gen(function* () {
             totalBytes: revision.totalBytes,
             sourceEnvironmentId: input.request.sourceEnvironmentId ?? null,
             publishedAt,
+            publisherUserId: input.publisher?.userId ?? null,
+            publisherUsername: input.publisher?.username ?? null,
           };
           yield* db.insert(relayRegistryRevisions).values(row);
           yield* db.insert(relayRegistryRevisionFiles).values(
@@ -469,7 +472,7 @@ const make = Effect.gen(function* () {
             })),
           );
           const { userId: _userId, ...summary } = row;
-          return { revision: yield* decodeSummary(summary), created: true };
+          return { revision: yield* decodeStoredSummary(summary), created: true };
         }),
       ).pipe(persisted("publish"));
     },
@@ -508,16 +511,15 @@ const make = Effect.gen(function* () {
         .pipe(persisted("pull"));
       const first = rows[0];
       if (!first) return yield* notFound("revision");
-      const summary = yield* decodeSummary({
-        packageId: first.packageId,
-        revisionId: first.revisionId,
-        version: first.version,
-        name: first.name,
-        fileCount: first.fileCount,
-        totalBytes: first.totalBytes,
-        sourceEnvironmentId: first.sourceEnvironmentId,
-        publishedAt: first.publishedAt,
-      }).pipe(persisted("pull-decode"));
+      const {
+        path: _path,
+        size: _size,
+        executable: _executable,
+        sha256: _sha,
+        content: _content,
+        ...storedSummary
+      } = first;
+      const summary = yield* decodeStoredSummary(storedSummary).pipe(persisted("pull-decode"));
       // A revision without file rows decodes a null path and fails here as corrupt storage.
       const portableFiles = yield* Effect.forEach(
         rows,

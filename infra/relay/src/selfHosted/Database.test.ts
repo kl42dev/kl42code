@@ -112,7 +112,7 @@ const registrySnapshot = (sql: PgClient.PgClient, teamNamespace: string) =>
         encode(sha256(convert_to(string_agg(row_data, E'\\n' ORDER BY row_data), 'UTF8')), 'hex') AS checksum
       FROM (
         SELECT CASE WHEN user_id = ${teamNamespace} THEN ${oldNamespace} ELSE user_id END AS namespace,
-          (to_jsonb(entry) - 'user_id')::text AS row_data
+          (to_jsonb(entry) - ARRAY['user_id', 'publisher_user_id', 'publisher_username'])::text AS row_data
         FROM ${sql(table)} AS entry
       ) AS normalized
       GROUP BY namespace ORDER BY namespace
@@ -210,6 +210,10 @@ describe("self-hosted teams migration", () => {
       ).toEqual(beforeGrants);
 
       expect(yield* registrySnapshot(sql, newNamespace)).toEqual(beforeRegistry);
+      expect(
+        yield* sql`SELECT count(*)::integer AS count FROM relay_registry_revisions
+          WHERE publisher_user_id IS NOT NULL OR publisher_username IS NOT NULL`,
+      ).toEqual([{ count: 0 }]);
       for (const table of registryTables) {
         expect(
           yield* sql`SELECT user_id FROM ${sql(table)} WHERE user_id IN (${oldNamespace}, ${newNamespace})`,
@@ -225,6 +229,7 @@ describe("self-hosted teams migration", () => {
         "20261122222600_ws_connect_administrators",
         "20261122223420_ws_connect_audit_events",
         "20261123000556_ws_connect_accounts",
+        "20261123001621_registry_publishers",
       ]);
       yield* Database.migrate;
       expect(yield* journal(sql)).toEqual(afterJournal);
