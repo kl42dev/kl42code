@@ -16,8 +16,24 @@ import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { renderMacAppEntitlements, renderMacHelperEntitlements } from "./build-desktop-artifact.ts";
+import {
+  captureRuntimeFiles,
+  encodeRuntimeManifest,
+  MANIFEST_FILE,
+  nativeKind,
+  RESOURCE_DIRECTORY,
+  sha256,
+} from "../packages/provider-pi-durable/runtime/format.ts";
+import {
+  signMacPiDurableRuntime,
+  verifyMacPiDurableRuntimeSignatures,
+  WS_TEAM_ID,
+} from "./pi-durable/macos-sign.ts";
+import {
+  assertCompiledPiDurablePin,
+  checkPiDurableBuildResource,
+} from "./pi-durable/build-input.ts";
 
-const WS_TEAM_ID = "5X68L55TNU";
 const REQUIRED_APP_ENTITLEMENTS = [
   "com.apple.security.device.audio-input",
   "com.apple.security.device.camera",
@@ -69,6 +85,18 @@ const signApp = Effect.fn("wsSignMacosApp.sign")(function* (input: {
   yield* fs.writeFileString(helperEntitlements, renderMacHelperEntitlements());
 
   const keychain = Option.map(input.keychain, (value) => path.resolve(value));
+  const resources = path.join(app, "Contents", "Resources", RESOURCE_DIRECTORY);
+  const runtime = (yield* fs.exists(resources))
+    ? yield* checkPiDurableBuildResource(resources, "darwin-arm64")
+    : undefined;
+  if (runtime !== undefined) {
+    yield* assertCompiledPiDurablePin(
+      [path.join(app, "Contents", "Resources", "app.asar")],
+      runtime.digest,
+    );
+    yield* verifyMacPiDurableRuntimeSignatures(resources, runtime.manifest);
+  }
+
   yield* Effect.tryPromise({
     try: () =>
       sign({
@@ -79,6 +107,8 @@ const signApp = Effect.fn("wsSignMacosApp.sign")(function* (input: {
         preAutoEntitlements: false,
         preEmbedProvisioningProfile: false,
         batchCodesignCalls: true,
+        // The inner code was signed before the backend embedded its manifest digest.
+        ignore: (file) => file.startsWith(resources + path.sep),
         optionsForFile: (filePath) => ({
           entitlements: filePath === app ? appEntitlements : helperEntitlements,
           hardenedRuntime: true,
@@ -88,6 +118,10 @@ const signApp = Effect.fn("wsSignMacosApp.sign")(function* (input: {
   });
 
   yield* codesign(app, ["--verify", "--deep", "--strict", app]);
+  if (runtime !== undefined) {
+    yield* checkPiDurableBuildResource(resources, "darwin-arm64", runtime.digest);
+    yield* verifyMacPiDurableRuntimeSignatures(resources, runtime.manifest);
+  }
   const { stderr: signature } = yield* codesign(app, ["-dvv", app]);
   const { stdout: entitlements } = yield* codesign(app, ["-d", "--entitlements", ":-", app]);
   const problems = [
@@ -101,20 +135,85 @@ const signApp = Effect.fn("wsSignMacosApp.sign")(function* (input: {
   yield* Effect.log(`[ws-sign] Signed and verified ${app}.`);
 }, Effect.scoped);
 
+const signRuntime = Effect.fn("wsSignMacosApp.signRuntime")(function* (input: {
+  readonly runtimeDir: string;
+  readonly identity: string;
+  readonly keychain: Option.Option<string>;
+}) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const directory = path.resolve(input.runtimeDir);
+  const { manifest } = yield* checkPiDurableBuildResource(directory, "darwin-arm64");
+  const workDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pi-durable-sign-" });
+  const nodeEntitlements = path.join(workDir, "node.plist");
+  yield* fs.writeFileString(nodeEntitlements, renderMacHelperEntitlements());
+  yield* signMacPiDurableRuntime({
+    directory,
+    manifest,
+    identity: input.identity,
+    keychain: Option.getOrUndefined(
+      Option.map(input.keychain, (keychain) => path.resolve(keychain)),
+    ),
+    nodeEntitlements,
+  });
+
+  const files = yield* Effect.tryPromise({
+    try: () => captureRuntimeFiles(directory, "darwin-arm64"),
+    catch: () =>
+      new WsMacSigningError({ app: directory, detail: "could not hash the signed runtime" }),
+  });
+  if (
+    files.length !== manifest.files.length ||
+    files.some((file, index) => {
+      const original = manifest.files[index];
+      return (
+        original?.path !== file.path ||
+        (nativeKind(file.path) === undefined && original.sha256 !== file.sha256)
+      );
+    })
+  ) {
+    return yield* new WsMacSigningError({
+      app: directory,
+      detail: "the runtime file closure changed during signing",
+    });
+  }
+
+  const manifestBytes = encodeRuntimeManifest({ ...manifest, files });
+  const manifestPath = path.join(directory, MANIFEST_FILE);
+  yield* fs.writeFile(manifestPath, manifestBytes);
+  const digest = sha256(manifestBytes);
+  yield* checkPiDurableBuildResource(directory, "darwin-arm64", digest);
+  yield* Effect.log(`[ws-sign] Signed and sealed the Pi Durable runtime (${digest}).`);
+}, Effect.scoped);
+
+const identity = Flag.String("identity").pipe(
+  Flag.withDescription("Developer ID Application identity name or SHA-1."),
+);
+const keychain = Flag.String("keychain").pipe(
+  Flag.withDescription("Keychain holding the identity."),
+  Flag.optional,
+);
+
 const command = Command.make(
   "ws-sign-macos-app",
   {
     app: Flag.String("app").pipe(Flag.withDescription("Packaged .app from --target dir.")),
-    identity: Flag.String("identity").pipe(
-      Flag.withDescription("Developer ID Application identity name or SHA-1."),
-    ),
-    keychain: Flag.String("keychain").pipe(
-      Flag.withDescription("Keychain holding the identity."),
-      Flag.optional,
-    ),
+    identity,
+    keychain,
   },
   signApp,
-).pipe(Command.withDescription("Sign a WS macOS desktop app with Developer ID entitlements."));
+).pipe(
+  Command.withDescription("Sign a WS macOS desktop app with Developer ID entitlements."),
+  Command.withSubcommands([
+    Command.make(
+      "runtime",
+      { runtimeDir: Flag.String("runtime-dir"), identity, keychain },
+      signRuntime,
+    ).pipe(
+      Command.withDescription("Sign and seal the Pi Durable runtime before compiling the server."),
+    ),
+  ]),
+);
 
 if (import.meta.main) {
   Command.run(command, { version: "0.0.0" }).pipe(

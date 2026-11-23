@@ -18,6 +18,7 @@ import rootPackage from "../package.json" with { type: "json" };
 import pin from "../packages/provider-pi-durable/runtime/pin.json" with { type: "json" };
 import {
   captureRuntimeFiles,
+  encodeRuntimeManifest,
   HOST_FILE,
   isMissing,
   isSafeRuntimePath,
@@ -172,6 +173,8 @@ async function copyPackage(
       const withinPackage = relative === "" ? entry.name : `${relative}/${entry.name}`;
       if (
         entry.name === "node_modules" ||
+        // Packagers interpret these files as filters, and Node never loads them.
+        [".npmignore", ".gitignore", ".npmrc"].includes(entry.name) ||
         withinPackage.endsWith(".map") ||
         (relative === "prebuilds" && entry.isDirectory() && entry.name !== target) ||
         // esbuild's install cache may contain a copy of the build host's executable.
@@ -343,7 +346,7 @@ export async function buildPiDurableRuntime(input: BuildInput) {
     } satisfies Manifest;
     await NodeFSP.writeFile(
       NodePath.join(temporary, MANIFEST_FILE),
-      `${JSON.stringify(manifest, null, 2)}\n`,
+      encodeRuntimeManifest(manifest),
       { flag: "wx" },
     );
     const { digest } = await verifyRuntimeTree(temporary, { target: input.target });

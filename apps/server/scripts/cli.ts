@@ -9,6 +9,19 @@ import * as Path from "effect/Path";
 import { Command, Flag } from "effect/cli";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import * as Config from "effect/Config";
+import {
+  isTarget,
+  RESOURCE_DIRECTORY,
+  runtimeTarget,
+} from "../../../packages/provider-pi-durable/runtime/format.ts";
+import {
+  assertCompiledPiDurablePin,
+  copyPiDurableBuildInput,
+  PI_DURABLE_MANIFEST_DIGEST_ENV,
+  PI_DURABLE_RUNTIME_TARGET_ENV,
+  readPiDurableBuildInput,
+} from "../../../scripts/pi-durable/build-input.ts";
 import { DEVELOPMENT_ICON_OVERRIDES } from "../../../scripts/lib/brand-assets.ts";
 import { findEsmImportsOfExternalPackages } from "../../../scripts/lib/cli-executable-imports.ts";
 import { injectLinuxArm64Sea } from "../../../scripts/lib/linux-arm64-sea.ts";
@@ -79,15 +92,36 @@ const buildCmd = Command.make(
       const repoRoot = yield* RepoRoot;
       const serverDir = path.join(repoRoot, "apps/server");
 
+      const configuredTarget = Option.getOrUndefined(
+        yield* Config.String(PI_DURABLE_RUNTIME_TARGET_ENV).pipe(Config.option),
+      );
+      const target =
+        configuredTarget === undefined
+          ? runtimeTarget(yield* HostProcess.Platform, yield* HostProcess.Architecture)
+          : isTarget(configuredTarget)
+            ? configuredTarget
+            : undefined;
+      const piDurable = yield* readPiDurableBuildInput(target);
       yield* Effect.log("[cli] Running tsdown...");
       yield* runCommand(
         ChildProcess.make(process.execPath, ["--run", "build:bundle"], {
           cwd: serverDir,
+          env: { [PI_DURABLE_MANIFEST_DIGEST_ENV]: piDurable?.digest ?? "" },
+          extendEnv: true,
           stdout: config.verbose ? "inherit" : "ignore",
           stderr: "inherit",
           shell: false,
         }),
       );
+
+      if (piDurable !== undefined) {
+        const dist = path.join(serverDir, "dist");
+        const bundles = (yield* fs.readDirectory(dist))
+          .filter((file) => file.endsWith(".mjs"))
+          .map((file) => path.join(dist, file));
+        yield* assertCompiledPiDurablePin(bundles, piDurable.digest);
+        yield* copyPiDurableBuildInput(piDurable, path.join(dist, RESOURCE_DIRECTORY));
+      }
 
       const webDist = path.join(repoRoot, "apps/web/dist");
       const clientTarget = path.join(serverDir, "dist/client");
@@ -122,6 +156,13 @@ const buildExeCmd = Command.make(
 
       yield* Effect.log("[cli] Building single-executable...");
       const target = Option.getOrUndefined(config.target);
+      const piDurable = yield* readPiDurableBuildInput(
+        target === undefined
+          ? runtimeTarget(yield* HostProcess.Platform, yield* HostProcess.Architecture)
+          : isTarget(target)
+            ? target
+            : undefined,
+      );
       // TEMPORARY one-time Node fix. Remove when fixed: https://github.com/nodejs/node/issues/67048
       const linuxArm64 =
         !target &&
@@ -138,6 +179,7 @@ const buildExeCmd = Command.make(
               T3CODE_PACK_EXE: packMode,
               T3CODE_CLI_ASSET_DIR: cliAssetDir,
               T3CODE_PACK_EXE_TARGET: target ?? "",
+              [PI_DURABLE_MANIFEST_DIGEST_ENV]: piDurable?.digest ?? "",
             },
             stdout: config.verbose ? "inherit" : "ignore",
             stderr: "inherit",
@@ -147,6 +189,8 @@ const buildExeCmd = Command.make(
 
       yield* pack("bundle");
       const cliMainPath = path.join(cliAssetDir, "binMain.mjs");
+      if (piDurable !== undefined)
+        yield* assertCompiledPiDurablePin([cliMainPath], piDurable.digest);
       yield* pack(linuxArm64 ? "bootstrap" : "1");
 
       // Executables reject non-builtin imports even when bundling succeeds; inspect the emitted graph.
