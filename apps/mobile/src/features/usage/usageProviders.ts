@@ -12,7 +12,6 @@ export const PROVIDER_ORDER: readonly UsageProviderKind[] = [
   "opencode",
   "antigravity",
   "pi",
-  "piDurable",
   "omp",
   "muse",
 ];

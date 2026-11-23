@@ -127,6 +127,23 @@ describe("groupWelcomeAgents", () => {
     expect(groups.readyCount).toBe(1);
   });
 
+  it("requires the environment's development capability to list Pi Durable", () => {
+    const providers = [
+      provider("Pi"),
+      provider("Durable", {
+        driver: ProviderDriverKind.make("piDurable"),
+        displayName: "Pi Durable",
+        enabled: false,
+        availability: "unavailable",
+      }),
+    ];
+
+    const hidden = groupWelcomeAgents(providers, undefined, nameOf, allowAll);
+    expect(names([...hidden.found, ...hidden.available])).toEqual(["Pi"]);
+    const visible = groupWelcomeAgents(providers, undefined, nameOf, allowAll, true);
+    expect(names([...visible.found, ...visible.available])).toContain("Pi Durable");
+  });
+
   it("reports checking before the computer has sent its providers", () => {
     expect(groupWelcomeAgents(undefined, undefined, nameOf, allowAll)).toEqual({
       checking: true,

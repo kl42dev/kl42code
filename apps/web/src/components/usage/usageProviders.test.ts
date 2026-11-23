@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { rankProvidersByMetric } from "./usageProviders";
+import { PROVIDER_ORDER, PROVIDER_PRESENTATION, rankProvidersByMetric } from "./usageProviders";
+
+it("reserves the Pi Durable kind without exposing it in the usage filter", () => {
+  expect(PROVIDER_PRESENTATION.piDurable.driverKind).toBe("piDurable");
+  expect(PROVIDER_ORDER).not.toContain("piDurable");
+});
 
 describe("rankProvidersByMetric", () => {
   it("ranks by the selected metric, highest first", () => {

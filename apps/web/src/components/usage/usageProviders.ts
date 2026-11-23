@@ -57,7 +57,10 @@ export const PROVIDER_PRESENTATION = {
   },
 } satisfies Record<UsageProviderKind, UsageProviderPresentation>;
 
-export const PROVIDER_ORDER = Object.keys(PROVIDER_PRESENTATION) as UsageProviderKind[];
+// Pi Durable's Usage reader ships separately.
+export const PROVIDER_ORDER: readonly UsageProviderKind[] = (
+  Object.keys(PROVIDER_PRESENTATION) as UsageProviderKind[]
+).filter((provider) => provider !== "piDurable");
 
 export function providersWithUsage(
   totals: readonly {
