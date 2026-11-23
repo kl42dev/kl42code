@@ -770,7 +770,24 @@ class ConnectRegistrySharedStore {
     if (panelId !== undefined) this.activePanels.add(panelId);
     return () => {
       this.listeners.delete(listener);
-      if (panelId !== undefined) this.activePanels.delete(panelId);
+      if (panelId !== undefined) {
+        const wasFirst = this.activePanels.values().next().value === panelId;
+        this.activePanels.delete(panelId);
+        let handoffNeeded = false;
+        for (const slot of this.entries.values()) {
+          if (slot.noticeOwner === panelId) {
+            slot.noticeOwner = null;
+            if (isSharedFallbackNotice(slot.snapshot.refreshError)) handoffNeeded = true;
+          } else if (
+            wasFirst &&
+            slot.noticeOwner === null &&
+            isSharedFallbackNotice(slot.snapshot.refreshError)
+          ) {
+            handoffNeeded = true;
+          }
+        }
+        if (handoffNeeded) this.emit();
+      }
     };
   }
 
@@ -782,7 +799,7 @@ class ConnectRegistrySharedStore {
     if (!account) return true;
     const slot = this.getOrCreateSlot(account, spaceKey);
     if (!isSharedFallbackNotice(slot.snapshot.refreshError)) return true;
-    if (slot.noticeOwner !== null) {
+    if (slot.noticeOwner !== null && this.activePanels.has(slot.noticeOwner)) {
       return slot.noticeOwner === panelId;
     }
     const firstPanel = this.activePanels.values().next().value;

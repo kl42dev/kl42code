@@ -2879,6 +2879,85 @@ describe("createConnectRegistryWorkflow", () => {
   );
 
   it.effect(
+    "hands off a shared denial notice to one remaining mounted panel when the initiating panel unsubscribes",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const alphaTeam: WsConnectMyTeam = {
+            id: "11111111-1111-4111-8111-111111111111",
+            name: "Alpha",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "member",
+          };
+          const alphaScope = connectRegistryTeamScope(alphaTeam.id);
+          const started = Promise.withResolvers<void>();
+          const reply = Promise.withResolvers<Response>();
+
+          const { workflow, makeWorkflow, signIn, unsubscribe } = yield* harness({
+            "GET /v1/registry": () =>
+              json(200, { ...capabilities, teamScopes: true, publisherAttribution: true }),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: [alphaTeam] }),
+            "GET /v1/registry/packages": () => json(200, { packages: [], nextCursor: null }),
+            "GET /v1/registry/projects": () => json(200, { projects: [], nextCursor: null }),
+            [`POST ${publishRoute}`]: () => {
+              started.resolve();
+              return reply.promise;
+            },
+          });
+          const projects = makeWorkflow();
+          const settings = makeWorkflow();
+          const stopProjects = projects.subscribe(() => {});
+          const stopSettings = settings.subscribe(() => {});
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              stopProjects();
+              stopSettings();
+            }),
+          );
+          const version = () => workflow.getSnapshot().scopeVersion;
+
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.ensureLoaded(version()));
+          yield* Effect.promise(() => workflow.selectSpace(version(), alphaScope));
+          yield* Effect.promise(() =>
+            workflow.previewPublish(version(), { environmentId: source, packageId, revisionId }),
+          );
+
+          const pending = workflow.confirmPublish(version(), workflow.getSnapshot().publish!);
+          yield* Effect.promise(() => started.promise);
+          // Unmount the initiating Publish panel before the 403 arrives.
+          unsubscribe();
+          reply.resolve(
+            json(403, {
+              _tag: "ConnectRegistrySpaceForbiddenError",
+              code: "registry_space_forbidden",
+            }),
+          );
+          yield* Effect.promise(() => pending);
+
+          // Exactly one still-mounted panel presents the denial notice.
+          expect(projects.getSnapshot()).toMatchObject({
+            space: "private",
+            error: { kind: "space-forbidden", target: "team" },
+          });
+          expect(settings.getSnapshot()).toMatchObject({
+            space: "private",
+            error: null,
+            refreshError: null,
+          });
+
+          // If that presenter unmounts too, the next mounted panel takes over presenting it.
+          stopProjects();
+          expect(settings.getSnapshot()).toMatchObject({
+            space: "private",
+            error: { kind: "space-forbidden", target: "team" },
+          });
+        }),
+      ),
+  );
+
+  it.effect(
     "clears the view and returns to Private when the selected team disappears from GET /v1/ws-connect/teams",
     () =>
       Effect.scoped(
