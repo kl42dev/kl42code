@@ -671,10 +671,7 @@ export function localActivePromptCatalog(
       .map((provider) => {
         const snapshot = cwd === null ? undefined : resolveProviderWorkspaceSnapshot(provider, cwd);
         const read =
-          cwd === null ||
-          (snapshot !== undefined &&
-            snapshot.skillsPending !== true &&
-            !isProviderWorkspaceSnapshotPending(snapshot));
+          cwd === null || (snapshot !== undefined && !isProviderWorkspaceSnapshotPending(snapshot));
         return {
           instanceId: provider.instanceId,
           status: read ? ("ready" as const) : ("pending" as const),

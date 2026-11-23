@@ -195,11 +195,24 @@ export function isProviderWorkspaceSnapshotCurrent(
   return nowMs - Date.parse(snapshot.checkedAt) < PROVIDER_WORKSPACE_SNAPSHOT_TTL_MS;
 }
 
+export function isProviderSkillListPending(
+  snapshot: Pick<ServerProviderWorkspaceSnapshot, "skillsPending"> | undefined,
+): boolean {
+  return snapshot?.skillsPending === true;
+}
+
 /** A pending snapshot keeps what it found before and is rescanned before its TTL. */
 export function isProviderWorkspaceSnapshotPending(
-  snapshot: Pick<ServerProviderWorkspaceSnapshot, "slashCommandsPending" | "modelsPending">,
+  snapshot: Pick<
+    ServerProviderWorkspaceSnapshot,
+    "slashCommandsPending" | "modelsPending" | "skillsPending"
+  >,
 ): boolean {
-  return snapshot.slashCommandsPending === true || snapshot.modelsPending === true;
+  return (
+    snapshot.slashCommandsPending === true ||
+    snapshot.modelsPending === true ||
+    isProviderSkillListPending(snapshot)
+  );
 }
 
 /** Unavailable snapshots must set installed and enabled false. */

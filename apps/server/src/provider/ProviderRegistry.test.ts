@@ -3141,6 +3141,7 @@ it.layer(
                   Effect.map((name) => ({
                     ...provider,
                     skills: [{ name, path: `${directory}/${name}`, enabled: true }],
+                    ...(mode === "unread" ? { workspaceSkillsUnread: true as const } : {}),
                   })),
                 ),
               orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
@@ -3148,7 +3149,7 @@ it.layer(
             };
             return instance;
           };
-          let mode: "ok" | "fail" | "hang" = "fail";
+          let mode: "ok" | "fail" | "hang" | "unread" = "fail";
           let machineMode: "ok" | "fail" | "error" | "skills-unread" = "ok";
           let machineSkills: ReadonlyArray<ServerProvider["skills"][number]> = [];
           let codexScans = 0;
@@ -3284,6 +3285,24 @@ it.layer(
             const published = yield* registry.workspaceSkillInventory(other);
             assert.equal(published.outcome, "current");
             assert.deepEqual(skillsOf(published), ["late"]);
+
+            const unread = { instanceId: codex.instanceId, cwd: "/unread" };
+            mode = "unread";
+            const provisional = yield* registry.refreshWorkspaceSnapshot(unread);
+            assert.isTrue(
+              provisional
+                .find((provider) => provider.instanceId === codex.instanceId)
+                ?.workspaceSnapshots?.find((snapshot) => snapshot.cwd === unread.cwd)
+                ?.skillsPending,
+            );
+            mode = "ok";
+            const recovered = yield* registry.refreshWorkspaceSnapshot(unread);
+            assert.isUndefined(
+              recovered
+                .find((provider) => provider.instanceId === codex.instanceId)
+                ?.workspaceSnapshots?.find((snapshot) => snapshot.cwd === unread.cwd)
+                ?.skillsPending,
+            );
 
             // Machine-level refresh failures (cwd: null) are tracked the same way.
             const machineAt = { instanceId: codex.instanceId, cwd: null };

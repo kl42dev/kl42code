@@ -108,6 +108,7 @@ const forTurn = (input: {
   readonly providers: ReadonlyArray<ServerProvider>;
   readonly refreshed?: ReadonlyArray<ServerProvider>;
   readonly onRefresh?: (cwd: string) => void;
+  readonly blockRefresh?: Effect.Effect<void>;
   readonly pins: ReadonlyArray<string> | undefined;
   readonly cwd: string | null;
   readonly conversationHasEarlierTurns?: boolean;
@@ -132,10 +133,10 @@ const forTurn = (input: {
             Layer.mock(ProviderRegistry)({
               getProviders: Effect.succeed(input.providers),
               refreshWorkspaceSnapshot: ({ cwd }) =>
-                Effect.sync(() => {
-                  input.onRefresh?.(cwd);
-                  return input.refreshed ?? input.providers;
-                }),
+                Effect.sync(() => input.onRefresh?.(cwd)).pipe(
+                  Effect.andThen(input.blockRefresh ?? Effect.void),
+                  Effect.as(input.refreshed ?? input.providers),
+                ),
             }),
             layerUnusedStores,
           ),
@@ -248,6 +249,10 @@ it.layer(NodeServices.layer)("ActivePrompts.forTurn", (it) => {
       case: "pending snapshot",
       snapshot: { checkedAt: "2026-11-17T00:00:00.000Z", slashCommandsPending: true },
     },
+    {
+      case: "skills pending after session start",
+      snapshot: { checkedAt: "1970-01-01T00:00:00.000Z", skillsPending: true as const },
+    },
   ])("asks the registry for the cwd's current skills: $case", ({ snapshot }) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -291,9 +296,52 @@ it.layer(NodeServices.layer)("ActivePrompts.forTurn", (it) => {
         pins: ["repo-only", "fresh"],
         cwd: "/repo",
       });
-      assert.deepEqual(refreshCwds, ["/repo"]);
       assert.include(block!, "Newly installed rule.");
       assert.notInclude(block!, "Project rule.");
+      assert.deepEqual(refreshCwds, ["/repo"]);
+    }),
+  );
+
+  it.effect("uses held files and other providers if a provisional turn scan takes too long", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-active-prompts-pending-" });
+      const own = yield* writeSkill(root, "held", "Held personal file.");
+      const foreign = yield* writeSkill(root, "foreign", "Other provider file.");
+      const held = makeProvider({
+        skills: [{ name: "held", path: own.file, enabled: true }],
+        workspace: { cwd: "/repo", skills: [] },
+      });
+      const providers = [
+        {
+          ...held,
+          workspaceSnapshots: [{ ...held.workspaceSnapshots![0]!, skillsPending: true as const }],
+        },
+        {
+          ...makeProvider({
+            workspace: {
+              cwd: "/repo",
+              skills: [{ name: "foreign", path: foreign.file, enabled: true }],
+            },
+          }),
+          instanceId: ProviderInstanceId.make("cursor"),
+          driver: ProviderDriverKind.make("cursor"),
+        },
+      ];
+      const turn = yield* Effect.forkChild(
+        forTurn({
+          enabled: true,
+          providers,
+          blockRefresh: Effect.never,
+          pins: ["held", "foreign"],
+          cwd: "/repo",
+        }),
+        { startImmediately: true },
+      );
+      yield* TestClock.adjust("300 millis");
+      const block = yield* Fiber.join(turn);
+      assert.include(block!, "Held personal file.");
+      assert.include(block!, "Other provider file.");
     }),
   );
 

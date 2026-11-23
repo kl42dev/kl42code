@@ -26,6 +26,7 @@ import {
   activePromptSkillKey,
   activePromptSkillSlug,
   activePromptSkillsByName,
+  isProviderSkillListPending,
   isProviderWorkspaceSnapshotCurrent,
   isProviderWorkspaceSnapshotPending,
   type OrchestrationV2AppThread,
@@ -325,12 +326,19 @@ export const layer = Layer.effect(
       instanceId: ProviderInstanceId,
       cwd: string | null,
       directory?: string,
+      includePendingMachineFallback = false,
     ) {
       if (Option.isNone(providerRegistry)) return [];
       const scanCwd = cwd === null ? undefined : (directory ?? (yield* scanDirectory(cwd)));
       const provider = yield* providerFor(instanceId, cwd, scanCwd);
       if (provider === undefined) return [] as ReadonlyArray<ServerProviderSkill>;
-      return heldSkills(provider, cwd, scanCwd, yield* Clock.currentTimeMillis);
+      return heldSkills(
+        provider,
+        cwd,
+        scanCwd,
+        yield* Clock.currentTimeMillis,
+        includePendingMachineFallback,
+      );
     });
 
     const heldSnapshot = (
@@ -347,8 +355,14 @@ export const layer = Layer.effect(
       provider: ServerProvider,
       snapshot: NonNullable<ReturnType<typeof heldSnapshot>>,
       now: number,
+      includePendingMachineFallback = false,
     ) => {
-      if ((workspaceSnapshotSkillsSettleAt(snapshot) ?? 0) <= now) return snapshot.skills;
+      if (
+        !(includePendingMachineFallback && isProviderSkillListPending(snapshot)) &&
+        (workspaceSnapshotSkillsSettleAt(snapshot) ?? 0) <= now
+      ) {
+        return snapshot.skills;
+      }
       const names = new Set(snapshot.skills.map(({ name }) => activePromptSkillKey(name)));
       return [
         ...snapshot.skills,
@@ -364,11 +378,12 @@ export const layer = Layer.effect(
       cwd: string | null,
       scanCwd: string | undefined,
       now: number,
+      includePendingMachineFallback = false,
     ) => {
       const snapshot = heldSnapshot(provider, cwd, scanCwd);
       return snapshot === undefined
         ? provider.skills
-        : skillsWithMachineFallback(provider, snapshot, now);
+        : skillsWithMachineFallback(provider, snapshot, now, includePendingMachineFallback);
     };
 
     // The folder a driver scans: a cleaned-up T3 worktree is read through its project.
@@ -776,6 +791,7 @@ export const layer = Layer.effect(
             provider.instanceId,
             provider.checkedAt,
             snapshot?.checkedAt ?? "",
+            isProviderSkillListPending(snapshot) ? "pending" : "",
             provider.workspaceRescannedAt ?? "",
           ].join("\0");
         })
@@ -899,7 +915,8 @@ export const layer = Layer.effect(
         if (!provider.enabled) return false;
         const snapshot = heldSnapshot(provider, cwd, scanCwd ?? undefined);
         return (
-          snapshot?.skillsPending === true || (workspaceSnapshotSkillsSettleAt(snapshot) ?? 0) > now
+          isProviderSkillListPending(snapshot) ||
+          (workspaceSnapshotSkillsSettleAt(snapshot) ?? 0) > now
         );
       });
       for (const key of lookup) {
@@ -928,7 +945,7 @@ export const layer = Layer.effect(
       pinned: ReadonlyArray<string>,
       useWarmTurnSnapshot = false,
     ) {
-      let warm:
+      let held:
         | {
             readonly provider: ServerProvider;
             readonly snapshot: NonNullable<ReturnType<typeof heldSnapshot>>;
@@ -941,24 +958,41 @@ export const layer = Layer.effect(
         );
         // Turn start has already restored its workspace; only a held checkout scan can bypass resolution.
         const snapshot = heldSnapshot(provider, cwd, cwd);
-        if (provider && snapshot && !isProviderWorkspaceSnapshotPending(snapshot)) {
-          const now = yield* Clock.currentTimeMillis;
-          if (isProviderWorkspaceSnapshotCurrent(snapshot, now)) warm = { provider, snapshot, now };
+        if (provider && snapshot) {
+          held = { provider, snapshot, now: yield* Clock.currentTimeMillis };
         }
       }
+      const warm =
+        held !== undefined &&
+        !isProviderWorkspaceSnapshotPending(held.snapshot) &&
+        isProviderWorkspaceSnapshotCurrent(held.snapshot, held.now);
+      const pending = isProviderSkillListPending(held?.snapshot);
       const scanCwd =
-        warm !== undefined || cwd === null || Option.isNone(providerRegistry)
+        warm || pending || cwd === null || Option.isNone(providerRegistry)
           ? cwd
           : yield* scanDirectory(cwd);
-      const listed =
-        warm === undefined
-          ? yield* skillsFor(instanceId, cwd, scanCwd ?? undefined)
-          : skillsWithMachineFallback(warm.provider, warm.snapshot, warm.now);
+      let listed: ReadonlyArray<ServerProviderSkill>;
+      let pendingWaitMs = 0;
+      if (held && warm) {
+        listed = skillsWithMachineFallback(held.provider, held.snapshot, held.now);
+      } else if (held && pending) {
+        // A provisional list gets one short read out of the existing fallback budget.
+        const { provider, snapshot, now } = held;
+        const refreshed = yield* skillsFor(instanceId, cwd, scanCwd ?? undefined, true).pipe(
+          Effect.timeoutOption(FIRST_LIST_WAIT),
+        );
+        listed = Option.getOrElse(refreshed, () =>
+          skillsWithMachineFallback(provider, snapshot, now, true),
+        );
+        pendingWaitMs = (yield* Clock.currentTimeMillis) - now;
+      } else {
+        listed = yield* skillsFor(instanceId, cwd, scanCwd ?? undefined);
+      }
       const enabled = activePromptSkillsByName(listed);
       const listedKeys = new Set(listed.map((skill) => activePromptSkillKey(skill.name)));
       // A name the provider lists only disabled stays off, so it is never looked up elsewhere.
       const absent = pinned.filter((name) => !listedKeys.has(activePromptSkillKey(name)));
-      return { enabled, absent, scanCwd };
+      return { enabled, absent, scanCwd, pendingWaitMs };
     });
 
     const registeredWorkspace = Effect.fn("ActivePrompts.registeredWorkspace")(function* (
@@ -1242,6 +1276,9 @@ export const layer = Layer.effect(
         cwd: input.cwd,
         scanCwd: own.scanCwd,
         names: own.absent,
+        budget: Duration.millis(
+          Math.max(0, Duration.toMillis(FOREIGN_RESOLUTION_BUDGET) - own.pendingWaitMs),
+        ),
       });
       const prompts: Array<ResolvedActivePrompt> = [];
       const unavailable: Array<{ readonly skill: string; readonly reason: string }> = [];

@@ -1,6 +1,7 @@
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
+  isProviderSkillListPending,
   ProviderDriverKind,
   type AntigravitySettings,
   type ProviderSetupError,
@@ -411,7 +412,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       const workspaces = draft.workspaceSnapshots ?? [];
       const workspace = cwd ? workspaces.find((entry) => entry.cwd === cwd) : undefined;
       const skills =
-        (workspace?.skillsPending ? undefined : workspace?.skills) ??
+        (isProviderSkillListPending(workspace) ? undefined : workspace?.skills) ??
         (cwd ? discoveredSkills.get(cwd) : undefined);
       return {
         authRevision: state.authRevision + 1,
@@ -471,7 +472,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
       if (state.draft.auth.status === "unauthenticated") return state;
       const workspace = state.draft.workspaceSnapshots?.find((entry) => entry.cwd === cwd);
       const skills =
-        (workspace?.skillsPending ? undefined : workspace?.skills) ??
+        (isProviderSkillListPending(workspace) ? undefined : workspace?.skills) ??
         (cwd ? discoveredSkills.get(cwd) : undefined);
       return {
         ...state,

@@ -2,6 +2,7 @@ import { unknownCapabilityInventory } from "@t3tools/provider-core/server/capabi
 import {
   activePromptCatalogCopyScope,
   defaultInstanceIdForDriver,
+  isProviderSkillListPending,
   isProviderWorkspaceSnapshotCurrent,
   isProviderWorkspaceSnapshotPending,
   ProviderDriverKind,
@@ -294,7 +295,7 @@ export function upsertProviderWorkspaceSnapshot(
     : scopedSnapshot.workspaceModels;
   const previousSkills =
     previousSnapshot &&
-    !previousSnapshot.skillsPending &&
+    !isProviderSkillListPending(previousSnapshot) &&
     workspaceSnapshotScanDirectory(previousSnapshot) === scanCwd
       ? previousSnapshot.skills
       : undefined;
@@ -918,7 +919,7 @@ export const layer = Layer.effect(
           provider.skills.length === 0);
       const providers = yield* upsertProviders([provider], {
         ...options,
-        machineSkills: { instance, unread, pending: snapshot.skillsPending === true },
+        machineSkills: { instance, unread, pending: isProviderSkillListPending(snapshot) },
       });
       yield* refreshCompatibility;
       return providers;
@@ -1370,12 +1371,12 @@ export const layer = Layer.effect(
       function* (instance: ProviderInstance) {
         const ready = yield* Deferred.make<ProviderSnapshot>();
         yield* instance.snapshot.streamChanges.pipe(
-          Stream.filter((snapshot) => !snapshot.skillsPending),
+          Stream.filter((snapshot) => !isProviderSkillListPending(snapshot)),
           Stream.runForEach((snapshot) => Deferred.succeed(ready, snapshot)),
           Effect.forkScoped({ startImmediately: true }),
         );
         const snapshot = yield* instance.snapshot.getSnapshot;
-        return snapshot.skillsPending ? yield* Deferred.await(ready) : snapshot;
+        return isProviderSkillListPending(snapshot) ? yield* Deferred.await(ready) : snapshot;
       },
       Effect.scoped,
       Effect.timeout("1 minute"),
@@ -1550,7 +1551,7 @@ export const layer = Layer.effect(
         (settling
           ? nowMs < settling.retryAt
           : (input.skillsOnly
-              ? heldSnapshot.skillsPending !== true
+              ? !isProviderSkillListPending(heldSnapshot)
               : !isProviderWorkspaceSnapshotPending(heldSnapshot)) &&
             isProviderWorkspaceSnapshotCurrent(heldSnapshot, nowMs))
       ) {
@@ -1721,7 +1722,7 @@ export const layer = Layer.effect(
           ?.workspaceSnapshots?.find((candidate) => candidate.cwd === input.cwd);
         const outcome = scanning
           ? "scanning"
-          : snapshot === undefined || snapshot.skillsPending
+          : snapshot === undefined || isProviderSkillListPending(snapshot)
             ? failed
               ? "failed"
               : "missing"
