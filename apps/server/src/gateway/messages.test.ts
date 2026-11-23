@@ -4,6 +4,7 @@ import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Sse from "effect/encoding/Sse";
 import * as Stream from "effect/Stream";
+import * as NodeCrypto from "node:crypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run loopback stubs to verify Messages frontend end-to-end across both upstream wire families.
 import * as NodeHttp from "node:http";
 import * as NodeStreamConsumers from "node:stream/consumers";
@@ -631,6 +632,112 @@ describe("messages frontend", () => {
           index: 0,
           delta: { type: "text_delta", text: "Fixture result is 42." },
         });
+      }),
+  );
+
+  it.live(
+    "blocks reflected credentials in non-streaming JSON responses including escaped JSON",
+    () =>
+      Effect.gen(function* () {
+        const syntheticSecret = `gw_${NodeCrypto.randomBytes(10).toString("hex")}`;
+        const syntheticKey = Redacted.make(syntheticSecret);
+        const escapedFirstChar = `\\u${syntheticSecret.charCodeAt(0).toString(16).padStart(4, "0")}${syntheticSecret.slice(1)}`;
+
+        let callNum = 0;
+        const origin = yield* startHttpStub((_req, res) => {
+          callNum += 1;
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          const payloads =
+            callNum === 1
+              ? [
+                  {
+                    type: "message_start",
+                    message: {
+                      id: "m1",
+                      type: "message",
+                      role: "assistant",
+                      content: [],
+                      usage: {},
+                    },
+                  },
+                  {
+                    type: "content_block_start",
+                    index: 0,
+                    content_block: { type: "text", text: "" },
+                  },
+                  {
+                    type: "content_block_delta",
+                    index: 0,
+                    delta: { type: "text_delta", text: syntheticSecret.slice(0, 8) },
+                  },
+                  {
+                    type: "content_block_delta",
+                    index: 0,
+                    delta: { type: "text_delta", text: syntheticSecret.slice(8) },
+                  },
+                  { type: "content_block_stop", index: 0 },
+                  { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: {} },
+                  { type: "message_stop" },
+                ]
+              : [
+                  {
+                    type: "message_start",
+                    message: {
+                      id: "m2",
+                      type: "message",
+                      role: "assistant",
+                      content: [],
+                      usage: {},
+                    },
+                  },
+                  {
+                    type: "content_block_start",
+                    index: 0,
+                    content_block: {
+                      type: "tool_use",
+                      id: "call_1",
+                      name: "fixture_echo",
+                      input: {},
+                    },
+                  },
+                  {
+                    type: "content_block_delta",
+                    index: 0,
+                    delta: {
+                      type: "input_json_delta",
+                      partial_json: `{"value":"${escapedFirstChar}"}`,
+                    },
+                  },
+                  { type: "content_block_stop", index: 0 },
+                  { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: {} },
+                  { type: "message_stop" },
+                ];
+          for (const payload of payloads) {
+            res.write(`event: ${payload.type}\ndata: ${JSON.stringify(payload)}\n\n`);
+          }
+          res.end();
+        });
+
+        for (let i = 0; i < 2; i++) {
+          const result = yield* Effect.scoped(
+            executeMessagesExchange({
+              vendor: "glm",
+              path: "/v1/messages",
+              body: {
+                model: "glm-5.3",
+                max_tokens: 64,
+                stream: false,
+                messages: [{ role: "user", content: "hi" }],
+              },
+              apiKey: syntheticKey,
+              upstream: callUpstreamMessages,
+            }),
+          ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+          expect(result.kind).toBe("error");
+          expect(result.status).toBe(502);
+          expect(JSON.stringify(result).includes(syntheticSecret)).toBe(false);
+        }
       }),
   );
 });

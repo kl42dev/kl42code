@@ -9,6 +9,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests spawn child Node processes to observe process survival on pre-header abort and timeout.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run loopback HTTP/TLS stubs to verify fixed-origin upstream behavior.
 import * as NodeHttp from "node:http";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run a loopback HTTPS stub with a self-signed certificate to verify TLS refusal.
@@ -767,6 +768,279 @@ describe("upstreamMessages", () => {
           expect(headerFailure).toEqual({ code: "invalid-input" });
         }
         expect(stubReached).toBe(false);
+      }),
+  );
+
+  it.live(
+    "blocks reflected credentials across fields and chunk splits while forwarding ordinary text unchanged",
+    () =>
+      Effect.gen(function* () {
+        const syntheticSecret = `gw_${NodeCrypto.randomBytes(12).toString("hex")}`;
+        const syntheticKey = Redacted.make(syntheticSecret);
+        const msgStart = {
+          type: "message_start",
+          message: { id: "m_ref", type: "message", role: "assistant", content: [], usage: {} },
+        };
+
+        type Scenario = {
+          readonly name: string;
+          readonly payloads: readonly Readonly<Record<string, unknown>>[];
+          readonly keepOpen?: boolean;
+        };
+
+        const scenarios: readonly Scenario[] = [
+          {
+            name: "text-2-chunks",
+            keepOpen: true,
+            payloads: [
+              msgStart,
+              { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "text_delta", text: `before:${syntheticSecret.slice(0, 10)}` },
+              },
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "text_delta", text: `${syntheticSecret.slice(10)}:after` },
+              },
+            ],
+          },
+          {
+            name: "text-many-chunks",
+            payloads: [
+              msgStart,
+              { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+              ...[...syntheticSecret].map((ch) => ({
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "text_delta", text: ch },
+              })),
+              { type: "content_block_stop", index: 0 },
+              { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: {} },
+              { type: "message_stop" },
+            ],
+          },
+          {
+            name: "tool-id",
+            payloads: [
+              msgStart,
+              {
+                type: "content_block_start",
+                index: 0,
+                content_block: {
+                  type: "tool_use",
+                  id: `call_${syntheticSecret}`,
+                  name: "fixture_echo",
+                  input: {},
+                },
+              },
+              { type: "content_block_stop", index: 0 },
+              { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: {} },
+              { type: "message_stop" },
+            ],
+          },
+          {
+            name: "tool-name",
+            payloads: [
+              msgStart,
+              {
+                type: "content_block_start",
+                index: 0,
+                content_block: {
+                  type: "tool_use",
+                  id: "call_1",
+                  name: `fn_${syntheticSecret}`,
+                  input: {},
+                },
+              },
+              { type: "content_block_stop", index: 0 },
+              { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: {} },
+              { type: "message_stop" },
+            ],
+          },
+          {
+            name: "tool-args-2-chunks",
+            payloads: [
+              msgStart,
+              {
+                type: "content_block_start",
+                index: 0,
+                content_block: { type: "tool_use", id: "call_1", name: "fixture_echo", input: {} },
+              },
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: {
+                  type: "input_json_delta",
+                  partial_json: `{"value":"${syntheticSecret.slice(0, 9)}`,
+                },
+              },
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: {
+                  type: "input_json_delta",
+                  partial_json: `${syntheticSecret.slice(9)}"}`,
+                },
+              },
+              { type: "content_block_stop", index: 0 },
+              { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: {} },
+              { type: "message_stop" },
+            ],
+          },
+          {
+            name: "tool-args-many-chunks",
+            payloads: [
+              msgStart,
+              {
+                type: "content_block_start",
+                index: 0,
+                content_block: { type: "tool_use", id: "call_1", name: "fixture_echo", input: {} },
+              },
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "input_json_delta", partial_json: '{"v":"' },
+              },
+              ...[...syntheticSecret].map((ch) => ({
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "input_json_delta", partial_json: ch },
+              })),
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "input_json_delta", partial_json: '"}' },
+              },
+              { type: "content_block_stop", index: 0 },
+              { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: {} },
+              { type: "message_stop" },
+            ],
+          },
+          {
+            name: "stop-sequence",
+            payloads: [
+              msgStart,
+              { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "text_delta", text: "ok" },
+              },
+              { type: "content_block_stop", index: 0 },
+              {
+                type: "message_delta",
+                delta: { stop_reason: "stop_sequence", stop_sequence: syntheticSecret },
+                usage: {},
+              },
+              { type: "message_stop" },
+            ],
+          },
+        ];
+
+        let scenarioIdx = 0;
+        let openSocketClosed: Deferred.Deferred<void> | undefined;
+        const origin = yield* startHttpStub((req, res) => {
+          const current = scenarios[scenarioIdx++];
+          if (current !== undefined) {
+            if (current.keepOpen) {
+              req.socket.once("close", () => {
+                if (openSocketClosed !== undefined) {
+                  Deferred.doneUnsafe(openSocketClosed, Exit.void);
+                }
+              });
+              res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+              for (const payload of current.payloads) {
+                const eventName = typeof payload.type === "string" ? payload.type : "message";
+                res.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+              }
+              return;
+            }
+            writeSsePayloads(res, current.payloads);
+            return;
+          }
+          // Non-matching ordinary fragments + partial-prefix false alarm
+          writeSsePayloads(res, [
+            msgStart,
+            { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+            {
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "text_delta", text: "Hello " },
+            },
+            { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "world" } },
+            { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "!" } },
+            { type: "content_block_stop", index: 0 },
+            { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } },
+            {
+              type: "content_block_delta",
+              index: 1,
+              delta: { type: "text_delta", text: syntheticSecret.slice(0, 6) },
+            },
+            {
+              type: "content_block_delta",
+              index: 1,
+              delta: { type: "text_delta", text: "-safe" },
+            },
+            { type: "content_block_stop", index: 1 },
+            { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: {} },
+            { type: "message_stop" },
+          ]);
+        });
+
+        for (const scenario of scenarios) {
+          if (scenario.keepOpen) {
+            openSocketClosed = yield* Deferred.make<void>();
+          }
+          const events = yield* Effect.scoped(
+            callUpstreamMessages(glmRoute.id, syntheticKey, firstRoundRequest).pipe(
+              Effect.flatMap(Stream.runCollect),
+            ),
+          ).pipe(
+            Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin),
+            Effect.provideService(GatewayUpstreamLimitsRef, {
+              ...DEFAULT_GATEWAY_UPSTREAM_LIMITS,
+              inactivityTimeoutMs: 100,
+            }),
+          );
+
+          expect(events.at(-1), scenario.name).toEqual({
+            type: "failed",
+            failure: { code: "invalid-upstream-response" },
+          });
+          expect(
+            events.some((e) => e.type === "completed"),
+            scenario.name,
+          ).toBe(false);
+          const serialized = JSON.stringify(events);
+          expect(serialized.includes(syntheticSecret), scenario.name).toBe(false);
+          expect(serialized.includes(syntheticSecret.slice(0, 8)), scenario.name).toBe(false);
+          if (scenario.keepOpen && openSocketClosed !== undefined) {
+            yield* Deferred.await(openSocketClosed);
+          }
+        }
+
+        // Ordinary text is forwarded fragment for fragment unchanged; partial prefix releases on mismatch.
+        const benign = yield* Effect.scoped(
+          callUpstreamMessages(glmRoute.id, syntheticKey, firstRoundRequest).pipe(
+            Effect.flatMap(Stream.runCollect),
+          ),
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+        expect(
+          benign
+            .filter((e) => e.type === "text-delta" && e.index === 0)
+            .map((e) => (e.type === "text-delta" ? e.text : "")),
+        ).toEqual(["Hello ", "world", "!"]);
+        expect(
+          benign
+            .filter((e) => e.type === "text-delta" && e.index === 1)
+            .map((e) => (e.type === "text-delta" ? e.text : ""))
+            .join(""),
+        ).toBe(`${syntheticSecret.slice(0, 6)}-safe`);
+        expect(benign.at(-1)).toMatchObject({ type: "completed", stopReason: "end-turn" });
       }),
   );
 });

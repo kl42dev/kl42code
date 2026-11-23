@@ -17,6 +17,7 @@ import type {
   GatewayUsage,
 } from "./exchange.ts";
 import {
+  containsCredential,
   decodeJsonValue,
   encodeJsonValue,
   isNonNegativeInteger,
@@ -968,6 +969,14 @@ export const executeMessagesExchange = Effect.fn("GatewayMessages.executeExchang
       return {
         kind: "error",
         ...formatMessagesError(jsonResult.failure),
+      } satisfies MessagesExchangeResult;
+    }
+
+    const trimmedSecret = Redacted.value(options.apiKey).trim();
+    if (containsCredential(encodeJsonValue(jsonResult.success), trimmedSecret)) {
+      return {
+        kind: "error",
+        ...formatMessagesError({ code: "invalid-upstream-response" }),
       } satisfies MessagesExchangeResult;
     }
 

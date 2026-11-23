@@ -7,6 +7,7 @@ import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
+import * as NodeCrypto from "node:crypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run loopback HTTP/TLS stubs to verify fixed-origin upstream behavior.
 import * as NodeHttp from "node:http";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Tests run a loopback HTTPS stub with a self-signed certificate to verify TLS refusal.
@@ -602,6 +603,172 @@ describe("upstreamChatCompletions", () => {
         expect(extraHeaderFailure).toEqual({ code: "invalid-input" });
 
         expect(stubReached).toBe(false);
+      }),
+  );
+
+  it.live(
+    "blocks reflected credentials across Chat fields and chunk splits while forwarding ordinary text unchanged",
+    () =>
+      Effect.gen(function* () {
+        const syntheticSecret = `gw_${NodeCrypto.randomBytes(12).toString("hex")}`;
+        const syntheticKey = Redacted.make(syntheticSecret);
+        const chunk = (delta: Record<string, unknown>, finishReason: string | null = null) => ({
+          id: "c_ref",
+          object: "chat.completion.chunk",
+          choices: [{ index: 0, delta, finish_reason: finishReason }],
+        });
+
+        const scenarios: readonly {
+          readonly name: string;
+          readonly payloads: readonly (Readonly<Record<string, unknown>> | string)[];
+        }[] = [
+          {
+            name: "chat-text-2-chunks",
+            payloads: [
+              chunk({ content: `a:${syntheticSecret.slice(0, 11)}` }),
+              chunk({ content: `${syntheticSecret.slice(11)}:b` }),
+              chunk({}, "stop"),
+              "[DONE]",
+            ],
+          },
+          {
+            name: "chat-text-many-chunks",
+            payloads: [
+              ...[...syntheticSecret].map((ch) => chunk({ content: ch })),
+              chunk({}, "stop"),
+              "[DONE]",
+            ],
+          },
+          {
+            name: "chat-tool-id",
+            payloads: [
+              chunk({
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: `call_${syntheticSecret}`,
+                    type: "function",
+                    function: { name: "fixture_echo", arguments: '{"value":"ok"}' },
+                  },
+                ],
+              }),
+              chunk({}, "tool_calls"),
+              "[DONE]",
+            ],
+          },
+          {
+            name: "chat-tool-name",
+            payloads: [
+              chunk({
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_1",
+                    type: "function",
+                    function: { name: `fn_${syntheticSecret}`, arguments: '{"value":"ok"}' },
+                  },
+                ],
+              }),
+              chunk({}, "tool_calls"),
+              "[DONE]",
+            ],
+          },
+          {
+            name: "chat-tool-args-2-chunks",
+            payloads: [
+              chunk({
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_1",
+                    type: "function",
+                    function: {
+                      name: "fixture_echo",
+                      arguments: `{"value":"${syntheticSecret.slice(0, 9)}`,
+                    },
+                  },
+                ],
+              }),
+              chunk({
+                tool_calls: [
+                  { index: 0, function: { arguments: `${syntheticSecret.slice(9)}"}` } },
+                ],
+              }),
+              chunk({}, "tool_calls"),
+              "[DONE]",
+            ],
+          },
+          {
+            name: "chat-tool-args-many-chunks",
+            payloads: [
+              chunk({
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_1",
+                    type: "function",
+                    function: { name: "fixture_echo", arguments: '{"value":"' },
+                  },
+                ],
+              }),
+              ...[...syntheticSecret].map((ch) =>
+                chunk({ tool_calls: [{ index: 0, function: { arguments: ch } }] }),
+              ),
+              chunk({ tool_calls: [{ index: 0, function: { arguments: '"}' } }] }),
+              chunk({}, "tool_calls"),
+              "[DONE]",
+            ],
+          },
+        ];
+
+        let idx = 0;
+        const origin = yield* startHttpStub((_req, res) => {
+          const current = scenarios[idx++];
+          if (current !== undefined) {
+            writeDataOnlySse(res, current.payloads);
+            return;
+          }
+          writeDataOnlySse(res, [
+            chunk({ content: "Alpha " }),
+            chunk({ content: "beta" }),
+            chunk({ content: "!" }),
+            chunk({}, "stop"),
+            "[DONE]",
+          ]);
+        });
+
+        for (const scenario of scenarios) {
+          const events = yield* Effect.scoped(
+            callUpstreamChatCompletions(flashRoute.id, syntheticKey, firstRoundRequest).pipe(
+              Effect.flatMap(Stream.runCollect),
+            ),
+          ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+          expect(events.at(-1), scenario.name).toEqual({
+            type: "failed",
+            failure: { code: "invalid-upstream-response" },
+          });
+          expect(
+            events.some((e) => e.type === "completed"),
+            scenario.name,
+          ).toBe(false);
+          const serialized = JSON.stringify(events);
+          expect(serialized.includes(syntheticSecret), scenario.name).toBe(false);
+          expect(serialized.includes(syntheticSecret.slice(0, 8)), scenario.name).toBe(false);
+        }
+
+        const benign = yield* Effect.scoped(
+          callUpstreamChatCompletions(flashRoute.id, syntheticKey, firstRoundRequest).pipe(
+            Effect.flatMap(Stream.runCollect),
+          ),
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+        expect(
+          benign
+            .filter((e) => e.type === "text-delta")
+            .map((e) => (e.type === "text-delta" ? e.text : "")),
+        ).toEqual(["Alpha ", "beta", "!"]);
+        expect(benign.at(-1)).toMatchObject({ type: "completed", stopReason: "end-turn" });
       }),
   );
 });

@@ -187,6 +187,208 @@ function failEvent(failure: GatewayFailure): GatewayEvent {
   return { type: "failed", failure };
 }
 
+export function containsCredential(value: string, secret: string): boolean {
+  return secret.length > 0 && value.includes(secret);
+}
+
+function buildKmpPrefixTable(pattern: string): Int32Array {
+  const table = new Int32Array(pattern.length);
+  let j = 0;
+  for (let i = 1; i < pattern.length; i += 1) {
+    while (j > 0 && pattern.charCodeAt(i) !== pattern.charCodeAt(j)) {
+      j = table[j - 1]!;
+    }
+    if (pattern.charCodeAt(i) === pattern.charCodeAt(j)) {
+      j += 1;
+    }
+    table[i] = j;
+  }
+  return table;
+}
+
+interface StreamingSecretMatcher {
+  readonly feed: (chunk: string) => { readonly matched: boolean; readonly release: string };
+  readonly flush: () => string;
+}
+
+function createStreamingSecretMatcher(secret: string, table: Int32Array): StreamingSecretMatcher {
+  let matchedLen = 0;
+  return {
+    feed(chunk: string) {
+      if (chunk.length === 0 || secret.length === 0) {
+        return { matched: false, release: chunk };
+      }
+      const prevHeld = matchedLen > 0 ? secret.slice(0, matchedLen) : "";
+      let j = matchedLen;
+      for (let i = 0; i < chunk.length; i += 1) {
+        const code = chunk.charCodeAt(i);
+        while (j > 0 && secret.charCodeAt(j) !== code) {
+          j = table[j - 1]!;
+        }
+        if (secret.charCodeAt(j) === code) {
+          j += 1;
+        }
+        if (j === secret.length) {
+          matchedLen = 0;
+          return { matched: true, release: "" };
+        }
+      }
+      matchedLen = j;
+      if (prevHeld.length === 0 && j === 0) {
+        return { matched: false, release: chunk };
+      }
+      const combined = prevHeld + chunk;
+      const release = j > 0 ? combined.slice(0, combined.length - j) : combined;
+      return { matched: false, release };
+    },
+    flush() {
+      if (matchedLen === 0) return "";
+      const tail = secret.slice(0, matchedLen);
+      matchedLen = 0;
+      return tail;
+    },
+  };
+}
+
+function createCredentialReflectionDecoder(
+  inner: SseEventDecoder,
+  secret: string,
+): SseEventDecoder {
+  const table = buildKmpPrefixTable(secret);
+  const blockMatchers = new Map<
+    number,
+    { readonly kind: "text" | "tool"; readonly matcher: StreamingSecretMatcher }
+  >();
+  let terminated = false;
+
+  const filterBatch = (
+    rawEvents: readonly GatewayEvent[],
+    innerDone: boolean,
+  ): { readonly events: readonly GatewayEvent[]; readonly done: boolean } => {
+    if (terminated) return { events: [], done: true };
+    const out: GatewayEvent[] = [];
+
+    const abortReflection = () => {
+      terminated = true;
+      blockMatchers.clear();
+      out.push(failEvent({ code: "invalid-upstream-response" }));
+      return { events: out, done: true };
+    };
+
+    for (const event of rawEvents) {
+      switch (event.type) {
+        case "text-start":
+          blockMatchers.set(event.index, {
+            kind: "text",
+            matcher: createStreamingSecretMatcher(secret, table),
+          });
+          out.push(event);
+          break;
+
+        case "text-delta": {
+          let entry = blockMatchers.get(event.index);
+          if (entry === undefined) {
+            entry = { kind: "text", matcher: createStreamingSecretMatcher(secret, table) };
+            blockMatchers.set(event.index, entry);
+          }
+          const step = entry.matcher.feed(event.text);
+          if (step.matched) return abortReflection();
+          if (step.release.length > 0 || event.text.length === 0) {
+            out.push({ type: "text-delta", index: event.index, text: step.release });
+          }
+          break;
+        }
+
+        case "tool-call-start":
+          if (containsCredential(event.callId, secret) || containsCredential(event.name, secret)) {
+            return abortReflection();
+          }
+          blockMatchers.set(event.index, {
+            kind: "tool",
+            matcher: createStreamingSecretMatcher(secret, table),
+          });
+          out.push(event);
+          break;
+
+        case "tool-arguments-delta": {
+          let entry = blockMatchers.get(event.index);
+          if (entry === undefined) {
+            entry = { kind: "tool", matcher: createStreamingSecretMatcher(secret, table) };
+            blockMatchers.set(event.index, entry);
+          }
+          const step = entry.matcher.feed(event.partialJson);
+          if (step.matched) return abortReflection();
+          if (step.release.length > 0 || event.partialJson.length === 0) {
+            out.push({
+              type: "tool-arguments-delta",
+              index: event.index,
+              partialJson: step.release,
+            });
+          }
+          break;
+        }
+
+        case "block-end": {
+          const entry = blockMatchers.get(event.index);
+          if (entry !== undefined) {
+            const tail = entry.matcher.flush();
+            blockMatchers.delete(event.index);
+            if (tail.length > 0) {
+              out.push(
+                entry.kind === "text"
+                  ? { type: "text-delta", index: event.index, text: tail }
+                  : { type: "tool-arguments-delta", index: event.index, partialJson: tail },
+              );
+            }
+          }
+          out.push(event);
+          break;
+        }
+
+        case "completed":
+          if (
+            event.stopReason === "stop-sequence" &&
+            containsCredential(event.stopSequence, secret)
+          ) {
+            return abortReflection();
+          }
+          terminated = true;
+          blockMatchers.clear();
+          out.push(event);
+          return { events: out, done: true };
+
+        case "failed":
+          terminated = true;
+          blockMatchers.clear();
+          out.push(event);
+          return { events: out, done: true };
+
+        case "continuation":
+          out.push(event);
+          break;
+      }
+    }
+
+    if (innerDone) {
+      terminated = true;
+      blockMatchers.clear();
+    }
+    return { events: out, done: innerDone };
+  };
+
+  return {
+    onEvent(event) {
+      if (terminated) return { events: [], done: true };
+      const step = inner.onEvent(event);
+      return filterBatch(step.events, step.done);
+    },
+    onEof() {
+      if (terminated) return [];
+      return filterBatch(inner.onEof(), true).events;
+    },
+  };
+}
+
 type ChunkReadResult =
   | { readonly kind: "chunk"; readonly bytes: Uint8Array }
   | { readonly kind: "eof" }
@@ -417,6 +619,7 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
       return yield* Effect.fail<GatewayFailure>({ code: "invalid-upstream-response" });
     }
 
+    const filteredDecoder = createCredentialReflectionDecoder(options.decoder, key);
     const textDecoder = new TextDecoder("utf-8", { fatal: false });
     const pendingEvents: Sse.Event[] = [];
     const parser = Sse.makeParser(
@@ -434,8 +637,10 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
       const emitted: GatewayEvent[] = [];
       while (pendingEvents.length > 0) {
         const next = pendingEvents.shift()!;
-        const step = options.decoder.onEvent(next);
-        emitted.push(...step.events);
+        const step = filteredDecoder.onEvent(next);
+        for (const event of step.events) {
+          emitted.push(event);
+        }
         if (step.done) {
           pendingEvents.length = 0;
           destroyHandles();
@@ -477,7 +682,7 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
           return [drained.events, Option.none<PumpState>()] as const;
         }
         destroyHandles();
-        return [[...drained.events, ...options.decoder.onEof()], Option.none<PumpState>()] as const;
+        return [[...drained.events, ...filteredDecoder.onEof()], Option.none<PumpState>()] as const;
       }
 
       const totalBytes = state.totalBytes + next.bytes.byteLength;
