@@ -1,4 +1,4 @@
-import type { WsConnectSettingsSession } from "@t3tools/client-runtime/relay";
+import { wsConnectTime, type WsConnectSettingsSession } from "@t3tools/client-runtime/relay";
 import type { WsConnectActiveSession } from "@t3tools/contracts/wsConnectAuth";
 import { useGT } from "gt-react";
 import { useState } from "react";
@@ -9,7 +9,6 @@ import {
   WsConnectConfirmButton,
   WsConnectIssueMessage,
   WsConnectPagedList,
-  wsConnectTime,
 } from "./WsConnectSettingsParts";
 
 export function WsConnectSessions({

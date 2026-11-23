@@ -1,6 +1,8 @@
 import {
   wsConnectLibraryDispositionText,
   wsConnectLibraryFilePreview,
+  wsConnectLibraryLinkCount,
+  wsConnectTime,
   type WsConnectSettingsSession,
 } from "@t3tools/client-runtime/relay";
 import type {
@@ -29,7 +31,6 @@ import {
   WsConnectRow,
   WsConnectSection,
   WsConnectSheet,
-  wsConnectTime,
 } from "./WsConnectSettingsParts";
 
 export function WsConnectClosedLibraries({
@@ -498,10 +499,7 @@ function LibraryDisposition({
           {review.kind === "transfer" ? <TransferDetails plan={review.plan} /> : null}
           <Text className="text-sm">
             {gt("{count} project links will be removed. Copies on other devices are kept.", {
-              count:
-                review.kind === "transfer"
-                  ? review.plan.placementsToUnlink.length
-                  : review.plan.placementsToUnlink,
+              count: wsConnectLibraryLinkCount(review.plan.placementsToUnlink),
             })}
           </Text>
           {review.kind === "transfer" && review.plan.placementsToUnlink.length > 0 ? (

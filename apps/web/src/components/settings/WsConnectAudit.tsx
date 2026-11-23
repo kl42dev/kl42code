@@ -4,6 +4,7 @@ import {
   wsConnectAuditFilters,
   wsConnectAuditTargetName,
   wsConnectAuditTargetText,
+  wsConnectTime,
   type WsConnectSettingsSession,
 } from "@t3tools/client-runtime/relay";
 import {
@@ -18,11 +19,7 @@ import { useId, useState, type FormEvent } from "react";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
-import {
-  useWsConnectCursorList,
-  WsConnectIssueMessage,
-  wsConnectTime,
-} from "./WsConnectSettingsParts";
+import { useWsConnectCursorList, WsConnectIssueMessage } from "./WsConnectSettingsParts";
 
 export function WsConnectAudit({
   settings,

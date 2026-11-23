@@ -2,6 +2,7 @@ import {
   isWsConnectAdminPromotionBlocked,
   isWsConnectEligibleAdmin,
   isWsConnectLastEligibleAdmin,
+  wsConnectTime,
   type WsConnectSettingsSession,
 } from "@t3tools/client-runtime/relay";
 import type {
@@ -28,7 +29,6 @@ import {
   WsConnectSection,
   WsConnectSheet,
   WsConnectTextAction,
-  wsConnectTime,
 } from "./WsConnectSettingsParts";
 
 type Snapshot = WsConnectListInvitationsResponse & {

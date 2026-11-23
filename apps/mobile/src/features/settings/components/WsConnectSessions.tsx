@@ -1,4 +1,4 @@
-import type { WsConnectSettingsSession } from "@t3tools/client-runtime/relay";
+import { wsConnectTime, type WsConnectSettingsSession } from "@t3tools/client-runtime/relay";
 import type { WsConnectActiveSession } from "@t3tools/contracts/wsConnectAuth";
 import * as Clipboard from "expo-clipboard";
 import { useGT } from "gt-react-native";
@@ -14,7 +14,6 @@ import {
   WsConnectPagedList,
   WsConnectRow,
   WsConnectSection,
-  wsConnectTime,
 } from "./WsConnectSettingsParts";
 
 export function WsConnectSessions({

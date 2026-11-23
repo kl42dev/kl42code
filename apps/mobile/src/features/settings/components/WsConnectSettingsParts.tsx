@@ -85,15 +85,6 @@ export function WsConnectSheet({
 }
 
 const pageSize = 20;
-const dateTimeFormat = new Intl.DateTimeFormat(undefined, {
-  dateStyle: "medium",
-  timeStyle: "short",
-});
-
-export function wsConnectTime(value: string) {
-  return dateTimeFormat.format(Date.parse(value));
-}
-
 export function useWsConnectIssue() {
   const [issue, setIssue] = useState<WsConnectSettingsIssue | null>(null);
   const seconds = wsConnectWaitSeconds(issue);

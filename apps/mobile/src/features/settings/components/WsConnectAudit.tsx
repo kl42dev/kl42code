@@ -4,6 +4,7 @@ import {
   wsConnectAuditFilters,
   wsConnectAuditTargetName,
   wsConnectAuditTargetText,
+  wsConnectTime,
   type WsConnectSettingsSession,
 } from "@t3tools/client-runtime/relay";
 import {
@@ -26,7 +27,6 @@ import {
   WsConnectIssueMessage,
   WsConnectRow,
   WsConnectSection,
-  wsConnectTime,
 } from "./WsConnectSettingsParts";
 
 export function WsConnectAudit({

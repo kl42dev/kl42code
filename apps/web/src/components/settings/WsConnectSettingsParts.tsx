@@ -32,15 +32,6 @@ import {
 import { Input } from "../ui/input";
 
 const pageSize = 20;
-const dateTimeFormat = new Intl.DateTimeFormat(undefined, {
-  dateStyle: "medium",
-  timeStyle: "short",
-});
-
-export function wsConnectTime(value: string) {
-  return dateTimeFormat.format(Date.parse(value));
-}
-
 export function WsConnectIssueMessage({
   issue,
 }: {
