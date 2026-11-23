@@ -741,6 +741,8 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
         ref={scrollRef}
         className="flex-1 bg-sheet-solid"
         contentInsetAdjustmentBehavior="automatic"
+        automaticallyAdjustKeyboardInsets
+        keyboardShouldPersistTaps="handled"
         contentContainerClassName="gap-4 p-4"
         contentContainerStyle={{ paddingBottom: insets.bottom + 24 }}
         scrollEventThrottle={16}
@@ -991,11 +993,13 @@ export function ThreadActivePromptsSheet(props: ThreadActivePromptsSheetProps) {
               )}
             </View>
 
-            <ThreadT3Instructions
-              state={instructions}
-              onSelect={openInstruction}
-              onRefresh={refreshInstructions}
-            />
+            {normalizedSearchQuery ? null : (
+              <ThreadT3Instructions
+                state={instructions}
+                onSelect={openInstruction}
+                onRefresh={refreshInstructions}
+              />
+            )}
 
             <View className="gap-2">
               <Text className="px-1 text-xs font-semibold uppercase text-foreground-muted">
