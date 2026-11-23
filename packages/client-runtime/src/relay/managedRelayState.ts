@@ -33,6 +33,12 @@ interface HostedManagedRelaySession {
   readonly readClerkToken: () => Effect.Effect<string | null, ManagedRelaySessionError>;
 }
 
+export interface WsConnectSessionExpiry {
+  readonly origin: string;
+  readonly accountId: string;
+  readonly lifetime: symbol;
+}
+
 interface WsConnectManagedRelaySession {
   readonly kind: "ws-connect";
   readonly accountId: string;
@@ -40,7 +46,10 @@ interface WsConnectManagedRelaySession {
   readonly registryRole?: WsConnectAccount["role"];
   readonly registryLifetime?: symbol;
   readonly readAccessToken: () => Effect.Effect<string | null>;
-  readonly onUnauthorized: (token: string) => void;
+  readonly onUnauthorized: (
+    token: string,
+    onExpired?: (expiry: WsConnectSessionExpiry) => void,
+  ) => void;
   readonly onInstallationAdminRefused?: () => Promise<void> | undefined;
 }
 

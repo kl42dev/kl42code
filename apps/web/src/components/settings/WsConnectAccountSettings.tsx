@@ -1,5 +1,6 @@
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import {
+  teamHostDetachOutcomeAtom,
   type WsConnectAccountState,
   type WsConnectAddressSettings,
   type WsConnectSessionController,
@@ -10,7 +11,6 @@ import {
   wsConnectSettingsCapabilitiesAtom,
   wsConnectSettingsSessionAtom,
 } from "@t3tools/client-runtime/relay";
-import { teamHostDetachOutcomeAtom } from "@t3tools/client-runtime/relay/team-host-admin";
 import {
   WS_CONNECT_PASSWORD_MAX_BYTES,
   type WsConnectCapabilities,
@@ -210,7 +210,9 @@ function AccountPanel({
   const { account, pending } = state;
   const busy = pending !== null;
   const signedOutDetach =
-    !account && detachOutcome?.origin === origin ? detachOutcome.outcome : null;
+    !account && state.error === "sessionExpired" && detachOutcome?.origin === origin
+      ? detachOutcome.outcome
+      : null;
   const invitations = capabilities?.accountAdminV2 === true;
   const settings = useAtomValue(wsConnectSettingsSessionAtom);
   const isInstallationAdmin = useAtomValue(wsConnectInstallationAdminAtom);

@@ -38,12 +38,12 @@ import {
   createTeamHostTrustedAdmin,
   probeTeamHostManagementAccess,
   TeamHostAdminError,
-  teamHostDetachOutcomeAtom,
   type TeamHostRelayAdmin,
   type TeamHostTrustedAdmin,
 } from "./teamHostAdmin.ts";
 import {
   createWsConnectSessionController,
+  teamHostDetachOutcomeAtom,
   wsConnectAccountAtom,
   wsConnectInstallationAdminAtom,
 } from "./wsConnectSession.ts";
@@ -221,8 +221,11 @@ const verifiedAccount = {
   role: "admin",
 } as const;
 const verifiedExpiry = "2030-01-01T00:10:00.000Z";
+const verifiedToken = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
 
 async function signInFixture(registry: AtomRegistry.AtomRegistry) {
+  registry.set(managedRelaySessionAtom, null);
+  registry.set(wsConnectAccountAtom, { ...registry.get(wsConnectAccountAtom), account: null });
   const fetch = vi.fn<typeof globalThis.fetch>();
   const accountController = createWsConnectSessionController({
     origin: enrollment.relayIssuer,
@@ -233,7 +236,7 @@ async function signInFixture(registry: AtomRegistry.AtomRegistry) {
     Response.json({
       account: verifiedAccount,
       expiresAt: verifiedExpiry,
-      accessToken: "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG",
+      accessToken: verifiedToken,
     }),
   );
   await accountController.signIn({ username: verifiedAccount.username, password: "fixture" });
@@ -907,7 +910,7 @@ describe("team host administration", () => {
     expect(controller.getSnapshot().hostLinkReview).toBeNull();
   });
 
-  it("detaches a reachable host from a relay row even when another or no host is selected, and keeps partial detach visible after relay 401", async () => {
+  it("detaches the reachable host from a relay row even when another or no host is selected", async () => {
     const teamA = "11111111-1111-4111-8111-111111111111";
     const teamB = "22222222-2222-4222-8222-222222222222";
     const env1 = EnvironmentId.make("host-1");
@@ -1025,8 +1028,7 @@ describe("team host administration", () => {
       host: "detached",
     });
 
-    // Case 2: host-2 is selected, clicking detach for host-1's relay row still detaches host-1,
-    // and if relay returns 401 (clearing the session), the partial outcome stays visible.
+    // A relay refusal after detaching host-1 still ends the session with host-2 selected.
     await controller.refresh();
     await controller.select(env2);
     host1Detach.mockClear();
@@ -1035,19 +1037,128 @@ describe("team host administration", () => {
 
     expect(host1Detach).toHaveBeenCalledOnce();
     expect(sessionWithClear.onUnauthorized).toHaveBeenCalledOnce();
-    const expectedPartial = {
-      teamId: teamB,
-      teamName: "Beta",
-      enrollmentId,
-      relay: "failed",
-      host: "detached",
-      relayError: "sessionExpired",
-    };
-    expect(controller.getSnapshot().detachResult).toEqual(expectedPartial);
-    expect(registry.get(teamHostDetachOutcomeAtom)).toEqual({
-      origin: enrollment.relayIssuer,
-      outcome: expectedPartial,
-    });
+    expect(registry.get(wsConnectAccountAtom).account).toBeNull();
+  });
+
+  it.each([
+    "another sign-in",
+    "another relay",
+    "a replaced session",
+    "an unrelated expiry",
+  ] as const)("scopes a partial detach outcome through %s", async (change) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(Date.parse("2030-01-01T00:00:00.000Z"));
+    const { registry, relay, host } = setup();
+    try {
+      const { session, accountController, fetch } = await signInFixture(registry);
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const controller = createTeamHostAdminController({
+        registry,
+        session,
+        host: () => ({
+          ...host,
+          supportsLinkApproval: true,
+          detachLink: async (_assertCurrent, request) => ({ ...request, detached: true }),
+        }),
+        relay: {
+          ...relay,
+          capabilities: async () => ({ teamHostLinksV1: true }),
+          listMyTeams: async () => [
+            { id: teamId, name: "Alpha", archivedAt: null, legacyDefault: true, role: "admin" },
+          ],
+          listTeamDirectory: async () => ({
+            teamId,
+            hosts: [],
+            links: [
+              {
+                teamId,
+                environmentId,
+                enrollmentId,
+                approvalId: "approval-1",
+                profile: "viewer",
+                permissions: TEAM_HOST_PERMISSIONS.viewer,
+              },
+            ],
+          }),
+          detachLink: async () => {
+            entered.resolve();
+            await release.promise;
+            throw { code: "team_host_auth_invalid" };
+          },
+          isUnauthorized: (error) =>
+            typeof error === "object" &&
+            error !== null &&
+            "code" in error &&
+            error.code === "team_host_auth_invalid",
+        },
+      });
+      const signInAgain = async () => {
+        const account = {
+          userId: "c2c6cb77-1aad-4e71-93f3-879d4c247ac6",
+          username: "bob",
+          role: "member",
+        };
+        fetch.mockResolvedValueOnce(
+          Response.json({
+            account,
+            expiresAt: verifiedExpiry,
+            accessToken: "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg",
+          }),
+        );
+        await accountController.signIn({ username: account.username, password: "fixture" });
+        expect(registry.get(wsConnectAccountAtom).account).toEqual(account);
+      };
+      await controller.refresh();
+      const detaching = controller.detachLink(enrollmentId, teamId, "Alpha", environmentId);
+      await entered.promise;
+
+      if (change === "a replaced session") {
+        fetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
+        await accountController.signOut();
+        await signInAgain();
+      } else if (change === "an unrelated expiry") {
+        session.onUnauthorized(verifiedToken);
+      }
+      release.resolve();
+      await detaching;
+
+      if (change === "a replaced session" || change === "an unrelated expiry") {
+        expect(registry.get(teamHostDetachOutcomeAtom)).toBeNull();
+        expect(controller.getSnapshot().detachResult).toBeNull();
+        return;
+      }
+      expect(registry.get(wsConnectAccountAtom)).toMatchObject({
+        account: null,
+        error: "sessionExpired",
+      });
+      expect(registry.get(teamHostDetachOutcomeAtom)).toMatchObject({
+        origin: enrollment.relayIssuer,
+        accountId: verifiedAccount.userId,
+        lifetime: session.registryLifetime,
+        outcome: {
+          teamId,
+          enrollmentId,
+          relay: "failed",
+          host: "detached",
+          relayError: "sessionExpired",
+        },
+      });
+      if (change === "another sign-in") {
+        await signInAgain();
+        expect(registry.get(teamHostDetachOutcomeAtom)).toBeNull();
+        fetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
+        await accountController.signOut();
+      } else {
+        await accountController.setOrigin("https://other.example.test");
+        expect(registry.get(teamHostDetachOutcomeAtom)).toBeNull();
+        await accountController.setOrigin(enrollment.relayIssuer);
+      }
+      expect(registry.get(teamHostDetachOutcomeAtom)).toBeNull();
+    } finally {
+      registry.dispose();
+      vi.useRealTimers();
+    }
   });
 
   it("forgets a globally disabled enrollment across all cached teams and starts fresh scoped enrollment with revision 0 while keeping legacy v1 revision semantics", async () => {
@@ -2233,8 +2344,6 @@ describe("team host administration", () => {
       vi.useFakeTimers();
       vi.setSystemTime(Date.parse("2030-01-01T00:00:00.000Z"));
       const { registry, relay, host } = setup();
-      registry.set(managedRelaySessionAtom, null);
-      registry.set(wsConnectAccountAtom, { ...registry.get(wsConnectAccountAtom), account: null });
       try {
         const { fetch, accountController, session } = await signInFixture(registry);
         const entered = Promise.withResolvers<void>();

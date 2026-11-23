@@ -41,7 +41,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
-import { Atom, type AtomRegistry } from "effect/reactivity";
+import type { AtomRegistry } from "effect/reactivity";
 
 import { teamHostScopeKey } from "../connection/teamHostConnections.ts";
 import {
@@ -57,7 +57,11 @@ import {
   readTeamHostScopeSession,
   TeamHostAdminScopeError,
 } from "./teamHostAdminScope.ts";
-import { wsConnectAccountAtom, wsConnectInstallationAdminAtom } from "./wsConnectSession.ts";
+import {
+  teamHostDetachOutcomeAtom,
+  wsConnectAccountAtom,
+  wsConnectInstallationAdminAtom,
+} from "./wsConnectSession.ts";
 
 export { teamHostScopeSessionAtom } from "./teamHostAdminScope.ts";
 export { createTeamHostRelayAdmin } from "./teamHostAdminRelay.ts";
@@ -475,15 +479,6 @@ export interface TeamHostDetachOutcome {
   readonly relayError?: TeamHostAdminErrorReason;
   readonly hostError?: TeamHostAdminErrorReason;
 }
-
-export interface TeamHostPersistedDetachOutcome {
-  readonly origin: string;
-  readonly outcome: TeamHostDetachOutcome;
-}
-
-export const teamHostDetachOutcomeAtom = Atom.make<TeamHostPersistedDetachOutcome | null>(
-  null,
-).pipe(Atom.keepAlive, Atom.withLabel("ws-connect:team-host-detach-outcome"));
 
 export interface TeamHostDisableOutcome {
   readonly enrollmentId: string;
@@ -1415,12 +1410,7 @@ export function createTeamHostAdminController(input: {
       if (!state.busy) clearHostLinkReviewState();
     },
     clearDetachResult: () => {
-      if (!state.busy) {
-        update({ detachResult: null });
-        if (registry.get(teamHostDetachOutcomeAtom)?.origin === relay.origin) {
-          registry.set(teamHostDetachOutcomeAtom, null);
-        }
-      }
+      if (!state.busy) update({ detachResult: null });
     },
     clearDisableResult: () => {
       if (!state.busy) update({ disableResult: null });
@@ -2086,11 +2076,29 @@ export function createTeamHostAdminController(input: {
           }
         }
 
+        const outcome = (
+          relay: TeamHostDetachOutcome["relay"],
+          relayError?: TeamHostAdminErrorReason,
+        ): TeamHostDetachOutcome => ({
+          teamId,
+          teamName,
+          enrollmentId,
+          relay,
+          host: hostStatus,
+          ...(relayError !== undefined ? { relayError } : {}),
+          ...(hostError !== undefined ? { hostError } : {}),
+        });
+
         if (canDetachRelay && relay.detachLink) {
           try {
             await relayScope.relay(
               (headers) => relay.detachLink!(headers, teamId, enrollmentId),
               relay.isUnauthorized,
+              (expiry) =>
+                registry.set(teamHostDetachOutcomeAtom, {
+                  ...expiry,
+                  outcome: outcome("failed", "sessionExpired"),
+                }),
             );
             relayStatus = "detached";
             grantCache.delete(teamHostScopeKey(teamId, enrollmentId));
@@ -2129,28 +2137,7 @@ export function createTeamHostAdminController(input: {
           }
         }
 
-        const detachResult: TeamHostDetachOutcome = {
-          teamId,
-          teamName,
-          enrollmentId,
-          relay: relayStatus,
-          host: hostStatus,
-          ...(relayError !== undefined ? { relayError } : {}),
-          ...(hostError !== undefined ? { hostError } : {}),
-        };
-        if (isSessionCurrent()) {
-          update({ detachResult });
-          if (relayStatus === "detached" && hostStatus === "detached") {
-            if (registry.get(teamHostDetachOutcomeAtom)?.origin === relay.origin) {
-              registry.set(teamHostDetachOutcomeAtom, null);
-            }
-          }
-        } else if (relayError === "sessionExpired") {
-          // Preserve a partial detach outcome when a 401 ended the relay session mid-action.
-          state = { ...state, detachResult, busy: false };
-          for (const listener of listeners) listener();
-          registry.set(teamHostDetachOutcomeAtom, { origin: relay.origin, outcome: detachResult });
-        }
+        update({ detachResult: outcome(relayStatus, relayError) });
       }),
     setGrant: (
       enrollmentId: string,

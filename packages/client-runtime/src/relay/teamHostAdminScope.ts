@@ -3,7 +3,11 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { Atom, type AtomRegistry } from "effect/reactivity";
 
-import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
+import {
+  managedRelaySessionAtom,
+  type ManagedRelaySession,
+  type WsConnectSessionExpiry,
+} from "./managedRelayState.ts";
 import { wsConnectAccountAtom, wsConnectInstallationAdminAtom } from "./wsConnectSession.ts";
 
 type WsConnectSession = Extract<ManagedRelaySession, { readonly kind: "ws-connect" }>;
@@ -48,11 +52,12 @@ export function createTeamHostAdminScope(
   options?: { readonly requireInstallationAdmin?: boolean },
 ) {
   const requireInstallationAdmin = options?.requireInstallationAdmin ?? true;
-  const assertCurrent = () => {
-    const active = requireInstallationAdmin
+  const readCurrentSession = () =>
+    requireInstallationAdmin
       ? readTeamHostAdminSession(registry)
       : readTeamHostScopeSession(registry);
-    if (active !== session || !isCurrentHost()) {
+  const assertCurrent = () => {
+    if (readCurrentSession() !== session || !isCurrentHost()) {
       throw new TeamHostAdminScopeError({ reason: "scopeChanged" });
     }
   };
@@ -76,6 +81,7 @@ export function createTeamHostAdminScope(
     relay: <A>(
       request: (headers: { readonly authorization: string }) => Promise<A>,
       isUnauthorized?: (error: unknown) => boolean,
+      onExpired?: (expiry: WsConnectSessionExpiry) => void,
     ) =>
       run(async () => {
         const token = await Effect.runPromise(session.readAccessToken());
@@ -84,7 +90,11 @@ export function createTeamHostAdminScope(
         try {
           return await request({ authorization: `Bearer ${token}` });
         } catch (error) {
-          if (isUnauthorized?.(error)) session.onUnauthorized(token);
+          if (isUnauthorized?.(error)) {
+            if (onExpired && readCurrentSession() === session)
+              session.onUnauthorized(token, onExpired);
+            else session.onUnauthorized(token);
+          }
           throw error;
         }
       }),
