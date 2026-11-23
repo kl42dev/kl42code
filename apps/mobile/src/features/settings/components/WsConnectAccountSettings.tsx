@@ -29,6 +29,7 @@ import { TeamHostManagement } from "./TeamHostManagement";
 import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
 import { WsConnectAccounts } from "./WsConnectAccounts";
 import { WsConnectActivation } from "./WsConnectActivation";
+import { WsConnectSessions } from "./WsConnectSessions";
 
 export function WsConnectAccountSettings() {
   if (!isWsConnectAvailable()) return null;
@@ -217,6 +218,13 @@ function AccountPanel({
               controller.changePassword({ currentPassword, newPassword })
             }
           />
+          {invitations && settings ? (
+            <WsConnectSessions
+              key={settings.key}
+              settings={settings}
+              accountId={capabilities?.teamsV1 ? account.userId : undefined}
+            />
+          ) : null}
           {origin.startsWith("https:") ? <TeamHostMemberPanel /> : null}
           {account.role === "admin" ? (
             <>
