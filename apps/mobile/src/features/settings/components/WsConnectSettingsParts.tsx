@@ -34,11 +34,14 @@ export function WsConnectSheet({
   title,
   onClose,
   children,
+  coverContents = false,
 }: {
   readonly title: string;
   readonly onClose: () => void;
   readonly children: ReactNode;
+  readonly coverContents?: boolean;
 }) {
+  const gt = useGT();
   const insets = useSafeAreaInsets();
   return (
     <Modal
@@ -62,7 +65,13 @@ export function WsConnectSheet({
             contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 20) }}
             keyboardShouldPersistTaps="handled"
           >
-            {children}
+            {coverContents ? (
+              <Text className="text-sm text-foreground-muted">
+                {gt("Hidden while the app is inactive.")}
+              </Text>
+            ) : (
+              children
+            )}
           </ScreenScrollView>
         </View>
       </KeyboardAvoidingView>

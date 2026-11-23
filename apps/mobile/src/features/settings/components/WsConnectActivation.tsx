@@ -9,6 +9,7 @@ import { View } from "react-native";
 
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
+import { useAppActive } from "../../../lib/appState";
 import { WsConnectIssueMessage, WsConnectSheet } from "./WsConnectSettingsParts";
 
 export function WsConnectActivation({
@@ -51,6 +52,7 @@ function ActivationForm({
   readonly onClose: () => void;
 }) {
   const gt = useGT();
+  const appActive = useAppActive();
   const [ticket, setTicket] = useState<string | null>(null);
   const [credential, setCredential] = useState("");
   const [issue, setIssue] = useState<WsConnectSettingsIssue | null>(null);
@@ -97,6 +99,7 @@ function ActivationForm({
     <WsConnectSheet
       title={ticket ? gt("Choose a password") : gt("Use an invitation code")}
       onClose={onClose}
+      coverContents={!appActive}
     >
       <Text className="text-sm text-foreground-muted">
         {ticket

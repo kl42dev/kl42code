@@ -6,15 +6,35 @@ import { AtomRegistry } from "effect/reactivity";
 import * as Clipboard from "expo-clipboard";
 import { act, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
+import type { AppStateStatus } from "react-native";
 import { expect, it, vi } from "vite-plus/test";
+
+const native = vi.hoisted(() => ({
+  state: "active" as AppStateStatus,
+  listeners: new Set<(state: AppStateStatus) => void>(),
+}));
 
 vi.mock("expo-clipboard", () => ({ setStringAsync: vi.fn(async () => true) }));
 vi.mock("react-native", () => {
   const Container = ({ children }: { children?: ReactNode }) => <div>{children}</div>;
   return {
+    AppState: {
+      get currentState() {
+        return native.state;
+      },
+      addEventListener: (_event: string, listener: (state: AppStateStatus) => void) => {
+        native.listeners.add(listener);
+        return { remove: () => native.listeners.delete(listener) };
+      },
+    },
     View: Container,
     KeyboardAvoidingView: Container,
-    Modal: Container,
+    Modal: ({ children, onRequestClose }: { children?: ReactNode; onRequestClose: () => void }) => (
+      <div>
+        {children}
+        <button onClick={onRequestClose}>Dismiss sheet</button>
+      </div>
+    ),
     Platform: { OS: "ios" },
   };
 });
@@ -70,6 +90,7 @@ vi.mock("../../../components/ui/Button", () => ({
 }));
 
 import { WsConnectAccounts } from "./WsConnectAccounts";
+import { WsConnectActivation } from "./WsConnectActivation";
 
 const admin = {
   userId: "ea8d515d-64ae-42f9-9033-7d0c8cb34b31",
@@ -79,8 +100,49 @@ const admin = {
 };
 const expiresAt = "2099-09-15T00:00:00.000Z";
 
-it("clears the issued code on sheet close without writing to the clipboard automatically", async () => {
+function setup() {
+  native.state = "active";
+  native.listeners.clear();
   vi.mocked(Clipboard.setStringAsync).mockClear();
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const runtime = globalThis as typeof globalThis & {
+    IS_REACT_ACT_ENVIRONMENT?: boolean | undefined;
+  };
+  const previous = runtime.IS_REACT_ACT_ENVIRONMENT;
+  runtime.IS_REACT_ACT_ENVIRONMENT = true;
+  return {
+    host,
+    render: (component: ReactNode) => act(async () => root.render(component)),
+    async click(label: string) {
+      const button = [...host.querySelectorAll("button")].find(
+        (entry) => entry.textContent === label,
+      );
+      if (!button) throw new Error(`Missing button: ${label}`);
+      await act(async () => button.click());
+    },
+    async fill(label: string, value: string) {
+      const input = host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`);
+      if (!input) throw new Error(`Missing input: ${label}`);
+      await act(async () => {
+        input.value = value;
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    },
+    async appState(state: AppStateStatus) {
+      await act(async () => {
+        native.state = state;
+        for (const notify of native.listeners) notify(state);
+      });
+    },
+    async [Symbol.asyncDispose]() {
+      await act(async () => root.unmount());
+      runtime.IS_REACT_ACT_ENVIRONMENT = previous;
+    },
+  };
+}
+
+it("covers an issued code offscreen and clears it on close without copying it automatically", async () => {
   const code = "C".repeat(43);
   const invitation = {
     invitationId: "71da8f62-7c3e-47e4-8ef2-37a37dbc7f48",
@@ -111,39 +173,74 @@ it("clears the issued code on sheet close without writing to the clipboard autom
   await controller.discoverSettings();
   await controller.signIn({ username: "admin", password: "test-password" });
   const settings = registry.get(wsConnectSettingsSessionAtom)!;
-  const host = document.createElement("div");
-  const root = createRoot(host);
-  const runtime = globalThis as typeof globalThis & {
-    IS_REACT_ACT_ENVIRONMENT?: boolean | undefined;
-  };
-  const previous = runtime.IS_REACT_ACT_ENVIRONMENT;
-  runtime.IS_REACT_ACT_ENVIRONMENT = true;
-  const click = async (label: string) => {
-    const button = [...host.querySelectorAll("button")].find(
-      (entry) => entry.textContent === label,
-    );
-    if (!button) throw new Error(`Missing button: ${label}`);
-    await act(async () => button.click());
-  };
-  try {
-    await act(async () => root.render(<WsConnectAccounts settings={settings} />));
-    await click("Invite someone");
-    const input = host.querySelector<HTMLInputElement>('input[aria-label="Username"]')!;
-    await act(async () => {
-      input.value = "sam";
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    await click("Issue code");
-    expect(host.textContent).toContain(code);
-    expect(Clipboard.setStringAsync).not.toHaveBeenCalled();
-    await click("Copy code");
-    expect(Clipboard.setStringAsync).toHaveBeenCalledExactlyOnceWith(code);
-    await click("Done");
-    expect(host.textContent).not.toContain(code);
-    await click("Invite someone");
-    expect(host.textContent).not.toContain(code);
-  } finally {
-    await act(async () => root.unmount());
-    runtime.IS_REACT_ACT_ENVIRONMENT = previous;
+  await using screen = setup();
+  await screen.render(<WsConnectAccounts settings={settings} />);
+  await screen.click("Invite someone");
+  await screen.fill("Username", "sam");
+  await screen.click("Issue code");
+  expect(screen.host.textContent?.includes(code)).toBe(true);
+  await screen.appState("inactive");
+  expect(screen.host.textContent?.includes(code)).toBe(false);
+  expect(screen.host.textContent).toContain("Hidden while the app is inactive.");
+  expect(screen.host.textContent).not.toContain("Copy code");
+  await screen.appState("background");
+  expect(screen.host.textContent?.includes(code)).toBe(false);
+  await screen.appState("active");
+  expect(screen.host.textContent?.includes(code)).toBe(true);
+  expect(Clipboard.setStringAsync).not.toHaveBeenCalled();
+  await screen.click("Copy code");
+  expect(Clipboard.setStringAsync).toHaveBeenCalledExactlyOnceWith(code);
+  await screen.click("Done");
+  await screen.click("Invite someone");
+  expect(screen.host.textContent?.includes(code)).toBe(false);
+});
+
+async function activationController(
+  handle: (path: string, init?: RequestInit) => Response | Promise<Response>,
+) {
+  const controller = createWsConnectSessionController({
+    origin: "https://relay.example.test",
+    registry: AtomRegistry.make(),
+    fetch: async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      return path.endsWith("/capabilities")
+        ? Response.json({ accountAdminV2: true })
+        : handle(path, init);
+    },
+  });
+  await controller.discoverSettings();
+  return controller;
+}
+
+it("covers the typed invitation and password without closing activation, then clears on dismissal", async () => {
+  const controller = await activationController((path) =>
+    path.endsWith("/activation/redeem")
+      ? Response.json({ purpose: "activate", ticket: "T".repeat(43), expiresAt })
+      : new Response(null, { status: 404 }),
+  );
+  await using screen = setup();
+  await screen.render(
+    <WsConnectActivation controller={controller} disabled={false} deviceLabel="iOS app" />,
+  );
+  await screen.click("Use an invitation code");
+
+  async function checkCover(label: string, fixtureValue: string) {
+    await screen.fill(label, fixtureValue);
+    await screen.appState("inactive");
+    expect(screen.host.querySelector("input")).toBeNull();
+    expect(screen.host.textContent).toContain("Hidden while the app is inactive.");
+    await screen.appState("active");
+    const input = screen.host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`);
+    expect(input?.value === fixtureValue).toBe(true);
   }
+
+  await checkCover("Invitation code", "C".repeat(43));
+  await screen.click("Continue");
+  await checkCover("New password", "fixture-password");
+  await screen.click("Dismiss sheet");
+  await screen.click("Use an invitation code");
+  expect(
+    screen.host.querySelector<HTMLInputElement>('input[aria-label="Invitation code"]')?.value,
+  ).toBe("");
+  expect(screen.host.querySelector('input[aria-label="New password"]')).toBeNull();
 });

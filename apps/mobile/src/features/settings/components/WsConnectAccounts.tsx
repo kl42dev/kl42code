@@ -16,6 +16,7 @@ import { useState } from "react";
 
 import { AppText as Text } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
+import { useAppActive } from "../../../lib/appState";
 import {
   useWsConnectRequest,
   WsConnectActions,
@@ -384,6 +385,7 @@ function InvitationSheet({
   const gt = useGT();
   const [username, setUsername] = useState("");
   const [code, setCode] = useState<string | null>(null);
+  const appActive = useAppActive();
   const [copy, setCopy] = useState<"copied" | "failed" | null>(null);
   const { busy, issue, run } = useWsConnectRequest();
 
@@ -404,7 +406,11 @@ function InvitationSheet({
   }
 
   return (
-    <WsConnectSheet title={code ? gt("Invitation code") : label} onClose={onClose}>
+    <WsConnectSheet
+      title={code ? gt("Invitation code") : label}
+      onClose={onClose}
+      coverContents={code !== null && !appActive}
+    >
       {code ? (
         <>
           <Text className="text-sm text-foreground-muted">
