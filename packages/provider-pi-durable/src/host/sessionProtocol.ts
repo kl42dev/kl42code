@@ -144,10 +144,34 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
                   guard,
                 )) ?? null,
             };
-          case "abort":
-            await sessions.abort(command.body.binding, command.body.background, guard);
+          case "abort": {
+            const { binding, background, deliveryId } = command.body;
+            if (deliveryId !== undefined) {
+              return {
+                method: command.method,
+                confirmed: await sessions.abortBound(
+                  binding,
+                  deliveryId,
+                  background ?? false,
+                  guard,
+                ),
+              };
+            }
+            await sessions.abort(binding, background, guard);
             return { method: command.method };
+          }
           case "compact":
+            if (command.body.maintenance !== undefined) {
+              return {
+                method: command.method,
+                ...(await sessions.admitCompaction(
+                  command.body.binding,
+                  command.body.maintenance,
+                  guard,
+                  admission,
+                )),
+              };
+            }
             assertAdmission();
             return {
               method: command.method,

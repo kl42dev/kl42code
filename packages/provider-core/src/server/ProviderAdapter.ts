@@ -897,6 +897,12 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly interruptTurn: (
     input: ProviderAdapterV2InterruptInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
+  /** A detached host must confirm the exact conversation before T3 can force settlement. */
+  readonly forceStopTurn?: (input: {
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly runId: RunId;
+    readonly attemptId: RunAttemptId | null;
+  }) => Effect.Effect<boolean, ProviderAdapterV2Error>;
   readonly readSubagentWork?: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly nativeTaskId: string;

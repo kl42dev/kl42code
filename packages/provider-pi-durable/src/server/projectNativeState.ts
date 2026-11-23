@@ -25,6 +25,7 @@ import type {
   PiDurableLiveView,
   PiDurableSessionResult,
   PiDurableTaskView,
+  PiDurableTaskOutcome,
   PiDurableUsageCounters,
 } from "@t3tools/contracts/piDurableHost";
 import * as DateTime from "effect/DateTime";
@@ -219,6 +220,7 @@ export function makeNativeStateProjector(
     }
   >();
   const compactionWrites = new Map<number, number>();
+  const unlinkedWrites = new Map<number, Receipt>();
   const requests = new Map<string, OrchestrationV2RuntimeRequest>();
   let accepted = false;
   let rootReceipt: Receipt | undefined;
@@ -534,7 +536,11 @@ export function makeNativeStateProjector(
     summary?: PiDurableHistoryEntry,
   ) {
     const previous = task === undefined ? undefined : conversation.compactions.get(task);
-    if (previous?.status === status) return [];
+    if (
+      previous?.status === status ||
+      (status === "running" && previous !== undefined && previous.status !== "running")
+    )
+      return [];
     const index = previous?.index ?? ordinal(conversation.position, 22);
     if (task !== undefined) conversation.compactions.set(task, { index, status });
     const events: Event[] = [
@@ -663,9 +669,7 @@ export function makeNativeStateProjector(
           break;
         }
         case "compaction":
-          if (entry.taskId !== undefined)
-            events.push(...compaction(conversation, entry.taskId, "completed", now, entry));
-          else conversation.summaries.set(entry.id, entry);
+          conversation.summaries.set(entry.id, entry);
           break;
         case "user":
         case "reset":
@@ -871,25 +875,51 @@ export function makeNativeStateProjector(
     ];
   }
 
+  function applyCompactionReceipt(conversation: Conversation, receipt: Receipt, now: DateTime.Utc) {
+    if (!terminalReceipt(receipt)) return [];
+    const task = compactionWrites.get(receipt.id);
+    if (task === undefined) {
+      if (receipt.deliveryId === undefined) {
+        unlinkedWrites.set(receipt.id, receipt);
+        if (unlinkedWrites.size > 48) {
+          const first = unlinkedWrites.keys().next().value;
+          if (first !== undefined) unlinkedWrites.delete(first);
+        }
+      }
+      return [];
+    }
+    const summary =
+      receipt.entry === undefined ? undefined : conversation.summaries.get(receipt.entry);
+    compactionWrites.delete(receipt.id);
+    if (summary !== undefined) conversation.summaries.delete(summary.id);
+    const status =
+      receipt.status === "done" && receipt.entry !== undefined ? "completed" : "cancelled";
+    return compaction(conversation, task, status, now, summary);
+  }
+
   function applyCommit(conversation: Conversation, body: Commit, now: DateTime.Utc) {
     const events: Event[] = [];
     for (const child of body.children)
       events.push(...addChild(conversation, child.conversationId, child.taskId, now));
     for (const task of body.tasks) {
       if (task.kind === "pi.compaction") {
-        if (task.submission !== undefined) compactionWrites.set(task.submission, task.id);
-        else if (task.entry !== undefined) {
+        if (task.status !== "completed")
+          events.push(...compaction(conversation, task.id, workStatus(task.status), now));
+        else if (task.submission !== undefined) {
+          compactionWrites.set(task.submission, task.id);
+          const prior = unlinkedWrites.get(task.submission);
+          if (prior !== undefined) {
+            unlinkedWrites.delete(task.submission);
+            events.push(...applyCompactionReceipt(conversation, prior, now));
+          }
+        } else if (task.entry !== undefined) {
           const summary = conversation.summaries.get(task.entry);
           if (summary !== undefined) {
             events.push(...compaction(conversation, task.id, "completed", now, summary));
             conversation.summaries.delete(task.entry);
           }
-        } else if (
-          task.status !== "completed" ||
-          conversation.compactions.has(task.id) ||
-          task.id === manualTask
-        ) {
-          events.push(...compaction(conversation, task.id, workStatus(task.status), now));
+        } else if (conversation.compactions.has(task.id) || task.id === manualTask) {
+          events.push(...compaction(conversation, task.id, "completed", now));
         }
       } else if (task.kind === "pi.tool" && task.entry === undefined) {
         const tool = conversation.callsByTask.get(task.id);
@@ -901,21 +931,7 @@ export function makeNativeStateProjector(
     }
     for (const receipt of body.receipts) {
       if (conversation === root) events.push(...updateReceipt(receipt));
-      const task = compactionWrites.get(receipt.id);
-      if (task === undefined || !terminalReceipt(receipt)) continue;
-      const summary =
-        receipt.entry === undefined ? undefined : conversation.summaries.get(receipt.entry);
-      events.push(
-        ...compaction(
-          conversation,
-          task,
-          receipt.status === "done" && receipt.entry !== undefined ? "completed" : "cancelled",
-          now,
-          summary,
-        ),
-      );
-      compactionWrites.delete(receipt.id);
-      if (summary !== undefined) conversation.summaries.delete(summary.id);
+      events.push(...applyCompactionReceipt(conversation, receipt, now));
     }
     return events;
   }
@@ -1078,6 +1094,26 @@ export function makeNativeStateProjector(
             (task.children ?? []).flatMap((id) => addChild(conversation, id, task.id, now)),
           );
       }
+    },
+    reconcileTask(
+      binding: PiDurableBinding,
+      task: PiDurableTaskOutcome,
+      receipt: Receipt | undefined,
+      now: DateTime.Utc,
+    ): Event[] {
+      const conversation = getConversation(binding);
+      return conversation === undefined
+        ? []
+        : applyCommit(
+            conversation,
+            {
+              type: "commit",
+              tasks: [task],
+              children: [],
+              receipts: receipt === undefined ? [] : [receipt],
+            },
+            now,
+          );
     },
     // Only a typed bridge signal can produce an approval. A sleeping task is insufficient.
     approval(

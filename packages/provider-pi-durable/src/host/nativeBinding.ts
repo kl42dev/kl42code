@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- the host fingerprints delivery content before its native commit.
 import * as NodeCrypto from "node:crypto";
 import {
+  CompactionTask,
   ConversationBusy,
   ConversationIdle,
   defineDoc,
@@ -16,6 +17,7 @@ import {
   PiDurableDeliveryIdentity,
   type PiDurableBinding,
   type PiDurableInput,
+  type PiDurableMaintenanceInput,
 } from "@t3tools/contracts/piDurableHost";
 import * as Schema from "effect/Schema";
 
@@ -36,7 +38,13 @@ export const decodeStoredAdmission = Schema.decodeUnknownOption(StoredAdmission)
 
 type BoundInput = { submissionId: SubmissionId; admission: StoredAdmission };
 
-export const NativeBindings = defineDoc<{ run?: BoundInput; steers?: BoundInput[] }>({
+type MaintenanceBinding = { deliveryId: string; taskId: number };
+
+export const NativeBindings = defineDoc<{
+  run?: BoundInput;
+  steers?: BoundInput[];
+  maintenance?: MaintenanceBinding;
+}>({
   kind: "t3.bindings",
   version: 1,
   scope: "conversation",
@@ -193,6 +201,7 @@ export async function admitNativeInput(
   if (mode === "start") {
     doc.run = bound;
     doc.steers = [];
+    delete doc.maintenance;
   } else {
     (doc.steers ??= []).push(bound);
     // A withdrawn steer may never get a user entry. A native write receipt indexes its identity only.
@@ -206,4 +215,109 @@ export async function admitNativeInput(
     });
   }
   return true;
+}
+
+const StoredMaintenance = Schema.Struct({
+  version: Schema.Literal(1),
+  identity: PiDurableDeliveryIdentity,
+  fingerprint: StoredAdmission.fields.fingerprint,
+  afterEntry: StoredAdmission.fields.afterEntry,
+  taskId: Schema.Int.check(Schema.isGreaterThan(0)),
+});
+const isStoredMaintenance = Schema.is(StoredMaintenance);
+const MaintenanceEntry = defineEntry<typeof StoredMaintenance.Type>("t3.maintenance");
+
+export async function admitNativeCompaction(
+  tx: Tx,
+  conversation: Conversation,
+  input: PiDurableMaintenanceInput,
+  authorize: () => void,
+) {
+  const { identity, model, instructions } = input;
+  const requestId = `t3:compact:${identity.deliveryId}`;
+  const fingerprint = NodeCrypto.createHash("sha256")
+    .update(
+      JSON.stringify([
+        identity.runId,
+        identity.attemptId,
+        identity.providerTurnId,
+        identity.messageId,
+        model.provider,
+        model.modelId,
+        instructions ?? null,
+      ]),
+    )
+    .digest("hex");
+  const existing = await tx.submissionByRequest(conversation.id, requestId);
+  if (existing !== undefined) {
+    const row =
+      existing.entry === undefined ? undefined : await tx.entry(MaintenanceEntry, existing.entry);
+    if (row?.conversationId !== conversation.id || !isStoredMaintenance(row.data)) {
+      throw new HostError({ code: "incompatible-storage" });
+    }
+    if (
+      row.data.fingerprint !== fingerprint ||
+      row.data.identity.deliveryId !== identity.deliveryId
+    ) {
+      throw new HostError({ code: "admission-conflict" });
+    }
+    return { taskId: row.data.taskId, afterEntry: row.data.afterEntry, admitted: false };
+  }
+  const live = await tx.doc(LiveDoc, conversation.id);
+  const inbox = await tx.doc(InboxDoc, conversation.id);
+  const doc = await tx.doc(NativeBindings, conversation.id);
+  if (live.run || live.compactions?.length || inbox.items.length) {
+    throw new HostError({ code: "session-busy" });
+  }
+
+  const afterEntry = (await tx.latestEntryId(conversation.id)) ?? 0;
+  authorize();
+  const taskId = await tx.createTask(
+    CompactionTask,
+    { reason: "manual" as const, ...(instructions === undefined ? {} : { instructions }) },
+    { ownership: { kind: "conversation" }, conversationId: conversation.id, background: false },
+  );
+  (live.compactions ??= []).push({ taskId, trigger: "manual", blocking: false, attempt: 1 });
+  delete doc.run;
+  delete doc.steers;
+  doc.maintenance = { deliveryId: identity.deliveryId, taskId };
+  const entry = await tx.appendEntry(MaintenanceEntry, conversation.id, {
+    data: { version: 1, identity, fingerprint, afterEntry, taskId },
+  });
+  await tx.createSubmission({
+    type: "write",
+    status: "done",
+    conversationId: conversation.id,
+    requestId,
+    entry: entry.id,
+  });
+  return { taskId, afterEntry, admitted: true };
+}
+
+export async function ownsNativeWork(
+  tx: Tx,
+  conversation: Conversation,
+  deliveryId: string,
+  background: boolean,
+) {
+  const bindings = await tx.doc(NativeBindings, conversation.id);
+  const live = await tx.doc(LiveDoc, conversation.id);
+  if (bindings.maintenance?.deliveryId === deliveryId) {
+    return (
+      background ||
+      live.compactions?.some(({ taskId }) => taskId === bindings.maintenance?.taskId) === true
+    );
+  }
+  const root = bindings.run;
+  if (root?.admission.identity.deliveryId !== deliveryId) return false;
+  if (background) return true;
+  const run = live.run;
+  if (run === undefined) return false;
+  const cohort = [root, ...(bindings.steers ?? [])];
+  if (cohort.some(({ submissionId }) => run.inputs.includes(submissionId))) return true;
+  if (run.afterRun === undefined || run.first === undefined) return false;
+  for (const { submissionId } of cohort) {
+    if ((await tx.submission(submissionId))?.entry === run.first) return true;
+  }
+  return false;
 }

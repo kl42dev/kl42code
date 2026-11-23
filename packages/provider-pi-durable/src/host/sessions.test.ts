@@ -16,7 +16,7 @@ import {
 } from "../testkit/nativeFixture.ts";
 import { acquireHostOwnership } from "./ownership.ts";
 import { makeNativeSessions, type NativeSession } from "./sessions.ts";
-import type { SubmissionId } from "@earendil-works/pi-durable";
+import type { SubmissionId, TaskId } from "@earendil-works/pi-durable";
 
 const live = it.live.skipIf(!hostSupported);
 
@@ -307,6 +307,195 @@ live("reopens a killed host's unfinished input paused until explicit resume", ()
     } finally {
       if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
       await exited;
+    }
+  }),
+);
+
+live("keeps a steer accepted at the answer boundary in the original delivery chain", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const entered = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<string>();
+    const runtime = await offlineRuntime([
+      () => {
+        entered.resolve();
+        return answer.promise;
+      },
+      "Fixture successor answer.",
+    ]);
+    const owner = acquireHostOwnership(home.input, V1_OFFER);
+    const sessions = makeNativeSessions(owner, runtime);
+    try {
+      const { binding } = await sessions.create(fixtureStorageId);
+      const root = await sessions.submit(binding, { ...fixtureInput, model: runtime.model });
+      await entered.promise;
+      const steerInput = {
+        ...fixtureInput,
+        mode: "steer",
+        identity: { ...fixtureInput.identity, deliveryId: "late-steer", messageId: "late-message" },
+        text: "Fixture steer at the answer boundary.",
+      } as const;
+      const steer = await sessions.submit(binding, steerInput);
+      expect(steer.status).toBe("queued");
+      answer.resolve("Fixture root answer.");
+      const [finished, successor] = await sessions.withSession(
+        binding,
+        async (session) =>
+          [await waitForAnswer(session, root.id), await waitForAnswer(session, steer.id)] as const,
+      );
+      expect(finished).toMatchObject({ status: "done" });
+      expect(successor).toMatchObject({ status: "done" });
+      expect(successor?.answer).not.toBe(finished?.answer);
+      expect((await sessions.submit(binding, steerInput)).id).toBe(steer.id);
+      expect(runtime.calls()).toBe(2);
+    } finally {
+      answer.resolve("Fixture cleanup.");
+      await sessions.interruptAndClose();
+      owner.release();
+    }
+  }),
+);
+
+live("does not abort a replacement turn when Stop names a settled delivery", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const entered = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<string>();
+    const runtime = await offlineRuntime([
+      "First fixture answer.",
+      () => {
+        entered.resolve();
+        return answer.promise;
+      },
+    ]);
+    const owner = acquireHostOwnership(home.input, V1_OFFER);
+    const sessions = makeNativeSessions(owner, runtime);
+    try {
+      const { binding } = await sessions.create(fixtureStorageId);
+      const root = await sessions.submit(binding, { ...fixtureInput, model: runtime.model });
+      await sessions.withSession(binding, (session) => waitForAnswer(session, root.id));
+      const next = await sessions.submit(binding, {
+        ...fixtureInput,
+        identity: { ...fixtureInput.identity, deliveryId: "next-delivery", runId: "next-run" },
+      });
+      await entered.promise;
+      const stale = await sessions.abortBound(binding, fixtureInput.identity.deliveryId, true);
+      expect(stale).toBe(false);
+      answer.resolve("Replacement fixture answer.");
+      expect(
+        await sessions.withSession(binding, (session) => waitForAnswer(session, next.id)),
+      ).toMatchObject({ status: "done" });
+    } finally {
+      answer.resolve("Fixture cleanup.");
+      await sessions.interruptAndClose();
+      owner.release();
+    }
+  }),
+);
+
+live("admits one manual compaction across retries and matches the pinned idle no-op", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const runtime = await offlineRuntime([]);
+    const owner = acquireHostOwnership(home.input, V1_OFFER);
+    const sessions = makeNativeSessions(owner, runtime);
+    try {
+      const { binding } = await sessions.create(fixtureStorageId);
+      const maintenance = { identity: fixtureInput.identity, model: runtime.model };
+      const first = await sessions.admitCompaction(binding, maintenance);
+      const native = await sessions.withSession(binding, ({ harness, context }) =>
+        harness.waitForTask(first.taskId as TaskId, context),
+      );
+      expect(native.state.outcome).toEqual({ status: "completed", result: {} });
+      await sessions.release(binding);
+      await sessions.open(binding);
+      expect(await sessions.admitCompaction(binding, maintenance)).toEqual(first);
+      await expect(
+        sessions.admitCompaction(binding, { ...maintenance, instructions: "Fixture override." }),
+      ).rejects.toMatchObject({ code: "admission-conflict" });
+      const control = await sessions.compact(binding);
+      const controlOutcome = await sessions.withSession(binding, ({ harness, context }) =>
+        harness.waitForTask(control, context),
+      );
+      expect(controlOutcome.state.outcome).toEqual(native.state.outcome);
+      expect(runtime.calls()).toBe(0);
+    } finally {
+      await sessions.interruptAndClose();
+      owner.release();
+    }
+  }),
+);
+
+live("commits the same summary through admitted and native manual compaction", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const response = "Fixture answer for compaction. ".repeat(32);
+    const summary = "Fixture compaction summary.";
+    const runtime = await offlineRuntime([
+      response,
+      response,
+      summary,
+      response,
+      response,
+      summary,
+    ]);
+    const owner = acquireHostOwnership(home.input, V1_OFFER);
+    const sessions = makeNativeSessions(owner, {
+      ...runtime,
+      options: {
+        ...runtime.options,
+        settings: {
+          compaction: { enabled: false, keepRecentTokens: 64 },
+          retry: { enabled: false },
+        },
+      },
+    });
+    try {
+      async function history(storageId: string, admitted: boolean) {
+        const { binding } = await sessions.create(storageId);
+        for (const ordinal of [1, 2]) {
+          const start = await sessions.submit(binding, {
+            ...fixtureInput,
+            model: runtime.model,
+            identity: { ...fixtureInput.identity, deliveryId: `history-${ordinal}` },
+            text: "Fixture history for compaction. ".repeat(32),
+          });
+          await sessions.withSession(binding, (session) => waitForAnswer(session, start.id));
+        }
+        const taskId = admitted
+          ? (
+              await sessions.admitCompaction(binding, {
+                identity: fixtureInput.identity,
+                model: runtime.model,
+              })
+            ).taskId
+          : await sessions.compact(binding);
+        return sessions.withSession(
+          binding,
+          async ({ harness, conversation, context, findHead }) => {
+            const result = await harness.waitForTask(taskId as TaskId, context);
+            await conversation.waitForIdle(context);
+            const head = await findHead(undefined);
+            expect(result.state.outcome).toMatchObject({
+              status: "completed",
+              result: { submissionId: expect.any(Number) },
+            });
+            expect(head?.kind).toBe("pi.compaction");
+            expect(JSON.stringify(head?.model)).toContain(summary);
+            return head?.model?.map((message) => ({
+              role: message.role,
+              content: message.content,
+            }));
+          },
+        );
+      }
+      const admitted = await history(fixtureStorageId, true);
+      const direct = await history("01234567-89ab-4def-8123-456789abcdea", false);
+      expect(admitted).toEqual(direct);
+      expect(runtime.calls()).toBe(6);
+    } finally {
+      await sessions.interruptAndClose();
+      owner.release();
     }
   }),
 );

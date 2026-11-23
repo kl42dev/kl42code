@@ -9,6 +9,7 @@ import {
   type OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderThread,
   type ProviderInstanceId,
+  type ProviderTurnId,
   type ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -19,6 +20,7 @@ import {
   type PiDurableHistoryEntry,
   type PiDurableSessionResult,
 } from "@t3tools/contracts/piDurableHost";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
@@ -28,6 +30,7 @@ import * as Stream from "effect/Stream";
 
 import type * as Core from "../../../provider-core/src/server/ProviderAdapter.ts";
 import { HostError, isHostError } from "../protocol/management.ts";
+import { MANAGEMENT_TIMEOUT_MS } from "../protocol/peer.ts";
 import type { PiDurablePeer } from "./hostPeer.ts";
 import {
   PI_DURABLE_DRIVER as driver,
@@ -60,8 +63,8 @@ const capabilities = {
     exposesNativeTurnId: true,
     emitsTurnStarted: true,
     emitsTurnCompleted: true,
-    supportsInterrupt: false,
-    supportsActiveSteering: false,
+    supportsInterrupt: true,
+    supportsActiveSteering: true,
     supportsSteeringByInterruptRestart: false,
     supportsQueuedMessages: true,
     terminalStatusQuality: "strong",
@@ -139,6 +142,8 @@ type PendingTurn = {
   readonly input: PiDurableInput;
   readonly turn: Core.ProviderAdapterV2TurnInput;
   uncertain: boolean;
+  unresolvedSteerId?: string;
+  maintenanceTask?: number;
 };
 type Feed = {
   readonly binding: PiDurableBinding;
@@ -161,7 +166,9 @@ interface RuntimeServices {
     | "ProviderAdapterThreadInUseError"
     | "ProviderAdapterReadThreadSnapshotError"
     | "ProviderAdapterTurnStartError"
-    | "ProviderAdapterSteerRunUnsupportedError"
+    | "ProviderAdapterSteerDeclinedError"
+    | "ProviderAdapterSteerRunError"
+    | "ProviderAdapterInterruptTimeoutError"
     | "ProviderAdapterInterruptError"
     | "ProviderAdapterRuntimeRequestResponseError"
     | "ProviderAdapterRollbackThreadError"
@@ -411,8 +418,15 @@ export const makePiDurableSessionRuntime = Object.assign(
                 await closeFeed(feed);
                 return subscribe(feed.peer, feed.binding, feed.committedEntry);
               });
-        yield* hostRequest(() => resetFeed(turn, replacement, now));
-        yield* hostRequest(() => settleIfIdle(turn, replacement, now));
+        yield* hostRequest(async () => {
+          await resetFeed(turn, replacement, now);
+          if (turn.projector.accepted && turn.unresolvedSteerId === undefined)
+            turn.uncertain = false;
+          if (replacement.binding.conversationId === current?.binding.conversationId) {
+            await reconcileMaintenance(turn, replacement, now);
+            await settleIfIdle(turn, replacement, now);
+          }
+        });
         return;
       }
       if (
@@ -637,10 +651,212 @@ export const makePiDurableSessionRuntime = Object.assign(
           ),
     );
 
-    const startTurn: Core.ProviderAdapterV2SessionRuntime["startTurn"] = Effect.fn(
-      "PiDurable.startTurn",
+    const deliverInput = Effect.fn("PiDurable.deliverInput")(function* (
+      original: Feed,
+      input: PiDurableInput,
+      lookupFirst: boolean,
+    ) {
+      let feed = original;
+      const binding = feed.binding;
+      const submit = () =>
+        hostRequest(() => feed.peer.request({ method: "submit", body: { binding, input } }));
+      const lookup = Effect.gen(function* () {
+        if (feed.peer.isClosed()) feed = yield* reconnect(feed);
+        const { receipt } = yield* hostRequest(() =>
+          feed.peer.request({
+            method: "lookup-admission",
+            body: { binding, deliveryId: input.identity.deliveryId },
+          }),
+        );
+        return receipt ?? (yield* submit()).receipt;
+      });
+      let receipt: SubmitReply["receipt"];
+      if (lookupFirst) {
+        receipt = yield* lookup;
+      } else {
+        const sent = yield* Effect.result(submit());
+        if (sent._tag === "Success") receipt = sent.success.receipt;
+        else if (definiteRefusal(sent.failure)) return yield* sent.failure;
+        else
+          receipt = yield* lookup.pipe(
+            Effect.mapError(() => new HostError({ code: "unreachable" })),
+          );
+      }
+      if (!matches(receipt.identity, input.identity) || receipt.mode !== input.mode) {
+        return yield* new HostError({ code: "invalid-frame" });
+      }
+      return { receipt, feed, afterEntry: receipt.afterEntry };
+    });
+
+    const admitMaintenance = Effect.fn("PiDurable.admitMaintenance")(function* (
+      original: Feed,
+      identity: PiDurableDeliveryIdentity,
+      model: NonNullable<PiDurableInput["model"]>,
+    ) {
+      let feed = original;
+      const send = () =>
+        hostRequest(() =>
+          feed.peer.request({
+            method: "compact",
+            body: { binding: feed.binding, maintenance: { identity, model } },
+          }),
+        );
+      const first = yield* Effect.result(send());
+      const reply =
+        first._tag === "Success"
+          ? first.success
+          : yield* definiteRefusal(first.failure)
+              ? Effect.fail(first.failure)
+              : Effect.gen(function* () {
+                  if (feed.peer.isClosed()) feed = yield* reconnect(feed);
+                  return yield* send();
+                }).pipe(Effect.mapError(() => new HostError({ code: "unreachable" })));
+      if (reply.afterEntry === undefined) return yield* new HostError({ code: "invalid-frame" });
+      return { feed, taskId: reply.taskId, afterEntry: reply.afterEntry };
+    });
+
+    async function reconcileMaintenance(turn: PendingTurn, feed: Feed, now: DateTime.Utc) {
+      if (turn.maintenanceTask === undefined || turn.projector.terminal) return;
+      const { inspection } = await feed.peer.request({
+        method: "inspect",
+        body: { binding: feed.binding, taskId: turn.maintenanceTask },
+      });
+      if (inspection.taskOutcome === undefined || !isIdle(inspection)) return;
+      await scanHistory(feed.peer, feed.binding, feed.committedEntry, undefined, (entries) =>
+        emit(turn.projector.entries(feed.binding, entries, now)),
+      );
+      emit(
+        turn.projector.reconcileTask(
+          feed.binding,
+          inspection.taskOutcome,
+          inspection.taskSubmission,
+          now,
+        ),
+      );
+    }
+
+    const steerTurn: Core.ProviderAdapterV2SessionRuntime["steerTurn"] = Effect.fn(
+      "PiDurable.steerTurn",
     )(
-      function* (turn) {
+      function* (input) {
+        const turn = active;
+        const resource = current;
+        const target = {
+          driver,
+          providerThreadId: input.providerThread.id,
+          providerTurnId: input.providerTurnId,
+        };
+        const decline = () => new core.ProviderAdapterSteerDeclinedError(target);
+        const deliveryId = input.deliveryRequestId;
+        if (
+          resource === undefined ||
+          turn === undefined ||
+          turn.projector.terminal ||
+          turn.projector.turnId !== input.providerTurnId ||
+          turn.turn.runId !== input.runId ||
+          resource.thread.id !== input.providerThread.id ||
+          resource.thread.nativeThreadRef?.nativeId !==
+            input.providerThread.nativeThreadRef?.nativeId ||
+          turn.maintenanceTask !== undefined ||
+          input.message.attachments.length > 0 ||
+          (input.modelSelection !== undefined &&
+            !modelSelectionsEqual(input.modelSelection, turn.turn.modelSelection))
+        )
+          return yield* decline();
+        if (deliveryId === undefined) return yield* new core.ProviderAdapterSteerRunError(target);
+        const retrying = turn.unresolvedSteerId === deliveryId;
+        if (turn.uncertain && !retrying) return yield* unknown(input.providerThread);
+        const nativeInput: PiDurableInput = {
+          mode: "steer",
+          text: input.message.text,
+          identity: { ...turn.input.identity, deliveryId, messageId: input.message.messageId },
+        };
+        if (!validInput(nativeInput)) return yield* decline();
+        const feed = feeds.get(resource.binding.conversationId);
+        if (feed === undefined) return yield* unknown(input.providerThread);
+        const result = yield* Effect.result(deliverInput(feed, nativeInput, retrying));
+        if (result._tag === "Failure") {
+          if (definiteRefusal(result.failure) && !retrying) return yield* decline();
+          turn.unresolvedSteerId = deliveryId;
+          turn.uncertain = true;
+          return yield* unknown(input.providerThread);
+        }
+        const { receipt, feed: confirmed } = result.success;
+        const now = yield* DateTime.now;
+        emit(turn.projector.admit(receipt, now));
+        delete turn.unresolvedSteerId;
+        turn.uncertain = false;
+        const reconciled = yield* Effect.result(
+          hostRequest(async () => {
+            await resetFeed(turn, confirmed, now);
+            await settleIfIdle(turn, confirmed, now);
+          }),
+        );
+        if (reconciled._tag === "Failure") {
+          turn.uncertain = true;
+          return yield* unknown(input.providerThread);
+        }
+      },
+      (operation) => lane.withPermits(1)(Effect.uninterruptible(operation)),
+    );
+
+    const abort = Effect.fn("PiDurable.abort")(function* (
+      turn: PendingTurn,
+      thread: OrchestrationV2ProviderThread,
+      providerTurnId: ProviderTurnId,
+      background: boolean,
+    ) {
+      const resource = current;
+      if (
+        resource === undefined ||
+        resource.thread.id !== thread.id ||
+        resource.thread.nativeThreadRef?.nativeId !== thread.nativeThreadRef?.nativeId
+      )
+        return false;
+      const { binding, peer } = resource;
+      const target = { driver, providerThreadId: thread.id, providerTurnId };
+      return yield* hostRequest(() =>
+        peer.request({
+          method: "abort",
+          body: { binding, deliveryId: turn.input.identity.deliveryId, background },
+        }),
+      ).pipe(
+        Effect.map((reply) => reply.confirmed === true),
+        Effect.mapError((cause) =>
+          cause.code === "timeout"
+            ? new core.ProviderAdapterInterruptTimeoutError({
+                ...target,
+                timeoutMs: MANAGEMENT_TIMEOUT_MS,
+              })
+            : new core.ProviderAdapterInterruptError({ ...target, cause }),
+        ),
+      );
+    });
+
+    const interruptTurn: Core.ProviderAdapterV2SessionRuntime["interruptTurn"] = Effect.fn(
+      "PiDurable.interruptTurn",
+    )(
+      function* ({ providerThread, providerTurnId, requestRuntimeRestart }) {
+        const turn = active;
+        if (turn === undefined || turn.projector.turnId !== providerTurnId) return;
+        yield* abort(turn, providerThread, providerTurnId, requestRuntimeRestart === true);
+      },
+      (operation) => lane.withPermits(1)(operation),
+    );
+
+    const forceStopTurn: NonNullable<Core.ProviderAdapterV2SessionRuntime["forceStopTurn"]> =
+      Effect.fn("PiDurable.forceStopTurn")(
+        function* ({ providerThread, runId, attemptId }) {
+          const turn = active;
+          if (turn === undefined || turn.turn.runId !== runId || turn.turn.attemptId !== attemptId)
+            return false;
+          return yield* abort(turn, providerThread, turn.projector.turnId, true);
+        },
+        (operation) => lane.withPermits(1)(operation),
+      );
+
+    const start = Effect.fn("PiDurable.startTurn")(
+      function* (turn: Core.ProviderAdapterV2TurnInput, compact: boolean) {
         const resource = current;
         const deliveryId = turn.deliveryRequestId;
         const model = resolveModel(turn.modelSelection);
@@ -727,44 +943,33 @@ export const makePiDurableSessionRuntime = Object.assign(
           ),
         };
         active = pending;
-        const submit = () =>
-          hostRequest(() =>
-            feed.peer.request({ method: "submit", body: { binding: resource.binding, input } }),
-          );
-        const reply = yield* Effect.result(submit());
-        let receipt: SubmitReply["receipt"];
-        if (reply._tag === "Success") {
-          receipt = reply.success.receipt;
-        } else if (definiteRefusal(reply.failure)) {
-          active = undefined;
-          return yield* reply.failure;
-        } else {
-          pending.uncertain = true;
-          const recovered = yield* Effect.result(
-            Effect.gen(function* () {
-              if (feed.peer.isClosed()) feed = yield* reconnect(feed);
-              const found = yield* hostRequest(() =>
-                feed.peer.request({
-                  method: "lookup-admission",
-                  body: { binding: resource.binding, deliveryId },
-                }),
-              );
-              return found.receipt ?? (yield* submit()).receipt;
-            }),
-          );
-          if (recovered._tag === "Failure") return yield* unknown(turn.providerThread);
-          receipt = recovered.success;
-        }
-        if (!matches(input.identity, receipt.identity) || receipt.mode !== input.mode) {
+        const delivery = yield* Effect.gen(function* () {
+          if (compact) return yield* admitMaintenance(feed, input.identity, model);
+          return yield* deliverInput(feed, input, false);
+        }).pipe(Effect.result);
+        if (delivery._tag === "Failure") {
+          if (definiteRefusal(delivery.failure)) {
+            active = undefined;
+            return yield* delivery.failure;
+          }
           pending.uncertain = true;
           return yield* unknown(turn.providerThread);
         }
-        emit(pending.projector.admit(receipt, now));
-        pending.uncertain = false;
+        const admitted = delivery.success;
+        feed = admitted.feed;
+        const afterEntry = admitted.afterEntry;
+        if ("receipt" in admitted) {
+          emit(pending.projector.admit(admitted.receipt, now));
+        } else {
+          pending.maintenanceTask = admitted.taskId;
+          emit(pending.projector.admitMaintenance(admitted.taskId, afterEntry, now));
+        }
         const caughtUp = yield* Effect.result(
           hostRequest(async () => {
-            feed.committedEntry = Math.min(feed.committedEntry, receipt.afterEntry);
+            feed.committedEntry = Math.min(feed.committedEntry, afterEntry);
             await resetFeed(pending, feed, now);
+            if (pending.maintenanceTask !== undefined)
+              await reconcileMaintenance(pending, feed, now);
             await settleIfIdle(pending, feed, now);
           }),
         );
@@ -775,7 +980,7 @@ export const makePiDurableSessionRuntime = Object.assign(
       },
       (operation, turn) =>
         lane
-          .withPermits(1)(operation)
+          .withPermits(1)(Effect.uninterruptible(operation))
           .pipe(
             Effect.mapError((cause) =>
               isHostError(cause)
@@ -909,26 +1114,15 @@ export const makePiDurableSessionRuntime = Object.assign(
       events: Stream.fromQueue(events),
       ensureThread,
       resumeThread,
-      startTurn,
+      startTurn: (turn) => start(turn, false),
+      compactThread: (turn) => start(turn, true),
       readThreadSnapshot,
       hasPendingBackgroundWork: Effect.sync(
         () => active?.uncertain === true || active?.projector.pendingChildren === true,
       ),
-      steerTurn: ({ providerThread }) =>
-        Effect.fail(
-          new core.ProviderAdapterSteerRunUnsupportedError({
-            driver,
-            providerThreadId: providerThread.id,
-          }),
-        ),
-      interruptTurn: ({ providerThread, providerTurnId }) =>
-        Effect.fail(
-          new core.ProviderAdapterInterruptError({
-            driver,
-            providerThreadId: providerThread.id,
-            providerTurnId,
-          }),
-        ),
+      steerTurn,
+      interruptTurn,
+      forceStopTurn,
       respondToRuntimeRequest: ({ requestId }) =>
         Effect.fail(new core.ProviderAdapterRuntimeRequestResponseError({ driver, requestId })),
       rollbackThread: ({ providerThread }) =>

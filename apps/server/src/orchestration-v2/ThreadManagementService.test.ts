@@ -929,6 +929,22 @@ it.effect.each([
     expected: { outcome: "releasing", sharedWithThreadIds: [] },
     teardown: ["release"],
   },
+  {
+    name: "fences the shared native host before releasing its logical session",
+    others: [],
+    killed: false,
+    durable: "confirmed",
+    expected: { outcome: "released", sharedWithThreadIds: [] },
+    teardown: ["fence", "release"],
+  },
+  {
+    name: "leaves the session and run alone when the native host cannot confirm the target",
+    others: [],
+    killed: false,
+    durable: "unreachable",
+    expected: undefined,
+    teardown: ["fence"],
+  },
 ])("Force stop $name", ({ others, killed, expected, teardown, ...row }) =>
   Effect.gen(function* () {
     const threadId = ThreadId.make("thread:thread-management:force-stop");
@@ -942,6 +958,14 @@ it.effect.each([
       Layer.provide(
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
           isLive: () => Effect.succeed(true),
+          get: () =>
+            Effect.succeedSome({
+              forceStopTurn: () =>
+                Effect.sync(() => {
+                  teardowns.push("fence");
+                  return "durable" in row && row.durable === "confirmed";
+                }),
+            } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime),
           otherWorkingThreads: () => Effect.succeed(others.map((id) => ThreadId.make(id))),
           releaseUnlessBusy: () =>
             Effect.sync(() => teardowns.push("release")).pipe(
@@ -967,11 +991,20 @@ it.effect.each([
                   ordinal: 1,
                   status: "settledRun" in row ? "completed" : "running",
                   activeAttemptId: "attempt",
+                  providerThreadId,
                 },
                 // A queued follow-up neither supersedes the request nor becomes the target.
                 { id: RunId.make("run:queued-follow-up"), ordinal: 2, status: "queued" },
               ],
-              providerThreads: [{ id: providerThreadId, appThreadId: threadId, providerSessionId }],
+              providerThreads: [
+                {
+                  id: providerThreadId,
+                  appThreadId: threadId,
+                  providerSessionId,
+                  driver: ProviderDriverKind.make("durable" in row ? "piDurable" : "codex"),
+                  providerInstanceId: ProviderInstanceId.make("fixture-provider"),
+                },
+              ],
               providerTurns: [
                 {
                   id: "provider-turn:force-stop",
@@ -991,7 +1024,11 @@ it.effect.each([
       Layer.provide(
         Layer.succeed(AgentScope, {
           ...AgentScope.defaultValue(),
-          kill: () => Effect.succeed(killed),
+          kill: () => {
+            if ("durable" in row)
+              return Effect.die("The detached host must fence the conversation.");
+            return Effect.succeed(killed);
+          },
         }),
       ),
       Layer.provide(ServerSettings.layerTest()),
@@ -999,9 +1036,21 @@ it.effect.each([
     );
     yield* Effect.gen(function* () {
       const service = yield* ThreadManagementService.ThreadManagementService;
-      const stopping = yield* service.forceStopThread({ threadId, runId }).pipe(Effect.forkChild);
+      const stopping = yield* service
+        .forceStopThread({ threadId, runId })
+        .pipe(Effect.result, Effect.forkChild);
       yield* TestClock.adjust("10 seconds");
-      expect(yield* Fiber.join(stopping)).toEqual(expected);
+      const result = yield* Fiber.join(stopping);
+      if (expected === undefined) {
+        expect(result).toMatchObject({
+          _tag: "Failure",
+          failure: { _tag: "OrchestrationV2ForceStopThreadError" },
+        });
+        expect(dispatched).toEqual([]);
+        expect(teardowns).toEqual(teardown);
+        return;
+      }
+      expect(result).toMatchObject({ _tag: "Success", success: expected });
       expect(dispatched).toMatchObject([
         {
           type: "thread.background-work.settle",

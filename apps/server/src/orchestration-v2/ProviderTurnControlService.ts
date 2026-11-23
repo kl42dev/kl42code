@@ -19,6 +19,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { PI_DURABLE_DRIVER } from "@t3tools/provider-pi-durable/server";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -174,6 +175,7 @@ export const layer: Layer.Layer<
             operation: "steer",
             providerTurnId: input.providerTurnId,
             turnCompleted: providerTurn.status === "completed",
+            ...(providerThread.driver === PI_DURABLE_DRIVER ? { steerDeclined: true } : {}),
             cause: "The provider turn ended before the steering message was delivered.",
           });
         }
@@ -186,6 +188,14 @@ export const layer: Layer.Layer<
       }
       const session = yield* sessions.get(input.providerSessionId);
       if (Option.isNone(session)) {
+        if (providerThread.driver === PI_DURABLE_DRIVER && input.operation !== "steer") {
+          return yield* new ProviderTurnControlError({
+            threadId: input.threadId,
+            operation: input.operation,
+            providerTurnId: input.providerTurnId,
+            unresponsive: true,
+          });
+        }
         // Interrupt/restart against a already-released session must not fail
         // the durable effect (and retry 5x). The turn may still look running
         // in projection until recovery/finalization; there is no live adapter
@@ -378,6 +388,21 @@ export const layer: Layer.Layer<
             providerTurnId: loaded.providerTurn.id,
           });
 
+          if (loaded.providerThread.driver === PI_DURABLE_DRIVER) {
+            const settled = yield* awaitSettled(input.threadId, {
+              providerThreadId: input.providerThreadId,
+              providerTurnId: input.providerTurnId,
+              attemptId: input.interruptedAttemptId,
+            }).pipe(Effect.timeoutOption("2 seconds"));
+            if (Option.isSome(settled)) return;
+            return yield* new ProviderTurnControlError({
+              threadId: input.threadId,
+              operation: "restart",
+              providerTurnId: input.providerTurnId,
+              unresponsive: true,
+            });
+          }
+
           for (let remaining = 1_000; remaining > 0; remaining -= 1) {
             const { providerTurn, attempt } = yield* projections.getProviderControlContext(
               input.threadId,
@@ -502,6 +527,14 @@ export const layer: Layer.Layer<
               Effect.catch((cause) =>
                 Effect.gen(function* () {
                   if (isProviderTurnControlError(cause)) return yield* cause;
+                  if (cause._tag === "ProviderAdapterDeliveryUnknownError") {
+                    return yield* new ProviderTurnControlError({
+                      threadId: input.threadId,
+                      operation: "steer",
+                      providerTurnId: input.providerTurnId,
+                      cause,
+                    });
+                  }
                   const current = yield* projections.getProviderControlContext(
                     input.threadId,
                     input,

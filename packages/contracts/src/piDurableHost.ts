@@ -319,6 +319,13 @@ export const PiDurableSessionRequest = Schema.Struct({
 });
 export type PiDurableSessionRequest = typeof PiDurableSessionRequest.Type;
 
+const MaintenanceInput = Schema.Struct({
+  identity: PiDurableDeliveryIdentity,
+  model: ModelRef,
+  instructions: Schema.optionalKey(shortText(4096)),
+});
+export type PiDurableMaintenanceInput = typeof MaintenanceInput.Type;
+
 const bindingField = { binding: PiDurableBinding };
 const command = <const Method extends string, const Fields extends Schema.Struct.Fields>(
   method: Method,
@@ -332,8 +339,16 @@ export const PiDurableSessionCommand = Schema.Union([
   command("configure", { ...bindingField, model: ModelRef }),
   command("submit", { ...bindingField, input: PiDurableInput }),
   command("lookup-admission", { ...bindingField, deliveryId: DeliveryId }),
-  command("abort", { ...bindingField, background: Schema.optionalKey(Schema.Boolean) }),
-  command("compact", { ...bindingField, instructions: Schema.optionalKey(shortText(4096)) }),
+  command("abort", {
+    ...bindingField,
+    background: Schema.optionalKey(Schema.Boolean),
+    deliveryId: Schema.optionalKey(DeliveryId),
+  }),
+  command("compact", {
+    ...bindingField,
+    instructions: Schema.optionalKey(shortText(4096)),
+    maintenance: Schema.optionalKey(MaintenanceInput),
+  }),
   command("resume", bindingField),
   command("inspect", { ...bindingField, taskId: Schema.optionalKey(Positive) }),
   command("usage", {
@@ -361,6 +376,7 @@ const InstanceInspection = Schema.Struct({
   ...TaskView.fields,
   submissions: Schema.Array(Receipt).check(Schema.isMaxLength(32)),
   taskOutcome: Schema.optionalKey(TaskOutcome),
+  taskSubmission: Schema.optionalKey(Receipt),
 });
 const SessionResult = Schema.Union([
   result("create", opened),
@@ -369,8 +385,8 @@ const SessionResult = Schema.Union([
   result("configure", {}),
   result("submit", { receipt: Admission }),
   result("lookup-admission", { receipt: Schema.NullOr(Admission) }),
-  result("abort", {}),
-  result("compact", { taskId: Positive }),
+  result("abort", { confirmed: Schema.optionalKey(Schema.Boolean) }),
+  result("compact", { taskId: Positive, afterEntry: Schema.optionalKey(Count) }),
   result("resume", { resumed: Schema.Boolean }),
   result("inspect", { inspection: InstanceInspection }),
   result("usage", { usage: PiDurableUsage }),

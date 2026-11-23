@@ -7,6 +7,7 @@ import {
   UserEntry,
   type EntryId,
   type EntryRecord,
+  type SubmissionId,
   type TaskId,
   type TaskRecord,
   type UsageState,
@@ -324,16 +325,28 @@ export async function inspectSession(
   const submissions = inspection.submissions.filter(
     (record) => record.conversationId === conversation.id,
   );
-  const outcome =
+  const result =
     taskId === undefined
       ? undefined
       : await conversation.commit(async (tx) => {
           const task = await tx.task(taskId as TaskId);
-          return task?.conversationId === conversation.id ? taskOutcome(task) : undefined;
+          if (task?.conversationId !== conversation.id) return undefined;
+          const outcome = taskOutcome(task);
+          if (outcome === undefined) return undefined;
+          const receipt =
+            outcome.submission === undefined
+              ? undefined
+              : await tx.submission(outcome.submission as SubmissionId);
+          return {
+            taskOutcome: outcome,
+            ...(receipt?.conversationId === conversation.id
+              ? { taskSubmission: publicReceipt(receipt) }
+              : {}),
+          };
         }, context);
   return {
     scheduling: inspection.scheduling,
-    ...(outcome === undefined ? {} : { taskOutcome: outcome }),
+    ...result,
     tasks: tasks.slice(0, 32).map(({ record, state }) => ({
       id: record.id,
       kind: record.kind.slice(0, 128),

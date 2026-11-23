@@ -21,6 +21,7 @@ import {
   PiDurableRuntime,
   type PiDurableBinding,
   type PiDurableInput,
+  type PiDurableMaintenanceInput,
   type PiDurableWorkCounts,
 } from "@t3tools/contracts/piDurableHost";
 import * as Schema from "effect/Schema";
@@ -33,7 +34,13 @@ import {
   writePrivateFile,
 } from "../paths.ts";
 import { HostError, sameRuntimePin } from "../protocol/management.ts";
-import { admitNativeInput, lookupNativeAdmission, nativeThreadId } from "./nativeBinding.ts";
+import {
+  admitNativeCompaction,
+  admitNativeInput,
+  lookupNativeAdmission,
+  nativeThreadId,
+  ownsNativeWork,
+} from "./nativeBinding.ts";
 import { makeNativeFeed, type NativeFeed } from "./nativeState.ts";
 import type { acquireHostOwnership } from "./ownership.ts";
 
@@ -531,6 +538,54 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
         ({ conversation }, storage) => {
           assertReady(storage);
           return conversation.abort(context, { background });
+        },
+        guard,
+      ),
+    abortBound: (
+      binding: PiDurableBinding,
+      deliveryId: string,
+      background: boolean,
+      guard: Guard = unguarded,
+    ) =>
+      use(
+        binding,
+        async ({ conversation }, storage) => {
+          assertReady(storage);
+          const owned = await conversation.commit(
+            (tx) => ownsNativeWork(tx, conversation, deliveryId, background),
+            context,
+          );
+          if (!owned) return false;
+          guard();
+          // The storage lane stays held until abort drains. No later admission can replace the target.
+          await conversation.abort(context, { background });
+          return true;
+        },
+        guard,
+      ),
+    admitCompaction: (
+      binding: PiDurableBinding,
+      input: PiDurableMaintenanceInput,
+      guard: Guard = unguarded,
+      admission: "open" | "existing-work-only" = "open",
+    ) =>
+      use(
+        binding,
+        async (session, storage) => {
+          const { conversation, harness } = session;
+          if (admission === "open") await observe(session, storage);
+          const { admitted, taskId, afterEntry } = await conversation.commit(async (tx) => {
+            const result = await admitNativeCompaction(tx, conversation, input, () => {
+              guard();
+              if (admission !== "open") throw new HostError({ code: "replacement-blocked" });
+              assertReady(storage);
+              if (!acceptsModel(input.model)) throw new HostError({ code: "model-unavailable" });
+            });
+            if (result.admitted) await configure(tx, conversation.id, { model: input.model });
+            return result;
+          }, context);
+          if (admitted) harness.resume();
+          return { taskId, afterEntry };
         },
         guard,
       ),

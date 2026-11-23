@@ -54,7 +54,7 @@ const epoch = "00000000-0000-4000-8000-000000000001";
 
 function replayPeer(
   transcript: ProviderReplayTranscript,
-  loss: "none" | "reply" | "connection" | "refusal",
+  loss: "none" | "reply" | "connection" | "refusal" | "compact",
 ) {
   const frames = transcript.entries.flatMap((entry) =>
     entry.type === "emit_inbound" && isFeed(entry.frame) ? [entry.frame] : [],
@@ -127,8 +127,28 @@ function replayPeer(
                 : frame.body;
           for (const listener of listeners) listener({ ...frame, body, binding, subscriptionId });
         }
-        if (loss !== "none") throw new HostError({ code: "timeout" });
+        if (loss === "reply" || loss === "connection") throw new HostError({ code: "timeout" });
         return { method: "submit", receipt };
+      }
+      case "compact": {
+        assert.isDefined(command.body.maintenance);
+        assert.isDefined(subscriptionId);
+        called.push(command.body.maintenance.identity);
+        for (const listener of listeners)
+          listener({
+            kind: "feed",
+            subscriptionId,
+            binding: command.body.binding,
+            cursor: { epoch, sequence: 10 },
+            committedEntry: 11,
+            body: {
+              type: "commit",
+              receipts: [],
+              children: [],
+              tasks: [{ id: 12, kind: "pi.compaction", status: "completed" }],
+            },
+          });
+        return { method: "compact", taskId: 12, afterEntry: 11 };
       }
       case "lookup-admission":
         lookedUp.push(command.body.deliveryId);
@@ -164,22 +184,24 @@ it.effect.each([
   ["offline-text-folded", "reply"],
   ["offline-text", "connection"],
   ["offline-text", "refusal"],
+  ["offline-text", "compact"],
 ] as const)("replays %s with %s through the outbox and ingestion", ([name, loss]) =>
   Effect.gen(function* () {
     const transcript = yield* readReplayFixtureTranscript(new URL(`${name}.jsonl`, workspace));
     const cwd = yield* checkpointWorkspace(name);
+
     const fixture = yield* materializeFixtureInput({
       scenario: name,
       driver: PI_DURABLE_DRIVER,
       modelSelection,
       fixtureInput: {
-        steps:
-          loss === "connection"
-            ? [
-                { type: "message", text: prompt },
-                { type: "queue_message", text: "A queued prompt." },
-              ]
-            : [{ type: "message", text: prompt }],
+        steps: [
+          { type: "message", text: prompt },
+          ...(loss === "connection"
+            ? [{ type: "queue_message" as const, text: "A queued prompt." }]
+            : []),
+          ...(loss === "compact" ? [{ type: "message" as const, text: "/compact" }] : []),
+        ],
       },
     }).pipe(Effect.provide(IdAllocator.layer), provideDeterministicTestRuntime);
 
@@ -212,16 +234,19 @@ it.effect.each([
     yield* Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const outbox = yield* EffectOutboxV2;
-      const settled = yield* orchestrator.streamStoredEvents.pipe(
-        Stream.filter(
-          ({ event }) =>
-            event.type === "checkpoint.captured" &&
-            event.payload.status === "ready" &&
-            event.payload.appRunOrdinal === 1,
-        ),
-        Stream.runHead,
-        Effect.forkScoped({ startImmediately: true }),
-      );
+      const checkpoint = (ordinal: number) =>
+        orchestrator.streamStoredEvents.pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "checkpoint.captured" &&
+              event.payload.status === "ready" &&
+              event.payload.appRunOrdinal === ordinal,
+          ),
+          Stream.runHead,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+      const first = yield* checkpoint(1);
+      const compacted = loss === "compact" ? yield* checkpoint(2) : undefined;
       for (const step of fixture.steps) {
         if (step.type !== "dispatch") continue;
         yield* orchestrator.dispatch(step.command);
@@ -230,11 +255,13 @@ it.effect.each([
           yield* outbox.awaitSettled(
             `effect:${step.command.commandId}:provider-turn.start:${state.runs[0]!.id}`,
           );
+          if (compacted !== undefined) yield* Fiber.join(first);
         }
       }
-      if (loss === "none" || loss === "reply") yield* Fiber.join(settled);
+      if (compacted !== undefined) yield* Fiber.join(compacted);
+      else if (loss === "none" || loss === "reply") yield* Fiber.join(first);
       const result = yield* orchestrator.getThreadProjection(fixture.projectionThreadIds[0]!);
-      assert.lengthOf(called, 1);
+      assert.lengthOf(called, loss === "compact" ? 2 : 1);
       assert.include(called[0]!.deliveryId, "provider-turn.start");
       if (loss === "connection") {
         assert.deepEqual(
@@ -255,13 +282,25 @@ it.effect.each([
       }
       assert.deepEqual(
         result.runs.map((run) => run.status),
-        ["completed"],
+        loss === "compact" ? ["completed", "completed"] : ["completed"],
       );
       assert.deepEqual(
         result.messages.map((message) => message.text),
-        [prompt, "A committed offline answer."],
+        loss === "compact"
+          ? [prompt, "A committed offline answer.", "/compact"]
+          : [prompt, "A committed offline answer."],
       );
-      assert.lengthOf(result.providerTurns, 1);
+      if (loss === "compact") {
+        assert.isTrue(
+          result.turnItems.some(
+            (item) =>
+              item.type === "compaction" &&
+              item.status === "completed" &&
+              item.summary === undefined,
+          ),
+        );
+      }
+      assert.lengthOf(result.providerTurns, loss === "compact" ? 2 : 1);
       assert.equal(result.providerTurns[0]!.status, "completed");
       assert.isTrue(
         result.checkpoints.some(

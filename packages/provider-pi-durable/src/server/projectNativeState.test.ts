@@ -496,3 +496,64 @@ it("projects an identified bridge wait through acknowledgement without opening a
   expect(resolved.runtimeRequest.id).toBe(pending.runtimeRequest.id);
   expect(projector.approval({ ...signal, status: "pending" }, at)).toEqual([]);
 });
+
+it("settles the root once after a steer admitted at the boundary finishes its successor", () => {
+  const { projector, frame } = setup();
+  const steer = {
+    ...admitted,
+    id: 21,
+    mode: "steer" as const,
+    status: "queued" as const,
+    entry: undefined,
+    identity: { ...admitted.identity, deliveryId: "late-steer", messageId: "late-message" },
+  };
+  projector.admit(admitted, at);
+  expect(
+    projector.admit(
+      {
+        id: steer.id,
+        mode: steer.mode,
+        status: steer.status,
+        afterEntry: 8,
+        identity: steer.identity,
+      },
+      at,
+    ),
+  ).toMatchObject([{ type: "steer.updated", messageId: "late-message", status: "pending" }]);
+  projector.apply(frame({ type: "entries", entries: [rows[4]!] }), at);
+  projector.apply(frame({ type: "commit", receipts: [done], tasks: [], children: [] }), at);
+  expect(projector.settle(at)).toEqual([]);
+  const placed = projector.apply(
+    frame({
+      type: "commit",
+      receipts: [{ id: 21, status: "placed", entry: 22 }],
+      tasks: [],
+      children: [],
+    }),
+    at,
+  );
+  expect(placed).toMatchObject([{ type: "steer.updated", status: "completed" }]);
+  expect(projector.settle(at)).toEqual([]);
+  projector.apply(
+    frame({
+      type: "entries",
+      entries: [entry(23, "assistant", [text("Fixture successor answer")])],
+    }),
+    at,
+  );
+  projector.apply(
+    frame({
+      type: "commit",
+      receipts: [{ id: 21, status: "done", entry: 22, answer: 23 }],
+      tasks: [],
+      children: [],
+    }),
+    at,
+  );
+  expect(projector.settle(at).at(-1)).toMatchObject({
+    type: "turn.terminal",
+    providerTurnId: turn.id,
+    status: "completed",
+  });
+  expect(projector.settle(at)).toEqual([]);
+});
