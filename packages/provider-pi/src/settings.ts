@@ -21,6 +21,11 @@ export const PiSettings = makeProviderSettingsSchema(
         providerSettingsForm: { placeholder: "pi", clearWhenEmpty: "omit" },
       }),
     ),
+    agentDirectory: Schema.optionalKey(TrimmedString).annotateKey({
+      title: "Config folder",
+      description: "Folder on the server for this instance's models, sign-in, and sessions.",
+      providerSettingsForm: { placeholder: "~/.pi/agent", clearWhenEmpty: "omit" },
+    }),
     launchArgs: TrimmedString.pipe(
       Schema.withDecodingDefault(Effect.succeed("")),
       Schema.annotateKey({
@@ -35,7 +40,7 @@ export const PiSettings = makeProviderSettingsSchema(
     ),
   },
   {
-    order: ["binaryPath", "launchArgs"],
+    order: ["binaryPath", "agentDirectory", "launchArgs"],
   },
 );
 export type PiSettings = typeof PiSettings.Type;

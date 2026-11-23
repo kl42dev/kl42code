@@ -22,7 +22,8 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as CodexInstallation from "./CodexInstallation.ts";
 import { makeCodexManagedRuntime } from "./CodexManagedRuntime.ts";
 import * as ProviderCredentialStore from "./ProviderCredentialStore.ts";
-import { codexAppServerArgs } from "./codexLaunchArgs.ts";
+import { codexAppServerArgs, resolveCodexLaunchArgs } from "./codexLaunchArgs.ts";
+import { CODEX_ENDPOINT_CREDENTIAL_VARIABLE } from "./providerProcessEnvironment.ts";
 
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 const decodeSettings = Schema.decodeSync(CodexSettings);
@@ -102,6 +103,7 @@ it.live.each(
           T3CODE_HOME: path.join(sharedHome, "wrong-server-home"),
           OPENAI_API_KEY: "dummy-global-key",
           OPENAI_BASE_URL: "https://user-proxy.test",
+          OPENAI_PROJECT: "machine-project",
           T3CODE_CODEX_LAUNCH_ARGS: "--config model_provider=global-proxy",
           PATH: hostEnv.PATH,
           SystemRoot: hostEnv.SystemRoot,
@@ -138,6 +140,7 @@ it.live.each(
           assert.isUndefined(effective.environment.ACCESS_TOKEN);
           assert.isUndefined(effective.environment.OPENAI_API_KEY);
           assert.isUndefined(effective.environment.OPENAI_BASE_URL);
+          assert.isUndefined(effective.environment.OPENAI_PROJECT);
           assert.isUndefined(effective.environment.T3CODE_CODEX_LAUNCH_ARGS);
           const args = codexAppServerArgs(effective.config.launchArgs);
           assert.include(args, 'model_provider="openai_token_sharing"');
@@ -211,6 +214,31 @@ it.live.each(
         }).pipe(Effect.scoped);
         assert.strictEqual(leases, 0);
         yield* runtime.auth.controller.logout(Effect.void);
+        if (source === "managed" && account === "primary") {
+          const credential = "relay-fixture";
+          const endpointRuntime = yield* makeCodexManagedRuntime({
+            instanceId,
+            enabled: true,
+            config: decodeSettings({
+              setupMode: "managed",
+              homePath: sharedHome,
+              endpointUrl: "https://relay.example.test/v1",
+              endpointCredentialKind: "token",
+              endpointCredential: credential,
+            }),
+            environment: ambient,
+          });
+          const effective = yield* endpointRuntime.resolve.pipe(Effect.scoped);
+          const args = resolveCodexLaunchArgs(
+            effective.config.launchArgs,
+            effective.environment,
+            effective.config,
+          );
+          assert.isTrue(effective.environment[CODEX_ENDPOINT_CREDENTIAL_VARIABLE] === credential);
+          assert.isFalse(args.includes(credential) || args.includes("__managed-chatgpt-token"));
+          assert.include(args, "t3_instance_endpoint");
+          assert.strictEqual(effective.config.homePath, sharedHome);
+        }
         assert.equal(
           yield* fs.readFileString(path.join(sharedHome, "auth.json")),
           "native-auth-unchanged",

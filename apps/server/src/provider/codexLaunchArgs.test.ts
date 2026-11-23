@@ -42,6 +42,26 @@ describe("codexAppServerArgs", () => {
       ...row.expected,
     ]);
   });
+
+  it("appends a stable endpoint provider without using ambient launch arguments", () => {
+    const launchArgs = resolveCodexLaunchArgs(
+      '-c model_provider="home_override"',
+      { T3CODE_CODEX_LAUNCH_ARGS: "--ambient-override" },
+      { endpointUrl: "https://relay.example.test/v1", endpointCredentialKind: "token" },
+    );
+    const args = codexAppServerArgs(launchArgs);
+    NodeAssert.ok(!args.includes("--ambient-override"));
+    NodeAssert.ok(args.includes("model_provider=home_override"));
+    NodeAssert.deepStrictEqual(args.slice(-4, -1), [
+      "-c",
+      'model_provider="t3_instance_endpoint"',
+      "-c",
+    ]);
+    NodeAssert.match(
+      args.at(-1) ?? "",
+      /base_url="https:\/\/relay\.example\.test\/v1".*env_key="T3CODE_CODEX_ENDPOINT_API_KEY"/,
+    );
+  });
 });
 
 describe("codexExecLaunchArgs", () => {

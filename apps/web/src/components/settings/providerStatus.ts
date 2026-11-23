@@ -27,12 +27,14 @@ export const PROVIDER_STATUS_STYLES = {
 
 export type ProviderStatusKey = keyof typeof PROVIDER_STATUS_STYLES;
 
-/** The server names a custom endpoint in English; other auth labels are product or plan names. */
 export function providerAuthLabel(
   auth: Pick<ServerProvider["auth"], "label" | "type">,
   resolve: MessageResolver = m,
 ): string | undefined {
   if (auth.type === "customEndpoint") return resolve(msg("Custom API endpoint"));
+  if (auth.type === "instanceEndpoint") return resolve(msg("Uses the instance's credential"));
+  if (auth.type === "endpointHomeSignIn")
+    return resolve(msg("Uses sign-in from the Claude config folder"));
   return auth.label ?? auth.type;
 }
 
@@ -120,8 +122,12 @@ export function getProviderSummary(
       detail: provider.message ?? null,
     };
   }
+  const endpointAuth =
+    provider.auth.type === "instanceEndpoint" || provider.auth.type === "endpointHomeSignIn";
   return {
-    headline: resolve(msg("Available", { $context: "provider status" })),
+    headline:
+      (endpointAuth ? providerAuthLabel(provider.auth, resolve) : undefined) ??
+      resolve(msg("Available", { $context: "provider status" })),
     detail: provider.message ?? null,
   };
 }

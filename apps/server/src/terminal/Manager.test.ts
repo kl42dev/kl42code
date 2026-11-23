@@ -2724,6 +2724,67 @@ it.layer(
     }),
   );
 
+  it.effect.each([
+    {
+      driver: "codex",
+      config: { setupMode: "managed" },
+      variable: "OPENAI_API_KEY",
+      isolated: true,
+    },
+    {
+      driver: "claudeAgent",
+      config: { ignoreMachineProviderVariables: true },
+      variable: "ANTHROPIC_API_KEY",
+      isolated: true,
+    },
+    { driver: "claudeAgent", config: {}, variable: "ANTHROPIC_API_KEY", isolated: false },
+  ])(
+    "applies $driver provider terminal isolation (isolated=$isolated)",
+    ({ driver, config, variable, isolated }) =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const providerInstanceId = ProviderInstanceId.make("scoped_terminal");
+        const fixtureCredential = "fake-terminal-endpoint";
+        const serverSettings = yield* ServerSettings.ServerSettingsService.pipe(
+          Effect.provide(
+            ServerSettings.layerTest({
+              providerInstances: {
+                [providerInstanceId]: {
+                  driver: ProviderDriverKind.make(driver),
+                  environment: [{ name: "PROVIDER_MARKER", value: "scoped", sensitive: false }],
+                  config: {
+                    ...config,
+                    endpointUrl: "https://gateway.example",
+                    endpointCredential: fixtureCredential,
+                  },
+                },
+              },
+            }),
+          ),
+        );
+        const hostEnvironment = { [variable]: "ambient-fixture", SHELL_MARKER: "kept" };
+        const { manager, ptyAdapter } = yield* createManager(5, {
+          env: hostEnvironment,
+          resolveProviderInstanceEnvironment: (rawProviderInstanceId, env, hostEnvironment) =>
+            TerminalManager.resolveProviderInstanceTerminalEnvironment({
+              deriveProviderInstanceConfigMap,
+              serverSettings,
+              path,
+              rawProviderInstanceId,
+              env,
+              hostEnvironment,
+            }),
+        });
+
+        yield* manager.open(openInput({ providerInstanceId }));
+        const env = ptyAdapter.spawnInputs[0]!.env;
+        expect(env[variable]).toBe(isolated ? undefined : "ambient-fixture");
+        expect(env.SHELL_MARKER).toBe("kept");
+        expect(env.PROVIDER_MARKER).toBe("scoped");
+        expect(Object.values(env).includes(fixtureCredential)).toBe(false);
+      }),
+  );
+
   it.effect("expands a provider home named in any case on Windows", () =>
     Effect.gen(function* () {
       const path = yield* Path.Path;
@@ -2792,6 +2853,7 @@ it.layer(
         path,
         rawProviderInstanceId: "configured_home",
         env: undefined,
+        hostEnvironment: {},
       });
 
       expect(environment[variable]).toBe(path.resolve(expectedHome));

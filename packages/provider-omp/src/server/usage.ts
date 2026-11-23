@@ -1,3 +1,4 @@
+import { withProviderAgentDirectory } from "@t3tools/provider-core/server/instanceEnvironment";
 // @effect-diagnostics nodeBuiltinImport:off -- Usage directory resolution has no FileSystem service; native OMP selects existing XDG roots synchronously.
 import * as Effect from "effect/Effect";
 import * as NodeFS from "node:fs";
@@ -133,11 +134,18 @@ export const ompUsageFormat: TranscriptUsageFormat<typeof OmpScanState.Type> = {
   state: { initial: () => ({ sessionId: "" }), schema: OmpScanState },
 };
 
-export const ompUsageReader: ProviderUsageReader<OmpSettings, Path.Path> = {
+export const ompUsageReader: Extract<
+  ProviderUsageReader<OmpSettings, Path.Path>,
+  { readonly kind: "transcripts" }
+> = {
   kind: "transcripts",
   provider: "omp",
   format: ompUsageFormat,
-  directories: Effect.fn("ompUsageReader.directories")(function* ({ config, environment }) {
+  directories: Effect.fn("ompUsageReader.directories")(function* ({
+    config,
+    environment: baseEnvironment,
+  }) {
+    const environment = yield* withProviderAgentDirectory(baseEnvironment, config?.agentDirectory);
     const path = yield* Path.Path;
     const home = yield* HostProcess.HomeDirectory;
     const platform = yield* HostProcess.Platform;

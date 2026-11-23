@@ -339,6 +339,10 @@
       "types": "./src/state/providerInstanceDisplay.ts",
       "default": "./src/state/providerInstanceDisplay.ts"
     },
+    "./provider-endpoint-settings": {
+      "types": "./src/providerEndpointSettings.ts",
+      "default": "./src/providerEndpointSettings.ts"
+    },
     "./state/issues": {
       "types": "./src/state/issues.ts",
       "default": "./src/state/issues.ts"

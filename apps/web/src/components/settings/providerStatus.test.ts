@@ -22,6 +22,16 @@ const provider: ServerProvider = {
 };
 
 describe("getProviderSummary", () => {
+  it.each([
+    ["endpointHomeSignIn", "Uses sign-in from the Claude config folder"],
+    ["instanceEndpoint", "Uses the instance's credential"],
+  ])("describes the selected credential for an unverified endpoint (%s)", (type, label) => {
+    expect(getProviderSummary({ ...provider, auth: { status: "unknown", type } })).toEqual({
+      headline: label,
+      detail: null,
+    });
+  });
+
   it("does not hide a provider error behind a previous authenticated state", () => {
     expect(
       getProviderSummary({
