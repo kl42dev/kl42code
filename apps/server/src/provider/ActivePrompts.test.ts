@@ -2177,6 +2177,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       directory: ".codex/plugins/cache",
       managed: "plugin",
       linked: false,
+      caseVariant: false,
     },
     {
       driver: "codex",
@@ -2184,6 +2185,23 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       directory: ".codex/skills/.system",
       managed: "builtIn",
       linked: false,
+      caseVariant: false,
+    },
+    {
+      driver: "codex",
+      listing: "cursor",
+      directory: ".codex/skills/.system",
+      managed: "builtIn",
+      linked: true,
+      caseVariant: true,
+    },
+    {
+      driver: "grok",
+      listing: "grok",
+      directory: ".grok/installed-plugins",
+      managed: "plugin",
+      linked: false,
+      caseVariant: true,
     },
     {
       driver: "claudeAgent",
@@ -2191,6 +2209,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       directory: ".claude/plugins/synced",
       managed: "plugin",
       linked: true,
+      caseVariant: false,
     },
     {
       driver: "claudeAgent",
@@ -2198,6 +2217,15 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       directory: ".claude/plugins/marketplaces",
       managed: "plugin",
       linked: true,
+      caseVariant: false,
+    },
+    {
+      driver: "claudeAgent",
+      listing: "claudeAgent",
+      directory: ".claude/plugins/marketplaces",
+      managed: "plugin",
+      linked: false,
+      caseVariant: true,
     },
     {
       driver: "cursor",
@@ -2205,10 +2233,19 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
       directory: ".cursor/skills-cursor",
       managed: "builtIn",
       linked: false,
+      caseVariant: false,
+    },
+    {
+      driver: "codex",
+      listing: "cursor",
+      directory: ".codex/skills/.system-user",
+      managed: undefined,
+      linked: false,
+      caseVariant: false,
     },
   ] as const)(
-    "keeps provider-managed skills under $directory read-only",
-    ({ driver, listing, directory, managed, linked }) =>
+    "enforces skill permissions under $directory (case variant: $caseVariant)",
+    ({ driver, listing, directory, managed, linked, caseVariant }, context) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
@@ -2217,19 +2254,34 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         );
         const home = path.join(root, "home");
         const workspace = path.join(root, "repo");
+        yield* fs.makeDirectory(home);
+        if (caseVariant && !(yield* fs.exists(path.join(root, "HOME")))) {
+          return context.skip("The temporary directory is on a case-sensitive file system.");
+        }
         yield* fs.makeDirectory(workspace);
         const managedRoot = path.join(home, directory);
+        if (managed === undefined) {
+          yield* fs.makeDirectory(path.join(home, ".codex/skills/.system"), { recursive: true });
+        }
         const skill = yield* writeSkill(
           path.join(managedRoot, "bundle/skills"),
           "rule",
           "Managed.",
         );
         const alias = path.join(workspace, "rule");
-        if (linked) yield* fs.symlink(skill.directory, alias);
-        const locator = linked ? alias : skill.file;
+        const listedRoot = caseVariant ? path.join(home, directory.toUpperCase()) : managedRoot;
+        const listedDirectory = path.join(listedRoot, "bundle/skills/rule");
+        if (linked) yield* fs.symlink(listedDirectory, alias);
+        const locator = linked ? alias : path.join(listedDirectory, "SKILL.md");
+        if (driver === "claudeAgent" && caseVariant) {
+          yield* fs.symlink(
+            path.join(home, ".claude", "plugins", "MARKETPLACES"),
+            path.join(home, ".claude", "skills"),
+          );
+        }
         const environment = { HOME: home, ProgramFiles: path.join(root, "program-files") };
         const skills =
-          listing === "cursor" && driver === "codex"
+          listing === "cursor" && driver === "codex" && !linked && managed !== undefined
             ? yield* discoverCursorSkills(workspace, environment)
             : [{ name: "rule", path: locator, enabled: true }];
         const provider = withSnapshot(providerOf(listing, {}), workspace, skills);
@@ -2243,17 +2295,19 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
                   continuationKey: "fixture",
                 }),
               )
-            : (driver === "claudeAgent"
-                ? claudeManagedSkillRoots(
-                    { homePath: path.join(home, ".claude") },
-                    cwd,
-                    environment,
-                  )
-                : cursorManagedSkillRoots(environment)
-              ).pipe(
-                Effect.provideService(Path.Path, path),
-                Effect.provideService(HostProcess.Platform, "win32"),
-              );
+            : driver === "grok"
+              ? Effect.succeed([{ directory: managedRoot, kind: "plugin" as const }])
+              : (driver === "claudeAgent"
+                  ? claudeManagedSkillRoots(
+                      { homePath: path.join(home, ".claude") },
+                      cwd,
+                      environment,
+                    )
+                  : cursorManagedSkillRoots(environment)
+                ).pipe(
+                  Effect.provideService(Path.Path, path),
+                  Effect.provideService(HostProcess.Platform, "win32"),
+                );
         const instances = [...new Set([driver, listing])].map((id) => ({
           instanceId: ProviderInstanceId.make(id),
           snapshotForCwd: () => Effect.succeed(provider),
@@ -2303,34 +2357,55 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
               content: "Changed.",
             })
             .pipe(Effect.result);
+          const edited = yield* fs.readFileString(skill.file);
           const remove = yield* service.deleteSkill(at).pipe(Effect.result);
+          const create =
+            driver === "claudeAgent" && caseVariant
+              ? yield* service
+                  .createSkill({
+                    instanceId: provider.instanceId,
+                    cwd: null,
+                    scope: "user",
+                    name: "managed-copy",
+                    description: "A fixture skill.",
+                    body: "New skill.",
+                  })
+                  .pipe(Effect.result)
+              : undefined;
           const mutation = (result: typeof save | typeof remove) =>
             result._tag === "Failure" ? [result.failure.code, result.failure.detail] : "changed";
+          const refusal = [
+            "not_editable",
+            "Skill 'rule' is managed by its provider, so it cannot be changed here.",
+          ];
           assert.deepEqual(
             {
               management: catalog.skills[0]?.copies[0]?.managed,
               preview: [preview.body, preview.filePath, preview.editable, preview.deletable],
               save: mutation(save),
+              edited,
               remove: mutation(remove),
-              contents: yield* fs.readFileString(skill.file).pipe(Effect.orElseSucceed(() => null)),
+              exists: yield* fs.exists(skill.file),
+              ...(create === undefined
+                ? {}
+                : {
+                    create: create._tag === "Failure" ? create.failure.code : "created",
+                    createdDirectory: yield* fs.exists(path.join(managedRoot, "managed-copy")),
+                  }),
             },
             {
               management: managed,
               preview: [
                 "Managed.",
-                linked ? path.join(alias, "SKILL.md") : skill.file,
-                false,
-                false,
+                linked ? path.join(alias, "SKILL.md") : locator,
+                managed === undefined,
+                managed === undefined,
               ],
-              save: [
-                "not_editable",
-                "Skill 'rule' is managed by its provider, so it cannot be changed here.",
-              ],
-              remove: [
-                "not_editable",
-                "Skill 'rule' is managed by its provider, so it cannot be changed here.",
-              ],
-              contents: "Managed.",
+              save: managed === undefined ? "changed" : refusal,
+              edited: managed === undefined ? "Changed." : "Managed.",
+              remove: managed === undefined ? "changed" : refusal,
+              exists: managed !== undefined,
+              ...(create === undefined ? {} : { create: "not_editable", createdDirectory: false }),
             },
           );
         }).pipe(Effect.provide(layer));

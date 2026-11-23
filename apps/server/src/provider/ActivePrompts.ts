@@ -1,5 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - A synchronous digest of bytes already in memory.
 import * as NodeCrypto from "node:crypto";
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Effect's realPath can preserve the caller's spelling.
+import * as NodeFSP from "node:fs/promises";
 
 import {
   ACTIVE_PROMPT_SKILL_CONTENT_MAX_BYTES,
@@ -56,7 +58,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import type { PlatformError } from "effect/PlatformError";
+import * as PlatformError from "effect/PlatformError";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
@@ -220,6 +222,8 @@ export const layer = Layer.effect(
     const projects = yield* ProjectStore.ProjectStoreV2;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const platform = yield* HostProcess.Platform;
+    const ignorePathCase = platform === "darwin" || platform === "win32";
     const homeDirectory = yield* Effect.serviceOption(HostProcess.HomeDirectory);
     // Read once here: references resolve in the caller's context, which may not be this layer's.
     const hostEnvironment = yield* HostProcess.Environment;
@@ -541,8 +545,8 @@ export const layer = Layer.effect(
     ) =>
       roots.find(
         (root) =>
-          isWithinRoot(path, file, root.directory) ||
-          (root.real !== null && isWithinRoot(path, real, root.real)),
+          isWithinRoot(path, file, root.directory, ignorePathCase) ||
+          (root.real !== null && isWithinRoot(path, real, root.real, ignorePathCase)),
       )?.kind;
 
     /** Every enabled instance's list for the folder, read concurrently and merged by skill name. */
@@ -648,8 +652,19 @@ export const layer = Layer.effect(
       ),
     );
 
-    const realPathOrNull = (value: string) =>
-      fileSystem.realPath(value).pipe(Effect.orElseSucceed(() => null));
+    const realPath = (file: string) =>
+      Effect.tryPromise({
+        try: () => NodeFSP.realpath(file),
+        catch: (cause) =>
+          PlatformError.systemError({
+            _tag: (cause as NodeJS.ErrnoException).code === "ENOENT" ? "NotFound" : "Unknown",
+            module: "FileSystem",
+            method: "realPath",
+            pathOrDescriptor: file,
+            cause,
+          }),
+      });
+    const realPathOrNull = (file: string) => realPath(file).pipe(Effect.orElseSucceed(() => null));
 
     // A folder that may not exist yet, such as a first `~/.claude`: its nearest existing ancestor, resolved.
     const realPathThroughExisting = Effect.fn("ActivePrompts.realPathThroughExisting")(function* (
@@ -673,7 +688,7 @@ export const layer = Layer.effect(
     ) {
       const info = yield* fileSystem.stat(skillPath);
       const file = info.type === "Directory" ? path.join(skillPath, "SKILL.md") : skillPath;
-      const real = yield* fileSystem.realPath(file);
+      const real = yield* realPath(file);
       const realInfo = yield* fileSystem.stat(real);
       if (realInfo.type !== "File") {
         return yield* Effect.fail(`'${file}' is not a regular file.`);
@@ -978,11 +993,14 @@ export const layer = Layer.effect(
     const registeredWorkspace = Effect.fn("ActivePrompts.registeredWorkspace")(function* (
       cwd: string,
     ) {
-      const real = yield* realPathOrNull(cwd);
-      if (real === null || Option.isNone(knownWorkspaces)) return null;
-      return (yield* knownWorkspaces.value.contains(real))
-        ? { lexical: path.resolve(cwd), real }
-        : null;
+      if (Option.isNone(knownWorkspaces)) return null;
+      const lexical = path.resolve(cwd);
+      // Match KnownWorkspaces' resolution before using the on-disk spelling for file checks.
+      const registered = yield* fileSystem.realPath(lexical).pipe(Effect.option);
+      if (Option.isNone(registered) || !(yield* knownWorkspaces.value.contains(registered.value)))
+        return null;
+      const real = yield* realPathOrNull(registered.value);
+      return real === null ? null : { lexical, real };
     });
 
     const requireRegisteredWorkspace = Effect.fn("ActivePrompts.requireRegisteredWorkspace")(
@@ -1150,7 +1168,10 @@ export const layer = Layer.effect(
       if (!input.roots.some((root) => isWithinRoot(path, input.real, root.real))) {
         return "resolves outside this project and your personal folders";
       }
-      if (stateDirectory !== null && isWithinRoot(path, input.real, stateDirectory)) {
+      if (
+        stateDirectory !== null &&
+        isWithinRoot(path, input.real, stateDirectory, ignorePathCase)
+      ) {
         return "is managed by T3 Code";
       }
       if (yield* isInternalPath(input.real)) return "is managed by T3 Code";
@@ -1727,7 +1748,7 @@ export const layer = Layer.effect(
           real === null ||
           !isWithinRoot(path, real, root.real) ||
           managedKindAtPath(managedRoots, directory, real) !== undefined ||
-          (stateDirectory !== null && isWithinRoot(path, real, stateDirectory)) ||
+          (stateDirectory !== null && isWithinRoot(path, real, stateDirectory, ignorePathCase)) ||
           (yield* isInternalPath(real))
         );
       });
@@ -1788,7 +1809,7 @@ export const layer = Layer.effect(
         }
         const readError = ioError(`Could not read '${target.file}'`);
         const removeError = ioError(`Failed to delete '${target.file}'`);
-        const entryError = (cause: PlatformError) =>
+        const entryError = (cause: PlatformError.PlatformError) =>
           cause.reason._tag === "NotFound" ? conflict : removeError(cause);
         let verified = target.info;
         let fileId = target.fileId;
@@ -1816,7 +1837,7 @@ export const layer = Layer.effect(
         if (input.expectedFileId !== undefined && fileId !== input.expectedFileId) {
           return yield* conflict;
         }
-        const real = yield* fileSystem.realPath(target.file).pipe(Effect.mapError(entryError));
+        const real = yield* realPath(target.file).pipe(Effect.mapError(entryError));
         if (real !== target.real) return yield* conflict;
         const entry = yield* fileSystem.lstat(target.real).pipe(Effect.mapError(entryError));
         if (

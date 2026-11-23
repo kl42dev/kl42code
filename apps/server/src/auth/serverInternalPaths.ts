@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Effect's realPath keeps the requested letter case.
 import * as NodeFSP from "node:fs/promises";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 
@@ -11,6 +12,8 @@ import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 export const makeIsServerInternalPath = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
+  const ignoreCase = platform === "darwin" || platform === "win32";
   // Native realpath returns the on-disk letter case.
   const realPath = (value: string) =>
     Effect.promise(() => NodeFSP.realpath(value).catch(() => path.resolve(value)));
@@ -20,10 +23,10 @@ export const makeIsServerInternalPath = Effect.gen(function* () {
       { concurrency: "unbounded" },
     );
     return (
-      isWithinRoot(path, file, secretsDir) ||
+      isWithinRoot(path, file, secretsDir, ignoreCase) ||
       (path.dirname(file) === stateDir && path.basename(file).includes(".sqlite")) ||
       // macOS does not resolve `/dev/fd/N` to the open file's path.
-      isWithinRoot(path, file, "/dev/fd")
+      isWithinRoot(path, file, "/dev/fd", ignoreCase)
     );
   });
 });
