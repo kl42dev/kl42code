@@ -97,9 +97,22 @@ export const layerRegistryClientAuth = Layer.effect(
         handler,
         { credential, endpoint },
       ) {
-        const resolved = yield* Effect.result(auth.session(credential));
+        const resolved = yield* Effect.gen(function* () {
+          const session = yield* auth.session(credential);
+          if (endpoint.payload.size > 0) yield* authorizeBody(endpoint.identifier, credential);
+          return session;
+        }).pipe(Effect.result);
         if (resolved._tag === "Failure") {
           const error = resolved.failure;
+          if (
+            error._tag === "ConnectRegistryInvalidSpaceError" ||
+            error._tag === "ConnectRegistrySpaceForbiddenError"
+          ) {
+            return HttpServerResponse.jsonUnsafe(
+              { _tag: error._tag, code: error.code },
+              { status: error._tag === "ConnectRegistryInvalidSpaceError" ? 400 : 403 },
+            );
+          }
           if (error._tag === "LocalAuthSystemError") {
             yield* Effect.logError("WS Connect registry authentication unavailable");
             return HttpServerResponse.jsonUnsafe(
@@ -115,16 +128,12 @@ export const layerRegistryClientAuth = Layer.effect(
           });
         }
         const { account } = resolved.success;
-        if (endpoint.payload.size > 0) {
-          const rejection = yield* authorizeBody(endpoint.identifier, account.userId);
-          if (rejection) return rejection;
-        }
         return yield* handler.pipe(
           Effect.provideService(RelayClientPrincipal, {
             userId: account.userId,
             token: Redacted.value(credential),
           }),
-          Effect.provideService(RegistryApi.RegistryLocalPrincipal, account),
+          Effect.provideService(RegistryApi.RegistryLocalCredential, credential),
         );
       }),
     };

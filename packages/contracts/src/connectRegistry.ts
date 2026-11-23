@@ -15,6 +15,7 @@ import {
   LIBRARY_PORTABLE_SCHEMA_VERSION,
   LibraryPortableRevision,
 } from "./libraryPortable.ts";
+import { WsConnectTeamId } from "./wsConnectAuth.ts";
 
 // The optional Connect WS registry: account-scoped package revisions and logical projects. The
 // Relay API registers these endpoints in `relay.ts`; an old or disabled relay answers 404.
@@ -24,6 +25,16 @@ export const CONNECT_REGISTRY_SCHEMA_VERSION = 1;
 export const CONNECT_REGISTRY_SPACE_HEADER = "x-ws-connect-registry-scope";
 export const ConnectRegistrySpace = Schema.Literals(["private", "team"]);
 export type ConnectRegistrySpace = typeof ConnectRegistrySpace.Type;
+const isTeamId = Schema.is(WsConnectTeamId);
+export const ConnectRegistryScope = Schema.Union([
+  ConnectRegistrySpace,
+  Schema.TemplateLiteral(["team:", Schema.String]).check(
+    Schema.makeFilter((scope) => isTeamId(scope.slice("team:".length)), {
+      expected: "team:<uuid>",
+    }),
+  ),
+]);
+export type ConnectRegistryScope = typeof ConnectRegistryScope.Type;
 
 export const CONNECT_REGISTRY_LIMITS = {
   revisionDecodedBytes: LIBRARY_PORTABLE_MAX_DECODED_BYTES,
@@ -56,6 +67,7 @@ export const ConnectRegistryCapabilities = Schema.Struct({
   portableSchemaVersion: Schema.Literal(LIBRARY_PORTABLE_SCHEMA_VERSION),
   limits: ConnectRegistryLimits,
   teamLibrary: Schema.optionalKey(Schema.Literal(true)),
+  teamScopes: Schema.optionalKey(Schema.Literal(true)),
 });
 export type ConnectRegistryCapabilities = typeof ConnectRegistryCapabilities.Type;
 
@@ -322,7 +334,7 @@ export class ConnectRegistryInvalidSpaceError extends Schema.TaggedError<Connect
   { httpApiStatus: 400 },
 ) {
   override get message(): string {
-    return "The Connect registry space must be private or team";
+    return "The Connect registry scope must be private, team or team:<uuid>";
   }
 }
 

@@ -3,36 +3,36 @@ import * as Effect from "effect/Effect";
 
 import type * as RelayDb from "../db.ts";
 import { wsConnectTeamMembers, wsConnectTeams } from "../persistence/wsConnectTeamSchema.ts";
-import { lockAccounts } from "./AdminGuard.ts";
 
 export const legacyTeam = sql`${wsConnectTeams.legacyDefault}`;
 export const activeLegacyTeam = and(legacyTeam, isNull(wsConnectTeams.archivedAt));
 
-// The caller already holds the account lock before taking team and membership locks.
-export const lockActiveLegacyMembership = Effect.fn("wsConnect.legacyTeam.lockActiveMembership")(
-  function* (db: RelayDb.RelayDb["Service"], userId: string) {
-    const [team] = yield* db
-      .select({ teamId: wsConnectTeams.id })
-      .from(wsConnectTeams)
-      .where(activeLegacyTeam)
-      .for("share");
-    if (!team) return undefined;
-    const [membership] = yield* db
-      .select({ teamId: wsConnectTeamMembers.teamId, role: wsConnectTeamMembers.role })
-      .from(wsConnectTeamMembers)
-      .where(
-        and(eq(wsConnectTeamMembers.teamId, team.teamId), eq(wsConnectTeamMembers.userId, userId)),
-      )
-      .for("share");
-    return membership;
-  },
-);
+// Callers already hold the account lock and trace the authorization decision.
+export const lockActiveMembership = Effect.fnUntraced(function* (
+  db: RelayDb.RelayDb["Service"],
+  userId: string,
+  teamId?: string,
+) {
+  const [team] = yield* db
+    .select({ teamId: wsConnectTeams.id, name: wsConnectTeams.name })
+    .from(wsConnectTeams)
+    .where(
+      teamId === undefined
+        ? activeLegacyTeam
+        : and(eq(wsConnectTeams.id, teamId), isNull(wsConnectTeams.archivedAt)),
+    )
+    .for("share");
+  if (!team) return undefined;
+  const [membership] = yield* db
+    .select({ role: wsConnectTeamMembers.role })
+    .from(wsConnectTeamMembers)
+    .where(
+      and(eq(wsConnectTeamMembers.teamId, team.teamId), eq(wsConnectTeamMembers.userId, userId)),
+    )
+    .for("share");
+  return membership && { ...team, role: membership.role };
+});
 
-export const findActiveMembership = Effect.fn("wsConnect.legacyTeam.findActiveMembership")(
-  function* (db: RelayDb.RelayDb["Service"], userId: string) {
-    const [account] = yield* lockAccounts(db, [userId], "share");
-    if (!account?.enabled) return undefined;
-    const membership = yield* lockActiveLegacyMembership(db, userId);
-    return membership && { ...membership, username: account.username };
-  },
+export const lockActiveLegacyMembership = Effect.fn("wsConnect.legacyTeam.lockActiveMembership")(
+  (db: RelayDb.RelayDb["Service"], userId: string) => lockActiveMembership(db, userId),
 );

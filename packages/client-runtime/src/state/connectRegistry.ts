@@ -23,6 +23,7 @@ import {
   type ConnectRegistryPlacementStatus,
   type ConnectRegistryProject,
   type ConnectRegistryRevisionSummary,
+  type ConnectRegistryScope,
   type ConnectRegistrySpace,
 } from "@t3tools/contracts/connectRegistry";
 import type {
@@ -60,7 +61,7 @@ import { runAtomCommand, squashAtomCommandFailure, type AtomCommandResult } from
 type RegistryApi = NonNullable<ManagedRelay.ManagedRelayClient["Service"]["registry"]>;
 interface RegistryHeaders {
   readonly authorization: string;
-  readonly [CONNECT_REGISTRY_SPACE_HEADER]?: ConnectRegistrySpace;
+  readonly [CONNECT_REGISTRY_SPACE_HEADER]?: ConnectRegistryScope;
 }
 type LibraryCommands = Pick<
   ReturnType<typeof createLibraryCommands>,
