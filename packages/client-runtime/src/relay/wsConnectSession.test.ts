@@ -683,22 +683,70 @@ describe("WS Connect upgraded settings", () => {
     ]);
   });
 
-  it("returns to legacy settings when discovery reports an older relay at the same address", async () => {
+  it.each([404, 405, 501])(
+    "returns to legacy settings when capabilities responds with %i",
+    async (status) => {
+      const { controller, fetch, registry } = fixture();
+      fetch
+        .mockResolvedValueOnce(capabilities())
+        .mockResolvedValueOnce(auth(admin, firstToken))
+        .mockResolvedValueOnce(error(status))
+        .mockResolvedValueOnce(
+          Response.json({ user: { ...member, enabled: true } }, { status: 201 }),
+        );
+      await controller.discoverSettings();
+      await controller.signIn(credentials);
+      expect(await controller.discoverSettings()).toEqual({ status: "ok", value: {} });
+      const settings = registry.get(wsConnectSettingsSessionAtom)!;
+      expect(await settings.listMyTeams()).toEqual({
+        status: "error",
+        issue: { code: "featureUnavailable" },
+      });
+      await controller.createUser({ username: member.username, password });
+
+      expect(registry.get(wsConnectSettingsCapabilitiesAtom).value).toEqual({});
+      expect(fetch.mock.calls[3]?.[0]).toBe(`${origin}/v1/ws-connect/admin/users`);
+    },
+  );
+
+  it("cancels an older team read when a rename invalidates the list", async () => {
     const { controller, fetch, registry } = fixture();
+    const started = Promise.withResolvers<AbortSignal | null | undefined>();
+    const obsolete = Promise.withResolvers<Response>();
+    const team = {
+      id: teamId,
+      name: "Research",
+      archivedAt: null,
+      legacyDefault: false,
+      role: "admin",
+    } as const;
+    const renamed = { ...team, name: "Core" };
     fetch
       .mockResolvedValueOnce(capabilities())
       .mockResolvedValueOnce(auth(admin, firstToken))
-      .mockResolvedValueOnce(error(404))
-      .mockResolvedValueOnce(
-        Response.json({ user: { ...member, enabled: true } }, { status: 201 }),
-      );
+      .mockImplementationOnce((_input, init) => {
+        started.resolve(init?.signal);
+        return obsolete.promise;
+      })
+      .mockResolvedValueOnce(Response.json({ team: renamed }))
+      .mockResolvedValueOnce(Response.json({ teams: [renamed] }));
     await controller.discoverSettings();
     await controller.signIn(credentials);
-    await controller.discoverSettings();
-    await controller.createUser({ username: member.username, password });
-
-    expect(registry.get(wsConnectSettingsCapabilitiesAtom).value).toEqual({});
-    expect(fetch.mock.calls[3]?.[0]).toBe(`${origin}/v1/ws-connect/admin/users`);
+    const settings = registry.get(wsConnectSettingsSessionAtom)!;
+    const first = settings.listMyTeams();
+    const signal = await started.promise;
+    const result = await settings.renameTeam(team.id, renamed.name);
+    const cancelledBeforeOldReply = signal?.aborted;
+    obsolete.resolve(Response.json({ teams: [team] }));
+    await first;
+    expect(result).toMatchObject({ status: "ok" });
+    expect(cancelledBeforeOldReply).toBe(true);
+    expect(settings.getTeams().value?.teams.map(({ name }) => name)).toEqual(["Core"]);
+    expect(fetch.mock.calls.slice(2).map(([url]) => new URL(String(url)).pathname)).toEqual([
+      "/v1/ws-connect/teams",
+      `/v1/ws-connect/teams/${team.id}`,
+      "/v1/ws-connect/teams",
+    ]);
   });
 
   it("only persists the completed session during invitation sign-in", async () => {

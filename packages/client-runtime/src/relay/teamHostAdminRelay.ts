@@ -10,17 +10,10 @@ import {
   TeamHostLinkChallengeClaims,
   teamHostProfileForPermissions,
 } from "@t3tools/contracts/teamHostAccess";
-import {
-  WS_CONNECT_CAPABILITIES_PATH,
-  WS_CONNECT_TEAM_PATHS,
-  WsConnectCapabilities,
-  WsConnectListMyTeamsResponse,
-  WsConnectListTeamMembersResponse,
-} from "@t3tools/contracts/wsConnectAuth";
 import { importRelayPublicKey, verifyCompactRelaySignature } from "@t3tools/shared/relayJwt";
 import type * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
-import { FetchHttpClient, HttpClient, HttpClientError, HttpClientRequest } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientError } from "effect/http";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import * as Jwk from "effect/jose/Jwk";
 import * as Jwt from "effect/jose/Jwt";
@@ -28,14 +21,12 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
 import { TeamHostAdminError, type TeamHostRelayAdmin } from "./teamHostAdmin.ts";
+import { createWsConnectRequest, isWsConnectRequestError } from "./wsConnectHttp.ts";
+import { createWsConnectRelayReads } from "./wsConnectRelayReads.ts";
 
 const isRelayErrorCode = Schema.is(TeamHostRelayErrorCode);
 const decodeChallengeClaims = Schema.decodeUnknownEffect(TeamHostChallengeClaims);
 const decodeLinkChallengeClaims = Schema.decodeUnknownEffect(TeamHostLinkChallengeClaims);
-const decodeCapabilities = Schema.decodeUnknownEffect(WsConnectCapabilities);
-const decodeMyTeams = Schema.decodeUnknownEffect(WsConnectListMyTeamsResponse);
-const decodeTeamMembers = Schema.decodeUnknownEffect(WsConnectListTeamMembersResponse);
-
 export function readTeamHostRelayErrorCode(error: unknown) {
   return typeof error === "object" &&
     error !== null &&
@@ -141,6 +132,7 @@ export function createTeamHostRelayAdmin(
   fetch: typeof globalThis.fetch,
   run: <A, E>(effect: Effect.Effect<A, E, HttpClient.HttpClient | Digest.Digest>) => Promise<A>,
 ): TeamHostRelayAdmin {
+  const reads = createWsConnectRelayReads(createWsConnectRequest(origin, fetch));
   const client = makeTeamHostAdminRelayClient(origin);
   const scopedClient = makeTeamHostScopedAdminRelayClient(origin);
   const withHttp = <A, E>(effect: Effect.Effect<A, E, HttpClient.HttpClient>) =>
@@ -163,71 +155,19 @@ export function createTeamHostRelayAdmin(
 
   return {
     origin,
-    capabilities: () =>
-      withHttp(
-        Effect.flatMap(HttpClient.HttpClient, (httpClient) =>
-          httpClient
-            .execute(HttpClientRequest.get(`${origin}${WS_CONNECT_CAPABILITIES_PATH}`))
-            .pipe(
-              Effect.flatMap((response) => {
-                if (response.status === 404 || response.status === 405 || response.status === 501) {
-                  return Effect.succeed({} satisfies WsConnectCapabilities);
-                }
-                if (response.status !== 200) {
-                  return Effect.fail(new TeamHostAdminError({ reason: "unavailable" }));
-                }
-                return response.json.pipe(
-                  Effect.flatMap(decodeCapabilities),
-                  Effect.mapError(() => new TeamHostAdminError({ reason: "unavailable" })),
-                );
-              }),
-            ),
-        ),
-      ),
-    listMyTeams: (headers) =>
-      withHttp(
-        Effect.flatMap(HttpClient.HttpClient, (httpClient) =>
-          httpClient
-            .execute(
-              HttpClientRequest.get(`${origin}${WS_CONNECT_TEAM_PATHS.teams}`).pipe(
-                HttpClientRequest.setHeader("authorization", headers.authorization),
-              ),
-            )
-            .pipe(
-              Effect.flatMap((response) =>
-                response.status !== 200
-                  ? Effect.fail(relayHttpError(response.status))
-                  : response.json.pipe(
-                      Effect.flatMap(decodeMyTeams),
-                      Effect.map(({ teams }) => teams),
-                      Effect.mapError(() => new TeamHostAdminError({ reason: "unavailable" })),
-                    ),
-              ),
-            ),
-        ),
-      ),
-    listTeamMembers: (headers, teamId) =>
-      withHttp(
-        Effect.flatMap(HttpClient.HttpClient, (httpClient) =>
-          httpClient
-            .execute(
-              HttpClientRequest.get(
-                `${origin}${WS_CONNECT_TEAM_PATHS.members.replace(":teamId", encodeURIComponent(teamId))}`,
-              ).pipe(HttpClientRequest.setHeader("authorization", headers.authorization)),
-            )
-            .pipe(
-              Effect.flatMap((response) =>
-                response.status !== 200
-                  ? Effect.fail(relayHttpError(response.status))
-                  : response.json.pipe(
-                      Effect.flatMap(decodeTeamMembers),
-                      Effect.map(({ members }) => members),
-                      Effect.mapError(() => new TeamHostAdminError({ reason: "unavailable" })),
-                    ),
-              ),
-            ),
-        ),
-      ),
+    listTeamMembers: async ({ authorization }, teamId) => {
+      try {
+        const { members } = await reads.listTeamMembers(
+          authorization.slice("Bearer ".length),
+          teamId,
+        );
+        return members;
+      } catch (error) {
+        throw isWsConnectRequestError(error) && typeof error.status === "number"
+          ? relayHttpError(error.status)
+          : new TeamHostAdminError({ reason: "unavailable" });
+      }
+    },
     listTeamDirectory: (headers, teamId) =>
       scopedRequest((relay) => relay.listHosts({ headers, params: { teamId } })),
     listScopedEnrollments: (headers, teamId) =>

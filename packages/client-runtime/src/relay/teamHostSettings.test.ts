@@ -453,7 +453,7 @@ describe("team host settings", () => {
         yield* SubscriptionRef.set(directory, [alphaTarget, betaTarget]);
         const listed = yield* when((view) => view.rows.length === 2);
         expect(listed.multiTeam).toBe(true);
-        expect(listed.rows.map((row) => [row.teamName, row.enrollmentId, row.key])).toEqual([
+        expect(listed.rows.map((row) => [row.teamLabel.name, row.enrollmentId, row.key])).toEqual([
           ["Alpha", target.enrollmentId, listed.rows[0]!.key],
           ["Beta", target.enrollmentId, listed.rows[1]!.key],
         ]);

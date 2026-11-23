@@ -14,10 +14,6 @@ import {
   TEAM_HOST_RELAY_PERMISSIONS,
   teamHostScopedAssertionPath,
 } from "@t3tools/contracts/teamHostRelay";
-import {
-  WS_CONNECT_CAPABILITIES_PATH,
-  WS_CONNECT_TEAM_PATHS,
-} from "@t3tools/contracts/wsConnectAuth";
 import { DpopPublicJwk, verifyDpopProof } from "@t3tools/shared/dpop";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -335,132 +331,99 @@ describe("team host wire transport", () => {
       }),
   );
 
-  it.effect(
-    "discovers teamHostLinksV1, falls back on 404, and binds scoped assertions to the exact team path",
-    () =>
-      Effect.gen(function* () {
-        yield* TestClock.setTime(FIXTURE_NOW);
-        const teamId = "11111111-1111-4111-8111-111111111111";
-        const keyPair = yield* Effect.promise(() =>
-          crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, [
-            "sign",
-            "verify",
-          ]),
-        );
-        const publicJwk = yield* Effect.promise(() =>
-          crypto.subtle.exportKey("jwk", keyPair.publicKey),
-        ).pipe(Effect.flatMap(decodeJwk));
-        const key: Dpop.DpopProofKey = {
-          publicJwk,
-          sign: (data) =>
-            Effect.promise(
-              async () =>
-                new Uint8Array(
-                  await crypto.subtle.sign(
-                    { name: "ECDSA", hash: "SHA-256" },
-                    keyPair.privateKey,
-                    new Uint8Array(data),
-                  ),
+  it.effect("binds the directory and signed assertions to the exact team path", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(FIXTURE_NOW);
+      const teamId = "11111111-1111-4111-8111-111111111111";
+      const keyPair = yield* Effect.promise(() =>
+        crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, [
+          "sign",
+          "verify",
+        ]),
+      );
+      const publicJwk = yield* Effect.promise(() =>
+        crypto.subtle.exportKey("jwk", keyPair.publicKey),
+      ).pipe(Effect.flatMap(decodeJwk));
+      const key: Dpop.DpopProofKey = {
+        publicJwk,
+        sign: (data) =>
+          Effect.promise(
+            async () =>
+              new Uint8Array(
+                await crypto.subtle.sign(
+                  { name: "ECDSA", hash: "SHA-256" },
+                  keyPair.privateKey,
+                  new Uint8Array(data),
                 ),
-            ),
-        };
-        const thumbprint = yield* Dpop.thumbprint(key.publicJwk);
-        const requests: Array<{ readonly url: string; readonly init: RequestInit }> = [];
-        const api = yield* TeamHostProtocol.pipe(
-          Effect.provide(
-            transport(async (input, init = {}) => {
-              const url = String(input);
-              requests.push({ url, init });
-              if (url === `${RELAY}${WS_CONNECT_CAPABILITIES_PATH}`) {
-                return Response.json({ teamsV1: true, teamHostLinksV1: true });
-              }
-              if (url === `${RELAY}${WS_CONNECT_TEAM_PATHS.teams}`) {
-                return Response.json({
-                  teams: [
-                    {
-                      id: teamId,
-                      name: "Beta",
-                      archivedAt: null,
-                      legacyDefault: false,
-                      role: "member",
-                    },
-                  ],
-                });
-              }
-              if (url === `${RELAY}/v1/ws-connect/teams/${teamId}/hosts`) {
-                return Response.json({
-                  teamId,
-                  hosts: [
-                    {
-                      environmentId: ENVIRONMENT,
-                      enrollmentId: ENROLLMENT,
-                      approvalId: "approval-1",
-                      origins: [HOST],
-                      grantId: "grant-beta",
-                      grantVersion: 1,
-                      profile: "viewer",
-                      permissions: TEAM_HOST_RELAY_PERMISSIONS.viewer,
-                    },
-                  ],
-                });
-              }
-              if (url === `${RELAY}${teamHostScopedAssertionPath(teamId, ENROLLMENT)}`) {
-                return Response.json({ assertion: ASSERTION, leaseExpiresAt: DEADLINE });
-              }
-              return new Response(null, { status: 404 });
-            }),
+              ),
           ),
-        );
-        expect(yield* api.capabilities!({ issuer: RELAY })).toEqual({
-          teamsV1: true,
-          teamHostLinksV1: true,
-        });
-        const teams = yield* api.listMyTeams!({
-          issuer: RELAY,
-          bearer: BEARER,
-          onUnauthorized: Effect.void,
-        });
-        expect(teams).toHaveLength(1);
-        const scoped = yield* api.listScoped!({
-          issuer: RELAY,
-          bearer: BEARER,
-          teamId,
-          onUnauthorized: Effect.void,
-        });
-        expect(scoped.hosts[0]?.approvalId).toBe("approval-1");
-        yield* api.issue({
-          issuer: RELAY,
-          bearer: BEARER,
-          teamId,
-          scoped: true,
-          enrollmentId: ENROLLMENT,
-          environmentId: ENVIRONMENT,
-          onUnauthorized: Effect.void,
-          createProof: (url) =>
-            Dpop.createProof({ key, method: "POST", url, accessToken: BEARER }).pipe(
-              Effect.orDie,
-              Effect.provide(cryptoLayer),
-            ),
-        });
-        const issueRequest = requests[3]!;
-        const expectedScopedUrl = `${RELAY}${teamHostScopedAssertionPath(teamId, ENROLLMENT)}`;
-        expect(issueRequest.url).toBe(expectedScopedUrl);
-        expect(
-          verifyDpopProof({
-            proof: new Headers(issueRequest.init.headers).get("dpop")!,
-            method: "POST",
-            url: expectedScopedUrl,
-            expectedThumbprint: thumbprint,
-            expectedAccessToken: BEARER,
-            nowEpochSeconds: FIXTURE_NOW / 1_000,
+      };
+      const thumbprint = yield* Dpop.thumbprint(key.publicJwk);
+      const requests: Array<{ readonly url: string; readonly init: RequestInit }> = [];
+      const api = yield* TeamHostProtocol.pipe(
+        Effect.provide(
+          transport(async (input, init = {}) => {
+            const url = String(input);
+            requests.push({ url, init });
+            if (url === `${RELAY}/v1/ws-connect/teams/${teamId}/hosts`) {
+              return Response.json({
+                teamId,
+                hosts: [
+                  {
+                    environmentId: ENVIRONMENT,
+                    enrollmentId: ENROLLMENT,
+                    approvalId: "approval-1",
+                    origins: [HOST],
+                    grantId: "grant-beta",
+                    grantVersion: 1,
+                    profile: "viewer",
+                    permissions: TEAM_HOST_RELAY_PERMISSIONS.viewer,
+                  },
+                ],
+              });
+            }
+            if (url === `${RELAY}${teamHostScopedAssertionPath(teamId, ENROLLMENT)}`) {
+              return Response.json({ assertion: ASSERTION, leaseExpiresAt: DEADLINE });
+            }
+            return new Response(null, { status: 404 });
           }),
-        ).toMatchObject({ ok: true, thumbprint });
-
-        const oldRelay = yield* TeamHostProtocol.pipe(
-          Effect.provide(transport(async () => new Response(null, { status: 404 }))),
-        );
-        expect(yield* oldRelay.capabilities!({ issuer: RELAY })).toEqual({});
-      }).pipe(Effect.provide(cryptoLayer)),
+        ),
+      );
+      const scoped = yield* api.listScoped!({
+        issuer: RELAY,
+        bearer: BEARER,
+        teamId,
+        onUnauthorized: Effect.void,
+      });
+      expect(scoped.hosts[0]?.approvalId).toBe("approval-1");
+      yield* api.issue({
+        issuer: RELAY,
+        bearer: BEARER,
+        teamId,
+        scoped: true,
+        enrollmentId: ENROLLMENT,
+        environmentId: ENVIRONMENT,
+        onUnauthorized: Effect.void,
+        createProof: (url) =>
+          Dpop.createProof({ key, method: "POST", url, accessToken: BEARER }).pipe(
+            Effect.orDie,
+            Effect.provide(cryptoLayer),
+          ),
+      });
+      const issueRequest = requests[1]!;
+      const expectedScopedUrl = `${RELAY}${teamHostScopedAssertionPath(teamId, ENROLLMENT)}`;
+      expect(issueRequest.url).toBe(expectedScopedUrl);
+      expect(
+        verifyDpopProof({
+          proof: new Headers(issueRequest.init.headers).get("dpop")!,
+          method: "POST",
+          url: expectedScopedUrl,
+          expectedThumbprint: thumbprint,
+          expectedAccessToken: BEARER,
+          nowEpochSeconds: FIXTURE_NOW / 1_000,
+        }),
+      ).toMatchObject({ ok: true, thumbprint });
+    }).pipe(Effect.provide(cryptoLayer)),
   );
 
   it.effect(

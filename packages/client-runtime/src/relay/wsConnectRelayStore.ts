@@ -51,7 +51,11 @@ export function createWsConnectRelayStore(
   let capabilitiesRequest: Promise<WsConnectCapabilities> | undefined;
   let teamsValid = false;
   let teamsRequest:
-    | { readonly token: string; readonly promise: Promise<WsConnectListMyTeamsResponse> }
+    | {
+        readonly token: string;
+        readonly promise: Promise<WsConnectListMyTeamsResponse>;
+        readonly abort: AbortController;
+      }
     | undefined;
 
   const unavailable = () => new WsConnectRequestError({ status: "unavailable" });
@@ -108,6 +112,7 @@ export function createWsConnectRelayStore(
     const current = () => session === scope && readClient() === client && readToken() === token;
     if (!client || !current()) return Promise.reject(unavailable());
     if (teamsRequest?.token === token) return teamsRequest.promise;
+    if (teamsRequest) invalidateTeams();
     const previous = registry.get(wsConnectMyTeamsAtom);
     if (!refresh && teamsValid && previous.value) return Promise.resolve(previous.value);
 
@@ -118,8 +123,9 @@ export function createWsConnectRelayStore(
         (teamsValid && latest.value ? latest.value : Promise.reject(unavailable()))
       );
     };
+    const abort = new AbortController();
     const promise: Promise<WsConnectListMyTeamsResponse> = client
-      .listMyTeams(token)
+      .listMyTeams(token, abort.signal)
       .then(
         (value) => {
           if (!current()) throw unavailable();
@@ -146,13 +152,15 @@ export function createWsConnectRelayStore(
       .finally(() => {
         if (teamsRequest?.promise === promise) teamsRequest = undefined;
       });
-    teamsRequest = { token, promise };
+    teamsRequest = { token, promise, abort };
     return promise;
   }
 
   function invalidateTeams() {
     teamsValid = false;
+    const obsolete = teamsRequest;
     teamsRequest = undefined;
+    obsolete?.abort.abort();
   }
 
   return {

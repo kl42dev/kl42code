@@ -31,10 +31,7 @@ import {
   type RelayProtectedError as RelayProtectedErrorType,
   RelayUnregisterDeviceEndpoint,
 } from "@t3tools/contracts/relay";
-import {
-  WS_CONNECT_TEAM_PATHS,
-  WsConnectListMyTeamsResponse,
-} from "@t3tools/contracts/wsConnectAuth";
+import { type WsConnectListMyTeamsResponse } from "@t3tools/contracts/wsConnectAuth";
 import { encodeOAuthScope, oauthScopeSetEquals } from "@t3tools/shared/oauthScope";
 import { decodeRelayJwt } from "@t3tools/shared/relayJwt";
 import { withRelayClientTracing } from "@t3tools/shared/relayTracing";
@@ -50,8 +47,6 @@ import * as SynchronizedRef from "effect/SynchronizedRef";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientError from "effect/http/HttpClientError";
-import * as HttpClientRequest from "effect/http/HttpClientRequest";
-import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import type * as HttpMethod from "effect/http/HttpMethod";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import { msg } from "gt-i18n";
@@ -609,12 +604,10 @@ export const layerRegistryOnly = (getOrigin: () => string | null) =>
       );
       const readOrigin = () => normalizeWsConnectUrl(getOrigin() ?? "");
       const runSync = Effect.runSyncWith(yield* Effect.context<never>());
-      const decodeMyTeams = HttpClientResponse.schemaBodyJson(WsConnectListMyTeamsResponse);
       let cached:
         | {
             readonly origin: string;
             readonly client: NonNullable<ManagedRelayClient["Service"]["registry"]>;
-            readonly listMyTeams: NonNullable<ManagedRelayClient["Service"]["listMyTeams"]>;
           }
         | undefined;
       const cachedForOrigin = () => {
@@ -629,20 +622,7 @@ export const layerRegistryOnly = (getOrigin: () => string | null) =>
               baseUrl: origin,
             }),
           );
-          const listMyTeams: NonNullable<ManagedRelayClient["Service"]["listMyTeams"]> = ({
-            headers,
-          }) =>
-            httpClient
-              .execute(
-                HttpClientRequest.get(`${origin}${WS_CONNECT_TEAM_PATHS.teams}`).pipe(
-                  HttpClientRequest.setHeaders(headers),
-                ),
-              )
-              .pipe(
-                Effect.flatMap(HttpClientResponse.filterStatusOk),
-                Effect.flatMap(decodeMyTeams),
-              );
-          cached = { origin, client, listMyTeams };
+          cached = { origin, client };
         }
         return cached;
       };
@@ -653,9 +633,6 @@ export const layerRegistryOnly = (getOrigin: () => string | null) =>
         },
         get registry() {
           return cachedForOrigin()?.client;
-        },
-        get listMyTeams() {
-          return cachedForOrigin()?.listMyTeams;
         },
       });
     }),

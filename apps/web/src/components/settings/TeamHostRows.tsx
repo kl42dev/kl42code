@@ -1,6 +1,6 @@
 import { WsConnectTeamIdentity } from "./WsConnectTeamIdentity";
 import {
-  teamHostRowTeamLabels,
+  groupTeamHostRows,
   teamHostPhaseText,
   type TeamHostDirectoryView,
 } from "@t3tools/client-runtime/relay/team-host-settings";
@@ -8,29 +8,10 @@ import { useGT, useMessages } from "gt-react";
 
 import { Button } from "../ui/button";
 
-function groupRowsByTeam(rows: TeamHostDirectoryView["rows"]) {
-  const groups: Array<{
-    readonly teamId: string;
-    readonly rows: Array<TeamHostDirectoryView["rows"][number]>;
-  }> = [];
-  const byTeam = new Map<string, (typeof groups)[number]>();
-  for (const row of rows) {
-    let group = byTeam.get(row.teamId);
-    if (!group) {
-      group = { teamId: row.teamId, rows: [] };
-      byTeam.set(row.teamId, group);
-      groups.push(group);
-    }
-    group.rows.push(row);
-  }
-  return groups;
-}
-
 export function TeamHostRows({ view }: { readonly view: TeamHostDirectoryView }) {
   const gt = useGT();
   const { rows, status, multiTeam } = view;
-  const groups = multiTeam ? groupRowsByTeam(rows) : null;
-  const labelFor = teamHostRowTeamLabels(rows);
+  const groups = multiTeam ? groupTeamHostRows(rows) : null;
   return (
     <div className="min-w-0 space-y-3 border-t border-border pt-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -59,12 +40,12 @@ export function TeamHostRows({ view }: { readonly view: TeamHostDirectoryView })
       {groups ? (
         <div className="space-y-3">
           {groups.map((group) => (
-            <div key={group.teamId} className="space-y-1">
+            <div key={group[0].teamId} className="space-y-1">
               <h4 className="break-all text-xs font-medium text-muted-foreground">
-                <WsConnectTeamIdentity {...labelFor(group.teamId)} />
+                <WsConnectTeamIdentity {...group[0].teamLabel} />
               </h4>
               <ul className="divide-y divide-border">
-                {group.rows.map((row) => (
+                {group.map((row) => (
                   <TeamHostRow key={row.key} row={row} view={view} />
                 ))}
               </ul>

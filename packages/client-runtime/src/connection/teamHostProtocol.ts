@@ -19,21 +19,14 @@ import {
   type TeamHostGrantedHost,
   type TeamHostScopedDirectory,
 } from "@t3tools/contracts/teamHostRelay";
-import {
-  WS_CONNECT_CAPABILITIES_PATH,
-  WS_CONNECT_TEAM_PATHS,
-  WsConnectCapabilities,
-  WsConnectListMyTeamsResponse,
-  type WsConnectMyTeam,
-} from "@t3tools/contracts/wsConnectAuth";
+import type { WsConnectCapabilities, WsConnectMyTeam } from "@t3tools/contracts/wsConnectAuth";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-import * as Schema from "effect/Schema";
-import { HttpClient, HttpClientError, HttpClientRequest } from "effect/http";
+import { HttpClient, HttpClientError } from "effect/http";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 import {
@@ -252,8 +245,6 @@ const relayRequest = <A, E, R>(
     Effect.timeoutOrElse({ duration: "10 seconds", orElse: () => Effect.fail(requestTimeout) }),
   );
 
-const decodeCapabilities = Schema.decodeUnknownEffect(WsConnectCapabilities);
-const decodeMyTeams = Schema.decodeUnknownEffect(WsConnectListMyTeamsResponse);
 const utcDeadline = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u;
 
 const make = Effect.gen(function* () {
@@ -283,90 +274,6 @@ const make = Effect.gen(function* () {
     descriptor: Effect.fn("TeamHostProtocol.descriptor")((origin: string) =>
       hostRequest(fetchRemoteEnvironmentDescriptor({ httpBaseUrl: origin })),
     ),
-    capabilities: Effect.fn("TeamHostProtocol.capabilities")(function* ({
-      issuer,
-    }: {
-      readonly issuer: string;
-    }) {
-      return yield* withTeamHostHttp(
-        httpClient.execute(HttpClientRequest.get(`${issuer}${WS_CONNECT_CAPABILITIES_PATH}`)).pipe(
-          Effect.flatMap((response) => {
-            if (response.status === 404 || response.status === 405 || response.status === 501) {
-              return Effect.succeed({} satisfies WsConnectCapabilities);
-            }
-            if (response.status !== 200) {
-              return Effect.fail(teamHostStatusError("relay", response.status));
-            }
-            return response.json.pipe(
-              Effect.flatMap(decodeCapabilities),
-              Effect.mapError(() => invalidResponse),
-            );
-          }),
-          Effect.catchIf(
-            (error) =>
-              error._tag !== "ConnectionBlockedError" && error._tag !== "ConnectionTransientError",
-            (error) =>
-              Effect.fail(
-                HttpClientError.isHttpClientError(error) && error.response !== undefined
-                  ? teamHostStatusError("relay", error.response.status)
-                  : relayUnavailable,
-              ),
-          ),
-        ),
-      ).pipe(
-        Effect.timeoutOrElse({ duration: "10 seconds", orElse: () => Effect.fail(requestTimeout) }),
-        Effect.provideService(TeamHostPlatform, platform),
-      );
-    }),
-    listMyTeams: Effect.fn("TeamHostProtocol.listMyTeams")(function* ({
-      issuer,
-      bearer,
-      onUnauthorized,
-    }: {
-      readonly issuer: string;
-      readonly bearer: string;
-      readonly onUnauthorized: Effect.Effect<void>;
-    }) {
-      return yield* withTeamHostHttp(
-        httpClient
-          .execute(
-            HttpClientRequest.get(`${issuer}${WS_CONNECT_TEAM_PATHS.teams}`).pipe(
-              HttpClientRequest.setHeader("authorization", `Bearer ${bearer}`),
-            ),
-          )
-          .pipe(
-            Effect.flatMap((response) => {
-              if (response.status === 401) {
-                return onUnauthorized.pipe(
-                  Effect.andThen(Effect.fail(teamHostStatusError("relay", 401))),
-                );
-              }
-              if (response.status !== 200) {
-                return Effect.fail(teamHostStatusError("relay", response.status));
-              }
-              return response.json.pipe(
-                Effect.flatMap(decodeMyTeams),
-                Effect.map(({ teams }) => teams),
-                Effect.mapError(() => invalidResponse),
-              );
-            }),
-            Effect.catchIf(
-              (error) =>
-                error._tag !== "ConnectionBlockedError" &&
-                error._tag !== "ConnectionTransientError",
-              (error) =>
-                Effect.fail(
-                  HttpClientError.isHttpClientError(error) && error.response !== undefined
-                    ? teamHostStatusError("relay", error.response.status)
-                    : relayUnavailable,
-                ),
-            ),
-          ),
-      ).pipe(
-        Effect.timeoutOrElse({ duration: "10 seconds", orElse: () => Effect.fail(requestTimeout) }),
-        Effect.provideService(TeamHostPlatform, platform),
-      );
-    }),
     listScoped: Effect.fn("TeamHostProtocol.listScoped")(function* ({
       issuer,
       bearer,

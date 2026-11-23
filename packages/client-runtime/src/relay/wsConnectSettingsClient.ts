@@ -17,10 +17,8 @@ import {
 } from "@t3tools/contracts/wsConnectAudit";
 import {
   WS_CONNECT_AUTH_PATHS,
-  WS_CONNECT_CAPABILITIES_PATH,
   WS_CONNECT_TEAM_PATHS,
   WsConnectAuthResponse,
-  WsConnectCapabilities,
   WsConnectClosedAccountResponse,
   WsConnectCompleteActivationRequest,
   WsConnectCreateTeamRequest,
@@ -28,9 +26,7 @@ import {
   WsConnectIssueInvitationResponse,
   WsConnectListAdminTeamsResponse,
   WsConnectListInvitationsResponse,
-  WsConnectListMyTeamsResponse,
   WsConnectListSessionsResponse,
-  WsConnectListTeamMembersResponse,
   WsConnectPutTeamMemberRequest,
   WsConnectRedeemInvitationResponse,
   WsConnectRenameTeamRequest,
@@ -44,12 +40,12 @@ import {
 import * as Schema from "effect/Schema";
 
 import {
-  isWsConnectRequestError,
   jsonResponse,
   requestBody,
   type WsConnectRequest,
   WsConnectRequestError,
 } from "./wsConnectHttp.ts";
+import { createWsConnectRelayReads } from "./wsConnectRelayReads.ts";
 
 const auth = WS_CONNECT_AUTH_PATHS;
 const teams = WS_CONNECT_TEAM_PATHS;
@@ -103,21 +99,9 @@ export function createWsConnectSettingsClient(request: WsConnectRequest) {
       jsonResponse(output),
     );
 
+  const reads = createWsConnectRelayReads(request);
   return {
-    discover: async (): Promise<WsConnectCapabilities> => {
-      try {
-        return await request(
-          WS_CONNECT_CAPABILITIES_PATH,
-          "GET",
-          200,
-          {},
-          jsonResponse(WsConnectCapabilities),
-        );
-      } catch (error) {
-        if (isWsConnectRequestError(error) && error.status === 404) return {};
-        throw error;
-      }
-    },
+    discover: reads.discover,
     redeemInvitation: (code: string, signal?: AbortSignal) =>
       request(
         auth.redeemInvitation,
@@ -176,7 +160,8 @@ export function createWsConnectSettingsClient(request: WsConnectRequest) {
     listSessions: (token: string) => get(auth.sessions, token, WsConnectListSessionsResponse),
     signOutEverywhere: (token: string) =>
       request(auth.logoutAll, "POST", 204, { token }, () => undefined),
-    listMyTeams: (token: string) => get(teams.teams, token, WsConnectListMyTeamsResponse),
+    listMyTeams: (token: string, signal?: AbortSignal) =>
+      reads.listMyTeams(credential(token), signal),
     listAdminTeams: (token: string) =>
       get(teams.adminTeams, token, WsConnectListAdminTeamsResponse),
     createTeam: (token: string, input: WsConnectCreateTeamRequest) =>
@@ -210,7 +195,7 @@ export function createWsConnectSettingsClient(request: WsConnectRequest) {
         WsConnectTeamResponse,
       ),
     listTeamMembers: (token: string, teamId: string) =>
-      get(route(teams.members, { teamId }), token, WsConnectListTeamMembersResponse),
+      reads.listTeamMembers(credential(token), teamId),
     putTeamMember: (
       token: string,
       teamId: string,

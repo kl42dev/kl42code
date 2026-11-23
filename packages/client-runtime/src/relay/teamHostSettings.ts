@@ -29,7 +29,11 @@ import {
 import { createRuntimeCommand, runAtomCommand } from "../state/runtime.ts";
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
 import { wsConnectMyTeamsAtom } from "./wsConnectRelayStore.ts";
-import { formatWsConnectTeamLabel, wsConnectTeamLabels } from "./wsConnectTeamLabels.ts";
+import {
+  formatWsConnectTeamLabel,
+  wsConnectTeamLabels,
+  type WsConnectTeamLabel,
+} from "./wsConnectTeamLabels.ts";
 import {
   sendTeamHostMessage,
   teamHostShell,
@@ -45,7 +49,7 @@ type AccountSession = Extract<ManagedRelaySession, { readonly kind: "ws-connect"
 interface TeamHostDirectoryRow {
   readonly key: string;
   readonly teamId: string;
-  readonly teamName: string | null;
+  readonly teamLabel: WsConnectTeamLabel;
   readonly approvalId: string | null;
   readonly enrollmentId: string;
   readonly label: string;
@@ -57,13 +61,14 @@ interface TeamHostDirectoryRow {
   readonly phase: TeamHostWorkspacePhase;
 }
 
-export function teamHostRowTeamLabels(
-  rows: ReadonlyArray<{ readonly teamId: string; readonly teamName: string | null }>,
-) {
-  return wsConnectTeamLabels(
-    rows.map(({ teamId, teamName }) => ({ id: teamId, name: teamName })),
-    "always",
-  );
+export function groupTeamHostRows(rows: ReadonlyArray<TeamHostDirectoryRow>) {
+  const groups = new Map<string, [TeamHostDirectoryRow, ...TeamHostDirectoryRow[]]>();
+  for (const row of rows) {
+    const group = groups.get(row.teamId);
+    if (group) group.push(row);
+    else groups.set(row.teamId, [row]);
+  }
+  return [...groups.values()];
 }
 
 export interface TeamHostDirectoryView {
@@ -231,6 +236,13 @@ export function createTeamHostSettings<R, E>(
               error.reason === "unsupported"
             ? "unsupported"
             : "failed";
+    const labelFor = wsConnectTeamLabels(
+      [
+        ...(activeTeams?.values() ?? []),
+        ...targets.map(({ teamId, teamName }) => ({ id: teamId, name: teamName ?? null })),
+      ],
+      "always",
+    );
     const distinctTeams = new Set(targets.map((target) => target.teamId));
     const multiTeam =
       activeTeams && targets.some(({ scoped }) => scoped)
@@ -254,7 +266,7 @@ export function createTeamHostSettings<R, E>(
           key,
           target,
           teamId: target.teamId,
-          teamName: activeTeams?.get(target.teamId)?.name ?? target.teamName ?? null,
+          teamLabel: labelFor(target.teamId),
           approvalId,
           enrollmentId: target.enrollmentId,
           label: connected?.route?.label ?? target.environmentId,
@@ -404,12 +416,9 @@ export function createTeamHostSettings<R, E>(
     workspace: (registry: AtomRegistry.AtomRegistry, row: Row): TeamHostWorkspaceView | null => {
       const { handle, phase, state, workspace } = row;
       if (!handle || !workspace) return null;
-      const labelFor = teamHostRowTeamLabels(registry.get(view)?.rows ?? []);
       return {
         label: row.label,
-        teamLabel: row.multiTeam
-          ? formatWsConnectTeamLabel(labelFor(row.teamId, row.teamName))
-          : null,
+        teamLabel: row.multiTeam ? formatWsConnectTeamLabel(row.teamLabel) : null,
         ...workspace,
         phase,
         canSend:
