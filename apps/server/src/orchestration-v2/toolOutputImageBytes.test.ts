@@ -19,6 +19,7 @@ import {
   MAX_TOOL_OUTPUT_IMAGES,
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
+import { normalizeUserInputFormAnswers } from "@t3tools/shared/userInputForm";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -70,6 +71,56 @@ function outputOf(item: OrchestrationV2TurnItem): unknown {
 }
 
 describe("stripUnservedProviderTurnItemImageBytes", () => {
+  it("keeps native OMP choices and form constraints valid for submission", () => {
+    const icon = "data:image/png;base64,aWNvbg==";
+    const alternative = "data:image/png;base64,ZW1wdHk=";
+    const item = {
+      ...itemBase,
+      type: "user_input_request",
+      requestId: RuntimeRequestId.make("request:icon"),
+      questions: [
+        {
+          id: "icon",
+          header: "Icon",
+          question: "Pick an icon",
+          options: [
+            { label: "Example icon", value: icon, description: "Example" },
+            { label: "None", value: "none", description: "None" },
+            { label: alternative, description: "Label is the native value" },
+          ],
+          required: true,
+          formField: {
+            kind: "choice",
+            initialOptionValues: [icon],
+            skipOptionValue: alternative,
+            unlabelledOptionValues: [icon],
+            disabledOptionValues: [alternative],
+          },
+        },
+        {
+          id: "format",
+          header: "Format",
+          question: "Enter a format",
+          options: [],
+          initialAnswer: icon,
+          formField: { kind: "text", pattern: icon },
+        },
+      ],
+    } satisfies OrchestrationV2TurnItem;
+
+    const persisted = stripUnservedProviderTurnItemImageBytes(item);
+    if (persisted.type !== "user_input_request") throw new Error("Expected an input request");
+    const selected = persisted.questions[0]?.options[0]?.value;
+    expect(
+      normalizeUserInputFormAnswers(
+        item.questions,
+        { icon: selected, format: icon },
+        () => undefined,
+      ),
+    ).toEqual({ answers: { icon, format: icon } });
+    expect(persisted.questions).toEqual(item.questions);
+  });
+
   it("replaces the base64 of Claude's structured Read result with its measured size", () => {
     const item = toolItem({
       type: "image",

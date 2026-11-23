@@ -1750,6 +1750,8 @@ layer("ProviderEventIngestorV2", (it) => {
         ],
       } satisfies OrchestrationV2TurnItem;
       const snapShotIcon = "data:image/png;base64,aWNvbg==";
+      const answer =
+        'Source example:\r\n```css\r\nbackground:url("data:image/svg+xml,<svg/>");\r\n```';
       const userInput = {
         ...itemBase(
           "turn-item:user-input",
@@ -1775,7 +1777,7 @@ layer("ProviderEventIngestorV2", (it) => {
         questionAnswer: {
           requestId: RuntimeRequestId.make("request:tool-image"),
           answers: {
-            q1: { type: "image", mimeType: "image/png", data: userInputAnswerBase64 },
+            q1: answer,
           },
           attachmentsByQuestionId: {
             q1: [
@@ -1811,9 +1813,9 @@ layer("ProviderEventIngestorV2", (it) => {
         },
         createdAt: now,
         resolvedAt: now,
+        feedback: answer,
         answers: {
-          toolReply: { type: "image", data: "AA==", mimeType: "image/png" },
-          userChoice: ["Keep the report"],
+          q1: answer,
         },
       };
       const legacy = toolItem("turn-item:legacy-media", 4, "Read", {
@@ -1829,6 +1831,26 @@ layer("ProviderEventIngestorV2", (it) => {
             threadId,
             type: "turn-item.updated",
             payload: legacy,
+            occurredAt: now,
+          },
+          {
+            id: yield* idAllocator.allocate.event({ threadId }),
+            threadId,
+            type: "turn-item.updated",
+            payload: {
+              ...userInput,
+              title: "Ask [image omitted]",
+              questions: [
+                {
+                  id: "q1",
+                  header: "Header [image omitted]",
+                  question: "Pick one: [image omitted]",
+                  options: [
+                    { label: "A", description: "Desc [image omitted]", preview: "[image omitted]" },
+                  ],
+                },
+              ],
+            },
             occurredAt: now,
           },
         ],
@@ -1878,6 +1900,20 @@ layer("ProviderEventIngestorV2", (it) => {
         [false, false, false, false, false, false],
       );
       const projectedUserInput = yield* getItem(userInput.id);
+      const answerUpdates = Array.from(storedEvents).flatMap(({ event }) =>
+        event.type === "turn-item.updated" &&
+        event.payload.type === "user_input_request" &&
+        event.payload.id === userInput.id
+          ? [event.payload.questionAnswer?.answers.q1]
+          : [],
+      );
+      assert.deepEqual(answerUpdates, [answer, answer]);
+      assert.deepEqual(
+        projectedUserInput?.type === "user_input_request"
+          ? projectedUserInput.questionAnswer
+          : null,
+        userInput.questionAnswer,
+      );
       assert.equal(
         projectedUserInput?.type === "user_input_request"
           ? projectedUserInput.questionAnswer?.attachmentsByQuestionId.q1?.[0]?.type === "image"
@@ -1910,10 +1946,6 @@ layer("ProviderEventIngestorV2", (it) => {
           responseCapability: {
             type: "not_resumable",
             reason: "Provider closed the request ([image omitted]).",
-          },
-          answers: {
-            toolReply: { type: "image", mimeType: "image/png", sizeBytes: 1 },
-            userChoice: ["Keep the report"],
           },
         },
       );
