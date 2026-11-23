@@ -928,6 +928,23 @@ describe("upstreamChatCompletions", () => {
             name: "tool-stop-with-no-calls",
             payloads: [chunk({ content: "just text" }), chunk({}, "tool_calls"), "[DONE]"],
           },
+          {
+            name: "whitespace-only-arguments",
+            payloads: [
+              chunk({
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_1",
+                    type: "function",
+                    function: { name: "fixture_echo", arguments: "   " },
+                  },
+                ],
+              }),
+              chunk({}, "tool_calls"),
+              "[DONE]",
+            ],
+          },
         ];
 
         let idx = 0;
@@ -961,6 +978,101 @@ describe("upstreamChatCompletions", () => {
           ).toBe(false);
         }
       }),
+  );
+
+  it.live("treats absent or empty Chat tool arguments as an empty object exactly once", () =>
+    Effect.gen(function* () {
+      const chunk = (delta: Record<string, unknown>, finishReason: string | null = null) => ({
+        id: "c_tool_empty",
+        object: "chat.completion.chunk",
+        choices: [{ index: 0, delta, finish_reason: finishReason }],
+      });
+
+      const scenarios: readonly {
+        readonly name: string;
+        readonly payloads: readonly (Readonly<Record<string, unknown>> | string)[];
+      }[] = [
+        {
+          name: "absent-arguments",
+          payloads: [
+            chunk({
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_1",
+                  type: "function",
+                  function: { name: "fixture_echo" },
+                },
+              ],
+            }),
+            chunk({}, "tool_calls"),
+            "[DONE]",
+          ],
+        },
+        {
+          name: "empty-arguments",
+          payloads: [
+            chunk({
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_1",
+                  type: "function",
+                  function: { name: "fixture_echo", arguments: "" },
+                },
+              ],
+            }),
+            chunk({
+              tool_calls: [{ index: 0, function: { arguments: "" } }],
+            }),
+            chunk({}, "tool_calls"),
+            "[DONE]",
+          ],
+        },
+        {
+          name: "explicit-empty-object",
+          payloads: [
+            chunk({
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_1",
+                  type: "function",
+                  function: { name: "fixture_echo", arguments: "{}" },
+                },
+              ],
+            }),
+            chunk({}, "tool_calls"),
+            "[DONE]",
+          ],
+        },
+      ];
+
+      let idx = 0;
+      const origin = yield* startHttpStub((_req, res) => {
+        const current = scenarios[idx++];
+        if (current !== undefined) {
+          writeDataOnlySse(res, current.payloads);
+          return;
+        }
+        res.writeHead(500).end();
+      });
+
+      for (const scenario of scenarios) {
+        const events = yield* Effect.scoped(
+          callUpstreamChatCompletions(flashRoute.id, FIXTURE_KEY, firstRoundRequest).pipe(
+            Effect.flatMap(Stream.runCollect),
+          ),
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+        expect(events, scenario.name).toEqual([
+          { type: "tool-call-start", index: 0, callId: "call_1", name: "fixture_echo" },
+          { type: "tool-arguments-delta", index: 0, partialJson: "{}" },
+          { type: "block-end", index: 0 },
+          { type: "completed", stopReason: "tool-calls" },
+        ]);
+      }
+    }),
   );
 
   it.live("keeps a Chat tool call live across intervening text deltas until [DONE]", () =>

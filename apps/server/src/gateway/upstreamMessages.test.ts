@@ -1326,6 +1326,25 @@ describe("upstreamMessages", () => {
               { type: "message_stop" },
             ],
           },
+          {
+            name: "whitespace-only-arguments",
+            payloads: [
+              msgStart,
+              {
+                type: "content_block_start",
+                index: 0,
+                content_block: { type: "tool_use", id: "call_1", name: "fixture_echo", input: {} },
+              },
+              {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "input_json_delta", partial_json: "   " },
+              },
+              { type: "content_block_stop", index: 0 },
+              { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: {} },
+              { type: "message_stop" },
+            ],
+          },
         ];
 
         let idx = 0;
@@ -1361,6 +1380,107 @@ describe("upstreamMessages", () => {
           }
         }
       }),
+  );
+
+  it.live("treats absent or empty Messages tool arguments as an empty object exactly once", () =>
+    Effect.gen(function* () {
+      const msgStart = {
+        type: "message_start",
+        message: { id: "m_tool_empty", type: "message", role: "assistant", content: [], usage: {} },
+      };
+
+      const scenarios: readonly {
+        readonly name: string;
+        readonly payloads: readonly Readonly<Record<string, unknown>>[];
+      }[] = [
+        {
+          name: "absent-arguments",
+          payloads: [
+            msgStart,
+            {
+              type: "content_block_start",
+              index: 0,
+              content_block: { type: "tool_use", id: "call_1", name: "fixture_echo", input: {} },
+            },
+            { type: "content_block_stop", index: 0 },
+            { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: {} },
+            { type: "message_stop" },
+          ],
+        },
+        {
+          name: "empty-arguments",
+          payloads: [
+            msgStart,
+            {
+              type: "content_block_start",
+              index: 0,
+              content_block: { type: "tool_use", id: "call_1", name: "fixture_echo", input: {} },
+            },
+            {
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "input_json_delta", partial_json: "" },
+            },
+            { type: "content_block_stop", index: 0 },
+            { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: {} },
+            { type: "message_stop" },
+          ],
+        },
+        {
+          name: "explicit-empty-object",
+          payloads: [
+            msgStart,
+            {
+              type: "content_block_start",
+              index: 0,
+              content_block: { type: "tool_use", id: "call_1", name: "fixture_echo", input: {} },
+            },
+            {
+              type: "content_block_delta",
+              index: 0,
+              delta: { type: "input_json_delta", partial_json: "{}" },
+            },
+            { type: "content_block_stop", index: 0 },
+            { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: {} },
+            { type: "message_stop" },
+          ],
+        },
+      ];
+
+      let idx = 0;
+      const origin = yield* startHttpStub((_req, res) => {
+        const current = scenarios[idx++];
+        if (current !== undefined) {
+          writeSsePayloads(res, current.payloads);
+          return;
+        }
+        res.writeHead(500).end();
+      });
+
+      for (const scenario of scenarios) {
+        const events = yield* Effect.scoped(
+          callUpstreamMessages(glmRoute.id, FIXTURE_KEY, firstRoundRequest).pipe(
+            Effect.flatMap(Stream.runCollect),
+          ),
+        ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+
+        expect(events.at(-1), scenario.name).toEqual({
+          type: "completed",
+          stopReason: "tool-calls",
+        });
+        expect(
+          events.filter((e) => e.type === "block-end" && e.index === 0),
+          scenario.name,
+        ).toHaveLength(1);
+        expect(
+          events
+            .filter((e) => e.type === "tool-arguments-delta" && e.index === 0)
+            .map((e) => (e.type === "tool-arguments-delta" ? e.partialJson : ""))
+            .join(""),
+          scenario.name,
+        ).toBe("{}");
+      }
+    }),
   );
 
   it.live("rejects sparse or reused block indices and output after message_delta stop_reason", () =>

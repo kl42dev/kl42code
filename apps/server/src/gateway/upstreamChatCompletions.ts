@@ -19,6 +19,7 @@ import {
   isPlainObject,
   jsonValueContainsCredential,
   openUpstreamSseStream,
+  parseToolArgumentsObject,
   type SseEventDecoder,
 } from "./upstreamHttp.ts";
 
@@ -304,15 +305,6 @@ interface OpenChatToolCall {
   argumentsBytes: number;
 }
 
-function parseJsonObjectString(raw: string): Schema.JsonObject | undefined {
-  try {
-    const parsed = decodeJsonValue(raw);
-    return isPlainObject(parsed) ? (parsed as Schema.JsonObject) : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 function createUpstreamChatCompletionsDecoder(
   maxToolArgumentsBytes: number,
   secret: string,
@@ -332,10 +324,15 @@ function createUpstreamChatCompletionsDecoder(
 
   const closeOpenBlocks = (out: GatewayEvent[]): boolean => {
     const toolCalls = [...openToolCalls.values()].sort((a, b) => a.blockIndex - b.blockIndex);
+    const emptyToolIndices = new Set<number>();
     for (const openCall of toolCalls) {
-      const parsedArgs = parseJsonObjectString(openCall.argumentsChunks.join(""));
+      const rawJson = openCall.argumentsChunks.join("");
+      const parsedArgs = parseToolArgumentsObject(rawJson);
       if (parsedArgs === undefined || jsonValueContainsCredential(parsedArgs, secret)) {
         return false;
+      }
+      if (rawJson.length === 0) {
+        emptyToolIndices.add(openCall.blockIndex);
       }
     }
     const indicesToClose: number[] = [];
@@ -350,6 +347,9 @@ function createUpstreamChatCompletionsDecoder(
     openToolCalls.clear();
     indicesToClose.sort((a, b) => a - b);
     for (const index of indicesToClose) {
+      if (emptyToolIndices.has(index)) {
+        out.push({ type: "tool-arguments-delta", index, partialJson: "{}" });
+      }
       out.push({ type: "block-end", index });
     }
     return true;

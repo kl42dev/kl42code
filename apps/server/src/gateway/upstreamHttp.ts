@@ -64,6 +64,16 @@ export function isPlainObject(value: unknown): value is Readonly<Record<string, 
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+export function parseToolArgumentsObject(raw: string): Schema.JsonObject | undefined {
+  if (raw.length === 0) return {};
+  try {
+    const parsed = decodeJsonValue(raw);
+    return isPlainObject(parsed) ? (parsed as Schema.JsonObject) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 0;
 }

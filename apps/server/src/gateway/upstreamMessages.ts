@@ -19,6 +19,7 @@ import {
   isPlainObject,
   jsonValueContainsCredential,
   openUpstreamSseStream,
+  parseToolArgumentsObject,
   type SseEventDecoder,
 } from "./upstreamHttp.ts";
 
@@ -299,7 +300,6 @@ type OpenBlock =
   | { readonly kind: "text" }
   | {
       readonly kind: "tool_use";
-      hasJsonDelta: boolean;
       readonly argumentsChunks: string[];
       argumentsBytes: number;
       readonly initialInput: Schema.JsonObject;
@@ -308,15 +308,6 @@ type OpenBlock =
 type StopOutcome =
   | { readonly stopReason: "end-turn" | "tool-calls" | "max-output-tokens" }
   | { readonly stopReason: "stop-sequence"; readonly stopSequence: string };
-
-function parseJsonObjectString(raw: string): Schema.JsonObject | undefined {
-  try {
-    const parsed = decodeJsonValue(raw);
-    return isPlainObject(parsed) ? (parsed as Schema.JsonObject) : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 function createUpstreamMessagesDecoder(
   maxToolArgumentsBytes: number,
@@ -416,7 +407,6 @@ function createUpstreamMessagesDecoder(
             nextBlockIndex += 1;
             openBlocks.set(index, {
               kind: "tool_use",
-              hasJsonDelta: false,
               argumentsChunks: [],
               argumentsBytes: 0,
               initialInput: block.input as Schema.JsonObject,
@@ -450,7 +440,6 @@ function createUpstreamMessagesDecoder(
             if (open.kind !== "tool_use" || typeof delta.partial_json !== "string") {
               return fail({ code: "invalid-upstream-response" });
             }
-            open.hasJsonDelta = true;
             open.argumentsBytes += Buffer.byteLength(delta.partial_json, "utf8");
             if (open.argumentsBytes > maxToolArgumentsBytes) {
               return fail({ code: "invalid-upstream-response" });
@@ -475,26 +464,18 @@ function createUpstreamMessagesDecoder(
           openBlocks.delete(index);
           const events: GatewayEvent[] = [];
           if (open.kind === "tool_use") {
-            if (open.hasJsonDelta) {
-              const rawJson = open.argumentsChunks.join("");
-              if (rawJson.length === 0) {
-                events.push({
-                  type: "tool-arguments-delta",
-                  index,
-                  partialJson: JSON.stringify(open.initialInput),
-                });
-              } else {
-                const parsedArgs = parseJsonObjectString(rawJson);
-                if (parsedArgs === undefined || jsonValueContainsCredential(parsedArgs, secret)) {
-                  return fail({ code: "invalid-upstream-response" });
-                }
-              }
-            } else {
+            const rawJson = open.argumentsChunks.join("");
+            if (rawJson.length === 0) {
               events.push({
                 type: "tool-arguments-delta",
                 index,
                 partialJson: JSON.stringify(open.initialInput),
               });
+            } else {
+              const parsedArgs = parseToolArgumentsObject(rawJson);
+              if (parsedArgs === undefined || jsonValueContainsCredential(parsedArgs, secret)) {
+                return fail({ code: "invalid-upstream-response" });
+              }
             }
             completedToolCalls += 1;
           }

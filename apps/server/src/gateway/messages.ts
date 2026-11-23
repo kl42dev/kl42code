@@ -18,11 +18,11 @@ import type {
 } from "./exchange.ts";
 import {
   DEFAULT_GATEWAY_UPSTREAM_LIMITS,
-  decodeJsonValue,
   encodeJsonValue,
   isNonNegativeInteger,
   isPlainObject,
   jsonValueContainsCredential,
+  parseToolArgumentsObject,
 } from "./upstreamHttp.ts";
 
 interface ParsedMessagesRequest {
@@ -1044,21 +1044,15 @@ export const encodeMessagesResponse = Effect.fn("GatewayMessages.encodeResponse"
         if (block.kind === "text") {
           finishedBlocks.set(event.index, { type: "text", text: block.text });
         } else {
-          const parsedInput =
-            block.json.trim().length > 0
-              ? yield* Effect.try({
-                  try: () => decodeJsonValue(block.json),
-                  catch: (): GatewayFailure => ({ code: "invalid-upstream-response" }),
-                })
-              : {};
-          if (!isPlainObject(parsedInput)) {
+          const parsedInput = parseToolArgumentsObject(block.json);
+          if (parsedInput === undefined) {
             return yield* Effect.fail<GatewayFailure>({ code: "invalid-upstream-response" });
           }
           finishedBlocks.set(event.index, {
             type: "tool_use",
             id: block.id,
             name: block.name,
-            input: parsedInput as Schema.JsonObject,
+            input: parsedInput,
           });
         }
         break;
