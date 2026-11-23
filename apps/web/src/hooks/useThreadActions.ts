@@ -30,7 +30,7 @@ import {
   pinOrderKeyBetween,
   shouldNavigateAfterThreadPark,
 } from "../components/Sidebar.logic";
-import { useComposerDraftStore } from "../composerDraftStore";
+import { type DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { environmentSession, readEnvironmentScope } from "../state/session";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentServerConfigsAtom } from "../state/server";
@@ -46,6 +46,7 @@ import {
 import { getSidebarMode, readWebChatThreadContext } from "./useChatMode";
 import { useStartThread } from "./useHandleNewThread";
 import { refreshArchivedThreadsForEnvironment } from "../lib/archivedThreadsState";
+import { discardComposerDraft } from "../lib/discardComposerDraft";
 import { releaseComposerDraftUploads } from "../lib/composerDraftUploads";
 import { announce } from "../lib/announce";
 import { m } from "../i18n/messages";
@@ -65,7 +66,11 @@ import { usePreviewMiniPlayerStore } from "../previewMiniPlayerStore";
 import { clearThreadPreviewState } from "../previewStateStore";
 import { useRightPanelStore } from "../rightPanelStore";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
-import { buildThreadRouteParams, resolveThreadRouteRef } from "../threadRoutes";
+import {
+  buildThreadRouteParams,
+  resolveActiveThreadRouteRef,
+  resolveThreadRouteTarget,
+} from "../threadRoutes";
 import { formatWorktreePathForDisplay, getOrphanedWorktreePathForThread } from "../worktreeCleanup";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { useClientSettings } from "./useSettings";
@@ -391,30 +396,38 @@ export function useThreadActions() {
       threadRef: target,
     };
   };
+  const getCurrentRouteTarget = () =>
+    resolveThreadRouteTarget(router.state.matches.at(-1)?.params ?? {});
   const getCurrentRouteThreadRef = () => {
-    const currentRouteParams = router.state.matches[router.state.matches.length - 1]?.params ?? {};
-    return resolveThreadRouteRef(currentRouteParams);
+    const target = getCurrentRouteTarget();
+    if (target?.kind !== "draft") return target?.threadRef ?? null;
+    const drafts = useComposerDraftStore.getState();
+    return resolveActiveThreadRouteRef(
+      target,
+      drafts.getDraftSession(target.draftId),
+      drafts.getPromotedDraftRedirect(target.draftId),
+    );
   };
 
-  const planChatDeparture = (target: ScopedThreadRef, excludedKeys?: ReadonlySet<string>) => {
-    const current = getCurrentRouteThreadRef();
-    const key = scopedThreadKey(target);
-    if (current === null || scopedThreadKey(current) !== key || getSidebarMode() !== "chat") {
-      return null;
-    }
+  const planChatDeparture = (
+    target: ScopedThreadRef | DraftId,
+    excludedKeys?: ReadonlySet<string>,
+  ) => {
+    const key = typeof target === "string" ? `draft:${target}` : scopedThreadKey(target);
+    const currentRoute = getCurrentRouteTarget();
+    const currentThread = getCurrentRouteThreadRef();
+    const currentKey = currentThread
+      ? scopedThreadKey(currentThread)
+      : currentRoute?.kind === "draft"
+        ? `draft:${currentRoute.draftId}`
+        : null;
+    if (currentKey !== key || getSidebarMode() !== "chat") return null;
     const readChats = () => {
       const context = readWebChatThreadContext();
-      const threads = filterChatViewThreads(
-        readThreadShells(),
+      return {
         context,
-        readDelegatedUnderParent(),
-      );
-      const states = buildChatSidebarThreadStates({
-        threads,
-        loadedEnvironmentIds: new Set(context.serverConfigByEnvironmentId.keys()),
-        now: new Date().toISOString(),
-      });
-      return { threads, ...states };
+        threads: filterChatViewThreads(readThreadShells(), context, readDelegatedUnderParent()),
+      };
     };
     const initial = readChats();
     const keys = groupChatThreadsByDate(initial.threads, new Date()).flatMap(({ threads }) =>
@@ -430,11 +443,17 @@ export function useThreadActions() {
           !(replace && router.state.location.pathname === "/"))
       )
         return;
-      const { threads, settledThreadKeys, snoozedThreadKeys } = readChats();
+      const { threads, context } = readChats();
+      const { settledThreadKeys, snoozedThreadKeys } = buildChatSidebarThreadStates({
+        threads,
+        loadedEnvironmentIds: new Set(context.serverConfigByEnvironmentId.keys()),
+        now: new Date().toISOString(),
+      });
       const available = new Map(
-        threads
-          .map((thread) => scopeThreadRef(thread.environmentId, thread.id))
-          .map((ref) => [scopedThreadKey(ref), ref] as const),
+        threads.map((thread) => {
+          const ref = scopeThreadRef(thread.environmentId, thread.id);
+          return [scopedThreadKey(ref), ref] as const;
+        }),
       );
       const nextKey = following.find(
         (candidate) =>
@@ -472,6 +491,16 @@ export function useThreadActions() {
     )
       return;
     return settlePromise(() => depart());
+  };
+
+  const discardDraft = async (draftId: DraftId) => {
+    // The menu can outlive draft promotion.
+    const draft = useComposerDraftStore.getState().getDraftSession(draftId);
+    if (!draft || draft.promotedTo) return;
+    const departChat = planChatDeparture(draftId);
+    if (discardComposerDraft(draftId) && departChat !== null) {
+      await settlePromise(() => departChat(true));
+    }
   };
 
   const unarchiveThread = async (target: ScopedThreadRef, opts: { navigate?: boolean } = {}) => {
@@ -1167,6 +1196,7 @@ export function useThreadActions() {
 
   return {
     archiveThread,
+    discardDraft,
     unarchiveThread,
     deleteThread,
     confirmAndDeleteThread,

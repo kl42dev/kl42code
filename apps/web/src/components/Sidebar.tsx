@@ -13,7 +13,6 @@ import {
   endThreadContextDrag,
   moveThreadContextDrag as moveThreadContextDragGhost,
 } from "./chat/threadContextDrag";
-import { discardComposerDraft } from "../lib/discardComposerDraft";
 import { contextMenuSourceOf } from "../contextMenuSource";
 import { requestCustomSnooze } from "./CustomSnoozeDialog";
 import {
@@ -1250,6 +1249,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     reorderActiveThread,
     markThreadUnread,
     archiveThread,
+    discardDraft,
     deleteThread,
   } = useThreadActions();
   const updateThreadMetadata = useOrchestrationCommand(threadEnvironment.updateMetadata, {
@@ -3150,12 +3150,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           case "copy-branch":
             if (session.branch) copyBranchToClipboard(session.branch, { branch: session.branch });
             return;
-          case "discard": {
-            // The menu may outlive draft promotion; discarding then would strand the send.
-            const current = useComposerDraftStore.getState().getDraftSession(draftId);
-            if (current && !current.promotedTo) discardComposerDraft(draftId);
+          case "discard":
+            await discardDraft(draftId);
             return;
-          }
         }
       })();
     },

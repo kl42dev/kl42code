@@ -16,9 +16,12 @@ import * as DateTime from "effect/DateTime";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 
+import * as localApi from "../localApi";
+import { DraftId, useComposerDraftStore } from "../composerDraftStore";
 import { render } from "../../test/render";
 import { makeThreadFixture } from "../test-fixtures";
-import { __resetWindowSidebarModeForTests } from "../hooks/useChatMode";
+import * as chatMode from "../hooks/useChatMode";
+import * as entities from "../state/entities";
 import { useHandleNewThread } from "../hooks/useHandleNewThread";
 import { useNowMinute } from "../hooks/useNowMinute";
 import { createScratchProjectActions } from "../hooks/useScratchProject";
@@ -46,8 +49,10 @@ import { SidebarProvider } from "./ui/sidebar";
 
 vi.mock("../state/entities", { spy: true });
 vi.mock("../state/queries", { spy: true });
+vi.mock("../localApi", { spy: true });
 vi.mock("../state/environments", { spy: true });
 vi.mock("../hooks/useHandleNewThread", { spy: true });
+vi.mock("../hooks/useChatMode", { spy: true });
 vi.mock("../hooks/useNowMinute", { spy: true });
 vi.mock("../hooks/useThreadRouteTarget", { spy: true });
 vi.mock("../hooks/useScratchProject", { spy: true });
@@ -128,10 +133,10 @@ function localIso(localDateTime: string): string {
 function seedChatView(cleanup: DisposableStack) {
   const previousSettings = getClientSettings();
   cleanup.defer(() => {
-    __resetWindowSidebarModeForTests();
+    chatMode.__resetWindowSidebarModeForTests();
     __setClientSettingsForTests(previousSettings);
   });
-  __resetWindowSidebarModeForTests();
+  chatMode.__resetWindowSidebarModeForTests();
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     sidebarMode: "chat",
@@ -168,10 +173,10 @@ describe("Sidebar Code / Chat mode", () => {
     using stack = new DisposableStack();
     const previousSettings = getClientSettings();
     stack.defer(() => {
-      __resetWindowSidebarModeForTests();
+      chatMode.__resetWindowSidebarModeForTests();
       __setClientSettingsForTests(previousSettings);
     });
-    __resetWindowSidebarModeForTests();
+    chatMode.__resetWindowSidebarModeForTests();
     __setClientSettingsForTests({
       ...DEFAULT_CLIENT_SETTINGS,
       sidebarMode: "code",
@@ -378,11 +383,11 @@ describe("Sidebar Code / Chat mode", () => {
     const previousSettings = getClientSettings();
     const previousScope = useUiStateStore.getState().sidebarProjectScopeKeys;
     cleanup.defer(() => {
-      __resetWindowSidebarModeForTests();
+      chatMode.__resetWindowSidebarModeForTests();
       __setClientSettingsForTests(previousSettings);
       useUiStateStore.getState().setSidebarProjectScopeKeys(previousScope);
     });
-    __resetWindowSidebarModeForTests();
+    chatMode.__resetWindowSidebarModeForTests();
     __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, sidebarMode: "code" });
     const repository = makeProject(ENV_A, "repo-a", "/a/repo");
     const scratch = makeProject(ENV_A, "scratch-a", "/a/scratch", true);
@@ -530,4 +535,50 @@ describe("Sidebar Code / Chat mode", () => {
         .not.toBeInTheDocument();
     },
   );
+
+  it("advances within Chat when discarding the open draft", async () => {
+    using cleanup = new DisposableStack();
+    seedChatView(cleanup);
+    const draftId = DraftId.make("open-chat-draft");
+    const scratch = makeProject(ENV_A, "scratch-a", "/a/scratch", true);
+    const conversation = makeThreadFixture({
+      id: ThreadId.make("other-chat"),
+      environmentId: ENV_A,
+      projectId: scratch.id,
+    });
+    vi.mocked(useProjects).mockReturnValue([scratch]);
+    vi.mocked(useQuietThreadShells).mockReturnValue([conversation]);
+    using _shells = vi.spyOn(entities, "readThreadShells").mockReturnValue([conversation]);
+    using _classification = vi.spyOn(chatMode, "readWebChatThreadContext").mockReturnValue({
+      projectByKey: new Map([[`${ENV_A}:${scratch.id}`, scratch]]),
+      serverConfigByEnvironmentId: new Map([[ENV_A, makeConfig(true, "/a/scratch")]]),
+      connectedEnvironmentIds: new Set([ENV_A]),
+    });
+    vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "draft", draftId });
+    const store = useComposerDraftStore.getState();
+    store.setProjectDraftThreadId({ environmentId: ENV_A, projectId: scratch.id }, draftId);
+    store.setPrompt(draftId, "Discard this draft");
+    cleanup.defer(() => useComposerDraftStore.getState().clearDraftThread(draftId));
+
+    await using screen = await render(
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>,
+    );
+    Object.assign(screen.router!.state.matches.at(-1)!.params, { draftId });
+    using navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue(undefined);
+    const api = localApi.readLocalApi()!;
+    using _api = vi.spyOn(localApi, "readLocalApi").mockReturnValue({
+      ...api,
+      contextMenu: { ...api.contextMenu, show: vi.fn().mockResolvedValue("discard") },
+    });
+    await userEvent.click(screen.getByTestId("sidebar-draft-row"), { button: "right" });
+
+    await expect.element(screen.getByTestId("sidebar-draft-row")).not.toBeInTheDocument();
+    expect(navigate).toHaveBeenCalledExactlyOnceWith({
+      to: "/$environmentId/$threadId",
+      params: { environmentId: ENV_A, threadId: conversation.id },
+      replace: true,
+    });
+  });
 });
