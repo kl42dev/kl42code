@@ -132,9 +132,12 @@ preserves its Library. Restoring the team brings back its enrollment records. Gi
 grant before they can connect to a restored host. The teams and account API paths and schemas are
 in [the WS Connect contract](../../packages/contracts/src/wsConnectAuth.ts).
 
-Web, desktop and mobile clients use this relay when `T3CODE_WS_CONNECT_URL` points to its
-HTTPS origin in their build configuration. Each account gets a private Library. Members of
-the active first team can share its Library through the original Team Library route.
+Enter the relay's HTTPS origin under **Settings → Connections → WS Connect** in the web, desktop,
+or mobile client. Operators can also supply a default using `T3CODE_WS_CONNECT_URL`.
+[Configure WS Connect clients](../../docs/operations/connect-setup.md#self-hosted-ws-connect-clients)
+
+Each account gets a private Library. Members of the active first team can share its Library
+through the original Team Library route.
 
 For direct team server access, set `WS_CONNECT_TEAM_HOST_ISSUER` to the relay's canonical
 HTTPS origin and `WS_CONNECT_TEAM_HOST_SIGNING_KEY_FILE` to the absolute path of an

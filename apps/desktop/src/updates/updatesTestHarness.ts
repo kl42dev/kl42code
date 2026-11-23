@@ -6,6 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as PlatformError from "effect/PlatformError";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 
 import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
@@ -236,6 +237,8 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
                 ),
           setAppIcon: () => Effect.die("unexpected app icon change"),
           setWslBackendEnabled: () => Effect.die("unexpected WSL backend toggle"),
+          setWsConnectUrl: () => Effect.die("unexpected WS Connect address change"),
+          wsConnectUrlChanges: Stream.empty,
           setWslDistro: () => Effect.die("unexpected WSL distro change"),
           setLocalEnvironmentEnabled: () => Effect.die("unexpected local environment toggle"),
           setWslOnly: () => Effect.die("unexpected WSL-only toggle"),

@@ -27,8 +27,14 @@ import type { EnvironmentRegistry } from "../connection/registry.ts";
 import * as ManagedRelay from "../relay/managedRelay.ts";
 import { createManagedRelaySession, managedRelaySessionAtom } from "../relay/managedRelayState.ts";
 import {
+  createWsConnectSessionController,
+  wsConnectOriginAtom,
+} from "../relay/wsConnectSession.ts";
+import {
+  connectRegistryStoreKey,
   createConnectRegistryWorkflow,
   describePlacementObservation,
+  getConnectRegistryStore,
   registryEntryPublication,
   registrySpaceLockedAtom,
   type ConnectRegistrySessionContext,
@@ -112,10 +118,12 @@ function requestBody(request: HttpClientRequest.HttpClientRequest): unknown {
 
 const harness = Effect.fnUntraced(function* (
   routes: Record<string, (body: unknown, url: URL, space: string | undefined) => Reply>,
+  reactive = false,
 ) {
   const registry = AtomRegistry.make();
   const requests: Array<{
     route: string;
+    origin: string;
     body: unknown;
     authorization: string | undefined;
     space: string | undefined;
@@ -128,6 +136,7 @@ const harness = Effect.fnUntraced(function* (
     const space = request.headers[CONNECT_REGISTRY_SPACE_HEADER];
     requests.push({
       route,
+      origin: url.origin,
       body,
       authorization: request.headers.authorization,
       space,
@@ -146,12 +155,16 @@ const harness = Effect.fnUntraced(function* (
   const api = yield* HttpApiClient.make(RelayApi, { baseUrl: "https://relay.test" }).pipe(
     Effect.provideService(HttpClient.HttpClient, http),
   );
-  const relay = {
-    registry: api.registry,
-    relayUrl: "https://relay.test",
-  } as ManagedRelay.ManagedRelayClient["Service"];
+  const relayLayer = reactive
+    ? ManagedRelay.layerRegistryOnly(() => registry.get(wsConnectOriginAtom)).pipe(
+        Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
+      )
+    : Layer.succeed(ManagedRelay.ManagedRelayClient, {
+        registry: api.registry,
+        relayUrl: "https://relay.test",
+      } as ManagedRelay.ManagedRelayClient["Service"]);
   const runPromise = yield* FiberSet.makeRuntimePromise<ManagedRelay.ManagedRelayClient>().pipe(
-    Effect.provideService(ManagedRelay.ManagedRelayClient, relay),
+    Effect.provideContext(yield* Layer.build(relayLayer)),
   );
   const commands = createLibraryCommands(
     Atom.runtime(Layer.empty as Layer.Layer<EnvironmentRegistry>),
@@ -161,22 +174,28 @@ const harness = Effect.fnUntraced(function* (
     preview: inspection([manifest]),
     portable: new Set([source, destination]),
     duringImport: () => {},
+    beforeExport: Effect.void,
     readToken: (accountId: string) => Promise.resolve(`token-${accountId}`),
   };
   function fake<W extends { environmentId: EnvironmentId; input: unknown }, A, E, Extra>(
     command: AtomCommand<W, A, E> & Extra,
     result: () => AtomCommandResult<A, E>,
+    before = () => Effect.void,
   ): AtomCommand<W, A, E> & Extra {
     return {
       ...command,
       run: (_, input) =>
-        Effect.suspend(() => {
-          commandCalls.push({ method: command.label, ...input });
-          const outcome = result();
-          return outcome._tag === "Success"
-            ? Effect.succeed(outcome.value)
-            : Effect.failCause(outcome.cause);
-        }),
+        Effect.suspend(before).pipe(
+          Effect.andThen(
+            Effect.suspend(() => {
+              commandCalls.push({ method: command.label, ...input });
+              const outcome = result();
+              return outcome._tag === "Success"
+                ? Effect.succeed(outcome.value)
+                : Effect.failCause(outcome.cause);
+            }),
+          ),
+        ),
     };
   }
   let ids = 0;
@@ -188,7 +207,11 @@ const harness = Effect.fnUntraced(function* (
       newProjectId: () => `00000000-0000-4000-8000-00000000000${(ids += 1)}`,
       commands: {
         previewExport: fake(commands.previewExport, () => AsyncResult.success(behavior.preview)),
-        exportRevision: fake(commands.exportRevision, () => AsyncResult.success(behavior.exported)),
+        exportRevision: fake(
+          commands.exportRevision,
+          () => AsyncResult.success(behavior.exported),
+          () => behavior.beforeExport,
+        ),
         importRevision: fake(commands.importRevision, () => {
           behavior.duringImport();
           return AsyncResult.success({ ...inspection([manifest]), repairedFileCount: 0 });
@@ -206,9 +229,18 @@ const harness = Effect.fnUntraced(function* (
     };
     registry.set(managedRelaySessionAtom, session);
   };
-  // Keeps the session subscription attached, as a mounted component would.
-  workflow.subscribe(() => {});
-  return { workflow, makeWorkflow, registry, requests, commandCalls, behavior, signIn };
+  const unsubscribe = workflow.subscribe(() => {});
+  yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
+  return {
+    workflow,
+    makeWorkflow,
+    registry,
+    requests,
+    commandCalls,
+    behavior,
+    signIn,
+    unsubscribe,
+  };
 });
 
 const readyRoutes = {
@@ -222,6 +254,80 @@ const teamRoutes = {
 };
 
 describe("createConnectRegistryWorkflow", () => {
+  it.effect("retargets a mounted registry and discards lists from the previous relay", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const first = "https://relay.test";
+        const next = "https://next.test";
+        const refreshStarted = Promise.withResolvers<void>();
+        const previousReply = Promise.withResolvers<Response>();
+        let reads = 0;
+        const { workflow, registry, requests } = yield* harness(
+          {
+            ...readyRoutes,
+            "GET /v1/registry/projects": (_, url) => {
+              if (url.origin === next)
+                return json(200, { projects: [project(2)], nextCursor: null });
+              if (++reads === 1) return json(200, { projects: [project(1)], nextCursor: null });
+              refreshStarted.resolve();
+              return previousReply.promise;
+            },
+          },
+          true,
+        );
+        const controller = createWsConnectSessionController({
+          registry,
+          origin: first,
+          fetch: async (input) => {
+            const url = new URL(String(input));
+            if (url.pathname.endsWith("/logout")) return new Response(null, { status: 204 });
+            return Response.json({
+              account: {
+                userId: "de77443d-b1c9-49a7-80cd-60a18e01c351",
+                username: "admin",
+                role: "admin",
+              },
+              accessToken: (url.origin === first ? "a" : "b").repeat(43),
+              expiresAt: "2099-01-01T00:00:00.000Z",
+            });
+          },
+        });
+        yield* Effect.addFinalizer(() => Effect.promise(controller.signOut));
+        const login = { username: "admin", password: "fixture-password" };
+        yield* Effect.promise(() => controller.signIn(login));
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+        expect(workflow.getSnapshot().projects?.items).toEqual([project(1)]);
+        const staleScope = workflow.getSnapshot().scopeVersion;
+        const oldRefresh = workflow.refresh(staleScope);
+        yield* Effect.promise(() => refreshStarted.promise);
+
+        yield* Effect.promise(() => controller.setOrigin(next));
+        expect(workflow.getSnapshot()).toMatchObject({
+          projects: null,
+          space: "private",
+          availability: { status: "signed-out" },
+        });
+        yield* Effect.promise(() => controller.signIn(login));
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+        previousReply.resolve(json(200, { projects: [project(3)], nextCursor: null }));
+        yield* Effect.promise(() => oldRefresh);
+        yield* Effect.promise(() => workflow.refresh(staleScope));
+
+        expect(workflow.getSnapshot().projects?.items).toEqual([project(2)]);
+        const projectRequests = requests.filter(
+          ({ route }) => route === "GET /v1/registry/projects",
+        );
+        expect(projectRequests.map(({ origin }) => origin)).toEqual([first, first, next]);
+        expect(
+          projectRequests.every(
+            ({ origin, authorization }) =>
+              authorization === `Bearer ${(origin === first ? "a" : "b").repeat(43)}`,
+          ),
+        ).toBe(true);
+      }),
+    ),
+  );
+
   it.effect.each<readonly [string, () => Reply]>([
     ["ready", () => json(200, capabilities)],
     ["unsupported", () => new Response(null, { status: 404 })],
@@ -339,6 +445,118 @@ describe("createConnectRegistryWorkflow", () => {
       ),
   );
 
+  it.effect.each([
+    {
+      list: "packages",
+      loadMore: "loadMorePackages",
+      route: "GET /v1/registry/packages",
+      firstItem: { packageId, revisionCount: 1, latestPublishedAt: summary.publishedAt },
+      nextItem: {
+        packageId: "acme.other",
+        revisionCount: 1,
+        latestPublishedAt: summary.publishedAt,
+      },
+    },
+    {
+      list: "projects",
+      loadMore: "loadMoreProjects",
+      route: "GET /v1/registry/projects",
+      firstItem: project(1),
+      nextItem: project(1, { projectId: "p2" as ConnectRegistryProjectId }),
+    },
+    {
+      list: "revisions",
+      loadMore: "loadMoreRevisions",
+      route: `GET ${publishRoute}`,
+      firstItem: summary,
+      nextItem: { ...summary, revisionId: `sha256:${"c".repeat(64)}` },
+    },
+  ] as const)(
+    "loads a $list cursor only once across panels",
+    ({ list, loadMore, route, firstItem, nextItem }) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const pageStarted = Promise.withResolvers<void>();
+          const pageReply = Promise.withResolvers<Response>();
+          const cursor = "next-page";
+          const { workflow, makeWorkflow, signIn, requests } = yield* harness({
+            ...readyRoutes,
+            [route]: (_, url) => {
+              if (url.searchParams.has("cursor")) {
+                pageStarted.resolve();
+                return pageReply.promise;
+              }
+              return json(200, { [list]: [firstItem], nextCursor: cursor });
+            },
+          });
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          if (list === "revisions") {
+            yield* Effect.promise(() =>
+              workflow.openPackage(workflow.getSnapshot().scopeVersion, packageId),
+            );
+          }
+          const other = makeWorkflow();
+
+          const first = workflow[loadMore](workflow.getSnapshot().scopeVersion);
+          yield* Effect.promise(() => pageStarted.promise);
+          const second = other[loadMore](other.getSnapshot().scopeVersion);
+          pageReply.resolve(json(200, { [list]: [nextItem], nextCursor: null }));
+          yield* Effect.promise(() => Promise.all([first, second]));
+
+          expect(requests.filter((request) => request.cursor === cursor)).toHaveLength(1);
+          expect(workflow.getSnapshot()[list]).toMatchObject({
+            items: [firstItem, nextItem],
+            nextCursor: null,
+          });
+        }),
+      ),
+  );
+
+  it.effect("loads the refreshed page's cursor while the previous request is still pending", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const pageStarted = Promise.withResolvers<void>();
+        const pageReply = Promise.withResolvers<Response>();
+        const cursor = "next-page";
+        const newProject = project(2, { projectId: "p3" as ConnectRegistryProjectId });
+        let revision = 1;
+        const { workflow, makeWorkflow, signIn } = yield* harness({
+          ...readyRoutes,
+          "GET /v1/registry/projects": (_, url) => {
+            if (url.searchParams.has("cursor")) {
+              if (revision === 2) return json(200, { projects: [newProject], nextCursor: null });
+              pageStarted.resolve();
+              return pageReply.promise;
+            }
+            return json(200, { projects: [project(revision)], nextCursor: cursor });
+          },
+        });
+        signIn("account-1");
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+        const more = workflow.loadMoreProjects(workflow.getSnapshot().scopeVersion);
+        yield* Effect.promise(() => pageStarted.promise);
+
+        revision += 1;
+        const other = makeWorkflow();
+        yield* Effect.promise(() => other.refresh(other.getSnapshot().scopeVersion));
+        yield* Effect.promise(() => other.loadMoreProjects(other.getSnapshot().scopeVersion));
+        pageReply.resolve(
+          json(200, {
+            projects: [project(1, { projectId: "p2" as ConnectRegistryProjectId })],
+            nextCursor: null,
+          }),
+        );
+        yield* Effect.promise(() => more);
+
+        expect(workflow.getSnapshot().projects).toMatchObject({
+          items: [project(2), newProject],
+          nextCursor: null,
+        });
+      }),
+    ),
+  );
+
   it.effect("keeps a denied removal in Team when the typed HTTP client returns 403", () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -414,7 +632,7 @@ describe("createConnectRegistryWorkflow", () => {
         expect(workflow.getSnapshot()).toMatchObject({
           busy: false,
           space: "private",
-          projects: null,
+          projects: { items: [{ name: "private" }], nextCursor: null },
           publish: null,
           pull: null,
           removal: null,
@@ -502,7 +720,51 @@ describe("createConnectRegistryWorkflow", () => {
       ),
   );
 
-  it.effect("returns to Private if a new capability probe loses Team Library", () =>
+  it.effect("completes the first Team load even when the user switches to Private", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const probeStarted = Promise.withResolvers<void>();
+        const probeReply = Promise.withResolvers<Response>();
+        let probes = 0;
+        const { workflow, signIn, requests } = yield* harness({
+          ...teamRoutes,
+          "GET /v1/registry": () => {
+            probes += 1;
+            if (probes === 2) {
+              probeStarted.resolve();
+              return probeReply.promise;
+            }
+            return json(200, { ...capabilities, teamLibrary: true });
+          },
+        });
+        signIn("account-1");
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+
+        const team = workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team");
+        yield* Effect.promise(() => probeStarted.promise);
+        yield* Effect.promise(() =>
+          workflow.selectSpace(workflow.getSnapshot().scopeVersion, "private"),
+        );
+        probeReply.resolve(json(200, { ...capabilities, teamLibrary: true }));
+        yield* Effect.promise(() => team);
+        yield* Effect.promise(() =>
+          workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
+        );
+
+        expect(workflow.getSnapshot()).toMatchObject({
+          space: "team",
+          availability: { status: "ready" },
+          refreshing: false,
+          packages: { items: [] },
+          projects: { items: [] },
+        });
+        expect(probes).toBe(2);
+        expect(requests.filter(({ space }) => space === "team")).toHaveLength(2);
+      }),
+    ),
+  );
+
+  it.effect("returns to the cached Private Library when the relay loses Team Library", () =>
     Effect.scoped(
       Effect.gen(function* () {
         let advertisesTeam = true;
@@ -510,6 +772,8 @@ describe("createConnectRegistryWorkflow", () => {
           ...teamRoutes,
           "GET /v1/registry": () =>
             json(200, advertisesTeam ? { ...capabilities, teamLibrary: true } : capabilities),
+          "GET /v1/registry/projects": (_, __, space) =>
+            json(200, { projects: [project(space === "team" ? 2 : 1)], nextCursor: null }),
         });
         signIn("account-1", { registryRole: "admin" });
         yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
@@ -523,16 +787,69 @@ describe("createConnectRegistryWorkflow", () => {
         const before = requests.length;
         yield* Effect.promise(() => workflow.refresh(teamVersion));
         yield* Effect.promise(() => workflow.confirmRemoval(teamVersion, removal));
+        // Auto-load after the space switch must keep the team-unavailable notice until manual retry.
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
         expect(workflow.getSnapshot()).toMatchObject({
           space: "private",
           teamAvailable: false,
-          packages: null,
+          packages: { items: [] },
+          projects: { items: [project(1)] },
           removal: null,
           error: { kind: "team-unavailable" },
         });
         expect(requests.slice(before)).toMatchObject([
           { route: "GET /v1/registry", space: undefined },
         ]);
+      }),
+    ),
+  );
+
+  it.effect("keeps a pending Private load when a newer probe loses Team Library", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const privateProbeStarted = Promise.withResolvers<void>();
+        const privateProbeReply = Promise.withResolvers<Response>();
+        let probes = 0;
+        const { workflow, signIn, registry } = yield* harness({
+          ...teamRoutes,
+          "GET /v1/registry": () => {
+            probes += 1;
+            if (probes === 2) {
+              privateProbeStarted.resolve();
+              return privateProbeReply.promise;
+            }
+            return json(200, probes === 1 ? { ...capabilities, teamLibrary: true } : capabilities);
+          },
+          "GET /v1/registry/projects": () =>
+            json(200, { projects: [project(probes === 1 ? 1 : 2)], nextCursor: null }),
+        });
+        signIn("account-1");
+        yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+        const refreshingPrivate = workflow.refresh(workflow.getSnapshot().scopeVersion);
+        yield* Effect.promise(() => privateProbeStarted.promise);
+        yield* Effect.promise(() =>
+          workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
+        );
+
+        expect(workflow.getSnapshot()).toMatchObject({
+          space: "private",
+          teamAvailable: false,
+          refreshing: true,
+          projects: { items: [project(1)] },
+          refreshError: { kind: "team-unavailable" },
+        });
+
+        privateProbeReply.resolve(json(200, { ...capabilities, teamLibrary: true }));
+        yield* Effect.promise(() => refreshingPrivate);
+        expect(workflow.getSnapshot()).toMatchObject({
+          space: "private",
+          teamAvailable: false,
+          refreshing: false,
+          projects: { items: [project(2)] },
+          refreshError: { kind: "team-unavailable" },
+        });
+        const team = getConnectRegistryStore(registry).getSpaceSnapshot("team");
+        expect(team).toMatchObject({ availability: { status: "unknown" }, projects: null });
       }),
     ),
   );
@@ -602,6 +919,7 @@ describe("createConnectRegistryWorkflow", () => {
           workflow.confirmPull(stale.scopeVersion, stale.pull!, destination),
         );
         yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
         expect(workflow.getSnapshot().error).toEqual({ kind: "origin-changed" });
         expect(requests).toHaveLength(before);
         expect(commandCalls).toEqual([]);
@@ -707,6 +1025,67 @@ describe("createConnectRegistryWorkflow", () => {
         yield* Effect.promise(() => workflow.confirmPublish(stale.scopeVersion, stale.publish!));
         expect(requests.length).toBe(before);
         expect(commandCalls.map((call) => call.method)).toEqual(["library:previewExport"]);
+      }),
+    ),
+  );
+
+  it.effect("reloads Private when the same account signs back in with every panel closed", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { workflow, makeWorkflow, registry, requests, signIn, unsubscribe } =
+          yield* harness(teamRoutes);
+        signIn("account-1");
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+        yield* Effect.promise(() =>
+          workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
+        );
+        const before = requests.length;
+
+        unsubscribe();
+        registry.set(managedRelaySessionAtom, null);
+        signIn("account-1");
+        const reopened = makeWorkflow();
+        yield* Effect.promise(() => reopened.ensureLoaded(reopened.getSnapshot().scopeVersion));
+
+        expect(reopened.getSnapshot().space).toBe("private");
+        expect(requests.slice(before).map(({ route, space }) => [route, space])).toEqual([
+          ["GET /v1/registry", undefined],
+          ["GET /v1/registry/packages", undefined],
+          ["GET /v1/registry/projects", undefined],
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("drops an undispatched publish after a same-account sign-in while unmounted", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const exportStarted = Promise.withResolvers<void>();
+        const finishExport = Promise.withResolvers<void>();
+        const { workflow, registry, requests, signIn, unsubscribe, behavior } = yield* harness({
+          ...readyRoutes,
+          [`POST ${publishRoute}`]: () => json(200, { revision: summary, created: true }),
+        });
+        signIn("account-1");
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+        const { scopeVersion } = workflow.getSnapshot();
+        yield* Effect.promise(() =>
+          workflow.previewPublish(scopeVersion, { environmentId: source, packageId, revisionId }),
+        );
+        behavior.beforeExport = Effect.promise(() => {
+          exportStarted.resolve();
+          return finishExport.promise;
+        });
+
+        const confirming = workflow.confirmPublish(scopeVersion, workflow.getSnapshot().publish!);
+        yield* Effect.promise(() => exportStarted.promise);
+        unsubscribe();
+        registry.set(managedRelaySessionAtom, null);
+        signIn("account-1");
+        finishExport.resolve();
+        yield* Effect.promise(() => confirming);
+
+        expect(requests.some(({ route }) => route === `POST ${publishRoute}`)).toBe(false);
       }),
     ),
   );
@@ -1204,6 +1583,358 @@ describe("createConnectRegistryWorkflow", () => {
         expect(requests.at(-1)).toMatchObject({ space: "team" });
       }),
     ),
+  );
+
+  it.effect(
+    "loads once across panels when signed in, never when signed out, and deduplicates in-flight loads",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const probeEntered = Promise.withResolvers<void>();
+          const probeReply = Promise.withResolvers<Response>();
+          let probeCalls = 0;
+          const { workflow, makeWorkflow, signIn, requests } = yield* harness({
+            ...teamRoutes,
+            "GET /v1/registry": () => {
+              probeCalls += 1;
+              if (probeCalls === 1) {
+                probeEntered.resolve();
+                return probeReply.promise;
+              }
+              return json(200, { ...capabilities, teamLibrary: true });
+            },
+            "GET /v1/registry/packages": () =>
+              json(200, {
+                packages: [{ packageId, revisionCount: 1, latestPublishedAt: summary.publishedAt }],
+                nextCursor: null,
+              }),
+            "GET /v1/registry/projects": () =>
+              json(200, { projects: [project(1)], nextCursor: null }),
+          });
+
+          // Signed out: ensureLoaded must not contact the relay.
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          expect(workflow.getSnapshot().availability.status).toBe("signed-out");
+          expect(requests).toEqual([]);
+
+          signIn("account-1");
+          const publishPanel = makeWorkflow();
+          const projectPanel = makeWorkflow();
+          publishPanel.subscribe(() => {});
+          projectPanel.subscribe(() => {});
+
+          // Single-flight: publish panel starts probe-only; project panel joins and upgrades it to include lists.
+          const first = publishPanel.ensureLoaded(publishPanel.getSnapshot().scopeVersion, {
+            packages: false,
+            projects: false,
+          });
+          yield* Effect.promise(() => probeEntered.promise);
+          expect(workflow.getSnapshot().availability.status).toBe("checking");
+          expect(projectPanel.getSnapshot().refreshing).toBe(true);
+
+          const second = projectPanel.ensureLoaded(projectPanel.getSnapshot().scopeVersion);
+          const third = workflow.ensureLoaded(workflow.getSnapshot().scopeVersion);
+          probeReply.resolve(json(200, { ...capabilities, teamLibrary: true }));
+          yield* Effect.promise(() => Promise.all([first, second, third]));
+
+          expect(requests.map((entry) => entry.route)).toEqual([
+            "GET /v1/registry",
+            "GET /v1/registry/packages",
+            "GET /v1/registry/projects",
+          ]);
+          expect(workflow.getSnapshot().packages?.items).toHaveLength(1);
+          expect(projectPanel.getSnapshot().projects?.items).toHaveLength(1);
+          expect(publishPanel.getSnapshot().teamAvailable).toBe(true);
+
+          // A later panel mounting reads the already-loaded shared store without another request.
+          const laterPanel = makeWorkflow();
+          laterPanel.subscribe(() => {});
+          expect(laterPanel.getSnapshot().availability.status).toBe("ready");
+          expect(laterPanel.getSnapshot().packages?.items).toHaveLength(1);
+          yield* Effect.promise(() =>
+            laterPanel.ensureLoaded(laterPanel.getSnapshot().scopeVersion),
+          );
+          expect(requests).toHaveLength(3);
+        }),
+      ),
+  );
+
+  it.effect(
+    "reloads when the signed-in account changes and stops auto-retrying after failure",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let offline = true;
+          const { workflow, signIn, requests } = yield* harness({
+            ...readyRoutes,
+            "GET /v1/registry": () => (offline ? "transport" : json(200, capabilities)),
+            "GET /v1/registry/packages": () =>
+              json(200, {
+                packages: [{ packageId, revisionCount: 1, latestPublishedAt: summary.publishedAt }],
+                nextCursor: null,
+              }),
+          });
+
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          expect(workflow.getSnapshot().availability.status).toBe("offline");
+          expect(requests).toHaveLength(1);
+
+          // Subsequent ensureLoaded does not poll or auto-retry a failed state.
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          expect(requests).toHaveLength(1);
+
+          // Account change clears the previous account's state and loads the new account once.
+          offline = false;
+          signIn("account-2");
+          expect(workflow.getSnapshot()).toMatchObject({
+            accountId: "account-2",
+            availability: { status: "unknown" },
+            packages: null,
+          });
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          expect(workflow.getSnapshot().availability.status).toBe("ready");
+          expect(workflow.getSnapshot().packages?.items).toHaveLength(1);
+          expect(requests.slice(1).map((entry) => entry.authorization)).toEqual([
+            "Bearer token-account-2",
+            "Bearer token-account-2",
+            "Bearer token-account-2",
+          ]);
+        }),
+      ),
+  );
+
+  it.effect("restores the visible panels' lists when a publish-only panel retries", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let online = false;
+        const { workflow, makeWorkflow, signIn, requests } = yield* harness({
+          ...readyRoutes,
+          "GET /v1/registry": () => (online ? json(200, capabilities) : "transport"),
+        });
+        const publish = makeWorkflow();
+        const capabilitiesOnly = { packages: false, projects: false };
+        const stop = workflow.observeLists({});
+        yield* Effect.addFinalizer(() => Effect.sync(stop));
+        signIn("account-1");
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+        expect(workflow.getSnapshot().availability.status).toBe("offline");
+
+        online = true;
+        yield* Effect.promise(() =>
+          publish.refresh(publish.getSnapshot().scopeVersion, capabilitiesOnly),
+        );
+
+        expect(requests.map(({ route }) => route)).toEqual([
+          "GET /v1/registry",
+          "GET /v1/registry",
+          "GET /v1/registry/packages",
+          "GET /v1/registry/projects",
+        ]);
+        expect(workflow.getSnapshot()).toMatchObject({
+          availability: { status: "ready" },
+          refreshError: null,
+          packages: { items: [] },
+          projects: { items: [] },
+        });
+        stop();
+        const before = requests.length;
+        yield* Effect.promise(() =>
+          publish.refresh(publish.getSnapshot().scopeVersion, capabilitiesOnly),
+        );
+        expect(requests.slice(before).map(({ route }) => route)).toEqual(["GET /v1/registry"]);
+      }),
+    ),
+  );
+
+  it.effect("keeps earlier lists and reports failure when a refresh fails after a prior load", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let failProbe = false;
+        let failPackages = false;
+        const { workflow, makeWorkflow, signIn } = yield* harness({
+          ...readyRoutes,
+          "GET /v1/registry": () => (failProbe ? "transport" : json(200, capabilities)),
+          "GET /v1/registry/packages": () =>
+            failPackages
+              ? json(503, {})
+              : json(200, {
+                  packages: [
+                    { packageId, revisionCount: 1, latestPublishedAt: summary.publishedAt },
+                  ],
+                  nextCursor: null,
+                }),
+          "GET /v1/registry/projects": () =>
+            json(200, { projects: [project(1)], nextCursor: null }),
+        });
+
+        signIn("account-1");
+        const otherPanel = makeWorkflow();
+        otherPanel.subscribe(() => {});
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+        expect(workflow.getSnapshot().availability.status).toBe("ready");
+        expect(workflow.getSnapshot().packages?.items).toHaveLength(1);
+        expect(workflow.getSnapshot().projects?.items).toHaveLength(1);
+
+        // Failed probe during manual refresh keeps earlier lists and marks refreshError.
+        failProbe = true;
+        yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+        expect(workflow.getSnapshot()).toMatchObject({
+          availability: { status: "ready" },
+          refreshing: false,
+          refreshError: { kind: "offline" },
+          error: { kind: "offline" },
+          packages: { items: [{ packageId }] },
+          projects: { items: [{ projectId: "p1" }] },
+        });
+        expect(otherPanel.getSnapshot().refreshError).toEqual({ kind: "offline" });
+        expect(otherPanel.getSnapshot().projects?.items).toHaveLength(1);
+
+        // Failed list fetch during manual refresh also preserves earlier lists.
+        failProbe = false;
+        failPackages = true;
+        yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+        expect(workflow.getSnapshot()).toMatchObject({
+          availability: { status: "ready" },
+          refreshError: { kind: "offline" },
+          packages: { items: [{ packageId }] },
+          projects: { items: [{ projectId: "p1" }] },
+        });
+
+        // A subsequent successful refresh clears refreshError.
+        failPackages = false;
+        yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+        expect(workflow.getSnapshot()).toMatchObject({
+          availability: { status: "ready" },
+          refreshError: null,
+          error: null,
+          packages: { items: [{ packageId }] },
+          projects: { items: [{ projectId: "p1" }] },
+        });
+      }),
+    ),
+  );
+
+  it.effect.each([
+    { failure: "incompatible", reply: () => json(200, { projects: {}, nextCursor: null }) },
+    { failure: "unsupported", reply: () => new Response(null, { status: 404 }) },
+  ] as const)(
+    "keeps the last good lists after an $failure projects response",
+    ({ failure, reply }) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let failing = false;
+          const { workflow, signIn } = yield* harness({
+            ...readyRoutes,
+            "GET /v1/registry/packages": () =>
+              json(200, {
+                packages: [
+                  {
+                    packageId,
+                    revisionCount: failing ? 2 : 1,
+                    latestPublishedAt: summary.publishedAt,
+                  },
+                ],
+                nextCursor: null,
+              }),
+            "GET /v1/registry/projects": () =>
+              failing ? reply() : json(200, { projects: [project(1)], nextCursor: null }),
+          });
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+
+          failing = true;
+          yield* Effect.promise(() => workflow.refresh(workflow.getSnapshot().scopeVersion));
+
+          expect(workflow.getSnapshot()).toMatchObject({
+            availability: { status: "ready" },
+            refreshing: false,
+            refreshError: { kind: failure },
+            packages: { items: [{ revisionCount: 1 }] },
+            projects: { items: [project(1)] },
+          });
+        }),
+      ),
+  );
+
+  it.effect("clears the selected lists when the relay refuses access to that space", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        let denyTeam = false;
+        const { workflow, signIn, registry } = yield* harness({
+          ...teamRoutes,
+          "GET /v1/registry/projects": (_, __, space) =>
+            space === "team" && denyTeam
+              ? json(403, {
+                  _tag: "ConnectRegistrySpaceForbiddenError",
+                  code: "registry_space_forbidden",
+                })
+              : json(200, { projects: [project(1)], nextCursor: null }),
+        });
+        signIn("account-1");
+        yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+        yield* Effect.promise(() =>
+          workflow.selectSpace(workflow.getSnapshot().scopeVersion, "team"),
+        );
+        const { scopeVersion } = workflow.getSnapshot();
+
+        denyTeam = true;
+        yield* Effect.promise(() => workflow.refresh(scopeVersion));
+
+        expect(workflow.getSnapshot()).toMatchObject({
+          space: "team",
+          refreshError: { kind: "space-forbidden" },
+          projects: null,
+          packages: null,
+        });
+        expect(workflow.getSnapshot().scopeVersion).not.toBe(scopeVersion);
+        expect(
+          getConnectRegistryStore(registry).getSpaceSnapshot("private").projects?.items,
+        ).toEqual([project(1)]);
+      }),
+    ),
+  );
+
+  it.effect(
+    "separates shared store keys per account, origin, and space including named teams",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { registry, signIn } = yield* harness(teamRoutes);
+          signIn("account-1", { registryOrigin: "https://relay.test" });
+          const store = getConnectRegistryStore(registry);
+          expect(
+            new Set([
+              connectRegistryStoreKey({
+                accountId: "account-1",
+                origin: "https://relay.test",
+                spaceKey: "private",
+              }),
+              connectRegistryStoreKey({
+                accountId: "account-1",
+                origin: "https://relay.test",
+                spaceKey: "team",
+              }),
+              connectRegistryStoreKey({
+                accountId: "account-1",
+                origin: "https://relay.test",
+                spaceKey: "team:alpha",
+              }),
+              connectRegistryStoreKey({
+                accountId: "account-1",
+                origin: "https://relay.test",
+                spaceKey: "team:beta",
+              }),
+              connectRegistryStoreKey({
+                accountId: "account-2",
+                origin: "https://relay.test",
+                spaceKey: "team:alpha",
+              }),
+            ]).size,
+          ).toBe(5);
+          expect(store.getSpaceSnapshot("team:alpha").availability.status).toBe("unknown");
+        }),
+      ),
   );
 });
 

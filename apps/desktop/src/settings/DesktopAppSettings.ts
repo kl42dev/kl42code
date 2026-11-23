@@ -7,10 +7,13 @@ import {
   type DesktopUpdateChannel,
 } from "@t3tools/contracts";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
+import { normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -18,6 +21,7 @@ import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
@@ -44,6 +48,7 @@ export interface DesktopSettings {
   readonly wslDistro: string | null;
   // Requires restart because the pool chooses its primary spec at layer initialization.
   readonly wslOnly: boolean;
+  readonly wsConnectUrl: string | null;
 }
 
 export interface DesktopSettingsChange {
@@ -85,6 +90,7 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   wslBackendEnabled: false,
   wslDistro: null,
   wslOnly: false,
+  wsConnectUrl: null,
 };
 
 const DesktopWindowBoundsDocument = Schema.Struct({
@@ -114,6 +120,7 @@ const DesktopSettingsDocument = Schema.Struct({
   wslMode: optionalReadableKey(Schema.Literals(["local", "wsl"])),
   wslDistro: optionalReadableKey(Schema.NullOr(Schema.String)),
   wslOnly: optionalReadableKey(Schema.Boolean),
+  wsConnectUrl: optionalReadableKey(Schema.NullOr(Schema.String)),
 });
 
 type DesktopSettingsDocument = typeof DesktopSettingsDocument.Type;
@@ -137,6 +144,7 @@ const DesktopSettingsWriteOperation = Schema.Literals([
   "create-directory",
   "write-temporary-file",
   "replace-settings-file",
+  "persistence-disabled",
 ]);
 type DesktopSettingsWriteOperation = typeof DesktopSettingsWriteOperation.Type;
 
@@ -187,6 +195,10 @@ export class DesktopAppSettings extends Context.Service<
     readonly setWslOnly: (
       enabled: boolean,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+    readonly setWsConnectUrl: (
+      url: string | null,
+    ) => Effect.Effect<boolean, DesktopSettingsWriteError>;
+    readonly wsConnectUrlChanges: Stream.Stream<string | null>;
     readonly applyWslWindowsFallback: Effect.Effect<
       DesktopSettingsChange,
       DesktopSettingsWriteError
@@ -249,6 +261,7 @@ function normalizeDesktopSettingsDocument(
     wslBackendEnabled,
     wslDistro: normalizeWslDistro(parsed.wslDistro),
     wslOnly: parsed.wslOnly === true,
+    wsConnectUrl: normalizeWsConnectUrl(parsed.wsConnectUrl ?? ""),
   };
 }
 
@@ -299,8 +312,24 @@ function toDesktopSettingsDocument(
   if (settings.wslOnly !== defaults.wslOnly) {
     document.wslOnly = settings.wslOnly;
   }
+  if (settings.wsConnectUrl !== null) {
+    document.wsConnectUrl = settings.wsConnectUrl;
+  }
 
   return document;
+}
+
+function updateWsConnectUrl(
+  url: string | null,
+  persist: (
+    update: (settings: DesktopSettings) => DesktopSettings,
+  ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>,
+) {
+  const wsConnectUrl = url === null ? null : normalizeWsConnectUrl(url);
+  if (url !== null && wsConnectUrl === null) return Effect.succeed(false);
+  return persist((settings) =>
+    settings.wsConnectUrl === wsConnectUrl ? settings : { ...settings, wsConnectUrl },
+  ).pipe(Effect.as(true));
 }
 
 function setServerExposureMode(
@@ -507,6 +536,62 @@ export const make = Effect.gen(function* () {
   const settingsRef = yield* SynchronizedRef.make(environment.defaultDesktopSettings);
   // Writing over a settings file we could not read would erase the preferences it holds.
   const persistenceEnabled = yield* Ref.make(true);
+  const settingsPath = path.resolve(environment.desktopSettingsPath);
+  const storedSettings = readSettings(fileSystem, settingsPath, environment.appVersion);
+  const readCurrentAddress = Effect.fn("desktop.settings.readWsConnectUrl")(function* (
+    settings: DesktopSettings,
+  ) {
+    const wsConnectUrl = yield* storedSettings.pipe(
+      Effect.map((stored) => stored.wsConnectUrl),
+      Effect.orElseSucceed(() => settings.wsConnectUrl),
+    );
+    return settings.wsConnectUrl === wsConnectUrl ? settings : { ...settings, wsConnectUrl };
+  });
+
+  const watchFile = (file: string) =>
+    Stream.unwrap(
+      Effect.gen(function* () {
+        const directory = path.dirname(file);
+        yield* fileSystem.makeDirectory(directory, { recursive: true });
+        const ready = yield* Deferred.make<void>();
+        const markReady = () => Deferred.doneUnsafe(ready, Exit.void);
+        // Watch the directory so atomic replacements do not lose the watch.
+        const events = fileSystem.watch(directory, { onReady: markReady }).pipe(
+          Stream.filter((event) => path.resolve(directory, event.path) === file),
+          Stream.as(undefined),
+          Stream.ensuring(Effect.sync(markReady)),
+        );
+        return Stream.merge(events, Stream.fromEffect(Deferred.await(ready)));
+      }),
+    ).pipe(Stream.ignoreCause({ log: true }));
+
+  const wsConnectUrlChanges = Stream.unwrap(
+    Effect.gen(function* () {
+      const [events, linkEvents] = yield* watchFile(settingsPath).pipe(
+        Stream.broadcastN({ n: 2, capacity: 1, strategy: "sliding" }),
+      );
+      const target = resolveSymlinkTarget(settingsPath).pipe(
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.orElseSucceed(() => settingsPath),
+      );
+      return Stream.merge(
+        events,
+        linkEvents.pipe(
+          Stream.mapEffect(() => target),
+          Stream.changes,
+          Stream.switchMap((file) => (file === settingsPath ? Stream.empty : watchFile(file))),
+        ),
+      );
+    }),
+  ).pipe(
+    Stream.mapEffect(() =>
+      SynchronizedRef.modifyEffect(settingsRef, (settings) =>
+        readCurrentAddress(settings).pipe(Effect.map((next) => [next.wsConnectUrl, next] as const)),
+      ),
+    ),
+    Stream.changes,
+  );
 
   const updateInMemory = (update: (settings: DesktopSettings) => DesktopSettings) =>
     SynchronizedRef.modify(settingsRef, (settings) => {
@@ -516,43 +601,51 @@ export const make = Effect.gen(function* () {
 
   const persist = (
     update: (settings: DesktopSettings) => DesktopSettings,
+    requirePersistence = false,
   ): Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError> =>
-    SynchronizedRef.modifyEffect(settingsRef, (settings) => {
-      const nextSettings = update(settings);
-      if (nextSettings === settings) {
-        return Effect.succeed([settingsChange(settings, false), settings] as const);
-      }
+    SynchronizedRef.modifyEffect(
+      settingsRef,
+      Effect.fn("desktop.settings.persist")(function* (settings) {
+        const updated = update(settings);
+        if (!requirePersistence && updated === settings) {
+          return [settingsChange(settings, false), settings] as const;
+        }
 
-      return Ref.get(persistenceEnabled).pipe(
-        Effect.flatMap((enabled) =>
-          enabled
-            ? random.uuidV4().pipe(
-                Effect.map((uuid) => uuid.replace(/-/g, "")),
-                Effect.flatMap((suffix) =>
-                  writeSettings({
-                    fileSystem,
-                    path,
-                    settingsPath: environment.desktopSettingsPath,
-                    settings: nextSettings,
-                    defaultSettings: environment.defaultDesktopSettings,
-                    suffix,
-                  }),
-                ),
-              )
-            : Effect.void,
-        ),
-        Effect.as([settingsChange(nextSettings, true), nextSettings] as const),
-      );
-    });
+        const enabled = yield* Ref.get(persistenceEnabled);
+        // Another profile can save its address before this instance sees the file event.
+        const current = enabled ? yield* readCurrentAddress(settings) : settings;
+        const next = current === settings ? updated : update(current);
+        if (next === current) return [settingsChange(current, false), current] as const;
+
+        if (enabled) {
+          const suffix = (yield* random.uuidV4()).replace(/-/g, "");
+          yield* writeSettings({
+            fileSystem,
+            path,
+            settingsPath,
+            settings: next,
+            defaultSettings: environment.defaultDesktopSettings,
+            suffix,
+          });
+        } else if (requirePersistence) {
+          return yield* new DesktopSettingsWriteError({
+            operation: "persistence-disabled",
+            path: settingsPath,
+            cause: undefined,
+          });
+        }
+        return [settingsChange(next, true), next] as const;
+      }),
+    );
 
   return DesktopAppSettings.of({
     get: SynchronizedRef.get(settingsRef),
+    wsConnectUrlChanges,
+    setWsConnectUrl: Effect.fn("desktop.settings.setWsConnectUrl")((url) =>
+      updateWsConnectUrl(url, (update) => persist(update, true)),
+    ),
     load: Effect.gen(function* () {
-      const settings = yield* readSettings(
-        fileSystem,
-        environment.desktopSettingsPath,
-        environment.appVersion,
-      ).pipe(
+      const settings = yield* storedSettings.pipe(
         Effect.catch((cause) =>
           Effect.logWarning(
             "Could not read desktop settings; using defaults without saving changes.",
@@ -651,6 +744,10 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
 
       return DesktopAppSettings.of({
         get: SynchronizedRef.get(settingsRef),
+        wsConnectUrlChanges: Stream.empty,
+        setWsConnectUrl: Effect.fn("desktop.settings.setWsConnectUrl")((url) =>
+          updateWsConnectUrl(url, update),
+        ),
         load: SynchronizedRef.get(settingsRef),
         setMainWindowBounds: Effect.fn("DesktopAppSettings.setMainWindowBounds")(
           function (bounds, isMaximized) {

@@ -1,10 +1,16 @@
 import { describe, expect, it } from "@effect/vitest";
+import type { WsConnectSessionLoadResult } from "@t3tools/contracts/wsConnectAuth";
 import * as Effect from "effect/Effect";
 import { AtomRegistry } from "effect/reactivity";
 import { afterEach, beforeEach, vi } from "vite-plus/test";
 
 import { managedRelaySessionAtom } from "./managedRelayState.ts";
-import { createWsConnectSessionController, wsConnectAccountAtom } from "./wsConnectSession.ts";
+import {
+  createWsConnectSessionController,
+  type WsConnectSessionStorage,
+  wsConnectAccountAtom,
+  wsConnectOriginAtom,
+} from "./wsConnectSession.ts";
 
 const origin = "https://connect.example.test";
 const admin = {
@@ -22,10 +28,7 @@ const firstToken = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
 const secondToken = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefg";
 const credentials = { username: "admin", password: "fixture-password 🔒 " };
 
-function fixture(storage?: {
-  readonly load: () => Promise<string | null>;
-  readonly save: (token: string | null) => Promise<void>;
-}) {
+function fixture(storage?: WsConnectSessionStorage) {
   const registry = AtomRegistry.make();
   const fetch = vi.fn<typeof globalThis.fetch>();
   const controller = createWsConnectSessionController({ origin, registry, fetch, storage });
@@ -53,6 +56,84 @@ beforeEach(() => {
 afterEach(() => vi.useRealTimers());
 
 describe("WS Connect account session", () => {
+  it.effect("ends the old account before activating a different relay", () =>
+    Effect.gen(function* () {
+      const next = "https://next.example.test";
+      const pendingUsers = Promise.withResolvers<Response>();
+      const oldLogout = Promise.withResolvers<Response>();
+      const { controller, fetch, state, registry, relaySession } = fixture();
+      fetch
+        .mockResolvedValueOnce(auth(admin, firstToken))
+        .mockReturnValueOnce(pendingUsers.promise)
+        .mockReturnValueOnce(oldLogout.promise)
+        .mockResolvedValueOnce(auth(member, secondToken));
+
+      yield* Effect.promise(() => controller.signIn(credentials));
+      const oldSession = relaySession();
+      const listing = controller.listUsers();
+      yield* Effect.promise(() => controller.setOrigin(`${next}/`));
+
+      expect(registry.get(wsConnectOriginAtom)).toBe(next);
+      expect(state()).toMatchObject({ account: null, pending: null, users: null });
+      expect(relaySession()).toBeNull();
+      if (oldSession?.kind === "ws-connect") {
+        expect(yield* oldSession.readAccessToken()).toBeNull();
+      }
+      yield* Effect.promise(controller.refreshSession);
+      expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([
+        `${origin}/v1/ws-connect/auth/login`,
+        `${origin}/v1/ws-connect/admin/users`,
+        `${origin}/v1/ws-connect/auth/logout`,
+      ]);
+
+      yield* Effect.promise(() => controller.signIn({ ...credentials, username: member.username }));
+      pendingUsers.resolve(Response.json({ users: [{ ...admin, enabled: true }] }));
+      oldLogout.resolve(error(503));
+      yield* Effect.promise(() => listing);
+      expect(state()).toMatchObject({ account: member, users: null, error: null });
+      expect(relaySession()).toMatchObject({ registryOrigin: next });
+      const [url, request] = fetch.mock.calls[3]!;
+      expect(String(url)).toBe(`${next}/v1/ws-connect/auth/login`);
+      expect(new Headers(request?.headers).has("authorization")).toBe(false);
+    }),
+  );
+
+  it("discards a pending saved sign-in before saving a session for the new relay", async () => {
+    const next = "https://next.example.test";
+    const loading = Promise.withResolvers<WsConnectSessionLoadResult>();
+    const loadStarted = Promise.withResolvers<void>();
+    const storageOperations: string[] = [];
+    const { controller, fetch, relaySession } = fixture({
+      load: (relayOrigin) => {
+        storageOperations.push(`load ${relayOrigin}`);
+        loadStarted.resolve();
+        return loading.promise;
+      },
+      forget: async () => {
+        storageOperations.push("forget");
+        return "saved";
+      },
+      save: async (relayOrigin) => {
+        storageOperations.push(`save ${relayOrigin}`);
+        return "saved";
+      },
+      clear: async () => "saved",
+    });
+    const restore = controller.refreshSession();
+    await loadStarted.promise;
+    const changed = controller.setOrigin(next);
+    fetch.mockResolvedValueOnce(auth(member, secondToken));
+    const login = controller.signIn(credentials);
+    loading.resolve({ status: "ready", token: firstToken });
+    await Promise.all([restore, changed, login]);
+
+    expect(storageOperations).toEqual([`load ${origin}`, "forget", `save ${next}`]);
+    expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([
+      `${next}/v1/ws-connect/auth/login`,
+    ]);
+    expect(relaySession()).toMatchObject({ registryOrigin: next });
+  });
+
   it.effect(
     "posts only the supplied credentials and publishes the opaque session with a stable account ID",
     () =>
@@ -137,6 +218,13 @@ describe("WS Connect account session", () => {
         );
         expect(state()).toMatchObject({ notice: "passwordChanged", account: admin, error: null });
         const next = relaySession();
+        expect(previous).toMatchObject({
+          kind: "ws-connect",
+          registryLifetime: expect.any(Symbol),
+        });
+        if (previous?.kind === "ws-connect") {
+          expect(next).toMatchObject({ registryLifetime: previous.registryLifetime });
+        }
         expect(
           yield* next?.kind === "ws-connect" ? next.readAccessToken() : Effect.succeed(null),
         ).toBe(secondToken);
@@ -246,8 +334,9 @@ describe("WS Connect account session", () => {
 
   it("validates a stored token, updates profile permissions, and clears a revoked session", async () => {
     const storage = {
-      load: vi.fn(async () => firstToken),
-      save: vi.fn(async (_token: string | null) => undefined),
+      load: vi.fn(async () => ({ status: "ready" as const, token: firstToken })),
+      save: vi.fn(async (_origin: string, _token: string) => "saved" as const),
+      clear: vi.fn(async (_origin: string, _token: string) => "saved" as const),
     };
     const { controller, fetch, state, relaySession } = fixture(storage);
     const updated = { ...admin, username: "renamed", role: "member" };
@@ -276,7 +365,7 @@ describe("WS Connect account session", () => {
     await controller.refreshSession();
     expect(state()).toMatchObject({ account: null, error: "sessionExpired", users: null });
     expect(relaySession()).toBeNull();
-    expect(storage.save).toHaveBeenLastCalledWith(null);
+    expect(storage.clear).toHaveBeenLastCalledWith(origin, firstToken);
   });
 
   it.each(["before", "after"] as const)(
@@ -344,8 +433,9 @@ describe("WS Connect account session", () => {
     const savedSession = Promise.withResolvers<Response>();
     const validationStarted = Promise.withResolvers<void>();
     const storage = {
-      load: async () => firstToken,
-      save: vi.fn(async (_token: string | null) => undefined),
+      load: async () => ({ status: "ready" as const, token: firstToken }),
+      save: vi.fn(async (_origin: string, _token: string) => "saved" as const),
+      clear: vi.fn(async (_origin: string, _token: string) => "saved" as const),
     };
     const { controller, fetch, state, relaySession } = fixture(storage);
     fetch
@@ -357,32 +447,34 @@ describe("WS Connect account session", () => {
 
     const restore = controller.refreshSession();
     await validationStarted.promise;
+    expect(state()).toMatchObject({ restoreStatus: "checking", pending: null });
     await controller.signIn({ ...credentials, username: "member" });
     savedSession.resolve(Response.json({ account: admin, expiresAt }));
     await restore;
 
-    expect(state().account).toEqual(member);
+    expect(state()).toMatchObject({ account: member, restoreStatus: null });
     expect(relaySession()?.accountId).toBe(member.userId);
-    expect(storage.save).toHaveBeenLastCalledWith(secondToken);
+    expect(storage.save).toHaveBeenLastCalledWith(origin, secondToken);
   });
 
   it("drops the stored token when sign-out wins the restore race", async () => {
     const load = Promise.withResolvers<string>();
     const storage = {
-      load: () => load.promise,
-      save: vi.fn(async (_token: string | null) => undefined),
+      load: async () => ({ status: "ready" as const, token: await load.promise }),
+      save: vi.fn(async (_origin: string, _token: string) => "saved" as const),
+      clear: vi.fn(async (_origin: string, _token: string) => "saved" as const),
     };
     const { controller, fetch, state, relaySession } = fixture(storage);
 
     const restore = controller.refreshSession();
-    await controller.signOut();
+    const signedOut = controller.signOut();
     load.resolve(firstToken);
-    await restore;
+    await Promise.all([restore, signedOut]);
 
     expect(fetch).not.toHaveBeenCalled();
     expect(state().account).toBeNull();
     expect(relaySession()).toBeNull();
-    expect(storage.save).toHaveBeenLastCalledWith(null);
+    expect(storage.clear).toHaveBeenLastCalledWith(origin, firstToken);
   });
 
   it("expires a session even when the app is idle", async () => {
@@ -394,5 +486,110 @@ describe("WS Connect account session", () => {
 
     expect(relaySession()).toBeNull();
     expect(state()).toMatchObject({ account: null, error: "sessionExpired" });
+  });
+
+  it("clears the saved token after a password change that could not be persisted", async () => {
+    const save = vi
+      .fn<WsConnectSessionStorage["save"]>()
+      .mockResolvedValueOnce("saved")
+      .mockResolvedValueOnce("launchOnly");
+    const clear = vi.fn(async (_origin: string, _token: string) => "saved" as const);
+    const storage = {
+      load: async () => ({ status: "ready" as const, token: null }),
+      save,
+      clear,
+    };
+    const { controller, fetch, state } = fixture(storage);
+    fetch
+      .mockResolvedValueOnce(auth(admin, firstToken))
+      .mockResolvedValueOnce(auth(admin, secondToken))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    await controller.signIn(credentials);
+    await controller.changePassword({
+      currentPassword: credentials.password,
+      newPassword: "new-fixture-password",
+    });
+    expect(state().storageIssue).toBe("launchOnly");
+    await controller.signOut();
+    expect(clear).toHaveBeenCalledTimes(1);
+    expect(clear.mock.lastCall?.[1] === firstToken).toBe(true);
+  });
+
+  it("clears a refused restored token on startup without treating the user as signed in", async () => {
+    const storage = {
+      load: vi.fn(async () => ({ status: "ready" as const, token: firstToken })),
+      save: vi.fn(async (_origin: string, _token: string) => "saved" as const),
+      clear: vi.fn(async (_origin: string, _token: string) => "saved" as const),
+    };
+    const { controller, fetch, state, relaySession } = fixture(storage);
+    fetch.mockResolvedValueOnce(error(401));
+
+    await controller.refreshSession();
+
+    expect(state()).toMatchObject({ account: null, error: "sessionExpired" });
+    expect(relaySession()).toBeNull();
+    expect(storage.clear).toHaveBeenCalledWith(origin, firstToken);
+
+    // After clearing, further refreshes do not re-read storage or contact the relay.
+    await controller.refreshSession();
+    expect(storage.load).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a stored token across transient restore errors and clears it on sign-out, password rotation, or account disable", async () => {
+    const restoredTokenCleared = Promise.withResolvers<void>();
+    const storage = {
+      load: vi.fn(async () => ({ status: "ready" as const, token: firstToken })),
+      save: vi.fn(async (_origin: string, _token: string) => "saved" as const),
+      clear: vi.fn(async (_origin: string, _token: string) => {
+        restoredTokenCleared.resolve();
+        return "saved" as const;
+      }),
+    };
+    const { controller, fetch, state, relaySession } = fixture(storage);
+    fetch
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(error(401))
+      .mockResolvedValueOnce(Response.json({ account: admin, expiresAt }))
+      .mockResolvedValueOnce(auth(admin, secondToken));
+
+    // Offline restore stays signed out without wiping the stored token.
+    await controller.refreshSession();
+    expect(state()).toMatchObject({ account: null, pending: null, restoreStatus: "failed" });
+    expect(relaySession()).toBeNull();
+    expect(storage.save).not.toHaveBeenCalled();
+
+    await controller.signIn(credentials);
+    expect(state().error).toBe("invalidCredentials");
+
+    await controller.refreshSession();
+    expect(state()).toMatchObject({ account: admin, restoreStatus: null, error: null });
+    expect(relaySession()?.accountId).toBe(admin.userId);
+
+    // Password change replaces the persisted token with the rotated token.
+    await controller.changePassword({
+      currentPassword: credentials.password,
+      newPassword: "new-rotated-password",
+    });
+    expect(storage.save).toHaveBeenLastCalledWith(origin, secondToken);
+
+    // Revocation (for example, an admin disabling the account) clears persisted storage.
+    const activeRelay = relaySession();
+    if (activeRelay?.kind === "ws-connect") activeRelay.onUnauthorized(secondToken);
+    await restoredTokenCleared.promise;
+    expect(state()).toMatchObject({ account: null, error: "sessionExpired" });
+    expect(relaySession()).toBeNull();
+    expect(storage.clear).toHaveBeenLastCalledWith(origin, secondToken);
+
+    // Sign-out clears persisted storage even if the relay logout request fails.
+    fetch
+      .mockResolvedValueOnce(auth(admin, firstToken))
+      .mockRejectedValueOnce(new Error("logout offline"));
+    await controller.signIn(credentials);
+    expect(storage.save).toHaveBeenLastCalledWith(origin, firstToken);
+    await controller.signOut();
+    expect(state()).toMatchObject({ account: null, error: "logoutFailed" });
+    expect(storage.clear).toHaveBeenLastCalledWith(origin, firstToken);
   });
 });

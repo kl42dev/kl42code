@@ -1,15 +1,20 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { DesktopWsConnectUrlSettings } from "@t3tools/contracts/wsConnectAuth";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 
 import * as DesktopConfig from "../app/DesktopConfig.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import { getWsConnectUrl, setWsConnectUrl } from "../ipc/methods/wsConnectSession.ts";
 import * as DesktopAppSettings from "./DesktopAppSettings.ts";
 
 const DesktopSettingsPatch = Schema.Struct({
@@ -37,12 +42,14 @@ const DesktopSettingsPatch = Schema.Struct({
   wslMode: Schema.optionalKey(Schema.Literals(["local", "wsl"])),
   wslDistro: Schema.optionalKey(Schema.NullOr(Schema.String)),
   wslOnly: Schema.optionalKey(Schema.Boolean),
+  wsConnectUrl: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 
 const decodeDesktopSettingsPatch = Schema.decodeEffect(Schema.fromJsonString(DesktopSettingsPatch));
 const encodeDesktopSettingsPatch = Schema.encodeEffect(Schema.fromJsonString(DesktopSettingsPatch));
+const decodeWsConnectUrlSettings = Schema.decodeUnknownEffect(DesktopWsConnectUrlSettings);
 
-function layerEnvironment(baseDir: string, appVersion = "0.0.17") {
+function layerEnvironment(baseDir: string, appVersion = "0.0.17", wsConnectUrl?: string) {
   return DesktopEnvironment.layer({
     dirname: "/repo/apps/desktop/src",
     homeDirectory: baseDir,
@@ -58,7 +65,7 @@ function layerEnvironment(baseDir: string, appVersion = "0.0.17") {
       Layer.mergeAll(
         NodeServices.layer,
         NodeCrypto.layer,
-        DesktopConfig.layerTest({ T3CODE_HOME: baseDir }),
+        DesktopConfig.layerTest({ T3CODE_HOME: baseDir, T3CODE_WS_CONNECT_URL: wsConnectUrl }),
       ),
     ),
   );
@@ -70,7 +77,7 @@ const withSettings = <A, E, R>(
     E,
     R | DesktopAppSettings.DesktopAppSettings | DesktopEnvironment.DesktopEnvironment
   >,
-  options?: { readonly appVersion?: string },
+  options?: { readonly appVersion?: string; readonly wsConnectUrl?: string },
 ) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -80,7 +87,7 @@ const withSettings = <A, E, R>(
     return yield* effect.pipe(
       Effect.provide(
         DesktopAppSettings.layer.pipe(
-          Layer.provideMerge(layerEnvironment(baseDir, options?.appVersion)),
+          Layer.provideMerge(layerEnvironment(baseDir, options?.appVersion, options?.wsConnectUrl)),
           Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
         ),
       ),
@@ -98,6 +105,93 @@ function writeSettingsPatch(patch: typeof DesktopSettingsPatch.Type) {
 }
 
 describe("DesktopSettings", () => {
+  it.effect(
+    "persists a normalized WS Connect override through IPC and clears it back to the desktop default",
+    () =>
+      withSettings(
+        Effect.gen(function* () {
+          const settings = yield* DesktopAppSettings.DesktopAppSettings;
+          yield* writeSettingsPatch({
+            appIcon: "glass",
+            wsConnectUrl: "http://invalid.example.test",
+          });
+          assert.equal((yield* settings.load).wsConnectUrl, null);
+          assert.isFalse(yield* setWsConnectUrl.handler("https://relay.example.test/secret-path"));
+          assert.isTrue(yield* setWsConnectUrl.handler(" https://RELAY.example.test:443/ "));
+          assert.equal((yield* settings.load).wsConnectUrl, "https://relay.example.test");
+          assert.isTrue(yield* setWsConnectUrl.handler(null));
+          const reloaded = yield* settings.load;
+          assert.equal(reloaded.wsConnectUrl, null);
+          assert.equal(reloaded.appIcon, "glass");
+          assert.deepEqual(yield* decodeWsConnectUrlSettings(yield* getWsConnectUrl.handler()), {
+            override: null,
+            runtimeDefault: "https://env.example.test",
+          });
+        }),
+        { wsConnectUrl: "https://ENV.example.test/" },
+      ),
+  );
+
+  it.effect.each(["regular", "symlinked"])(
+    "observes another desktop instance's relay address saves and clears through a %s settings file",
+    (file) =>
+      withSettings(
+        Effect.gen(function* () {
+          const environment = yield* DesktopEnvironment.DesktopEnvironment;
+          if (file === "symlinked") {
+            const fs = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const target = path.join(environment.baseDir, "linked-settings.json");
+            yield* fs.makeDirectory(environment.stateDir, { recursive: true });
+            yield* fs.writeFileString(target, "{}\n");
+            yield* fs.symlink(target, environment.desktopSettingsPath);
+          }
+
+          const settings = yield* DesktopAppSettings.DesktopAppSettings;
+          const writer = yield* DesktopAppSettings.make;
+          yield* settings.load;
+          yield* writer.load;
+          const updates = yield* Queue.unbounded<string | null>();
+          yield* settings.wsConnectUrlChanges.pipe(
+            Stream.runForEach((value) => Queue.offer(updates, value)),
+            Effect.forkScoped,
+          );
+          assert.isNull(yield* Queue.take(updates));
+
+          const address = "https://other-window.example.test";
+          assert.isTrue(yield* writer.setWsConnectUrl(address));
+          assert.equal(yield* Queue.take(updates), address);
+          assert.equal(
+            (yield* decodeWsConnectUrlSettings(yield* getWsConnectUrl.handler())).override,
+            address,
+          );
+
+          assert.isTrue(yield* writer.setWsConnectUrl(null));
+          assert.isNull(yield* Queue.take(updates));
+          assert.isNull((yield* settings.get).wsConnectUrl);
+        }),
+      ),
+  );
+
+  it.effect("keeps another desktop instance's relay address when saving a different setting", () =>
+    withSettings(
+      Effect.gen(function* () {
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        const writer = yield* DesktopAppSettings.make;
+        yield* settings.load;
+        yield* writer.load;
+        const address = "https://other-window.example.test";
+
+        assert.isTrue(yield* writer.setWsConnectUrl(address));
+        yield* settings.setAppIcon("glass");
+
+        const persisted = yield* writer.load;
+        assert.equal(persisted.wsConnectUrl, address);
+        assert.equal(persisted.appIcon, "glass");
+      }),
+    ),
+  );
+
   it.effect("records one bounds operation span with its input attributes", () =>
     Effect.gen(function* () {
       const spans: Array<Tracer.Span> = [];
@@ -238,6 +332,7 @@ describe("DesktopSettings", () => {
           wslBackendEnabled: false,
           wslOnly: false,
           wslDistro: null,
+          wsConnectUrl: null,
         } satisfies DesktopAppSettings.DesktopSettings);
       }),
     ),
@@ -402,6 +497,7 @@ describe("DesktopSettings", () => {
           wslBackendEnabled: false,
           wslOnly: false,
           wslDistro: null,
+          wsConnectUrl: null,
         } satisfies DesktopAppSettings.DesktopSettings);
       }),
       { appVersion: "0.0.17-nightly.20260415.1" },
@@ -432,6 +528,7 @@ describe("DesktopSettings", () => {
           wslBackendEnabled: false,
           wslOnly: false,
           wslDistro: null,
+          wsConnectUrl: null,
         } satisfies DesktopAppSettings.DesktopSettings);
       }),
       { appVersion: "0.0.17-nightly.20260415.1" },

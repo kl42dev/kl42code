@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { wsConnectOriginAtom } from "@t3tools/client-runtime/relay";
 
 const mocks = vi.hoisted(() => {
   const values = new Map<string, string>();
@@ -15,6 +16,7 @@ const mocks = vi.hoisted(() => {
       savePreferencesFails = false;
     },
     getStoredValue: (key: string) => values.get(key) ?? null,
+    fetchRelay: vi.fn<typeof globalThis.fetch>(),
     getPreferencesJson: () => preferencesJson,
     setPreferencesJson: (value: string, updatedAt: number) => {
       preferencesJson = value;
@@ -74,6 +76,7 @@ vi.mock("expo", () => ({
 }));
 
 vi.mock("expo-secure-store", () => ({
+  WHEN_UNLOCKED_THIS_DEVICE_ONLY: "fixture",
   deleteItemAsync: mocks.deleteItemAsync,
   getItemAsync: mocks.getItemAsync,
   setItemAsync: mocks.setItemAsync,
@@ -88,8 +91,10 @@ vi.mock("expo-crypto", () => ({
 }));
 
 vi.mock("expo-constants", () => ({
-  default: { expoConfig: { extra: {} } },
+  default: { expoConfig: { extra: { wsConnect: { url: "https://baked.example.test" } } } },
 }));
+
+vi.mock("../features/cloud/wsConnectFetch", () => ({ fetchWsConnect: mocks.fetchRelay }));
 
 vi.mock("react-native", () => ({
   AppState: { currentState: "active" },
@@ -99,6 +104,8 @@ vi.mock("react-native", () => ({
 }));
 
 import { loadPreferences, savePreferencesPatch } from "../persistence/imperative";
+import { appAtomRegistry } from "../state/atom-registry";
+import { wsConnectAddressController, wsConnectController } from "../features/cloud/wsConnect";
 
 describe("mobile connection storage", () => {
   beforeEach(() => {
@@ -118,11 +125,12 @@ describe("mobile connection storage", () => {
     });
   });
 
-  it("ignores invalid tab-order entries without dropping other saved preferences", async () => {
+  it("ignores invalid tab-order entries and relay addresses without dropping other saved preferences", async () => {
     mocks.setPreferencesJson(
       JSON.stringify({
         navigationTabOrder: ["usage", null, 4, "threads"],
         hiddenNavigationTabs: ["home", null],
+        wsConnectUrl: "https://relay.example.test/unexpected-path",
         baseFontSize: 18,
       }),
       1,
@@ -132,6 +140,43 @@ describe("mobile connection storage", () => {
       hiddenNavigationTabs: ["home"],
       baseFontSize: 18,
     });
+  });
+
+  it("restores the relay override and removes its SecureStore sign-in when cleared", async () => {
+    const key = "t3code.ws-connect.session";
+    const origin = "https://override.example.test";
+    mocks.setPreferencesJson(
+      JSON.stringify({ wsConnectUrl: " https://OVERRIDE.example.test:443/ ", baseFontSize: 18 }),
+      1,
+    );
+    await mocks.setItemAsync(key, JSON.stringify({ origin, token: "a".repeat(43) }));
+    mocks.fetchRelay
+      .mockReset()
+      .mockResolvedValueOnce(
+        Response.json({
+          account: {
+            userId: "de77443d-b1c9-49a7-80cd-60a18e01c351",
+            username: "admin",
+            role: "admin",
+          },
+          expiresAt: "2099-01-01T00:00:00.000Z",
+        }),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    await wsConnectAddressController.load();
+    expect(appAtomRegistry.get(wsConnectOriginAtom)).toBe(origin);
+    expect((await loadPreferences()).wsConnectUrl).toBe(origin);
+    await wsConnectController.refreshSession();
+    expect(await wsConnectAddressController.change("", async () => true)).toBe("saved");
+    expect(appAtomRegistry.get(wsConnectOriginAtom)).toBe("https://baked.example.test");
+    expect(mocks.getStoredValue(key) === null).toBe(true);
+    expect(await loadPreferences()).toEqual({ wsConnectUrl: null, baseFontSize: 18 });
+    await wsConnectController.refreshSession();
+    expect(mocks.fetchRelay.mock.calls.map(([url]) => String(url))).toEqual([
+      `${origin}/v1/ws-connect/auth/session`,
+      `${origin}/v1/ws-connect/auth/logout`,
+    ]);
   });
 
   it("loads legacy preferences when SQLite is unavailable", async () => {

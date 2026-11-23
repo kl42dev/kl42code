@@ -17,6 +17,18 @@ export const WsConnectCapabilities = Schema.Struct({
 });
 export type WsConnectCapabilities = typeof WsConnectCapabilities.Type;
 
+export const WS_CONNECT_CLIENT_CONFIG_PATH = "/api/client-config";
+export const WsConnectClientConfig = Schema.Struct({
+  wsConnectUrl: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+export type WsConnectClientConfig = typeof WsConnectClientConfig.Type;
+
+export const DesktopWsConnectUrlSettings = Schema.Struct({
+  override: Schema.NullOr(Schema.String),
+  runtimeDefault: Schema.NullOr(Schema.String),
+});
+export type DesktopWsConnectUrlSettings = typeof DesktopWsConnectUrlSettings.Type;
+
 export const WS_CONNECT_AUTH_PATHS = {
   login: "/v1/ws-connect/auth/login",
   session: "/v1/ws-connect/auth/session",
@@ -87,6 +99,31 @@ export const WsConnectInvitationPurpose = Schema.Literals(["activate", "reset"])
 export type WsConnectInvitationPurpose = typeof WsConnectInvitationPurpose.Type;
 export const WsConnectLibraryDisposition = Schema.Literals(["kept", "transferred", "deleted"]);
 export type WsConnectLibraryDisposition = typeof WsConnectLibraryDisposition.Type;
+
+const WsConnectSessionStorageIssue = Schema.Literals(["launchOnly", "clearFailed"]);
+
+export const WsConnectSessionLoadResult = Schema.Union([
+  Schema.Struct({
+    status: Schema.Literal("ready"),
+    token: Schema.NullOr(Schema.String),
+  }),
+  Schema.Struct({ status: WsConnectSessionStorageIssue }),
+]);
+export type WsConnectSessionLoadResult = typeof WsConnectSessionLoadResult.Type;
+
+export const WsConnectSessionSaveResult = Schema.Union([
+  Schema.Literal("saved"),
+  WsConnectSessionStorageIssue,
+]);
+export type WsConnectSessionSaveResult = typeof WsConnectSessionSaveResult.Type;
+
+export const WsConnectSessionStorageUpdate = Schema.Struct({
+  origin: Schema.String,
+  operation: Schema.Literals(["save", "clear"]),
+  // The store validates the bearer without including it in schema errors.
+  token: Schema.String,
+});
+export type WsConnectSessionStorageUpdate = typeof WsConnectSessionStorageUpdate.Type;
 
 export const WsConnectAccount = Schema.Struct({
   userId: WsConnectUserId,
