@@ -1,4 +1,4 @@
-import { startMobileThread } from "../home/useChatMode";
+import { startMobileThread } from "../threads/startMobileThread";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { pipe } from "effect/Function";
 import {

@@ -1,4 +1,4 @@
-import { startMobileThread } from "../home/useChatMode";
+import { startMobileThread } from "./startMobileThread";
 import { isDraftThreadRoute } from "./thread-route-state";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { msg, T, useGT, useMessages } from "gt-react-native";

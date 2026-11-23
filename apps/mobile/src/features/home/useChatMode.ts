@@ -30,7 +30,6 @@ import {
   EnvironmentId,
   ProjectId,
   ThreadId,
-  type ScopedProjectRef,
   type ServerConfig,
   type SidebarMode,
 } from "@t3tools/contracts";
@@ -51,7 +50,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { useWorkspaceEnvironments, workspaceConnections } from "../../state/workspace";
 import type { WorkspaceEnvironment } from "../../state/workspaceModel";
 import { steadyThreadListShells } from "../../state/threads";
-import { createNewTaskDraft } from "../../state/use-composer-drafts";
+import type { MobileThreadRouteDraft } from "../threads/startMobileThread";
 import { draftRouteIdentity } from "../threads/thread-route-state";
 
 const lastKnownOfferChatAtom = createLastKnownOfferChatByEnvironmentAtom({
@@ -241,7 +240,7 @@ export function useMobileChatEnvironments() {
 
 async function startMobileChatOnEnvironment(
   environmentId: EnvironmentId,
-  openThreadRoute: (params: ReactNavigation.RootParamList["Thread"]) => void,
+  openDraft: (draft: MobileThreadRouteDraft) => void,
 ): Promise<boolean> {
   const result = await runAtomCommand(
     appAtomRegistry,
@@ -261,14 +260,12 @@ async function startMobileChatOnEnvironment(
     return false;
   }
   const project = result.value;
-  openThreadRoute({
-    draft: {
-      requestId: uuidv4(),
-      environmentId: String(project.environmentId),
-      projectId: String(project.id),
-      title: project.title,
-      focusComposer: true,
-    },
+  openDraft({
+    requestId: uuidv4(),
+    environmentId: String(project.environmentId),
+    projectId: String(project.id),
+    title: project.title,
+    focusComposer: true,
   });
   return true;
 }
@@ -295,34 +292,11 @@ function resolveCurrentMobileChatResolution(
   });
 }
 
-type ThreadRouteParams = ReactNavigation.RootParamList["Thread"];
-type CodeDraft = NonNullable<ThreadRouteParams["draft"]>;
-type MobileThreadRouteStart = {
-  readonly mode: SidebarMode;
-  readonly openThreadRoute: (params: ThreadRouteParams) => void;
-  readonly code?: CodeDraft | (() => CodeDraft);
-};
-
-export function startMobileThread(request: {
-  readonly mode: "code";
-  readonly storeDraft: ScopedProjectRef;
-}): string;
-export function startMobileThread(request: MobileThreadRouteStart): void;
-export function startMobileThread(
-  request:
-    | MobileThreadRouteStart
-    | { readonly mode: "code"; readonly storeDraft: ScopedProjectRef },
-): string | void {
-  if ("storeDraft" in request) return createNewTaskDraft(request.storeDraft);
-  const { mode, openThreadRoute, code } = request;
-  if (mode === "code") {
-    openThreadRoute({ draft: typeof code === "function" ? code() : (code ?? {}) });
-    return;
-  }
+export function requestMobileChatDraft(openDraft: (draft: MobileThreadRouteDraft) => void): void {
   const chooseDestination = (chosenPrimary: ChatEnvironmentCandidate | null) => {
     const resolution = resolveCurrentMobileChatResolution(chosenPrimary);
     if (resolution.status === "ready") {
-      void startMobileChatOnEnvironment(resolution.primary.environmentId, openThreadRoute);
+      void startMobileChatOnEnvironment(resolution.primary.environmentId, openDraft);
       return;
     }
 

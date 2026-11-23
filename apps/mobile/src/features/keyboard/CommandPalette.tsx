@@ -1,4 +1,4 @@
-import { startMobileThread } from "../home/useChatMode";
+import { startMobileThread } from "../threads/startMobileThread";
 import { useMobileSidebarMode } from "../home/useChatMode";
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import { useAtomValue } from "@effect/atom-react";

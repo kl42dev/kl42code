@@ -1,4 +1,4 @@
-import { startMobileThread } from "../home/useChatMode";
+import { startMobileThread } from "../threads/startMobileThread";
 import { errorDisplayMessage, type MarkedText } from "@t3tools/client-runtime/errors";
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { useSelectWorkspaceDetail } from "../layout/workspace/useSelectWorkspaceDetail";

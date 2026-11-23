@@ -16,16 +16,23 @@ it("keeps new threads behind the view-aware entry point on each client", () => {
         (client === "web" &&
           (file === "hooks/useHandleNewThread.ts" || file === "composerDraftStore.ts")) ||
         (client === "mobile" &&
-          (file === "features/home/useChatMode.ts" || file === "state/use-composer-drafts.ts"))
+          (file === "features/threads/startMobileThread.ts" ||
+            file === "state/use-composer-drafts.ts"))
       ) {
         continue;
       }
       const source = NodeFS.readFileSync(NodePath.join(root, file), "utf8");
       const directCreation =
         client === "mobile"
-          ? /\bcreateNewTaskDraft\b|\bdraft:\s*(?:\{\s*(?:\}|(?:requestId|draftId|environmentId|incomingShareId)\b)|(?:params|draftParams)\b)/g
-          : /\b(?:useNewThreadHandler|createNewThreadHandler|startScratchThread|newDraftId|setLogicalProjectDraftThreadId|setProjectDraftThreadId)\b|to:\s*["']\/draft\/\$draftId["']/g;
+          ? /\b(?:createNewTaskDraft|requestMobileChatDraft)\b|\bdraft:\s*(?:\{\s*(?:\}|(?:requestId|draftId|environmentId|projectId|incomingShareId|branch|worktreePath|focusComposer)\b)|(?:params|draftParams)\b)/g
+          : /\b(?:useNewThreadHandler|handleNewThread|createNewThreadHandler|startScratchThread|newDraftId|setLogicalProjectDraftThreadId|setProjectDraftThreadId)\b|to:\s*["']\/draft\/\$draftId["']/g;
       for (const match of source.matchAll(directCreation)) {
+        if (
+          client === "mobile" &&
+          file === "features/home/useChatMode.ts" &&
+          match[0] === "requestMobileChatDraft"
+        )
+          continue;
         const beforeMatch = source.slice(0, match.index);
         const line = beforeMatch.split("\n").length;
         if (/(?:^|\n)[ \t]*\/\/ Existing draft:[^\n]*\n(?:[^\n]*\n){0,2}[^\n]*$/.test(beforeMatch))

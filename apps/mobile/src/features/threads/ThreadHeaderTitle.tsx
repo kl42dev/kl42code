@@ -1,4 +1,5 @@
-import { getMobileSidebarMode, startMobileThread, useMobileSidebarMode } from "../home/useChatMode";
+import { startMobileThread } from "./startMobileThread";
+import { getMobileSidebarMode, useMobileSidebarMode } from "../home/useChatMode";
 import { useProject, useServerConfigs } from "../../state/entities";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { useAtomCommand } from "../../state/use-atom-command";

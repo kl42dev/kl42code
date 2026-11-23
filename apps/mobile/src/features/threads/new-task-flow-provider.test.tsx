@@ -37,6 +37,12 @@ const mocks = vi.hoisted(() => ({
   openScratch: vi.fn(),
   prepareTriage: vi.fn(),
 }));
+vi.mock("../home/useChatMode", () => ({
+  requestMobileChatDraft: () => {
+    throw new Error("Expected a Code draft");
+  },
+}));
+
 vi.mock("../../state/atom-registry", () => ({
   appAtomRegistry: {
     get: (atom: Atom.Atom<unknown>) => mocks.registry().get(atom),
