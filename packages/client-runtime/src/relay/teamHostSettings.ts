@@ -21,6 +21,7 @@ import {
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import {
   TeamHostConnections,
+  teamHostScopeKey,
   type TeamHostConnection,
   type TeamHostConnectionState,
   type TeamHostTarget,
@@ -39,6 +40,10 @@ export type { TeamHostWorkspaceView } from "./teamHostWorkspace.ts";
 
 type AccountSession = Extract<ManagedRelaySession, { readonly kind: "ws-connect" }>;
 interface TeamHostDirectoryRow {
+  readonly key: string;
+  readonly teamId: string;
+  readonly teamName: string | null;
+  readonly approvalId: string | null;
   readonly enrollmentId: string;
   readonly label: string;
   readonly origins: ReadonlyArray<string>;
@@ -51,14 +56,16 @@ interface TeamHostDirectoryRow {
 
 export interface TeamHostDirectoryView {
   readonly rows: ReadonlyArray<TeamHostDirectoryRow>;
+  readonly multiTeam: boolean;
   readonly status: "loading" | "failed" | "unsupported" | "ready";
   readonly refresh: () => void;
-  readonly connect: (enrollmentId: string) => void;
-  readonly disconnect: (enrollmentId: string) => void;
-  readonly open: (enrollmentId: string) => void;
+  readonly connect: (key: string) => void;
+  readonly disconnect: (key: string) => void;
+  readonly open: (key: string) => void;
 }
 
 interface OpenRow {
+  readonly approvalId: string | null;
   readonly handle?: TeamHostConnection | undefined;
   readonly pending: boolean;
   readonly failure?: ConnectionAttemptError;
@@ -201,18 +208,28 @@ export function createTeamHostSettings<R, E>(
               error.reason === "unsupported"
             ? "unsupported"
             : "failed";
+    const distinctTeams = new Set(targets.map((target) => target.teamId));
+    const multiTeam = distinctTeams.size > 1 || targets.some((target) => target.multiTeam === true);
     return {
       generation,
       status,
+      multiTeam,
       rows: targets.map((target) => {
-        const row = rows.get(target.enrollmentId);
+        const key = teamHostScopeKey(target.teamId, target.enrollmentId);
+        const approvalId = target.approvalId ?? null;
+        const stored = rows.get(key);
+        const row = stored?.approvalId === approvalId ? stored : undefined;
         const handle = row?.handle;
         const connected = handle
           ? AsyncResult.getOrElse(get(handleState(handle)), () => null)
           : null;
         const state = connected?.state ?? null;
         return {
+          key,
           target,
+          teamId: target.teamId,
+          teamName: target.teamName ?? null,
+          approvalId,
           enrollmentId: target.enrollmentId,
           label: connected?.route?.label ?? target.environmentId,
           origins: target.origins,
@@ -285,14 +302,14 @@ export function createTeamHostSettings<R, E>(
   const updateRow = (
     registry: AtomRegistry.AtomRegistry,
     session: AccountSession,
-    enrollmentId: string,
+    key: string,
     row: OpenRow | null,
   ) => {
     const current = registry.get(handles);
     if (current.session !== session) return;
     const rows = new Map(current.rows);
-    if (row) rows.set(enrollmentId, row);
-    else rows.delete(enrollmentId);
+    if (row) rows.set(key, row);
+    else rows.delete(key);
     registry.set(handles, { ...current, rows });
   };
 
@@ -300,7 +317,8 @@ export function createTeamHostSettings<R, E>(
     view,
     refresh: (registry: AtomRegistry.AtomRegistry) => registry.refresh(list),
     connect: async (registry: AtomRegistry.AtomRegistry, target: TeamHostTarget) => {
-      const { enrollmentId } = target;
+      const key = teamHostScopeKey(target.teamId, target.enrollmentId);
+      const approvalId = target.approvalId ?? null;
       const { session, rows } = registry.get(handles);
       const currentDirectory = registry.get(view);
       const row = currentDirectory?.rows.find((candidate) => candidate.target === target);
@@ -308,10 +326,10 @@ export function createTeamHostSettings<R, E>(
         !session ||
         currentDirectory?.status === "unsupported" ||
         !row ||
-        rows.get(enrollmentId)?.pending
+        (rows.get(key)?.approvalId === approvalId && rows.get(key)?.pending)
       )
         return;
-      updateRow(registry, session, enrollmentId, { handle: row.handle, pending: true });
+      updateRow(registry, session, key, { approvalId, handle: row.handle, pending: true });
       const result = await runAtomCommand(
         registry,
         connectCommand,
@@ -319,7 +337,7 @@ export function createTeamHostSettings<R, E>(
         { reportFailure: false },
       );
       if (result._tag === "Success") {
-        updateRow(registry, session, enrollmentId, { handle: result.value, pending: false });
+        updateRow(registry, session, key, { approvalId, handle: result.value, pending: false });
       } else {
         const error = Option.getOrNull(Cause.findErrorOption(result.cause));
         const failure = isConnectionFailure(error)
@@ -328,7 +346,8 @@ export function createTeamHostSettings<R, E>(
               reason: "transport",
               detail: "Could not open the team host.",
             });
-        updateRow(registry, session, enrollmentId, {
+        updateRow(registry, session, key, {
+          approvalId,
           handle: row.handle,
           pending: false,
           failure,
@@ -344,11 +363,8 @@ export function createTeamHostSettings<R, E>(
       const result = await runAtomCommand(registry, disconnectCommand, handle, {
         reportFailure: false,
       });
-      if (
-        result._tag === "Success" &&
-        registry.get(handles).rows.get(row.enrollmentId)?.handle === handle
-      ) {
-        updateRow(registry, session, row.enrollmentId, null);
+      if (result._tag === "Success" && registry.get(handles).rows.get(row.key)?.handle === handle) {
+        updateRow(registry, session, row.key, null);
       }
     },
     workspace: (registry: AtomRegistry.AtomRegistry, row: Row): TeamHostWorkspaceView | null => {
@@ -356,6 +372,7 @@ export function createTeamHostSettings<R, E>(
       if (!handle || !workspace) return null;
       return {
         label: row.label,
+        teamName: row.teamName,
         ...workspace,
         phase,
         canSend:

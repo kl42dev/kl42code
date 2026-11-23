@@ -12,14 +12,28 @@ import {
   teamHostProfileForPermissions,
   type TeamHostProfile,
 } from "@t3tools/contracts/teamHostAccess";
-import { TeamHostRelayApi, type TeamHostGrantedHost } from "@t3tools/contracts/teamHostRelay";
+import {
+  TeamHostRelayApi,
+  TeamHostScopedRelayApi,
+  teamHostScopedAssertionPath,
+  type TeamHostGrantedHost,
+  type TeamHostScopedDirectory,
+} from "@t3tools/contracts/teamHostRelay";
+import {
+  WS_CONNECT_CAPABILITIES_PATH,
+  WS_CONNECT_TEAM_PATHS,
+  WsConnectCapabilities,
+  WsConnectListMyTeamsResponse,
+  type WsConnectMyTeam,
+} from "@t3tools/contracts/wsConnectAuth";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-import { HttpClient, HttpClientError } from "effect/http";
+import * as Schema from "effect/Schema";
+import { HttpClient, HttpClientError, HttpClientRequest } from "effect/http";
 import * as HttpApiClient from "effect/http-api/HttpApiClient";
 import { fetchRemoteEnvironmentDescriptor } from "../environment/descriptor.ts";
 import {
@@ -49,6 +63,20 @@ export class TeamHostProtocol extends Context.Service<
     readonly descriptor: (
       origin: string,
     ) => Effect.Effect<ExecutionEnvironmentDescriptor, ConnectionAttemptError>;
+    readonly capabilities?: (input: {
+      readonly issuer: string;
+    }) => Effect.Effect<WsConnectCapabilities, ConnectionAttemptError>;
+    readonly listMyTeams?: (input: {
+      readonly issuer: string;
+      readonly bearer: string;
+      readonly onUnauthorized: Effect.Effect<void>;
+    }) => Effect.Effect<ReadonlyArray<WsConnectMyTeam>, ConnectionAttemptError>;
+    readonly listScoped?: (input: {
+      readonly issuer: string;
+      readonly bearer: string;
+      readonly teamId: string;
+      readonly onUnauthorized: Effect.Effect<void>;
+    }) => Effect.Effect<TeamHostScopedDirectory, ConnectionAttemptError>;
     readonly list: (input: {
       readonly issuer: string;
       readonly bearer: string;
@@ -65,6 +93,8 @@ export class TeamHostProtocol extends Context.Service<
       readonly bearer: string;
       readonly enrollmentId: string;
       readonly environmentId: EnvironmentId;
+      readonly teamId?: string;
+      readonly scoped?: boolean;
       readonly onUnauthorized: Effect.Effect<void>;
       readonly createProof: (url: string) => Effect.Effect<string, ConnectionAttemptError>;
     }) => Effect.Effect<
@@ -183,6 +213,11 @@ const relayRequest = <A, E, R>(
           return Effect.fail(teamHostStatusError("relay", 403));
         case "team_host_not_found":
           return Effect.fail(teamHostStatusError("relay", 404));
+        case "team_host_conflict":
+          return Effect.fail(teamHostStatusError("relay", 409));
+        case "team_host_enrollment_proof_invalid":
+        case "team_host_link_proof_invalid":
+          return Effect.fail(teamHostStatusError("relay", 400));
         case "team_host_internal":
           return Effect.fail(teamHostStatusError("relay", 500));
         default:
@@ -192,6 +227,8 @@ const relayRequest = <A, E, R>(
     Effect.timeoutOrElse({ duration: "10 seconds", orElse: () => Effect.fail(requestTimeout) }),
   );
 
+const decodeCapabilities = Schema.decodeUnknownEffect(WsConnectCapabilities);
+const decodeMyTeams = Schema.decodeUnknownEffect(WsConnectListMyTeamsResponse);
 const utcDeadline = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/u;
 
 const make = Effect.gen(function* () {
@@ -200,6 +237,12 @@ const make = Effect.gen(function* () {
   const clientFor = (issuer: string) =>
     HttpApiClient.group(TeamHostRelayApi, {
       group: "teamHosts",
+      baseUrl: issuer,
+      httpClient,
+    });
+  const scopedClientFor = (issuer: string) =>
+    HttpApiClient.group(TeamHostScopedRelayApi, {
+      group: "scopedTeamHosts",
       baseUrl: issuer,
       httpClient,
     });
@@ -215,6 +258,110 @@ const make = Effect.gen(function* () {
     descriptor: Effect.fn("TeamHostProtocol.descriptor")((origin: string) =>
       hostRequest(fetchRemoteEnvironmentDescriptor({ httpBaseUrl: origin })),
     ),
+    capabilities: Effect.fn("TeamHostProtocol.capabilities")(function* ({
+      issuer,
+    }: {
+      readonly issuer: string;
+    }) {
+      return yield* withTeamHostHttp(
+        httpClient.execute(HttpClientRequest.get(`${issuer}${WS_CONNECT_CAPABILITIES_PATH}`)).pipe(
+          Effect.flatMap((response) => {
+            if (response.status === 404 || response.status === 405 || response.status === 501) {
+              return Effect.succeed({} satisfies WsConnectCapabilities);
+            }
+            if (response.status !== 200) {
+              return Effect.fail(teamHostStatusError("relay", response.status));
+            }
+            return response.json.pipe(
+              Effect.flatMap(decodeCapabilities),
+              Effect.mapError(() => invalidResponse),
+            );
+          }),
+          Effect.catchIf(
+            (error) =>
+              error._tag !== "ConnectionBlockedError" && error._tag !== "ConnectionTransientError",
+            (error) =>
+              Effect.fail(
+                HttpClientError.isHttpClientError(error) && error.response !== undefined
+                  ? teamHostStatusError("relay", error.response.status)
+                  : relayUnavailable,
+              ),
+          ),
+        ),
+      ).pipe(
+        Effect.timeoutOrElse({ duration: "10 seconds", orElse: () => Effect.fail(requestTimeout) }),
+        Effect.provideService(TeamHostPlatform, platform),
+      );
+    }),
+    listMyTeams: Effect.fn("TeamHostProtocol.listMyTeams")(function* ({
+      issuer,
+      bearer,
+      onUnauthorized,
+    }: {
+      readonly issuer: string;
+      readonly bearer: string;
+      readonly onUnauthorized: Effect.Effect<void>;
+    }) {
+      return yield* withTeamHostHttp(
+        httpClient
+          .execute(
+            HttpClientRequest.get(`${issuer}${WS_CONNECT_TEAM_PATHS.teams}`).pipe(
+              HttpClientRequest.setHeader("authorization", `Bearer ${bearer}`),
+            ),
+          )
+          .pipe(
+            Effect.flatMap((response) => {
+              if (response.status === 401) {
+                return onUnauthorized.pipe(
+                  Effect.andThen(Effect.fail(teamHostStatusError("relay", 401))),
+                );
+              }
+              if (response.status !== 200) {
+                return Effect.fail(teamHostStatusError("relay", response.status));
+              }
+              return response.json.pipe(
+                Effect.flatMap(decodeMyTeams),
+                Effect.map(({ teams }) => teams),
+                Effect.mapError(() => invalidResponse),
+              );
+            }),
+            Effect.catchIf(
+              (error) =>
+                error._tag !== "ConnectionBlockedError" &&
+                error._tag !== "ConnectionTransientError",
+              (error) =>
+                Effect.fail(
+                  HttpClientError.isHttpClientError(error) && error.response !== undefined
+                    ? teamHostStatusError("relay", error.response.status)
+                    : relayUnavailable,
+                ),
+            ),
+          ),
+      ).pipe(
+        Effect.timeoutOrElse({ duration: "10 seconds", orElse: () => Effect.fail(requestTimeout) }),
+        Effect.provideService(TeamHostPlatform, platform),
+      );
+    }),
+    listScoped: Effect.fn("TeamHostProtocol.listScoped")(function* ({
+      issuer,
+      bearer,
+      teamId,
+      onUnauthorized,
+    }: {
+      readonly issuer: string;
+      readonly bearer: string;
+      readonly teamId: string;
+      readonly onUnauthorized: Effect.Effect<void>;
+    }) {
+      const client = yield* scopedClientFor(issuer);
+      return yield* relayRequest(
+        client.listHosts({
+          params: { teamId },
+          headers: { authorization: `Bearer ${bearer}` },
+        }),
+        onUnauthorized,
+      ).pipe(Effect.provideService(TeamHostPlatform, platform));
+    }),
     list: Effect.fn("TeamHostProtocol.list")(function* ({
       issuer,
       bearer,
@@ -229,18 +376,36 @@ const make = Effect.gen(function* () {
     issue: Effect.fn("TeamHostProtocol.issue")(function* (
       input: Parameters<TeamHostProtocol["Service"]["issue"]>[0],
     ) {
-      const client = yield* clientFor(input.issuer);
-      const urls = HttpApiClient.urlBuilder(TeamHostRelayApi, { baseUrl: input.issuer });
-      const params = { enrollmentId: input.enrollmentId };
-      const dpop = yield* input.createProof(urls.teamHosts.issueAssertion({ params }));
-      const response = yield* relayRequest(
-        client.issueAssertion({
-          params,
-          headers: { authorization: `Bearer ${input.bearer}`, dpop },
-          payload: { environmentId: input.environmentId },
-        }),
-        input.onUnauthorized,
-      ).pipe(Effect.provideService(TeamHostPlatform, platform));
+      let response;
+      if (input.scoped) {
+        if (!input.teamId) return yield* invalidResponse;
+        const client = yield* scopedClientFor(input.issuer);
+        const params = { teamId: input.teamId, enrollmentId: input.enrollmentId };
+        const dpop = yield* input.createProof(
+          `${input.issuer}${teamHostScopedAssertionPath(input.teamId, input.enrollmentId)}`,
+        );
+        response = yield* relayRequest(
+          client.issueAssertion({
+            params,
+            headers: { authorization: `Bearer ${input.bearer}`, dpop },
+            payload: { environmentId: input.environmentId },
+          }),
+          input.onUnauthorized,
+        ).pipe(Effect.provideService(TeamHostPlatform, platform));
+      } else {
+        const client = yield* clientFor(input.issuer);
+        const urls = HttpApiClient.urlBuilder(TeamHostRelayApi, { baseUrl: input.issuer });
+        const params = { enrollmentId: input.enrollmentId };
+        const dpop = yield* input.createProof(urls.teamHosts.issueAssertion({ params }));
+        response = yield* relayRequest(
+          client.issueAssertion({
+            params,
+            headers: { authorization: `Bearer ${input.bearer}`, dpop },
+            payload: { environmentId: input.environmentId },
+          }),
+          input.onUnauthorized,
+        ).pipe(Effect.provideService(TeamHostPlatform, platform));
+      }
       const deadline = Date.parse(response.leaseExpiresAt);
       if (!utcDeadline.test(response.leaseExpiresAt) || !Number.isFinite(deadline))
         return yield* invalidResponse;

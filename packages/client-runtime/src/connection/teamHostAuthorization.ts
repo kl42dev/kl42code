@@ -6,6 +6,7 @@ import {
 import {
   TEAM_HOST_ACCESS_VERSION,
   TEAM_HOST_LEASE_SECONDS,
+  TEAM_HOST_LINK_APPROVAL_VERSION,
   TeamHostHttpsOrigin,
   teamHostProfileForPermissions,
 } from "@t3tools/contracts/teamHostAccess";
@@ -94,6 +95,9 @@ interface RouteOptions {
   };
   readonly origin: string;
   readonly issuer: string;
+  readonly teamId: string;
+  readonly approvalId: string | null;
+  readonly scoped: boolean;
   readonly grant: TeamHostMemberGrant;
   readonly platform: typeof TeamHostPlatform.Service;
   readonly signer: ManagedRelayDpopSigner["Service"];
@@ -182,6 +186,16 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
         hop: "server",
         via: "direct",
       });
+    if (
+      options.approvalId !== null &&
+      descriptor.capabilities.teamHostLinkApproval !== TEAM_HOST_LINK_APPROVAL_VERSION
+    )
+      return yield* new ConnectionBlockedError({
+        reason: "unsupported",
+        detail: "The host does not support additional team links.",
+        hop: "server",
+        via: "direct",
+      });
     const compatibility = orchestrationProtocolCompatibilityError(descriptor);
     if (compatibility !== null) return yield* compatibility;
     return descriptor;
@@ -242,6 +256,8 @@ export const makeTeamHostRoute = Effect.fn("TeamHostAuthorization.makeRoute")(fu
       bearer,
       enrollmentId: grant.enrollmentId,
       environmentId: grant.environmentId,
+      teamId: options.teamId,
+      scoped: options.scoped,
       onUnauthorized: options.rejectBearer(bearer),
       createProof: (url) => proof("POST", url, bearer),
     });
