@@ -14,7 +14,11 @@ const ToolSearchTool = Tool.make(McpToolExposure.TOOL_SEARCH, {
   }),
   failure: OrchestratorMcpFailure,
   failureMode: "return",
-  dependencies: [McpInvocationContext.McpInvocationContext, McpToolExposure.McpToolExposure],
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    McpSchema.McpRequestContext,
+    McpToolExposure.McpToolExposure,
+  ],
 })
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false)

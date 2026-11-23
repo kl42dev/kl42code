@@ -1271,8 +1271,8 @@ const provideRegistrationServices = <Services>() =>
 
 /**
  * Tools declare their handler services as request-level dependencies. Those
- * built with the server are provided here; `McpInvocationContext` is left to
- * the transport, whose auth middleware resolves it per request.
+ * built with the server are provided here. The transport provides
+ * `McpInvocationContext` and `McpRequestContext` for each request.
  */
 export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, RX>(
   toolkit: Toolkit.Toolkit<Tools>,
@@ -1287,7 +1287,10 @@ export const toolkitRegistration = <Tools extends Record<string, Tool.Any>, EX, 
   ).pipe(
     Layer.provide(
       provideRegistrationServices<
-        Exclude<Tool.Requirements<Tools[keyof Tools]>, McpInvocationContext.McpInvocationContext>
+        Exclude<
+          Tool.Requirements<Tools[keyof Tools]>,
+          McpInvocationContext.McpInvocationContext | McpSchema.McpRequestContext
+        >
       >().layer,
     ),
     Layer.provide(McpServer.McpServer.layer),
@@ -1448,8 +1451,7 @@ const layerToolExposure = Layer.effect(
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
     return McpToolExposure.make(
-      () =>
-        server.tools.map(({ tool }) => ({ name: tool.name, description: tool.description ?? "" })),
+      () => server.tools,
       () => server.notifications["notifications/tools/list_changed"]({}),
     );
   }),

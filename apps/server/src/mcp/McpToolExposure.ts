@@ -1,5 +1,6 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import { McpSchema, type McpServer } from "effect/ai";
 
 import type { McpCapability, McpThreadInvocationScope } from "./McpInvocationContext.ts";
 import { DeviceScreenshotTool, DeviceStandardToolkit } from "./toolkits/device/tools.ts";
@@ -49,7 +50,7 @@ export class McpToolExposure extends Context.Service<
     readonly search: (
       scope: McpThreadInvocationScope,
       query: string,
-    ) => Effect.Effect<ReadonlyArray<ListedTool>>;
+    ) => Effect.Effect<ReadonlyArray<ListedTool>, never, McpSchema.McpRequestContext>;
     readonly isListed: (providerSessionId: string, tool: string) => boolean;
   }
 >()("t3/mcp/McpToolExposure") {}
@@ -67,7 +68,7 @@ const score = (tool: ListedTool, terms: ReadonlyArray<string>) => {
 };
 
 export const make = (
-  tools: () => ReadonlyArray<ListedTool>,
+  tools: () => McpServer.McpServer["Service"]["tools"],
   announceListChanged: () => Effect.Effect<void>,
 ) => {
   const loaded = new Map<string, Set<string>>();
@@ -83,16 +84,24 @@ export const make = (
   };
   return McpToolExposure.of({
     search: Effect.fn("McpToolExposure.search")(function* (scope, query) {
+      const { protocolVersion, clientCapabilities, clientInfo } =
+        yield* McpSchema.McpRequestContext;
+      const profile = { protocolVersion, capabilities: clientCapabilities, clientInfo };
       const terms = query
         .toLowerCase()
         .split(/[^a-z0-9_]+/u)
         .filter(Boolean);
       const found = tools()
         .filter(
-          (tool) =>
-            tool.name !== TOOL_SEARCH && hasDiscoveryCapability(tool.name, scope.capabilities),
+          ({ tool, annotations }) =>
+            tool.name !== TOOL_SEARCH &&
+            hasDiscoveryCapability(tool.name, scope.capabilities) &&
+            (Context.getOrUndefined(annotations, McpSchema.EnabledWhen)?.(profile) ?? true),
         )
-        .map((tool) => ({ tool, score: score(tool, terms) }))
+        .map(({ tool }) => {
+          const listedTool = { name: tool.name, description: tool.description ?? "" };
+          return { tool: listedTool, score: score(listedTool, terms) };
+        })
         .filter((match) => match.score > 0)
         .sort((a, b) => b.score - a.score)
         .slice(0, MAX_RESULTS)
