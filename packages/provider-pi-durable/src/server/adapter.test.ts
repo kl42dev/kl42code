@@ -33,7 +33,7 @@ function fixture(
   override?: (
     command: PiDurableSessionCommand,
     proceed: () => PiDurableSessionResult,
-  ) => PiDurableSessionResult | undefined,
+  ) => PiDurableSessionResult | Promise<PiDurableSessionResult> | undefined,
 ) {
   const commands: PiDurableSessionCommand[] = [];
   const listeners = new Set<(frame: PiDurableFeedFrame) => void>();
@@ -88,6 +88,16 @@ function fixture(
           method: "lookup-admission",
           receipt: receipts.get(command.body.deliveryId) ?? null,
         };
+      case "abort": {
+        const receipt = receipts.get(command.body.deliveryId ?? "");
+        if (receipt === undefined || receipt.status === "done") {
+          return { method: "abort", confirmed: false };
+        }
+        const aborted = { ...receipt, status: "unanswered", reason: "aborted" } as const;
+        receipts.set(aborted.identity.deliveryId, aborted);
+        publish({ type: "commit", receipts: [aborted], tasks: [], children: [] });
+        return { method: "abort", confirmed: true };
+      }
       case "history": {
         const { binding, query } = command.body;
         const barrier = query.through ?? rows.at(-1)?.id ?? 0;
@@ -608,50 +618,154 @@ it.effect.each(["resync", "reconnect"] as const)(
     }),
 );
 
-it.effect.each(["interrupt", "force stop"] as const)(
-  "bounds %s by the receipt deadline after a host acknowledgement",
-  (action) =>
-    Effect.gen(function* () {
-      const acknowledged = Promise.withResolvers<void>();
-      const { connect, complete } = fixture((command) => {
-        if (command.method !== "abort") return;
-        acknowledged.resolve();
-        return { method: "abort", confirmed: true };
+it.effect.each([
+  ["interrupt", "unresolved steer"],
+  ["force stop", "unresolved steer"],
+  ["interrupt", "unconfirmed start"],
+  ["force stop", "unconfirmed start"],
+  ["interrupt", "unadmitted start"],
+  ["force stop", "unadmitted start"],
+  ["interrupt", "already completed unconfirmed start"],
+] as const)("settles %s on a turn with an %s", ([action, scenario]) =>
+  Effect.gen(function* () {
+    const abortRequested = Promise.withResolvers<void>();
+    const uncertainStart = scenario !== "unresolved steer";
+    let providerTurnId: ProviderTurnId | undefined;
+    let abortSent = false;
+    const { connect, commands, complete } = fixture((command, proceed) => {
+      if (command.method === "abort") {
+        const reply = proceed();
+        abortSent = true;
+        abortRequested.resolve();
+        return reply;
+      }
+      if (abortSent) return;
+      if (command.method === "lookup-admission") throw new HostError({ code: "unreachable" });
+      if (command.method !== "submit") return;
+      const { input } = command.body;
+      if (input.mode === "steer") throw new HostError({ code: "timeout" });
+      providerTurnId = ProviderTurnId.make(input.identity.providerTurnId);
+      if (!uncertainStart) return;
+      if (scenario !== "unadmitted start") proceed();
+      throw new HostError({ code: "timeout" });
+    });
+    const { runtime, input, turn } = yield* openFixtureSession(connect);
+    const providerThread = yield* runtime.ensureThread(input);
+    const root = turn(providerThread);
+    if (uncertainStart) {
+      expect(yield* Effect.flip(runtime.startTurn(root))).toMatchObject({
+        _tag: "ProviderAdapterDeliveryUnknownError",
       });
-      const { runtime, input, turn, terminal } = yield* openFixtureSession(connect);
-      const providerThread = yield* runtime.ensureThread(input);
-      const root = turn(providerThread);
+      if (scenario === "already completed unconfirmed start") complete(root.deliveryRequestId!);
+    } else {
       yield* runtime.startTurn(root);
-      const accepted = Option.getOrThrow(
-        yield* runtime.events.pipe(
-          Stream.filter((event) => event.type === "provider_turn.updated"),
-          Stream.runHead,
+      expect(
+        yield* Effect.flip(
+          runtime.steerTurn({
+            ...root,
+            providerTurnId: providerTurnId!,
+            deliveryRequestId: "steer-lost",
+            message: { ...root.message, text: "Steer", messageId: MessageId.make("steer-message") },
+          }),
         ),
-      );
-      const stopping =
-        action === "interrupt"
-          ? runtime.interruptTurn({ providerThread, providerTurnId: accepted.providerTurn.id })
-          : runtime.forceStopTurn!(root).pipe(Effect.asVoid);
-      const task = yield* stopping.pipe(
-        Effect.result,
-        Effect.forkChild({ startImmediately: true }),
-      );
-      yield* Effect.promise(() => acknowledged.promise);
-      yield* TestClock.adjust(MANAGEMENT_TIMEOUT_MS);
-      expect(yield* Fiber.join(task)).toMatchObject({
-        _tag: "Failure",
-        failure: { _tag: "ProviderAdapterInterruptTimeoutError", timeoutMs: MANAGEMENT_TIMEOUT_MS },
-      });
-      expect((yield* connect()).isClosed()).toBe(false);
-      expect(yield* Effect.flip(runtime.startTurn(turn(providerThread, 2)))).toMatchObject({
-        _tag: "ProviderAdapterTurnStartError",
-        cause: { code: "session-busy" },
-      });
-      const retry = yield* runtime.forceStopTurn!(root).pipe(
-        Effect.forkChild({ startImmediately: true }),
-      );
-      complete(root.deliveryRequestId!);
-      expect(yield* Fiber.join(retry)).toBe(true);
-      expect(Option.getOrThrow(yield* terminal(1))).toMatchObject({ status: "completed" });
-    }),
+      ).toMatchObject({ _tag: "ProviderAdapterDeliveryUnknownError" });
+    }
+
+    const stopping =
+      action === "interrupt"
+        ? runtime.interruptTurn({ providerThread, providerTurnId: providerTurnId! })
+        : runtime.forceStopTurn!(root);
+    const task = yield* stopping.pipe(Effect.result, Effect.forkChild({ startImmediately: true }));
+    yield* Effect.promise(() => abortRequested.promise);
+    yield* TestClock.adjust(MANAGEMENT_TIMEOUT_MS);
+    expect(yield* Fiber.join(task)).toMatchObject({
+      _tag: "Success",
+      success: action === "force stop" ? true : undefined,
+    });
+    expect(commands.filter(({ method }) => method === "abort")).toMatchObject([
+      { body: { deliveryId: root.deliveryRequestId, background: action === "force stop" } },
+    ]);
+    expect(yield* runtime.hasPendingBackgroundWork).toBe(false);
+
+    const next = turn(providerThread, 2);
+    yield* runtime.startTurn(next);
+    complete(next.deliveryRequestId!);
+    const events = yield* runtime.events.pipe(
+      Stream.takeUntil((event) => event.type === "turn.terminal" && event.runOrdinal === 2),
+      Stream.runCollect,
+    );
+    expect(events.filter((event) => event.type === "turn.terminal")).toMatchObject([
+      ...(scenario === "unadmitted start"
+        ? []
+        : [
+            {
+              runOrdinal: 1,
+              status:
+                scenario === "already completed unconfirmed start" ? "completed" : "interrupted",
+            },
+          ]),
+      { runOrdinal: 2, status: "completed" },
+    ]);
+    expect(events.filter((event) => event.type === "steer.updated")).toHaveLength(0);
+    expect(
+      commands
+        .filter((command) => command.method === "submit")
+        .map(({ body }) => body.input.identity.deliveryId),
+    ).toEqual([
+      root.deliveryRequestId,
+      ...(uncertainStart ? [] : ["steer-lost"]),
+      next.deliveryRequestId,
+    ]);
+  }),
+);
+
+it.effect.each([
+  ["interrupt", "missing terminal receipt"],
+  ["force stop", "missing terminal receipt"],
+  ["interrupt", "missing abort reply"],
+  ["force stop", "missing abort reply"],
+] as const)("bounds %s by the receipt deadline with a %s", ([action, scenario]) =>
+  Effect.gen(function* () {
+    const abortRequested = Promise.withResolvers<void>();
+    const missingReply = Promise.withResolvers<PiDurableSessionResult>();
+    let aborts = 0;
+    const { connect, complete } = fixture((command) => {
+      if (command.method !== "abort") return;
+      abortRequested.resolve();
+      if (++aborts === 1 && scenario === "missing abort reply") return missingReply.promise;
+      return { method: "abort", confirmed: true };
+    });
+    const { runtime, input, turn, terminal } = yield* openFixtureSession(connect);
+    const providerThread = yield* runtime.ensureThread(input);
+    const root = turn(providerThread);
+    yield* runtime.startTurn(root);
+    const accepted = Option.getOrThrow(
+      yield* runtime.events.pipe(
+        Stream.filter((event) => event.type === "provider_turn.updated"),
+        Stream.runHead,
+      ),
+    );
+    const stopping =
+      action === "interrupt"
+        ? runtime.interruptTurn({ providerThread, providerTurnId: accepted.providerTurn.id })
+        : runtime.forceStopTurn!(root).pipe(Effect.asVoid);
+    const task = yield* stopping.pipe(Effect.result, Effect.forkChild({ startImmediately: true }));
+    yield* Effect.promise(() => abortRequested.promise);
+    yield* TestClock.adjust(MANAGEMENT_TIMEOUT_MS);
+    expect(yield* Fiber.join(task)).toMatchObject({
+      _tag: "Failure",
+      failure: { _tag: "ProviderAdapterInterruptTimeoutError", timeoutMs: MANAGEMENT_TIMEOUT_MS },
+    });
+    expect((yield* connect()).isClosed()).toBe(false);
+    expect(yield* Effect.flip(runtime.startTurn(turn(providerThread, 2)))).toMatchObject({
+      _tag: "ProviderAdapterTurnStartError",
+      cause: { code: "session-busy" },
+    });
+    const retry = yield* runtime.forceStopTurn!(root).pipe(
+      Effect.forkChild({ startImmediately: true }),
+    );
+    complete(root.deliveryRequestId!);
+    expect(yield* Fiber.join(retry)).toBe(true);
+    expect(Option.getOrThrow(yield* terminal(1))).toMatchObject({ status: "completed" });
+  }),
 );

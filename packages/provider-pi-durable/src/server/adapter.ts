@@ -1142,7 +1142,33 @@ export const makePiDurableSessionRuntime = Object.assign(
                 body: { binding, deliveryId: turn.input.identity.deliveryId, background },
               }),
             );
-            return reply.confirmed === true;
+            const feed = feeds.get(binding.conversationId);
+            if (!turn.projector.accepted && !turn.compact) {
+              // A terminal frame may already have passed while admission was unconfirmed.
+              const replacement = yield* feed === undefined
+                ? hostRequest(() => subscribe(peer, binding))
+                : refreshFeed(feed);
+              const now = yield* DateTime.now;
+              const admitted = yield* hostRequest(() => reconcileFeed(turn, replacement, now));
+              if (!admitted) {
+                if (reply.confirmed === true)
+                  return yield* new HostError({ code: "invalid-frame" });
+                active = undefined;
+                yield* Deferred.succeed(turn.settled, undefined);
+                yield* Deferred.succeed(turn.drained, undefined);
+              }
+              return true;
+            }
+            if (reply.confirmed !== true) return false;
+            if (turn.uncertain && turn.projector.accepted) {
+              delete turn.unresolvedSteerId;
+              turn.uncertain = false;
+              if (feed !== undefined && !feed.dropped) {
+                const now = yield* DateTime.now;
+                yield* hostRequest(() => settleIfIdle(turn, feed, now));
+              }
+            }
+            return true;
           }),
         )
         .pipe(
