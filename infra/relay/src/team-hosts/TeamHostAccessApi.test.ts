@@ -880,7 +880,7 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
         using outbound = vi
           .spyOn(globalThis, "fetch")
           .mockRejectedValue(new Error("Unexpected outbound HTTP"));
-        const { admin, alice, bob, api, call } = yield* fixture();
+        const { admin, alice, bob, api, call, sql } = yield* fixture();
         const viewerEnv = EnvironmentId.make("viewer-env");
         const operatorEnv = EnvironmentId.make("operator-env");
         const viewer = yield* api.startEnrollment({
@@ -944,6 +944,34 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
           403,
           "team_host_profile_forbidden",
         );
+        const pendingId = "00000000-0000-4000-a000-0000000000a1";
+        const closedId = "00000000-0000-4000-a000-0000000000a2";
+        yield* sql`
+          INSERT INTO ws_connect_users
+            (user_id, username, role, enabled, password_hash, state, closed_at, library_disposition)
+          VALUES
+            (${pendingId}, 'pending-fixture', 'member', false, NULL, 'pending', NULL, NULL),
+            (${closedId}, 'closed-fixture', 'member', false, NULL, 'closed', now(), 'kept')
+        `;
+        for (const accountId of [pendingId, closedId]) {
+          for (const enabled of [true, false]) {
+            yield* expectCode(
+              yield* call(
+                "PUT",
+                `${TEAM_HOST_RELAY_PATH}/${viewer.enrollmentId}/grants/${accountId}`,
+                admin.token,
+                { expectedVersion: 0, enabled },
+              ),
+              404,
+              "team_host_not_found",
+            );
+          }
+        }
+        expect(
+          yield* sql`
+            SELECT account_id FROM ws_team_host_grants WHERE account_id IN (${pendingId}, ${closedId})
+          `,
+        ).toEqual([]);
         const viewerGrant = yield* api.putGrant({
           headers: admin.headers,
           params: { enrollmentId: viewer.enrollmentId, accountId: aliceId },

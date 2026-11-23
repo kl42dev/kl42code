@@ -121,6 +121,9 @@ selected account's sessions. Accounts can change their own passwords under
 `/v1/ws-connect/auth/password`, which issues a replacement token and revokes the previous tokens.
 Accounts can list active sessions at `/v1/ws-connect/auth/sessions` and revoke them all with
 `POST /v1/ws-connect/auth/logout-all`.
+Revoking sessions by any of these routes, by disabling or by closing an account ends relay access
+and Team Host renewals at once. A Team Host session already issued stays valid on that host until
+its lease expires, at most five minutes later, unless the host is unlinked.
 
 Installation administrators create, archive and restore teams. Team administrators manage their
 team's name, roster and roles. The relay requires an enabled administrator for the installation

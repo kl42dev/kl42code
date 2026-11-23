@@ -66,14 +66,16 @@ const make = Effect.gen(function* () {
         : [candidate.userId];
     const accounts = yield* lockAccounts(db, ids, "share");
     const account = accounts.find(({ userId }) => userId === candidate.userId);
-    if (!account?.enabled) return undefined;
+    if (!account?.enabled || account.state !== "active") return undefined;
     const [session] = yield* sql<{ readonly expiresAtEpochMs: number }>`
       SELECT (extract(epoch FROM expires_at) * 1000)::double precision AS "expiresAtEpochMs"
       FROM ws_connect_sessions
       WHERE token_digest = ${digest} AND user_id = ${candidate.userId}
       FOR SHARE
     `;
-    const subjectEnabled = accounts.find(({ userId }) => userId === subjectId)?.enabled;
+    // Pending and closed accounts keep their rows; to this API they do not exist.
+    const subject = accounts.find(({ userId }) => userId === subjectId);
+    const subjectEnabled = subject?.state === "active" ? subject.enabled : undefined;
     return (
       session && {
         userId: account.userId,
