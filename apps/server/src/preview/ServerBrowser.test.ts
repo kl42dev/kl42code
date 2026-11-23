@@ -37,6 +37,7 @@ import { beforeEach, expect, vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as ModelGateway from "../gateway/ModelGateway.ts";
 import * as Broker from "../mcp/PreviewAutomationBroker.ts";
 import * as DesktopChannel from "./DesktopBrowserChannel.ts";
 import * as Manager from "./Manager.ts";
@@ -538,6 +539,7 @@ const dependencies = Layer.mergeAll(
   }),
   PreviewAgentActivity.layer,
 ).pipe(
+  Layer.provideMerge(ModelGateway.layer),
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-server-browser-" })),
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
@@ -561,6 +563,15 @@ const viewerInput = (tabId: string, canOperate: boolean) => ({
   maxWidth: 1280,
   maxHeight: 800,
   quality: 70,
+});
+const gatewayPort = Effect.gen(function* () {
+  const gateway = yield* ModelGateway.ModelGateway;
+  const grant = yield* gateway.acquireGrant({
+    instanceId: ProviderInstanceId.make("preview-fixture"),
+    protocol: "responses",
+    routeIds: ["kimi-k3.1-pro"],
+  });
+  return Number(new URL(grant.baseUrl).port);
 });
 /** Fills a viewer's output with frames; resolves once every one of them is acknowledged. */
 const stallViewer = (viewer: ServerBrowser.ServerBrowserViewer) => {
@@ -641,6 +652,113 @@ it.effect("tells the desktop once per thread when its agent turns start and end"
     expect(yield* Queue.take(turns)).toEqual([threadId, false]);
     expect(yield* Queue.size(turns)).toBe(0);
   }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.live.each([false, true])("preview_open refuses a reserved port with tab reuse %s", (reuse) =>
+  Effect.gen(function* () {
+    const { broker, tabId } = yield* ready;
+    const port = yield* gatewayPort;
+    const result = yield* broker
+      .invoke<PreviewAutomationStatus>({
+        scope,
+        ...(reuse ? { tabId } : {}),
+        operation: "open",
+        input: { url: `http://127.0.0.1:${port}/`, reuseExistingTab: reuse, show: false },
+      })
+      .pipe(Effect.result);
+    expect(result).toMatchObject({
+      _tag: "Failure",
+      failure: {
+        _tag: "PreviewAutomationExecutionError",
+        reason: `Port ${port} is this T3 Code server's own port.`,
+      },
+    });
+    expect(contexts).toHaveLength(1);
+    expect(contexts[0]!.page.goto).not.toHaveBeenCalled();
+  }).pipe(Effect.provide(layer)),
+);
+
+it.live("preview_navigate refuses environment ports and equivalent loopback URLs", () =>
+  Effect.gen(function* () {
+    const { broker, tabId } = yield* ready;
+    const port = yield* gatewayPort;
+    const targets = [
+      { kind: "environment-port", port },
+      ...[
+        "localhost",
+        "LOCALHOST",
+        "localhost.",
+        "dev.localhost",
+        "127.0.0.1",
+        "127.0.0.1.",
+        "127.1",
+        "127.000.000.001",
+        "0x7f000001",
+        "127.0.0.2",
+        "0.0.0.0",
+        "[::]",
+        "[::1]",
+        "[::ffff:127.0.0.1]",
+        "[::ffff:7f00:1]",
+      ].map((host) => ({ kind: "url", url: `http://${host}:${port}/` })),
+    ];
+    for (const target of targets) {
+      const result = yield* broker
+        .invoke<PreviewAutomationStatus>({
+          scope,
+          tabId,
+          operation: "navigate",
+          input: { target },
+        })
+        .pipe(Effect.result);
+      expect(result, JSON.stringify(target)).toMatchObject({
+        _tag: "Failure",
+        failure: {
+          _tag: "PreviewAutomationExecutionError",
+          reason: `Port ${port} is this T3 Code server's own port.`,
+        },
+      });
+    }
+    expect(contexts[0]!.page.goto).not.toHaveBeenCalled();
+
+    const ordinary = [
+      `http://localhost:${port === 5173 ? 5174 : 5173}/`,
+      `https://example.test:${port}/`,
+    ];
+    for (const url of ordinary) {
+      yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        tabId,
+        operation: "navigate",
+        input: { url },
+      });
+      expect(contexts[0]!.page.goto).toHaveBeenLastCalledWith(url, expect.anything());
+    }
+  }).pipe(Effect.provide(layer)),
+);
+
+it.live("the viewer reports a reserved port refusal without navigating the page", () =>
+  Effect.gen(function* () {
+    const { browser, tabId } = yield* ready;
+    const port = yield* gatewayPort;
+    const viewer = yield* browser.attachViewer(viewerInput(tabId, true));
+    yield* viewer.input({ type: "takeControl" });
+    const manager = yield* Manager.PreviewManager;
+    const events = yield* manager.subscribeEvents;
+
+    yield* viewer.input({
+      type: "navigate",
+      url: `http://127.1:${port}/fixture?source=address-bar`,
+    });
+
+    expect(contexts[0]!.page.goto).not.toHaveBeenCalled();
+    expect(yield* PubSub.take(events)).toMatchObject({
+      type: "failed",
+      tabId,
+      url: `http://127.0.0.1:${port}`,
+      description: `Port ${port} is this T3 Code server's own port.`,
+    });
+  }).pipe(Effect.provide(layer)),
 );
 
 it.effect("preview_open reports its navigation timeout instead of the request budget", () =>
