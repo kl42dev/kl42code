@@ -10933,12 +10933,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 });
               }
             }
-            for (const [taskId, { report }] of reports ?? []) {
-              if (!notified.has(taskId) && !registered.has(taskId)) {
-                droppedTaskIds.add(taskId);
-                notices.set(taskId, { report });
-              }
-            }
             const incompleteRoot = messages
               .slice(lastCompleteFrame + 1)
               .find(isClaudeRootTurnFrame);
@@ -12863,7 +12857,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 query: input.query,
                 message,
                 replayed: true,
-                fromClosedProcess: closedProcessWakeFrames.has(message),
               });
             }
           }
@@ -12873,7 +12866,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               query: input.query,
               message,
               replayed: true,
-              fromClosedProcess: closedProcessWakeFrames.has(message),
             });
           }
         });
