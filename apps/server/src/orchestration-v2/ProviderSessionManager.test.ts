@@ -5029,6 +5029,27 @@ it.effect(
           }),
           runId: idAllocator.derive.run({ threadId, ordinal: 1 }),
         };
+        const notice = {
+          id: idAllocator.derive.turnItemFromProviderItem({
+            driver: CODEX_DRIVER,
+            nativeItemId: "closed-background-notice",
+          }),
+          threadId,
+          runId: null,
+          nodeId: null,
+          providerThreadId: providerThread.id,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed" as const,
+          title: "Command failed",
+          message: "The build failed (exit code 1).",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "system_notice" as const,
+        };
         const commandEvents = [
           {
             type: "turn_item.updated" as const,
@@ -5090,6 +5111,18 @@ it.effect(
             type: "turn_item.updated",
             driver: CODEX_DRIVER,
             sessionScoped: true,
+            turnItem: notice,
+          },
+          {
+            type: "turn_item.updated",
+            driver: CODEX_DRIVER,
+            sessionScoped: true,
+            turnItem: { ...notice, threadId: otherThreadId },
+          },
+          {
+            type: "turn_item.updated",
+            driver: CODEX_DRIVER,
+            sessionScoped: true,
             turnItem: { ...command, threadId: otherThreadId },
           },
           {
@@ -5130,6 +5163,10 @@ it.effect(
         assert.deepInclude(
           projection.turnItems.find((item) => item.id === anchored.id),
           { runId: anchored.runId, output: "retained" },
+        );
+        assert.deepInclude(
+          projection.turnItems.find((item) => item.id === notice.id),
+          { type: "system_notice", message: notice.message },
         );
         assert.isEmpty(projection.runs);
         const unrelated = yield* projectionStore.getThreadProjection(otherThreadId);
