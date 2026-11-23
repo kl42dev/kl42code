@@ -26,6 +26,8 @@ const MAX_DEPTH = 32;
 const MAX_NODES = 8_192;
 const MAX_BYTES = 16 * 1024 * 1024;
 const BASE64_BODY = /^[A-Za-z0-9+/_-]+={0,2}$/;
+const WRAPPED_BASE64_PREFIX_LINE = /^[A-Za-z0-9+/_-]{16,}$/;
+const WRAPPED_BASE64_CHARS = /^[A-Za-z0-9+/_=\r\n-]+$/;
 const PREVIEW_BASE64_BODY = /^[A-Za-z0-9+/_=\s-]*$/;
 const IMAGE_DATA_URL =
   /\bdata:image\/[\w!#$&^.+-]+(?:;[^\s,;'"<>\x60()[\]{}\\]+)*,[^\s'"<>\x60()[\]{}\\]*[^\s.,;:!?'"<>\x60()[\]{}\\]/gi;
@@ -56,21 +58,42 @@ function hasImageMime(record: UnknownRecord): boolean {
   });
 }
 
-function base64BodySize(value: string): number | undefined {
-  const length = value.length - (value.endsWith("==") ? 2 : value.endsWith("=") ? 1 : 0);
+function compactBase64BodySize(compact: string, requireStrictPadding: boolean): number | undefined {
+  const length = compact.length - (compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0);
   const remainder = length % 4;
   // Short URL-safe identifiers can look like a body but fail the final sextet's padding bits.
   if (
-    value.length < 64 &&
+    (requireStrictPadding || compact.length < 64) &&
     (length < 2 ||
       remainder === 1 ||
-      (length < value.length && value.length % 4 !== 0) ||
-      (remainder === 2 && !"AQgw".includes(value.charAt(length - 1))) ||
-      (remainder === 3 && !"AEIMQUYcgkosw048".includes(value.charAt(length - 1))))
+      (length < compact.length && compact.length % 4 !== 0) ||
+      (remainder === 2 && !"AQgw".includes(compact.charAt(length - 1))) ||
+      (remainder === 3 && !"AEIMQUYcgkosw048".includes(compact.charAt(length - 1))))
   ) {
     return undefined;
   }
-  return BASE64_BODY.test(value) ? Math.floor((length * 3) / 4) : undefined;
+  return BASE64_BODY.test(compact) ? Math.floor((length * 3) / 4) : undefined;
+}
+
+function base64BodySize(value: string): number | undefined {
+  if (!value.includes("\n") && !value.includes("\r")) {
+    return compactBase64BodySize(value, false);
+  }
+  // Line-wrapped base64 contains only base64 characters and line breaks, never spaces or punctuation.
+  if (!WRAPPED_BASE64_CHARS.test(value)) return undefined;
+  const trimmed = value.replace(/^(?:\r?\n)+|(?:\r?\n)+$/g, "");
+  if (trimmed.length === 0) return undefined;
+  const lines = trimmed.split(/\r?\n/);
+  if (lines.length === 1) {
+    return compactBase64BodySize(lines[0]!, false);
+  }
+  for (let index = 0; index < lines.length - 1; index += 1) {
+    if (!WRAPPED_BASE64_PREFIX_LINE.test(lines[index]!)) return undefined;
+  }
+  if (!BASE64_BODY.test(lines[lines.length - 1]!)) return undefined;
+  const compact = lines.join("");
+  if (/[+/]/.test(compact) && /[-_]/.test(compact)) return undefined;
+  return compactBase64BodySize(compact, true);
 }
 
 function spendText(value: string, budget: InspectionBudget): boolean {
