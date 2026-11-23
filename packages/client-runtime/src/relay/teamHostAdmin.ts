@@ -755,7 +755,10 @@ export function createTeamHostAdminController(input: {
     }
   }
 
-  const replaceEnrollment = (enrollment: TeamHostEnrollmentRecord) => {
+  const replaceEnrollment = (
+    enrollment: TeamHostEnrollmentRecord,
+    installationTeam?: WsConnectMyTeam | null,
+  ) => {
     const nextEnrollments = [
       ...(state.enrollments ?? []).filter(
         (item) => item.environmentId !== enrollment.environmentId,
@@ -768,7 +771,34 @@ export function createTeamHostAdminController(input: {
         cached.enrollments = nextEnrollments;
       }
     }
-    update({ enrollments: nextEnrollments });
+    const patch = { enrollments: nextEnrollments };
+    if (!installationTeam || state.installationHosts === null || !isInstallationAdminNow()) {
+      update(patch);
+      return;
+    }
+    const { environmentId, enrollmentId, revision, status } = enrollment;
+    const anchorTeam = {
+      teamId: installationTeam.id,
+      name: installationTeam.name,
+      archived: installationTeam.archivedAt !== null,
+    };
+    update({
+      ...patch,
+      installationHosts: [
+        ...state.installationHosts.filter(
+          (host) =>
+            host.environmentId !== environmentId || host.anchorTeam.teamId !== anchorTeam.teamId,
+        ),
+        {
+          environmentId,
+          enrollmentId,
+          revision,
+          status,
+          anchorTeam,
+          links: [{ ...anchorTeam, approvalId: null }],
+        },
+      ],
+    });
   };
 
   const readHost = (environmentId: EnvironmentId) => {
@@ -1486,14 +1516,17 @@ export function createTeamHostAdminController(input: {
           hostKeyThumbprint,
           teamId: team?.id ?? null,
         };
-        replaceEnrollment({
-          environmentId,
-          enrollmentId: challenge.enrollmentId,
-          revision: challenge.revision,
-          challengeExpiresAt: challenge.challengeExpiresAt,
-          status: "pending",
-          enrollment: null,
-        });
+        replaceEnrollment(
+          {
+            environmentId,
+            enrollmentId: challenge.enrollmentId,
+            revision: challenge.revision,
+            challengeExpiresAt: challenge.challengeExpiresAt,
+            status: "pending",
+            enrollment: null,
+          },
+          team,
+        );
         update({
           review: {
             ...approval,

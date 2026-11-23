@@ -264,7 +264,10 @@ function setupInstallation(overrides: Partial<TeamHostRelayAdmin> = {}) {
     listScopedEnrollments: async () => ({ teamId, enrollments: [] }),
     listInstallationHosts: async () => ({ hosts: [], nextCursor: null }),
     beginScoped: (headers, _teamId, environmentId, revision) =>
-      base.relay.begin(headers, environmentId, revision),
+      base.relay.begin(headers, environmentId, revision).then((challenge) => ({
+        ...challenge,
+        revision: revision + 1,
+      })),
     disableGlobal: async (_headers, enrollmentId, revision) => ({
       enrollmentId,
       status: "disabled",
@@ -2260,6 +2263,60 @@ describe("team host administration", () => {
         review,
         grants,
       });
+      unsubscribe();
+    },
+  );
+
+  it.each(["starting", "replacing"] as const)(
+    "shows the same pending enrollment in both views after %s it",
+    async (action) => {
+      const retiredId = "retired-enrollment";
+      const otherAnchor = { teamId: "team-2", name: "Beta", archived: false };
+      const oldRecord = {
+        environmentId,
+        enrollmentId: retiredId,
+        status: "pending",
+        revision: 2,
+      } as const;
+      const unrelatedRow = {
+        ...oldRecord,
+        enrollmentId: "another-team-enrollment",
+        anchorTeam: otherAnchor,
+        links: [{ ...otherAnchor, approvalId: null }],
+      };
+      const previous = action === "replacing" ? oldRecord : null;
+      const currentRows = previous
+        ? [
+            unrelatedRow,
+            { ...previous, anchorTeam: alphaAnchor, links: [{ ...alphaAnchor, approvalId: null }] },
+          ]
+        : [];
+      const { controller } = setupInstallation({
+        listInstallationHosts: async () => ({ hosts: currentRows, nextCursor: null }),
+        listScopedEnrollments: async () => ({
+          teamId,
+          enrollments: previous ? [{ ...previous, challengeExpiresAt, enrollment: null }] : [],
+        }),
+      });
+      const unsubscribe = controller.subscribe(() => {});
+      await controller.refresh();
+      await controller.select(environmentId);
+      await controller.begin(origins.join("\n"), "viewer");
+      const pending = {
+        environmentId,
+        enrollmentId,
+        status: "pending",
+        revision: (previous?.revision ?? 0) + 1,
+      };
+      expect(controller.getSnapshot().enrollments).toMatchObject([pending]);
+      const pendingRow = {
+        ...pending,
+        anchorTeam: alphaAnchor,
+        links: [{ ...alphaAnchor, approvalId: null }],
+      };
+      expect(controller.getSnapshot().installationHosts).toEqual(
+        previous ? [unrelatedRow, pendingRow] : [pendingRow],
+      );
       unsubscribe();
     },
   );
