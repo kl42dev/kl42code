@@ -8,6 +8,7 @@ import {
   selectablePrimaryChatEnvironments,
   shouldShowChatEnvironmentBadge,
   type ChatEnvironmentCandidate,
+  type ChatThreadClassificationContext,
   type PrimaryChatEnvironmentResolution,
   type SidebarRouteSyncState,
 } from "@t3tools/client-runtime/state/chat-mode";
@@ -30,10 +31,13 @@ import {
   readEnvironments,
   useEnvironments,
 } from "../state/environments";
+import { scopedProjectKey } from "@t3tools/client-runtime/environment";
+import { readProjects } from "../state/entities";
+import { environmentSummaries } from "../state/presentation";
 import { environmentCatalog } from "../connection/catalog";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { localEnvironmentIdAtom } from "../state/primaryEnvironment";
-import { serverEnvironment } from "../state/server";
+import { serverEnvironment, environmentServerConfigsAtom } from "../state/server";
 
 const lastKnownOfferChatAtom = createLastKnownOfferChatByEnvironmentAtom({
   catalogValueAtom: environmentCatalog.catalogValueAtom,
@@ -186,6 +190,22 @@ export function useChatEnvironments(chosenPrimary?: WebChatEnvironmentCandidate 
     showEnvironmentBadge,
     configuredPrimaryChatEnvironmentId,
     setPrimaryChatEnvironmentId,
+  };
+}
+
+export function readWebChatThreadContext(): ChatThreadClassificationContext {
+  return {
+    projectByKey: new Map(
+      readProjects().map((project) => [
+        scopedProjectKey({ environmentId: project.environmentId, projectId: project.id }),
+        project,
+      ]),
+    ),
+    serverConfigByEnvironmentId: appAtomRegistry.get(environmentServerConfigsAtom),
+    connectedEnvironmentIds: new Set(
+      appAtomRegistry.get(environmentSummaries.connectedEnvironmentIdsAtom),
+    ),
+    lastKnownOfferChatByEnvironmentId: appAtomRegistry.get(lastKnownOfferChatAtom),
   };
 }
 

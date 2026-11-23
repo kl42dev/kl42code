@@ -2115,12 +2115,12 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     navigateToThread(threadRef);
   };
 
-  // Snapshot navigation before partition mutation; background parks use a null plan.
+  // Code parks follow the scoped list; useThreadActions advances within Chat.
   const planForwardNavigation = (
     threadKey: string,
     coParkingKeys?: ReadonlySet<string>,
   ): (() => void) | null => {
-    if (readRouteThreadKey(router) !== threadKey) return null;
+    if (readRouteThreadKey(router) !== threadKey || getSidebarMode() === "chat") return null;
     const shell = threadByKeyRef.current.get(threadKey);
     const orderedKeys = orderedThreadKeysRef.current;
     const settledKeys = settledThreadKeysRef.current;
@@ -2133,15 +2133,16 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             (key) => !settledKeys.has(key) && !snoozedKeys.has(key) && !coParkingKeys?.has(key),
           ) ?? null);
     const nextThread = nextCardKey ? threadByKeyRef.current.get(nextCardKey) : null;
-    return nextThread
-      ? () => navigateToThread(scopeThreadRef(nextThread.environmentId, nextThread.id))
-      : shell && getSidebarMode() !== "chat"
-        ? () =>
-            void startThread({
-              mode: "code",
-              code: { projectRef: scopeProjectRef(shell.environmentId, shell.projectId) },
-            })
-        : () => void router.navigate({ to: "/" });
+    return () => {
+      if (getSidebarMode() === "chat") return;
+      if (nextThread) navigateToThread(scopeThreadRef(nextThread.environmentId, nextThread.id));
+      else if (shell) {
+        void startThread({
+          mode: "code",
+          code: { projectRef: scopeProjectRef(shell.environmentId, shell.projectId) },
+        });
+      } else void router.navigate({ to: "/" });
+    };
   };
 
   const attemptSettle = (
@@ -2153,7 +2154,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
       if (settlingThreadKeysRef.current.has(threadKey)) return;
       settlingThreadKeysRef.current.add(threadKey);
       const navigateAfterSettle = planForwardNavigation(threadKey, opts.coSettlingKeys);
-      const result = await settleThread(threadRef);
+      const result = await settleThread(threadRef, { coParkingKeys: opts.coSettlingKeys });
       settlingThreadKeysRef.current.delete(threadKey);
       if (result._tag === "Failure") {
         if (!isAtomCommandInterrupted(result)) {
@@ -2788,7 +2789,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     }
     snoozingThreadKeysRef.current.add(threadKey);
     const navigateAfterSnooze = planForwardNavigation(threadKey, opts.coSnoozingKeys);
-    const result = await snoozeThread(threadRef, preset.snoozedUntil);
+    const result = await snoozeThread(threadRef, preset.snoozedUntil, {
+      coParkingKeys: opts.coSnoozingKeys,
+    });
     snoozingThreadKeysRef.current.delete(threadKey);
     if (result._tag === "Failure") {
       return isAtomCommandInterrupted(result)
