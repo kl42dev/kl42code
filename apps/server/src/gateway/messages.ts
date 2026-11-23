@@ -51,8 +51,8 @@ interface FormattedMessagesError {
 }
 
 interface MessagesWireUsage {
-  readonly input_tokens?: number;
-  readonly output_tokens?: number;
+  readonly input_tokens: number;
+  readonly output_tokens: number;
   readonly cache_read_input_tokens?: number;
   readonly cache_creation_input_tokens?: number;
 }
@@ -658,9 +658,8 @@ function isUsageCount(value: number | undefined): value is number {
 function encodeMessagesUsage(
   usage: GatewayUsage | undefined,
 ): Result.Result<MessagesWireUsage, GatewayFailure> {
-  if (usage === undefined) return Result.succeed({});
   const { inputTokens, outputTokens, cachedInputTokens, cacheCreationTokens, reasoningTokens } =
-    usage;
+    usage ?? {};
   if (
     [inputTokens, outputTokens, cachedInputTokens, cacheCreationTokens, reasoningTokens].some(
       (value) => value !== undefined && !isUsageCount(value),
@@ -672,12 +671,12 @@ function encodeMessagesUsage(
     return Result.fail({ code: "invalid-upstream-response" });
   }
   const uncachedInput =
-    inputTokens !== undefined
-      ? inputTokens - (cachedInputTokens ?? 0) - (cacheCreationTokens ?? 0)
-      : undefined;
+    inputTokens === undefined
+      ? 0
+      : inputTokens - (cachedInputTokens ?? 0) - (cacheCreationTokens ?? 0);
   return Result.succeed({
-    ...(uncachedInput !== undefined ? { input_tokens: uncachedInput } : {}),
-    ...(outputTokens !== undefined ? { output_tokens: outputTokens } : {}),
+    input_tokens: uncachedInput,
+    output_tokens: outputTokens ?? 0,
     ...(cachedInputTokens !== undefined ? { cache_read_input_tokens: cachedInputTokens } : {}),
     ...(cacheCreationTokens !== undefined
       ? { cache_creation_input_tokens: cacheCreationTokens }

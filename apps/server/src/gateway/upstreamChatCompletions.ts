@@ -283,17 +283,6 @@ function parseChatUsage(
     reasoningTokens = parsedReasoning.success;
   }
 
-  if (
-    (cachedInputTokens !== undefined &&
-      inputTokens.success !== undefined &&
-      cachedInputTokens > inputTokens.success) ||
-    (reasoningTokens !== undefined &&
-      outputTokens.success !== undefined &&
-      reasoningTokens > outputTokens.success)
-  ) {
-    return Result.fail({ code: "invalid-upstream-response" });
-  }
-
   const usage: {
     inputTokens?: number;
     outputTokens?: number;
@@ -375,6 +364,19 @@ function createUpstreamChatCompletionsDecoder(
         if (stopReason === undefined) {
           return fail({ code: "invalid-upstream-response" });
         }
+        // The totals and their subsets can arrive in separate usage frames.
+        const { inputTokens, cachedInputTokens, outputTokens, reasoningTokens } =
+          observedUsage ?? {};
+        if (
+          (inputTokens !== undefined &&
+            cachedInputTokens !== undefined &&
+            cachedInputTokens > inputTokens) ||
+          (outputTokens !== undefined &&
+            reasoningTokens !== undefined &&
+            reasoningTokens > outputTokens)
+        ) {
+          return fail({ code: "invalid-upstream-response" });
+        }
         const events: GatewayEvent[] = [];
         if (!closeOpenBlocks(events)) {
           return fail({ code: "invalid-upstream-response" });
@@ -408,18 +410,7 @@ function createUpstreamChatCompletionsDecoder(
         const parsedUsage = parseChatUsage(parsed.usage);
         if (Result.isFailure(parsedUsage)) return fail(parsedUsage.failure);
         if (parsedUsage.success !== undefined) {
-          const merged = { ...observedUsage, ...parsedUsage.success };
-          if (
-            (merged.cachedInputTokens !== undefined &&
-              merged.inputTokens !== undefined &&
-              merged.cachedInputTokens > merged.inputTokens) ||
-            (merged.reasoningTokens !== undefined &&
-              merged.outputTokens !== undefined &&
-              merged.reasoningTokens > merged.outputTokens)
-          ) {
-            return fail({ code: "invalid-upstream-response" });
-          }
-          observedUsage = merged;
+          observedUsage = { ...observedUsage, ...parsedUsage.success };
         }
       }
 
