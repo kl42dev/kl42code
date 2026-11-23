@@ -978,4 +978,153 @@ describe("team host administration", () => {
       outcome: expectedPartial,
     });
   });
+
+  it("forgets a globally disabled enrollment across all cached teams and starts fresh scoped enrollment with revision 0 while keeping legacy v1 revision semantics", async () => {
+    const teamA = "11111111-1111-4111-8111-111111111111";
+    const teamB = "22222222-2222-4222-8222-222222222222";
+    const { registry, session, relay: baseRelay, host: baseHost } = setup();
+    let hostEnrollment: typeof enrollment | null = { ...enrollment, teamId: teamA };
+    let globalDisabled = false;
+    const beginScoped = vi.fn<NonNullable<TeamHostRelayAdmin["beginScoped"]>>(
+      async (_headers, selectedTeamId, envId, expectedRevision) => {
+        const header = Buffer.from(
+          JSON.stringify({ alg: "EdDSA", typ: TEAM_HOST_CHALLENGE_TYP }),
+        ).toString("base64url");
+        const claims = Buffer.from(
+          JSON.stringify({
+            iss: enrollment.relayIssuer,
+            aud: teamHostEnvironmentAudience(envId),
+            jti: "challenge-fresh",
+            iat: 1000,
+            exp: 1300,
+            sub: user.userId,
+            teamId: selectedTeamId,
+            enrollmentId: "enrollment-fresh",
+            environmentId: envId,
+          }),
+        ).toString("base64url");
+        return {
+          teamId: selectedTeamId,
+          environmentId: envId,
+          enrollmentId: "enrollment-fresh",
+          revision: expectedRevision + 1,
+          relayIssuer: enrollment.relayIssuer,
+          relayKeyThumbprint: "relay-fingerprint",
+          challengeExpiresAt,
+          challenge: Redacted.make(`${header}.${claims}.AA`),
+          relaySigningPublicKey: enrollment.relaySigningPublicKey,
+        };
+      },
+    );
+    const relay: TeamHostRelayAdmin = {
+      ...baseRelay,
+      capabilities: vi.fn(async () => ({ teamsV1: true, teamHostLinksV1: true })),
+      listMyTeams: vi.fn(async () => [
+        { id: teamA, name: "Alpha", archivedAt: null, legacyDefault: true, role: "admin" as const },
+        { id: teamB, name: "Beta", archivedAt: null, legacyDefault: false, role: "admin" as const },
+      ]),
+      listTeamMembers: vi.fn(async () => []),
+      listTeamDirectory: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        hosts: [],
+        links: globalDisabled
+          ? []
+          : [
+              {
+                teamId: selectedTeamId,
+                environmentId,
+                enrollmentId,
+                approvalId: selectedTeamId === teamA ? null : "approval-b-1",
+                profile: "viewer" as const,
+                permissions: TEAM_HOST_PERMISSIONS.viewer,
+              },
+            ],
+      })),
+      listScopedEnrollments: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        enrollments: selectedTeamId === teamA && !globalDisabled ? [active] : [],
+      })),
+      listScopedGrants: vi.fn(async (_headers, selectedTeamId) => ({
+        approvalId: selectedTeamId === teamA ? null : "approval-b-1",
+        grants: [
+          {
+            teamId: selectedTeamId,
+            enrollmentId,
+            approvalId: selectedTeamId === teamA ? null : "approval-b-1",
+            accountId: user.userId,
+            grantId: `grant-${selectedTeamId}`,
+            version: 1,
+            enabled: true,
+            profile: "viewer" as const,
+            permissions: TEAM_HOST_PERMISSIONS.viewer,
+          },
+        ],
+      })),
+      disableGlobal: vi.fn(async () => {
+        globalDisabled = true;
+        return { enrollmentId, revision: 3, status: "disabled" as const };
+      }),
+      beginScoped,
+    };
+    const host: TeamHostTrustedAdmin = {
+      ...baseHost,
+      supportsLinkApproval: true,
+      status: vi.fn(async () => ({
+        enrollment: hostEnrollment,
+        hostKeyThumbprint,
+        links: [],
+      })),
+      unlink: vi.fn(async () => {
+        hostEnrollment = null;
+      }),
+    };
+
+    const controller = createTeamHostAdminController({
+      relay,
+      registry,
+      session,
+      host: () => host,
+    });
+    await controller.refresh();
+    await controller.select(environmentId);
+    // Visit Beta so Beta's link and grants are cached before global disable.
+    await controller.selectTeam(teamB);
+    expect(controller.getSnapshot().teamLinks?.map((l) => l.enrollmentId)).toEqual([enrollmentId]);
+    expect(controller.getSnapshot().grants).toHaveLength(1);
+
+    // Return to Alpha, disable globally, unlink host, and immediately start a fresh enrollment.
+    await controller.selectTeam(teamA);
+    await controller.disable(enrollmentId, 2);
+    expect(controller.getSnapshot().enrollments).toEqual([]);
+    expect(controller.getSnapshot().teamLinks).toEqual([]);
+
+    await controller.unlink(enrollmentId);
+    await controller.begin(origins.join("\n"), "viewer");
+    expect(beginScoped).toHaveBeenCalledWith(
+      { authorization: "Bearer relay-session" },
+      teamA,
+      environmentId,
+      0,
+    );
+
+    // Switching back to Beta must not resurface the retired enrollment's cached link or grants.
+    await controller.selectTeam(teamB);
+    expect(controller.getSnapshot().teamLinks).toEqual([]);
+    expect(controller.getSnapshot().grants).toBeNull();
+
+    // Legacy v1 replacement keeps its incremented revision semantics.
+    const legacy = setup();
+    await legacy.startReview();
+    await legacy.controller.accept();
+    await legacy.controller.complete(hostKeyThumbprint);
+    await legacy.controller.disable(enrollmentId, 2);
+    await legacy.controller.unlink(enrollmentId);
+    legacy.relay.begin.mockClear();
+    await legacy.controller.begin(origins.join("\n"), "viewer");
+    expect(legacy.relay.begin).toHaveBeenCalledWith(
+      { authorization: "Bearer relay-session" },
+      environmentId,
+      3,
+    );
+  });
 });

@@ -1028,10 +1028,12 @@ export function createTeamHostAdminController(input: {
         if (current.enrollment) {
           throw new TeamHostAdminError({ reason: "staleVersion" });
         }
+        const scopedExpectedRevision =
+          existing?.status === "disabled" ? 0 : (existing?.revision ?? 0);
         const challenge = await scope.relay(
           (headers) =>
             state.multiTeamSupported && team && relay.beginScoped
-              ? relay.beginScoped(headers, team.id, environmentId, existing?.revision ?? 0)
+              ? relay.beginScoped(headers, team.id, environmentId, scopedExpectedRevision)
               : relay.begin(headers, environmentId, existing?.revision ?? 0),
           relay.isUnauthorized,
         );
@@ -1169,25 +1171,37 @@ export function createTeamHostAdminController(input: {
         )
           return;
         if (state.multiTeamSupported && relay.disableGlobal) {
-          const disabled = await relayScope.relay(
+          await relayScope.relay(
             (headers) =>
               relay.disableGlobal!(headers, enrollment.enrollmentId, enrollment.revision),
             relay.isUnauthorized,
           );
-          replaceEnrollment({
-            ...enrollment,
-            status: disabled.status,
-            revision: disabled.revision,
-          });
-          expireReview();
-          clearPendingLink();
+          for (const cached of teamCache.values()) {
+            if (cached.links) {
+              cached.links = cached.links.filter((link) => link.enrollmentId !== enrollmentId);
+            }
+            if (cached.enrollments) {
+              cached.enrollments = cached.enrollments.filter(
+                (item) => item.enrollmentId !== enrollmentId,
+              );
+            }
+          }
           for (const key of grantCache.keys()) {
             if (key.endsWith(`/${encodeURIComponent(enrollmentId)}`)) grantCache.delete(key);
           }
+          expireReview();
+          clearPendingLink();
+          if (hostLinkSecret?.enrollmentId === enrollmentId) {
+            clearHostLinkReviewState();
+          }
           update({
+            enrollments:
+              state.enrollments?.filter((item) => item.enrollmentId !== enrollmentId) ??
+              state.enrollments,
             teamLinks:
               state.teamLinks?.filter((link) => link.enrollmentId !== enrollmentId) ??
               state.teamLinks,
+            ...(state.selectedEnrollmentId === enrollmentId ? { selectedEnrollmentId: null } : {}),
             grants: null,
             grantsApprovalId: null,
             grantError: null,
