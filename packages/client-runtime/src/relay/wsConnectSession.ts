@@ -189,20 +189,21 @@ export function createWsConnectSessionController({
   async function readCapabilities(
     target: RelayBinding,
   ): Promise<WsConnectSettingsResult<WsConnectCapabilities>> {
-    registry.set(wsConnectSettingsCapabilitiesAtom, {
-      ...capabilities(),
-      pending: true,
-      issue: null,
-    });
+    const previous = capabilities();
+    registry.set(wsConnectSettingsCapabilitiesAtom, { ...previous, pending: true, issue: null });
     try {
       const discovered = await target.client.discover();
       if (binding !== target) return wsConnectSettingsStale;
-      const value = usesInvitations() ? { ...discovered, accountAdminV2: true } : discovered;
+      const latest = capabilities();
+      const value =
+        latest.value !== previous.value && latest.legacyWriteBlocked
+          ? { ...discovered, accountAdminV2: true }
+          : discovered;
       registry.set(wsConnectSettingsCapabilitiesAtom, {
-        ...capabilities(),
         value,
         pending: false,
         issue: null,
+        legacyWriteBlocked: value.accountAdminV2 === true && latest.legacyWriteBlocked,
       });
       return wsConnectSettingsOk(value);
     } catch (error) {

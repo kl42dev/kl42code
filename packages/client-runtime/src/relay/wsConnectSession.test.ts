@@ -654,6 +654,24 @@ describe("WS Connect upgraded settings", () => {
     expect(fetch.mock.calls).toHaveLength(3);
   });
 
+  it("returns to legacy settings when discovery reports an older relay at the same address", async () => {
+    const { controller, fetch, registry } = fixture();
+    fetch
+      .mockResolvedValueOnce(capabilities())
+      .mockResolvedValueOnce(auth(admin, firstToken))
+      .mockResolvedValueOnce(error(404))
+      .mockResolvedValueOnce(
+        Response.json({ user: { ...member, enabled: true } }, { status: 201 }),
+      );
+    await controller.discoverSettings();
+    await controller.signIn(credentials);
+    await controller.discoverSettings();
+    await controller.createUser({ username: member.username, password });
+
+    expect(registry.get(wsConnectSettingsCapabilitiesAtom).value).toEqual({});
+    expect(fetch.mock.calls[3]?.[0]).toBe(`${origin}/v1/ws-connect/admin/users`);
+  });
+
   it("only persists the completed session during invitation sign-in", async () => {
     const save = vi.fn(async () => "saved" as const);
     const { controller, fetch, state } = fixture({

@@ -31,6 +31,7 @@ import { WsConnectActivation } from "./WsConnectActivation";
 import { WsConnectAudit } from "./WsConnectAudit";
 import { WsConnectClosedLibraries } from "./WsConnectClosedLibraries";
 import { WsConnectSessions } from "./WsConnectSessions";
+import { WsConnectIssueMessage } from "./WsConnectSettingsParts";
 import { WsConnectTeams } from "./WsConnectTeams";
 
 export function WsConnectAccountSettings() {
@@ -64,6 +65,28 @@ export function WsConnectAccountSettings() {
             state={state}
             capabilities={capabilities.value}
           />
+        ) : null}
+        {origin && capabilities.pending && !capabilities.value ? (
+          <p role="status" className="text-sm text-muted-foreground">
+            {gt("Checking which settings this relay supports…")}
+          </p>
+        ) : null}
+        {origin && capabilities.issue ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <WsConnectIssueMessage issue={capabilities.issue} />
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => void wsConnectController.discoverSettings()}
+            >
+              {gt("Retry checking settings")}
+            </Button>
+          </div>
+        ) : null}
+        {capabilities.legacyWriteBlocked && state.account?.role === "admin" ? (
+          <p role="status" className="text-sm">
+            {gt("Use an invitation to add a member or help them reset their password.")}
+          </p>
         ) : null}
         <AccountStatus state={state} onRestoreRetry={wsConnectController.refreshSession} />
       </div>
@@ -238,7 +261,7 @@ function AccountPanel({
                 </div>
               ) : null}
               {capabilities && !invitations ? (
-                <UsersPanel
+                <LegacyUsersPanel
                   controller={controller}
                   account={account}
                   users={state.users}
@@ -285,7 +308,7 @@ function AccountPanel({
   );
 }
 
-function UsersPanel({
+function LegacyUsersPanel({
   controller,
   account,
   users,
