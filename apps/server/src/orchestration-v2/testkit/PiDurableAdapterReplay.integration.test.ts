@@ -55,6 +55,7 @@ import { serveHost } from "../../../../../packages/provider-pi-durable/src/host/
 import { makeManagedRuntime } from "../../../../../packages/provider-pi-durable/src/host/models.ts";
 import { nativeHome } from "../../../../../packages/provider-pi-durable/src/testkit/nativeFixture.ts";
 import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachmentStore.ts";
+import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as PiDurableHostLifecycle from "../../provider/PiDurableHostLifecycle.ts";
 import * as PiDurableRuntimeAvailability from "../../provider/PiDurableRuntimeAvailability.ts";
 import * as PiDurableProviderManagement from "../../provider/PiDurableProviderManagement.ts";
@@ -264,6 +265,7 @@ for (const restrict of [false, true]) {
                   resolve: Effect.succeed(staged),
                   verifyRetained: () => Promise.resolve(),
                 }),
+                SqlitePersistence.layerMemory,
               ]),
             ),
           ),

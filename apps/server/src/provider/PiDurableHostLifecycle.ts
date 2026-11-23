@@ -42,6 +42,7 @@ import * as Stream from "effect/Stream";
 import { isPiDurableRuntimeUnavailable } from "../../../../packages/provider-pi-durable/runtime/unavailable.ts";
 import { SERVICE_LAUNCHER_CONTEXT_ENV, SERVICE_UNIT_ENV } from "../cloud/serviceProtocol.ts";
 import type { ShutdownDisposition } from "../cloud/updateHandoff.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as RuntimeAvailability from "./PiDurableRuntimeAvailability.ts";
 import type { StagedPiDurableRuntime } from "./pinnedPiDurableRuntime.ts";
 
@@ -118,6 +119,7 @@ const make = Effect.gen(function* () {
   const platform = yield* HostProcess.Platform;
   const environment = yield* HostProcess.Environment;
   const runtimeAvailability = yield* RuntimeAvailability.PiDurableRuntimeAvailability;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
   const requiresScope =
     platform === "linux" &&
     (environment[SERVICE_LAUNCHER_CONTEXT_ENV] !== undefined ||
@@ -228,6 +230,16 @@ const make = Effect.gen(function* () {
     yield* Effect.forEach(ids, (id) => monitor(id, false), { discard: true });
   });
 
+  const requireAdmissionOpen = Effect.fn("PiDurableHostLifecycle.requireAdmissionOpen")(function* (
+    instanceId: ProviderInstanceId,
+  ) {
+    if (closing) return yield* new HostError({ code: "stopping" });
+    const hold = yield* projections
+      .getProviderHostQueueHold(instanceId)
+      .pipe(Effect.mapError(() => new HostError({ code: "unreachable" })));
+    if (hold !== undefined) return yield* new HostError({ code: "stopping" });
+  });
+
   const launchHost = Effect.fn("PiDurableHostLifecycle.launchHost")(function* (
     staged: StagedPiDurableRuntime,
     input: HostLaunchInput,
@@ -245,7 +257,8 @@ const make = Effect.gen(function* () {
     if (requiresScope && launch.unit === undefined) {
       return yield* new HostError({ code: "independent-scope-unavailable" });
     }
-    if (closing || signal.aborted) return yield* new HostError({ code: "stopping" });
+    yield* requireAdmissionOpen(input.instanceId);
+    if (signal.aborted) return yield* new HostError({ code: "stopping" });
     return yield* Effect.try({
       try: () => spawnHost(launch.command, launch.args, input, env),
       catch: () => new HostError({ code: "launch-failed" }),
@@ -259,7 +272,7 @@ const make = Effect.gen(function* () {
     requireIdle,
   }: Parameters<PiDurableHostLifecycle["Service"]["startOrAttach"]>[0]) {
     if (!enabled) return undefined;
-    if (closing) return yield* new HostError({ code: "stopping" });
+    yield* requireAdmissionOpen(instanceId);
     const staged = yield* runtimeAvailability.resolve;
     if (staged === "unsupported-platform" || staged === "development-disabled") {
       return yield* new HostError({ code: staged });
@@ -305,7 +318,8 @@ const make = Effect.gen(function* () {
     "PiDurableHostLifecycle.connectNative",
   )(
     function* ({ instanceId, enabled, expectedEpoch }) {
-      if (!enabled || closing) return yield* new HostError({ code: "stopping" });
+      if (!enabled) return yield* new HostError({ code: "stopping" });
+      yield* requireAdmissionOpen(instanceId);
       const current = nativePeers.get(instanceId);
       const host = supervisor(instanceId);
       if (current !== undefined && !current.peer.isClosed()) {
@@ -438,6 +452,8 @@ const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(PiDurableHostLifecycle, make);
+export const layer = Layer.effect(PiDurableHostLifecycle, make).pipe(
+  Layer.provide(ProjectionStore.layer),
+);
 
 export const layerWithRuntime = layer.pipe(Layer.provideMerge(RuntimeAvailability.layer));

@@ -47,6 +47,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { makeRestoreMissingWorktree } from "../workspace/restoreMissingWorktree.ts";
 import type * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as EventSink from "./EventSink.ts";
+import { holdStartingProviderHostRun } from "./holdStartingProviderHostRun.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
@@ -547,6 +548,22 @@ export const layer: Layer.Layer<
       const providerThread = projection.providerThreads.find(
         (candidate) => candidate.id === run.providerThreadId,
       );
+      const managedHost = providerThread?.driver === PI_DURABLE_DRIVER;
+      const requeueIfHostHeld = Effect.fn("ProviderTurnStartService.requeueIfHostHeld")(
+        function* () {
+          if (
+            !managedHost ||
+            (yield* projectionStore.getProviderHostQueueHold(run.providerInstanceId)) === undefined
+          )
+            return false;
+          yield* holdStartingProviderHostRun(run, projection.turnItems).pipe(
+            Effect.provideService(EventSink.EventSinkV2, eventSink),
+            Effect.provideService(IdAllocator.IdAllocatorV2, idAllocator),
+          );
+          return true;
+        },
+      );
+      if (managedHost && (yield* requeueIfHostHeld())) return;
       const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
       const checkpointScope = projection.checkpointScopes.find(
         (candidate) => candidate.id === rootNode?.checkpointScopeId,
@@ -974,6 +991,7 @@ export const layer: Layer.Layer<
         }),
       );
       if (sessionResult._tag === "Failure") {
+        if (managedHost && (yield* requeueIfHostHeld())) return;
         const failure = sessionResult.failure;
         const requiresSignIn =
           "cause" in failure &&
@@ -994,6 +1012,7 @@ export const layer: Layer.Layer<
       ) {
         const loaded = yield* Effect.result(load);
         if (loaded._tag === "Success") return loaded.success;
+        if (managedHost && (yield* requeueIfHostHeld())) return undefined;
         if (input.willRetry === true) return yield* loaded.failure;
         yield* settleStartFailure({
           signal: "provider-thread-load-failure",
@@ -2010,9 +2029,11 @@ export const layer: Layer.Layer<
         runId: run.id,
         activeAttemptId: attempt.id,
         expectedStatus: "starting",
+        ...(managedHost ? { unlessProviderHostQueueHeld: run.providerInstanceId } : {}),
         events,
       });
       if (!runningWrite.committed) {
+        if (managedHost) yield* requeueIfHostHeld();
         return;
       }
       // Delegated (app_owned) children run their own runs; routing them here ingests their items twice.

@@ -5174,16 +5174,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           SELECT DISTINCT queued.thread_id
           FROM orchestration_v2_projection_runs AS queued
           JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = queued.thread_id
-          WHERE queued.status = 'queued'
-            AND thread.deleted_at IS NULL AND thread.archived_at IS NULL
-            AND (queued.provider_instance_id = ${instanceId}
-              OR thread.provider_instance_id = ${instanceId}
-              OR EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_runs AS active
-                WHERE active.thread_id = queued.thread_id
-                  AND active.provider_instance_id = ${instanceId}
-                  AND active.status IN ('starting', 'running', 'waiting')
+          WHERE thread.deleted_at IS NULL AND thread.archived_at IS NULL
+            AND (
+              (queued.status = 'starting' AND queued.provider_instance_id = ${instanceId})
+              OR (queued.status = 'queued' AND (
+                queued.provider_instance_id = ${instanceId}
+                OR thread.provider_instance_id = ${instanceId}
+                OR EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs AS active
+                  WHERE active.thread_id = queued.thread_id
+                    AND active.provider_instance_id = ${instanceId}
+                    AND active.status IN ('starting', 'running', 'waiting')
+                )
               ))
+            )
           ORDER BY queued.thread_id
         `;
         return rows.map(({ thread_id }) => ThreadId.make(thread_id));

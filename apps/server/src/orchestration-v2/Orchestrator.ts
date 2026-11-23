@@ -164,6 +164,7 @@ import {
   isUndeliveredMailboxSteer,
 } from "./NotificationMailbox.ts";
 import { EventSinkV2, type ProviderHostQueueResume } from "./EventSink.ts";
+import { holdStartingProviderHostRun } from "./holdStartingProviderHostRun.ts";
 import {
   decideGuestMessageSend,
   guestShareAfterCancelledSend,
@@ -17670,6 +17671,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   );
                 if (projection.thread.deletedAt !== null || projection.thread.archivedAt !== null)
                   return;
+                for (const run of projection.runs) {
+                  if (run.status !== "starting" || run.providerInstanceId !== instanceId) continue;
+                  yield* Effect.gen(function* () {
+                    const { turnItems } = yield* projectionStore.getThreadRecords(
+                      threadId,
+                      ["turnItems"],
+                      {
+                        turnItemTypes: ["user_message"],
+                        turnItemRunIds: [run.id],
+                      },
+                    );
+                    yield* holdStartingProviderHostRun(run, turnItems).pipe(
+                      Effect.provideService(EventSinkV2, eventSink),
+                      Effect.provideService(IdAllocator.IdAllocatorV2, idAllocator),
+                    );
+                  }).pipe(
+                    Effect.mapError(
+                      (cause) => new OrchestratorProjectionError({ threadId, cause }),
+                    ),
+                  );
+                }
                 const entireQueue =
                   projection.thread.providerInstanceId === instanceId ||
                   latestExecutedRun(projection.runs)?.providerInstanceId === instanceId;

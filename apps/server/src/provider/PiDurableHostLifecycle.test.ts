@@ -10,7 +10,9 @@ import {
   ChatFileAttachment,
   ChatImageAttachment,
   DEFAULT_SERVER_SETTINGS,
+  CommandId,
   MessageId,
+  ProjectId,
   ProviderInstanceId,
   RunAttemptId,
   RunId,
@@ -18,6 +20,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import {
   hostSupported,
   isHostError,
@@ -41,6 +44,7 @@ import * as Path from "effect/Path";
 import * as Option from "effect/Option";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { ExitCode } from "effect/process/ChildProcessSpawner";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import { parseNativeBindingId } from "../../../../packages/provider-pi-durable/src/server/nativeIds.ts";
 import { openFixtureSession } from "../../../../packages/provider-pi-durable/src/testkit/adapterFixture.ts";
@@ -49,6 +53,11 @@ import { resolveAttachmentPath } from "../attachmentStore.ts";
 import { SERVICE_LAUNCHER_CONTEXT_ENV } from "../cloud/serviceProtocol.ts";
 import * as ServerConfig from "../config.ts";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
+import { EffectOutboxV2 } from "../orchestration-v2/EffectOutbox.ts";
+import { OrchestrationEffectWorkerV2 } from "../orchestration-v2/EffectWorker.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { ProcessRunner } from "../processRunner.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { PiDurableDriver } from "./Drivers/PiDurableDriver.ts";
@@ -59,6 +68,7 @@ import * as PiDurableRuntimeAvailability from "./PiDurableRuntimeAvailability.ts
 import { makePiDurableRuntimeResource } from "./testFixtures/piDurableRuntimeResource.ts";
 
 vi.mock("node:fs/promises", { spy: true });
+vi.mock("node:child_process", { spy: true });
 
 const live = it.live.skipIf(!hostSupported);
 const instanceId = ProviderInstanceId.make("pi-lifecycle-test");
@@ -185,6 +195,7 @@ it.effect.skipIf(!hostSupported)(
           ),
         ),
       ).pipe(
+        Effect.provide(SqlitePersistence.layerMemory),
         Effect.provideService(ProviderHost.ProviderHost, {
           paths,
         } as ProviderHost.ProviderHost["Service"]),
@@ -223,7 +234,10 @@ it.effect.skipIf(!hostSupported)(
         expect(yield* lifecycle.status(instanceId)).toBeUndefined();
       }).pipe(
         Effect.provide(
-          PiDurableHostLifecycle.layerWithRuntime.pipe(Layer.provide(runtimeConfig(paths, true))),
+          PiDurableHostLifecycle.layerWithRuntime.pipe(
+            Layer.provide(runtimeConfig(paths, true)),
+            Layer.provide(SqlitePersistence.layerMemory),
+          ),
         ),
         Effect.provideService(ProviderHost.ProviderHost, {
           paths,
@@ -426,6 +440,7 @@ for (const [candidate, reason] of [
         Effect.provide(
           PiDurableProviderManagement.layer.pipe(
             Layer.provideMerge(PiDurableHostLifecycle.layerWithRuntime),
+            Layer.provide(SqlitePersistence.layerMemory),
             Layer.provide([
               ServerSettingsService.layerTest(settings),
               Layer.mock(OrchestratorV2)({ withProviderQueuesHeld: (_id, stop) => stop }),
@@ -487,7 +502,9 @@ live("requires a shared independent scope to launch a managed Linux host", () =>
       expect(failure.code).toBe("independent-scope-unavailable");
       expect(sharedOptions).toEqual([true]);
     }).pipe(
-      Effect.provide(fixtureRuntimeLayer(executable)),
+      Effect.provide(
+        fixtureRuntimeLayer(executable).pipe(Layer.provide(SqlitePersistence.layerMemory)),
+      ),
       Effect.provideService(ProviderHost.ProviderHost, {
         paths,
       } as ProviderHost.ProviderHost["Service"]),
@@ -503,6 +520,144 @@ live("requires a shared independent scope to launch a managed Linux host", () =>
       }),
     );
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+live("keeps a pending start queued after Stop without launching another host epoch", () =>
+  Effect.gen(function* () {
+    const paths = yield* makeTestPaths();
+    const executable = yield* HostProcess.ExecutablePath;
+    const fixture = yield* Effect.acquireRelease(
+      Effect.sync(() => hostFixture(executable)),
+      (child) => Effect.promise(() => child.close()),
+    );
+    const oldHost = yield* Effect.promise(() =>
+      makeHostSupervisor(paths, instanceId).startOrAttach(
+        { enabled: true, runtime, offer: PI_DURABLE_CODING_OFFER },
+        fixture.launch,
+      ),
+    );
+    if (oldHost === undefined) throw new Error("Missing fixture host");
+    const expectedEpoch = oldHost.epoch;
+    yield* Effect.promise(() => oldHost.detach());
+
+    yield* Effect.gen(function* () {
+      const database = yield* SqlClient.SqlClient;
+      const lifecycle = yield* PiDurableHostLifecycle.PiDurableHostLifecycle;
+      using spawned = vi.spyOn(NodeChildProcess, "spawn");
+      const epochs: string[] = [];
+      const adapter = ProviderAdapterRegistry.layerSingle({
+        instanceId,
+        driver: PI_DURABLE_DRIVER,
+        getCapabilities: () =>
+          Effect.succeed(PiDurableServer.makePiDurableSessionRuntime.capabilities),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+        openSession: Effect.fn("PiDurableHostLifecycleTest.openSession")(function* (open) {
+          const connected = yield* lifecycle
+            .connectNative({ instanceId, enabled: true })
+            .pipe(Effect.result);
+          if (Result.isSuccess(connected)) epochs.push(connected.success.epoch);
+          return yield* new ProviderAdapter.ProviderAdapterOpenSessionError({
+            providerSessionId: open.providerSessionId,
+            driver: PI_DURABLE_DRIVER,
+            cause: Result.isFailure(connected)
+              ? connected.failure
+              : "Fixture opened a replacement host",
+          });
+        }),
+      });
+      const settings = ServerSettingsService.layerTest({
+        providerInstances: { [instanceId]: { driver: PI_DURABLE_DRIVER, enabled: true } },
+      });
+      const orchestration = ProviderReplayHarness.layerWithRegistry(
+        { name: "pi-durable-pending-start", runtimePolicyOverride: { cwd: paths.cwd } },
+        adapter,
+        { databaseLayer: Layer.succeed(SqlClient.SqlClient, database), runEffectWorker: false },
+      );
+      yield* Effect.gen(function* () {
+        const management = yield* PiDurableProviderManagement.PiDurableProviderManagement;
+        const orchestrator = yield* OrchestratorV2;
+        const worker = yield* OrchestrationEffectWorkerV2;
+        const outbox = yield* EffectOutboxV2;
+        const threadId = ThreadId.make("thread:pending-host-start");
+        const commandId = CommandId.make("command:start-before-stop");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("command:create-before-stop"),
+          threadId,
+          projectId: ProjectId.make("project:pending-host-start"),
+          title: "Pending host start",
+          modelSelection: { instanceId, model: "fixture/model" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId,
+          threadId,
+          messageId: MessageId.make("message:start-before-stop"),
+          text: "Queued before Stop",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const [start] = (yield* outbox.listByCommandId(commandId)).filter(
+          ({ request }) => request.type === "provider-turn.start",
+        );
+        expect(start?.status).toBe("pending");
+
+        expect((yield* management.stop({ instanceId, expectedEpoch })).host.phase).toBe("stopping");
+        expect(yield* Effect.promise(async () => fixture.childExit)).toMatchObject({ code: 0 });
+        yield* worker.drain();
+
+        const { runs, turnItems } = yield* orchestrator.getThreadProjection(threadId);
+        expect.soft(runs).toMatchObject([{ status: "queued", queueHeld: true, startedAt: null }]);
+        expect.soft(turnItems.find((item) => item.type === "user_message")).toMatchObject({
+          inputIntent: "queued_turn",
+          status: "pending",
+        });
+        expect.soft(Option.getOrUndefined(yield* outbox.get(start!.id))?.status).toBe("cancelled");
+        expect.soft(epochs).toEqual([]);
+        expect.soft(yield* lifecycle.status(instanceId)).toBeUndefined();
+        const connected = yield* lifecycle
+          .connectNative({ instanceId, enabled: true })
+          .pipe(Effect.result);
+        if (Result.isSuccess(connected)) {
+          const index = spawned.mock.calls.findLastIndex(
+            ([command, args]) =>
+              command === executable && Array.isArray(args) && args[0] === fixtureEntry,
+          );
+          const result = spawned.mock.results[index];
+          if (result?.type === "return") {
+            const child = result.value;
+            const exited = new Promise<void>((resolve) => {
+              if (child.exitCode !== null || child.signalCode !== null) resolve();
+              else child.once("exit", () => resolve());
+            });
+            yield* lifecycle.stop(instanceId, connected.success.epoch);
+            yield* Effect.promise(() => exited);
+          }
+        }
+        expect(Result.isFailure(connected) ? connected.failure.code : "opened").toBe("stopping");
+      }).pipe(
+        Effect.provide(
+          PiDurableProviderManagement.layer.pipe(
+            Layer.provide(settings),
+            Layer.provideMerge(orchestration),
+          ),
+        ),
+      );
+    }).pipe(
+      Effect.provide(fixtureRuntimeLayer(executable)),
+      Effect.provideService(ProviderHost.ProviderHost, {
+        paths,
+      } as ProviderHost.ProviderHost["Service"]),
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, SqlitePersistence.layerMemory))),
 );
 
 live("attaches to a running Linux host without preparing a scope", () =>
@@ -532,7 +687,9 @@ live("attaches to a running Linux host without preparing a scope", () =>
       yield* lifecycle.stop(instanceId, attached!.epoch);
       expect(yield* Effect.promise(async () => fixture.childExit)).toMatchObject({ code: 0 });
     }).pipe(
-      Effect.provide(fixtureRuntimeLayer(executable)),
+      Effect.provide(
+        fixtureRuntimeLayer(executable).pipe(Layer.provide(SqlitePersistence.layerMemory)),
+      ),
       Effect.provideService(ProviderHost.ProviderHost, {
         paths,
       } as ProviderHost.ProviderHost["Service"]),
@@ -581,6 +738,7 @@ for (const intent of ["quit", "detach", "update"] as const) {
         Effect.provide(
           PiDurableHostLifecycle.layerWithRuntime.pipe(
             Layer.provide(ServerConfig.layerTest(paths.cwd, paths.baseDir)),
+            Layer.provide(SqlitePersistence.layerMemory),
           ),
         ),
         Effect.provideService(ProviderHost.ProviderHost, {
@@ -623,7 +781,10 @@ const makeNativeTestHost = Effect.fn("PiDurableHostLifecycleTest.makeNativeTestH
   } as ProviderHost.ProviderHost["Service"]);
   const makeClient = Effect.fn("PiDurableHostLifecycleTest.makeClient")(function* () {
     const context = yield* Layer.build(
-      fixtureRuntimeLayer(executable, entry).pipe(Layer.provide(hostLayer)),
+      fixtureRuntimeLayer(executable, entry).pipe(
+        Layer.provide(hostLayer),
+        Layer.provide(SqlitePersistence.layerMemory),
+      ),
     );
     const lifecycle = yield* Effect.provide(PiDurableHostLifecycle.PiDurableHostLifecycle, context);
     const connect: Parameters<typeof openFixtureSession>[0] = (expectedEpoch) =>

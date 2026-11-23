@@ -150,6 +150,8 @@ export interface EventSinkV2Shape {
     readonly runId: RunId;
     readonly activeAttemptId: RunAttemptId;
     readonly expectedStatus: OrchestrationV2Run["status"];
+    readonly unlessProviderHostQueueHeld?: ProviderInstanceId;
+    readonly cancelProviderStart?: boolean;
     /** Also refuse while this run interrupt request is stored without its result. */
     readonly unlessInterruptRequested?: {
       readonly requestId: OrchestrationV2TurnItem["id"];
@@ -593,7 +595,11 @@ const layerBase: Layer.Layer<
             if (
               current === undefined ||
               current.status !== input.expectedStatus ||
-              current.active_attempt_id !== input.activeAttemptId
+              current.active_attempt_id !== input.activeAttemptId ||
+              (input.unlessProviderHostQueueHeld !== undefined &&
+                (yield* projectionStore.getProviderHostQueueHold(
+                  input.unlessProviderHostQueueHeld,
+                )) !== undefined)
             ) {
               return {
                 committed: false as const,
@@ -630,11 +636,22 @@ const layerBase: Layer.Layer<
             });
             const outcomes = yield* applyStoredEvents(storedEvents);
             yield* effectOutbox.enqueue(input.effects ?? []);
-            return { committed: true as const, storedEvents, outcomes };
+            const cancelledEffectIds =
+              input.cancelProviderStart === true
+                ? yield* effectOutbox.cancelUnsettled({
+                    threadId: input.threadId,
+                    runId: input.runId,
+                    effectTypes: ["provider-turn.start"],
+                    reason: "The provider host queue is held.",
+                  })
+                : [];
+            return { committed: true as const, storedEvents, outcomes, cancelledEffectIds };
           }),
           (result) =>
             Effect.gen(function* () {
               if (!result.committed) return;
+              if (result.cancelledEffectIds.length > 0)
+                yield* effectOutbox.signalCancellations(result.cancelledEffectIds);
               if (input.effects !== undefined && input.effects.length > 0) {
                 yield* effectOutbox.notifyAvailable(input.effects.length);
               }

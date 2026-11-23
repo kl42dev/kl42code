@@ -821,6 +821,7 @@ const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
   Layer.provideMerge(
     Layer.mergeAll(AcpRegistrySupport.layerFromHost, PiDurableHostLifecycle.layerWithRuntime).pipe(
       Layer.provide(ProviderHostLive.layer),
+      Layer.provide(SqlitePersistence.layerConfig),
     ),
   ),
   Layer.provideMerge(
