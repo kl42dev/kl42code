@@ -580,7 +580,25 @@ export function stripUnservedProviderTurnItemImageBytes(
         ? item
         : { ...item, title, summary, ...(detail === undefined ? {} : { detail }) };
     }
-    default:
+    case "user_message":
+    case "assistant_message":
+    case "reasoning":
+    case "proposed_plan":
+    case "todo_list":
+    case "file_change":
+    case "file_search":
+    case "web_search":
+    case "checkpoint":
+    case "run_interrupt_request":
+    case "run_interrupt_result":
+    case "handoff":
+    case "fork":
+    case "thread_created":
+    case "secret_request":
+    case "link_request":
+    case "subagent":
       return item;
+    default:
+      return item satisfies never;
   }
 }
