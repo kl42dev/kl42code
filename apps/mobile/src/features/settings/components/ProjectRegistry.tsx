@@ -6,7 +6,6 @@ import type {
 } from "@t3tools/contracts/connectRegistry";
 import type { LibraryRevisionSummary, LibrarySelectionEntry } from "@t3tools/contracts/library";
 import {
-  describeConnectRegistrySpace,
   describePlacementObservation,
   findRegistryPlacement,
   registryEntryPublication,
@@ -46,7 +45,8 @@ export function ProjectRegistry(props: ProjectRegistryProps) {
   const gt = useGT();
   const [workflow, state] = useConnectRegistryWorkflow();
   const { scopeVersion } = state;
-  const spaceText = useRegistrySpaceText()(describeConnectRegistrySpace(state));
+  const ready = state.availability.status === "ready";
+  const spaceText = useRegistrySpaceText()(state.spaceDescriptor);
   return (
     <View className="gap-3 border-t border-border-subtle pt-3">
       <Text className="text-sm font-t3-semibold text-foreground">
@@ -59,12 +59,29 @@ export function ProjectRegistry(props: ProjectRegistryProps) {
       </Text>
       <ConnectRegistryStatus state={state} onRefresh={() => void workflow.refresh(scopeVersion)} />
       <RegistrySpacePicker
-        state={state}
+        space={state.space}
+        teamAvailable={state.teamAvailable}
+        teamScopes={state.teamScopes}
+        teamChoices={state.teamChoices}
+        activeTeamChoice={state.activeTeamChoice}
+        teamsStatus={state.teamsStatus}
         onSelect={(nextSpace) => void workflow.selectSpace(scopeVersion, nextSpace)}
         onRetryTeams={() => void workflow.retryTeams(scopeVersion)}
       />
-      <RegistryManagementNotice state={state} />
-      <RegistryRemovalConfirm state={state} workflow={workflow} />
+      <RegistryManagementNotice
+        ready={ready}
+        canManage={state.canManage}
+        spaceDescriptor={state.spaceDescriptor}
+      />
+      <RegistryRemovalConfirm
+        removal={state.removal}
+        spaceDescriptor={state.spaceDescriptor}
+        busy={state.busy}
+        ready={ready}
+        canManage={state.canManage}
+        scopeVersion={scopeVersion}
+        workflow={workflow}
+      />
       <ProjectRegistryForm
         key={scopeVersion}
         {...props}
@@ -110,7 +127,11 @@ function ProjectRegistryForm(
           <Text className="text-xs font-t3-semibold text-foreground">
             {gt("Desired selection")}
           </Text>
-          <SelectionEntries state={state} entries={linked.project.desiredSelection} />
+          <SelectionEntries
+            packages={state.packages}
+            revisions={state.revisions}
+            entries={linked.project.desiredSelection}
+          />
           <Button
             tone="secondary"
             disabled={manageDisabled || props.savedEntries === null}
@@ -278,7 +299,9 @@ export function ObservationLine(props: {
 }
 
 export function SelectionEntries(props: {
-  readonly state: ConnectRegistryState;
+  readonly packages: ConnectRegistryState["packages"];
+  readonly revisions: ConnectRegistryState["revisions"];
+  readonly busy?: boolean;
   readonly entries: ReadonlyArray<LibrarySelectionEntry>;
   readonly onRemove?: (index: number) => void;
 }) {
@@ -286,6 +309,7 @@ export function SelectionEntries(props: {
   if (props.entries.length === 0) {
     return <Text className="text-xs text-foreground-muted">{gt("No revisions selected.")}</Text>;
   }
+  const listing = { packages: props.packages, revisions: props.revisions };
   return (
     <View className="gap-2">
       {props.entries.map((entry, index) => (
@@ -296,14 +320,14 @@ export function SelectionEntries(props: {
           <Text selectable className="text-xs text-foreground-muted">
             {entry.packageId} · {entry.revisionId} ·{" "}
             {entry.componentIds?.join(", ") ?? gt("Whole package")}
-            {registryEntryPublication(props.state, entry) === "unpublished"
+            {registryEntryPublication(listing, entry) === "unpublished"
               ? ` · ${gt("not in registry")}`
               : ""}
           </Text>
           {props.onRemove ? (
             <Button
               tone="secondary"
-              disabled={props.state.busy}
+              disabled={props.busy}
               onPress={() => props.onRemove?.(index)}
               label={gt("Remove")}
             />
@@ -386,7 +410,9 @@ function ProjectDraftEditor(props: {
         disabled={state.busy}
       />
       <SelectionEntries
-        state={state}
+        packages={state.packages}
+        revisions={state.revisions}
+        busy={state.busy}
         entries={draft.entries}
         onRemove={(index) => workflow.removeDraftEntry(scopeVersion, index)}
       />

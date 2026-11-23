@@ -1,7 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { LibraryRevisionSummary } from "@t3tools/contracts/library";
-import { describeConnectRegistrySpace } from "@t3tools/client-runtime/state/connectRegistry";
 import { supportsLibraryPortable } from "@t3tools/client-runtime/state/libraryWorkflow";
 import { useGT } from "gt-react-native";
 import { View } from "react-native";
@@ -35,7 +34,7 @@ export function RegistryPublish(props: {
     enabled: portable,
   });
   const { scopeVersion } = state;
-  const spaceText = useRegistrySpaceText()(describeConnectRegistrySpace(state));
+  const spaceText = useRegistrySpaceText()(state.spaceDescriptor);
   const publisherText = useRevisionPublisherText();
   if (!portable) return null;
   const ready = state.availability.status === "ready";
@@ -51,7 +50,12 @@ export function RegistryPublish(props: {
         onRefresh={() => void workflow.refresh(scopeVersion, PUBLISH_LISTS)}
       />
       <RegistrySpacePicker
-        state={state}
+        space={state.space}
+        teamAvailable={state.teamAvailable}
+        teamScopes={state.teamScopes}
+        teamChoices={state.teamChoices}
+        activeTeamChoice={state.activeTeamChoice}
+        teamsStatus={state.teamsStatus}
         onSelect={(space) => void workflow.selectSpace(scopeVersion, space, PUBLISH_LISTS)}
         onRetryTeams={() => void workflow.retryTeams(scopeVersion)}
       />

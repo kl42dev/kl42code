@@ -218,6 +218,7 @@ export interface ConnectRegistryState {
   readonly teamsStatus: ConnectRegistryTeamsStatus;
   readonly activeTeam: WsConnectMyTeam | null;
   readonly activeTeamChoice: ConnectRegistryTeamChoice | null;
+  readonly spaceDescriptor: ConnectRegistrySpaceDescriptor;
   readonly canManage: boolean;
   readonly availability: ConnectRegistryAvailability;
   readonly refreshing: boolean;
@@ -1577,6 +1578,10 @@ function scopeChanged(previous: RegistrySelection, next: RegistrySelection): boo
 
 function combineState(
   selection: RegistrySelection,
+  derived: {
+    readonly activeTeamChoice: ConnectRegistryTeamChoice | null;
+    readonly spaceDescriptor: ConnectRegistrySpaceDescriptor;
+  },
   shared: ConnectRegistrySpaceSnapshot,
   panel: PanelState,
   announcesSharedNotice: boolean,
@@ -1584,9 +1589,7 @@ function combineState(
   const { account, space } = selection;
   const signedIn = account !== null;
   const teamChoices = signedIn ? selection.teamChoices : EMPTY_TEAM_CHOICES;
-  const activeTeamChoice = signedIn
-    ? (teamChoices.find((choice) => choice.scope === space) ?? null)
-    : null;
+  const { activeTeamChoice, spaceDescriptor } = derived;
   const activeTeam = activeTeamChoice?.team ?? null;
   const visibleRefreshError =
     signedIn &&
@@ -1605,6 +1608,7 @@ function combineState(
     teamsStatus: signedIn ? selection.teamsStatus : "idle",
     activeTeam,
     activeTeamChoice,
+    spaceDescriptor,
     canManage: effectiveCanManage(selection),
     availability: signedIn ? shared.availability : { status: "signed-out" },
     refreshing: signedIn ? shared.refreshing : false,
@@ -1624,6 +1628,25 @@ function combineState(
   };
 }
 
+function deriveSelectionDescriptor(selection: RegistrySelection): {
+  readonly activeTeamChoice: ConnectRegistryTeamChoice | null;
+  readonly spaceDescriptor: ConnectRegistrySpaceDescriptor;
+} {
+  const signedIn = selection.account !== null;
+  const teamChoices = signedIn ? selection.teamChoices : EMPTY_TEAM_CHOICES;
+  const activeTeamChoice = signedIn
+    ? (teamChoices.find((choice) => choice.scope === selection.space) ?? null)
+    : null;
+  return {
+    activeTeamChoice,
+    spaceDescriptor: describeConnectRegistrySpace({
+      space: selection.space,
+      teamChoices,
+      activeTeamChoice,
+    }),
+  };
+}
+
 /**
  * Registry views share the selected space and per-account/space listings in one store, while each
  * view owns its interactive review/draft state. A scope version invalidates callbacks from a render
@@ -1638,6 +1661,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
   let panel = emptyPanelState(0);
   let storeScopeVersion = sharedStore.scopeVersion;
   let lastSelection = selection;
+  let lastDerived = deriveSelectionDescriptor(selection);
   let lastShared = sharedStore.getSnapshot(selection.account, selection.space);
   let lastPanel = panel;
   let lastAnnouncesNotice = sharedStore.shouldAnnounceNotice(
@@ -1645,7 +1669,7 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     selection.space,
     panelId,
   );
-  let state = combineState(selection, lastShared, panel, lastAnnouncesNotice);
+  let state = combineState(selection, lastDerived, lastShared, panel, lastAnnouncesNotice);
   const listeners = new Set<() => void>();
   let detachSelection: (() => void) | null = null;
   let detachShared: (() => void) | null = null;
@@ -1665,11 +1689,14 @@ export function createConnectRegistryWorkflow(options: ConnectRegistryWorkflowOp
     ) {
       return false;
     }
+    if (selection !== lastSelection) {
+      lastDerived = deriveSelectionDescriptor(selection);
+    }
     lastSelection = selection;
     lastShared = shared;
     lastPanel = panel;
     lastAnnouncesNotice = announcesNotice;
-    state = combineState(selection, shared, panel, announcesNotice);
+    state = combineState(selection, lastDerived, shared, panel, announcesNotice);
     return true;
   };
   const emit = () => {

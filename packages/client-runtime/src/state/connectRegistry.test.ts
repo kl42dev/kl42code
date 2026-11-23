@@ -2818,6 +2818,70 @@ describe("createConnectRegistryWorkflow", () => {
         }),
       ),
   );
+
+  it.effect(
+    "preserves picker, space descriptor, and list identities across panel-only edits and removal confirmations",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const alphaTeam: WsConnectMyTeam = {
+            id: "11111111-1111-4111-8111-111111111111",
+            name: "Alpha",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "admin",
+          };
+          const alphaScope = connectRegistryTeamScope(alphaTeam.id);
+          const { workflow, signIn } = yield* harness({
+            "GET /v1/registry": () =>
+              json(200, { ...capabilities, teamScopes: true, publisherAttribution: true }),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: [alphaTeam] }),
+            "GET /v1/registry/packages": () =>
+              json(200, {
+                packages: [{ packageId, revisionCount: 1, latestPublishedAt: summary.publishedAt }],
+                nextCursor: null,
+              }),
+            [`GET /v1/registry/packages/${packageId}/revisions`]: () =>
+              json(200, { revisions: [summary], nextCursor: null }),
+            "GET /v1/registry/projects": () =>
+              json(200, { projects: [project(1)], nextCursor: null }),
+          });
+
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          yield* Effect.promise(() =>
+            workflow.selectSpace(workflow.getSnapshot().scopeVersion, alphaScope),
+          );
+          yield* Effect.promise(() =>
+            workflow.openPackage(workflow.getSnapshot().scopeVersion, packageId),
+          );
+
+          const before = workflow.getSnapshot();
+          workflow.beginEdit(before.scopeVersion, project(1).projectId);
+          workflow.editDraft(before.scopeVersion, { name: "Updated" });
+          const afterDraft = workflow.getSnapshot();
+          expect(afterDraft.teamChoices).toBe(before.teamChoices);
+          expect(afterDraft.activeTeamChoice).toBe(before.activeTeamChoice);
+          expect(afterDraft.spaceDescriptor).toBe(before.spaceDescriptor);
+          expect(afterDraft.packages).toBe(before.packages);
+          expect(afterDraft.revisions).toBe(before.revisions);
+          expect(afterDraft.projects).toBe(before.projects);
+
+          workflow.requestRemoval(before.scopeVersion, {
+            kind: "revision",
+            packageId,
+            revisionId,
+          });
+          const afterRemoval = workflow.getSnapshot();
+          expect(afterRemoval.teamChoices).toBe(before.teamChoices);
+          expect(afterRemoval.activeTeamChoice).toBe(before.activeTeamChoice);
+          expect(afterRemoval.spaceDescriptor).toBe(before.spaceDescriptor);
+          expect(afterRemoval.packages).toBe(before.packages);
+          expect(afterRemoval.revisions).toBe(before.revisions);
+          expect(afterRemoval.projects).toBe(before.projects);
+        }),
+      ),
+  );
 });
 
 describe("describePlacementObservation", () => {

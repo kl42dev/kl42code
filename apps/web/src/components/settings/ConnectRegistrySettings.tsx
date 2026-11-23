@@ -2,7 +2,6 @@ import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts";
 import type { LibraryPackageId } from "@t3tools/contracts/library";
 import {
-  describeConnectRegistrySpace,
   describePlacementObservation,
   type ConnectRegistryState,
   type ConnectRegistryWorkflow,
@@ -35,10 +34,10 @@ export function ConnectRegistrySettings() {
   const gt = useGT();
   const [workflow, state] = useConnectRegistryWorkflow();
   const { scopeVersion, pull } = state;
-  const spaceText = useRegistrySpaceText()(describeConnectRegistrySpace(state));
+  const spaceText = useRegistrySpaceText()(state.spaceDescriptor);
   const publisherText = useRevisionPublisherText();
   const adminReason = useTeamAdminReason();
-  const manageReason = state.canManage ? undefined : adminReason(state);
+  const manageReason = state.canManage ? undefined : adminReason(state.spaceDescriptor);
   const { environments } = useEnvironments();
   const labels = new Map(environments.map((entry) => [entry.environmentId, entry.label]));
   const ready = state.availability.status === "ready";
@@ -53,55 +52,39 @@ export function ConnectRegistrySettings() {
           onRefresh={() => void workflow.refresh(scopeVersion)}
         />
         <RegistrySpacePicker
-          state={state}
+          space={state.space}
+          teamAvailable={state.teamAvailable}
+          teamScopes={state.teamScopes}
+          teamChoices={state.teamChoices}
+          activeTeamChoice={state.activeTeamChoice}
+          teamsStatus={state.teamsStatus}
           onSelect={(space) => void workflow.selectSpace(scopeVersion, space)}
           onRetryTeams={() => void workflow.retryTeams(scopeVersion)}
         />
-        <RegistryManagementNotice state={state} />
-        <RegistryRemovalConfirm state={state} workflow={workflow} />
+        <RegistryManagementNotice
+          ready={ready}
+          canManage={state.canManage}
+          spaceDescriptor={state.spaceDescriptor}
+        />
+        <RegistryRemovalConfirm
+          removal={state.removal}
+          spaceDescriptor={state.spaceDescriptor}
+          busy={state.busy}
+          ready={ready}
+          canManage={state.canManage}
+          scopeVersion={scopeVersion}
+          workflow={workflow}
+        />
         {ready && state.packages ? (
-          <div className="min-w-0 space-y-3 border-t border-border pt-3">
-            <p className="text-sm font-medium">{gt("Published packages")}</p>
-            {state.packages.items.length === 0 ? (
-              <p className="text-xs text-muted-foreground">
-                {gt(
-                  "Nothing published yet. Publish an inspected revision from a project's Library.",
-                )}
-              </p>
-            ) : null}
-            {state.packages.items.map((pkg) => (
-              <div key={pkg.packageId} className="min-w-0 space-y-2">
-                <div className="flex min-w-0 flex-wrap items-center gap-2">
-                  <span className="min-w-0 break-all text-xs text-muted-foreground">
-                    {pkg.packageId} ·{" "}
-                    {gt("{count} revisions", { count: String(pkg.revisionCount) })} ·{" "}
-                    <time dateTime={pkg.latestPublishedAt}>{pkg.latestPublishedAt}</time>
-                  </span>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={state.busy}
-                    onClick={() => void workflow.openPackage(scopeVersion, pkg.packageId)}
-                  >
-                    {gt("Show revisions")}
-                  </Button>
-                </div>
-                {state.revisions?.packageId === pkg.packageId ? (
-                  <RevisionList workflow={workflow} state={state} />
-                ) : null}
-              </div>
-            ))}
-            {state.packages.nextCursor ? (
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={state.busy}
-                onClick={() => void workflow.loadMorePackages(scopeVersion)}
-              >
-                {gt("Load more packages")}
-              </Button>
-            ) : null}
-          </div>
+          <PublishedPackagesList
+            packages={state.packages}
+            revisions={state.revisions}
+            busy={state.busy}
+            canManage={state.canManage}
+            manageReason={manageReason}
+            scopeVersion={scopeVersion}
+            workflow={workflow}
+          />
         ) : null}
         {pull ? (
           <div className="min-w-0 space-y-3 border-t border-border pt-3">
@@ -160,115 +143,217 @@ export function ConnectRegistrySettings() {
           </p>
         ) : null}
         {ready && state.projects ? (
-          <div className="min-w-0 space-y-3 border-t border-border pt-3">
-            <p className="text-sm font-medium">{gt("Registered projects")}</p>
-            {state.projects.items.length === 0 ? (
-              <p className="text-xs text-muted-foreground">{gt("No registered projects.")}</p>
-            ) : null}
-            {state.projects.items.map((project) => (
-              <div
-                key={project.projectId}
-                className="min-w-0 space-y-2 rounded-lg border border-border p-3"
-              >
-                <p className="break-all text-sm">
-                  {project.name} · {project.projectId} ·{" "}
-                  {gt("revision {revision}", { revision: String(project.revision) })}
-                </p>
-                {project.gitReference ? (
-                  <p className="break-all text-xs text-muted-foreground">
-                    {project.gitReference.remote}
-                    {project.gitReference.ref ? ` · ${project.gitReference.ref}` : ""}
-                    {project.gitReference.commit ? ` · ${project.gitReference.commit}` : ""}
-                  </p>
-                ) : null}
-                <p className="text-xs font-medium">{gt("Desired selection")}</p>
-                <SelectionEntries state={state} entries={project.desiredSelection} />
-                <p className="text-xs font-medium">{gt("Placements")}</p>
-                {project.placements.length === 0 ? (
-                  <p className="text-xs text-muted-foreground">{gt("No placements linked.")}</p>
-                ) : null}
-                {project.placements.map((placement) => {
-                  const observed = describePlacementObservation(project, placement);
-                  return (
-                    <div
-                      key={`${placement.environmentId}:${placement.localProjectId}`}
-                      className="flex min-w-0 flex-wrap items-center gap-2"
-                    >
-                      <span className="min-w-0 break-all text-xs text-muted-foreground">
-                        {labels.get(placement.environmentId as EnvironmentId) ??
-                          placement.environmentId}{" "}
-                        · {placement.localProjectId} · {placement.kind} ·{" "}
-                        {observed.status === "unreported"
-                          ? gt("No observation reported yet.")
-                          : `${observed.status} · ${observed.observedAt} · ${
-                              observed.current ? gt("current") : gt("desired changed since")
-                            }`}
-                      </span>
-                      <Button
-                        size="sm"
-                        variant="destructive-outline"
-                        disabled={state.busy || !state.canManage}
-                        title={manageReason}
-                        onClick={() =>
-                          workflow.requestRemoval(state.scopeVersion, {
-                            kind: "placement",
-                            projectId: project.projectId,
-                            environmentId: placement.environmentId as EnvironmentId,
-                            localProjectId: placement.localProjectId,
-                            expectedRevision: placement.revision,
-                          })
-                        }
-                      >
-                        {gt("Unlink")}
-                      </Button>
-                    </div>
-                  );
-                })}
-                <Button
-                  size="sm"
-                  variant="destructive-outline"
-                  disabled={state.busy || !state.canManage}
-                  title={manageReason}
-                  onClick={() =>
-                    workflow.requestRemoval(state.scopeVersion, {
-                      kind: "project",
-                      projectId: project.projectId,
-                      expectedRevision: project.revision,
-                    })
-                  }
-                >
-                  {gt("Remove registry project")}
-                </Button>
-              </div>
-            ))}
-            {state.projects.nextCursor ? (
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={state.busy}
-                onClick={() => void workflow.loadMoreProjects(scopeVersion)}
-              >
-                {gt("Load more projects")}
-              </Button>
-            ) : null}
-          </div>
+          <RegisteredProjectsList
+            projects={state.projects}
+            packages={state.packages}
+            revisions={state.revisions}
+            labels={labels}
+            busy={state.busy}
+            canManage={state.canManage}
+            manageReason={manageReason}
+            scopeVersion={scopeVersion}
+            workflow={workflow}
+          />
         ) : null}
       </div>
     </SettingsSection>
   );
 }
 
-function RevisionList(props: {
+function PublishedPackagesList(props: {
+  readonly packages: NonNullable<ConnectRegistryState["packages"]>;
+  readonly revisions: ConnectRegistryState["revisions"];
+  readonly busy: boolean;
+  readonly canManage: boolean;
+  readonly manageReason: string | undefined;
+  readonly scopeVersion: number;
   readonly workflow: ConnectRegistryWorkflow;
-  readonly state: ConnectRegistryState;
+}) {
+  const gt = useGT();
+  const { packages, revisions, busy, canManage, manageReason, scopeVersion, workflow } = props;
+  return (
+    <div className="min-w-0 space-y-3 border-t border-border pt-3">
+      <p className="text-sm font-medium">{gt("Published packages")}</p>
+      {packages.items.length === 0 ? (
+        <p className="text-xs text-muted-foreground">
+          {gt("Nothing published yet. Publish an inspected revision from a project's Library.")}
+        </p>
+      ) : null}
+      {packages.items.map((pkg) => (
+        <div key={pkg.packageId} className="min-w-0 space-y-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <span className="min-w-0 break-all text-xs text-muted-foreground">
+              {pkg.packageId} · {gt("{count} revisions", { count: String(pkg.revisionCount) })} ·{" "}
+              <time dateTime={pkg.latestPublishedAt}>{pkg.latestPublishedAt}</time>
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => void workflow.openPackage(scopeVersion, pkg.packageId)}
+            >
+              {gt("Show revisions")}
+            </Button>
+          </div>
+          {revisions?.packageId === pkg.packageId ? (
+            <RevisionList
+              revisions={revisions}
+              busy={busy}
+              canManage={canManage}
+              manageReason={manageReason}
+              scopeVersion={scopeVersion}
+              workflow={workflow}
+            />
+          ) : null}
+        </div>
+      ))}
+      {packages.nextCursor ? (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() => void workflow.loadMorePackages(scopeVersion)}
+        >
+          {gt("Load more packages")}
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+function RegisteredProjectsList(props: {
+  readonly projects: NonNullable<ConnectRegistryState["projects"]>;
+  readonly packages: ConnectRegistryState["packages"];
+  readonly revisions: ConnectRegistryState["revisions"];
+  readonly labels: ReadonlyMap<EnvironmentId, string>;
+  readonly busy: boolean;
+  readonly canManage: boolean;
+  readonly manageReason: string | undefined;
+  readonly scopeVersion: number;
+  readonly workflow: ConnectRegistryWorkflow;
+}) {
+  const gt = useGT();
+  const {
+    projects,
+    packages,
+    revisions,
+    labels,
+    busy,
+    canManage,
+    manageReason,
+    scopeVersion,
+    workflow,
+  } = props;
+  return (
+    <div className="min-w-0 space-y-3 border-t border-border pt-3">
+      <p className="text-sm font-medium">{gt("Registered projects")}</p>
+      {projects.items.length === 0 ? (
+        <p className="text-xs text-muted-foreground">{gt("No registered projects.")}</p>
+      ) : null}
+      {projects.items.map((project) => (
+        <div
+          key={project.projectId}
+          className="min-w-0 space-y-2 rounded-lg border border-border p-3"
+        >
+          <p className="break-all text-sm">
+            {project.name} · {project.projectId} ·{" "}
+            {gt("revision {revision}", { revision: String(project.revision) })}
+          </p>
+          {project.gitReference ? (
+            <p className="break-all text-xs text-muted-foreground">
+              {project.gitReference.remote}
+              {project.gitReference.ref ? ` · ${project.gitReference.ref}` : ""}
+              {project.gitReference.commit ? ` · ${project.gitReference.commit}` : ""}
+            </p>
+          ) : null}
+          <p className="text-xs font-medium">{gt("Desired selection")}</p>
+          <SelectionEntries
+            packages={packages}
+            revisions={revisions}
+            entries={project.desiredSelection}
+          />
+          <p className="text-xs font-medium">{gt("Placements")}</p>
+          {project.placements.length === 0 ? (
+            <p className="text-xs text-muted-foreground">{gt("No placements linked.")}</p>
+          ) : null}
+          {project.placements.map((placement) => {
+            const observed = describePlacementObservation(project, placement);
+            return (
+              <div
+                key={`${placement.environmentId}:${placement.localProjectId}`}
+                className="flex min-w-0 flex-wrap items-center gap-2"
+              >
+                <span className="min-w-0 break-all text-xs text-muted-foreground">
+                  {labels.get(placement.environmentId as EnvironmentId) ?? placement.environmentId}{" "}
+                  · {placement.localProjectId} · {placement.kind} ·{" "}
+                  {observed.status === "unreported"
+                    ? gt("No observation reported yet.")
+                    : `${observed.status} · ${observed.observedAt} · ${
+                        observed.current ? gt("current") : gt("desired changed since")
+                      }`}
+                </span>
+                <Button
+                  size="sm"
+                  variant="destructive-outline"
+                  disabled={busy || !canManage}
+                  title={manageReason}
+                  onClick={() =>
+                    workflow.requestRemoval(scopeVersion, {
+                      kind: "placement",
+                      projectId: project.projectId,
+                      environmentId: placement.environmentId as EnvironmentId,
+                      localProjectId: placement.localProjectId,
+                      expectedRevision: placement.revision,
+                    })
+                  }
+                >
+                  {gt("Unlink")}
+                </Button>
+              </div>
+            );
+          })}
+          <Button
+            size="sm"
+            variant="destructive-outline"
+            disabled={busy || !canManage}
+            title={manageReason}
+            onClick={() =>
+              workflow.requestRemoval(scopeVersion, {
+                kind: "project",
+                projectId: project.projectId,
+                expectedRevision: project.revision,
+              })
+            }
+          >
+            {gt("Remove registry project")}
+          </Button>
+        </div>
+      ))}
+      {projects.nextCursor ? (
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() => void workflow.loadMoreProjects(scopeVersion)}
+        >
+          {gt("Load more projects")}
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+function RevisionList(props: {
+  readonly revisions: NonNullable<ConnectRegistryState["revisions"]>;
+  readonly busy: boolean;
+  readonly canManage: boolean;
+  readonly manageReason: string | undefined;
+  readonly scopeVersion: number;
+  readonly workflow: ConnectRegistryWorkflow;
 }) {
   const gt = useGT();
   const publisherText = useRevisionPublisherText();
-  const adminReason = useTeamAdminReason();
-  const { workflow, state } = props;
-  const manageReason = state.canManage ? undefined : adminReason(state);
-  const revisions = state.revisions;
-  if (!revisions) return null;
+  const { revisions, busy, canManage, manageReason, scopeVersion, workflow } = props;
   return (
     <ul className="min-w-0 space-y-2 border-l border-border pl-3">
       {revisions.items.map((revision) => (
@@ -285,9 +370,9 @@ function RevisionList(props: {
             <Button
               size="sm"
               variant="outline"
-              disabled={state.busy}
+              disabled={busy}
               onClick={() =>
-                void workflow.previewPull(state.scopeVersion, {
+                void workflow.previewPull(scopeVersion, {
                   packageId: revision.packageId,
                   revisionId: revision.revisionId,
                 })
@@ -298,10 +383,10 @@ function RevisionList(props: {
             <Button
               size="sm"
               variant="destructive-outline"
-              disabled={state.busy || !state.canManage}
+              disabled={busy || !canManage}
               title={manageReason}
               onClick={() =>
-                workflow.requestRemoval(state.scopeVersion, {
+                workflow.requestRemoval(scopeVersion, {
                   kind: "revision",
                   packageId: revision.packageId as LibraryPackageId,
                   revisionId: revision.revisionId,
@@ -317,8 +402,8 @@ function RevisionList(props: {
         <Button
           size="sm"
           variant="outline"
-          disabled={state.busy}
-          onClick={() => void workflow.loadMoreRevisions(state.scopeVersion)}
+          disabled={busy}
+          onClick={() => void workflow.loadMoreRevisions(scopeVersion)}
         >
           {gt("Load more revisions")}
         </Button>

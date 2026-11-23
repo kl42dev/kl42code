@@ -1,13 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
 import { CommonActions, useNavigation } from "@react-navigation/native";
 import {
-  describeConnectRegistrySpace,
   registrySpaceLockedAtom,
   type ConnectRegistryAvailability,
   type ConnectRegistryFailure,
   type ConnectRegistrySpaceDescriptor,
   type ConnectRegistryState,
   type ConnectRegistryTeamChoice,
+  type ConnectRegistryTeamsStatus,
   type ConnectRegistryWorkflow,
 } from "@t3tools/client-runtime/state/connectRegistry";
 import type {
@@ -127,8 +127,7 @@ function useFailureText() {
 
 function useRegistrySpaceLabel() {
   const gt = useGT();
-  return (state: Pick<ConnectRegistryState, "space" | "teamChoices" | "activeTeamChoice">) => {
-    const descriptor = describeConnectRegistrySpace(state);
+  return (descriptor: ConnectRegistrySpaceDescriptor) => {
     switch (descriptor.kind) {
       case "private":
         return gt("Private Library");
@@ -218,8 +217,7 @@ export function useRevisionPublisherText() {
 
 export function useTeamAdminReason() {
   const gt = useGT();
-  return (state: Pick<ConnectRegistryState, "space" | "teamChoices" | "activeTeamChoice">) => {
-    const descriptor = describeConnectRegistrySpace(state);
+  return (descriptor: ConnectRegistrySpaceDescriptor) => {
     if (descriptor.kind === "private") return undefined;
     if (descriptor.kind === "team") {
       return gt(
@@ -234,16 +232,20 @@ export function useTeamAdminReason() {
 }
 
 export function RegistrySpacePicker(props: {
-  readonly state: ConnectRegistryState;
+  readonly space: ConnectRegistryScope;
+  readonly teamAvailable: boolean;
+  readonly teamScopes: boolean;
+  readonly teamChoices: ReadonlyArray<ConnectRegistryTeamChoice>;
+  readonly activeTeamChoice: ConnectRegistryTeamChoice | null;
+  readonly teamsStatus: ConnectRegistryTeamsStatus;
   readonly onSelect: (space: ConnectRegistryScope) => void;
   readonly onRetryTeams?: () => void;
 }) {
   const gt = useGT();
-  const spaceLabel = useRegistrySpaceLabel();
   const spaceLocked = useAtomValue(registrySpaceLockedAtom);
-  const teamsFailed = props.state.teamsStatus === "error";
-  const teamsLoading = props.state.teamsStatus === "loading";
-  if (!props.state.teamAvailable && !teamsFailed) return null;
+  const teamsFailed = props.teamsStatus === "error";
+  const teamsLoading = props.teamsStatus === "loading";
+  if (!props.teamAvailable && !teamsFailed) return null;
 
   const teamsRetryNotice = teamsFailed ? (
     <View className="gap-2">
@@ -259,24 +261,25 @@ export function RegistrySpacePicker(props: {
     </View>
   ) : null;
 
-  if (!props.state.teamAvailable) {
+  if (!props.teamAvailable) {
     return teamsRetryNotice;
   }
 
-  if (!props.state.teamScopes || props.state.teamChoices.length <= 1) {
-    const onlyChoice = props.state.teamChoices[0];
+  if (!props.teamScopes || props.teamChoices.length <= 1) {
+    const onlyChoice = props.teamChoices[0];
     const teamValue: ConnectRegistryScope = onlyChoice ? onlyChoice.scope : "team";
     const teamOptionLabel =
       onlyChoice && !onlyChoice.isUntouchedLegacyDefault
         ? gt("Team: {team}", { team: onlyChoice.displayName })
         : gt("Team Library");
+    const lockedLabel = props.space === "private" ? gt("Private Library") : teamOptionLabel;
     return (
       <View className="gap-2">
         <Text className="text-xs text-foreground-muted">{gt("Library space")}</Text>
         <View
           pointerEvents={spaceLocked ? "none" : "auto"}
           accessible={spaceLocked}
-          accessibilityLabel={spaceLocked ? spaceLabel(props.state) : undefined}
+          accessibilityLabel={spaceLocked ? lockedLabel : undefined}
           accessibilityState={{ disabled: spaceLocked }}
         >
           <SegmentedControl
@@ -284,7 +287,7 @@ export function RegistrySpacePicker(props: {
               { value: "private", label: gt("Private Library") },
               { value: teamValue, label: teamOptionLabel },
             ]}
-            selected={props.state.space}
+            selected={props.space}
             onSelect={props.onSelect}
           />
         </View>
@@ -298,19 +301,19 @@ export function RegistrySpacePicker(props: {
       ? gt("Team: {team} · Team admin", { team: choice.displayName })
       : gt("Team: {team} · Member", { team: choice.displayName });
   const privateOptionLabel = gt("Private Library · Only you");
-  const selectedDisplay = props.state.activeTeamChoice
-    ? formatTeamOption(props.state.activeTeamChoice)
+  const selectedDisplay = props.activeTeamChoice
+    ? formatTeamOption(props.activeTeamChoice)
     : privateOptionLabel;
   const actions = [
     {
       id: "private",
       title: privateOptionLabel,
-      state: props.state.space === "private" ? ("on" as const) : ("off" as const),
+      state: props.space === "private" ? ("on" as const) : ("off" as const),
     },
-    ...props.state.teamChoices.map((choice) => ({
+    ...props.teamChoices.map((choice) => ({
       id: choice.scope,
       title: formatTeamOption(choice),
-      state: props.state.space === choice.scope ? ("on" as const) : ("off" as const),
+      state: props.space === choice.scope ? ("on" as const) : ("off" as const),
     })),
   ];
 
@@ -349,11 +352,14 @@ export function RegistrySpacePicker(props: {
   );
 }
 
-export function RegistryManagementNotice({ state }: { readonly state: ConnectRegistryState }) {
+export function RegistryManagementNotice(props: {
+  readonly ready: boolean;
+  readonly canManage: boolean;
+  readonly spaceDescriptor: ConnectRegistrySpaceDescriptor;
+}) {
   const adminReason = useTeamAdminReason();
-  if (state.space === "private" || state.canManage || state.availability.status !== "ready")
-    return null;
-  const message = adminReason(state);
+  if (props.spaceDescriptor.kind === "private" || props.canManage || !props.ready) return null;
+  const message = adminReason(props.spaceDescriptor);
   if (!message) return null;
   return <Text className="text-xs text-foreground-muted">{message}</Text>;
 }
@@ -443,12 +449,17 @@ export function RevisionFileList(props: { readonly files: ReadonlyArray<LibraryR
 
 /** The second step of every irreversible registry action. */
 export function RegistryRemovalConfirm(props: {
-  readonly state: ConnectRegistryState;
+  readonly removal: ConnectRegistryState["removal"];
+  readonly spaceDescriptor: ConnectRegistrySpaceDescriptor;
+  readonly busy: boolean;
+  readonly ready: boolean;
+  readonly canManage: boolean;
+  readonly scopeVersion: number;
   readonly workflow: ConnectRegistryWorkflow;
 }) {
   const gt = useGT();
   const spaceLabel = useRegistrySpaceLabel();
-  const removal = props.state.removal;
+  const removal = props.removal;
   if (!removal) return null;
   const description =
     removal.kind === "revision"
@@ -471,22 +482,20 @@ export function RegistryRemovalConfirm(props: {
           );
   return (
     <View className="gap-2 rounded-xl border border-border-subtle p-3">
-      <Text className="text-xs text-foreground-muted">{spaceLabel(props.state)}</Text>
+      <Text className="text-xs text-foreground-muted">{spaceLabel(props.spaceDescriptor)}</Text>
       <Text selectable className="text-sm text-foreground">
         {description}
       </Text>
       <Button
         tone="danger"
-        disabled={
-          props.state.busy || props.state.availability.status !== "ready" || !props.state.canManage
-        }
-        onPress={() => void props.workflow.confirmRemoval(props.state.scopeVersion, removal)}
+        disabled={props.busy || !props.ready || !props.canManage}
+        onPress={() => void props.workflow.confirmRemoval(props.scopeVersion, removal)}
         label={removal.kind === "placement" ? gt("Unlink") : gt("Remove")}
       />
       <Button
         tone="secondary"
-        disabled={props.state.busy}
-        onPress={() => props.workflow.cancelRemoval(props.state.scopeVersion)}
+        disabled={props.busy}
+        onPress={() => props.workflow.cancelRemoval(props.scopeVersion)}
         label={gt("Keep")}
       />
     </View>

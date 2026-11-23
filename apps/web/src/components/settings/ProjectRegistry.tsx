@@ -2,7 +2,6 @@ import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import type { ConnectRegistryPlacementKind } from "@t3tools/contracts/connectRegistry";
 import type { LibraryRevisionSummary, LibrarySelectionEntry } from "@t3tools/contracts/library";
 import {
-  describeConnectRegistrySpace,
   describePlacementObservation,
   findRegistryPlacement,
   registryEntryPublication,
@@ -40,7 +39,8 @@ export function ProjectRegistry(props: ProjectRegistryProps) {
   const gt = useGT();
   const [workflow, state] = useConnectRegistryWorkflow();
   const { scopeVersion } = state;
-  const spaceText = useRegistrySpaceText()(describeConnectRegistrySpace(state));
+  const ready = state.availability.status === "ready";
+  const spaceText = useRegistrySpaceText()(state.spaceDescriptor);
   return (
     <div className="min-w-0 space-y-3 border-t border-border pt-3">
       <p className="text-sm font-medium">{spaceText.projectSectionHeading}</p>
@@ -51,12 +51,29 @@ export function ProjectRegistry(props: ProjectRegistryProps) {
       </p>
       <ConnectRegistryStatus state={state} onRefresh={() => void workflow.refresh(scopeVersion)} />
       <RegistrySpacePicker
-        state={state}
+        space={state.space}
+        teamAvailable={state.teamAvailable}
+        teamScopes={state.teamScopes}
+        teamChoices={state.teamChoices}
+        activeTeamChoice={state.activeTeamChoice}
+        teamsStatus={state.teamsStatus}
         onSelect={(nextSpace) => void workflow.selectSpace(scopeVersion, nextSpace)}
         onRetryTeams={() => void workflow.retryTeams(scopeVersion)}
       />
-      <RegistryManagementNotice state={state} />
-      <RegistryRemovalConfirm state={state} workflow={workflow} />
+      <RegistryManagementNotice
+        ready={ready}
+        canManage={state.canManage}
+        spaceDescriptor={state.spaceDescriptor}
+      />
+      <RegistryRemovalConfirm
+        removal={state.removal}
+        spaceDescriptor={state.spaceDescriptor}
+        busy={state.busy}
+        ready={ready}
+        canManage={state.canManage}
+        scopeVersion={scopeVersion}
+        workflow={workflow}
+      />
       <ProjectRegistryForm
         key={scopeVersion}
         {...props}
@@ -79,7 +96,7 @@ function ProjectRegistryForm(
   const { workflow, state, spaceText } = props;
   const { scopeVersion } = state;
   const adminReason = useTeamAdminReason();
-  const manageReason = state.canManage ? undefined : adminReason(state);
+  const manageReason = state.canManage ? undefined : adminReason(state.spaceDescriptor);
   const manageDisabled = state.busy || !state.canManage;
   const [name, setName] = useState("");
   const [git, setGit] = useState(EMPTY_GIT);
@@ -100,7 +117,11 @@ function ProjectRegistryForm(
           </p>
           <ObservationLine project={linked.project} placement={linked.placement} />
           <p className="text-xs font-medium">{gt("Desired selection")}</p>
-          <SelectionEntries state={state} entries={linked.project.desiredSelection} />
+          <SelectionEntries
+            packages={state.packages}
+            revisions={state.revisions}
+            entries={linked.project.desiredSelection}
+          />
           <div className="flex flex-wrap gap-2">
             <Button
               size="sm"
@@ -280,7 +301,9 @@ function ObservationLine(props: {
 }
 
 export function SelectionEntries(props: {
-  readonly state: ConnectRegistryState;
+  readonly packages: ConnectRegistryState["packages"];
+  readonly revisions: ConnectRegistryState["revisions"];
+  readonly busy?: boolean;
   readonly entries: ReadonlyArray<LibrarySelectionEntry>;
   readonly onRemove?: (index: number) => void;
 }) {
@@ -288,6 +311,7 @@ export function SelectionEntries(props: {
   if (props.entries.length === 0) {
     return <p className="text-xs text-muted-foreground">{gt("No revisions selected.")}</p>;
   }
+  const listing = { packages: props.packages, revisions: props.revisions };
   return (
     <ul className="min-w-0 space-y-2">
       {props.entries.map((entry, index) => (
@@ -298,7 +322,7 @@ export function SelectionEntries(props: {
           <span className="min-w-0 break-all text-xs text-muted-foreground">
             {entry.packageId} · {entry.revisionId} ·{" "}
             {entry.componentIds?.join(", ") ?? gt("Whole package")}
-            {registryEntryPublication(props.state, entry) === "unpublished"
+            {registryEntryPublication(listing, entry) === "unpublished"
               ? ` · ${gt("not in registry")}`
               : ""}
           </span>
@@ -306,7 +330,7 @@ export function SelectionEntries(props: {
             <Button
               size="sm"
               variant="outline"
-              disabled={props.state.busy}
+              disabled={props.busy}
               onClick={() => props.onRemove?.(index)}
             >
               {gt("Remove")}
@@ -380,7 +404,9 @@ function ProjectDraftEditor(props: {
         disabled={state.busy}
       />
       <SelectionEntries
-        state={state}
+        packages={state.packages}
+        revisions={state.revisions}
+        busy={state.busy}
         entries={draft.entries}
         onRemove={(index) => workflow.removeDraftEntry(scopeVersion, index)}
       />

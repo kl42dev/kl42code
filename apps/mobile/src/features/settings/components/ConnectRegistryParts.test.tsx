@@ -8,6 +8,7 @@ import type { LibraryPackageId, LibraryRevisionId } from "@t3tools/contracts/lib
 import type { WsConnectMyTeam } from "@t3tools/contracts/wsConnectAuth";
 import {
   connectRegistryTeamScope,
+  describeConnectRegistrySpace,
   formatConnectRegistryTeamChoices,
   type ConnectRegistryState,
   type ConnectRegistryWorkflow,
@@ -37,6 +38,7 @@ type CapturedButton = {
 
 const captured = vi.hoisted(() => ({
   menu: null as CapturedMenu | null,
+  menuRenders: 0,
   segmented: null as CapturedSegmented | null,
   buttons: new Map<string, CapturedButton>(),
   workflowState: null as ConnectRegistryState | null,
@@ -74,6 +76,7 @@ vi.mock("../../../components/ui/Button", () => ({
 }));
 vi.mock("../../../components/ui/Menu", () => ({
   Menu: (props: CapturedMenu & { readonly children?: ReactNode }) => {
+    captured.menuRenders += 1;
     captured.menu = {
       accessibilityLabel: props.accessibilityLabel,
       actions: props.actions,
@@ -146,6 +149,9 @@ function makeState(overrides: Partial<ConnectRegistryState> = {}): ConnectRegist
     overrides.activeTeamChoice !== undefined
       ? overrides.activeTeamChoice
       : (teamChoices.find((choice) => choice.scope === space) ?? null);
+  const spaceDescriptor =
+    overrides.spaceDescriptor ??
+    describeConnectRegistrySpace({ space, teamChoices, activeTeamChoice });
   return {
     accountId: "user-1",
     scopeVersion: 1,
@@ -157,6 +163,7 @@ function makeState(overrides: Partial<ConnectRegistryState> = {}): ConnectRegist
     teamsStatus: "ready",
     activeTeam: activeTeamChoice?.team ?? null,
     activeTeamChoice,
+    spaceDescriptor,
     canManage: true,
     availability: {
       status: "ready",
@@ -259,6 +266,7 @@ beforeEach(() => {
   root = createRoot(container);
   registry = AtomRegistry.make();
   captured.menu = null;
+  captured.menuRenders = 0;
   captured.segmented = null;
   captured.buttons.clear();
   captured.workflowState = null;
@@ -270,13 +278,24 @@ afterEach(() => {
   registry.dispose();
 });
 
+function renderPickerProps(state: ConnectRegistryState) {
+  return {
+    space: state.space,
+    teamAvailable: state.teamAvailable,
+    teamScopes: state.teamScopes,
+    teamChoices: state.teamChoices,
+    activeTeamChoice: state.activeTeamChoice,
+    teamsStatus: state.teamsStatus,
+  };
+}
+
 describe("Mobile ConnectRegistry team picker and settings", () => {
   it("renders a Menu with Private and each team's role when in multiple teams", () => {
     const onSelect = vi.fn<(space: ConnectRegistryScope) => void>();
     act(() =>
       root.render(
         <RegistryContext.Provider value={registry}>
-          <RegistrySpacePicker state={makeState()} onSelect={onSelect} />
+          <RegistrySpacePicker {...renderPickerProps(makeState())} onSelect={onSelect} />
         </RegistryContext.Provider>,
       ),
     );
@@ -306,7 +325,7 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
       root.render(
         <RegistryContext.Provider value={registry}>
           <RegistrySpacePicker
-            state={makeState({ teams: [legacyTeam], teamScopes: true })}
+            {...renderPickerProps(makeState({ teams: [legacyTeam], teamScopes: true }))}
             onSelect={onSelect}
           />
         </RegistryContext.Provider>,
@@ -325,7 +344,7 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
       root.render(
         <RegistryContext.Provider value={registry}>
           <RegistrySpacePicker
-            state={makeState({ teams: [], teamScopes: false, teamAvailable: true })}
+            {...renderPickerProps(makeState({ teams: [], teamScopes: false, teamAvailable: true }))}
             onSelect={onSelect}
           />
         </RegistryContext.Provider>,
@@ -375,26 +394,47 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
     expect(captured.buttons.get("Unlink")?.disabled).toBe(true);
     expect(captured.buttons.get("Remove registry project")?.disabled).toBe(true);
     expect(captured.buttons.get("Review pull")?.disabled).toBe(false);
+
+    // Opening a removal confirmation (panel-only state change) does not re-render the picker Menu.
+    const menuRendersBefore = captured.menuRenders;
+    captured.workflowState = {
+      ...captured.workflowState,
+      removal: { kind: "revision", packageId, revisionId: revA },
+    };
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <ConnectRegistrySettings />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(captured.menuRenders).toBe(menuRendersBefore);
   });
 
   it("hides the member notice in Private and shows it in a member team scope", () => {
+    const privateState = makeState({ space: "private", activeTeam: null, canManage: true });
     act(() =>
       root.render(
         <RegistryManagementNotice
-          state={makeState({ space: "private", activeTeam: null, canManage: true })}
+          ready
+          canManage={privateState.canManage}
+          spaceDescriptor={privateState.spaceDescriptor}
         />,
       ),
     );
     expect(container.textContent).toBe("");
 
+    const memberState = makeState({
+      space: connectRegistryTeamScope(betaTeam.id),
+      activeTeam: betaTeam,
+      canManage: false,
+    });
     act(() =>
       root.render(
         <RegistryManagementNotice
-          state={makeState({
-            space: connectRegistryTeamScope(betaTeam.id),
-            activeTeam: betaTeam,
-            canManage: false,
-          })}
+          ready
+          canManage={memberState.canManage}
+          spaceDescriptor={memberState.spaceDescriptor}
         />,
       ),
     );
@@ -413,7 +453,7 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
       root.render(
         <RegistryContext.Provider value={registry}>
           <RegistrySpacePicker
-            state={makeState({ teams: [spoofTeam], teamScopes: true })}
+            {...renderPickerProps(makeState({ teams: [spoofTeam], teamScopes: true }))}
             onSelect={vi.fn()}
           />
         </RegistryContext.Provider>,
@@ -432,7 +472,7 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
       root.render(
         <RegistryContext.Provider value={registry}>
           <RegistrySpacePicker
-            state={makeState({ teams: duplicateTeams, teamScopes: true })}
+            {...renderPickerProps(makeState({ teams: duplicateTeams, teamScopes: true }))}
             onSelect={vi.fn()}
           />
         </RegistryContext.Provider>,
@@ -458,7 +498,7 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
       act(() =>
         root.render(
           <RegistryContext.Provider value={registry}>
-            <RegistrySpacePicker state={makeState({ space })} onSelect={vi.fn()} />
+            <RegistrySpacePicker {...renderPickerProps(makeState({ space }))} onSelect={vi.fn()} />
           </RegistryContext.Provider>,
         ),
       );
@@ -484,11 +524,13 @@ describe("Mobile ConnectRegistry team picker and settings", () => {
       root.render(
         <RegistryContext.Provider value={registry}>
           <RegistrySpacePicker
-            state={makeState({
-              teamAvailable: false,
-              teams: [],
-              teamsStatus: "error",
-            })}
+            {...renderPickerProps(
+              makeState({
+                teamAvailable: false,
+                teams: [],
+                teamsStatus: "error",
+              }),
+            )}
             onSelect={vi.fn()}
             onRetryTeams={onRetryTeams}
           />
