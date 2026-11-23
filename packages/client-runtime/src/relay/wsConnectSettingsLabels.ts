@@ -1,3 +1,4 @@
+import type { WsConnectLibraryDisposition } from "@t3tools/contracts/wsConnectAuth";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
@@ -59,4 +60,17 @@ export function wsConnectIssueText(issue: WsConnectSettingsIssue, m: MFunctionTy
     });
   }
   return m(issueMessages[issue.code]);
+}
+
+const libraryDispositions = {
+  kept: msg("Kept"),
+  transferred: msg("Transferred"),
+  deleted: msg("Deleted"),
+} satisfies Record<WsConnectLibraryDisposition, string>;
+
+export function wsConnectLibraryDispositionText(
+  value: WsConnectLibraryDisposition,
+  m: MFunctionType,
+) {
+  return m(libraryDispositions[value]);
 }

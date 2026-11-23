@@ -111,7 +111,12 @@ export function createWsConnectSettingsSession(
   async function commitDisposition<Disposition, Preview>(
     write: () => Promise<WsConnectSettingsResult<Disposition>>,
     preview: () => Promise<WsConnectSettingsResult<Preview>>,
-  ) {
+  ): Promise<
+    WsConnectSettingsResult<
+      | { readonly outcome: "done"; readonly result: Disposition }
+      | { readonly outcome: "reviewAgain"; readonly preview: Preview }
+    >
+  > {
     const result = await write();
     if (result.status === "ok") {
       return wsConnectSettingsOk({ outcome: "done", result: result.value } as const);

@@ -28,6 +28,7 @@ import { TeamHostManagement } from "./TeamHostManagement";
 import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
 import { WsConnectAccounts } from "./WsConnectAccounts";
 import { WsConnectActivation } from "./WsConnectActivation";
+import { WsConnectClosedLibraries } from "./WsConnectClosedLibraries";
 import { WsConnectSessions } from "./WsConnectSessions";
 import { WsConnectTeams } from "./WsConnectTeams";
 
@@ -226,7 +227,13 @@ function AccountPanel({
           {account.role === "admin" ? (
             <>
               {invitations && settings ? (
-                <WsConnectAccounts key={settings.key} settings={settings} />
+                <div key={settings.key} className="space-y-4">
+                  <WsConnectAccounts settings={settings} />
+                  <WsConnectClosedLibraries
+                    settings={settings}
+                    teamsAvailable={capabilities?.teamsV1 === true}
+                  />
+                </div>
               ) : null}
               {capabilities && !invitations ? (
                 <UsersPanel

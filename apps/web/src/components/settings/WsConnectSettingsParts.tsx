@@ -254,3 +254,45 @@ function WsConnectTextForm({
     </DialogPopup>
   );
 }
+
+export function useWsConnectCursorList<Item>() {
+  const [page, setPage] = useState<{
+    readonly items: readonly Item[];
+    readonly cursor: string | null;
+  } | null>(null);
+  const { busy, issue, run } = useWsConnectRequest();
+
+  async function load<Payload extends { readonly nextCursor: string | null }>(
+    read: (cursor?: string) => Promise<WsConnectSettingsResult<Payload>>,
+    items: (value: Payload) => readonly Item[],
+    more: boolean,
+  ) {
+    if (more && !page?.cursor) return;
+    const result = await run(() => read(more ? (page?.cursor ?? undefined) : undefined));
+    if (result.status === "ok") {
+      setPage({
+        items: [...(more ? (page?.items ?? []) : []), ...items(result.value)],
+        cursor: result.value.nextCursor,
+      });
+    } else if (
+      result.status === "error" &&
+      [
+        "sessionExpired",
+        "accessDenied",
+        "teamAdminRequired",
+        "teamUnavailable",
+        "libraryAccessDenied",
+        "closedLibraryUnavailable",
+        "closedLibraryDisposed",
+      ].includes(result.issue.code)
+    ) {
+      setPage(null);
+    }
+  }
+
+  function updateItems(update: (items: readonly Item[]) => readonly Item[]) {
+    setPage((old) => (old ? { ...old, items: update(old.items) } : old));
+  }
+
+  return { items: page?.items, cursor: page?.cursor, busy, issue, load, updateItems };
+}
