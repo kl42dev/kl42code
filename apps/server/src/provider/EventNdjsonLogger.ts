@@ -935,9 +935,22 @@ function sanitizePlainValue(
 
 function extractOmission(record: LogRecord, depth = 0): OmittedMediaMetadata | undefined {
   const direct = readOmission(record);
-  if (direct !== undefined || depth >= 4) return direct;
-  const source = record.source;
-  return isLogRecord(source) ? extractOmission(source, depth + 1) : undefined;
+  if (depth >= 4 || (direct?.mimeType !== undefined && direct.approxBytes !== undefined)) {
+    return direct;
+  }
+  let metadata = direct;
+  for (const key of IMAGE_DESCRIPTOR_KEYS) {
+    const descriptor = record[key];
+    if (!isLogRecord(descriptor)) continue;
+    const nested = extractOmission(descriptor, depth + 1);
+    if (nested === undefined) continue;
+    metadata = makeOmittedMedia(
+      metadata?.mimeType ?? nested.mimeType,
+      metadata?.approxBytes ?? nested.approxBytes,
+    );
+    if (metadata.mimeType !== undefined && metadata.approxBytes !== undefined) break;
+  }
+  return metadata;
 }
 
 function summarizeProviderEvent(value: LogValue): LogValue {
@@ -962,11 +975,7 @@ function summarizeProviderEvent(value: LogValue): LogValue {
     if (depth >= MAX_SUMMARY_DEPTH) return result;
     for (const key of summaryFields) {
       if (remainingFields === 0) break;
-      if (
-        key === "type" &&
-        media !== undefined &&
-        !IMAGE_GENERATION_TYPE_VALUES.has(imageType(entry))
-      ) {
+      if (key === "type" && media !== undefined && IMAGE_TYPE_VALUES.has(imageType(entry))) {
         continue;
       }
       const nested = entry[key];
