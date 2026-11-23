@@ -235,6 +235,10 @@ const setupHarness = Effect.fnUntraced(function* (
   options?: {
     readonly denyPrivateLists?: boolean;
     readonly denyPublish?: boolean;
+    readonly override?: (
+      route: string,
+      space: string | undefined,
+    ) => Response | Promise<Response> | null;
   },
 ) {
   mocks.configured = true;
@@ -247,6 +251,10 @@ const setupHarness = Effect.fnUntraced(function* (
     const route = `${request.method} ${decodeURIComponent(url.pathname)}`;
     const space = request.headers[CONNECT_REGISTRY_SPACE_HEADER];
     requests.push({ route, space });
+    const override = options?.override?.(route, space);
+    if (override) {
+      return Effect.promise(async () => HttpClientResponse.fromWeb(request, await override));
+    }
     if (route === "GET /v1/registry") {
       return Effect.succeed(HttpClientResponse.fromWeb(request, json(200, capabilities)));
     }
@@ -712,4 +720,41 @@ it.effect(
         });
       }),
     ),
+);
+
+it.effect("shows Private lists and enables Review publish while teams lookup stays pending", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const teams = Promise.withResolvers<Response>();
+      const privateProjectsServed = Promise.withResolvers<void>();
+      using harness = yield* setupHarness([alphaTeam], {
+        override: (route, space) => {
+          if (route === `GET ${WS_CONNECT_TEAM_PATHS.teams}`) return teams.promise;
+          if (route === "GET /v1/registry/projects" && !space) {
+            privateProjectsServed.resolve();
+            return json(200, { projects: [makeProject("private")], nextCursor: null });
+          }
+          return null;
+        },
+      });
+      yield* Effect.promise(async () => {
+        await using screen = await render(
+          <RegistryContext.Provider value={harness.registry}>
+            <ConnectRegistrySettings />
+            <RegistryPublish environmentId={envId} revision={localRevisionSummary} connected />
+          </RegistryContext.Provider>,
+        );
+        try {
+          await privateProjectsServed.promise;
+          const reviewButton = screen.getByRole("button", { name: "Review publish" });
+          await expect.element(reviewButton).toBeEnabled();
+          await expect
+            .element(screen.getByText("Registered projects", { exact: true }))
+            .toBeVisible();
+        } finally {
+          teams.resolve(json(503, { code: "unavailable" }));
+        }
+      });
+    }),
+  ),
 );

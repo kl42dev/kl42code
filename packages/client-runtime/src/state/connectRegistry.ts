@@ -1360,10 +1360,6 @@ class ConnectRegistrySharedStore {
       let packages: ConnectRegistrySpaceSnapshot["packages"] = null;
       let projects: ConnectRegistrySpaceSnapshot["projects"] = null;
       let loadedLists: Pick<Partial<ConnectRegistrySpaceSnapshot>, "packages" | "projects"> = {};
-      let pendingTeams: Promise<{
-        readonly ok: boolean;
-        readonly teams: ReadonlyArray<WsConnectMyTeam> | null;
-      }> | null = null;
       try {
         guard();
         if (needProbe) {
@@ -1454,7 +1450,7 @@ class ConnectRegistrySharedStore {
           });
 
           if (teamScopes && isLatest) {
-            pendingTeams = this.loadTeams({
+            const teamsRequest = this.loadTeams({
               account,
               expectedOrigin: origin,
               run: input.run,
@@ -1465,9 +1461,10 @@ class ConnectRegistrySharedStore {
                 : {}),
             });
             if (spaceKey !== "private") {
-              await pendingTeams;
-              pendingTeams = null;
+              await teamsRequest;
               guard();
+            } else {
+              void teamsRequest;
             }
           }
         }
@@ -1490,11 +1487,6 @@ class ConnectRegistrySharedStore {
           }
         }
         loadedLists = { ...(packages ? { packages } : {}), ...(projects ? { projects } : {}) };
-        if (pendingTeams) {
-          await pendingTeams;
-          pendingTeams = null;
-          guard();
-        }
       } catch (error) {
         if (error === STALE || !this.isSlotCurrent(slot, generation)) return;
         if (error === ORIGIN_CHANGED) {

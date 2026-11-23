@@ -19,6 +19,7 @@ import {
   type WsConnectMyTeam,
 } from "@t3tools/contracts/wsConnectAuth";
 import * as Effect from "effect/Effect";
+import type * as Exit from "effect/Exit";
 import * as FiberSet from "effect/FiberSet";
 import * as Layer from "effect/Layer";
 import * as HttpClient from "effect/http/HttpClient";
@@ -216,10 +217,29 @@ const harness = Effect.fnUntraced(function* (
     };
   }
   let ids = 0;
+  const activeRuns = new Set<Promise<unknown>>();
+  let latestRun: Promise<unknown> | null = null;
+  const trackedRun = <A, E>(
+    effect: Effect.Effect<A, E, ManagedRelay.ManagedRelayClient>,
+  ): Promise<Exit.Exit<A, E>> => {
+    const promise = runPromise(Effect.exit(effect));
+    latestRun = promise;
+    activeRuns.add(promise);
+    void promise.finally(() => {
+      activeRuns.delete(promise);
+    });
+    return promise;
+  };
+  const waitForActiveRuns = async () => {
+    while (activeRuns.size > 0) {
+      await Promise.all(activeRuns);
+    }
+    await Promise.resolve();
+  };
   const makeWorkflow = () =>
     createConnectRegistryWorkflow({
       registry,
-      run: (effect) => runPromise(Effect.exit(effect)),
+      run: trackedRun,
       portableAvailable: (environmentId) => behavior.portable.has(environmentId),
       newProjectId: () => `00000000-0000-4000-8000-00000000000${(ids += 1)}`,
       commands: {
@@ -257,6 +277,8 @@ const harness = Effect.fnUntraced(function* (
     behavior,
     signIn,
     unsubscribe,
+    waitForActiveRuns,
+    getLatestRun: () => latestRun,
   };
 });
 
@@ -2377,7 +2399,7 @@ describe("createConnectRegistryWorkflow", () => {
           let legacy = false;
           let deferTeams = false;
 
-          const { workflow, makeWorkflow, signIn, requests } = yield* harness({
+          const { workflow, makeWorkflow, signIn, requests, waitForActiveRuns } = yield* harness({
             "GET /v1/registry": () =>
               json(
                 200,
@@ -2424,6 +2446,7 @@ describe("createConnectRegistryWorkflow", () => {
           // Late membership reply must not switch back into named-team mode.
           reply.resolve(json(200, { teams: [alphaTeam, betaTeam] }));
           yield* Effect.promise(() => privateRefresh);
+          yield* Effect.promise(() => waitForActiveRuns());
           expect(
             requests.slice(beforeLegacy).filter(({ route }) => route.endsWith("/teams")),
           ).toEqual([]);
@@ -2433,6 +2456,130 @@ describe("createConnectRegistryWorkflow", () => {
             teamScopes: false,
             teams: [],
           });
+        }),
+      ),
+  );
+
+  it.effect(
+    "publishes Private lists and enables publish review while GET /v1/ws-connect/teams stays pending",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const alphaTeam: WsConnectMyTeam = {
+            id: "11111111-1111-4111-8111-111111111111",
+            name: "Alpha",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "admin",
+          };
+          const teamsStarted = Promise.withResolvers<void>();
+          const teamsReply = Promise.withResolvers<Response>();
+          const projectsSettled = Promise.withResolvers<unknown>();
+          let teamsMode: "pending" | "200" | "401" = "pending";
+          const unauthorizedTokens: Array<string> = [];
+
+          const { workflow, registry, signIn, waitForActiveRuns, getLatestRun } = yield* harness({
+            "GET /v1/registry": () =>
+              json(200, { ...capabilities, teamScopes: true, publisherAttribution: true }),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => {
+              if (teamsMode === "pending") {
+                teamsStarted.resolve();
+                return teamsReply.promise;
+              }
+              if (teamsMode === "401") {
+                return json(401, {
+                  _tag: "RelayAuthInvalidError",
+                  code: "auth_invalid",
+                  reason: "invalid_bearer",
+                  traceId: "t",
+                });
+              }
+              return json(200, { teams: [alphaTeam] });
+            },
+            "GET /v1/registry/packages": () =>
+              json(200, {
+                packages: [{ packageId, revisionCount: 1, latestPublishedAt: summary.publishedAt }],
+                nextCursor: null,
+              }),
+            "GET /v1/registry/projects": () => {
+              projectsSettled.resolve(getLatestRun());
+              return json(200, { projects: [project(1, { name: "private" })], nextCursor: null });
+            },
+          });
+
+          yield* Effect.addFinalizer(() =>
+            Effect.sync(() => {
+              teamsReply.resolve(json(503, { code: "unavailable" }));
+            }),
+          );
+
+          signIn("account-1");
+          const loading = workflow.ensureLoaded(workflow.getSnapshot().scopeVersion);
+          yield* Effect.promise(() => projectsSettled.promise);
+          yield* Effect.promise(() => teamsStarted.promise);
+          yield* Effect.promise(() => Promise.resolve());
+
+          // Private lists and busy flag are ready even though teams is still unresolved.
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            availability: { status: "ready" },
+            refreshing: false,
+            busy: false,
+            teamsStatus: "loading",
+            packages: {
+              items: [{ packageId, revisionCount: 1, latestPublishedAt: summary.publishedAt }],
+            },
+            projects: { items: [project(1, { name: "private" })] },
+          });
+          yield* Effect.promise(() => loading);
+
+          // Publish review works while teams lookup is still pending.
+          yield* Effect.promise(() =>
+            workflow.previewPublish(workflow.getSnapshot().scopeVersion, {
+              environmentId: source,
+              packageId,
+              revisionId,
+            }),
+          );
+          expect(workflow.getSnapshot().publish).not.toBeNull();
+
+          // Failing the pending teams request exposes retry without disturbing Private.
+          teamsReply.resolve(json(503, { code: "unavailable" }));
+          yield* Effect.promise(() => waitForActiveRuns());
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            availability: { status: "ready" },
+            teamsStatus: "error",
+            error: null,
+          });
+
+          // Retrying populates teams.
+          teamsMode = "200";
+          yield* Effect.promise(() => workflow.retryTeams(workflow.getSnapshot().scopeVersion));
+          expect(workflow.getSnapshot()).toMatchObject({
+            teamAvailable: true,
+            teams: [alphaTeam],
+            teamsStatus: "ready",
+          });
+
+          // A 401 on the independent teams request still ends the session.
+          registry.set(managedRelaySessionAtom, {
+            kind: "ws-connect",
+            accountId: "account-2",
+            registryOrigin: "https://relay.test",
+            registryRole: "member",
+            registryLifetime: Symbol("session-401-pending"),
+            readAccessToken: () => Effect.succeed("tok-401-pending"),
+            onUnauthorized: (token) => {
+              unauthorizedTokens.push(token);
+              registry.set(managedRelaySessionAtom, null);
+            },
+          });
+          teamsMode = "401";
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          yield* Effect.promise(() => waitForActiveRuns());
+          expect(unauthorizedTokens).toEqual(["tok-401-pending"]);
+          expect(workflow.getSnapshot().availability.status).toBe("signed-out");
         }),
       ),
   );
