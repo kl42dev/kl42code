@@ -1,7 +1,16 @@
+import { ProviderInstanceEnvironmentVariableName, SecretReference } from "@t3tools/contracts";
+import { PiDurableModelConfig } from "@t3tools/contracts/piDurableHost";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 /** @public */
 export const PiDurableSettings = Schema.Struct({
   enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  model: Schema.optionalKey(PiDurableModelConfig),
+  credential: Schema.optionalKey(
+    Schema.Union([
+      SecretReference,
+      Schema.Struct({ environmentVariable: ProviderInstanceEnvironmentVariableName }),
+    ]),
+  ),
 });

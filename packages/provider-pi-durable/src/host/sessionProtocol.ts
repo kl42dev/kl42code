@@ -23,8 +23,10 @@ const MAX_SUBSCRIPTIONS = 32;
 
 export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
   const sessions = makeNativeSessions(owner, runtime);
+  const { configuration } = runtime;
+  const clearRevokedConfig = () => configuration?.clearIfIdle(sessions.isIdle);
 
-  function controller(peer: JsonlPeer) {
+  function controller(peer: JsonlPeer, instanceModels: boolean) {
     const subscriptions = new Map<string, Subscription>();
     let writing = Promise.resolve();
 
@@ -98,7 +100,22 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
         const assertAdmission = () => {
           if (admission !== "open") throw new HostError({ code: "replacement-blocked" });
         };
+        const authorizeModel = (revision: string | undefined) => {
+          if (configuration !== undefined && !instanceModels) {
+            throw new HostError({ code: "unsupported-operation" });
+          }
+          configuration?.authorize(revision);
+        };
         switch (command.method) {
+          case "set-model-config":
+            assertAdmission();
+            if (configuration === undefined || !instanceModels) {
+              throw new HostError({ code: "unsupported-operation" });
+            }
+            return {
+              method: command.method,
+              revision: await configuration.sync(command.body.config, sessions.isIdle, guard),
+            };
           case "create":
             assertAdmission();
             return {
@@ -122,6 +139,7 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
             return { method: command.method };
           case "configure":
             assertAdmission();
+            authorizeModel(command.body.modelRevision);
             await sessions.configure(command.body.binding, command.body.model, guard);
             return { method: command.method };
           case "submit":
@@ -132,6 +150,7 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
                 command.body.input,
                 guard,
                 admission,
+                () => authorizeModel(command.body.modelRevision),
               ),
             };
           case "lookup-admission":
@@ -149,6 +168,7 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
             return { method: command.method };
           case "compact":
             assertAdmission();
+            authorizeModel(command.body.modelRevision);
             return {
               method: command.method,
               taskId: await sessions.compact(
@@ -158,6 +178,7 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
               ),
             };
           case "resume":
+            if (configuration !== undefined) throw new HostError({ code: "unsupported-operation" });
             return {
               method: command.method,
               resumed: await sessions.resume(command.body.binding, guard),
@@ -212,7 +233,17 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
     return { dispatch, close };
   }
 
-  return { work: sessions, controller };
+  return {
+    work: sessions,
+    controller,
+    onIdle() {
+      void clearRevokedConfig()?.catch(() => {});
+    },
+    async clearConfiguration() {
+      configuration?.invalidate();
+      await clearRevokedConfig();
+    },
+  };
 }
 
 export type SessionProtocol = ReturnType<typeof makeSessionProtocol>;

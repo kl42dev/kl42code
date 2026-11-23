@@ -313,6 +313,73 @@ export type PiDurableSessionRequest = typeof PiDurableSessionRequest.Type;
 
 const bindingField = { binding: PiDurableBinding };
 const ModelRef = Schema.Struct({ provider: Id, modelId: shortText(256) });
+const ModelId = Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,191}$/));
+const ModelName = shortText(96).check(
+  Schema.isMinLength(1),
+  Schema.isPattern(/^[^\p{Cc}\s][^\p{Cc}]*$/u),
+);
+const ThinkingLevels = Schema.Array(
+  Schema.Literals(["off", "minimal", "low", "medium", "high", "xhigh", "max"]),
+).check(Schema.isMaxLength(7), Schema.isUnique());
+const ModelMetadata = Schema.Struct({
+  modelId: ModelId,
+  name: ModelName,
+  images: Schema.Boolean,
+  thinking: ThinkingLevels,
+  contextWindow: Positive,
+  maxOutputTokens: Positive,
+}).check(
+  Schema.makeFilter(
+    ({ contextWindow, maxOutputTokens }) =>
+      maxOutputTokens <= contextWindow || "Output token limit exceeds the context window.",
+  ),
+);
+const HttpsEndpoint = shortText(512).check(
+  Schema.makeFilter((value) => {
+    if (/\s|[?#\\]/u.test(value)) return false;
+    try {
+      const url = new URL(value);
+      return (
+        url.protocol === "https:" &&
+        /^https:\/\//i.test(value) &&
+        url.username === "" &&
+        url.password === ""
+      );
+    } catch {
+      return false;
+    }
+  }),
+);
+export const PiDurableModelConfig = Schema.Union([
+  Schema.Struct({ vendor: Schema.Literal("openai"), endpoint: Schema.optionalKey(HttpsEndpoint) }),
+  Schema.Struct({
+    vendor: Schema.Literal("openai-compatible"),
+    endpoint: HttpsEndpoint,
+    models: Schema.Array(ModelMetadata).check(
+      Schema.isMinLength(1),
+      Schema.isMaxLength(32),
+      Schema.makeFilter(
+        (models) => new Set(models.map(({ modelId }) => modelId)).size === models.length,
+      ),
+    ),
+  }),
+]);
+export type PiDurableModelConfig = typeof PiDurableModelConfig.Type;
+
+export const PiDurableModelCatalog = Schema.Array(
+  Schema.Struct({
+    ...ModelMetadata.fields,
+    vendor: Schema.Literals(["openai", "openai-compatible"]),
+    slug: shortText(256),
+    isCustom: Schema.Boolean,
+  }),
+).check(Schema.isMaxLength(128));
+export type PiDurableModelCatalog = typeof PiDurableModelCatalog.Type;
+
+export const PiDurableApiKey = shortText(4096).check(Schema.isPattern(/^[!-~]+$/));
+const InstanceModelConfig = Schema.Struct({ model: PiDurableModelConfig, apiKey: PiDurableApiKey });
+export type PiDurableInstanceModelConfig = typeof InstanceModelConfig.Type;
+const modelRevision = { modelRevision: Schema.optionalKey(UUID) };
 const command = <const Method extends string, const Fields extends Schema.Struct.Fields>(
   method: Method,
   fields: Fields,
@@ -322,11 +389,16 @@ export const PiDurableSessionCommand = Schema.Union([
   command("create", { storageId: UUID }),
   command("open", bindingField),
   command("release", bindingField),
-  command("configure", { ...bindingField, model: ModelRef }),
-  command("submit", { ...bindingField, input: PiDurableInput }),
+  command("set-model-config", { config: Schema.NullOr(InstanceModelConfig) }),
+  command("configure", { ...bindingField, ...modelRevision, model: ModelRef }),
+  command("submit", { ...bindingField, ...modelRevision, input: PiDurableInput }),
   command("lookup-admission", { ...bindingField, deliveryId: Id }),
   command("abort", { ...bindingField, background: Schema.optionalKey(Schema.Boolean) }),
-  command("compact", { ...bindingField, instructions: Schema.optionalKey(shortText(4096)) }),
+  command("compact", {
+    ...bindingField,
+    ...modelRevision,
+    instructions: Schema.optionalKey(shortText(4096)),
+  }),
   command("resume", bindingField),
   command("inspect", bindingField),
   command("usage", {
@@ -358,6 +430,7 @@ const SessionResult = Schema.Union([
   result("create", opened),
   result("open", opened),
   result("release", {}),
+  result("set-model-config", { revision: Schema.NullOr(UUID) }),
   result("configure", {}),
   result("submit", { receipt: Admission }),
   result("lookup-admission", { receipt: Schema.NullOr(Admission) }),
@@ -430,6 +503,9 @@ export const PiDurableProtocolErrorCode = Schema.Literals([
   "resume-required",
   "session-busy",
   "model-unavailable",
+  "credential-unavailable",
+  "model-config-busy",
+  "stale-model-config",
   "session-failed",
 ]);
 export type PiDurableProtocolErrorCode = typeof PiDurableProtocolErrorCode.Type;

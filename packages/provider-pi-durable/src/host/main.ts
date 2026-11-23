@@ -7,6 +7,8 @@ import {
   PiDurableAuthenticate,
   PiDurableHello,
   PiDurableHostRecord,
+  PiDurableModelCatalog,
+  PiDurableModelConfig,
   PiDurableProtocolErrorCode,
   PiDurableRequest,
   PiDurableRuntime,
@@ -35,7 +37,12 @@ import {
   MANAGEMENT_TIMEOUT_MS,
   type JsonlPeer,
 } from "../protocol/peer.ts";
-import { NATIVE_SESSIONS_FEATURE } from "../protocol/session.ts";
+import {
+  INSTANCE_MODELS_FEATURE,
+  NATIVE_SESSIONS_FEATURE,
+  PI_DURABLE_CODING_OFFER,
+} from "../protocol/session.ts";
+import { MAX_FRAME_BYTES } from "../protocol/jsonl.ts";
 import type { HostLaunchInput } from "../server/hostSupervisor.ts";
 import { hasWork, makeIdleExit } from "./idle.ts";
 import { acquireHostOwnership, HOST_BUSY_EXIT } from "./ownership.ts";
@@ -68,13 +75,18 @@ const nativeOffer: PiDurableVersionOffer = {
   ...V1_OFFER,
   data: [{ major: 1, minor: 1, features: [NATIVE_SESSIONS_FEATURE] }],
 };
+const codingOffer: PiDurableVersionOffer = { management: [1], data: PI_DURABLE_CODING_OFFER.data };
 const isProtocolError = Schema.is(PiDurableProtocolErrorCode);
 
 export async function serveHost(
   input: HostLaunchInput,
   {
     native,
-    offer = native === undefined ? V1_OFFER : nativeOffer,
+    offer = native === undefined
+      ? V1_OFFER
+      : native.configuration === undefined
+        ? nativeOffer
+        : codingOffer,
     work: suppliedWork,
   }: { offer?: PiDurableVersionOffer; work?: HostWork; native?: NativeRuntime } = {},
 ) {
@@ -113,14 +125,20 @@ export async function serveHost(
   };
 
   const refreshIdle = () => {
-    if (stopPhase === undefined) idle.update(controller !== undefined, work.counts());
+    if (stopPhase !== undefined) return;
+    const counts = work.counts();
+    idle.update(controller !== undefined, counts);
+    if (!hasWork(counts)) nativeProtocol?.onIdle();
   };
 
   function detach() {
     const current = controller;
     controller = undefined;
     current?.data?.close();
-    if (current !== undefined) void nativeProtocol?.work.detach().catch(() => {});
+    if (current !== undefined) {
+      void nativeProtocol?.clearConfiguration().catch(() => {});
+      void nativeProtocol?.work.detach().catch(() => {});
+    }
     refreshIdle();
   }
 
@@ -146,6 +164,7 @@ export async function serveHost(
     const deadline = setTimeout(stalled, STOP_DRAIN_MS).unref();
     void Promise.resolve()
       .then(work.interruptAndClose)
+      .then(() => nativeProtocol?.clearConfiguration())
       .then(
         async () => {
           clearTimeout(deadline);
@@ -221,12 +240,14 @@ export async function serveHost(
         if (request.mode === "existing-work" && !hasWork(work.counts()))
           return error("replacement-blocked");
         const admission = request.mode === "current" ? "open" : "existing-work-only";
-        const supportsSessions = agreement.data.version.features.includes(NATIVE_SESSIONS_FEATURE);
+        const { features } = agreement.data.version;
         controller = {
           peer,
           generation: ++generation,
           admission,
-          data: supportsSessions ? nativeProtocol?.controller(peer) : undefined,
+          data: features.includes(NATIVE_SESSIONS_FEATURE)
+            ? nativeProtocol?.controller(peer, features.includes(INSTANCE_MODELS_FEATURE))
+            : undefined,
         };
         refreshIdle();
         return peer.send({
@@ -343,13 +364,34 @@ const LaunchInput = Schema.Struct({
   runtime: PiDurableRuntime,
 });
 
-if (import.meta.main) {
-  try {
+async function runEntry() {
+  const { describeModels, makeManagedRuntime } = await import("./models.ts");
+  if (process.argv[2] === "--describe-models") {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for await (const chunk of process.stdin) {
+      size += chunk.length;
+      if (size > MAX_FRAME_BYTES) throw new HostError({ code: "frame-limit" });
+      chunks.push(chunk);
+    }
+    const config = decodeFrame(
+      PiDurableModelConfig,
+      JSON.parse(Buffer.concat(chunks).toString("utf8")),
+    );
+    const models = decodeFrame(PiDurableModelCatalog, await describeModels(config));
+    process.stdout.write(`${JSON.stringify(models)}\n`);
+  } else {
     const input = decodeFrame(LaunchInput, JSON.parse(process.argv[2] ?? ""));
-    const host = await serveHost(input);
+    const host = await serveHost(input, { native: await makeManagedRuntime() });
     process.once("SIGTERM", host.stop);
     process.once("SIGINT", host.stop);
     await host.finished;
+  }
+}
+
+if (import.meta.main) {
+  try {
+    await runEntry();
   } catch (cause) {
     process.exitCode = isHostError(cause) && cause.code === "starting-or-busy" ? HOST_BUSY_EXIT : 1;
   }

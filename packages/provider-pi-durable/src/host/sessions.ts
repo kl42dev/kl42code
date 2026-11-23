@@ -33,6 +33,7 @@ import {
   writePrivateFile,
 } from "../paths.ts";
 import { HostError, sameRuntimePin } from "../protocol/management.ts";
+import type { ManagedModelConfiguration } from "./models.ts";
 import { admitNativeInput, lookupNativeAdmission, nativeThreadId } from "./nativeBinding.ts";
 import { makeNativeFeed, type NativeFeed } from "./nativeState.ts";
 import type { acquireHostOwnership } from "./ownership.ts";
@@ -55,6 +56,7 @@ const unguarded = () => {};
 export interface NativeRuntime {
   readonly context: Context;
   readonly options: HarnessOptions;
+  readonly configuration?: ManagedModelConfiguration;
 }
 
 export interface NativeSession {
@@ -397,6 +399,18 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
   }
 
   return {
+    async isIdle() {
+      const idle = await Promise.all(
+        [...slots].map(([id, slot]) =>
+          enqueue(id, slot, async () => {
+            if (slot.storage === undefined) return true;
+            const { tasks, submissions } = await slot.storage.harness.inspect(context);
+            return tasks.length === 0 && submissions.length === 0;
+          }),
+        ),
+      );
+      return idle.every(Boolean);
+    },
     create: (storageId: string, guard: Guard = unguarded) =>
       bind({ storageId, conversationId: ROOT_CONVERSATION_ID }, true, guard),
     open: (binding: PiDurableBinding, guard: Guard = unguarded) => bind(binding, false, guard),
@@ -479,6 +493,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
       input: PiDurableInput,
       guard: Guard = unguarded,
       admission: "open" | "existing-work-only" = "open",
+      authorize: Guard = unguarded,
     ) =>
       use(
         binding,
@@ -494,6 +509,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
               admitNativeInput(tx, conversation, binding, instanceId, input, () => {
                 guard();
                 if (!allowNewWork) throw new HostError({ code: "replacement-blocked" });
+                authorize();
                 assertReady(storage);
                 if (!acceptsModel(model)) throw new HostError({ code: "model-unavailable" });
               }),

@@ -5,6 +5,7 @@ import type { ProviderInstanceId } from "@t3tools/contracts";
 import {
   PI_DURABLE_CONTROL_DIRECTORY,
   type PiDurableRuntime,
+  type PiDurableVersionOffer,
 } from "@t3tools/contracts/piDurableHost";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import {
@@ -47,6 +48,7 @@ export class PiDurableHostLifecycle extends Context.Service<
       readonly instanceId: ProviderInstanceId;
       readonly enabled: boolean;
       readonly staged: StagedRuntime;
+      readonly offer?: PiDurableVersionOffer;
     }) => Effect.Effect<HostController | undefined, HostError>;
     readonly status: (
       instanceId: ProviderInstanceId,
@@ -137,6 +139,7 @@ const make = Effect.gen(function* () {
     instanceId,
     enabled,
     staged,
+    offer,
   }: Parameters<PiDurableHostLifecycle["Service"]["startOrAttach"]>[0]) {
     if (!enabled) return undefined;
     if (!hostSupported) return yield* new HostError({ code: "unsupported-platform" });
@@ -148,7 +151,7 @@ const make = Effect.gen(function* () {
     return yield* Effect.tryPromise({
       try: async (signal) => {
         const controller = await supervisor(instanceId).startOrAttach(
-          { enabled, runtime: staged.runtime },
+          { enabled, runtime: staged.runtime, ...(offer === undefined ? {} : { offer }) },
           (input) => runLaunch(launchHost(staged, input, signal), { signal }),
         );
         if (controller === undefined) return undefined;
