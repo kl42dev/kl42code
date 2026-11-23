@@ -5429,6 +5429,7 @@
   "6a00ba02d0eaeaa2": "T3 Connect가 이 세션을 거부했습니다. 다시 로그인하세요.",
   "67540e9b2b72e30f": "Connect 레지스트리에 연결할 수 없습니다. 로컬 라이브러리는 계속 사용할 수 있으니 나중에 다시 시도하세요.",
   "cb08838df97551fc": "That team Library is no longer available. Returned to Private Library.",
+  "1e467edc1b7baa0d": "Could not open your Private Library. You do not have access to do that.",
   "2d506456d13c84cd": "You do not have access to do that in that team's Library. Returned to Private Library.",
   "cc6aa7df76cc47e7": "Connect 릴레이가 변경되었습니다. 레지스트리를 다시 확인하세요.",
   "daf10112bdab5741": "선택한 라이브러리 공간에 해당 리비전이 없습니다.",

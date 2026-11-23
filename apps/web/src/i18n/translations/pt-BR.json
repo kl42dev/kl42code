@@ -8178,6 +8178,7 @@
   "6a00ba02d0eaeaa2": "O T3 Connect rejeitou esta sessão. Entre novamente.",
   "67540e9b2b72e30f": "Registro do Connect inacessível. A biblioteca local continua disponível; tente novamente mais tarde.",
   "cb08838df97551fc": "That team Library is no longer available. Returned to Private Library.",
+  "1e467edc1b7baa0d": "Could not open your Private Library. You do not have access to do that.",
   "2d506456d13c84cd": "You do not have access to do that in that team's Library. Returned to Private Library.",
   "cc6aa7df76cc47e7": "O relay do Connect mudou. Verifique o registro novamente.",
   "daf10112bdab5741": "Essa revisão está ausente no espaço selecionado da biblioteca.",

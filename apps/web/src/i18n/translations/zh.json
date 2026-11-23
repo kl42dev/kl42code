@@ -8196,6 +8196,7 @@
   "6a00ba02d0eaeaa2": "T3 Connect 拒绝了此会话。请重新登录。",
   "67540e9b2b72e30f": "无法访问 Connect 注册表。本地库仍可使用，请稍后重试。",
   "cb08838df97551fc": "That team Library is no longer available. Returned to Private Library.",
+  "1e467edc1b7baa0d": "Could not open your Private Library. You do not have access to do that.",
   "2d506456d13c84cd": "You do not have access to do that in that team's Library. Returned to Private Library.",
   "cc6aa7df76cc47e7": "Connect 中继已更改。请重新检查注册表。",
   "daf10112bdab5741": "选定的库空间中没有该修订版本。",

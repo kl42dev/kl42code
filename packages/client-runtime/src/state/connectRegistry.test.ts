@@ -2405,6 +2405,103 @@ describe("createConnectRegistryWorkflow", () => {
   );
 
   it.effect(
+    "evicts only Private on a Private 403, keeps active team reviews when Private is inactive, and identifies Private when active",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const betaTeam: WsConnectMyTeam = {
+            id: "22222222-2222-4222-8222-222222222222",
+            name: "Beta",
+            archivedAt: null,
+            legacyDefault: false,
+            role: "member",
+          };
+          const betaScope = connectRegistryTeamScope(betaTeam.id);
+          let deferPrivateRefresh = false;
+          const privateRefreshStarted = Promise.withResolvers<void>();
+          const privateRefreshReply = Promise.withResolvers<Response>();
+
+          const forbiddenResponse = () =>
+            json(403, {
+              _tag: "ConnectRegistrySpaceForbiddenError",
+              code: "registry_space_forbidden",
+            });
+
+          const { workflow, signIn, registry } = yield* harness({
+            "GET /v1/registry": () =>
+              json(200, { ...capabilities, teamScopes: true, publisherAttribution: true }),
+            [`GET ${WS_CONNECT_TEAM_PATHS.teams}`]: () => json(200, { teams: [betaTeam] }),
+            "GET /v1/registry/packages": (_, __, space) => {
+              if (!space && deferPrivateRefresh) {
+                privateRefreshStarted.resolve();
+                return privateRefreshReply.promise;
+              }
+              return json(200, { packages: [], nextCursor: null });
+            },
+            "GET /v1/registry/projects": (_, __, space) =>
+              json(200, {
+                projects: [project(1, { name: space ?? "private" })],
+                nextCursor: null,
+              }),
+          });
+
+          signIn("account-1");
+          yield* Effect.promise(() => workflow.ensureLoaded(workflow.getSnapshot().scopeVersion));
+          const initialPrivateVersion = workflow.getSnapshot().scopeVersion;
+
+          // Start a refresh in Private, switch to Beta, open a publish review in Beta, then deny Private.
+          deferPrivateRefresh = true;
+          const pendingPrivate = workflow.refresh(initialPrivateVersion);
+          yield* Effect.promise(() => privateRefreshStarted.promise);
+
+          yield* Effect.promise(() => workflow.selectSpace(initialPrivateVersion, betaScope));
+          const betaVersion = workflow.getSnapshot().scopeVersion;
+          yield* Effect.promise(() =>
+            workflow.previewPublish(betaVersion, {
+              environmentId: source,
+              packageId,
+              revisionId,
+            }),
+          );
+          const review = workflow.getSnapshot().publish;
+          expect(review).not.toBeNull();
+
+          privateRefreshReply.resolve(forbiddenResponse());
+          yield* Effect.promise(() => pendingPrivate);
+
+          // Private is evicted; Beta keeps its scopeVersion, open publish review, and clean error state.
+          expect(getConnectRegistryStore(registry).getSpaceSnapshot("private")).toMatchObject({
+            availability: { status: "unknown" },
+            packages: null,
+            projects: null,
+            refreshError: null,
+          });
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: betaScope,
+            scopeVersion: betaVersion,
+            publish: review,
+            error: null,
+          });
+
+          // When Private IS active and gets 403, panel resets and error identifies Private (not a team).
+          deferPrivateRefresh = false;
+          yield* Effect.promise(() => workflow.selectSpace(betaVersion, "private"));
+          const activePrivateVersion = workflow.getSnapshot().scopeVersion;
+          deferPrivateRefresh = true;
+          // privateRefreshReply is already resolved to 403, so refreshing Private immediately gets 403.
+          yield* Effect.promise(() => workflow.refresh(activePrivateVersion));
+          expect(workflow.getSnapshot().scopeVersion).not.toBe(activePrivateVersion);
+          expect(workflow.getSnapshot()).toMatchObject({
+            space: "private",
+            packages: null,
+            projects: null,
+            error: { kind: "space-forbidden", target: "private" },
+          });
+        }),
+      ),
+  );
+
+  it.effect(
     "clears the view and returns to Private when the selected team disappears from GET /v1/ws-connect/teams",
     () =>
       Effect.scoped(

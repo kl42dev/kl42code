@@ -63,9 +63,11 @@ function useFailureText() {
       case "team-unavailable":
         return gt("That team Library is no longer available. Returned to Private Library.");
       case "space-forbidden":
-        return gt(
-          "You do not have access to do that in that team's Library. Returned to Private Library.",
-        );
+        return failure.target === "private"
+          ? gt("Could not open your Private Library. You do not have access to do that.")
+          : gt(
+              "You do not have access to do that in that team's Library. Returned to Private Library.",
+            );
       case "origin-changed":
         return gt("The Connect relay changed. Check the registry again.");
       case "not-found":

@@ -170,7 +170,12 @@ function makeProject(name: string): ConnectRegistryProject {
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
-const setupHarness = Effect.fnUntraced(function* (teams: ReadonlyArray<WsConnectMyTeam>) {
+const setupHarness = Effect.fnUntraced(function* (
+  teams: ReadonlyArray<WsConnectMyTeam>,
+  options?: {
+    readonly denyPrivateLists?: boolean;
+  },
+) {
   mocks.configured = true;
   const registry = AtomRegistry.make();
   const requests: Array<{ route: string; space: string | undefined }> = [];
@@ -184,6 +189,21 @@ const setupHarness = Effect.fnUntraced(function* (teams: ReadonlyArray<WsConnect
     }
     if (route === `GET ${WS_CONNECT_TEAM_PATHS.teams}`) {
       return Effect.succeed(HttpClientResponse.fromWeb(request, json(200, { teams })));
+    }
+    if (
+      options?.denyPrivateLists &&
+      !space &&
+      (route === "GET /v1/registry/packages" || route === "GET /v1/registry/projects")
+    ) {
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          json(403, {
+            _tag: "ConnectRegistrySpaceForbiddenError",
+            code: "registry_space_forbidden",
+          }),
+        ),
+      );
     }
     if (route === "GET /v1/registry/packages") {
       return Effect.succeed(
@@ -393,4 +413,26 @@ it.effect("carries the chosen team into ProjectRegistry and disables member proj
       });
     }),
   ),
+);
+
+it.effect(
+  "reports a Private Library failure rather than a team failure when Private returns 403",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        using harness = yield* setupHarness([alphaTeam], { denyPrivateLists: true });
+        yield* Effect.promise(async () => {
+          await using screen = await render(
+            <RegistryContext.Provider value={harness.registry}>
+              <ConnectRegistrySettings />
+            </RegistryContext.Provider>,
+          );
+
+          const alert = screen.getByRole("alert");
+          await expect.element(alert).toBeVisible();
+          expect(alert.element().textContent).toContain("Private Library");
+          expect(alert.element().textContent).not.toMatch(/team's Library|Returned to Private/);
+        });
+      }),
+    ),
 );

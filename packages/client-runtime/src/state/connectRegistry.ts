@@ -88,7 +88,7 @@ export type ConnectRegistryFailure =
   | { readonly kind: "unauthorized" }
   | { readonly kind: "offline" }
   | { readonly kind: "team-unavailable" }
-  | { readonly kind: "space-forbidden" }
+  | { readonly kind: "space-forbidden"; readonly target?: "private" | "team" }
   | { readonly kind: "origin-changed" }
   | { readonly kind: "not-found"; readonly resource: "revision" | "project" | "placement" }
   | {
@@ -782,12 +782,21 @@ class ConnectRegistrySharedStore {
     ) {
       return;
     }
+    const resolvedFailure: ConnectRegistryFailure =
+      failure.kind === "space-forbidden"
+        ? { kind: "space-forbidden", target: forbiddenSpace === "private" ? "private" : "team" }
+        : failure;
     if (forbiddenSpace === "private") {
-      this.version += 1;
-      const slot = this.getOrCreateSlot(account, "private");
-      slot.generation += 1;
-      slot.inFlight = null;
-      slot.snapshot = { ...emptySpaceSnapshot, refreshError: failure };
+      if (existing) {
+        existing.generation += 1;
+        existing.inFlight = null;
+        this.entries.delete(key);
+      }
+      if (selection.space === "private") {
+        this.version += 1;
+        const slot = this.getOrCreateSlot(account, "private");
+        slot.snapshot = { ...emptySpaceSnapshot, refreshError: resolvedFailure };
+      }
       this.emit();
       return;
     }
@@ -804,7 +813,7 @@ class ConnectRegistrySharedStore {
         ...(privateSlot.snapshot.availability.status === "unknown" && this.latestProbe
           ? { availability: { status: "ready", capabilities: this.latestProbe.capabilities } }
           : {}),
-        refreshError: failure,
+        refreshError: resolvedFailure,
       };
       this.registry.set(selectedRegistrySpaceAtom, {
         ...selection,

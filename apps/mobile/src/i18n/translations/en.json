@@ -5452,6 +5452,7 @@
   "6a00ba02d0eaeaa2": "T3 Connect rejected this session. Sign in again.",
   "67540e9b2b72e30f": "Connect registry unreachable. The local Library stays available; try again later.",
   "cb08838df97551fc": "That team Library is no longer available. Returned to Private Library.",
+  "1e467edc1b7baa0d": "Could not open your Private Library. You do not have access to do that.",
   "2d506456d13c84cd": "You do not have access to do that in that team's Library. Returned to Private Library.",
   "cc6aa7df76cc47e7": "The Connect relay changed. Check the registry again.",
   "daf10112bdab5741": "That revision is missing from the selected Library space.",
