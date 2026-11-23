@@ -6,6 +6,7 @@ import {
   defaultInstanceIdForDriver,
   globalIdleCompaction,
   type IdleCompactionMode,
+  isModelGatewayInstanceId,
   isProviderAvailable,
   isUnconfiguredDefaultInstanceEnabled,
   resolveProjectProviderInstanceEnabled,
@@ -140,6 +141,7 @@ export function resolveSourceControlWriterModelSelection(
   projectId: ProjectId | null,
 ): ModelSelection {
   const selection = settings.sourceControlWriterModelSelection;
+  if (selection && isModelGatewayInstanceId(selection.instanceId)) return selection;
   return selection &&
     resolveTextGenerationSelectionEnabled(settings, projectId, selection.instanceId) &&
     isTextGenerationTargetUsable(settings, providers, selection.instanceId)
@@ -153,6 +155,7 @@ export function resolveReviewGuideModelSelection(
   projectId: ProjectId | null,
 ): ModelSelection {
   const selection = settings.reviewGuideModelSelection;
+  if (selection && isModelGatewayInstanceId(selection.instanceId)) return selection;
   // Text generators cannot investigate a checkout, so they never write review guides.
   return selection &&
     textGeneratorForSelection(settings, selection.instanceId) === undefined &&
@@ -168,6 +171,7 @@ export function resolveSpeechPostProcessingModelSelection(
   providers?: ReadonlyArray<ServerProvider>,
 ): ModelSelection {
   const selection = settings.speechPostProcessingModelSelection;
+  if (selection && isModelGatewayInstanceId(selection.instanceId)) return selection;
   return selection &&
     isModelSelectionProviderEnabled(settings, selection) &&
     isTextGenerationTargetUsable(settings, providers, selection.instanceId)

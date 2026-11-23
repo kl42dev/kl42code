@@ -2,6 +2,7 @@ import * as Option from "effect/Option";
 import {
   AntigravitySettings,
   decodeGatewayPresetEntry,
+  isModelGatewayInstanceId,
   MODEL_GATEWAY_DRIVER,
   ClaudeSettings,
   CodexSettings,
@@ -382,15 +383,25 @@ export function makeManagedProviders(
   const allowed =
     limits.allowedDrivers === undefined ? undefined : new Set<string>(limits.allowedDrivers);
   const isDriverAllowed = (driver: ProviderDriverKind) => allowed?.has(driver) ?? true;
+  const effectiveDriver = (instanceId: string, instance: ProviderInstanceConfig | undefined) => {
+    const gateway =
+      instance?.driver === MODEL_GATEWAY_DRIVER
+        ? decodeGatewayPresetEntry(instance)
+        : Option.none();
+    return Option.isSome(gateway)
+      ? ProviderDriverKind.make(gateway.value.config.harness)
+      : (instance?.driver ?? ProviderDriverKind.make(instanceId));
+  };
   const allowedSelection = (
     settings: ServerSettings,
     selection: { readonly instanceId: ProviderInstanceId } | null | undefined,
   ) =>
     selection == null ||
     isDriverAllowed(
-      settings.providerInstances[selection.instanceId]?.driver ??
-        ProviderDriverKind.make(selection.instanceId),
-    );
+      effectiveDriver(selection.instanceId, settings.providerInstances[selection.instanceId]),
+    ) ||
+    // Preserve an explicit gateway selection so the text-generation service can refuse it.
+    isModelGatewayInstanceId(selection.instanceId);
 
   const cache = new WeakMap<ServerSettings, ServerSettings>();
   const applyLimits = (settings: ServerSettings): ServerSettings => {
@@ -551,22 +562,12 @@ export function makeManagedProviders(
         stored !== undefined
           ? stored.driver === instance.driver && resolveProviderInstanceEnabled(stored)
           : instanceId === defaultInstanceIdForDriver(instance.driver);
-      const gateway =
-        instance.driver === MODEL_GATEWAY_DRIVER
-          ? decodeGatewayPresetEntry(instance)
-          : Option.none();
-      const effectiveDriver = Option.isSome(gateway)
-        ? ProviderDriverKind.make(gateway.value.config.harness)
-        : instance.driver;
-      if (
-        !isDriverAllowed(effectiveDriver) &&
-        resolveProviderInstanceEnabled(instance) &&
-        !wasEnabled
-      ) {
+      const driver = effectiveDriver(instanceId, instance);
+      if (!isDriverAllowed(driver) && resolveProviderInstanceEnabled(instance) && !wasEnabled) {
         return {
           _tag: "Disallowed",
           instanceId: instanceId as ProviderInstanceId,
-          label: labelFor(effectiveDriver),
+          label: labelFor(driver),
         };
       }
       const rule = rules.get(instance.driver);
@@ -589,9 +590,10 @@ export function makeManagedProviders(
         current.projectSettingsOverrides[projectId as keyof typeof current.projectSettingsOverrides]
           ?.providerInstances;
       for (const [instanceId, override] of Object.entries(overrides.providerInstances ?? {})) {
-        const driver =
-          next.providerInstances[instanceId as ProviderInstanceId]?.driver ??
-          ProviderDriverKind.make(instanceId);
+        const driver = effectiveDriver(
+          instanceId,
+          next.providerInstances[instanceId as ProviderInstanceId],
+        );
         if (
           override.enabled === true &&
           storedOverrides?.[instanceId as ProviderInstanceId]?.enabled !== true &&

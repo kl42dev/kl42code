@@ -3,6 +3,7 @@ import {
   MODEL_GATEWAY_INSTANCE_PREFIX,
   ProviderInstanceId,
   type GatewayMutation,
+  type GatewayPreset,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -18,18 +19,13 @@ export const configure = Effect.fn("ModelGatewayConfiguration.configure")(functi
   const settings = yield* ServerSettingsService;
   const credentials = yield* GatewayCredentials.GatewayCredentials;
   const gateway = yield* ModelGateway.ModelGateway;
+  const revokeVendor = (vendor: GatewayPreset) =>
+    gateway.revokeRoutes(
+      gatewayRoutes.filter((route) => route.vendor === vendor).map((route) => route.id),
+    );
   if (mutation.operation === "replaceVendorKey" || mutation.operation === "clearVendorKey") {
     yield* settings
-      .withSettingsSnapshot(() =>
-        credentials.update(
-          mutation,
-          gateway.revokeRoutes(
-            gatewayRoutes
-              .filter((route) => route.vendor === mutation.vendor)
-              .map((route) => route.id),
-          ),
-        ),
-      )
+      .withSettingsSnapshot(() => credentials.update(mutation, revokeVendor(mutation.vendor)))
       .pipe(
         Effect.catchTags({
           ServerSettingsError: () =>
@@ -43,23 +39,33 @@ export const configure = Effect.fn("ModelGatewayConfiguration.configure")(functi
     mutation.operation === "createPreset"
       ? ProviderInstanceId.make(`${MODEL_GATEWAY_INSTANCE_PREFIX}${SecureRandom.uuidV4Unsafe()}`)
       : mutation.instanceId;
-  const revoke =
+  const afterCommit =
     mutation.operation === "removePreset" ||
     (mutation.operation === "setPresetEnabled" && !mutation.enabled)
       ? gateway.revokeInstance(instanceId)
       : Effect.void;
-  const afterCommit =
-    mutation.operation === "createPreset" && mutation.key !== undefined
-      ? credentials.vendorChanged(mutation.preset)
-      : revoke;
-  yield* settings.updateGatewayPreset(instanceId, mutation, afterCommit).pipe(
-    Effect.mapError(
-      ({ operation }) =>
-        new GatewayConfigurationError({
-          reason:
-            operation === "gateway-key-already-configured"
-              ? "key-already-configured"
-              : operation === "gateway-preset-not-found"
+  const initialKey = mutation.operation === "createPreset" ? mutation.key : undefined;
+  yield* settings
+    .updateGatewayPreset(instanceId, mutation, {
+      afterCommit,
+      ...(mutation.operation === "createPreset" && initialKey !== undefined
+        ? {
+            commitWithKey: (commit) =>
+              credentials.setInitialKey(
+                mutation.preset,
+                initialKey,
+                commit,
+                revokeVendor(mutation.preset),
+              ),
+          }
+        : {}),
+    })
+    .pipe(
+      Effect.catchTags({
+        ServerSettingsError: ({ operation }) =>
+          new GatewayConfigurationError({
+            reason:
+              operation === "gateway-preset-not-found"
                 ? "preset-not-found"
                 : operation === "use-disallowed-provider" || operation === "write-managed-setting"
                   ? "preset-policy-blocked"
@@ -68,8 +74,8 @@ export const configure = Effect.fn("ModelGatewayConfiguration.configure")(functi
                     : operation === "write-secret"
                       ? "credential-write-failed"
                       : "settings-unavailable",
-        }),
-    ),
-  );
+          }),
+      }),
+    );
   return { instanceId };
 });

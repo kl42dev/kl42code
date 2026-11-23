@@ -4,6 +4,7 @@ import {
   MODEL_GATEWAY_DRIVER,
   decodeGatewayPresetEntry,
   isModelGatewayInstanceId,
+  type GatewayConfigurationError,
   type GatewayMutation,
   ProjectId,
   ProjectScript,
@@ -60,7 +61,6 @@ import {
   fallbackTextGenerationModelSelection,
   isModelSelectionProviderEnabled,
 } from "@t3tools/shared/serverSettings";
-import { gatewayCredentialSlot } from "./gateway/GatewayCredentials.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { secretProviderDefinitions } from "./secrets/secretProviderDefinitions.ts";
@@ -378,6 +378,14 @@ type PresetMutation = Extract<
   { operation: "createPreset" | "setPresetEnabled" | "removePreset" }
 >;
 
+type SettingsCommit = Effect.Effect<ServerSettings, ServerSettingsError>;
+type GatewayPresetWrite<E> = {
+  readonly afterCommit: Effect.Effect<void>;
+  readonly commitWithKey?: (
+    commit: SettingsCommit,
+  ) => Effect.Effect<ServerSettings, ServerSettingsError | E>;
+};
+
 const applyGatewayPresetMutation = Effect.fn("serverSettings.applyGatewayPresetMutation")(
   function* (
     settings: ServerSettings,
@@ -482,8 +490,8 @@ export class ServerSettingsService extends Context.Service<
     readonly updateGatewayPreset: (
       instanceId: ProviderInstanceId,
       mutation: PresetMutation,
-      afterCommit: Effect.Effect<void>,
-    ) => Effect.Effect<ServerSettings, ServerSettingsError>;
+      gateway: GatewayPresetWrite<GatewayConfigurationError>,
+    ) => Effect.Effect<ServerSettings, ServerSettingsError | GatewayConfigurationError>;
 
     readonly withSettingsSnapshot: <A, E, R>(
       use: (settings: ServerSettings) => Effect.Effect<A, E, R>,
@@ -521,15 +529,21 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
   const writeSemaphore = yield* Semaphore.make(1);
   const getSettings = Ref.get(currentSettingsRef).pipe(Effect.map(resolveTextGenerationProvider));
 
-  const updateTestSettings = (
+  const updateTestSettings = <E = never>(
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
-  ): Effect.Effect<ServerSettings, ServerSettingsError> =>
-    writeSemaphore.withPermits(1)(
+    gateway?: GatewayPresetWrite<E>,
+  ): Effect.Effect<ServerSettings, ServerSettingsError | E> =>
+    writeSemaphore.withPermit(
       Ref.get(currentSettingsRef).pipe(
         Effect.flatMap(update),
         Effect.flatMap(normalizeServerSettings),
-        Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
-        Effect.map(resolveTextGenerationProvider),
+        Effect.flatMap((next) => {
+          const commit = Ref.set(currentSettingsRef, next).pipe(Effect.as(next));
+          return (gateway?.commitWithKey?.(commit) ?? commit).pipe(
+            Effect.tap(() => gateway?.afterCommit ?? Effect.void),
+            Effect.map(resolveTextGenerationProvider),
+          );
+        }),
       ),
     );
 
@@ -565,10 +579,11 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
           );
         }),
       ),
-    updateGatewayPreset: (id, mutation, afterCommit) =>
-      updateTestSettings((current) =>
-        applyGatewayPresetMutation(current, id, mutation, "test settings"),
-      ).pipe(Effect.tap(() => afterCommit)),
+    updateGatewayPreset: (id, mutation, gateway) =>
+      updateTestSettings(
+        (current) => applyGatewayPresetMutation(current, id, mutation, "test settings"),
+        gateway,
+      ),
     withSettingsSnapshot: (use) =>
       writeSemaphore.withPermits(1)(getSettings.pipe(Effect.flatMap(use))),
     streamChanges: Stream.empty,
@@ -1367,10 +1382,7 @@ const make = Effect.gen(function* () {
             Effect.logWarning("failed to roll back settings secret", {
               providerInstanceId: write.providerInstanceId,
               environmentVariable: write.environmentVariable,
-              ...(write.secretName === gatewayCredentialSlot("kimi") ||
-              write.secretName === gatewayCredentialSlot("glm")
-                ? {}
-                : { cause }),
+              cause,
             }),
           ),
         ),
@@ -1427,11 +1439,11 @@ const make = Effect.gen(function* () {
     );
   };
 
-  const updateAndPersistSettings = (
+  const updateAndPersistSettings = <E = never>(
     patch: ServerSettingsPatch,
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
-    gateway?: { readonly mutation: PresetMutation; readonly afterCommit: Effect.Effect<void> },
-  ): Effect.Effect<ServerSettings, ServerSettingsError> =>
+    gateway?: GatewayPresetWrite<E>,
+  ): Effect.Effect<ServerSettings, ServerSettingsError | E> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
         const { settings: current, parseFailure } = yield* reloadSettings;
@@ -1488,46 +1500,25 @@ const make = Effect.gen(function* () {
           ),
         );
         const next = yield* normalizeServerSettings(persisted.settings);
-        const materializedNext = yield* Effect.uninterruptibleMask(() =>
-          Effect.gen(function* () {
-            yield* invalidateMaterialized;
-            const changes = [...persisted.changes];
-            const mutation = gateway?.mutation;
-            if (mutation?.operation === "createPreset" && mutation.key !== undefined) {
-              const secretName = gatewayCredentialSlot(mutation.preset);
-              const previous = yield* secretStore
-                .get(secretName)
-                .pipe(
-                  Effect.mapError(
-                    () => new ServerSettingsError({ settingsPath, operation: "read-secret" }),
-                  ),
-                );
-              if (Option.isSome(previous) && previous.value.byteLength > 0) {
-                return yield* new ServerSettingsError({
-                  settingsPath,
-                  operation: "gateway-key-already-configured",
-                });
-              }
-              changes.push({
-                kind: "write",
-                secretName,
-                value: textEncoder.encode(Redacted.value(mutation.key)),
-              });
-            }
-            const rollbackSecretChanges = yield* applySettingsSecretChanges(changes);
-            const materializedExit = yield* Effect.exit(materializeSettingsSecrets(next));
-            if (Exit.isFailure(materializedExit)) {
-              yield* rollbackSecretChanges;
-              return yield* Effect.failCause(materializedExit.cause);
-            }
-            const writeExit = yield* Effect.exit(writeSettingsAtomically(next));
-            if (Exit.isFailure(writeExit)) {
-              yield* rollbackSecretChanges;
-              return yield* Effect.failCause(writeExit.cause);
-            }
-            if (gateway !== undefined) yield* gateway.afterCommit;
-            return materializedExit.value;
-          }).pipe(Effect.ensuring(invalidateMaterialized)),
+        const commit = Effect.gen(function* () {
+          yield* invalidateMaterialized;
+          const rollbackSecretChanges = yield* applySettingsSecretChanges(persisted.changes);
+          const materializedExit = yield* Effect.exit(materializeSettingsSecrets(next));
+          if (Exit.isFailure(materializedExit)) {
+            yield* rollbackSecretChanges;
+            return yield* Effect.failCause(materializedExit.cause);
+          }
+          const writeExit = yield* Effect.exit(writeSettingsAtomically(next));
+          if (Exit.isFailure(writeExit)) {
+            yield* rollbackSecretChanges;
+            return yield* Effect.failCause(writeExit.cause);
+          }
+          if (gateway !== undefined) yield* gateway.afterCommit;
+          return materializedExit.value;
+        });
+        const materializedNext = yield* (gateway?.commitWithKey?.(commit) ?? commit).pipe(
+          Effect.ensuring(invalidateMaterialized),
+          Effect.uninterruptible,
         );
         yield* Cache.set(settingsCache, cacheKey, { settings: next, parseFailure: Option.none() });
         const resolved = toEffective(materializedNext);
@@ -1712,11 +1703,11 @@ const make = Effect.gen(function* () {
           );
         }),
       ),
-    updateGatewayPreset: (instanceId, mutation, afterCommit) =>
+    updateGatewayPreset: (instanceId, mutation, gateway) =>
       updateAndPersistSettings(
         {},
         (current) => applyGatewayPresetMutation(current, instanceId, mutation, settingsPath),
-        { mutation, afterCommit },
+        gateway,
       ),
     withSettingsSnapshot,
     get streamChanges() {
