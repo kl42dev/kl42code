@@ -69,6 +69,8 @@ export interface ProviderInstance {
   readonly machineSkillDiscovery?:
     | "neutral-directory"
     | (() => Effect.Effect<ProviderWorkspaceSnapshot, ProviderDriverError>);
+  /** A machine-only status read can report an authoritative empty skill list. */
+  readonly machineSkillsFromStatus?: true;
   readonly capabilityInventoryForCwd?: (cwd: string) => Effect.Effect<ProviderCapabilityInventory>;
   /**
    * Cwds whose workspace skills may have changed. The registry rescans only cwds already

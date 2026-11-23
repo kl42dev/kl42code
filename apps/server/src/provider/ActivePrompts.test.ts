@@ -714,6 +714,18 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
         "---\nname: review\ndescription: Review code\n---\n\nCheck edge cases.\n",
       );
       const systemSkill = yield* writeSkill(workspace, "sys", "System prompt.");
+      const unrelated = yield* writeSkill(home, "unrelated-plugin", "Plugin prompt.");
+      let unrelatedStats = 0;
+      const trackedFiles = FileSystem.FileSystem.of({
+        ...fs,
+        stat: (file) => {
+          if (file === unrelated.file) unrelatedStats++;
+          return fs.stat(file);
+        },
+      });
+      const managedRoot = path.join(home, ".claude", "plugins", "cache");
+      yield* fs.makeDirectory(managedRoot, { recursive: true });
+      yield* fs.symlink(managedRoot, path.join(home, ".claude", "skills"));
       // A genuine personal skill shared into the project through a folder link.
       const shared = yield* writeSkill(path.join(home, "shared-skills"), "shared", "Shared rule.");
       yield* fs.symlink(shared.directory, path.join(workspace, ".claude", "skills", "shared"));
@@ -758,7 +770,16 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
                 ),
             }),
             Layer.mock(ProviderRegistry)({
-              getProviders: discovered.pipe(Effect.map((all) => [makeProvider({ skills: all })])),
+              getProviders: discovered.pipe(
+                Effect.map((all) => [
+                  makeProvider({ skills: all }),
+                  providerOf("grok", {
+                    skills: [
+                      { name: "unrelated", path: unrelated.file, enabled: true, managed: "plugin" },
+                    ],
+                  }),
+                ]),
+              ),
               refreshInstance: () =>
                 discovered.pipe(
                   Effect.map((all) => {
@@ -773,10 +794,16 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
                     return [makeProvider({ workspace: { cwd, skills: all } })];
                   }),
                 ),
+              personalSkillReaders: () => Effect.succeed(new Set()),
+              invalidateWorkspaceCatalogs: () => Effect.void,
             }),
+            layerInstances(["claudeAgent"], () =>
+              Effect.succeed([{ directory: managedRoot, kind: "plugin" }]),
+            ),
             layerUnusedStores,
           ),
         ),
+        Layer.provide(Layer.succeed(FileSystem.FileSystem, trackedFiles)),
       );
 
       yield* Effect.gen(function* () {
@@ -879,11 +906,24 @@ it.layer(NodeServices.layer)("ActivePrompts.forThread", (it) => {
         assert.equal(unregistered.code, "missing_workspace");
         assert.isFalse(yield* fs.exists(path.join(outside, ".claude")));
 
+        const redirected = yield* service
+          .createSkill({
+            instanceId,
+            cwd: null,
+            scope: "user",
+            name: "managed-copy",
+            body: "Rule.",
+          })
+          .pipe(Effect.flip);
+        assert.equal(redirected.code, "not_editable");
+        assert.isFalse(yield* fs.exists(path.join(managedRoot, "managed-copy")));
+
         // Deleting removes SKILL.md and its empty directory.
         const removed = yield* service.deleteSkill({ ...at, skillName: "strict-review" });
         assert.isTrue(removed.deleted);
         assert.isFalse(yield* fs.exists(created.filePath));
         assert.isFalse(yield* fs.exists(path.dirname(created.filePath)));
+        assert.equal(unrelatedStats, 0);
       }).pipe(Effect.provide(layer));
     }),
   );
@@ -2567,6 +2607,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
           displayName: undefined,
           enabled: true,
           ...(kind === "machine" ? { machineSkillDiscovery: "neutral-directory" as const } : {}),
+          ...(kind === "enrichment" ? { machineSkillsFromStatus: true as const } : {}),
           snapshot: {
             resolveMaintenance: () =>
               Effect.succeed(
@@ -2576,7 +2617,11 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
                 }),
               ),
             getSnapshot: Effect.sync(() => published),
-            refresh: Effect.die("a plain catalog read must not refresh health"),
+            refresh: Effect.sync(() => {
+              assert.equal(kind, "enrichment", "a plain catalog read must not refresh health");
+              published = { ...base, skills: [late] };
+              return published;
+            }),
             streamChanges: Stream.fromPubSub(providers),
             applyUsageLimits: () => Effect.void,
           },
@@ -2622,6 +2667,7 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
         );
         yield* Effect.gen(function* () {
           const service = yield* ActivePrompts.ActivePrompts;
+          const registry = yield* ProviderRegistry;
           const cwd = kind === "folder" || kind === "unconfirmed OpenCode 2" ? folder : null;
           const first = yield* Effect.forkChild(service.listSkills({ cwd }));
           yield* TestClock.adjust("4 seconds");
@@ -2674,10 +2720,35 @@ it.layer(NodeServices.layer)("ActivePrompts environment catalog", (it) => {
             });
             assert.equal(preview.body, "Plugin skill.");
           }
+          if (kind === "enrichment") {
+            const observedEmpty = yield* Effect.forkChild(
+              registry.streamChanges.pipe(
+                Stream.filter((providers) =>
+                  providers.some(
+                    ({ instanceId, skills }) =>
+                      instanceId === base.instanceId && skills.length === 0,
+                  ),
+                ),
+                Stream.runHead,
+              ),
+              { startImmediately: true },
+            );
+            published = { ...base, skills: [] };
+            yield* PubSub.publish(providers, published);
+            yield* Fiber.join(observedEmpty);
+            const empty = yield* service.listSkills({ cwd: folder });
+            const refreshed = yield* service.listSkills({ cwd: folder, refresh: true });
+            assert.deepEqual(
+              refreshed.skills.map(({ name }) => name),
+              ["plugin"],
+            );
+            assert.equal(empty.instances[0]?.status, "ready");
+            assert.equal(refreshed.instances[0]?.status, "ready");
+          }
         }).pipe(
           Effect.provide(
             ActivePrompts.layer.pipe(
-              Layer.provide(registryLayer),
+              Layer.provideMerge(registryLayer),
               Layer.provide(
                 Layer.mergeAll(
                   ServerSettings.layerTest({ activePromptsEnabled: true }),

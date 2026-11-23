@@ -438,7 +438,7 @@ export const layer = Layer.effect(
                 ? "pending"
                 : inventory.outcome === "stale" || inventory.outcome === "failed"
                   ? inventory.outcome
-                  : machine(skills);
+                  : "ready";
             return {
               instanceId: provider.instanceId,
               status,
@@ -686,30 +686,10 @@ export const layer = Layer.effect(
       file: { readonly file: string; readonly real: string },
       cwd: string | null,
     ) {
-      const kind =
+      return (
         activePromptManagedSkillKind(skill) ??
-        managedKindAtPath(yield* managedSkillRoots(cwd), file.file, file.real);
-      if (kind !== undefined || Option.isNone(providerRegistry)) return kind;
-      // Native ownership metadata also protects files outside the usual roots, across providers.
-      const candidates = new Map<string, ActivePromptManagedSkillKind>();
-      for (const provider of yield* providerRegistry.value.getProviders) {
-        for (const candidate of [
-          ...provider.skills,
-          ...(provider.workspaceSnapshots ?? []).flatMap((snapshot) => snapshot.skills),
-        ]) {
-          const managed = activePromptManagedSkillKind(candidate);
-          if (managed === undefined || !path.isAbsolute(candidate.path)) continue;
-          if (candidate.path === file.real) return managed;
-          candidates.set(candidate.path, managed);
-        }
-      }
-      const owner = yield* Effect.findFirst([...candidates], ([locator]) =>
-        locateSkillFile(locator).pipe(
-          Effect.map((candidate) => candidate.real === file.real),
-          Effect.orElseSucceed(() => false),
-        ),
+        managedKindAtPath(yield* managedSkillRoots(cwd), file.file, file.real)
       );
-      return Option.isSome(owner) ? owner.value[1] : undefined;
     });
 
     const readBytesBounded = (file: string) =>

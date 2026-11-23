@@ -1837,7 +1837,11 @@ export const layer = Layer.effect(
         if (instance && pendingMachineSkills.has(instance)) {
           return { ...inventory, outcome: "missing" };
         }
-        if (instance?.snapshotForCwd === undefined && machineSkills.length === 0) {
+        if (
+          instance?.snapshotForCwd === undefined &&
+          instance?.machineSkillsFromStatus !== true &&
+          machineSkills.length === 0
+        ) {
           return { outcome: "unsupported" };
         }
         return { ...inventory, outcome: "current" };
