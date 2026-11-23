@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import {
   type WsConnectAccountState,
   type WsConnectAddressSettings,
@@ -7,6 +7,7 @@ import {
   wsConnectAddressAtom,
   wsConnectOriginAtom,
 } from "@t3tools/client-runtime/relay";
+import { teamHostDetachOutcomeAtom } from "@t3tools/client-runtime/relay/team-host-admin";
 import { WS_CONNECT_PASSWORD_MAX_BYTES } from "@t3tools/contracts/wsConnectAuth";
 import { WS_CONNECT_URL_MAX_LENGTH } from "@t3tools/shared/relayUrl";
 import { useGT } from "gt-react-native";
@@ -20,6 +21,7 @@ import { I18nProvider } from "../../../i18n/I18nProvider";
 import { isWsConnectAvailable } from "../../cloud/publicConfig";
 import { wsConnectAddressController, wsConnectController } from "../../cloud/wsConnect";
 import { SettingsSection } from "./SettingsSection";
+import { DetachResultBanner } from "./TeamHostAdminPanel";
 import { TeamHostManagement } from "./TeamHostManagement";
 import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
 
@@ -175,10 +177,17 @@ function AccountPanel({
   readonly state: WsConnectAccountState;
 }) {
   const gt = useGT();
+  const detachOutcome = useAtomValue(teamHostDetachOutcomeAtom);
+  const setDetachOutcome = useAtomSet(teamHostDetachOutcomeAtom);
   const { account, pending } = state;
   const busy = pending !== null;
+  const signedOutDetach =
+    !account && detachOutcome?.origin === origin ? detachOutcome.outcome : null;
   return (
     <>
+      {signedOutDetach ? (
+        <DetachResultBanner result={signedOutDetach} onDismiss={() => setDetachOutcome(null)} />
+      ) : null}
       {account ? (
         <View key={account.userId} className="gap-4">
           <View className="flex-row flex-wrap items-center justify-between gap-2">

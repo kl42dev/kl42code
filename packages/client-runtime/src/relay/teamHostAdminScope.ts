@@ -56,10 +56,14 @@ export function createTeamHostAdminScope(
 
   async function run<A>(request: () => Promise<A>): Promise<A> {
     assertCurrent();
+    let failed = false;
     try {
       return await request();
+    } catch (error) {
+      failed = true;
+      throw error;
     } finally {
-      assertCurrent();
+      if (!failed) assertCurrent();
     }
   }
 

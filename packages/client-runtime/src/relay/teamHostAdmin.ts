@@ -39,7 +39,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
-import type { AtomRegistry } from "effect/reactivity";
+import { Atom, type AtomRegistry } from "effect/reactivity";
 
 import { teamHostScopeKey } from "../connection/teamHostConnections.ts";
 import {
@@ -275,6 +275,15 @@ export interface TeamHostDetachOutcome {
   readonly relayError?: TeamHostAdminErrorReason;
   readonly hostError?: TeamHostAdminErrorReason;
 }
+
+export interface TeamHostPersistedDetachOutcome {
+  readonly origin: string;
+  readonly outcome: TeamHostDetachOutcome;
+}
+
+export const teamHostDetachOutcomeAtom = Atom.make<TeamHostPersistedDetachOutcome | null>(
+  null,
+).pipe(Atom.keepAlive, Atom.withLabel("ws-connect:team-host-detach-outcome"));
 
 export interface TeamHostAdminState {
   readonly busy: boolean;
@@ -975,7 +984,12 @@ export function createTeamHostAdminController(input: {
       if (!state.busy) clearHostLinkReviewState();
     },
     clearDetachResult: () => {
-      if (!state.busy) update({ detachResult: null });
+      if (!state.busy) {
+        update({ detachResult: null });
+        if (registry.get(teamHostDetachOutcomeAtom)?.origin === relay.origin) {
+          registry.set(teamHostDetachOutcomeAtom, null);
+        }
+      }
     },
     readPendingLinkChallenge: () =>
       pendingLinkSecret ? Redacted.value(pendingLinkSecret.challenge) : null,
@@ -1424,7 +1438,12 @@ export function createTeamHostAdminController(input: {
           clearHostLinkReviewState();
         }
       }),
-    detachLink: (enrollmentId: string, teamId: string, teamName: string) =>
+    detachLink: (
+      enrollmentId: string,
+      teamId: string,
+      teamName: string,
+      explicitEnvironmentId?: EnvironmentId,
+    ) =>
       run(async () => {
         // Anchor links use whole-host disable/unlink, never extra-team detach.
         if (
@@ -1437,11 +1456,44 @@ export function createTeamHostAdminController(input: {
           state.multiTeamSupported &&
           relay.detachLink !== undefined &&
           (state.teams?.some((team) => team.id === teamId && team.role === "admin") ?? false);
-        const canDetachHost =
+
+        const targetEnvironmentId =
+          explicitEnvironmentId ??
+          state.teamLinks?.find((link) => link.enrollmentId === enrollmentId)?.environmentId ??
+          [...teamCache.values()]
+            .flatMap((entry) => entry.links ?? [])
+            .find((link) => link.enrollmentId === enrollmentId)?.environmentId ??
+          state.enrollments?.find((item) => item.enrollmentId === enrollmentId)?.environmentId ??
+          (state.host?.enrollment?.enrollmentId === enrollmentId
+            ? state.host.enrollment.environmentId
+            : null);
+
+        let hostConnection: ReturnType<typeof readHost> | null = null;
+        if (
           state.host?.enrollment?.enrollmentId === enrollmentId &&
           state.hostSupportsLinkApproval &&
           observedHost?.host.isCurrent() === true &&
-          observedHost.host.detachLink !== undefined;
+          observedHost.host.detachLink !== undefined
+        ) {
+          hostConnection = observedHost;
+        } else if (targetEnvironmentId !== null) {
+          const candidate = input.host(targetEnvironmentId);
+          if (
+            candidate &&
+            candidate.isCurrent() &&
+            candidate.supportsLinkApproval === true &&
+            candidate.detachLink !== undefined
+          ) {
+            hostConnection = {
+              host: candidate,
+              scope: createTeamHostAdminScope(registry, session, candidate.isCurrent, {
+                requireInstallationAdmin,
+              }),
+            };
+          }
+        }
+
+        const canDetachHost = hostConnection !== null;
         if (!canDetachRelay && !canDetachHost) {
           throw new TeamHostAdminError({ reason: "permissionDenied" });
         }
@@ -1451,8 +1503,7 @@ export function createTeamHostAdminController(input: {
         let relayError: TeamHostAdminErrorReason | undefined;
         let hostError: TeamHostAdminErrorReason | undefined;
 
-        if (canDetachHost && observedHost?.host.detachLink) {
-          const hostConnection = observedHost;
+        if (hostConnection?.host.detachLink) {
           try {
             await hostConnection.scope.run(() =>
               hostConnection.host.detachLink!(hostConnection.scope.assertCurrent, {
@@ -1516,17 +1567,28 @@ export function createTeamHostAdminController(input: {
           }
         }
 
-        update({
-          detachResult: {
-            teamId,
-            teamName,
-            enrollmentId,
-            relay: relayStatus,
-            host: hostStatus,
-            ...(relayError !== undefined ? { relayError } : {}),
-            ...(hostError !== undefined ? { hostError } : {}),
-          },
-        });
+        const detachResult: TeamHostDetachOutcome = {
+          teamId,
+          teamName,
+          enrollmentId,
+          relay: relayStatus,
+          host: hostStatus,
+          ...(relayError !== undefined ? { relayError } : {}),
+          ...(hostError !== undefined ? { hostError } : {}),
+        };
+        if (isSessionCurrent()) {
+          update({ detachResult });
+          if (relayStatus === "detached" && hostStatus === "detached") {
+            if (registry.get(teamHostDetachOutcomeAtom)?.origin === relay.origin) {
+              registry.set(teamHostDetachOutcomeAtom, null);
+            }
+          }
+        } else if (relayError === "sessionExpired") {
+          // Preserve a partial detach outcome when a 401 ended the relay session mid-action.
+          state = { ...state, detachResult, busy: false };
+          for (const listener of listeners) listener();
+          registry.set(teamHostDetachOutcomeAtom, { origin: relay.origin, outcome: detachResult });
+        }
       }),
     setGrant: (
       enrollmentId: string,

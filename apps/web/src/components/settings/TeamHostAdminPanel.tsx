@@ -282,7 +282,12 @@ export function TeamHostAdminPanel({
                       variant="destructive-outline"
                       disabled={busy}
                       onClick={() =>
-                        void controller.detachLink(link.enrollmentId, link.teamId, link.teamName)
+                        void controller.detachLink(
+                          link.enrollmentId,
+                          link.teamId,
+                          link.teamName,
+                          installed.environmentId,
+                        )
                       }
                     >
                       {gt("Detach team")}
@@ -493,7 +498,12 @@ function TeamAdminLinkSection({
                     variant="destructive-outline"
                     disabled={busy || !isTeamAdmin}
                     onClick={() =>
-                      void controller.detachLink(link.enrollmentId, link.teamId, teamName)
+                      void controller.detachLink(
+                        link.enrollmentId,
+                        link.teamId,
+                        teamName,
+                        link.environmentId,
+                      )
                     }
                   >
                     {gt("Detach team")}
@@ -813,7 +823,7 @@ function HostLinkApprovalSection({
   );
 }
 
-function DetachResultBanner({
+export function DetachResultBanner({
   result,
   onDismiss,
 }: {
@@ -821,49 +831,52 @@ function DetachResultBanner({
   readonly onDismiss: () => void;
 }) {
   const gt = useGT();
-  const partial =
-    (result.relay === "detached" && result.host === "failed") ||
-    (result.host === "detached" && result.relay === "failed");
-  const failed = result.relay === "failed" && result.host === "failed";
-  const isAlert = partial || failed;
+  const bothDetached = result.relay === "detached" && result.host === "detached";
+  const bothFailed = result.relay === "failed" && result.host === "failed";
+  const isAlert = !bothDetached;
 
-  const message =
-    result.relay === "detached" && result.host === "detached"
-      ? gt("Detached {team} on both the relay and this host. Active sessions have ended.", {
+  const summary = bothDetached
+    ? gt("Detached {team} on both the relay and the host.", { team: result.teamName })
+    : bothFailed
+      ? gt("Could not detach {team}. Refresh the status before trying again.", {
           team: result.teamName,
         })
-      : result.relay === "detached" && result.host === "failed"
-        ? gt(
-            "Partial detach for {team}: stopped new access on the relay, but detaching on the host failed. Active sessions may continue until their lease expires.",
-            { team: result.teamName },
-          )
-        : result.host === "detached" && result.relay === "failed"
+      : gt("Partial detach for {team}.", { team: result.teamName });
+
+  const relayStatus =
+    result.relay === "detached"
+      ? gt("Relay: stopped new access.")
+      : result.relay === "failed"
+        ? result.relayError === "sessionExpired"
           ? gt(
-              "Partial detach for {team}: detached on this host and ended active sessions, but detaching on the relay failed. Retry on the relay to stop new access.",
-              { team: result.teamName },
+              "Relay: failed because your WS Connect session ended. Sign in again to detach on the relay.",
             )
-          : result.relay === "detached"
-            ? gt(
-                "Detached {team} on the relay. New access is stopped; existing sessions on the host end when their lease expires unless a host administrator also detaches on the host.",
-                { team: result.teamName },
-              )
-            : result.host === "detached"
-              ? gt(
-                  "Detached {team} on this host and ended active sessions. A team administrator for {team} should also detach the link on the relay.",
-                  { team: result.teamName },
-                )
-              : gt("Could not detach {team}. Refresh the status before trying again.", {
-                  team: result.teamName,
-                });
+          : gt("Relay: failed. Retry on the relay to stop new access.")
+        : gt("Relay: not detached from here. A team administrator must also detach on the relay.");
+
+  const hostStatus =
+    result.host === "detached"
+      ? gt("Host: stopped and ended active sessions.")
+      : result.host === "failed"
+        ? gt("Host: failed. Active sessions may continue until their lease expires.")
+        : gt(
+            "Host: not reachable from here. Detach on the host to end active sessions immediately.",
+          );
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border p-2">
-      <p
+    <div className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-border p-2">
+      <div
         role={isAlert ? "alert" : "status"}
-        className={isAlert ? "text-xs text-destructive" : "text-xs text-muted-foreground"}
+        className={
+          isAlert
+            ? "min-w-0 space-y-1 text-xs text-destructive"
+            : "min-w-0 space-y-1 text-xs text-muted-foreground"
+        }
       >
-        {message}
-      </p>
+        <p className="font-medium break-words">{summary}</p>
+        <p>{relayStatus}</p>
+        <p>{hostStatus}</p>
+      </div>
       <Button size="sm" variant="outline" onClick={onDismiss}>
         {gt("Dismiss")}
       </Button>

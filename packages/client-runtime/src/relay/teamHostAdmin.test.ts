@@ -34,6 +34,7 @@ import {
   createTeamHostRelayAdmin,
   createTeamHostTrustedAdmin,
   TeamHostAdminError,
+  teamHostDetachOutcomeAtom,
   type TeamHostRelayAdmin,
   type TeamHostTrustedAdmin,
 } from "./teamHostAdmin.ts";
@@ -833,5 +834,148 @@ describe("team host administration", () => {
     await controller.reviewLinkChallenge(`${header}.${claims}.AA`);
     expect(controller.getSnapshot().hostError).toBe("unsupportedHost");
     expect(controller.getSnapshot().hostLinkReview).toBeNull();
+  });
+
+  it("detaches a reachable host from a relay row even when another or no host is selected, and keeps partial detach visible after relay 401", async () => {
+    const teamA = "11111111-1111-4111-8111-111111111111";
+    const teamB = "22222222-2222-4222-8222-222222222222";
+    const env1 = EnvironmentId.make("host-1");
+    const env2 = EnvironmentId.make("host-2");
+    const { registry, session, relay: baseRelay, host: baseHost } = setup();
+
+    const host1Detach = vi.fn<NonNullable<TeamHostTrustedAdmin["detachLink"]>>(
+      async (_assertCurrent, request) => ({
+        enrollmentId: request.enrollmentId,
+        teamId: request.teamId,
+        detached: true,
+      }),
+    );
+    const host1: TeamHostTrustedAdmin = {
+      ...baseHost,
+      supportsLinkApproval: true,
+      status: vi.fn(async () => ({
+        enrollment: { ...enrollment, environmentId: env1, teamId: teamA },
+        hostKeyThumbprint,
+        links: [],
+      })),
+      detachLink: host1Detach,
+    };
+    const host2: TeamHostTrustedAdmin = {
+      ...baseHost,
+      supportsLinkApproval: true,
+      status: vi.fn(async () => ({
+        enrollment: {
+          ...enrollment,
+          environmentId: env2,
+          enrollmentId: "enrollment-2",
+          teamId: teamA,
+        },
+        hostKeyThumbprint,
+        links: [],
+      })),
+      detachLink: vi.fn(),
+    };
+    const hostsById = new Map<EnvironmentId, TeamHostTrustedAdmin>([
+      [env1, host1],
+      [env2, host2],
+    ]);
+
+    const relayDetach = vi.fn<NonNullable<TeamHostRelayAdmin["detachLink"]>>(
+      async (_headers, selectedTeamId, targetEnrollmentId) => ({
+        teamId: selectedTeamId,
+        enrollmentId: targetEnrollmentId,
+        detached: true,
+      }),
+    );
+    const relay: TeamHostRelayAdmin = {
+      ...baseRelay,
+      capabilities: vi.fn(async () => ({ teamsV1: true, teamHostLinksV1: true })),
+      listMyTeams: vi.fn(async () => [
+        { id: teamB, name: "Beta", archivedAt: null, legacyDefault: false, role: "admin" as const },
+      ]),
+      listTeamMembers: vi.fn(async () => []),
+      listTeamDirectory: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        hosts: [],
+        links: [
+          {
+            teamId: teamB,
+            environmentId: env1,
+            enrollmentId,
+            approvalId: "approval-b-1",
+            profile: "viewer" as const,
+            permissions: TEAM_HOST_PERMISSIONS.viewer,
+          },
+        ],
+      })),
+      listScopedEnrollments: vi.fn(async (_headers, selectedTeamId) => ({
+        teamId: selectedTeamId,
+        enrollments: [],
+      })),
+      listScopedGrants: vi.fn(async () => ({ approvalId: "approval-b-1", grants: [] })),
+      detachLink: relayDetach,
+      isUnauthorized: (error) =>
+        typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        error.code === "team_host_auth_invalid",
+    };
+
+    const sessionWithClear = {
+      ...session,
+      onUnauthorized: vi.fn(() => {
+        registry.set(managedRelaySessionAtom, null);
+        registry.set(wsConnectAccountAtom, {
+          ...registry.get(wsConnectAccountAtom),
+          account: null,
+        });
+      }),
+    };
+    registry.set(managedRelaySessionAtom, sessionWithClear);
+
+    const controller = createTeamHostAdminController({
+      relay,
+      registry,
+      session: sessionWithClear,
+      host: (id) => hostsById.get(id) ?? null,
+    });
+    await controller.refresh();
+
+    // Case 1: no environment selected — clicking detach on the relay row still detaches reachable host-1.
+    expect(controller.getSnapshot().environmentId).toBeNull();
+    await controller.detachLink(enrollmentId, teamB, "Beta");
+    expect(host1Detach).toHaveBeenCalledOnce();
+    expect(relayDetach).toHaveBeenCalledOnce();
+    expect(controller.getSnapshot().detachResult).toEqual({
+      teamId: teamB,
+      teamName: "Beta",
+      enrollmentId,
+      relay: "detached",
+      host: "detached",
+    });
+
+    // Case 2: host-2 is selected, clicking detach for host-1's relay row still detaches host-1,
+    // and if relay returns 401 (clearing the session), the partial outcome stays visible.
+    await controller.refresh();
+    await controller.select(env2);
+    host1Detach.mockClear();
+    relayDetach.mockRejectedValueOnce({ code: "team_host_auth_invalid" });
+    await controller.detachLink(enrollmentId, teamB, "Beta");
+
+    expect(host1Detach).toHaveBeenCalledOnce();
+    expect(sessionWithClear.onUnauthorized).toHaveBeenCalledOnce();
+    const expectedPartial = {
+      teamId: teamB,
+      teamName: "Beta",
+      enrollmentId,
+      relay: "failed",
+      host: "detached",
+      relayError: "sessionExpired",
+    };
+    expect(controller.getSnapshot().detachResult).toEqual(expectedPartial);
+    expect(registry.get(teamHostDetachOutcomeAtom)).toEqual({
+      origin: enrollment.relayIssuer,
+      outcome: expectedPartial,
+    });
   });
 });

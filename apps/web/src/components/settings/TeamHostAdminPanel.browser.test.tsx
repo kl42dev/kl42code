@@ -207,10 +207,13 @@ describe("TeamHostAdminPanel", () => {
       .element(screen.getByRole("button", { name: "Start link for Beta" }))
       .toBeDisabled();
     await expect.element(screen.getByRole("button", { name: "Detach team" })).toBeDisabled();
+    const alert = screen.getByRole("alert");
+    await expect.element(alert.getByText("Partial detach for Beta.")).toBeVisible();
+    await expect.element(alert.getByText("Relay: stopped new access.")).toBeVisible();
     await expect
-      .element(screen.getByRole("alert"))
-      .toHaveTextContent(
-        "Partial detach for Beta: stopped new access on the relay, but detaching on the host failed. Active sessions may continue until their lease expires.",
-      );
+      .element(
+        alert.getByText("Host: failed. Active sessions may continue until their lease expires."),
+      )
+      .toBeVisible();
   });
 });

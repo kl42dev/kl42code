@@ -1,4 +1,4 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import {
   type WsConnectAccountState,
   type WsConnectAddressSettings,
@@ -7,6 +7,7 @@ import {
   wsConnectAddressAtom,
   wsConnectOriginAtom,
 } from "@t3tools/client-runtime/relay";
+import { teamHostDetachOutcomeAtom } from "@t3tools/client-runtime/relay/team-host-admin";
 import { WS_CONNECT_PASSWORD_MAX_BYTES } from "@t3tools/contracts/wsConnectAuth";
 import { WS_CONNECT_URL_MAX_LENGTH } from "@t3tools/shared/relayUrl";
 import { useGT } from "gt-react";
@@ -19,6 +20,7 @@ import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
+import { DetachResultBanner } from "./TeamHostAdminPanel";
 import { TeamHostManagement } from "./TeamHostManagement";
 import { TeamHostMemberPanel } from "./TeamHostMemberPanel";
 
@@ -159,10 +161,17 @@ function AccountPanel({
   readonly state: WsConnectAccountState;
 }) {
   const gt = useGT();
+  const detachOutcome = useAtomValue(teamHostDetachOutcomeAtom);
+  const setDetachOutcome = useAtomSet(teamHostDetachOutcomeAtom);
   const { account, pending } = state;
   const busy = pending !== null;
+  const signedOutDetach =
+    !account && detachOutcome?.origin === origin ? detachOutcome.outcome : null;
   return (
     <>
+      {signedOutDetach ? (
+        <DetachResultBanner result={signedOutDetach} onDismiss={() => setDetachOutcome(null)} />
+      ) : null}
       {account ? (
         <div key={account.userId} className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">

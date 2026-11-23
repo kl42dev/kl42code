@@ -246,8 +246,10 @@ describe("mobile TeamHostAdminPanel and TeamHostRows", () => {
 
     expect(buttons.get("Start link for Beta")?.disabled).toBe(true);
     expect(buttons.get("Detach team")?.disabled).toBe(true);
+    expect(container.textContent).toContain("Partial detach for Beta.");
+    expect(container.textContent).toContain("Relay: stopped new access.");
     expect(container.textContent).toContain(
-      "Partial detach for Beta: stopped new access on the relay, but detaching on the host failed.",
+      "Host: failed. Active sessions may continue until their lease expires.",
     );
   });
 
