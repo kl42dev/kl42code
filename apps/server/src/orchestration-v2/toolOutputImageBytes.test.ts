@@ -430,7 +430,7 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
           q1: "Pick one: [image omitted]",
         },
         answers: {
-          q1: { type: "image", mimeType: "image/png", sizeBytes: 6 },
+          q1: { type: "image", mimeType: "image/png" },
           q2: "Echo [image omitted]",
         },
         attachmentsByQuestionId: {

@@ -3,6 +3,9 @@ import type {
   OrchestrationV2ProviderSession,
   OrchestrationV2RuntimeRequest,
   OrchestrationV2TurnItem,
+  OrchestrationV2UserInputQuestion,
+  ProviderApprovalOption,
+  UserInputAttachmentAnswerPayload,
 } from "@t3tools/contracts";
 import {
   MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
@@ -311,6 +314,148 @@ export function stripRuntimeRequestImageBytes(
       };
 }
 
+function stripNullableText(value: string | null): string | null {
+  return value === null ? null : stripProviderMediaText(value);
+}
+
+function stripOptionalText(value: string | undefined): string | undefined {
+  return value === undefined ? undefined : stripProviderMediaText(value);
+}
+
+function stripArray<T>(items: ReadonlyArray<T>, map: (item: T) => T): ReadonlyArray<T> {
+  let next: Array<T> | undefined;
+  for (let index = 0; index < items.length; index += 1) {
+    const entry = items[index]!;
+    const stripped = map(entry);
+    if (stripped !== entry) {
+      next ??= items.slice();
+      next[index] = stripped;
+    }
+  }
+  return next ?? items;
+}
+
+function stripStringRecord(
+  record: Readonly<Record<string, string>>,
+): Readonly<Record<string, string>> {
+  let next: Record<string, string> | undefined;
+  for (const key in record) {
+    if (!Object.hasOwn(record, key)) continue;
+    const entry = record[key]!;
+    const stripped = stripProviderMediaText(entry);
+    if (stripped !== entry) {
+      next ??= { ...record };
+      next[key] = stripped;
+    }
+  }
+  return next ?? record;
+}
+
+function stripApprovalOption(option: ProviderApprovalOption): ProviderApprovalOption {
+  const label = stripProviderMediaText(option.label);
+  const warning = stripOptionalText(option.warning);
+  return label === option.label && warning === option.warning
+    ? option
+    : { ...option, label, ...(warning === undefined ? {} : { warning }) };
+}
+
+function stripUserInputQuestionOption(
+  option: OrchestrationV2UserInputQuestion["options"][number],
+): OrchestrationV2UserInputQuestion["options"][number] {
+  const label = stripProviderMediaText(option.label);
+  const description = stripProviderMediaText(option.description);
+  const value = stripOptionalText(option.value);
+  const preview = stripOptionalText(option.preview);
+  return label === option.label &&
+    description === option.description &&
+    value === option.value &&
+    preview === option.preview
+    ? option
+    : {
+        ...option,
+        label,
+        description,
+        ...(value === undefined ? {} : { value }),
+        ...(preview === undefined ? {} : { preview }),
+      };
+}
+
+function stripUserInputFormField(
+  formField: NonNullable<OrchestrationV2UserInputQuestion["formField"]>,
+): NonNullable<OrchestrationV2UserInputQuestion["formField"]> {
+  const prompt = stripOptionalText(formField.prompt);
+  if (formField.kind === "text") {
+    return prompt === formField.prompt ? formField : { ...formField, prompt };
+  }
+  const initialOptionValues =
+    formField.initialOptionValues === undefined
+      ? undefined
+      : stripArray(formField.initialOptionValues, stripProviderMediaText);
+  const skipOptionValue = stripOptionalText(formField.skipOptionValue);
+  const unlabelledOptionValues =
+    formField.unlabelledOptionValues === undefined
+      ? undefined
+      : stripArray(formField.unlabelledOptionValues, stripProviderMediaText);
+  const disabledOptionValues =
+    formField.disabledOptionValues === undefined
+      ? undefined
+      : stripArray(formField.disabledOptionValues, stripProviderMediaText);
+  return prompt === formField.prompt &&
+    initialOptionValues === formField.initialOptionValues &&
+    skipOptionValue === formField.skipOptionValue &&
+    unlabelledOptionValues === formField.unlabelledOptionValues &&
+    disabledOptionValues === formField.disabledOptionValues
+    ? formField
+    : {
+        ...formField,
+        ...(prompt === undefined ? {} : { prompt }),
+        ...(initialOptionValues === undefined ? {} : { initialOptionValues }),
+        ...(skipOptionValue === undefined ? {} : { skipOptionValue }),
+        ...(unlabelledOptionValues === undefined ? {} : { unlabelledOptionValues }),
+        ...(disabledOptionValues === undefined ? {} : { disabledOptionValues }),
+      };
+}
+
+function stripUserInputQuestion(
+  question: OrchestrationV2UserInputQuestion,
+): OrchestrationV2UserInputQuestion {
+  const header = stripProviderMediaText(question.header);
+  const text = stripProviderMediaText(question.question);
+  const initialAnswer = stripOptionalText(question.initialAnswer);
+  const options = stripArray(question.options, stripUserInputQuestionOption);
+  const formField =
+    question.formField === undefined ? undefined : stripUserInputFormField(question.formField);
+  return header === question.header &&
+    text === question.question &&
+    initialAnswer === question.initialAnswer &&
+    options === question.options &&
+    formField === question.formField
+    ? question
+    : {
+        ...question,
+        header,
+        question: text,
+        ...(initialAnswer === undefined ? {} : { initialAnswer }),
+        options,
+        ...(formField === undefined ? {} : { formField }),
+      };
+}
+
+function stripUserInputQuestionAnswer(
+  answer: UserInputAttachmentAnswerPayload,
+): UserInputAttachmentAnswerPayload {
+  const questionTextById =
+    answer.questionTextById === undefined ? undefined : stripStringRecord(answer.questionTextById);
+  const cleanAnswers = strip(answer.answers, inspectionBudget(), 0);
+  return questionTextById === answer.questionTextById && cleanAnswers === answer.answers
+    ? answer
+    : {
+        ...answer,
+        ...(questionTextById === undefined ? {} : { questionTextById }),
+        answers: isRecord(cleanAnswers) ? cleanAnswers : {},
+      };
+}
+
 export function stripUnservedProviderTurnItemImageBytes(
   item: OrchestrationV2TurnItem,
 ): OrchestrationV2TurnItem {
@@ -318,31 +463,99 @@ export function stripUnservedProviderTurnItemImageBytes(
     case "dynamic_tool": {
       const input = strip(item.input, inspectionBudget(), 0);
       const output = stripToolOutput(item.output);
-      const title = item.title === null ? null : stripProviderMediaText(item.title);
+      const title = stripNullableText(item.title);
       return input === item.input && output === item.output && title === item.title
         ? item
         : { ...item, input, output, title };
     }
     case "command_execution": {
       const input = stripProviderMediaText(item.input);
-      const output = item.output === undefined ? undefined : stripProviderMediaText(item.output);
-      const title = item.title === null ? null : stripProviderMediaText(item.title);
+      const output = stripOptionalText(item.output);
+      const title = stripNullableText(item.title);
       return input === item.input && output === item.output && title === item.title
         ? item
         : { ...item, input, output, title };
     }
     case "approval_request": {
-      const prompt = item.prompt === undefined ? undefined : stripProviderMediaText(item.prompt);
-      const reason = item.reason === undefined ? undefined : stripProviderMediaText(item.reason);
-      return prompt === item.prompt && reason === item.reason ? item : { ...item, prompt, reason };
+      const title = stripNullableText(item.title);
+      const prompt = stripOptionalText(item.prompt);
+      const reason = stripOptionalText(item.reason);
+      const appName = stripOptionalText(item.appName);
+      const options =
+        item.options === undefined ? undefined : stripArray(item.options, stripApprovalOption);
+      return title === item.title &&
+        prompt === item.prompt &&
+        reason === item.reason &&
+        appName === item.appName &&
+        options === item.options
+        ? item
+        : {
+            ...item,
+            title,
+            ...(prompt === undefined ? {} : { prompt }),
+            ...(reason === undefined ? {} : { reason }),
+            ...(appName === undefined ? {} : { appName }),
+            ...(options === undefined ? {} : { options }),
+          };
+    }
+    case "user_input_request": {
+      const title = stripNullableText(item.title);
+      const questions = stripArray(item.questions, stripUserInputQuestion);
+      const questionAnswer =
+        item.questionAnswer === undefined
+          ? undefined
+          : stripUserInputQuestionAnswer(item.questionAnswer);
+      return title === item.title &&
+        questions === item.questions &&
+        questionAnswer === item.questionAnswer
+        ? item
+        : {
+            ...item,
+            title,
+            questions,
+            ...(questionAnswer === undefined ? {} : { questionAnswer }),
+          };
     }
     case "error": {
+      const title = stripNullableText(item.title);
       const failure = stripProviderFailureImageBytes(item.failure);
-      return failure === item.failure ? item : { ...item, failure };
+      return title === item.title && failure === item.failure ? item : { ...item, title, failure };
     }
     case "system_notice": {
+      const title = stripNullableText(item.title);
       const message = stripProviderMediaText(item.message);
-      return message === item.message ? item : { ...item, message };
+      const mcpSignIn =
+        item.mcpSignIn === undefined
+          ? undefined
+          : (() => {
+              const server = stripProviderMediaText(item.mcpSignIn.server);
+              return server === item.mcpSignIn.server
+                ? item.mcpSignIn
+                : { ...item.mcpSignIn, server };
+            })();
+      return title === item.title && message === item.message && mcpSignIn === item.mcpSignIn
+        ? item
+        : {
+            ...item,
+            title,
+            message,
+            ...(mcpSignIn === undefined ? {} : { mcpSignIn }),
+          };
+    }
+    case "compaction": {
+      const title = stripNullableText(item.title);
+      const summary = stripOptionalText(item.summary);
+      return title === item.title && summary === item.summary
+        ? item
+        : { ...item, title, ...(summary === undefined ? {} : { summary }) };
+    }
+    case "notification": {
+      const title = stripNullableText(item.title);
+      const summary = stripProviderMediaText(item.summary);
+      const detail = stripOptionalText(item.detail);
+      return title === item.title && summary === item.summary && detail === item.detail
+        ? item
+        : { ...item, title, summary, ...(detail === undefined ? {} : { detail }) };
     }
     default:
       return item;
