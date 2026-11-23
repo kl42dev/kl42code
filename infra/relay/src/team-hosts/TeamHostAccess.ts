@@ -48,7 +48,7 @@ import {
   wsTeamHostGrants as grants,
   wsTeamHostLinkChallenges as linkChallenges,
 } from "../persistence/wsTeamHostSchema.ts";
-import { type AuditEvent, appendAuditEvent } from "../selfHosted/AuditRecord.ts";
+import { appendAuditEvent } from "../selfHosted/AuditRecord.ts";
 import {
   legacyTeam,
   lockActiveLegacyMembership,
@@ -674,29 +674,6 @@ const make = Effect.gen(function* () {
     persisted("list-hosts"),
   );
 
-  const recordAssertion = Effect.fn("wsConnect.teamHosts.recordAssertion")(
-    (
-      actor: NonNullable<AuditEvent["actor"]>,
-      grant: typeof grants.$inferSelect,
-      approvalId: string | null = null,
-    ) =>
-      appendAuditEvent(db, {
-        actor,
-        teamId: grant.teamId,
-        action: "host.assertion_issue",
-        targetType: "host_grant",
-        targetId: grant.grantId,
-        details: {
-          enrollmentId: grant.enrollmentId,
-          after: {
-            profile: grant.profile,
-            version: grant.version,
-            ...(approvalId !== null && { approvalId }),
-          },
-        },
-      }),
-  );
-
   const issueAssertion = Effect.fn("wsConnect.teamHosts.issueAssertion")(
     function* (
       bearer: Bearer,
@@ -757,7 +734,6 @@ const make = Effect.gen(function* () {
         permissions: TEAM_HOST_RELAY_PERMISSIONS[grant.profile],
         cnf: { jkt: verified.thumbprint },
       });
-      yield* recordAssertion(session, grant);
       return { assertion, leaseExpiresAt: expiresAtIso(exp) };
     },
     withTransaction,
@@ -1455,7 +1431,6 @@ const make = Effect.gen(function* () {
       const assertion = yield* approvalId === null
         ? signing.signAssertion(claims)
         : signing.signScopedAssertion({ ...claims, approvalId });
-      yield* recordAssertion(session, grant, approvalId);
       if ((yield* decisionTime(session)) >= Math.min(exp, iat + TEAM_HOST_REDEMPTION_SECONDS)) {
         return yield* denied("team_host_auth_invalid");
       }

@@ -1061,15 +1061,19 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
         );
         controller.close();
         const response = yield* Fiber.join(write);
-        if (isApproval) yield* expectCode(response, 409, "team_host_conflict");
-        else if (signOut) yield* expectCode(response, 401, "team_host_auth_invalid");
-        else yield* expectCode(response, 403, "team_host_grant_required");
-        expect(
-          yield* sql`
-            SELECT 1 FROM ws_connect_audit_events WHERE team_id = ${teamId}
-              AND action = ${isApproval ? "host.link_approve" : "host.assertion_issue"}
-          `,
-        ).toEqual([]);
+        if (isApproval) {
+          yield* expectCode(response, 409, "team_host_conflict");
+          expect(
+            yield* sql`
+              SELECT 1 FROM ws_connect_audit_events WHERE team_id = ${teamId}
+                AND action = 'host.link_approve'
+            `,
+          ).toEqual([]);
+        } else if (signOut) {
+          yield* expectCode(response, 401, "team_host_auth_invalid");
+        } else {
+          yield* expectCode(response, 403, "team_host_grant_required");
+        }
       }),
     );
   }
@@ -1126,9 +1130,20 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
         ],
       });
       yield* sql`UPDATE ws_connect_sessions SET expires_at = ${expiresAt(now + 82)} WHERE user_id = ${aliceId}`;
+      const [auditBeforeIssue] = yield* sql<{
+        readonly count: number;
+      }>`SELECT count(*)::integer AS count FROM ws_connect_audit_events`;
+      yield* sql`
+        ALTER TABLE ws_connect_audit_events ADD CONSTRAINT reject_scoped_assertion_audit
+        CHECK (false) NOT VALID
+      `;
       const device = dpop(setup.assertionPath, alice.token);
       const response = yield* setup.issue(device.proof);
       expect(response.status).toBe(200);
+      yield* sql`ALTER TABLE ws_connect_audit_events DROP CONSTRAINT reject_scoped_assertion_audit`;
+      expect(yield* sql`SELECT count(*)::integer AS count FROM ws_connect_audit_events`).toEqual([
+        auditBeforeIssue,
+      ]);
       const lease = (yield* Effect.promise(() => response.json())) as {
         readonly assertion: string;
         readonly leaseExpiresAt: string;
@@ -1763,21 +1778,19 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
       });
       const path = issuePath(enrollmentId);
       const device = dpop(path, alice.token);
+      const [auditBeforeLegacy] = yield* sql<{
+        readonly count: number;
+      }>`SELECT count(*)::integer AS count FROM ws_connect_audit_events`;
       yield* sql`
         ALTER TABLE ws_connect_audit_events ADD CONSTRAINT reject_legacy_assertion_audit
-        CHECK (action <> 'host.assertion_issue') NOT VALID
+        CHECK (false) NOT VALID
       `;
-      yield* expectCode(
-        yield* call("POST", path, alice.token, { environmentId }, device.proof),
-        500,
-        "team_host_internal",
-      );
-      yield* sql`ALTER TABLE ws_connect_audit_events DROP CONSTRAINT reject_legacy_assertion_audit`;
       const issued = yield* api.issueAssertion({
         headers: { ...alice.headers, dpop: device.proof },
         params: { enrollmentId },
         payload: { environmentId },
       });
+      yield* sql`ALTER TABLE ws_connect_audit_events DROP CONSTRAINT reject_legacy_assertion_audit`;
       const claims = yield* decodeAssertion(
         signedPayload(issued.assertion, active.started.relaySigningPublicKey, "t3-team-host+jwt"),
       );
@@ -1790,19 +1803,8 @@ it.layer(Layer.merge(NodeServices.layer, Reactivity.layer))("team host relay", (
         profile: "viewer",
         cnf: { jkt: device.thumbprint },
       });
-      expect(
-        yield* sql`
-        SELECT actor_id, target_type, target_id, team_id, details
-        FROM ws_connect_audit_events WHERE action = 'host.assertion_issue'
-      `,
-      ).toEqual([
-        {
-          actor_id: aliceId,
-          target_type: "host_grant",
-          target_id: grantId,
-          team_id: teamId,
-          details: { enrollmentId, after: { version: 4, profile: "viewer" } },
-        },
+      expect(yield* sql`SELECT count(*)::integer AS count FROM ws_connect_audit_events`).toEqual([
+        auditBeforeLegacy,
       ]);
       yield* expectCode(
         yield* call("POST", path, bob.token, { environmentId }, dpop(path, bob.token).proof),

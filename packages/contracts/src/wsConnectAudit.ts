@@ -49,7 +49,6 @@ export const WsConnectAuditAction = Schema.Literals([
   "host.link_approve",
   "host.link_detach",
   "host.grant_set",
-  "host.assertion_issue",
   "library.inspect",
   "library.pull",
   "library.transfer",

@@ -95,10 +95,6 @@ const teamActions = {
     ...change(["enabled", "profile", "version"]),
     ...fields("accountId", "enrollmentId"),
   }),
-  "host.assertion_issue": Schema.Struct({
-    after: state(["approvalId", "profile", "version"]),
-    ...fields("enrollmentId"),
-  }),
   "library.revision_remove": Schema.Struct({ ...change(["name"], []), ...fields("packageId") }),
   "library.project_create": Schema.Struct(change([], ["name", "revision"])),
   "library.project_update": Schema.Struct(projectState),

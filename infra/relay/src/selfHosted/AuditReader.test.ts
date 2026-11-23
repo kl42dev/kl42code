@@ -178,7 +178,6 @@ const teamActions = [
   ["host.link_approve", "host_link"],
   ["host.link_detach", "host_link"],
   ["host.grant_set", "host_grant"],
-  ["host.assertion_issue", "host_grant"],
   ["library.revision_remove", "library_revision"],
   ["library.project_create", "library_project"],
   ["library.project_update", "library_project"],
