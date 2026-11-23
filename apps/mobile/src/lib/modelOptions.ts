@@ -279,7 +279,7 @@ export function describeUnavailableModelSelection(
           ? gatewayPresetRemovedMessage
           : provider?.gatewayStatus?.readiness === "ready"
             ? msg("Choose a model that is available on this preset.")
-            : gatewayUnavailableMessage(provider?.gatewayStatus),
+            : gatewayUnavailableMessage(provider?.gatewayStatus, driver),
       ),
     };
   }
@@ -466,7 +466,7 @@ export function buildModelOptions(
         subtitle: gateway
           ? m(
               gatewayUnavailable
-                ? gatewayUnavailableMessage(provider.gatewayStatus)
+                ? gatewayUnavailableMessage(provider.gatewayStatus, provider.driver)
                 : gatewayImagesUnavailableMessage,
             )
           : (model.subProvider ?? ""),

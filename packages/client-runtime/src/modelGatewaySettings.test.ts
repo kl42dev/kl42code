@@ -102,7 +102,6 @@ describe("gateway settings", () => {
     ["disabled", /enable/i],
     ["missing-key", /coding plan key/i],
     ["runtime-missing", /install/i],
-    ["unsupported-version", /version/i],
     ["managed-endpoint", /endpoint/i],
     ["managed-policy", /policy/i],
   ] as const)("explains %s readiness", (reason, message) => {
@@ -115,6 +114,25 @@ describe("gateway settings", () => {
     ]);
     expect(mFallback(gatewayPresetStatusMessage(preset!))).toMatch(message);
   });
+
+  it.each([
+    ["codex", "Codex 0.171.0-alpha.13", "Claude Code"],
+    ["claudeAgent", "Claude Code 2.1.330 with Agent SDK 0.3.321", "Codex"],
+  ] as const)(
+    "uses only the %s pin when the preset's runtime is unsupported",
+    (harness, pin, other) => {
+      const [preset] = gatewayPresetRows({ [codexId]: entry(harness, true) }, [
+        {
+          instanceId: codexId,
+          driver: ProviderDriverKind.make(harness),
+          gatewayStatus: { ...configured, readiness: "unavailable", reason: "unsupported-version" },
+        },
+      ]);
+      const message = mFallback(gatewayPresetStatusMessage(preset!));
+      expect(message).toContain(pin);
+      expect(message).not.toContain(other);
+    },
+  );
 
   it("creates a named preset and omits the mutation key when reusing an existing key", () => {
     const key = Redacted.make("fixture-key");
