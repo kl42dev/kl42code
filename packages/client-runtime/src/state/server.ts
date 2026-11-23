@@ -4,11 +4,14 @@ import {
   markedTextEnglish,
   resolveMarkedText,
   thrownErrorMessage,
+  translatableMessage,
   withI18nMessage,
 } from "../errors/translatable.ts";
+import { gatewayUnsupportedMessage, modelGatewaySettingsAccess } from "../modelGatewaySettings.ts";
 import {
   type DesktopUpdateChannel,
   type EnvironmentId,
+  GatewayConfigurationError,
   type ProviderInstanceId,
   type ProjectId,
   type ProviderCapabilityInventory,
@@ -56,6 +59,7 @@ import * as Persistence from "../platform/persistence.ts";
 import { runCachePersistence } from "./cachePersistence.ts";
 import {
   currentSession,
+  EnvironmentRpcUnavailableError,
   isRpcClientError,
   request,
   requestGuarded,
@@ -1533,6 +1537,26 @@ export function createServerEnvironmentAtoms<R, E>(
 
   return {
     configValueAtom,
+    configureModelGateway: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:configure-model-gateway",
+      tag: WS_METHODS.serverConfigureModelGateway,
+      execute: Effect.fnUntraced(function* (input, _registry, environmentId) {
+        const session = yield* currentSession();
+        const config = yield* session.initialConfig.pipe(
+          Effect.mapError(() => new GatewayConfigurationError({ reason: "settings-unavailable" })),
+        );
+        if (modelGatewaySettingsAccess(config.environment.capabilities, true) === "unsupported") {
+          return yield* new EnvironmentRpcUnavailableError({
+            environmentId,
+            ...translatableMessage(gatewayUnsupportedMessage),
+          });
+        }
+        if ("key" in input && session.secureOrLoopback !== true) {
+          return yield* new GatewayConfigurationError({ reason: "insecure-transport" });
+        }
+        return yield* requestInSession(session, WS_METHODS.serverConfigureModelGateway, input);
+      }),
+    }),
     runStorageCleanup: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:run-storage-cleanup",
       tag: WS_METHODS.serverRunStorageCleanup,

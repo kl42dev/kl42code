@@ -343,6 +343,10 @@
       "types": "./src/providerEndpointSettings.ts",
       "default": "./src/providerEndpointSettings.ts"
     },
+    "./model-gateway-settings": {
+      "types": "./src/modelGatewaySettings.ts",
+      "default": "./src/modelGatewaySettings.ts"
+    },
     "./state/issues": {
       "types": "./src/state/issues.ts",
       "default": "./src/state/issues.ts"
