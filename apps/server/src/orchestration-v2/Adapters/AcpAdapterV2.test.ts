@@ -10582,7 +10582,7 @@ describe("AcpAdapterV2", () => {
                 }),
                 setConfigOption: (id, value) =>
                   record(`option:${id}=${String(value)}`).pipe(Effect.as({ configOptions: [] })),
-                setSessionModel: (id) => record(`model:${id}`),
+                setSessionModel: (id) => record(`model:${id}`).pipe(Effect.as({})),
                 setMode: (id) => record(`mode:${id}`).pipe(Effect.as({})),
                 prompt: (payload) =>
                   Effect.gen(function* () {
