@@ -6,14 +6,20 @@ import {
   type WsConnectAccount,
   type WsConnectAdminUser,
   type WsConnectAuthResponse,
+  type WsConnectInvitation,
+  WsConnectInvitationId,
+  type WsConnectIssueInvitationRequest,
+  type WsConnectIssueInvitationResponse,
+  type WsConnectListInvitationsResponse,
   WsConnectNewPassword,
   WsConnectPassword,
+  type WsConnectRedeemInvitationResponse,
   WsConnectRole,
   type WsConnectSessionResponse,
   WsConnectUserId,
   WsConnectUsername,
 } from "@t3tools/contracts/wsConnectAuth";
-import { and, asc, eq, gt, sql } from "drizzle-orm";
+import { and, asc, eq, gt, isNotNull, isNull, or, sql } from "drizzle-orm";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -25,7 +31,11 @@ import * as Semaphore from "effect/Semaphore";
 import { isSqlError } from "effect/sql/SqlError";
 
 import * as RelayDb from "../db.ts";
-import { wsConnectSessions, wsConnectUsers } from "../persistence/wsConnectAuthSchema.ts";
+import {
+  wsConnectInvitations as invitations,
+  wsConnectSessions,
+  wsConnectUsers,
+} from "../persistence/wsConnectAuthSchema.ts";
 import { wsConnectTeamMembers, wsConnectTeams } from "../persistence/wsConnectTeamSchema.ts";
 import {
   type LockedAccount,
@@ -45,6 +55,8 @@ type Secret = Redacted.Redacted<string>;
 type PasswordLogin = { readonly username: string; readonly password: Secret };
 type PasswordChange = { readonly currentPassword: Secret; readonly newPassword: Secret };
 type SessionGrant = Omit<WsConnectAuthResponse, "accessToken"> & { readonly accessToken: Secret };
+type InvitationGrant = Omit<WsConnectIssueInvitationResponse, "code"> & { readonly code: Secret };
+type TicketGrant = Omit<WsConnectRedeemInvitationResponse, "ticket"> & { readonly ticket: Secret };
 type AccountLock = { readonly lock: "share" | "update"; readonly subjectId?: string };
 type LockedSessionAccounts = {
   readonly actor: LockedAccount;
@@ -76,15 +88,23 @@ export class LocalAuth extends Context.Service<
     readonly listUsers: (
       token: Secret,
     ) => Effect.Effect<ReadonlyArray<WsConnectAdminUser>, Failure>;
-    readonly createUser: (
+    readonly issueInvitation: (
       token: Secret,
-      input: PasswordLogin,
-    ) => Effect.Effect<WsConnectAdminUser, Failure>;
-    readonly resetPassword: (
+      input: WsConnectIssueInvitationRequest,
+    ) => Effect.Effect<InvitationGrant, Failure>;
+    readonly listInvitations: (
       token: Secret,
-      userId: string,
-      newPassword: Secret,
+    ) => Effect.Effect<WsConnectListInvitationsResponse, Failure>;
+    readonly revokeInvitation: (
+      token: Secret,
+      invitationId: string,
     ) => Effect.Effect<void, Failure>;
+    readonly redeemInvitation: (code: Secret) => Effect.Effect<TicketGrant, Failure>;
+    readonly authorizeActivation: (ticket: Secret) => Effect.Effect<void, Failure>;
+    readonly completeActivation: (
+      ticket: Secret,
+      password: Secret,
+    ) => Effect.Effect<SessionGrant, Failure>;
     readonly setUserStatus: (
       token: Secret,
       userId: string,
@@ -104,11 +124,20 @@ const isPassword = Schema.is(WsConnectPassword);
 const isNewPassword = Schema.is(WsConnectNewPassword);
 const isAccessToken = Schema.is(WsConnectAccessToken);
 const isUserId = Schema.is(WsConnectUserId);
+const isInvitationId = Schema.is(WsConnectInvitationId);
 const isRole = Schema.is(WsConnectRole);
 
 const { userId, username, role, enabled } = wsConnectUsers;
 const accountColumns = { userId, username, role };
 const userColumns = { ...accountColumns, enabled };
+const invitationColumns = {
+  invitationId: invitations.invitationId,
+  userId: invitations.userId,
+  purpose: invitations.purpose,
+  expiresAt: invitations.expiresAt,
+  redeemedAt: invitations.redeemedAt,
+  ticketExpiresAt: invitations.ticketExpiresAt,
+};
 const timeOfStatement = sql`statement_timestamp()`;
 
 const accountView = ({ userId, username, role }: WsConnectAccount): WsConnectAccount => ({
@@ -122,6 +151,30 @@ const userView = (account: WsConnectAdminUser): WsConnectAdminUser => ({
 });
 
 const digestToken = (token: string) => NodeCrypto.createHash("sha256").update(token).digest("hex");
+const randomCredential = () => NodeCrypto.randomBytes(32).toString("base64url");
+type InvitationCredential = "code" | "ticket";
+const digestInvitationCredential = (kind: InvitationCredential, value: string) =>
+  digestToken(`ws-connect/activation/${kind}:${value}`);
+const invalidInvitationCredential = (kind: InvitationCredential) =>
+  new LocalAuthError({
+    code: kind === "code" ? "invalid_invitation" : "invalid_activation_ticket",
+  });
+
+const invitationView = (
+  {
+    expiresAt,
+    redeemedAt,
+    ticketExpiresAt,
+    ...values
+  }: Pick<typeof invitations.$inferSelect, keyof typeof invitationColumns>,
+  username: string,
+): WsConnectInvitation => ({
+  ...values,
+  username,
+  expiresAt: expiresAt.toISOString(),
+  redeemedAt: redeemedAt?.toISOString() ?? null,
+  ticketExpiresAt: ticketExpiresAt?.toISOString() ?? null,
+});
 
 const derivePassword = Effect.fn("wsConnect.auth.scrypt")(function* (
   password: Secret,
@@ -204,6 +257,7 @@ const make = Effect.gen(function* () {
         and(
           eq(wsConnectSessions.tokenDigest, digest),
           eq(wsConnectUsers.enabled, true),
+          eq(wsConnectUsers.state, "active"),
           gt(wsConnectSessions.expiresAt, timeOfStatement),
         ),
       );
@@ -240,7 +294,9 @@ const make = Effect.gen(function* () {
             options.lock,
           ).pipe(persisted("accountSession"));
           const actor = accounts.find((account) => account.userId === actorId);
-          if (!actor?.enabled) return yield* new LocalAuthError({ code: "invalid_session" });
+          if (!actor?.enabled || actor.state !== "active") {
+            return yield* new LocalAuthError({ code: "invalid_session" });
+          }
           yield* lookupSession(identity.digest).pipe(persisted("accountSession"));
           return yield* use({
             actor,
@@ -283,7 +339,9 @@ const make = Effect.gen(function* () {
     return yield* db.$client.withTransaction(
       Effect.gen(function* () {
         const account = yield* lockUser(identity.account.userId);
-        if (!account?.enabled) return yield* new LocalAuthError({ code: "invalid_session" });
+        if (!account?.enabled || account.state !== "active") {
+          return yield* new LocalAuthError({ code: "invalid_session" });
+        }
         yield* lookupSession(identity.digest);
         return yield* use(account);
       }),
@@ -302,6 +360,14 @@ const make = Effect.gen(function* () {
       SELECT count(*)::integer AS count FROM revoked
     `;
     return result?.count ?? 0;
+  });
+
+  const discardInvitations = Effect.fn("wsConnect.auth.discardInvitations")(function* (id: string) {
+    const rows = yield* db
+      .delete(invitations)
+      .where(eq(invitations.userId, id))
+      .returning({ invitationId: invitations.invitationId });
+    return rows.length;
   });
 
   const joinLegacyTeam = Effect.fn("wsConnect.auth.joinLegacyTeam")(function* (
@@ -335,7 +401,7 @@ const make = Effect.gen(function* () {
   const issueSession = Effect.fn("wsConnect.auth.issueSession")(function* (
     account: WsConnectAccount,
   ) {
-    const token = NodeCrypto.randomBytes(32).toString("base64url");
+    const token = randomCredential();
     const [record] = yield* db
       .insert(wsConnectSessions)
       .values({
@@ -411,11 +477,11 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         yield* lockInstallation(db);
         const [account] = yield* db
-          .select({ userId, role })
+          .select({ userId, role, state: wsConnectUsers.state })
           .from(wsConnectUsers)
           .where(eq(username, input.username))
           .for("update");
-        if (!account || account.role !== "admin") {
+        if (account?.state !== "active" || account.role !== "admin") {
           return yield* new LocalAuthError({ code: "user_not_found" });
         }
         yield* db.update(wsConnectUsers).set({ passwordHash }).where(eq(userId, account.userId));
@@ -442,15 +508,20 @@ const make = Effect.gen(function* () {
         .where(eq(wsConnectUsers.username, input.username));
       const matched = yield* verifyPassword(
         input.password,
-        candidate?.enabled ? candidate.passwordHash : dummyHash,
+        (candidate?.enabled && candidate.state === "active" && candidate.passwordHash) || dummyHash,
       );
-      if (!candidate?.enabled || !matched) {
+      if (!candidate?.enabled || candidate.state !== "active" || !matched) {
         return yield* new LocalAuthError({ code: "invalid_credentials" });
       }
       return yield* db.$client.withTransaction(
         Effect.gen(function* () {
           const current = yield* lockUser(candidate.userId);
-          if (!current?.enabled || current.passwordHash !== candidate.passwordHash) {
+          if (
+            !current?.enabled ||
+            current.state !== "active" ||
+            current.username !== candidate.username ||
+            current.passwordHash !== candidate.passwordHash
+          ) {
             return yield* new LocalAuthError({ code: "invalid_credentials" });
           }
           return yield* issueSession(current);
@@ -494,11 +565,12 @@ const make = Effect.gen(function* () {
       .select({ passwordHash: wsConnectUsers.passwordHash })
       .from(wsConnectUsers)
       .where(eq(wsConnectUsers.userId, id));
-    if (!candidate) return yield* new LocalAuthError({ code: "invalid_session" });
+    if (!candidate?.passwordHash) return yield* new LocalAuthError({ code: "invalid_session" });
+    const previousHash = candidate.passwordHash;
     const passwordHash = yield* withPasswordAttempt(
       `change:${id}`,
       Effect.gen(function* () {
-        if (!(yield* verifyPassword(input.currentPassword, candidate.passwordHash))) {
+        if (!(yield* verifyPassword(input.currentPassword, previousHash))) {
           return yield* new LocalAuthError({ code: "invalid_credentials" });
         }
         return yield* hashPassword(input.newPassword);
@@ -507,17 +579,18 @@ const make = Effect.gen(function* () {
     return yield* withLockedSession(
       identity,
       Effect.fn("wsConnect.auth.rotatePassword")(function* (account) {
-        if (account.passwordHash !== candidate.passwordHash) {
+        if (account.passwordHash !== previousHash) {
           return yield* new LocalAuthError({ code: "invalid_session" });
         }
         yield* db.update(wsConnectUsers).set({ passwordHash }).where(eq(wsConnectUsers.userId, id));
         const sessionsRevoked = yield* revokeSessions(id);
+        const invitationsRevoked = yield* discardInvitations(id);
         yield* appendAuditEvent(db, {
           actor: account,
           action: "account.password_change",
           targetType: "account",
           targetId: id,
-          details: { sessionsRevoked },
+          details: { sessionsRevoked, ...(invitationsRevoked > 0 && { invitationsRevoked }) },
         });
         return yield* issueSession(account);
       }),
@@ -528,84 +601,305 @@ const make = Effect.gen(function* () {
     return yield* withAccountSession(token, { lock: "share" }, ({ actor }) =>
       Effect.gen(function* () {
         yield* requireInstallationAdmin(actor);
-        return yield* db.select(userColumns).from(wsConnectUsers).orderBy(asc(username));
+        return yield* db
+          .select(userColumns)
+          .from(wsConnectUsers)
+          .where(eq(wsConnectUsers.state, "active"))
+          .orderBy(asc(username));
       }),
     );
   }, persisted("listUsers"));
 
-  const createUser = Effect.fn("wsConnect.auth.createUser")(function* (
-    token: Secret,
-    input: PasswordLogin,
-  ) {
-    const admin = yield* requireAdmin(token);
-    if (!isUsername(input.username) || !isNewPassword(Redacted.value(input.password))) {
-      return yield* new LocalAuthError({ code: "invalid_input" });
-    }
-    const passwordHash = yield* withPasswordAttempt(
-      `admin:${admin.account.userId}`,
-      hashPassword(input.password),
-    );
-    return yield* withLockedAccounts(admin, { lock: "update" }, ({ actor }) =>
+  const listInvitations = Effect.fn("wsConnect.auth.listInvitations")(function* (token: Secret) {
+    return yield* withAccountSession(token, { lock: "share" }, ({ actor }) =>
       Effect.gen(function* () {
         yield* requireInstallationAdmin(actor);
-        const [user] = yield* db
-          .insert(wsConnectUsers)
-          .values({
-            userId: NodeCrypto.randomUUID(),
-            username: input.username,
-            role: "member",
-            passwordHash,
-          })
-          .onConflictDoNothing({ target: wsConnectUsers.username })
-          .returning(userColumns);
-        if (!user) return yield* new LocalAuthError({ code: "username_taken" });
-        yield* appendAuditEvent(db, {
-          actor,
-          action: "account.create",
-          targetType: "account",
-          targetId: user.userId,
-          details: {
-            before: null,
-            after: { username: user.username, role: user.role, enabled: user.enabled },
-          },
-        });
-        yield* joinLegacyTeam(user, actor);
-        return user;
+        const rows = yield* db
+          .select({ userId, username, state: wsConnectUsers.state, invitation: invitationColumns })
+          .from(wsConnectUsers)
+          .leftJoin(invitations, eq(userId, invitations.userId))
+          .where(or(eq(wsConnectUsers.state, "pending"), isNotNull(invitations.invitationId)))
+          .orderBy(asc(username));
+        return {
+          pendingUsers: rows.flatMap(({ userId, username, state }) =>
+            state === "pending" ? [{ userId, username }] : [],
+          ),
+          invitations: rows.flatMap(({ username, invitation }) =>
+            invitation ? [invitationView(invitation, username)] : [],
+          ),
+        };
       }),
     );
-  }, persisted("createUser"));
+  }, persisted("listInvitations"));
 
-  const resetPassword = Effect.fn("wsConnect.auth.resetPassword")(function* (
+  const issueInvitation = Effect.fn("wsConnect.auth.issueInvitation")(function* (
     token: Secret,
-    id: string,
-    newPassword: Secret,
+    input: WsConnectIssueInvitationRequest,
+  ) {
+    return yield* withAccountSession(
+      token,
+      { lock: "update", ...("userId" in input && { subjectId: input.userId }) },
+      ({ actor, subject }) =>
+        Effect.gen(function* () {
+          yield* requireInstallationAdmin(actor);
+          let account:
+            | Pick<LockedAccount, "userId" | "username" | "role" | "enabled" | "state">
+            | undefined = subject;
+          if ("username" in input) {
+            if (!isUsername(input.username)) {
+              return yield* new LocalAuthError({ code: "invalid_input" });
+            }
+            [account] = yield* db
+              .insert(wsConnectUsers)
+              .values({
+                userId: NodeCrypto.randomUUID(),
+                username: input.username,
+                role: "member",
+                enabled: false,
+                state: "pending",
+              })
+              .onConflictDoNothing({ target: username })
+              .returning({ ...userColumns, state: wsConnectUsers.state });
+            if (!account) return yield* new LocalAuthError({ code: "username_taken" });
+            yield* appendAuditEvent(db, {
+              actor,
+              action: "account.create",
+              targetType: "account",
+              targetId: account.userId,
+              details: {
+                before: null,
+                after: { username: account.username, accountState: "pending" },
+              },
+            });
+          }
+          if (!account || account.state === "closed") {
+            return yield* new LocalAuthError({ code: "user_not_found" });
+          }
+          if (account.state !== (input.purpose === "activate" ? "pending" : "active")) {
+            return yield* new LocalAuthError({ code: "invitation_not_applicable" });
+          }
+          if (input.purpose === "reset") {
+            if (account.role === "admin") {
+              return yield* new LocalAuthError({ code: "admin_account_required" });
+            }
+            if (!account.enabled) return yield* new LocalAuthError({ code: "user_disabled" });
+          }
+          const invitationsRevoked = yield* discardInvitations(account.userId);
+          const code = randomCredential();
+          const [row] = yield* db
+            .insert(invitations)
+            .values({
+              userId: account.userId,
+              issuedBy: actor.userId,
+              purpose: input.purpose,
+              codeDigest: digestInvitationCredential("code", code),
+              expiresAt: sql`${timeOfStatement} + interval '48 hours'`,
+            })
+            .returning(invitationColumns);
+          if (!row)
+            return yield* Effect.die("PostgreSQL did not return the new WS Connect invitation");
+          yield* appendAuditEvent(db, {
+            actor,
+            action: "invitation.issue",
+            targetType: "invitation",
+            targetId: row.invitationId,
+            details: { accountId: row.userId, invitationPurpose: row.purpose, invitationsRevoked },
+          });
+          return { invitation: invitationView(row, account.username), code: Redacted.make(code) };
+        }),
+    );
+  }, persisted("issueInvitation"));
+
+  const revokeInvitation = Effect.fn("wsConnect.auth.revokeInvitation")(function* (
+    token: Secret,
+    invitationId: string,
   ) {
     const admin = yield* requireAdmin(token);
-    if (!isUserId(id) || !isNewPassword(Redacted.value(newPassword))) {
+    if (!isInvitationId(invitationId)) {
+      return yield* new LocalAuthError({ code: "invalid_input" });
+    }
+    const key = eq(invitations.invitationId, invitationId);
+    const [candidate] = yield* db
+      .select({ userId: invitations.userId })
+      .from(invitations)
+      .where(key);
+    yield* withLockedAccounts(
+      admin,
+      { lock: "update", ...(candidate && { subjectId: candidate.userId }) },
+      ({ actor }) =>
+        Effect.gen(function* () {
+          yield* requireInstallationAdmin(actor);
+          if (!candidate) return;
+          const [removed] = yield* db
+            .delete(invitations)
+            .where(and(key, eq(invitations.userId, candidate.userId)))
+            .returning({ userId: invitations.userId, purpose: invitations.purpose });
+          if (removed) {
+            yield* appendAuditEvent(db, {
+              actor,
+              action: "invitation.revoke",
+              targetType: "invitation",
+              targetId: invitationId.toLowerCase(),
+              details: { accountId: removed.userId, invitationPurpose: removed.purpose },
+            });
+          }
+        }),
+    );
+  }, persisted("revokeInvitation"));
+
+  const lookupInvitation = Effect.fn("wsConnect.auth.lookupInvitation")(function* (
+    kind: InvitationCredential,
+    digest: string,
+    invitationId?: string,
+  ) {
+    const digestColumn = kind === "code" ? invitations.codeDigest : invitations.ticketDigest;
+    const usable =
+      kind === "code"
+        ? and(isNull(invitations.redeemedAt), gt(invitations.expiresAt, timeOfStatement))
+        : gt(invitations.ticketExpiresAt, timeOfStatement);
+    const [row] = yield* db
+      .select({
+        invitationId: invitations.invitationId,
+        userId: invitations.userId,
+        purpose: invitations.purpose,
+        digest: digestColumn,
+      })
+      .from(invitations)
+      .innerJoin(wsConnectUsers, eq(userId, invitations.userId))
+      .where(
+        and(
+          invitationId === undefined
+            ? eq(digestColumn, digest)
+            : eq(invitations.invitationId, invitationId),
+          usable,
+          or(
+            and(eq(invitations.purpose, "activate"), eq(wsConnectUsers.state, "pending")),
+            and(
+              eq(invitations.purpose, "reset"),
+              eq(wsConnectUsers.state, "active"),
+              eq(enabled, true),
+              eq(role, "member"),
+            ),
+          ),
+        ),
+      );
+    const expected = row?.digest ? Buffer.from(row.digest, "hex") : Buffer.alloc(32);
+    const supplied = Buffer.from(digest, "hex");
+    if (
+      expected.length !== supplied.length ||
+      !NodeCrypto.timingSafeEqual(expected, supplied) ||
+      !row
+    ) {
+      return yield* invalidInvitationCredential(kind);
+    }
+    return row;
+  });
+
+  const readInvitationCredential = Effect.fn("wsConnect.auth.readInvitationCredential")(function* (
+    kind: InvitationCredential,
+    credential: Secret,
+  ) {
+    const value = Redacted.value(credential);
+    if (!isAccessToken(value)) return yield* invalidInvitationCredential(kind);
+    const digest = digestInvitationCredential(kind, value);
+    const invitation = yield* lookupInvitation(kind, digest);
+    return { invitationId: invitation.invitationId, userId: invitation.userId, digest };
+  });
+
+  const lockInvitationAccount = Effect.fn("wsConnect.auth.lockInvitationAccount")(function* (
+    kind: InvitationCredential,
+    candidate: { readonly userId: string; readonly invitationId: string; readonly digest: string },
+  ) {
+    const account = yield* lockUser(candidate.userId);
+    const row = yield* lookupInvitation(kind, candidate.digest, candidate.invitationId);
+    if (!account || row.userId !== account.userId) return yield* invalidInvitationCredential(kind);
+    return { account, purpose: row.purpose, invitationId: row.invitationId };
+  });
+
+  const redeemInvitation = Effect.fn("wsConnect.auth.redeemInvitation")(function* (code: Secret) {
+    const candidate = yield* readInvitationCredential("code", code);
+    return yield* db.$client.withTransaction(
+      Effect.gen(function* () {
+        const { account, purpose, invitationId } = yield* lockInvitationAccount("code", candidate);
+        const ticket = randomCredential();
+        const [row] = yield* db
+          .update(invitations)
+          .set({
+            redeemedAt: timeOfStatement,
+            ticketDigest: digestInvitationCredential("ticket", ticket),
+            ticketExpiresAt: sql`${timeOfStatement} + interval '10 minutes'`,
+          })
+          .where(eq(invitations.invitationId, invitationId))
+          .returning({ expiresAt: invitations.ticketExpiresAt });
+        if (!row?.expiresAt)
+          return yield* Effect.die("PostgreSQL did not return the password-change deadline");
+        yield* appendAuditEvent(db, {
+          actor: account,
+          action: "invitation.redeem",
+          targetType: "invitation",
+          targetId: invitationId,
+          details: { accountId: account.userId, invitationPurpose: purpose },
+        });
+        return { ticket: Redacted.make(ticket), purpose, expiresAt: row.expiresAt.toISOString() };
+      }),
+    );
+  }, persisted("redeemInvitation"));
+
+  const authorizeActivation = Effect.fn("wsConnect.auth.authorizeActivation")(
+    (ticket: Secret) => readInvitationCredential("ticket", ticket),
+    Effect.asVoid,
+    persisted("authorizeActivation"),
+  );
+
+  const completeActivation = Effect.fn("wsConnect.auth.completeActivation")(function* (
+    ticket: Secret,
+    password: Secret,
+  ) {
+    const candidate = yield* readInvitationCredential("ticket", ticket);
+    if (!isNewPassword(Redacted.value(password))) {
       return yield* new LocalAuthError({ code: "invalid_input" });
     }
     const passwordHash = yield* withPasswordAttempt(
-      `admin:${admin.account.userId}`,
-      hashPassword(newPassword),
+      `activation:${candidate.userId}`,
+      hashPassword(password),
     );
-    yield* withLockedAccounts(admin, { lock: "update", subjectId: id }, ({ actor, subject }) =>
+    return yield* db.$client.withTransaction(
       Effect.gen(function* () {
-        yield* requireInstallationAdmin(actor);
-        if (!subject) return yield* new LocalAuthError({ code: "user_not_found" });
-        if (subject.role === "admin")
-          return yield* new LocalAuthError({ code: "admin_account_required" });
-        yield* db.update(wsConnectUsers).set({ passwordHash }).where(eq(wsConnectUsers.userId, id));
-        const sessionsRevoked = yield* revokeSessions(subject.userId);
-        yield* appendAuditEvent(db, {
-          actor,
-          action: "account.password_reset",
-          targetType: "account",
-          targetId: subject.userId,
-          details: { sessionsRevoked },
-        });
+        const { account, purpose, invitationId } = yield* lockInvitationAccount(
+          "ticket",
+          candidate,
+        );
+        yield* db.delete(invitations).where(eq(invitations.invitationId, invitationId));
+        yield* db
+          .update(wsConnectUsers)
+          .set({ state: "active", enabled: true, passwordHash })
+          .where(eq(userId, account.userId));
+        if (purpose === "activate") {
+          yield* joinLegacyTeam(account, account);
+          yield* appendAuditEvent(db, {
+            actor: account,
+            action: "account.activate",
+            targetType: "account",
+            targetId: account.userId,
+            details: {
+              before: { accountState: "pending" },
+              after: { accountState: "active", enabled: true },
+            },
+          });
+        } else {
+          const sessionsRevoked = yield* revokeSessions(account.userId);
+          yield* appendAuditEvent(db, {
+            actor: account,
+            action: "account.password_reset",
+            targetType: "account",
+            targetId: account.userId,
+            details: { sessionsRevoked },
+          });
+        }
+        return yield* issueSession(account);
       }),
     );
-  }, persisted("resetPassword"));
+  }, persisted("completeActivation"));
 
   const setUserStatus = Effect.fn("wsConnect.auth.setUserStatus")(function* (
     token: Secret,
@@ -618,7 +912,8 @@ const make = Effect.gen(function* () {
       ({ actor, subject: account }) =>
         Effect.gen(function* () {
           yield* requireInstallationAdmin(actor);
-          if (!account) return yield* new LocalAuthError({ code: "user_not_found" });
+          if (account?.state !== "active")
+            return yield* new LocalAuthError({ code: "user_not_found" });
           if (!enable) yield* requireAccountCanLoseAdminAccess(db, account);
           const consumeLegacyJoin = enable && account.legacyTeamJoinOnEnable;
           if (consumeLegacyJoin) yield* joinLegacyTeam(account, actor);
@@ -630,7 +925,8 @@ const make = Effect.gen(function* () {
             })
             .where(eq(wsConnectUsers.userId, id));
           const sessionsRevoked = enable ? 0 : yield* revokeSessions(account.userId);
-          if (account.enabled !== enable || sessionsRevoked > 0) {
+          const invitationsRevoked = enable ? 0 : yield* discardInvitations(account.userId);
+          if (account.enabled !== enable || sessionsRevoked > 0 || invitationsRevoked > 0) {
             yield* appendAuditEvent(db, {
               actor,
               action: "account.status",
@@ -640,6 +936,7 @@ const make = Effect.gen(function* () {
                 before: { enabled: account.enabled },
                 after: { enabled: enable },
                 ...(enable ? {} : { sessionsRevoked }),
+                ...(invitationsRevoked > 0 && { invitationsRevoked }),
               },
             });
           }
@@ -660,7 +957,8 @@ const make = Effect.gen(function* () {
       ({ actor, subject }) =>
         Effect.gen(function* () {
           yield* requireInstallationAdmin(actor);
-          if (!subject) return yield* new LocalAuthError({ code: "user_not_found" });
+          if (subject?.state !== "active")
+            return yield* new LocalAuthError({ code: "user_not_found" });
           if (subject.role === nextRole) return userView(subject);
           if (nextRole === "admin" && !subject.enabled) {
             return yield* new LocalAuthError({ code: "user_disabled" });
@@ -672,12 +970,18 @@ const make = Effect.gen(function* () {
             .update(wsConnectUsers)
             .set({ role: nextRole })
             .where(eq(userId, subject.userId));
+          const invitationsRevoked =
+            nextRole === "admin" ? yield* discardInvitations(subject.userId) : 0;
           yield* appendAuditEvent(db, {
             actor,
             action: "account.role",
             targetType: "account",
             targetId: subject.userId,
-            details: { before: { role: subject.role }, after: { role: nextRole } },
+            details: {
+              before: { role: subject.role },
+              after: { role: nextRole },
+              ...(invitationsRevoked > 0 && { invitationsRevoked }),
+            },
           });
           return userView({ ...subject, role: nextRole });
         }),
@@ -709,8 +1013,12 @@ const make = Effect.gen(function* () {
     logout,
     changePassword,
     listUsers,
-    createUser,
-    resetPassword,
+    issueInvitation,
+    listInvitations,
+    revokeInvitation,
+    redeemInvitation,
+    authorizeActivation,
+    completeActivation,
     setUserStatus,
     setUserRole,
     pruneExpiredSessions,

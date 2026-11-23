@@ -11,6 +11,7 @@ export type AuditEvent = {
   readonly targetId: string;
   readonly targetType:
     | "account"
+    | "invitation"
     | "team"
     | "membership"
     | "host_enrollment"
@@ -21,11 +22,15 @@ export type AuditEvent = {
   readonly action:
     | "account.bootstrap"
     | "account.create"
+    | "account.activate"
     | "account.role"
     | "account.status"
     | "account.password_change"
     | "account.password_reset"
     | "account.recover"
+    | "invitation.issue"
+    | "invitation.redeem"
+    | "invitation.revoke"
     | "team.create"
     | "team.rename"
     | "team.archive"

@@ -163,7 +163,8 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           yield* requireInstallationAdmin(actor);
           const admin = input.initialAdminUserId === undefined ? actor : subject;
-          if (!admin) return yield* new LocalAuthError({ code: "user_not_found" });
+          if (admin?.state !== "active")
+            return yield* new LocalAuthError({ code: "user_not_found" });
           if (!admin.enabled) return yield* new LocalAuthError({ code: "user_disabled" });
           const [team] = yield* db.insert(teams).values({ name: input.name }).returning();
           if (!team) return yield* Effect.die("PostgreSQL did not return the new WS Connect team");
@@ -276,7 +277,7 @@ const make = Effect.gen(function* () {
           })
           .from(members)
           .innerJoin(users, eq(members.userId, users.userId))
-          .where(eq(members.teamId, teamId))
+          .where(and(eq(members.teamId, teamId), eq(users.state, "active")))
           .orderBy(asc(users.username));
       }),
     );
@@ -297,7 +298,8 @@ const make = Effect.gen(function* () {
           const team = input.recovery
             ? yield* lockTeam(teamId, "update")
             : yield* requireTeamAdmin(teamId, actor, "update");
-          if (!subject) return yield* new LocalAuthError({ code: "user_not_found" });
+          if (subject?.state !== "active")
+            return yield* new LocalAuthError({ code: "user_not_found" });
           const current = yield* membership(team.id, subject.userId);
           const addsOrPromotes = !current || (input.role === "admin" && current.role !== "admin");
           if (!subject.enabled && (addsOrPromotes || input.recovery)) {

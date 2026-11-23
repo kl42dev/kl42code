@@ -3,6 +3,7 @@ import { sql } from "drizzle-orm";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Queue from "effect/Queue";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Statement from "effect/sql/Statement";
@@ -10,20 +11,93 @@ import * as Statement from "effect/sql/Statement";
 import * as RelayDb from "../db.ts";
 import * as Database from "./Database.ts";
 import * as LocalAuth from "./LocalAuth.ts";
-import { layerTestDatabase } from "./testDatabase.ts";
+import { activateTestUser } from "./testAccounts.ts";
+import { layerNativeTeamDatabase, layerTestDatabase } from "./testDatabase.ts";
 
 const initial = Redacted.make("test initial passphrase");
 const replacement = Redacted.make("test replacement passphrase");
 const reset = Redacted.make("test reset passphrase");
 const admin = { username: "test-admin", password: initial };
 const member = { username: "test-member", password: initial };
+const realPostgres = process.env["TEAM_HOST_TEST_POSTGRES_PORT"] !== undefined;
 
 const withDatabase = <A, E, R>(test: Effect.Effect<A, E, R>) =>
-  Database.migrate.pipe(Effect.andThen(test), Effect.provide(layerTestDatabase));
+  Database.migrate.pipe(
+    Effect.andThen(test),
+    Effect.provide(realPostgres ? layerNativeTeamDatabase : layerTestDatabase),
+  );
 
 const makeAuth = Effect.service(LocalAuth.LocalAuth).pipe(Effect.provide(LocalAuth.layer));
 
 describe("LocalAuth", () => {
+  if (realPostgres) {
+    it.live.each(["code", "ticket"] as const)(
+      "consumes an invitation %s once across two PostgreSQL connections",
+      (kind) =>
+        withDatabase(
+          Effect.gen(function* () {
+            const first = yield* makeAuth;
+            const second = yield* makeAuth;
+            const { $client: sql } = yield* RelayDb.RelayDb;
+            yield* first.bootstrapAdmin(admin);
+            const { accessToken } = yield* first.login(admin);
+            const { invitation, code } = yield* first.issueInvitation(accessToken, {
+              purpose: "activate",
+              username: member.username,
+            });
+            const grant = kind === "ticket" ? yield* first.redeemInvitation(code) : undefined;
+            const ready = yield* Queue.unbounded<number>();
+            const start = yield* Deferred.make<void>();
+            const decided = yield* Deferred.make<boolean>();
+            const commit = yield* Deferred.make<void>();
+            const contenders = yield* Effect.forEach([first, second], (auth) => {
+              const consume = grant
+                ? auth.completeActivation(grant.ticket, initial).pipe(Effect.asVoid)
+                : auth.redeemInvitation(code).pipe(Effect.asVoid);
+              return sql
+                .withTransaction(
+                  Effect.gen(function* () {
+                    const [backend] = yield* sql<{ pid: number }>`SELECT pg_backend_pid() AS pid`;
+                    if (!backend) return yield* Effect.die("Expected a PostgreSQL backend ID");
+                    yield* Queue.offer(ready, backend.pid);
+                    yield* Deferred.await(start);
+                    const outcome = yield* Effect.result(consume);
+                    yield* Deferred.succeed(decided, Result.isSuccess(outcome));
+                    if (Result.isSuccess(outcome)) yield* Deferred.await(commit);
+                    return outcome;
+                  }),
+                )
+                .pipe(Effect.forkScoped);
+            });
+            const firstPid = yield* Queue.take(ready);
+            const secondPid = yield* Queue.take(ready);
+            expect(firstPid).not.toBe(secondPid);
+            yield* Deferred.succeed(start, undefined);
+            yield* Effect.gen(function* () {
+              expect(yield* Deferred.await(decided)).toBe(true);
+              expect(
+                yield* Effect.result(sql`
+                SELECT 1 FROM ws_connect_users WHERE user_id = ${invitation.userId} FOR UPDATE NOWAIT
+              `),
+              ).toMatchObject({ failure: { reason: { cause: { code: "55P03" } } } });
+            }).pipe(Effect.ensuring(Deferred.succeed(commit, undefined)));
+            const outcomes = yield* Effect.forEach(contenders, Fiber.join);
+            expect(outcomes.filter(Result.isSuccess)).toHaveLength(1);
+            expect(outcomes.filter(Result.isFailure)).toMatchObject([
+              {
+                failure: {
+                  code: kind === "code" ? "invalid_invitation" : "invalid_activation_ticket",
+                },
+              },
+            ]);
+            const sessions =
+              yield* sql`SELECT 1 FROM ws_connect_sessions WHERE user_id = ${invitation.userId}`;
+            expect(sessions).toHaveLength(kind === "ticket" ? 1 : 0);
+          }),
+        ),
+    );
+  }
+
   it.live("commits only one bootstrap across competing service instances", () =>
     withDatabase(
       Effect.gen(function* () {
@@ -61,8 +135,8 @@ describe("LocalAuth", () => {
         const auth = yield* makeAuth;
         const operator = yield* auth.bootstrapAdmin(admin);
         const adminSession = yield* auth.login(admin);
-        const created = yield* auth.createUser(adminSession.accessToken, member);
-        const memberSession = yield* auth.login(member);
+        const memberSession = yield* activateTestUser(auth, adminSession.accessToken, member);
+        const created = { ...memberSession.account, enabled: true };
         const freshAuth = yield* makeAuth;
         const freshSession = yield* freshAuth.session(memberSession.accessToken);
         expect(freshSession.account).toEqual({
@@ -77,7 +151,12 @@ describe("LocalAuth", () => {
           failure: { code: "invalid_session" },
         });
         expect(
-          yield* Effect.result(freshAuth.createUser(memberSession.accessToken, admin)),
+          yield* Effect.result(
+            freshAuth.issueInvitation(memberSession.accessToken, {
+              purpose: "activate",
+              username: admin.username,
+            }),
+          ),
         ).toMatchObject({
           failure: { code: "admin_required" },
         });
@@ -100,6 +179,107 @@ describe("LocalAuth", () => {
     ),
   );
 
+  it.live("rejects expired, revoked and superseded invitation credentials", () =>
+    withDatabase(
+      Effect.gen(function* () {
+        const auth = yield* makeAuth;
+        const { $client: sql } = yield* RelayDb.RelayDb;
+        yield* auth.bootstrapAdmin(admin);
+        const { accessToken } = yield* auth.login(admin);
+        const first = yield* auth.issueInvitation(accessToken, {
+          purpose: "activate",
+          username: member.username,
+        });
+        const { userId } = first.invitation;
+        const reissue = auth.issueInvitation(accessToken, { purpose: "activate", userId });
+
+        expect(yield* auth.listUsers(accessToken)).toHaveLength(1);
+        expect(yield* Effect.result(auth.setUserRole(accessToken, userId, "admin"))).toMatchObject({
+          failure: { code: "user_not_found" },
+        });
+        expect(yield* Effect.result(auth.setUserStatus(accessToken, userId, true))).toMatchObject({
+          failure: { code: "user_not_found" },
+        });
+        expect(yield* sql`SELECT 1 FROM ws_connect_team_members WHERE user_id = ${userId}`).toEqual(
+          [],
+        );
+        const [stored] = yield* sql<{ code_digest: string; issued_by: string }>`
+          SELECT code_digest, issued_by FROM ws_connect_invitations WHERE user_id = ${userId}
+        `;
+        expect(stored?.issued_by === (yield* auth.session(accessToken)).account.userId).toBe(true);
+        expect(
+          !!stored &&
+            /^[0-9a-f]{64}$/u.test(stored.code_digest) &&
+            stored.code_digest !== Redacted.value(first.code),
+        ).toBe(true);
+        yield* sql`UPDATE ws_connect_invitations SET expires_at = '2000-01-01' WHERE user_id = ${userId}`;
+        expect(yield* Effect.result(auth.redeemInvitation(first.code))).toMatchObject({
+          failure: { code: "invalid_invitation" },
+        });
+
+        const second = yield* reissue;
+        const { ticket: expiredTicket } = yield* auth.redeemInvitation(second.code);
+        const [redeemed] = yield* sql<{ ticket_digest: string; correct_lifetime: boolean }>`
+          SELECT ticket_digest, ticket_expires_at - redeemed_at = interval '10 minutes' AS correct_lifetime
+          FROM ws_connect_invitations WHERE user_id = ${userId}
+        `;
+        expect(
+          !!redeemed &&
+            redeemed.correct_lifetime &&
+            /^[0-9a-f]{64}$/u.test(redeemed.ticket_digest) &&
+            redeemed.ticket_digest !== Redacted.value(expiredTicket),
+        ).toBe(true);
+        yield* sql`UPDATE ws_connect_invitations SET ticket_expires_at = '2000-01-01' WHERE user_id = ${userId}`;
+        expect(yield* Effect.result(auth.completeActivation(expiredTicket, initial))).toMatchObject(
+          {
+            failure: { code: "invalid_activation_ticket" },
+          },
+        );
+
+        const third = yield* reissue;
+        const { ticket: replacedTicket } = yield* auth.redeemInvitation(third.code);
+        const fourth = yield* reissue;
+        expect(
+          yield* Effect.result(auth.completeActivation(replacedTicket, initial)),
+        ).toMatchObject({
+          failure: { code: "invalid_activation_ticket" },
+        });
+        yield* auth.revokeInvitation(accessToken, third.invitation.invitationId);
+        const { ticket: revokedTicket } = yield* auth.redeemInvitation(fourth.code);
+        yield* auth.revokeInvitation(accessToken, fourth.invitation.invitationId);
+        expect(yield* Effect.result(auth.completeActivation(revokedTicket, initial))).toMatchObject(
+          {
+            failure: { code: "invalid_activation_ticket" },
+          },
+        );
+        expect(yield* auth.listInvitations(accessToken)).toEqual({
+          pendingUsers: [{ userId, username: member.username }],
+          invitations: [],
+        });
+        const fifth = yield* reissue;
+        const { ticket } = yield* auth.redeemInvitation(fifth.code);
+        const activated = yield* auth.completeActivation(ticket, initial);
+        expect(activated.account.userId).toBe(userId);
+        const [record] = yield* sql<{ actions: string[]; details: string }>`
+          SELECT array_agg(DISTINCT action::text) AS actions, string_agg(details::text, ' ') AS details
+          FROM ws_connect_audit_events
+          WHERE target_id = ${userId} OR details ->> 'accountId' = ${userId}
+        `;
+        expect(record?.actions).toEqual(
+          expect.arrayContaining([
+            "invitation.issue",
+            "invitation.redeem",
+            "invitation.revoke",
+            "account.activate",
+          ]),
+        );
+        for (const secret of [first.code, revokedTicket, ticket, initial, activated.accessToken]) {
+          expect(record?.details.includes(Redacted.value(secret))).toBe(false);
+        }
+      }),
+    ),
+  );
+
   it.live(
     "rotates only the winning password change and revokes reset, disabled, expired, and logged-out sessions",
     () =>
@@ -108,8 +288,8 @@ describe("LocalAuth", () => {
           const auth = yield* makeAuth;
           yield* auth.bootstrapAdmin(admin);
           const adminSession = yield* auth.login(admin);
-          const { userId } = yield* auth.createUser(adminSession.accessToken, member);
-          const first = yield* auth.login(member);
+          const first = yield* activateTestUser(auth, adminSession.accessToken, member);
+          const { userId } = first.account;
           const second = yield* auth.login(member);
           const change = { currentPassword: initial, newPassword: replacement };
           const changed = yield* Effect.all(
@@ -131,7 +311,13 @@ describe("LocalAuth", () => {
               failure: { code: "invalid_session" },
             });
           }
-          yield* auth.resetPassword(adminSession.accessToken, userId, reset);
+          const { code } = yield* auth.issueInvitation(adminSession.accessToken, {
+            purpose: "reset",
+            userId,
+          });
+          const { ticket } = yield* auth.redeemInvitation(code);
+          expect((yield* auth.session(winner.accessToken)).account.userId).toBe(userId);
+          const afterReset = yield* auth.completeActivation(ticket, reset);
           expect(yield* Effect.result(auth.session(winner.accessToken))).toMatchObject({
             failure: { code: "invalid_session" },
           });
@@ -140,7 +326,6 @@ describe("LocalAuth", () => {
           ).toMatchObject({
             failure: { code: "invalid_credentials" },
           });
-          const afterReset = yield* auth.login({ username: member.username, password: reset });
           yield* auth.setUserStatus(adminSession.accessToken, userId, false);
           expect(
             yield* Effect.result(auth.login({ username: member.username, password: reset })),
@@ -179,8 +364,8 @@ describe("LocalAuth", () => {
         const auth = yield* makeAuth;
         yield* auth.bootstrapAdmin(admin);
         const signedIn = yield* auth.login(admin);
-        const memberUser = yield* auth.createUser(signedIn.accessToken, member);
-        const memberSession = yield* auth.login(member);
+        const memberSession = yield* activateTestUser(auth, signedIn.accessToken, member);
+        const memberUser = memberSession.account;
         const querying = yield* Deferred.make<void>();
         const pending = yield* auth.login({ ...member, username: "test-unknown" }).pipe(
           Effect.provideService(Statement.CurrentTransformer, () =>
@@ -195,7 +380,10 @@ describe("LocalAuth", () => {
         });
         const [created, changed] = yield* Effect.all(
           [
-            auth.createUser(signedIn.accessToken, { ...member, username: "test-other" }),
+            auth.issueInvitation(signedIn.accessToken, {
+              purpose: "activate",
+              username: "test-other",
+            }),
             auth.changePassword(memberSession.accessToken, {
               currentPassword: initial,
               newPassword: replacement,
@@ -203,11 +391,10 @@ describe("LocalAuth", () => {
           ],
           { concurrency: "unbounded" },
         );
-        expect(created.username).toBe("test-other");
+        expect(created.invitation.username).toBe("test-other");
         expect(changed.account.userId).toBe(memberUser.userId);
-        yield* auth.resetPassword(signedIn.accessToken, memberUser.userId, reset);
         yield* Fiber.interrupt(pending);
-        expect((yield* auth.login({ ...member, password: reset })).account.userId).toBe(
+        expect((yield* auth.login({ ...member, password: replacement })).account.userId).toBe(
           memberUser.userId,
         );
       }),

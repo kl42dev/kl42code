@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 const usersPath = "/v1/ws-connect/admin/users";
+const invitationsPath = "/v1/ws-connect/admin/invitations";
 const teamsPath = "/v1/ws-connect/teams";
 const adminTeamsPath = "/v1/ws-connect/admin/teams";
 const teamPath = `${teamsPath}/:teamId`;
@@ -24,6 +25,10 @@ export const WS_CONNECT_AUTH_PATHS = {
   user: `${usersPath}/:userId`,
   userPassword: `${usersPath}/:userId/password`,
   userStatus: `${usersPath}/:userId/status`,
+  invitations: invitationsPath,
+  invitation: `${invitationsPath}/:invitationId`,
+  redeemInvitation: "/v1/ws-connect/auth/activation/redeem",
+  completeActivation: "/v1/ws-connect/auth/activation/complete",
 } as const;
 
 export const WS_CONNECT_TEAM_PATHS = {
@@ -67,6 +72,13 @@ export const WsConnectNewPassword = WsConnectPassword.check(
 );
 
 export const WsConnectAccessToken = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u));
+const WsConnectInvitationCode = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u));
+const WsConnectPasswordChangeTicket = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{43}$/u));
+export const WsConnectInvitationId = Schema.String.check(Schema.isUUID(4));
+export const WsConnectInvitationPurpose = Schema.Literals(["activate", "reset"]);
+export type WsConnectInvitationPurpose = typeof WsConnectInvitationPurpose.Type;
+export const WsConnectLibraryDisposition = Schema.Literals(["kept", "transferred", "deleted"]);
+export type WsConnectLibraryDisposition = typeof WsConnectLibraryDisposition.Type;
 
 export const WsConnectAccount = Schema.Struct({
   userId: WsConnectUserId,
@@ -139,6 +151,49 @@ export type WsConnectSetUserStatusRequest = typeof WsConnectSetUserStatusRequest
 export const WsConnectSetUserRoleRequest = Schema.Struct({ role: WsConnectRole });
 export type WsConnectSetUserRoleRequest = typeof WsConnectSetUserRoleRequest.Type;
 
+export const WsConnectIssueInvitationRequest = Schema.Union([
+  Schema.Struct({ purpose: Schema.Literal("activate"), username: WsConnectUsername }),
+  Schema.Struct({ purpose: WsConnectInvitationPurpose, userId: WsConnectUserId }),
+]);
+export type WsConnectIssueInvitationRequest = typeof WsConnectIssueInvitationRequest.Type;
+
+const WsConnectPendingUser = Schema.Struct({
+  userId: WsConnectUserId,
+  username: WsConnectUsername,
+});
+const WsConnectInvitation = Schema.Struct({
+  invitationId: WsConnectInvitationId,
+  ...WsConnectPendingUser.fields,
+  purpose: WsConnectInvitationPurpose,
+  expiresAt: utcTimestamp,
+  redeemedAt: Schema.NullOr(utcTimestamp),
+  ticketExpiresAt: Schema.NullOr(utcTimestamp),
+});
+export type WsConnectInvitation = typeof WsConnectInvitation.Type;
+
+export const WsConnectListInvitationsResponse = Schema.Struct({
+  pendingUsers: Schema.Array(WsConnectPendingUser),
+  invitations: Schema.Array(WsConnectInvitation),
+});
+export type WsConnectListInvitationsResponse = typeof WsConnectListInvitationsResponse.Type;
+
+export const WsConnectIssueInvitationResponse = Schema.Struct({
+  invitation: WsConnectInvitation,
+  code: WsConnectInvitationCode,
+});
+export type WsConnectIssueInvitationResponse = typeof WsConnectIssueInvitationResponse.Type;
+
+export const WsConnectRedeemInvitationResponse = Schema.Struct({
+  purpose: WsConnectInvitationPurpose,
+  ticket: WsConnectPasswordChangeTicket,
+  expiresAt: utcTimestamp,
+});
+export type WsConnectRedeemInvitationResponse = typeof WsConnectRedeemInvitationResponse.Type;
+
+export const WsConnectCompleteActivationRequest = Schema.Struct({
+  newPassword: WsConnectNewPassword,
+});
+
 export const WsConnectTeamId = Schema.String.check(Schema.isUUID(4));
 export const WsConnectTeamName = TrimmedNonEmptyString.check(
   Schema.isMaxLength(128),
@@ -207,6 +262,10 @@ export const WsConnectErrorCode = Schema.Literals([
   "request_too_large",
   "invalid_credentials",
   "invalid_session",
+  "invalid_invitation",
+  "invalid_activation_ticket",
+  "invitation_not_applicable",
+  "invitation_required",
   "admin_required",
   "user_not_found",
   "username_taken",

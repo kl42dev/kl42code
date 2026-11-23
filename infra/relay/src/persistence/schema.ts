@@ -24,7 +24,7 @@ import {
   varchar,
 } from "drizzle-orm/pg-core";
 
-export { wsConnectSessions, wsConnectUsers } from "./wsConnectAuthSchema.ts";
+export { wsConnectInvitations, wsConnectSessions, wsConnectUsers } from "./wsConnectAuthSchema.ts";
 export { wsConnectAuditEvents } from "./wsConnectAuditSchema.ts";
 export { wsConnectTeamMembers, wsConnectTeams } from "./wsConnectTeamSchema.ts";
 

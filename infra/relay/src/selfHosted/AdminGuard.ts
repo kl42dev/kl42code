@@ -21,6 +21,7 @@ const accountColumns = {
   username: users.username,
   role: users.role,
   enabled: users.enabled,
+  state: users.state,
   legacyTeamJoinOnEnable: users.legacyTeamJoinOnEnable,
 };
 
@@ -55,6 +56,7 @@ export const requireEligibleTeamAdmin = Effect.fn("wsConnect.adminGuard.requireE
           eq(members.teamId, teamId),
           eq(members.role, "admin"),
           eq(users.enabled, true),
+          eq(users.state, "active"),
           exceptUserId === undefined ? undefined : ne(members.userId, exceptUserId),
         ),
       )
@@ -69,7 +71,14 @@ export const requireOtherInstallationAdmin = Effect.fn(
   const [eligible] = yield* db
     .select({ userId: users.userId })
     .from(users)
-    .where(and(eq(users.role, "admin"), eq(users.enabled, true), ne(users.userId, userId)))
+    .where(
+      and(
+        eq(users.role, "admin"),
+        eq(users.enabled, true),
+        eq(users.state, "active"),
+        ne(users.userId, userId),
+      ),
+    )
     .limit(1);
   if (!eligible) return yield* new LocalAuthError({ code: "last_installation_admin" });
 });
@@ -79,9 +88,9 @@ export const requireAccountCanLoseAdminAccess = Effect.fn(
   "wsConnect.adminGuard.requireAccountCanLoseAdminAccess",
 )(function* (
   db: RelayDb.RelayDb["Service"],
-  account: Pick<LockedAccount, "userId" | "enabled" | "role">,
+  account: Pick<LockedAccount, "userId" | "enabled" | "role" | "state">,
 ) {
-  if (!account.enabled) return;
+  if (!account.enabled || account.state !== "active") return;
   if (account.role === "admin") yield* requireOtherInstallationAdmin(db, account.userId);
   const affected = yield* db
     .select({ teamId: teams.id })

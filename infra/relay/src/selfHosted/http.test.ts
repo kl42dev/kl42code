@@ -6,6 +6,9 @@ import {
   WS_CONNECT_TEAM_PATHS,
   WsConnectAuthResponse,
   WsConnectCapabilities,
+  WsConnectIssueInvitationResponse,
+  WsConnectListInvitationsResponse,
+  WsConnectRedeemInvitationResponse,
   WsConnectListMyTeamsResponse,
   WsConnectTeamResponse,
   WsConnectUserResponse,
@@ -29,6 +32,7 @@ import * as Database from "./Database.ts";
 import { makeSelfHostedRoutes } from "./http.ts";
 import { withSelfHostedPrincipal } from "./httpAuth.ts";
 import * as LocalAuth from "./LocalAuth.ts";
+import { activateTestUser } from "./testAccounts.ts";
 import { layerTestDatabase } from "./testDatabase.ts";
 
 const credentials = { username: "test-admin", password: "test admin passphrase" };
@@ -88,6 +92,103 @@ const readAuth = (response: Response) =>
   Effect.promise(() => response.json()).pipe(Effect.flatMap(decodeAuth));
 
 describe("self-hosted HTTP routes", () => {
+  it.effect("requires an invitation and a password-change ticket before issuing a session", () =>
+    Effect.gen(function* () {
+      const { send } = yield* makeFixture();
+      const { accessToken } = yield* readAuth(
+        yield* send(WS_CONNECT_AUTH_PATHS.login, json(credentials)),
+      );
+      const headers = { authorization: `Bearer ${accessToken}` };
+      const {
+        invitations: path,
+        redeemInvitation: redeem,
+        completeActivation: complete,
+      } = WS_CONNECT_AUTH_PATHS;
+      const username = "invited-user";
+      const legacy = yield* send(
+        WS_CONNECT_AUTH_PATHS.users,
+        json({ ...credentials, username }, headers),
+      );
+      expect(legacy.status).toBe(409);
+      expect(yield* Effect.promise(() => legacy.json())).toEqual({ code: "invitation_required" });
+      const issued = yield* send(path, json({ purpose: "activate", username }, headers));
+      expect(issued.status).toBe(201);
+      expect(issued.headers.get("cache-control")).toBe("no-store");
+      const invitation = yield* Effect.promise(() => issued.json()).pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(WsConnectIssueInvitationResponse)),
+        Effect.catchTags({ SchemaError: () => Effect.die("Unexpected invitation response") }),
+      );
+      const reset = yield* send(
+        WS_CONNECT_AUTH_PATHS.userPassword.replace(":userId", invitation.invitation.userId),
+        json({ newPassword: credentials.password }, headers),
+      );
+      expect(reset.status).toBe(409);
+      expect(yield* Effect.promise(() => reset.json())).toEqual({ code: "invitation_required" });
+      expect(
+        (yield* send(WS_CONNECT_AUTH_PATHS.login, json({ username, password: invitation.code })))
+          .status,
+      ).toBe(401);
+      const codeHeaders = { authorization: `Bearer ${invitation.code}` };
+      expect((yield* send(WS_CONNECT_AUTH_PATHS.session, { headers: codeHeaders })).status).toBe(
+        401,
+      );
+      const redeemed = yield* send(redeem, { method: "POST", headers: codeHeaders });
+      expect(redeemed.status).toBe(200);
+      const { ticket } = yield* Effect.promise(() => redeemed.json()).pipe(
+        Effect.flatMap(Schema.decodeUnknownEffect(WsConnectRedeemInvitationResponse)),
+        Effect.catchTags({
+          SchemaError: () => Effect.die("Unexpected invitation redemption response"),
+        }),
+      );
+      const listed = yield* send(path, { headers });
+      expect(listed.status).toBe(200);
+      const inventory = yield* Effect.promise(() => listed.json()).pipe(
+        Effect.flatMap(
+          Schema.decodeUnknownEffect(WsConnectListInvitationsResponse, {
+            onExcessProperty: "error",
+          }),
+        ),
+        Effect.catchTags({ SchemaError: () => Effect.die("Unexpected invitation listing") }),
+      );
+      expect(inventory).toEqual({
+        pendingUsers: [{ userId: invitation.invitation.userId, username }],
+        invitations: [
+          {
+            ...invitation.invitation,
+            redeemedAt: expect.any(String),
+            ticketExpiresAt: expect.any(String),
+          },
+        ],
+      });
+      expect((yield* send(redeem, { method: "POST", headers: codeHeaders })).status).toBe(401);
+      const ticketHeaders = { authorization: `Bearer ${ticket}` };
+      expect((yield* send(WS_CONNECT_AUTH_PATHS.session, { headers: ticketHeaders })).status).toBe(
+        401,
+      );
+      const valid = yield* send(
+        complete,
+        json({ newPassword: credentials.password }, ticketHeaders),
+      );
+      expect(valid.status).toBe(200);
+      expect((yield* readAuth(valid)).account).toEqual({
+        userId: invitation.invitation.userId,
+        username,
+        role: "member",
+      });
+      expect(
+        (yield* send(complete, json({ newPassword: credentials.password }, ticketHeaders))).status,
+      ).toBe(401);
+      const revoke = yield* send(
+        WS_CONNECT_AUTH_PATHS.invitation.replace(
+          ":invitationId",
+          invitation.invitation.invitationId,
+        ),
+        { method: "DELETE", headers },
+      );
+      expect(revoke.status).toBe(204);
+    }).pipe(withDatabase),
+  );
+
   it.live("keeps installation authority separate from team membership and team authority", () =>
     Effect.gen(function* () {
       const { send } = yield* makeFixture();
@@ -101,16 +202,16 @@ describe("self-hosted HTTP routes", () => {
         password: Redacted.make(credentials.password),
       });
       const password = Redacted.make("test member passphrase");
-      const teamAdmin = yield* auth.createUser(admin.accessToken, {
+      const teamAdminSession = yield* activateTestUser(auth, admin.accessToken, {
         username: "team-admin",
         password,
       });
-      const member = yield* auth.createUser(admin.accessToken, {
+      const memberSession = yield* activateTestUser(auth, admin.accessToken, {
         username: "team-member",
         password,
       });
-      const teamAdminSession = yield* auth.login({ username: teamAdmin.username, password });
-      const memberSession = yield* auth.login({ username: member.username, password });
+      const teamAdmin = teamAdminSession.account;
+      const member = { ...memberSession.account, enabled: true };
       const actors = {
         installationAdmin: { authorization: `Bearer ${Redacted.value(admin.accessToken)}` },
         teamAdmin: { authorization: `Bearer ${Redacted.value(teamAdminSession.accessToken)}` },
@@ -277,11 +378,24 @@ describe("self-hosted HTTP routes", () => {
             .status,
         ).toBe(429);
 
+        const redeem = WS_CONNECT_AUTH_PATHS.redeemInvitation;
+        const invalidCode = {
+          method: "POST",
+          headers: { authorization: `Bearer ${"A".repeat(43)}` },
+        };
+        for (let attempt = 0; attempt < 8; attempt++) {
+          expect((yield* send(redeem, invalidCode, limitedPeer)).status).toBe(401);
+        }
+        const limitedRedemption = yield* send(redeem, invalidCode, "2001:db8:1:2::2");
+        expect(limitedRedemption.status).toBe(429);
+        expect(limitedRedemption.headers.get("retry-after")).toBe("60");
+        expect((yield* send(redeem, invalidCode, "192.0.2.3")).status).toBe(401);
+
         const adminHeaders = { authorization: `Bearer ${admin.accessToken}` };
         expect(
           (yield* send(
-            WS_CONNECT_AUTH_PATHS.users,
-            json({ ...credentials, username: "test-member" }, adminHeaders),
+            WS_CONNECT_AUTH_PATHS.invitations,
+            json({ purpose: "activate", username: "test-member" }, adminHeaders),
           )).status,
         ).toBe(201);
         const nextPassword = "test updated passphrase";
@@ -303,6 +417,7 @@ describe("self-hosted HTTP routes", () => {
         expect(proxiedLogin.status).toBe(200);
         yield* TestClock.adjust("1 minute");
         expect((yield* send(login, json(wrong), limitedPeer)).status).toBe(401);
+        expect((yield* send(redeem, invalidCode, limitedPeer)).status).toBe(401);
       }).pipe(withDatabase),
   );
 
@@ -421,23 +536,17 @@ describe("self-hosted HTTP routes", () => {
       expect((yield* send("/v1/registry/projects", json(registration, headers))).status).toBe(200);
       const memberCredentials = { username: "test-member", password: "test member passphrase" };
       const escalation = yield* send(
-        WS_CONNECT_AUTH_PATHS.users,
-        json({ ...memberCredentials, role: "admin", userId: account.userId }, headers),
+        WS_CONNECT_AUTH_PATHS.invitations,
+        json({ purpose: "activate", username: memberCredentials.username, role: "admin" }, headers),
       );
       expect(escalation.status).toBe(400);
-      const created = yield* send(WS_CONNECT_AUTH_PATHS.users, json(memberCredentials, headers));
-      expect(created.status).toBe(201);
-      expect(Object.keys((yield* decodeUserResponse(yield* read(created))).user).sort()).toEqual([
-        "enabled",
-        "role",
-        "userId",
-        "username",
-      ]);
-      const member = yield* readAuth(
-        yield* send(WS_CONNECT_AUTH_PATHS.login, json(memberCredentials)),
-      );
+      const auth = yield* LocalAuth.LocalAuth;
+      const member = yield* activateTestUser(auth, Redacted.make(signedIn.accessToken), {
+        ...memberCredentials,
+        password: Redacted.make(memberCredentials.password),
+      });
       const memberHeaders = {
-        authorization: `Bearer ${member.accessToken}`,
+        authorization: `Bearer ${Redacted.value(member.accessToken)}`,
         "x-user-id": account.userId,
       };
       expect((yield* send(WS_CONNECT_AUTH_PATHS.users, { headers: memberHeaders })).status).toBe(
@@ -455,16 +564,12 @@ describe("self-hosted HTTP routes", () => {
       const admin = yield* readAuth(yield* send(WS_CONNECT_AUTH_PATHS.login, json(credentials)));
       const memberCredentials = { username: "test-member", password: "test member passphrase" };
       const adminHeaders = { authorization: `Bearer ${admin.accessToken}` };
-      const memberResponse = yield* send(
-        WS_CONNECT_AUTH_PATHS.users,
-        json(memberCredentials, adminHeaders),
-      );
-      const { user } = yield* Effect.promise(() => memberResponse.json()).pipe(
-        Effect.flatMap(decodeUserResponse),
-      );
-      const member = yield* readAuth(
-        yield* send(WS_CONNECT_AUTH_PATHS.login, json(memberCredentials)),
-      );
+      const auth = yield* LocalAuth.LocalAuth;
+      const member = yield* activateTestUser(auth, Redacted.make(admin.accessToken), {
+        ...memberCredentials,
+        password: Redacted.make(memberCredentials.password),
+      });
+      const user = member.account;
       const teams = yield* send(WS_CONNECT_TEAM_PATHS.teams, { headers: adminHeaders });
       const {
         teams: [team],
@@ -475,6 +580,13 @@ describe("self-hosted HTTP routes", () => {
       const roster = `${WS_CONNECT_TEAM_PATHS.teams}/${team.id}`;
       const routes = [
         ["PATCH", WS_CONNECT_AUTH_PATHS.user.replace(":userId", user.userId), "admin_required"],
+        ["POST", WS_CONNECT_AUTH_PATHS.invitations, "admin_required"],
+        ["POST", WS_CONNECT_AUTH_PATHS.users, "admin_required"],
+        [
+          "POST",
+          WS_CONNECT_AUTH_PATHS.userPassword.replace(":userId", user.userId),
+          "admin_required",
+        ],
         ["POST", WS_CONNECT_TEAM_PATHS.adminTeams, "admin_required"],
         ["PATCH", `${WS_CONNECT_TEAM_PATHS.adminTeams}/${team.id}`, "admin_required"],
         ["PATCH", roster, "team_admin_required"],
@@ -522,8 +634,16 @@ describe("self-hosted HTTP routes", () => {
         const authCode =
           forbidden === "registry_space_forbidden" ? "auth_invalid" : "invalid_session";
         yield* check(method, path, "A".repeat(43), 401, authCode);
-        yield* check(method, path, member.accessToken, 403, forbidden);
+        yield* check(method, path, Redacted.value(member.accessToken), 403, forbidden);
       }
+
+      yield* check(
+        "POST",
+        WS_CONNECT_AUTH_PATHS.completeActivation,
+        admin.accessToken,
+        401,
+        "invalid_activation_ticket",
+      );
 
       const archive = yield* send(`${WS_CONNECT_TEAM_PATHS.adminTeams}/${team.id}`, {
         ...json({ archived: true }, adminHeaders),
@@ -533,7 +653,7 @@ describe("self-hosted HTTP routes", () => {
       yield* check(
         "POST",
         "/v1/registry/packages/demo/revisions",
-        member.accessToken,
+        Redacted.value(member.accessToken),
         403,
         "registry_space_forbidden",
       );

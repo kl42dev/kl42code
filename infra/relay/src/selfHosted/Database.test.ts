@@ -221,6 +221,7 @@ describe("self-hosted teams migration", () => {
         "20261122202431_ws_connect_teams",
         "20261122222600_ws_connect_administrators",
         "20261122223420_ws_connect_audit_events",
+        "20261123000556_ws_connect_accounts",
       ]);
       yield* Database.migrate;
       expect(yield* journal(sql)).toEqual(afterJournal);

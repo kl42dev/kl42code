@@ -11,6 +11,7 @@ import * as RelayDb from "../db.ts";
 import * as Database from "./Database.ts";
 import * as LocalAuth from "./LocalAuth.ts";
 import * as Teams from "./Teams.ts";
+import { activateTestUser } from "./testAccounts.ts";
 import { layerNativeTeamDatabase, layerTestDatabase } from "./testDatabase.ts";
 
 const password = Redacted.make("fixture member passphrase");
@@ -34,8 +35,7 @@ const fixture = Effect.gen(function* () {
   const teams = yield* Teams.Teams;
   yield* auth.bootstrapAdmin(installationAdmin);
   const first = yield* auth.login(installationAdmin);
-  yield* auth.createUser(first.accessToken, otherAccount);
-  const second = yield* auth.login(otherAccount);
+  const second = yield* activateTestUser(auth, first.accessToken, otherAccount);
   return { auth, teams, first, second };
 });
 
@@ -130,7 +130,10 @@ describe("WS Connect administrator guard", () => {
         const { auth, teams, first, second } = yield* fixture;
         const token = first.accessToken;
         const team = yield* teams.createTeam(token, { name: "Managed roster" });
-        const outsider = yield* auth.createUser(token, { username: "disabled-outsider", password });
+        const { account: outsider } = yield* activateTestUser(auth, token, {
+          username: "disabled-outsider",
+          password,
+        });
         const memberId = second.account.userId;
         yield* teams.putMember(token, team.id, memberId, { role: "admin" });
         yield* auth.setUserStatus(token, memberId, false);

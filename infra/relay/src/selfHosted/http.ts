@@ -7,16 +7,19 @@ import {
   type WsConnectAuthResponse,
   type WsConnectCapabilities,
   WsConnectChangePasswordRequest,
+  WsConnectCompleteActivationRequest,
   WsConnectCreateTeamRequest,
-  WsConnectCreateUserRequest,
+  WsConnectInvitationId,
+  WsConnectIssueInvitationRequest,
+  type WsConnectIssueInvitationResponse,
   type WsConnectListAdminTeamsResponse,
   type WsConnectListMyTeamsResponse,
   type WsConnectListTeamMembersResponse,
   type WsConnectListUsersResponse,
   WsConnectLoginRequest,
   WsConnectPutTeamMemberRequest,
+  type WsConnectRedeemInvitationResponse,
   WsConnectRenameTeamRequest,
-  WsConnectResetPasswordRequest,
   WsConnectSetTeamArchiveRequest,
   WsConnectSetUserRoleRequest,
   WsConnectSetUserStatusRequest,
@@ -121,16 +124,22 @@ const body = Effect.fn("wsConnect.http.identityBody")(
 );
 
 const loginBody = body(jsonDecoder(WsConnectLoginRequest), LOGIN_BODY_DEADLINE);
-const createUserBody = body(jsonDecoder(WsConnectCreateUserRequest));
 const changePasswordBody = body(jsonDecoder(WsConnectChangePasswordRequest));
-const resetPasswordBody = body(jsonDecoder(WsConnectResetPasswordRequest));
 const setUserStatusBody = body(jsonDecoder(WsConnectSetUserStatusRequest));
 const setUserRoleBody = body(jsonDecoder(WsConnectSetUserRoleRequest), LOGIN_BODY_DEADLINE);
+const issueInvitationBody = body(jsonDecoder(WsConnectIssueInvitationRequest), LOGIN_BODY_DEADLINE);
+const completeActivationBody = body(
+  jsonDecoder(WsConnectCompleteActivationRequest),
+  LOGIN_BODY_DEADLINE,
+);
 
 const routeUserId = HttpRouter.schemaParams(Schema.Struct({ userId: WsConnectUserId })).pipe(
   Effect.map(({ userId }) => userId),
   Effect.mapError(() => new LocalAuth.LocalAuthError({ code: "invalid_input" })),
 );
+const routeInvitationId = HttpRouter.schemaParams(
+  Schema.Struct({ invitationId: WsConnectInvitationId }),
+).pipe(Effect.mapError(() => new LocalAuth.LocalAuthError({ code: "invalid_input" })));
 
 const sessionGrantResponse = (
   grant: Omit<WsConnectAuthResponse, "accessToken"> & {
@@ -174,44 +183,62 @@ const loginSource = (
     : NetAddress.formatIp(address);
 };
 
-const layerLoginRoute = (trustedProxy: NetAddress.IpAddress | undefined) =>
+const makeCredentialAdmission = Effect.fn("wsConnect.http.credentialAdmission")(function* (
+  trustedProxy: NetAddress.IpAddress | undefined,
+) {
+  const readers = yield* Semaphore.make(LOGIN_BODY_READERS);
+  const attempts = new Map<string, number>();
+  let windowStart = 0;
+  const admit = Effect.gen(function* () {
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const now = yield* Clock.currentTimeMillis;
+    if (now < windowStart || now - windowStart >= LOGIN_WINDOW_MS) {
+      windowStart = now;
+      attempts.clear();
+    }
+    const source = loginSource(request, trustedProxy);
+    const prior = attempts.get(source) ?? 0;
+    if (prior >= LOGIN_ATTEMPTS_PER_SOURCE) {
+      return yield* new LocalAuth.LocalAuthError({ code: "rate_limited" });
+    }
+    if (prior === 0 && attempts.size >= LOGIN_SOURCE_LIMIT) {
+      // Eviction leaves new sources eligible even when the table fills.
+      const oldest = attempts.keys().next();
+      if (!oldest.done) attempts.delete(oldest.value);
+    }
+    attempts.set(source, prior + 1);
+  });
+  return <A, E, R>(operation: Effect.Effect<A, E, R>) =>
+    readers
+      .withPermitsIfAvailable(1)(admit.pipe(Effect.andThen(operation)))
+      .pipe(
+        Effect.flatMap((admitted) =>
+          Effect.fromOption(admitted).pipe(
+            Effect.mapError(
+              () => new LocalAuth.LocalAuthError({ code: "rate_limited", retryAfterSeconds: 1 }),
+            ),
+          ),
+        ),
+      );
+});
+
+const closeRejectedCredentialRequest = (response: HttpServerResponse.HttpServerResponse) =>
+  response.status >= 400 ? HttpServerResponse.setHeader(response, "connection", "close") : response;
+
+const layerPublicCredentialRoutes = (trustedProxy: NetAddress.IpAddress | undefined) =>
   HttpRouter.use(
     Effect.fnUntraced(function* (router) {
       const auth = yield* LocalAuth.LocalAuth;
-      const bodyReaders = yield* Semaphore.make(LOGIN_BODY_READERS);
-      const attempts = new Map<string, number>();
-      let windowStart = 0;
-
-      const admittedBody = bodyReaders.withPermitsIfAvailable(1)(
-        Effect.gen(function* () {
-          const request = yield* HttpServerRequest.HttpServerRequest;
-          const now = yield* Clock.currentTimeMillis;
-          if (now < windowStart || now - windowStart >= LOGIN_WINDOW_MS) {
-            windowStart = now;
-            attempts.clear();
-          }
-          const source = loginSource(request, trustedProxy);
-          const prior = attempts.get(source) ?? 0;
-          if (prior >= LOGIN_ATTEMPTS_PER_SOURCE) {
-            return yield* new LocalAuth.LocalAuthError({ code: "rate_limited" });
-          }
-          if (prior === 0 && attempts.size >= LOGIN_SOURCE_LIMIT) {
-            // Eviction leaves new sources eligible even when the table fills.
-            const oldest = attempts.keys().next();
-            if (!oldest.done) attempts.delete(oldest.value);
-          }
-          attempts.set(source, prior + 1);
-          return yield* loginBody;
-        }),
-      );
+      const admitLogin = yield* makeCredentialAdmission(trustedProxy);
+      const admitRedemption = yield* makeCredentialAdmission(trustedProxy);
+      const admitCompletion = yield* makeCredentialAdmission(trustedProxy);
+      const paths = WS_CONNECT_AUTH_PATHS;
 
       yield* router.add(
         "POST",
-        WS_CONNECT_AUTH_PATHS.login,
+        paths.login,
         Effect.gen(function* () {
-          const admitted = yield* admittedBody;
-          if (Option.isNone(admitted)) return authErrorResponse("rate_limited", 1);
-          const { username, password } = admitted.value;
+          const { username, password } = yield* admitLogin(loginBody);
           return sessionGrantResponse(
             yield* auth.login({ username, password: Redacted.make(password) }),
           );
@@ -224,6 +251,41 @@ const layerLoginRoute = (trustedProxy: NetAddress.IpAddress | undefined) =>
               : response,
           ),
         ),
+      );
+      yield* router.add(
+        "POST",
+        paths.redeemInvitation,
+        admitRedemption(
+          Effect.gen(function* () {
+            const code = yield* readBearer.pipe(
+              Effect.mapError(() => new LocalAuth.LocalAuthError({ code: "invalid_invitation" })),
+            );
+            const grant = yield* auth.redeemInvitation(code);
+            return HttpServerResponse.jsonUnsafe({
+              ...grant,
+              ticket: Redacted.value(grant.ticket),
+            } satisfies WsConnectRedeemInvitationResponse);
+          }),
+        ).pipe(mapAuthErrors, Effect.map(closeRejectedCredentialRequest)),
+      );
+      yield* router.add(
+        "POST",
+        paths.completeActivation,
+        Effect.gen(function* () {
+          const { ticket, newPassword } = yield* admitCompletion(
+            Effect.gen(function* () {
+              const ticket = yield* readBearer.pipe(
+                Effect.mapError(
+                  () => new LocalAuth.LocalAuthError({ code: "invalid_activation_ticket" }),
+                ),
+              );
+              yield* auth.authorizeActivation(ticket);
+              const { newPassword } = yield* completeActivationBody;
+              return { ticket, newPassword: Redacted.make(newPassword) };
+            }),
+          );
+          return sessionGrantResponse(yield* auth.completeActivation(ticket, newPassword));
+        }).pipe(mapAuthErrors, Effect.map(closeRejectedCredentialRequest)),
       );
     }),
   );
@@ -274,26 +336,42 @@ const layerIdentityRoutes = HttpRouter.use(
         } satisfies WsConnectListUsersResponse);
       }).pipe(mapAuthErrors),
     );
+    const invitationRequired = authenticatedAdmin.pipe(
+      Effect.as(authErrorResponse("invitation_required")),
+      mapAuthErrors,
+      Effect.map(closeRejectedCredentialRequest),
+    );
+    yield* router.add("POST", WS_CONNECT_AUTH_PATHS.users, invitationRequired);
+    yield* router.add("POST", WS_CONNECT_AUTH_PATHS.userPassword, invitationRequired);
+
     yield* router.add(
-      "POST",
-      WS_CONNECT_AUTH_PATHS.users,
+      "GET",
+      WS_CONNECT_AUTH_PATHS.invitations,
       Effect.gen(function* () {
-        const { token } = yield* authenticatedAdmin;
-        const { username, password } = yield* createUserBody;
-        const user = yield* auth.createUser(token, { username, password: Redacted.make(password) });
-        return HttpServerResponse.jsonUnsafe({ user } satisfies WsConnectUserResponse, {
-          status: 201,
-        });
+        const token = yield* readBearer;
+        return HttpServerResponse.jsonUnsafe(yield* auth.listInvitations(token));
       }).pipe(mapAuthErrors),
     );
     yield* router.add(
       "POST",
-      WS_CONNECT_AUTH_PATHS.userPassword,
+      WS_CONNECT_AUTH_PATHS.invitations,
       Effect.gen(function* () {
         const { token } = yield* authenticatedAdmin;
-        const id = yield* routeUserId;
-        const { newPassword } = yield* resetPasswordBody;
-        yield* auth.resetPassword(token, id, Redacted.make(newPassword));
+        const input = yield* issueInvitationBody;
+        const grant = yield* auth.issueInvitation(token, input);
+        return HttpServerResponse.jsonUnsafe(
+          { ...grant, code: Redacted.value(grant.code) } satisfies WsConnectIssueInvitationResponse,
+          { status: 201 },
+        );
+      }).pipe(mapAuthErrors, Effect.map(closeRejectedCredentialRequest)),
+    );
+    yield* router.add(
+      "DELETE",
+      WS_CONNECT_AUTH_PATHS.invitation,
+      Effect.gen(function* () {
+        const { token } = yield* authenticatedAdmin;
+        const { invitationId } = yield* routeInvitationId;
+        yield* auth.revokeInvitation(token, invitationId);
         return HttpServerResponse.empty({ status: 204 });
       }).pipe(mapAuthErrors),
     );
@@ -549,6 +627,6 @@ export const makeSelfHostedRoutes = <A = never, E = never, R = never>(options?: 
       layerNotFoundRoute,
       options?.additionalRoutes ?? Layer.empty,
     ).pipe(Layer.provide(layerRequestLimit)),
-    layerLoginRoute(options?.trustedProxy),
+    layerPublicCredentialRoutes(options?.trustedProxy),
     layerHttpPolicy,
   ).pipe(HttpRouter.provideRequest(authForRequests));
