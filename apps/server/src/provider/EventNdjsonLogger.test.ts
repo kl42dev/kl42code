@@ -716,18 +716,12 @@ it.layer(NodeServices.layer)("EventNdjsonLogger", (it) => {
 
       try {
         yield* TestClock.setTime(baseTimeMs);
+        const agedSeconds = (baseTimeMs - 15 * dayMs) / 1_000;
+        const recentSeconds = (baseTimeMs - 1 * dayMs) / 1_000;
         NodeFS.writeFileSync(agedPath, '[2026-01-01T00:00:00.000Z] NTIVE: {"id":"aged"}\n');
-        NodeFS.utimesSync(
-          agedPath,
-          new Date(baseTimeMs - 15 * dayMs),
-          new Date(baseTimeMs - 15 * dayMs),
-        );
+        NodeFS.utimesSync(agedPath, agedSeconds, agedSeconds);
         NodeFS.writeFileSync(recentPath, '[2026-01-19T00:00:00.000Z] NTIVE: {"id":"recent"}\n');
-        NodeFS.utimesSync(
-          recentPath,
-          new Date(baseTimeMs - 1 * dayMs),
-          new Date(baseTimeMs - 1 * dayMs),
-        );
+        NodeFS.utimesSync(recentPath, recentSeconds, recentSeconds);
 
         const store = yield* makeEventNdjsonLogStore(basePath, {
           batchWindowMs: 0,
