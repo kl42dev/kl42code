@@ -297,11 +297,18 @@ const TaskView = Schema.Struct({
   truncated: Schema.Boolean,
 });
 export type PiDurableTaskView = typeof TaskView.Type;
-export const PiDurableModelCauseV1 = Schema.Struct({
-  version: Schema.Literal(1),
-  attempt: Positive,
-  httpStatus: Schema.Literals([401, 403, 404, 429]),
-});
+export const PiDurableModelCauseV1 = Schema.Union([
+  Schema.Struct({
+    version: Schema.Literal(1),
+    attempt: Positive,
+    httpStatus: Schema.Literals([401, 403, 404, 429]),
+  }),
+  Schema.Struct({
+    version: Schema.Literal(1),
+    attempt: Positive,
+    kind: Schema.Literal("context_overflow"),
+  }),
+]);
 export type PiDurableModelCauseV1 = typeof PiDurableModelCauseV1.Type;
 
 const LiveView = Schema.Struct({

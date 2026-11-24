@@ -764,6 +764,7 @@ for (const { boundary, reason, requests } of [
   { boundary: "queued reset", reason: "t3_follow_up", requests: 1 },
   { boundary: "turn limit", reason: "t3_follow_up", requests: 1 },
   { boundary: "model error", reason: "t3_follow_up", requests: 1 },
+  { boundary: "unclassified model error", reason: "t3_follow_up", requests: 1 },
   { boundary: "scheduler fault", reason: "t3_follow_up", requests: 1 },
   { boundary: "abort before placement", reason: "aborted", requests: 1 },
   { boundary: "abort after placement", reason: "aborted", requests: 2 },
@@ -775,6 +776,7 @@ for (const { boundary, reason, requests } of [
       const answer = Promise.withResolvers<string>();
       const placed = Promise.withResolvers<void>();
       const afterPlacement = Promise.withResolvers<string>();
+      const modelError = boundary === "model error" || boundary === "unclassified model error";
       let fault = false;
       const runtime = await offlineRuntime([
         (_context, helpers) => {
@@ -784,13 +786,13 @@ for (const { boundary, reason, requests } of [
           }
           return answer.promise.then(() => {
             fault = boundary === "scheduler fault";
-            if (boundary !== "model error" && !fault) {
+            if (!modelError && !fault) {
               return helpers.reply(helpers.call("unoffered_test_tool", {}));
             }
             const result = {
               ...helpers.reply(""),
               stopReason: "error" as const,
-              errorMessage: "Fixture failure",
+              errorMessage: "This model’s maximum context length was exceeded.",
             };
             return result;
           });
@@ -930,20 +932,17 @@ for (const { boundary, reason, requests } of [
             ),
           ).toBe(0);
         });
-        if (boundary === "model error") {
+        if (modelError) {
           await sessions.release(binding);
           await sessions.open(binding);
           const observed = await sessions.observe(binding);
           try {
-            expect(observed.feed.subscribe()).toMatchObject({
-              status: "snapshot",
-              view: {
-                failure: {
-                  reason: "model_error",
-                  modelCause: { version: 1, attempt: 1, httpStatus: 429 },
-                },
-              },
-            });
+            const snapshot = observed.feed.subscribe();
+            if (snapshot.status !== "snapshot") throw new Error("Expected a replay snapshot");
+            expect(snapshot.view.failure?.reason).toBe("model_error");
+            expect(snapshot.view.failure?.modelCause).toEqual(
+              boundary === "model error" ? { version: 1, attempt: 1, httpStatus: 429 } : undefined,
+            );
           } finally {
             await observed.release();
           }
