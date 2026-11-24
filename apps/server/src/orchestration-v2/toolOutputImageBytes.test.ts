@@ -25,7 +25,7 @@ import {
 } from "@t3tools/provider-core/server/providerMediaText";
 import { validateUserInputForm } from "@t3tools/provider-core/server/validateUserInputForm";
 import * as DateTime from "effect/DateTime";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import {
@@ -661,6 +661,31 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     expect(boundProviderWebSnippet(text)).toBe(
       prefix + "\n[data omitted] (" + Buffer.byteLength(text) + " bytes)",
     );
+  });
+
+  it.each([
+    ["Japanese text", "日本語のテキスト".repeat(1_200)],
+    ["regional indicator flags", "🇺🇸".repeat(2_500)],
+    ["odd-offset regional indicator flags", "a" + "🇺🇸".repeat(2_500)],
+    ["long combining cluster", "a".repeat(7_940) + "e" + "\u0301".repeat(40) + "b".repeat(1_020)],
+  ] as const)("clips %s using a small bounded grapheme window", (label, text) => {
+    using segmentSpy = vi.spyOn(Intl.Segmenter.prototype, "segment");
+    const clipped = boundProviderWebSnippet(text);
+    const noteIndex = clipped.indexOf("\n[data omitted]");
+    expect(noteIndex).toBeGreaterThan(0);
+    expect(clipped.length).toBeLessThanOrEqual(8_000);
+    expect(segmentSpy).toHaveBeenCalledTimes(1);
+    const segmented = segmentSpy.mock.calls[0]?.[0] ?? "";
+    expect(segmented.length).toBeLessThanOrEqual(128);
+    const prefix = clipped.slice(0, noteIndex);
+    if (label.includes("flags")) {
+      const flagPrefix = label.startsWith("odd-offset") ? prefix.slice(1) : prefix;
+      expect(flagPrefix.length % 4).toBe(0);
+      expect(flagPrefix.endsWith("🇺🇸")).toBe(true);
+    }
+    if (label === "long combining cluster") {
+      expect(prefix).toBe("a".repeat(7_940));
+    }
   });
 
   it("shares the text budget across approval labels", () => {

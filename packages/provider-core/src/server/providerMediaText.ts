@@ -167,16 +167,24 @@ type WebDisplay = Pick<
   "title" | "patterns" | "results"
 >;
 
+function isRegionalIndicator(text: string, index: number): boolean {
+  if (index < 0 || index + 1 >= text.length) return false;
+  const low = text.charCodeAt(index + 1);
+  return text.charCodeAt(index) === 0xd83c && low >= 0xdde6 && low <= 0xddff;
+}
+
 function webSnippetGraphemeEnd(text: string, limit: number): number {
-  let start = Math.max(0, limit - 32);
-  // Enter between two plain ASCII characters so a window cannot change regional-indicator parity.
-  while (start > 0 && start > limit - 64) {
-    const before = text.charCodeAt(start - 1);
-    const after = text.charCodeAt(start);
-    if (before >= 32 && before <= 126 && after >= 32 && after <= 126) break;
-    start -= 1;
+  let start = Math.max(0, limit - 64);
+  const code = text.charCodeAt(start);
+  if (start > 0 && code >= 0xdc00 && code <= 0xdfff) start -= 1;
+  // Align to an even regional-indicator offset so a bounded window preserves flag pairing.
+  if (isRegionalIndicator(text, start)) {
+    let parity = 0;
+    for (let index = start - 2; index >= 0 && isRegionalIndicator(text, index); index -= 2) {
+      parity ^= 1;
+    }
+    if (parity === 1) start -= 2;
   }
-  if (start <= limit - 64) start = 0;
   const window = text.slice(start, limit + 2);
   const cluster = WEB_SNIPPET_SEGMENTER.segment(window).containing(limit - start);
   return cluster === undefined ? limit : start + cluster.index;
