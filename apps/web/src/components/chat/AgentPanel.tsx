@@ -6,16 +6,27 @@ import {
   type AgentPanel as AgentPanelData,
   type AgentPanelConfig,
 } from "@t3tools/client-runtime/state/threads";
-import type { ModelSelection, ScopedThreadRef } from "@t3tools/contracts";
+import type {
+  EnvironmentId,
+  ModelSelection,
+  RuntimeRequestId,
+  ScopedThreadRef,
+  ThreadId,
+} from "@t3tools/contracts";
 import { msg, useGT, useLocale, useMessages } from "gt-react";
 import { Check, Copy } from "lucide-react";
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { Button } from "../ui/button";
 import { ScrollArea } from "../ui/scroll-area";
 import { toastManager } from "../ui/toast";
-import { useLinkedAgentPanel, useWebAgentPanel } from "./agentPanel.logic";
+import { restoreAgentPanelOpener, useLinkedAgentPanel, useWebAgentPanel } from "./agentPanel.logic";
+import {
+  DirectAgentTasksSection,
+  LinkedAgentTasksSection,
+  type WatchNavigationTarget,
+} from "./AgentTasksSection";
 import { UsageMeter } from "./UsageMeter";
 
 export interface AgentPanelProps {
@@ -26,6 +37,9 @@ export interface AgentPanelProps {
   readonly compactDisabled: boolean;
   readonly compactTarget: ModelSelection | null | undefined;
   readonly onCompact: (selection: ModelSelection) => void;
+  readonly onOpenThread?: ((threadId: ThreadId, environmentId: EnvironmentId) => void) | undefined;
+  readonly onOpenPullRequest?: ((target: WatchNavigationTarget) => void) | undefined;
+  readonly onFocusRequest?: ((requestId: RuntimeRequestId) => void) | undefined;
 }
 
 function AgentPanelSection(props: {
@@ -93,50 +107,7 @@ function AgentPanelRows(props: {
   );
 }
 
-export function AgentPanel({
-  threadRef,
-  config,
-  projectPath,
-  environmentLabel,
-  compactDisabled,
-  compactTarget,
-  onCompact,
-}: AgentPanelProps) {
-  const gt = useGT();
-  const panel = useWebAgentPanel({ threadRef, config, projectPath, environmentLabel });
-  const selection = panel?.session.selection;
-  const compaction = selectAgentPanelCompaction(panel, compactTarget, compactDisabled);
-  return (
-    <AgentPanelDetails
-      panel={panel}
-      compactAction={
-        compaction === "hidden" ? null : (
-          <Button
-            type="button"
-            variant="outline"
-            size="xs"
-            disabled={compaction === "disabled"}
-            onClick={() => {
-              if (selection) onCompact(selection);
-            }}
-          >
-            {gt("Compact now")}
-          </Button>
-        )
-      }
-    />
-  );
-}
-
-export function LinkedAgentPanel({ target }: { readonly target: LinkedThreadTarget }) {
-  const resolve = useMessages();
-  const panel = useLinkedAgentPanel(target);
-  return (
-    <AgentPanelDetails panel={panel} connectionNote={linkedAgentPanelNote(target.label, resolve)} />
-  );
-}
-
-function AgentPanelDetails({
+function AgentPanelBody({
   panel,
   compactAction,
   connectionNote,
@@ -157,7 +128,7 @@ function AgentPanelDetails({
   const rows = presentAgentPanel(panel, locale, resolve);
 
   return (
-    <ScrollArea viewportTabIndex={0} aria-label={resolve(msg("Agent"))}>
+    <>
       <AgentPanelSection title={gt("Session")}>
         {connectionNote ? <p className="text-xs text-muted-foreground">{connectionNote}</p> : null}
         <AgentPanelRows rows={rows.sessionRows} />
@@ -203,6 +174,147 @@ function AgentPanelDetails({
           </p>
         ))}
       </AgentPanelSection>
+    </>
+  );
+}
+
+function DirectAgentMetaSection(
+  props: Pick<
+    AgentPanelProps,
+    | "threadRef"
+    | "config"
+    | "projectPath"
+    | "environmentLabel"
+    | "compactDisabled"
+    | "compactTarget"
+    | "onCompact"
+  >,
+) {
+  const gt = useGT();
+  const panel = useWebAgentPanel({
+    threadRef: props.threadRef,
+    config: props.config,
+    projectPath: props.projectPath,
+    environmentLabel: props.environmentLabel,
+  });
+  const selection = panel?.session.selection;
+  const compaction = selectAgentPanelCompaction(panel, props.compactTarget, props.compactDisabled);
+  return (
+    <AgentPanelBody
+      panel={panel}
+      compactAction={
+        compaction === "hidden" ? null : (
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            disabled={compaction === "disabled"}
+            onClick={() => {
+              if (selection) props.onCompact(selection);
+            }}
+          >
+            {gt("Compact now")}
+          </Button>
+        )
+      }
+    />
+  );
+}
+
+function LinkedAgentMetaSection({ target }: { readonly target: LinkedThreadTarget }) {
+  const resolve = useMessages();
+  const panel = useLinkedAgentPanel(target);
+  return (
+    <AgentPanelBody panel={panel} connectionNote={linkedAgentPanelNote(target.label, resolve)} />
+  );
+}
+
+export function AgentPanel({
+  threadRef,
+  config,
+  projectPath,
+  environmentLabel,
+  compactDisabled,
+  compactTarget,
+  onCompact,
+  onOpenThread,
+  onOpenPullRequest,
+  onFocusRequest,
+}: AgentPanelProps) {
+  const resolve = useMessages();
+  const containerRef = useRef<HTMLDivElement>(null);
+  const hadFocusRef = useRef(false);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- restores focus to the Agent opener when the panel unmounts while focused
+  useEffect(() => {
+    const ref = threadRef;
+    return () => {
+      if (hadFocusRef.current || document.activeElement === document.body) {
+        restoreAgentPanelOpener(ref);
+      }
+    };
+  }, [threadRef]);
+
+  return (
+    <div
+      ref={containerRef}
+      className="flex h-full min-h-0 flex-col"
+      onFocusCapture={() => {
+        hadFocusRef.current = true;
+      }}
+      onBlurCapture={(event) => {
+        const next = event.relatedTarget;
+        if (
+          next instanceof Node &&
+          containerRef.current !== null &&
+          !containerRef.current.contains(next)
+        ) {
+          hadFocusRef.current = false;
+        }
+      }}
+    >
+      <ScrollArea viewportTabIndex={0} aria-label={resolve(msg("Agent"))}>
+        <DirectAgentTasksSection
+          environmentId={threadRef.environmentId}
+          threadId={threadRef.threadId}
+          onOpenThread={onOpenThread}
+          onOpenPullRequest={onOpenPullRequest}
+          onFocusRequest={onFocusRequest}
+        />
+        <DirectAgentMetaSection
+          threadRef={threadRef}
+          config={config}
+          projectPath={projectPath}
+          environmentLabel={environmentLabel}
+          compactDisabled={compactDisabled}
+          compactTarget={compactTarget}
+          onCompact={onCompact}
+        />
+      </ScrollArea>
+    </div>
+  );
+}
+
+export function LinkedAgentPanel({
+  target,
+  onConnect,
+  focusOnMount,
+}: {
+  readonly target: LinkedThreadTarget;
+  readonly onConnect?: (() => void) | undefined;
+  readonly focusOnMount?: boolean | undefined;
+}) {
+  const resolve = useMessages();
+  return (
+    <ScrollArea viewportTabIndex={0} aria-label={resolve(msg("Agent"))}>
+      <LinkedAgentTasksSection
+        viaEnvironmentId={target.viaEnvironmentId}
+        environmentId={target.environmentId}
+        threadId={target.threadId}
+        environmentLabel={target.label}
+        onConnect={onConnect}
+        focusOnMount={focusOnMount}
+      />
+      <LinkedAgentMetaSection target={target} />
     </ScrollArea>
   );
 }

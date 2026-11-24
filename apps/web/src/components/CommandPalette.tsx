@@ -4,6 +4,7 @@ import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { decodeMsg, msg, T, useGT, useMessages, Var } from "gt-react";
 import { m, type MessageResolver } from "../i18n/messages";
 import { ThreadContextDragGhost } from "./chat/ThreadContextDragGhost";
+import { openAgentTasks } from "./chat/agentPanel.logic";
 import { threadPullRequestLinkMode } from "@t3tools/client-runtime/thread-pull-request-compatibility";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 
@@ -1917,12 +1918,25 @@ function OpenCommandPaletteDialog(props: {
     actionItems.push({
       kind: "action",
       value: "action:open-agent-panel",
-      searchTerms: ["agent", "panel", "session", "context", "stats", "tokens", "cost"],
+      searchTerms: [
+        "agent",
+        "tasks",
+        "stop",
+        "queue",
+        "running",
+        "schedules",
+        "panel",
+        "session",
+        "context",
+        "stats",
+        "tokens",
+        "cost",
+      ],
       title: gt("Open agent panel"),
       icon: <BotIcon className={ITEM_ICON_CLASS} />,
       shortcutCommand: "rightPanel.openAgent",
       run: async () => {
-        useRightPanelStore.getState().open(ref, "agent");
+        openAgentTasks(ref);
       },
     });
   }

@@ -3457,6 +3457,8 @@ export default function ChatView(props: ChatViewProps) {
         compactDisabled: agentCompactDisabled,
         compactTarget: pendingHandoffSelection,
         onCompact: onAgentCompactContext,
+        onOpenThread: onOpenRelatedThreadStable,
+        onFocusRequest: scheduleComposerFocusStable,
       }}
       terminal={{
         launchContext: activeTerminalLaunchContext ?? null,
@@ -3598,6 +3600,7 @@ export default function ChatView(props: ChatViewProps) {
                 ? { onOpenProjectSettings: handleOpenDraftProjectSettingsStable }
                 : {})}
               {...(threadFindEnabled ? { onFindInThread: openThreadFindStable } : {})}
+              {...(agentPanelAvailable ? { onOpenTasks: addAgentSurfaceStable } : {})}
             />
           </header>
         )}

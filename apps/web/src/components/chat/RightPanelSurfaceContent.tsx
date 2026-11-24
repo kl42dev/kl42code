@@ -13,6 +13,7 @@ import type {
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { lazy, Suspense } from "react";
 import { AgentPanel, type AgentPanelProps } from "./AgentPanel";
+import type { WatchNavigationTarget } from "./AgentTasksSection";
 import { LinkedThreadPane } from "./LinkedThreadPane";
 import SideThreadPane from "./SideThreadPane";
 import type { ComposerImageAttachment, DraftId } from "../../composerDraftStore";
@@ -82,7 +83,7 @@ export function RightPanelSurfaceContent(props: {
     image: ComposerImageAttachment | null,
   ) => void;
   readonly onCloseSurface: (surface: RightPanelSurface) => void;
-  readonly agent: Omit<AgentPanelProps, "threadRef">;
+  readonly agent: Omit<AgentPanelProps, "threadRef" | "onOpenPullRequest">;
   readonly terminal: RightPanelTerminalProps;
   readonly pullRequest: RightPanelPullRequestProps;
   readonly issuesSupported: boolean;
@@ -91,10 +92,28 @@ export function RightPanelSurfaceContent(props: {
 }) {
   const { surface, threadRef, visible, onCloseSurface } = props;
   const gt = useGT();
+  const pullRequestProjectId = props.pullRequest.projectId;
+  const openPullRequestFromTasks =
+    props.pullRequest.supported && pullRequestProjectId !== null
+      ? (target: WatchNavigationTarget) => {
+          useRightPanelStore.getState().openPullRequest(threadRef, {
+            projectId: pullRequestProjectId,
+            repository: target.repository,
+            number: target.number,
+            ...(target.host === undefined ? {} : { host: target.host }),
+          });
+        }
+      : undefined;
   if (surface === null) return null;
   switch (surface.kind) {
     case "agent":
-      return visible ? <AgentPanel {...props.agent} threadRef={threadRef} /> : null;
+      return visible ? (
+        <AgentPanel
+          {...props.agent}
+          threadRef={threadRef}
+          onOpenPullRequest={openPullRequestFromTasks}
+        />
+      ) : null;
     case "preview":
       return (
         <Suspense fallback={null}>

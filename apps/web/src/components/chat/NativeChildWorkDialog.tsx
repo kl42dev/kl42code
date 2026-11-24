@@ -13,7 +13,7 @@ import type {
 } from "@t3tools/contracts";
 import { T, useGT } from "gt-react";
 import { ListTreeIcon } from "lucide-react";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
@@ -38,16 +38,27 @@ export function NativeChildWorkDialog(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly subagentId?: NodeId;
+  readonly open?: boolean;
+  readonly onOpenChange?: (open: boolean) => void;
+  readonly trigger?: ReactNode;
 }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <Dialog open={open} onOpenChange={setOpen}>
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const open = props.open ?? uncontrolledOpen;
+  const setOpen = props.onOpenChange ?? setUncontrolledOpen;
+  const trigger =
+    props.trigger !== undefined ? (
+      props.trigger
+    ) : props.open === undefined ? (
       <Button size="sm" variant="ghost" onClick={() => setOpen(true)}>
         <ListTreeIcon />
         <span className="@max-[420px]/composer-surface:sr-only">
           <T>Subagent work</T>
         </span>
       </Button>
+    ) : null;
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      {trigger}
       <DialogPopup className="max-w-2xl">
         <DialogHeader>
           <DialogTitle>
@@ -60,7 +71,9 @@ export function NativeChildWorkDialog(props: {
         {open ? (
           <NativeChildWorkContent
             key={`${props.environmentId}:${props.threadId}:${props.subagentId ?? ""}`}
-            {...props}
+            environmentId={props.environmentId}
+            threadId={props.threadId}
+            {...(props.subagentId === undefined ? {} : { subagentId: props.subagentId })}
           />
         ) : null}
       </DialogPopup>
