@@ -9,6 +9,7 @@ import {
   DeviceId,
   DeviceOperationError,
   EnvironmentId,
+  IssueTrackerKind,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
   PreviewTabId,
@@ -49,6 +50,8 @@ import * as PreviewManager from "../preview/Manager.ts";
 
 import * as DeviceService from "../device/DeviceService.ts";
 import * as GitManager from "../git/GitManager.ts";
+import * as IssueService from "../issue/IssueService.ts";
+import * as ThreadIssueService from "../orchestration-v2/ThreadIssueService.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerConfig from "../config.ts";
@@ -62,6 +65,8 @@ import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
+import { IssuesToolkit } from "./toolkits/issues/tools.ts";
+import * as IssuesHandlers from "./toolkits/issues/handlers.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
@@ -1590,6 +1595,233 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
     ),
   );
 });
+
+it.effect(
+  "grants outside OAuth clients and peer links the issues capability with access checks intact",
+  () => {
+    const projectId = ProjectId.make("project-mcp-issues");
+    const github = IssueTrackerKind.make("github");
+    const layerAuth = Layer.mergeAll(EnvironmentAuth.layer, McpSessionRegistry.layer).pipe(
+      Layer.provideMerge(
+        Layer.mock(ServerEnvironment.ServerEnvironment)({
+          getEnvironmentId: Effect.succeed(environmentId),
+        }),
+      ),
+      Layer.provideMerge(Sqlite.layerMemory),
+      Layer.provide(ServerSecretStore.layer),
+      Layer.provide(ManagedPolicy.layerTest()),
+      Layer.provideMerge(ServerEnvironment.layerIdentity),
+      Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-oauth-issues-test-" })),
+      Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    );
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const auth = yield* EnvironmentAuth.EnvironmentAuth;
+        const readOnly = yield* auth.issueMcpClientSession({
+          label: "Read-only client",
+          access: "read-only",
+          peerLink: false,
+          client: { deviceType: "bot" },
+        });
+        const writer = yield* auth.issueMcpClientSession({
+          label: "Auto client",
+          access: "auto",
+          peerLink: false,
+          client: { deviceType: "bot" },
+        });
+        const fencedPeer = yield* auth.issueMcpClientSession({
+          label: "Linked laptop",
+          access: "auto",
+          peerLink: true,
+          client: { deviceType: "bot" },
+        });
+        const issuesLayer = McpHttpServer.toolkitRegistration(
+          IssuesToolkit,
+          IssuesHandlers.layer,
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadShell: (id) =>
+                  Effect.succeed(McpToolAccessTestkit.liveThreadShell(id, { runtimeMode: "auto" })),
+              }),
+              Layer.mock(Orchestrator.OrchestratorV2)({}),
+              Layer.mock(ProjectService.ProjectService)({}),
+              Layer.mock(ThreadIssueService.ThreadIssueService)({}),
+              Layer.mock(IssueService.IssueService)({
+                projectScope: (id) =>
+                  Effect.succeed({
+                    projectId: id,
+                    tracker: github,
+                    host: "github.com",
+                    scope: "t3tools/t3code",
+                  }),
+                list: () =>
+                  Effect.succeed({
+                    entries: [],
+                    nextCursors: {},
+                    errors: [],
+                    viewers: {},
+                    trackers: [],
+                  }),
+                create: () =>
+                  Effect.succeed({
+                    key: "42",
+                    url: "https://github.com/t3tools/t3code/issues/42",
+                    displayKey: "#42",
+                  }),
+              }),
+            ),
+          ),
+        );
+        yield* HttpRouter.serve(
+          McpHttpServer.layerMcpTransport(issuesLayer).pipe(
+            Layer.provide(McpOAuth.layerMcpClientAuthenticator),
+            Layer.provide(ServerSettings.layerTest({ linkedEnvironmentsEnabled: true })),
+          ),
+          { disableListenLog: true, disableLogger: true },
+        ).pipe(Layer.build);
+        const httpClient = yield* HttpClient.HttpClient;
+        const openSession = (token: string) =>
+          Effect.gen(function* () {
+            const headers = {
+              accept: "application/json, text/event-stream",
+              authorization: `Bearer ${token}`,
+            };
+            const initialize = yield* httpClient.post("/mcp", {
+              headers,
+              body: HttpBody.text(
+                `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"oauth-issues-test","version":"1.0.0"}}}`,
+                "application/json",
+              ),
+            });
+            expect(initialize.status).toBe(200);
+            const sessionHeaders = {
+              ...headers,
+              "mcp-session-id": initialize.headers["mcp-session-id"]!,
+              "mcp-protocol-version": "2025-06-18",
+            };
+            return {
+              listTools: () =>
+                httpClient
+                  .post("/mcp", {
+                    headers: sessionHeaders,
+                    body: HttpBody.text(
+                      `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`,
+                      "application/json",
+                    ),
+                  })
+                  .pipe(
+                    Effect.flatMap((response) => response.json),
+                    Effect.map((body) =>
+                      (
+                        body as {
+                          readonly result: {
+                            readonly tools: ReadonlyArray<{ readonly name: string }>;
+                          };
+                        }
+                      ).result.tools.map((tool) => tool.name),
+                    ),
+                  ),
+              callTool: (name: string, args: Record<string, unknown>) =>
+                httpClient
+                  .post("/mcp", {
+                    headers: sessionHeaders,
+                    body: HttpBody.text(
+                      JSON.stringify({
+                        jsonrpc: "2.0",
+                        id: 3,
+                        method: "tools/call",
+                        params: { name, arguments: args },
+                      }),
+                      "application/json",
+                    ),
+                  })
+                  .pipe(
+                    Effect.flatMap((response) => response.json),
+                    Effect.map(
+                      (body) =>
+                        (
+                          body as {
+                            readonly result: {
+                              readonly isError?: boolean;
+                              readonly structuredContent?: unknown;
+                              readonly content: ReadonlyArray<{ readonly text: string }>;
+                            };
+                          }
+                        ).result,
+                    ),
+                  ),
+            };
+          });
+
+        const readOnlySession = yield* openSession(readOnly.token);
+        expect(yield* readOnlySession.listTools()).toEqual(Object.keys(IssuesToolkit.tools));
+        expect(yield* readOnlySession.callTool("list_issues", { projectId })).toMatchObject({
+          isError: false,
+          structuredContent: { issues: [], nextCursors: {}, errors: [] },
+        });
+        expect(yield* readOnlySession.callTool("list_issues", {})).toMatchObject({
+          isError: true,
+          content: [
+            {
+              text: expect.stringContaining(
+                "Pass projectId: this MCP client is not running inside a T3 thread.",
+              ),
+            },
+          ],
+        });
+        expect(yield* readOnlySession.callTool("list_thread_issues", {})).toMatchObject({
+          isError: true,
+          content: [
+            {
+              text: expect.stringContaining(
+                "Pass threadId: this MCP client is not running inside a T3 thread.",
+              ),
+            },
+          ],
+        });
+        expect(
+          yield* readOnlySession.callTool("create_issue", { projectId, title: "Bug" }),
+        ).toMatchObject({
+          isError: true,
+          content: [{ text: expect.stringContaining("approved for read-only access") }],
+        });
+
+        const writerSession = yield* openSession(writer.token);
+        expect(
+          yield* writerSession.callTool("create_issue", { projectId, title: "Bug" }),
+        ).toMatchObject({
+          isError: false,
+          structuredContent: {
+            projectId,
+            tracker: github,
+            key: "42",
+            displayKey: "#42",
+          },
+        });
+
+        const peerSession = yield* openSession(fencedPeer.token);
+        expect(yield* peerSession.callTool("list_issues", { projectId })).toMatchObject({
+          isError: false,
+          structuredContent: { issues: [], nextCursors: {}, errors: [] },
+        });
+        expect(
+          yield* peerSession.callTool("create_issue", { projectId, title: "Bug" }),
+        ).toMatchObject({
+          isError: true,
+          content: [{ text: expect.stringContaining("through a linked environment") }],
+        });
+        expect(
+          yield* peerSession.callTool("link_issue", { threadId, projectId, key: "42" }),
+        ).toMatchObject({
+          isError: true,
+          content: [{ text: expect.stringContaining("may change only threads that link started") }],
+        });
+      }),
+    ).pipe(Effect.provide(layerAuth.pipe(Layer.provideMerge(NodeHttpServer.layerTest))));
+  },
+);
 
 it.effect("gives outside clients an upload URL on the origin their request reached", () =>
   Effect.scoped(
