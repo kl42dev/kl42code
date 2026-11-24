@@ -20,9 +20,11 @@ import {
   type ThreadTaskStopPageV1,
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
+import { msg } from "gt-react";
 import { createContext, useContext } from "react";
 
 import { connectionAtomRuntime } from "../connection/runtime";
+import { m } from "../i18n/messages";
 import { randomUUID } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { serverEnvironment } from "./server";
@@ -31,7 +33,11 @@ import {
   threadTaskPendingKey,
   type ThreadTaskPendingKey,
 } from "../components/chat/agentTasks.logic";
-import { canonicalThreadTaskTargets, createThreadTasksTransport } from "./threadTasksStream";
+import {
+  canonicalThreadTaskTargets,
+  createThreadTasksTransport,
+  type ThreadTasksReadAccess,
+} from "./threadTasksStream";
 
 const threadTaskActionCommand = createThreadTaskActionCommand(connectionAtomRuntime);
 
@@ -51,6 +57,16 @@ const FALSE_PERMISSION_ATOM = Atom.make(false).pipe(
 );
 
 const FALSE_PENDING_ATOM = Atom.make(false).pipe(Atom.withLabel("web-thread-tasks:pending-false"));
+
+const EMPTY_READ_ACCESS: ThreadTasksReadAccess = {
+  readable: false,
+  accessKey: null,
+  actionsSupported: false,
+};
+
+const EMPTY_READ_ACCESS_ATOM = Atom.make<ThreadTasksReadAccess>(EMPTY_READ_ACCESS).pipe(
+  Atom.withLabel("web-thread-tasks:read-access-empty"),
+);
 
 /**
  * Per-key pending atoms so clicking Stop on one row/thread never wakes unrelated rows or threads.
@@ -84,6 +100,7 @@ export interface ThreadTasksOverride {
     environmentId: EnvironmentId,
     selection: ThreadTaskSelectionV1,
   ) => boolean;
+  readonly getReadAccess?: (environmentId: EnvironmentId) => ThreadTasksReadAccess;
   readonly supportsActions?: boolean;
   readonly dispatchAction?: (input: {
     readonly environmentId: EnvironmentId;
@@ -144,6 +161,28 @@ function isThreadTasksState(value: unknown): value is ThreadTasksState {
 const NULL_SERVER_CONFIG_ATOM = Atom.make<unknown>(null).pipe(
   Atom.withLabel("web-thread-tasks:null-config"),
 );
+
+export function useThreadTasksReadAccess(environmentId: EnvironmentId): ThreadTasksReadAccess {
+  const override = useContext(ThreadTasksContext);
+  const hasOverride =
+    override?.getReadAccess !== undefined ||
+    override?.getDirectState !== undefined ||
+    override?.fetchStopPage !== undefined;
+  const live = useAtomValue(
+    hasOverride ? EMPTY_READ_ACCESS_ATOM : threadTasksTransport.readAccessAtom(environmentId),
+  );
+  if (override?.getReadAccess !== undefined) {
+    return override.getReadAccess(environmentId);
+  }
+  if (hasOverride) {
+    return {
+      readable: true,
+      accessKey: `override:${environmentId}`,
+      actionsSupported: override?.supportsActions ?? true,
+    };
+  }
+  return live ?? EMPTY_READ_ACCESS;
+}
 
 export function useSupportsThreadTaskActions(environmentId: EnvironmentId): boolean {
   const override = useContext(ThreadTasksContext);
@@ -311,10 +350,30 @@ export function useFetchThreadTaskStopPage() {
   return async (input: {
     readonly environmentId: EnvironmentId;
     readonly request: GetThreadTaskStopInputV1;
+    readonly expectedAccessKey?: string | null;
   }): Promise<
     | { readonly _tag: "Success"; readonly value: ThreadTaskStopPageV1 }
     | { readonly _tag: "Failure"; readonly message: string }
   > => {
+    const readAccess =
+      override?.getReadAccess !== undefined
+        ? override.getReadAccess(input.environmentId)
+        : override?.fetchStopPage !== undefined
+          ? {
+              readable: true,
+              accessKey: `override:${input.environmentId}`,
+              actionsSupported: override.supportsActions ?? true,
+            }
+          : appAtomRegistry.get(threadTasksTransport.readAccessAtom(input.environmentId));
+    if (
+      !readAccess.readable ||
+      (input.expectedAccessKey !== undefined && readAccess.accessKey !== input.expectedAccessKey)
+    ) {
+      return {
+        _tag: "Failure",
+        message: m(msg("You do not have permission to view Tasks on this connection.")),
+      };
+    }
     if (override?.fetchStopPage !== undefined) {
       const result = await override.fetchStopPage(input);
       if (result._tag === "Success") return result;

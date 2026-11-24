@@ -17,6 +17,7 @@ import {
   ScheduledTaskId,
   ThreadId,
   type ThreadTaskSelectionV1,
+  type ThreadTaskStopPageV1,
   type ThreadTasksFrameV1,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -473,4 +474,173 @@ it("keeps the mounted Tasks leaf cached with zero new derivations during transcr
   await emitButton.click();
   await expect.element(screen.getByTestId("stream")).toHaveTextContent("chunk-0+delta+delta+delta");
   expect(selectSpy.mock.calls.length).toBe(initialCalls);
+});
+
+it("resets Recent stops history, target details, and Stop all feedback on access loss and discards late responses from an old identity (P2-1)", async () => {
+  setup();
+  const localState = buildStateFromFixture(threadTasksFixtures.local);
+  const deniedState: ThreadTasksState = {
+    owner: { environmentId, threadId },
+    mode: "direct",
+    connectionId: "denied-1",
+    cut: null,
+    sync: { kind: "unavailable", reason: "permission_denied" },
+  };
+  const idleState = buildStateFromFixture(threadTasksFixtures.idle);
+
+  let resolveLateHistory!: (
+    value:
+      | { readonly _tag: "Success"; readonly value: ThreadTaskStopPageV1 }
+      | { readonly _tag: "Failure"; readonly error: unknown },
+  ) => void;
+  let historyCall = 0;
+
+  const fetchStopPage: NonNullable<ThreadTasksOverride["fetchStopPage"]> = async ({ request }) => {
+    if (request.page.kind === "targets") {
+      return { _tag: "Success", value: threadTaskStopReceiptFixtures.targets };
+    }
+    historyCall += 1;
+    if (historyCall === 1) {
+      return {
+        _tag: "Success",
+        value: {
+          version: 1,
+          kind: "history",
+          cursor: "page-2",
+          receipts: [
+            {
+              operationId: "11111111-1111-4111-8111-111111111111",
+              revision: 1,
+              requestedAt: DateTime.makeUnsafe("2026-01-01T09:00:00Z"),
+              selectionKind: "row",
+              settled: true,
+              totals: {
+                accepted: 0,
+                outstanding: 0,
+                confirmed: 5,
+                ended: 0,
+                refused: 0,
+                unsupported: 0,
+                failed: 0,
+              },
+            },
+          ],
+        },
+      };
+    }
+    return new Promise((resolve) => {
+      resolveLateHistory = resolve;
+    });
+  };
+
+  const renderPanel = (
+    tasksState: ThreadTasksState,
+    access: {
+      readonly readable: boolean;
+      readonly accessKey: string | null;
+      readonly actionsSupported: boolean;
+    },
+  ) => (
+    <ThreadTasksOverrideProvider
+      value={{
+        getDirectState: () => tasksState,
+        getReadAccess: () => access,
+        isActionAllowed: () => access.actionsSupported,
+        dispatchAction: async () => ({
+          _tag: "Success",
+          value: {
+            version: 1,
+            receipt: threadTaskStopReceiptFixtures.history.receipts[0],
+          },
+        }),
+        fetchStopPage,
+      }}
+    >
+      <AgentPanel
+        threadRef={threadRef}
+        config={null}
+        projectPath={null}
+        environmentLabel="Local"
+        compactDisabled
+        compactTarget={null}
+        onCompact={() => undefined}
+      />
+    </ThreadTasksOverrideProvider>
+  );
+
+  await using screen = await render(
+    renderPanel(localState, { readable: true, accessKey: "op-session-1", actionsSupported: true }),
+  );
+
+  // Trigger Stop all so immediate feedback is rendered.
+  await screen.getByRole("button", { name: "Stop all", exact: true }).click();
+  await expect.element(screen.getByText(/1 refused/)).toBeVisible();
+
+  // Open Recent stops, load history page 1 and target details.
+  await screen.getByRole("button", { name: /Recent stops/ }).click();
+  await screen.getByRole("button", { name: "Load history", exact: true }).click();
+  await expect.element(screen.getByText(/5 confirmed/)).toBeVisible();
+
+  const detailsButtons = screen.getByRole("button", { name: "Details", exact: true }).elements();
+  (detailsButtons[0] as HTMLElement).click();
+  await expect
+    .element(screen.getByText("Task changed before stopping. Refresh and try again."))
+    .toBeVisible();
+
+  // Start loading page 2 and leave it in flight.
+  await screen.getByRole("button", { name: "Load earlier stops", exact: true }).click();
+  expect(historyCall).toBe(2);
+
+  // Revoke read access while the panel stays open.
+  await screen.rerender(
+    renderPanel(deniedState, { readable: false, accessKey: null, actionsSupported: false }),
+  );
+
+  // Old history, target details, Stop all feedback, and Recent stops disclosure MUST disappear immediately.
+  expect(screen.getByText(/5 confirmed/).query()).toBeNull();
+  expect(
+    screen.getByText("Task changed before stopping. Refresh and try again.").query(),
+  ).toBeNull();
+  expect(screen.getByText(/1 refused/).query()).toBeNull();
+  expect(screen.getByRole("button", { name: /Recent stops/ }).query()).toBeNull();
+
+  // Resolve the late in-flight history page from the old operator identity after revocation.
+  resolveLateHistory({
+    _tag: "Success",
+    value: {
+      version: 1,
+      kind: "history",
+      receipts: [
+        {
+          operationId: "22222222-2222-4222-8222-222222222222",
+          revision: 1,
+          requestedAt: DateTime.makeUnsafe("2026-01-01T08:00:00Z"),
+          selectionKind: "row",
+          settled: true,
+          totals: {
+            accepted: 0,
+            outstanding: 0,
+            confirmed: 7,
+            ended: 0,
+            refused: 0,
+            unsupported: 0,
+            failed: 0,
+          },
+        },
+      ],
+    },
+  });
+
+  // Reconnect under a new, downgraded viewer identity with an idle cut; late data from op-session-1 must not appear.
+  await screen.rerender(
+    renderPanel(idleState, {
+      readable: true,
+      accessKey: "viewer-session-2",
+      actionsSupported: false,
+    }),
+  );
+  await screen.getByRole("button", { name: "Recent stops", exact: true }).click();
+  await expect.element(screen.getByText("No recent stops recorded.")).toBeVisible();
+  expect(screen.getByText(/7 confirmed/).query()).toBeNull();
+  expect(screen.getByText(/5 confirmed/).query()).toBeNull();
 });

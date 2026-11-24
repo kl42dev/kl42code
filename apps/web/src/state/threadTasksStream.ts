@@ -59,7 +59,7 @@ type TasksAccessSnapshot =
       readonly actionsSupported: boolean;
     };
 
-interface ThreadTasksReadAccess {
+export interface ThreadTasksReadAccess {
   readonly readable: boolean;
   readonly accessKey: string | null;
   readonly actionsSupported: boolean;

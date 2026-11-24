@@ -32,7 +32,9 @@ import {
   useIsThreadTaskActionPending,
   useLinkedThreadTasks,
   useThreadTaskActionPermission,
+  useThreadTasksReadAccess,
 } from "../../state/threadTasks";
+import type { ThreadTasksReadAccess } from "../../state/threadTasksStream";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { ScrollArea } from "../ui/scroll-area";
@@ -131,12 +133,13 @@ function RecentStopsDisclosure(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly mode: "direct" | "linked" | "targeted";
+  readonly accessKey: string | null;
   readonly receipts: ReadonlyArray<ThreadTaskStopSummaryV1>;
-  readonly open: boolean;
 }) {
   const gt = useGT();
   const resolve = useMessages();
   const fetchStopPage = useFetchThreadTaskStopPage();
+  const mountedRef = useRef(true);
   const [olderReceipts, setOlderReceipts] = useState<ReadonlyArray<ThreadTaskStopSummaryV1>>([]);
   const [historyCursor, setHistoryCursor] = useState<string | null | undefined>(undefined);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -144,6 +147,14 @@ function RecentStopsDisclosure(props: {
   const [detailsByOperation, setDetailsByOperation] = useState<
     Readonly<Record<string, ReceiptDetailsState>>
   >({});
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- tracks unmount so in-flight receipt pages from an older access scope are discarded
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const allReceipts: ThreadTaskStopSummaryV1[] = [...props.receipts];
   const seenIds = new Set(allReceipts.map((receipt) => receipt.operationId));
@@ -168,6 +179,7 @@ function RecentStopsDisclosure(props: {
     }));
     const result = await fetchStopPage({
       environmentId: props.environmentId,
+      expectedAccessKey: props.accessKey,
       request: {
         threadId: props.threadId,
         page: {
@@ -177,6 +189,7 @@ function RecentStopsDisclosure(props: {
         },
       },
     });
+    if (!mountedRef.current) return;
     setDetailsByOperation((current) => {
       const prior = current[operationId]?.targets ?? [];
       if (result._tag === "Failure") {
@@ -219,6 +232,7 @@ function RecentStopsDisclosure(props: {
     setHistoryError(null);
     const result = await fetchStopPage({
       environmentId: props.environmentId,
+      expectedAccessKey: props.accessKey,
       request: {
         threadId: props.threadId,
         page: {
@@ -227,6 +241,7 @@ function RecentStopsDisclosure(props: {
         },
       },
     });
+    if (!mountedRef.current) return;
     setHistoryLoading(false);
     if (result._tag === "Failure") {
       setHistoryError(result.message);
@@ -238,8 +253,6 @@ function RecentStopsDisclosure(props: {
       setHistoryCursor(result.value.cursor ?? null);
     }
   };
-
-  if (!props.open) return null;
 
   return (
     <div
@@ -363,6 +376,7 @@ function RecentStopsDisclosure(props: {
 function TaskRowItem(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  readonly scopeKey: string;
   readonly mode: "direct" | "linked" | "targeted";
   readonly state: ThreadTasksState;
   readonly row: ThreadTasksRowV1;
@@ -378,14 +392,20 @@ function TaskRowItem(props: {
   const gt = useGT();
   const resolve = useMessages();
   const navigate = useNavigate();
-  const { environmentId, threadId, row } = props;
+  const { environmentId, threadId, scopeKey, row } = props;
   const boundAction = selectThreadTaskAction(props.state, row.key);
   const selection: ThreadTaskRowSelectionV1 | null = boundAction?.selection ?? null;
   const actionAllowed = useThreadTaskActionPermission(environmentId, selection);
   const pending = useIsThreadTaskActionPending(environmentId, selection);
   const dispatchAction = useDispatchThreadTaskAction();
-  const [feedbackError, setFeedbackError] = useState<string | null>(null);
-  const [feedbackReceipt, setFeedbackReceipt] = useState<ThreadTaskStopSummaryV1 | null>(null);
+  const [feedback, setFeedback] = useState<{
+    readonly scopeKey: string;
+    readonly error?: string;
+    readonly receipt?: ThreadTaskStopSummaryV1;
+  } | null>(null);
+  const scopedFeedback = feedback?.scopeKey === scopeKey ? feedback : null;
+  const feedbackError = scopedFeedback?.error ?? null;
+  const feedbackReceipt = scopedFeedback?.receipt ?? null;
 
   const presentation = presentThreadTaskRow(row, resolve);
   const elapsed = taskRowElapsedAgent(row);
@@ -405,7 +425,8 @@ function TaskRowItem(props: {
         : null;
 
   const runRowAction = async (capturedSelection: ThreadTaskRowSelectionV1) => {
-    setFeedbackError(null);
+    const capturedScopeKey = scopeKey;
+    setFeedback(null);
     const result = await dispatchAction({
       environmentId,
       threadId,
@@ -413,9 +434,15 @@ function TaskRowItem(props: {
     });
     if (result === null) return;
     if (result.status === "error") {
-      setFeedbackError(result.errorMessage ?? gt("Could not stop task."));
+      setFeedback({
+        scopeKey: capturedScopeKey,
+        error: result.errorMessage ?? gt("Could not stop task."),
+      });
     } else if (result.receipt !== undefined) {
-      setFeedbackReceipt(result.receipt);
+      setFeedback({
+        scopeKey: capturedScopeKey,
+        receipt: result.receipt,
+      });
     }
   };
 
@@ -569,6 +596,7 @@ function TaskRowItem(props: {
               key={child.key}
               environmentId={environmentId}
               threadId={threadId}
+              scopeKey={scopeKey}
               mode={props.mode}
               state={props.state}
               row={child}
@@ -594,6 +622,7 @@ function AgentTasksSectionBody(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly state: ThreadTasksState;
+  readonly readAccess: ThreadTasksReadAccess;
   readonly focusRequestId: number | null;
   readonly onFocusRequestConsumed?: ((requestId: number) => void) | undefined;
   readonly environmentLabel?: string | undefined;
@@ -608,10 +637,18 @@ function AgentTasksSectionBody(props: {
   const listRef = useRef<HTMLDivElement>(null);
   const focusedRowKeyRef = useRef<ThreadTaskKey | null>(null);
   const previousRowKeysRef = useRef<ReadonlyArray<ThreadTaskKey>>([]);
-  const [recentStopsOpen, setRecentStopsOpen] = useState(false);
+  const scopeKey = `${props.environmentId}:${props.threadId}:${props.readAccess.accessKey ?? "none"}`;
+  const [recentStopsOpenScope, setRecentStopsOpenScope] = useState<string | null>(null);
   const [inspectSubagentId, setInspectSubagentId] = useState<NodeId | null>(null);
-  const [stopAllError, setStopAllError] = useState<string | null>(null);
-  const [stopAllReceipt, setStopAllReceipt] = useState<ThreadTaskStopSummaryV1 | null>(null);
+  const [stopAllFeedback, setStopAllFeedback] = useState<{
+    readonly scopeKey: string;
+    readonly error?: string;
+    readonly receipt?: ThreadTaskStopSummaryV1;
+  } | null>(null);
+  const scopedStopAllFeedback =
+    props.readAccess.readable && stopAllFeedback?.scopeKey === scopeKey ? stopAllFeedback : null;
+  const stopAllError = scopedStopAllFeedback?.error ?? null;
+  const stopAllReceipt = scopedStopAllFeedback?.receipt ?? null;
 
   const selected = selectThreadTasks(props.state);
   const stopAllSelection = selected.stopAllAction?.selection ?? null;
@@ -679,6 +716,11 @@ function AgentTasksSectionBody(props: {
     );
 
   const receiptsList = Array.from(selected.receipts.values());
+  const canShowRecentStops =
+    props.state.mode === "linked"
+      ? selected.status !== "unavailable" || receiptsList.length > 0
+      : props.readAccess.readable && (selected.status !== "unavailable" || receiptsList.length > 0);
+  const recentStopsOpen = canShowRecentStops && recentStopsOpenScope === scopeKey;
   const emptyState = selectedTasksEmptyState(selected);
   const showStopAll =
     props.state.mode !== "linked" &&
@@ -690,7 +732,8 @@ function AgentTasksSectionBody(props: {
 
   const handleStopAll = async () => {
     if (stopAllSelection === null) return;
-    setStopAllError(null);
+    const capturedScopeKey = scopeKey;
+    setStopAllFeedback(null);
     const result = await dispatchAction({
       environmentId: props.environmentId,
       threadId: props.threadId,
@@ -698,9 +741,15 @@ function AgentTasksSectionBody(props: {
     });
     if (result === null) return;
     if (result.status === "error") {
-      setStopAllError(result.errorMessage ?? gt("Could not stop active tasks."));
+      setStopAllFeedback({
+        scopeKey: capturedScopeKey,
+        error: result.errorMessage ?? gt("Could not stop active tasks."),
+      });
     } else if (result.receipt !== undefined) {
-      setStopAllReceipt(result.receipt);
+      setStopAllFeedback({
+        scopeKey: capturedScopeKey,
+        receipt: result.receipt,
+      });
     }
   };
 
@@ -721,13 +770,15 @@ function AgentTasksSectionBody(props: {
           {gt("Tasks")}
         </h2>
         <div className="flex shrink-0 items-center gap-1.5">
-          {selected.status !== "unavailable" || receiptsList.length > 0 ? (
+          {canShowRecentStops ? (
             <Button
               type="button"
               variant="ghost"
               size="xs"
               aria-expanded={recentStopsOpen}
-              onClick={() => setRecentStopsOpen((open) => !open)}
+              onClick={() =>
+                setRecentStopsOpenScope((current) => (current === scopeKey ? null : scopeKey))
+              }
             >
               {recentStopsOpen ? <ChevronDownIcon aria-hidden /> : <ChevronRightIcon aria-hidden />}
               {receiptsList.length > 0
@@ -768,13 +819,16 @@ function AgentTasksSectionBody(props: {
         </p>
       ) : null}
 
-      <RecentStopsDisclosure
-        environmentId={props.environmentId}
-        threadId={props.threadId}
-        mode={props.state.mode}
-        receipts={receiptsList}
-        open={recentStopsOpen}
-      />
+      {recentStopsOpen ? (
+        <RecentStopsDisclosure
+          key={scopeKey}
+          environmentId={props.environmentId}
+          threadId={props.threadId}
+          mode={props.state.mode}
+          accessKey={props.readAccess.accessKey}
+          receipts={receiptsList}
+        />
+      ) : null}
 
       {props.state.mode === "linked" && props.onConnect !== undefined ? (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/20 px-2.5 py-2 text-xs">
@@ -864,6 +918,7 @@ function AgentTasksSectionBody(props: {
                   key={row.key}
                   environmentId={props.environmentId}
                   threadId={props.threadId}
+                  scopeKey={scopeKey}
                   mode={props.state.mode}
                   state={props.state}
                   row={row}
@@ -911,6 +966,7 @@ export function DirectAgentTasksSection({
   const threadKey = scopedThreadKey(threadRef);
   const focusTarget = useRightPanelStore((store) => store.agentSectionTargetByThreadKey[threadKey]);
   const state = useDirectThreadTasks(environmentId, threadId);
+  const readAccess = useThreadTasksReadAccess(environmentId);
   const consumeFocus = (requestId: number) => {
     useRightPanelStore.getState().consumeAgentSectionTarget(threadRef, requestId);
   };
@@ -919,6 +975,7 @@ export function DirectAgentTasksSection({
       environmentId={environmentId}
       threadId={threadId}
       state={state}
+      readAccess={readAccess}
       focusRequestId={focusTarget?.section === "tasks" ? focusTarget.requestId : null}
       onFocusRequestConsumed={consumeFocus}
       onOpenThread={onOpenThread}
@@ -946,6 +1003,11 @@ export function LinkedAgentTasksSection({
       environmentId={environmentId}
       threadId={threadId}
       state={state}
+      readAccess={{
+        readable: state.sync.kind === "ready" && state.cut !== null,
+        accessKey: state.connectionId,
+        actionsSupported: false,
+      }}
       focusRequestId={mountFocusRequestId}
       onFocusRequestConsumed={() => setMountFocusRequestId(null)}
       environmentLabel={environmentLabel}
