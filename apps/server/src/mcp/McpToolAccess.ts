@@ -39,6 +39,7 @@ import {
   type Caller,
   loadCaller,
   readCaller,
+  threadNotFound,
   unavailable,
 } from "./threadAccess.ts";
 
@@ -223,14 +224,14 @@ export const writesThreads = <P, A, E, R, ENotFound = OrchestratorMcpFailure>(
             yield* assertSameLink(caller, target);
           } else if (fencingLinkOrigin(caller) !== undefined) {
             // Dispatch rechecks modes, not linkOrigin; fail closed so a concurrent create cannot escape the fence.
-            return yield* Effect.fail<ENotFound | OrchestratorMcpFailure>(
-              options?.notFound !== undefined
-                ? options.notFound(threadId)
-                : new OrchestratorMcpFailure({
-                    code: "thread_not_found",
-                    message: `Thread ${threadId} was not found.`,
-                  }),
-            );
+            return yield* options?.notFound !== undefined
+              ? Effect.fail(options.notFound(threadId))
+              : threadNotFound(
+                  caller.threads,
+                  caller.scope,
+                  threadId,
+                  `Thread ${threadId} was not found.`,
+                );
           }
         }
         // Modes can rise after this check; the orchestrator rechecks under lock and records refusal before handlers wrap errors.

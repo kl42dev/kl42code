@@ -396,9 +396,10 @@ it.effect(
       Layer.provideMerge(
         Layer.mock(ThreadManagement.ThreadManagementService)({
           getThreadShell: (threadId) => {
+            if (threadId !== racedThreadId) return Effect.succeed(null);
             lookups += 1;
             // First lookup (guard) sees no thread; second lookup (handler) sees a newly created user thread.
-            if (threadId === racedThreadId && lookups === 1) return Effect.succeed(null);
+            if (lookups === 1) return Effect.succeed(null);
             return Effect.succeed(liveThreadShell(threadId, { runtimeMode: "approval-required" }));
           },
         }),
