@@ -11,7 +11,9 @@ import {
   encodeGatewayParentFrame,
   estimateOmpGrantExpiresAt,
   parseManagedOAuthCallbackInput,
+  validateAccountTransition,
   validateManagedOAuthAuthorizeUrl,
+  type OmpGatewayAccountSnapshot,
   type OmpGatewayParentFrame,
 } from "./gatewayProtocol.ts";
 
@@ -401,4 +403,145 @@ it("validates managed OAuth authorize URLs and enforces P3-1 manual callback par
     ok: false,
     reason: "invalid-callback",
   });
+});
+
+it("enforces monotonic credentialGeneration and legal account state transitions", () => {
+  const signedOut0: OmpGatewayAccountSnapshot = {
+    credentialGeneration: 0,
+    state: "signed-out",
+    accountLabel: null,
+    lineageTag: null,
+    authorizedAt: null,
+    estimatedExpiresAt: null,
+    invalidatedReason: null,
+    refresherActive: false,
+  };
+  const signedIn2: OmpGatewayAccountSnapshot = {
+    credentialGeneration: 2,
+    state: "signed-in",
+    accountLabel: "fixture@example.invalid",
+    lineageTag: "lineage-a",
+    authorizedAt: "2026-11-01T00:00:00.000Z",
+    estimatedExpiresAt: "2026-12-01T00:00:00.000Z",
+    invalidatedReason: null,
+    refresherActive: true,
+  };
+  const transient2: OmpGatewayAccountSnapshot = {
+    ...signedIn2,
+    state: "transient-error",
+  };
+  const invalidated3: OmpGatewayAccountSnapshot = {
+    ...signedIn2,
+    credentialGeneration: 3,
+    state: "invalidated",
+    invalidatedReason: "token-exchange-failed",
+    refresherActive: false,
+  };
+  const expired3: OmpGatewayAccountSnapshot = {
+    ...signedIn2,
+    credentialGeneration: 3,
+    state: "expired",
+    refresherActive: false,
+  };
+  const signedOut3: OmpGatewayAccountSnapshot = {
+    ...signedOut0,
+    credentialGeneration: 3,
+  };
+  const signedIn4: OmpGatewayAccountSnapshot = {
+    ...signedIn2,
+    credentialGeneration: 4,
+    lineageTag: "lineage-b",
+  };
+
+  // Allowed transitions.
+  expect(validateAccountTransition(signedIn2, signedIn2, "status.result")).toBe(true);
+  expect(
+    validateAccountTransition(
+      signedIn2,
+      { ...signedIn2, refresherActive: false },
+      "account.updated",
+    ),
+  ).toBe(true);
+  expect(validateAccountTransition(signedIn2, transient2, "account.updated")).toBe(true);
+  expect(validateAccountTransition(transient2, signedIn2, "account.updated")).toBe(true);
+  expect(validateAccountTransition(signedIn2, invalidated3, "exchange.error")).toBe(true);
+  expect(validateAccountTransition(signedIn2, expired3, "account.updated")).toBe(true);
+  expect(validateAccountTransition(signedOut0, signedIn2, "auth.completed")).toBe(true);
+  expect(validateAccountTransition(invalidated3, signedIn4, "auth.completed")).toBe(true);
+  expect(validateAccountTransition(signedIn2, signedOut3, "auth.sign_out_result")).toBe(true);
+  expect(validateAccountTransition(signedOut0, signedOut0, "auth.sign_out_result")).toBe(true);
+
+  // Forbidden transitions.
+  // 1. Backwards credentialGeneration.
+  expect(
+    validateAccountTransition(
+      signedIn2,
+      { ...signedIn2, credentialGeneration: 1 },
+      "status.result",
+    ),
+  ).toBe(false);
+  // 2. Lineage change at equal credentialGeneration.
+  expect(
+    validateAccountTransition(
+      signedIn2,
+      { ...signedIn2, lineageTag: "lineage-b" },
+      "account.updated",
+    ),
+  ).toBe(false);
+  // 3. Entering invalidated/expired/signed-out at equal credentialGeneration.
+  expect(
+    validateAccountTransition(
+      signedIn2,
+      { ...invalidated3, credentialGeneration: 2 },
+      "exchange.error",
+    ),
+  ).toBe(false);
+  expect(
+    validateAccountTransition(
+      signedIn2,
+      { ...expired3, credentialGeneration: 2 },
+      "account.updated",
+    ),
+  ).toBe(false);
+  expect(
+    validateAccountTransition(
+      signedIn2,
+      { ...signedOut0, credentialGeneration: 2 },
+      "account.updated",
+    ),
+  ).toBe(false);
+  // 4. Leaving signed-out, invalidated, or expired at equal credentialGeneration.
+  expect(
+    validateAccountTransition(
+      signedOut3,
+      { ...signedIn2, credentialGeneration: 3 },
+      "account.updated",
+    ),
+  ).toBe(false);
+  expect(
+    validateAccountTransition(
+      invalidated3,
+      { ...signedIn2, credentialGeneration: 3 },
+      "account.updated",
+    ),
+  ).toBe(false);
+  expect(
+    validateAccountTransition(
+      expired3,
+      { ...signedIn2, credentialGeneration: 3 },
+      "account.updated",
+    ),
+  ).toBe(false);
+  // 5. Source-specific rules: auth.completed must produce signed-in with strictly greater gen.
+  expect(validateAccountTransition(signedIn2, signedIn2, "auth.completed")).toBe(false);
+  expect(validateAccountTransition(signedIn2, invalidated3, "auth.completed")).toBe(false);
+  // 6. auth.sign_out_result must produce signed-out and advance gen when leaving non-signed-out.
+  expect(validateAccountTransition(signedIn2, signedIn4, "auth.sign_out_result")).toBe(false);
+  expect(
+    validateAccountTransition(
+      signedIn2,
+      { ...signedOut0, credentialGeneration: 2 },
+      "auth.sign_out_result",
+    ),
+  ).toBe(false);
 });

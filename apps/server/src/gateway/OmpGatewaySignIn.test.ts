@@ -752,7 +752,16 @@ it.live(
             expect(outcome2.account.accountLabel).toBe("code:bare-code-only:state:null");
           }
 
-          // Cancel invalidates a late auth.completed frame from the child.
+          // Cancel invalidates a late auth.completed frame from the child (verified after an ordered exchange barrier).
+          const observedLabels: Array<string | null> = [];
+          yield* owner.accountUpdates.pipe(
+            Stream.runForEach((status) =>
+              Effect.sync(() => {
+                observedLabels.push(status.account.accountLabel);
+              }),
+            ),
+            Effect.forkScoped,
+          );
           const flow3 = yield* owner.startSignIn({
             presetId: "preset-1",
             ownerSessionId: "mobile-1",
@@ -761,10 +770,51 @@ it.live(
           });
           yield* owner.cancelSignIn({ flowId: flow3.flowId, ownerSessionId: "mobile-1" });
           expect(yield* flow3.outcome).toEqual({ status: "cancelled" });
+          // Ordered barrier on the same child ensures any stdout frames from cancel/late-complete were processed.
+          const afterCancelReply = yield* Effect.scoped(
+            owner.openExchange("preset-1", {
+              exchangeId: "ex-after-cancel-barrier",
+              credentialGeneration: 4,
+              lineageTag: "lineage-fixture-a",
+              stream: false,
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+            }),
+          );
+          expect(afterCancelReply.kind).toBe("json");
           expect((yield* owner.getAccountStatus).account.accountLabel).not.toBe(
             "should-be-ignored",
           );
+          expect(observedLabels).not.toContain("should-be-ignored");
         }).pipe(Effect.provide(harness));
+
+        // Unauthenticated ready (wrong provenance) MUST NOT publish account state to owner.
+        const badProvBaseDir = yield* FileSystem.FileSystem.pipe(
+          Effect.flatMap((fs) => fs.makeTempDirectoryScoped({ prefix: "t3-omp-badprov-" })),
+        );
+        yield* installReceiptFixture({ baseDir: badProvBaseDir, version: "19.1.0-ws.900012.1" });
+        const badProvHarness = makeHarness({
+          baseDir: badProvBaseDir,
+          scriptPath,
+          extraEnv: { SCRIPTED_VERSION: "19.9.9-ws.999999.1" },
+        });
+        yield* Effect.gen(function* () {
+          const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+          const published: Array<string> = [];
+          yield* owner.accountUpdates.pipe(
+            Stream.runForEach((s) =>
+              Effect.sync(() => {
+                published.push(s.account.state);
+              }),
+            ),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+          const err = yield* owner
+            .startSignIn({ presetId: "preset-1", ownerSessionId: "s-bad", mode: "manual-only" })
+            .pipe(Effect.flip);
+          expect(err.reason).toBe("incompatible-runtime");
+          expect((yield* owner.getAccountStatus).account.state).toBe("signed-out");
+          expect(published).toEqual([]);
+        }).pipe(Effect.provide(badProvHarness));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

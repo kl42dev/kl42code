@@ -14,9 +14,11 @@ import {
   parseManagedOAuthCallbackInput,
   resolveWsOmpOwnerMaintenance,
   spawnManagedOmpGatewayProcess,
+  validateAccountTransition,
   wsOmpRuntimePaths,
   type ManagedGatewayProcessInspector,
   type OmpGatewayAccountSnapshot,
+  type OmpGatewayAccountTransitionSource,
   type OmpGatewayAuthAuthorizeInfo,
   type OmpGatewayAuthFailureCode,
   type OmpGatewayDeadlineFactory,
@@ -306,6 +308,7 @@ interface RunningChildRecord {
   readonly receipt: WsOmpActivationReceipt;
   readonly process: OmpGatewayProcess;
   readonly scope: Scope.Closeable;
+  lastAccount: OmpGatewayAccountSnapshot;
   exitWatcher: Fiber.Fiber<void>;
   accountWatcher: Fiber.Fiber<void>;
   intentionalStop: boolean;
@@ -324,6 +327,22 @@ interface ActiveSignInRecord {
   portReleased: boolean;
   cancelled: boolean;
   settled: boolean;
+}
+
+function accountSnapshotsEqual(
+  a: OmpGatewayAccountSnapshot,
+  b: OmpGatewayAccountSnapshot,
+): boolean {
+  return (
+    a.credentialGeneration === b.credentialGeneration &&
+    a.state === b.state &&
+    a.accountLabel === b.accountLabel &&
+    a.lineageTag === b.lineageTag &&
+    a.authorizedAt === b.authorizedAt &&
+    a.estimatedExpiresAt === b.estimatedExpiresAt &&
+    a.invalidatedReason === b.invalidatedReason &&
+    a.refresherActive === b.refresherActive
+  );
 }
 
 function receiptsMatch(a: WsOmpActivationReceipt, b: WsOmpActivationReceipt): boolean {
@@ -527,6 +546,9 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
           flow.cancelled = true;
           flow.settled = true;
           activeSignIn = null;
+          if (child !== null && child.childGeneration === flow.childGeneration) {
+            child.process.discardAuthFlow(flow.flowId);
+          }
           yield* Deferred.succeed(flow.completion, { status: "cancelled" });
           yield* Scope.close(flow.flowScope, Exit.void).pipe(Effect.ignore);
         }
@@ -545,6 +567,62 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     }).pipe(Effect.ignore, Effect.uninterruptible),
   );
 
+  const applyChildAccountSnapshot = Effect.fnUntraced(function* (
+    record: RunningChildRecord,
+    nextAccount: OmpGatewayAccountSnapshot,
+    source: OmpGatewayAccountTransitionSource,
+  ) {
+    if (runningChild !== record) return false;
+    const prev = record.lastAccount;
+    if (accountSnapshotsEqual(prev, nextAccount)) {
+      return true;
+    }
+    if (!validateAccountTransition(prev, nextAccount, source)) {
+      yield* record.process.terminate;
+      return false;
+    }
+    record.lastAccount = nextAccount;
+    yield* publishAccountStatus({
+      profileId: record.profileId,
+      childGeneration: record.childGeneration,
+      account: nextAccount,
+    });
+    if (nextAccount.state === "invalidated") {
+      yield* emitGrantRevocation({
+        profileId: record.profileId,
+        childGeneration: record.childGeneration,
+        credentialGeneration: nextAccount.credentialGeneration,
+        reason: "account-invalidated",
+      });
+    } else if (nextAccount.state === "expired") {
+      yield* emitGrantRevocation({
+        profileId: record.profileId,
+        childGeneration: record.childGeneration,
+        credentialGeneration: nextAccount.credentialGeneration,
+        reason: "account-expired",
+      });
+    } else if (nextAccount.state === "signed-out" && prev.state !== "signed-out") {
+      yield* emitGrantRevocation({
+        profileId: record.profileId,
+        childGeneration: record.childGeneration,
+        credentialGeneration: nextAccount.credentialGeneration,
+        reason: "account-signed-out",
+      });
+    } else if (
+      prev.state === "signed-in" &&
+      nextAccount.state === "signed-in" &&
+      prev.credentialGeneration !== nextAccount.credentialGeneration
+    ) {
+      yield* emitGrantRevocation({
+        profileId: record.profileId,
+        childGeneration: record.childGeneration,
+        credentialGeneration: prev.credentialGeneration,
+        reason: "credential-rotated",
+      });
+    }
+    return true;
+  });
+
   const attachChildWatchers = Effect.fnUntraced(function* (
     profileId: string,
     childGeneration: number,
@@ -552,11 +630,11 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     processHandle: OmpGatewayProcess,
     childScope: Scope.Closeable,
   ) {
-    let previousSnapshot = processHandle.ready.account;
+    const initialAccount = processHandle.ready.account;
     yield* publishAccountStatus({
       profileId,
       childGeneration,
-      account: previousSnapshot,
+      account: initialAccount,
     });
 
     const record: RunningChildRecord = {
@@ -565,6 +643,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
       receipt,
       process: processHandle,
       scope: childScope,
+      lastAccount: initialAccount,
       exitWatcher: undefined as unknown as Fiber.Fiber<void>,
       accountWatcher: undefined as unknown as Fiber.Fiber<void>,
       intentionalStop: false,
@@ -573,49 +652,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
 
     const accountWatcher = yield* processHandle.accountUpdates.pipe(
       Stream.runForEach((nextAccount) =>
-        Effect.gen(function* () {
-          if (runningChild !== record) return;
-          const prev = previousSnapshot;
-          previousSnapshot = nextAccount;
-          yield* publishAccountStatus({
-            profileId,
-            childGeneration,
-            account: nextAccount,
-          });
-          if (nextAccount.state === "invalidated") {
-            yield* emitGrantRevocation({
-              profileId,
-              childGeneration,
-              credentialGeneration: nextAccount.credentialGeneration,
-              reason: "account-invalidated",
-            });
-          } else if (nextAccount.state === "expired") {
-            yield* emitGrantRevocation({
-              profileId,
-              childGeneration,
-              credentialGeneration: nextAccount.credentialGeneration,
-              reason: "account-expired",
-            });
-          } else if (nextAccount.state === "signed-out" && prev.state !== "signed-out") {
-            yield* emitGrantRevocation({
-              profileId,
-              childGeneration,
-              credentialGeneration: nextAccount.credentialGeneration,
-              reason: "account-signed-out",
-            });
-          } else if (
-            prev.state === "signed-in" &&
-            nextAccount.state === "signed-in" &&
-            prev.credentialGeneration !== nextAccount.credentialGeneration
-          ) {
-            yield* emitGrantRevocation({
-              profileId,
-              childGeneration,
-              credentialGeneration: prev.credentialGeneration,
-              reason: "credential-rotated",
-            });
-          }
-        }),
+        applyChildAccountSnapshot(record, nextAccount, "account.updated").pipe(Effect.asVoid),
       ),
       Effect.ignore,
       Effect.forkIn(ownerScope, { startImmediately: true }),
@@ -647,14 +684,14 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
               yield* emitGrantRevocation({
                 profileId,
                 childGeneration,
-                credentialGeneration: previousSnapshot.credentialGeneration,
+                credentialGeneration: record.lastAccount.credentialGeneration,
                 reason: "child-exited",
               });
               yield* publishAccountStatus({
                 profileId,
                 childGeneration: null,
                 account: {
-                  ...previousSnapshot,
+                  ...record.lastAccount,
                   refresherActive: false,
                 },
               });
@@ -1058,25 +1095,37 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
             return;
           }
           if (event.type === "completed") {
-            if (
-              flowRecord.cancelled ||
-              flowRecord.settled ||
-              runningChild !== child ||
-              activeSignIn !== flowRecord
-            ) {
-              return;
-            }
-            flowRecord.settled = true;
-            activeSignIn = null;
-            yield* publishAccountStatus({
-              profileId: input.presetId,
-              childGeneration: child.childGeneration,
-              account: event.account,
-            });
-            yield* Deferred.succeed(flowRecord.completion, {
-              status: "completed",
-              account: event.account,
-            });
+            yield* stateLock.withPermit(
+              Effect.gen(function* () {
+                if (
+                  flowRecord.cancelled ||
+                  flowRecord.settled ||
+                  runningChild !== child ||
+                  activeSignIn !== flowRecord
+                ) {
+                  return;
+                }
+                if (
+                  event.account.state !== "signed-in" ||
+                  event.account.lineageTag === null ||
+                  event.account.credentialGeneration < 1
+                ) {
+                  return;
+                }
+                const applied = yield* applyChildAccountSnapshot(
+                  child,
+                  event.account,
+                  "auth.completed",
+                );
+                if (!applied) return;
+                flowRecord.settled = true;
+                activeSignIn = null;
+                yield* Deferred.succeed(flowRecord.completion, {
+                  status: "completed",
+                  account: event.account,
+                });
+              }),
+            );
             return;
           }
           if (event.type === "failed") {
@@ -1210,6 +1259,9 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
         flow.cancelled = true;
         flow.settled = true;
         activeSignIn = null;
+        if (runningChild !== null && runningChild.childGeneration === flow.childGeneration) {
+          runningChild.process.discardAuthFlow(flow.flowId);
+        }
         return { flow, child: runningChild };
       }),
     );
@@ -1239,6 +1291,9 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     flow.cancelled = true;
     flow.settled = true;
     activeSignIn = null;
+    if (runningChild !== null && runningChild.childGeneration === flow.childGeneration) {
+      runningChild.process.discardAuthFlow(flow.flowId);
+    }
     yield* Deferred.succeed(flow.completion, { status: "cancelled" });
     if (runningChild !== null && runningChild.childGeneration === flow.childGeneration) {
       const cancelled = yield* runningChild.process.cancelAuth(flow.flowId).pipe(Effect.exit);

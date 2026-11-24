@@ -526,6 +526,48 @@ export function isValidAccountSnapshot(account: OmpGatewayAccountSnapshot): bool
   }
 }
 
+export type OmpGatewayAccountTransitionSource =
+  | "ready"
+  | "status.result"
+  | "account.updated"
+  | "auth.completed"
+  | "auth.sign_out_result"
+  | "exchange.error";
+
+export function validateAccountTransition(
+  prev: OmpGatewayAccountSnapshot,
+  next: OmpGatewayAccountSnapshot,
+  source: OmpGatewayAccountTransitionSource,
+): boolean {
+  if (!isValidAccountSnapshot(next)) return false;
+  if (next.credentialGeneration < prev.credentialGeneration) return false;
+  if (next.credentialGeneration === prev.credentialGeneration) {
+    if (next.lineageTag !== prev.lineageTag) return false;
+    if (next.state !== prev.state) {
+      const allowedEqualFlip =
+        (prev.state === "signed-in" && next.state === "transient-error") ||
+        (prev.state === "transient-error" && next.state === "signed-in");
+      if (!allowedEqualFlip) return false;
+    }
+  }
+  if (source === "auth.completed") {
+    if (
+      next.state !== "signed-in" ||
+      next.lineageTag === null ||
+      next.credentialGeneration <= prev.credentialGeneration
+    ) {
+      return false;
+    }
+  }
+  if (source === "auth.sign_out_result") {
+    if (next.state !== "signed-out") return false;
+    if (prev.state !== "signed-out" && next.credentialGeneration <= prev.credentialGeneration) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function isValidUsage(usage: OmpGatewayUsage | undefined): boolean {
   if (usage === undefined) return true;
   if (usage.cachedInputTokens !== undefined) {

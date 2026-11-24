@@ -28,8 +28,10 @@ import {
   buildManagedOmpGatewayArgs,
   decodeGatewayChildFrame,
   encodeGatewayParentFrame,
+  validateAccountTransition,
   validateManagedOAuthAuthorizeUrl,
   type OmpGatewayAccountSnapshot,
+  type OmpGatewayAccountTransitionSource,
   type OmpGatewayAuthFailureCode,
   type OmpGatewayCancelReason,
   type OmpGatewayChildFrame,
@@ -302,6 +304,8 @@ export interface OmpGatewayProcess {
     { readonly cancelled: boolean; readonly listenerClosed: boolean },
     OmpGatewayProcessError
   >;
+  /** Synchronously invalidates an active auth flow before sending auth.cancel so late completions never publish. */
+  readonly discardAuthFlow: (flowId: string) => void;
   readonly signOut: () => Effect.Effect<OmpGatewayAccountSnapshot, OmpGatewayProcessError>;
   readonly openExchange: (
     input: OmpGatewayExchangeRequest,
@@ -460,6 +464,9 @@ interface ActiveAuthFlowState {
   readonly flowId: string;
   readonly mode: "local-callback" | "manual-only";
   readonly events: Queue.Queue<OmpGatewayAuthFlowEvent, OmpGatewayProcessError | Cause.Done>;
+  authorized: boolean;
+  verifyingReceived: boolean;
+  cancelled: boolean;
   settled: boolean;
 }
 
@@ -675,12 +682,27 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
   const usedExchangeIds = new Set<string>();
   const cancelledExchangeIds = new Set<string>();
   const activeAuthFlows = new Map<string, ActiveAuthFlowState>();
+  const usedAuthFlowIds = new Set<string>();
+  const cancelledAuthFlowIds = new Set<string>();
+  const completedAuthFlowIds = new Set<string>();
   const nextRequestSeqRef = yield* Ref.make(0);
+  let lastPublishedAccount: OmpGatewayAccountSnapshot | null = null;
 
   const publishAccount = Effect.fnUntraced(function* (account: OmpGatewayAccountSnapshot) {
+    lastPublishedAccount = account;
     yield* SubscriptionRef.set(currentAccountRef, account);
     yield* PubSub.publish(accountUpdatesPubSub, account);
   });
+
+  const discardAuthFlow = (flowId: string): void => {
+    const flow = activeAuthFlows.get(flowId);
+    if (flow === undefined || flow.settled) return;
+    flow.cancelled = true;
+    flow.settled = true;
+    activeAuthFlows.delete(flowId);
+    cancelledAuthFlowIds.add(flowId);
+    Queue.endUnsafe(flow.events);
+  };
 
   const breakChannel = Effect.fn("OmpGatewayProcess.breakChannel")(function* (
     error: OmpGatewayProcessError,
@@ -720,6 +742,22 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       true,
     );
 
+  const applyAccountUpdate = Effect.fnUntraced(function* (
+    account: OmpGatewayAccountSnapshot,
+    source: OmpGatewayAccountTransitionSource,
+  ) {
+    if (!readyReceived || lastPublishedAccount === null) {
+      yield* failProtocol();
+      return false;
+    }
+    if (!validateAccountTransition(lastPublishedAccount, account, source)) {
+      yield* failProtocol();
+      return false;
+    }
+    yield* publishAccount(account);
+    return true;
+  });
+
   // Per-frame dispatch stays untraced to avoid a span per streamed SSE event.
   const handleChildFrame = Effect.fnUntraced(function* (
     frame: OmpGatewayChildFrame,
@@ -733,7 +771,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       if (frame.type === "startup_error") {
         const error = new OmpGatewayProcessError({ reason: mapStartupErrorCode(frame.code) });
         yield* Deferred.fail(readyDeferred, error);
-        yield* breakChannel(error, false);
+        yield* breakChannel(error, true);
         return;
       }
       if (frame.type !== "ready") {
@@ -744,7 +782,8 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
         frame.profileFormatVersion !== OMP_GATEWAY_PROTOCOL.profileFormatVersion ||
         frame.capability !== OMP_GATEWAY_PROTOCOL.capability ||
         frame.profileId !== options.profileId ||
-        !frame.allowedModels.includes(OMP_GATEWAY_PROTOCOL.targetModel)
+        frame.allowedModels.length !== 1 ||
+        frame.allowedModels[0] !== OMP_GATEWAY_PROTOCOL.targetModel
       ) {
         const error = new OmpGatewayProcessError({ reason: "incompatible-protocol" });
         yield* Deferred.fail(readyDeferred, error);
@@ -782,7 +821,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
         return yield* failProtocol();
 
       case "account.updated":
-        yield* publishAccount(frame.account);
+        yield* applyAccountUpdate(frame.account, "account.updated");
         return;
 
       case "status.result":
@@ -798,10 +837,17 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
         if (pending.flowId !== undefined && "flowId" in frame && frame.flowId !== pending.flowId) {
           return yield* failProtocol();
         }
-        pendingControls.delete(frame.requestId);
         if (frame.type === "status.result" || frame.type === "auth.sign_out_result") {
-          yield* publishAccount(frame.account);
+          const applied = yield* applyAccountUpdate(frame.account, frame.type);
+          if (!applied) return;
         }
+        if (frame.type === "auth.authorize") {
+          const flow = activeAuthFlows.get(frame.flowId);
+          if (flow !== undefined && !flow.settled) {
+            flow.authorized = true;
+          }
+        }
+        pendingControls.delete(frame.requestId);
         yield* Deferred.succeed(pending.deferred, frame);
         return;
       }
@@ -818,18 +864,37 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       }
 
       case "auth.verifying": {
+        if (cancelledAuthFlowIds.has(frame.flowId)) return;
         const flow = activeAuthFlows.get(frame.flowId);
-        if (flow === undefined || flow.settled) return;
+        if (flow === undefined || flow.settled || !flow.authorized || flow.verifyingReceived) {
+          return yield* failProtocol();
+        }
+        flow.verifyingReceived = true;
         Queue.offerUnsafe(flow.events, { type: "verifying", flowId: frame.flowId });
         return;
       }
 
       case "auth.completed": {
+        // Correlate to an authorized, still-current flow BEFORE validating or publishing account state.
+        if (cancelledAuthFlowIds.delete(frame.flowId)) {
+          completedAuthFlowIds.add(frame.flowId);
+          return;
+        }
         const flow = activeAuthFlows.get(frame.flowId);
-        yield* publishAccount(frame.account);
-        if (flow === undefined || flow.settled) return;
+        if (
+          flow === undefined ||
+          flow.settled ||
+          flow.cancelled ||
+          !flow.authorized ||
+          completedAuthFlowIds.has(frame.flowId)
+        ) {
+          return yield* failProtocol();
+        }
+        const applied = yield* applyAccountUpdate(frame.account, "auth.completed");
+        if (!applied) return;
         flow.settled = true;
         activeAuthFlows.delete(frame.flowId);
+        completedAuthFlowIds.add(frame.flowId);
         Queue.offerUnsafe(flow.events, {
           type: "completed",
           flowId: frame.flowId,
@@ -841,16 +906,35 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
 
       case "auth.failed": {
         // An immediate port-in-use failure can arrive instead of auth.authorize for auth.start.
+        let matchedStart = false;
         for (const [requestId, pending] of pendingControls) {
           if (pending.expectedType === "auth.authorize" && pending.flowId === frame.flowId) {
             pendingControls.delete(requestId);
+            matchedStart = true;
             yield* Deferred.succeed(pending.deferred, frame);
           }
         }
+        if (matchedStart) {
+          const flow = activeAuthFlows.get(frame.flowId);
+          if (flow !== undefined) {
+            flow.settled = true;
+            activeAuthFlows.delete(frame.flowId);
+            yield* Queue.end(flow.events);
+          }
+          completedAuthFlowIds.add(frame.flowId);
+          return;
+        }
+        if (cancelledAuthFlowIds.delete(frame.flowId)) {
+          completedAuthFlowIds.add(frame.flowId);
+          return;
+        }
         const flow = activeAuthFlows.get(frame.flowId);
-        if (flow === undefined || flow.settled) return;
+        if (flow === undefined || flow.settled || completedAuthFlowIds.has(frame.flowId)) {
+          return yield* failProtocol();
+        }
         flow.settled = true;
         activeAuthFlows.delete(frame.flowId);
+        completedAuthFlowIds.add(frame.flowId);
         Queue.offerUnsafe(flow.events, {
           type: "failed",
           flowId: frame.flowId,
@@ -969,7 +1053,8 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
           return yield* failProtocol();
         }
         if (frame.account !== undefined) {
-          yield* publishAccount(frame.account);
+          const applied = yield* applyAccountUpdate(frame.account, "exchange.error");
+          if (!applied) return;
         }
         exchange.settled = true;
         activeExchanges.delete(frame.exchangeId);
@@ -1067,11 +1152,25 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
     Effect.matchCauseEffect({
       onFailure: (cause) =>
         breakChannel(new OmpGatewayProcessError({ reason: "channel-closed", cause }), true),
-      onSuccess: () =>
-        breakChannel(
+      onSuccess: Effect.fnUntraced(function* () {
+        if (!readyReceived && !(yield* Deferred.isDone(readyDeferred))) {
+          // Zero-frame stdout EOF before ready: end stdin and observe real OS exitCode
+          // so R-LAUNCH-6 deterministically prioritizes stdout frames over early exit.
+          yield* Queue.end(outgoing).pipe(Effect.ignore);
+          const exitResult = yield* Deferred.await(exitDeferred).pipe(Effect.result);
+          const error = new OmpGatewayProcessError({
+            reason: "incompatible-protocol",
+            ...(Result.isSuccess(exitResult) ? { exitCode: exitResult.success } : {}),
+          });
+          yield* Deferred.fail(readyDeferred, error);
+          yield* breakChannel(error, true);
+          return;
+        }
+        yield* breakChannel(
           new OmpGatewayProcessError({ reason: "channel-closed" }),
           !cleanDrainAckReceived,
-        ),
+        );
+      }),
     }),
     Effect.forkIn(scope),
   );
@@ -1158,22 +1257,14 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
     allowedModel: OMP_GATEWAY_PROTOCOL.targetModel,
   });
 
+  // Await readyDeferred (stdout reader drains any startup_error or malformed frame before EOF).
   const readyInfo = yield* withDeadline(
-    Effect.raceFirst(
-      Deferred.await(readyDeferred),
-      Deferred.await(exitDeferred).pipe(
-        Effect.flatMap((code) =>
-          Effect.fail(
-            new OmpGatewayProcessError({
-              reason: "incompatible-protocol",
-              exitCode: code,
-            }),
-          ),
-        ),
-      ),
-    ),
+    Deferred.await(readyDeferred),
     awaitDeadline("startup", options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS),
-    () => Effect.fail(new OmpGatewayProcessError({ reason: "handshake-timeout" })),
+    () =>
+      breakChannel(new OmpGatewayProcessError({ reason: "handshake-timeout" }), true).pipe(
+        Effect.andThen(Effect.fail(new OmpGatewayProcessError({ reason: "handshake-timeout" }))),
+      ),
   ).pipe(
     Effect.tapError(() =>
       Effect.logDebug("Managed OMP gateway handshake failed.", {
@@ -1206,9 +1297,10 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       if (draining) {
         return yield* new OmpGatewayProcessError({ reason: "channel-closed" });
       }
-      if (activeAuthFlows.has(input.flowId)) {
+      if (usedAuthFlowIds.has(input.flowId) || activeAuthFlows.has(input.flowId)) {
         return yield* new OmpGatewayProcessError({ reason: "protocol-violation" });
       }
+      usedAuthFlowIds.add(input.flowId);
       const eventsQueue = yield* Queue.unbounded<
         OmpGatewayAuthFlowEvent,
         OmpGatewayProcessError | Cause.Done
@@ -1217,17 +1309,17 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
         flowId: input.flowId,
         mode: input.mode,
         events: eventsQueue,
+        authorized: false,
+        verifyingReceived: false,
+        cancelled: false,
         settled: false,
       };
       activeAuthFlows.set(input.flowId, flowState);
       const authScope = yield* Effect.scope;
       yield* Scope.addFinalizer(
         authScope,
-        Effect.suspend(() => {
-          if (flowState.settled) return Effect.void;
-          flowState.settled = true;
-          activeAuthFlows.delete(input.flowId);
-          return Queue.end(eventsQueue).pipe(Effect.ignore);
+        Effect.sync(() => {
+          discardAuthFlow(input.flowId);
         }),
       );
 
@@ -1320,6 +1412,9 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
 
   const cancelAuth: OmpGatewayProcess["cancelAuth"] = Effect.fn("OmpGatewayProcess.cancelAuth")(
     function* (flowId) {
+      // Mark cancelled synchronously BEFORE sending auth.cancel so a racing auth.completed
+      // arriving in the same stdout chunk as auth.cancel_result can never publish.
+      discardAuthFlow(flowId);
       const reply = yield* sendControl({
         expectedType: "auth.cancel_result",
         flowId,
@@ -1642,6 +1737,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
     startAuth,
     submitManualAuthInput,
     cancelAuth,
+    discardAuthFlow,
     signOut,
     openExchange,
     drain,

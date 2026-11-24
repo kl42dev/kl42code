@@ -1594,3 +1594,466 @@ it.live(
       }),
     ).pipe(Effect.provide(testLayer)),
 );
+
+const ACCOUNT_STATE_CHILD_SOURCE = String.raw`
+import * as net from "node:net";
+
+const mode = process.env.ACCOUNT_MODE ?? "normal";
+const rendezvousPort = process.env.RENDEZVOUS_PORT ? Number(process.env.RENDEZVOUS_PORT) : 0;
+let childGeneration = 1;
+let profileId = "acct-profile";
+
+function writeFrame(frame) {
+  process.stdout.write(JSON.stringify(frame) + "\n");
+}
+
+function acct(overrides = {}) {
+  const state = overrides.state ?? "signed-in";
+  const hasGrant = state !== "signed-out";
+  return {
+    credentialGeneration: overrides.credentialGeneration ?? 2,
+    state,
+    accountLabel: hasGrant ? (overrides.accountLabel ?? "initial@example.invalid") : null,
+    lineageTag: hasGrant ? (overrides.lineageTag ?? "lineage-a") : null,
+    authorizedAt: hasGrant ? "2026-11-01T00:00:00.000Z" : null,
+    estimatedExpiresAt: hasGrant ? "2026-12-01T00:00:00.000Z" : null,
+    invalidatedReason: state === "invalidated" ? "token-exchange-failed" : null,
+    refresherActive: state === "signed-in",
+    ...overrides,
+  };
+}
+
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  while (buf.includes("\n")) {
+    const idx = buf.indexOf("\n");
+    const line = buf.slice(0, idx);
+    buf = buf.slice(idx + 1);
+    const frame = JSON.parse(line);
+    if (frame.type === "hello") {
+      childGeneration = frame.childGeneration;
+      profileId = frame.profileId;
+      if (mode === "startup-error-immediate-exit") {
+        writeFrame({ type: "startup_error", childGeneration, code: "profile-lease-held" });
+        process.exit(1);
+      }
+      if (mode === "zero-byte-exit") {
+        process.exit(64);
+      }
+      if (mode === "malformed-immediate-exit") {
+        process.stdout.write("{bad-json\n");
+        process.exit(1);
+      }
+      writeFrame({
+        type: "ready",
+        protocolVersion: 1,
+        profileFormatVersion: 1,
+        capability: "managed-responses-gateway-v1",
+        childGeneration,
+        profileId,
+        runtimeVersion: mode === "wrong-provenance" ? "19.9.9-ws.1.1" : "19.1.0-ws.900012.1",
+        ompCommit: "1".repeat(40),
+        t3Commit: "2".repeat(40),
+        allowedModels: ["anthropic/claude-opus-5-5"],
+        account: acct(
+          mode === "start-invalidated" || mode === "revive-invalidated-same-gen"
+            ? { state: "invalidated", credentialGeneration: 3 }
+            : { state: "signed-in", credentialGeneration: 2 },
+        ),
+      });
+      continue;
+    }
+    if (frame.type === "status.get") {
+      if (mode === "backwards-gen") {
+        writeFrame({
+          type: "account.updated",
+          childGeneration,
+          account: acct({ credentialGeneration: 1, accountLabel: "regressed" }),
+        });
+      } else if (mode === "revive-invalidated-same-gen") {
+        writeFrame({
+          type: "account.updated",
+          childGeneration,
+          account: acct({
+            state: "signed-in",
+            credentialGeneration: 3,
+            accountLabel: "forged",
+            invalidatedReason: null,
+          }),
+        });
+      } else if (mode === "unknown-flow-complete") {
+        writeFrame({
+          type: "auth.completed",
+          childGeneration,
+          flowId: "never-started-flow",
+          account: acct({ credentialGeneration: 3, accountLabel: "forged-flow" }),
+        });
+      }
+      writeFrame({
+        type: "status.result",
+        childGeneration,
+        requestId: frame.requestId,
+        account: acct(
+          mode === "start-invalidated" || mode === "revive-invalidated-same-gen"
+            ? { state: "invalidated", credentialGeneration: 3 }
+            : { state: "signed-in", credentialGeneration: 2 },
+        ),
+      });
+      continue;
+    }
+    if (frame.type === "auth.start") {
+      writeFrame({
+        type: "auth.authorize",
+        childGeneration,
+        requestId: frame.requestId,
+        flowId: frame.flowId,
+        authorizationUrl:
+          "https://claude.ai/oauth/authorize?response_type=code&client_id=synthetic&redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&code_challenge=synthetic-challenge-0123456789&code_challenge_method=S256&state=state-1",
+        redirectUri: "http://localhost:54545/callback",
+        listenerBound: false,
+        expiresAt: "2026-11-24T19:00:00.000Z",
+      });
+      if (mode === "non-advancing-auth-complete") {
+        writeFrame({
+          type: "auth.completed",
+          childGeneration,
+          flowId: frame.flowId,
+          account: acct({ credentialGeneration: 2, accountLabel: "non-advancing" }),
+        });
+      } else if (mode === "duplicate-auth-complete") {
+        writeFrame({
+          type: "auth.completed",
+          childGeneration,
+          flowId: frame.flowId,
+          account: acct({ credentialGeneration: 3, accountLabel: "first-win" }),
+        });
+        writeFrame({
+          type: "auth.completed",
+          childGeneration,
+          flowId: frame.flowId,
+          account: acct({ credentialGeneration: 4, accountLabel: "second-forged" }),
+        });
+      }
+      continue;
+    }
+    if (frame.type === "auth.cancel") {
+      writeFrame({
+        type: "auth.cancel_result",
+        childGeneration,
+        requestId: frame.requestId,
+        flowId: frame.flowId,
+        cancelled: true,
+        listenerClosed: true,
+      });
+      if (mode === "late-auth-complete-after-cancel") {
+        writeFrame({
+          type: "auth.completed",
+          childGeneration,
+          flowId: frame.flowId,
+          account: acct({ credentialGeneration: 3, accountLabel: "should-be-ignored" }),
+        });
+      }
+      continue;
+    }
+    if (frame.type === "exchange.start") {
+      if (mode === "hold-exchange-until-cancel" && rendezvousPort) {
+        const sock = net.createConnection({ host: "127.0.0.1", port: rendezvousPort }, () => {
+          sock.write("exchange-started:" + frame.exchangeId + "\n");
+        });
+        sock.on("error", () => {});
+      }
+      continue;
+    }
+    if (frame.type === "exchange.cancel") {
+      // Emit exchange.error carrying a mutated account AFTER parent cancelled the exchange.
+      writeFrame({
+        type: "exchange.error",
+        childGeneration,
+        exchangeId: frame.exchangeId,
+        phase: "pre-headers",
+        code: "sign-in-invalidated",
+        status: 401,
+        account: acct({
+          state: "invalidated",
+          credentialGeneration: 3,
+          accountLabel: "cancelled-exchange-should-not-publish",
+        }),
+      });
+      continue;
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`;
+
+it.live(
+  "authenticates ready before publishing account state, enforces monotonic transitions, correlates auth/exchange updates, and preserves startup_error precedence",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-gw-acct-" });
+        const scriptPath = path.join(dir, "acct-child.mjs");
+        const profileDir = path.join(dir, "profile");
+        yield* fs.writeFileString(scriptPath, ACCOUNT_STATE_CHILD_SOURCE);
+
+        // 1. Cancelled flow emitting late auth.completed MUST NOT mutate currentAccount or accountUpdates.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const child = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: "acct-cancel",
+              profileDir: path.join(profileDir, "cancel"),
+              childGeneration: 1,
+              hostEnv: process.env,
+              extraEnv: { ACCOUNT_MODE: "late-auth-complete-after-cancel" },
+            });
+            const observedLabels: Array<string | null> = [];
+            yield* child.accountUpdates.pipe(
+              Stream.runForEach((snap) =>
+                Effect.sync(() => {
+                  observedLabels.push(snap.accountLabel);
+                }),
+              ),
+              Effect.forkScoped,
+            );
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                const started = yield* child.startAuth({
+                  flowId: "flow-late",
+                  mode: "manual-only",
+                });
+                expect(started.ok).toBe(true);
+                yield* child.cancelAuth("flow-late");
+              }),
+            );
+            // Ordered stdout barrier: status.result arrives strictly AFTER late auth.completed.
+            const status = yield* child.getStatus();
+            expect(status.accountLabel).toBe("initial@example.invalid");
+            expect((yield* child.currentAccount).accountLabel).toBe("initial@example.invalid");
+            expect(observedLabels).not.toContain("should-be-ignored");
+          }),
+        );
+
+        // 2. Parent-cancelled exchange.error carrying account MUST NOT publish account state.
+        const exStarted = yield* Deferred.make<string>();
+        const exSockets: Array<NodeNet.Socket> = [];
+        const exServer = NodeNet.createServer((socket) => {
+          exSockets.push(socket);
+          socket.on("error", () => {});
+          let buf = "";
+          socket.on("data", (chunk) => {
+            buf += chunk.toString("utf8");
+            if (buf.includes("\n")) {
+              Deferred.doneUnsafe(exStarted, Exit.succeed(buf.trim()));
+              socket.end();
+            }
+          });
+        });
+        yield* Effect.acquireRelease(
+          Effect.promise(
+            () =>
+              new Promise<number>((resolve) => {
+                exServer.listen(0, "127.0.0.1", () =>
+                  resolve((exServer.address() as NodeNet.AddressInfo).port),
+                );
+              }),
+          ),
+          () =>
+            Effect.promise(
+              () =>
+                new Promise<void>((resolve) => {
+                  for (const s of exSockets) s.destroy();
+                  exServer.close(() => resolve());
+                }),
+            ),
+        );
+        const exPort = (exServer.address() as NodeNet.AddressInfo).port;
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const child = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: "acct-cancel-ex",
+              profileDir: path.join(profileDir, "cancel-ex"),
+              childGeneration: 2,
+              hostEnv: process.env,
+              extraEnv: {
+                ACCOUNT_MODE: "hold-exchange-until-cancel",
+                RENDEZVOUS_PORT: String(exPort),
+              },
+            });
+            const exScope = yield* Scope.make();
+            const exFiber = yield* child
+              .openExchange({
+                exchangeId: "ex-cancelled-acct",
+                credentialGeneration: 2,
+                lineageTag: "lineage-a",
+                stream: false,
+                body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+              })
+              .pipe(Scope.provide(exScope), Effect.forkScoped);
+            expect(yield* Deferred.await(exStarted)).toBe("exchange-started:ex-cancelled-acct");
+            // Cancel exchange by closing its scope -> sends exchange.cancel -> child emits exchange.error with account.
+            yield* Fiber.interrupt(exFiber);
+            yield* Scope.close(exScope, Exit.void);
+            // Ordered barrier strictly after cancelled exchange.error.
+            const status = yield* child.getStatus();
+            expect(status.state).toBe("signed-in");
+            expect((yield* child.currentAccount).state).toBe("signed-in");
+          }),
+        );
+
+        // 3. Monotonic & correlation violations fail with protocol-violation and NEVER publish.
+        for (const [mode, idx, expectedState] of [
+          ["backwards-gen", 3, "signed-in"],
+          ["revive-invalidated-same-gen", 4, "invalidated"],
+          ["unknown-flow-complete", 5, "signed-in"],
+        ] as const) {
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const child = yield* spawnManagedOmpGatewayProcess({
+                command: process.execPath,
+                args: [scriptPath],
+                profileId: `acct-${mode}`,
+                profileDir: path.join(profileDir, mode),
+                childGeneration: idx,
+                hostEnv: process.env,
+                extraEnv: { ACCOUNT_MODE: mode },
+              });
+              const err = yield* child.getStatus().pipe(Effect.flip);
+              expect(err.reason).toBe("protocol-violation");
+              expect((yield* child.currentAccount).state).toBe(expectedState);
+              expect((yield* child.currentAccount).accountLabel).toBe("initial@example.invalid");
+            }),
+          );
+        }
+
+        // Duplicate auth.completed for an already-completed flow fails with protocol-violation and never publishes the second snapshot.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const child = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: "acct-dup-complete",
+              profileDir: path.join(profileDir, "dup-complete"),
+              childGeneration: 8,
+              hostEnv: process.env,
+              extraEnv: { ACCOUNT_MODE: "duplicate-auth-complete" },
+            });
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                const started = yield* child.startAuth({
+                  flowId: "flow-dup",
+                  mode: "manual-only",
+                });
+                expect(started.ok).toBe(true);
+                if (!started.ok) return;
+                const events = yield* Stream.runCollect(started.events);
+                expect(events.some((e) => e.type === "completed")).toBe(true);
+              }),
+            );
+            const statusErr = yield* child.getStatus().pipe(Effect.flip);
+            expect(statusErr.reason).toBe("protocol-violation");
+            expect((yield* child.currentAccount).accountLabel).toBe("first-win");
+          }),
+        );
+
+        // Non-advancing auth.completed breaks the channel with protocol-violation and never publishes.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const child = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: "acct-non-advancing",
+              profileDir: path.join(profileDir, "non-advancing"),
+              childGeneration: 6,
+              hostEnv: process.env,
+              extraEnv: { ACCOUNT_MODE: "non-advancing-auth-complete" },
+            });
+            const err = yield* Effect.scoped(
+              Effect.gen(function* () {
+                const started = yield* child.startAuth({
+                  flowId: "flow-non-adv",
+                  mode: "manual-only",
+                });
+                if (!started.ok) return;
+                yield* Stream.runCollect(started.events);
+              }),
+            ).pipe(Effect.flip);
+            expect(err).toMatchObject({ reason: "protocol-violation" });
+            expect((yield* child.currentAccount).accountLabel).toBe("initial@example.invalid");
+          }),
+        );
+
+        // 4. Unauthenticated ready (wrong provenance) fails with incompatible-provenance.
+        const provErr = yield* Effect.scoped(
+          spawnManagedOmpGatewayProcess({
+            command: process.execPath,
+            args: [scriptPath],
+            profileId: "acct-bad-prov",
+            profileDir: path.join(profileDir, "bad-prov"),
+            childGeneration: 7,
+            hostEnv: process.env,
+            extraEnv: { ACCOUNT_MODE: "wrong-provenance" },
+            expectedProvenance: {
+              runtimeVersion: "19.1.0-ws.900012.1",
+              ompCommit: "1".repeat(40),
+              t3Commit: "2".repeat(40),
+            },
+          }),
+        ).pipe(Effect.flip);
+        expect(provErr.reason).toBe("incompatible-provenance");
+
+        // 5. Startup error precedence: flushed startup_error MUST always beat immediate process.exit(1).
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+          const startupErr = yield* Effect.scoped(
+            spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: `acct-startup-err-${attempt}`,
+              profileDir: path.join(profileDir, `startup-err-${attempt}`),
+              childGeneration: 10 + attempt,
+              hostEnv: process.env,
+              extraEnv: { ACCOUNT_MODE: "startup-error-immediate-exit" },
+            }),
+          ).pipe(Effect.flip);
+          expect(startupErr.reason).toBe("profile-lease-held");
+        }
+
+        // Zero-byte exit reports incompatible-protocol with the observed OS exitCode.
+        const zeroByteErr = yield* Effect.scoped(
+          spawnManagedOmpGatewayProcess({
+            command: process.execPath,
+            args: [scriptPath],
+            profileId: "acct-zero-byte",
+            profileDir: path.join(profileDir, "zero-byte"),
+            childGeneration: 20,
+            hostEnv: process.env,
+            extraEnv: { ACCOUNT_MODE: "zero-byte-exit" },
+          }),
+        ).pipe(Effect.flip);
+        expect(zeroByteErr.reason).toBe("incompatible-protocol");
+        expect(zeroByteErr.exitCode).toBe(64);
+
+        // Malformed frame followed by immediate exit reports protocol-violation (not incompatible-protocol).
+        const malformedErr = yield* Effect.scoped(
+          spawnManagedOmpGatewayProcess({
+            command: process.execPath,
+            args: [scriptPath],
+            profileId: "acct-malformed",
+            profileDir: path.join(profileDir, "malformed"),
+            childGeneration: 21,
+            hostEnv: process.env,
+            extraEnv: { ACCOUNT_MODE: "malformed-immediate-exit" },
+          }),
+        ).pipe(Effect.flip);
+        expect(malformedErr.reason).toBe("protocol-violation");
+      }),
+    ).pipe(Effect.provide(testLayer)),
+);

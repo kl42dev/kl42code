@@ -3,7 +3,9 @@ export { OMP_PROVIDER, OmpAdapterV2Driver, type OmpAdapterV2DriverEnv } from "./
 export {
   OMP_GATEWAY_PROTOCOL,
   parseManagedOAuthCallbackInput,
+  validateAccountTransition,
   type OmpGatewayAccountSnapshot,
+  type OmpGatewayAccountTransitionSource,
   type OmpGatewayAuthFailureCode,
   type OmpGatewayDrainReason,
   type OmpGatewayExchangeErrorCode,
