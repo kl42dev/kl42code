@@ -16,9 +16,11 @@ import { useState, type ReactNode } from "react";
 
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
+import { threadEnvironment } from "../../state/threads";
 import {
   useDispatchThreadTaskAction,
   useIsThreadTaskActionPending,
+  useSupportsThreadTaskActions,
   useTargetedThreadTasks,
   useThreadTaskActionPermission,
 } from "../../state/threadTasks";
@@ -109,21 +111,25 @@ function NativeChildWorkContent(props: {
       },
     }),
   );
-  // Mounts narrow targeted Tasks only while the dialog is open for an explicit subagent.
+  const supportsExactActions = useSupportsThreadTaskActions(props.environmentId);
+  // Mounts narrow targeted Tasks only while the dialog is open for an explicit subagent on servers advertising exact Tasks actions.
   const tasksState = useTargetedThreadTasks({
     environmentId: props.environmentId,
     threadId: props.threadId,
     targets: props.subagentId === undefined ? [] : [{ kind: "subagent", taskId: props.subagentId }],
-    enabled: props.subagentId !== undefined,
+    enabled: supportsExactActions && props.subagentId !== undefined,
   });
-  const stopResolution = resolveNativeChildDialogStop({
-    state: tasksState,
-    subagentId: props.subagentId,
-  });
+  const stopResolution = supportsExactActions
+    ? resolveNativeChildDialogStop({
+        state: tasksState,
+        subagentId: props.subagentId,
+      })
+    : { row: null, selection: null, disposesNestedWork: false };
   const sourceLabel = stopResolution.row?.sourceKey
     ? tasksState.cut?.sources.get(stopResolution.row.sourceKey)?.label
     : undefined;
   const children = query.data?.children;
+  const hasSteerableChild = children?.some((child) => child.canSteer) === true;
   return (
     <>
       <DialogPanel>
@@ -141,7 +147,7 @@ function NativeChildWorkContent(props: {
           children.map((child) => <NativeChild key={child.conversationId} child={child} />)
         )}
       </DialogPanel>
-      {props.subagentId !== undefined && children?.some((child) => child.canSteer) ? (
+      {props.subagentId !== undefined && hasSteerableChild ? (
         <NativeChildSteering
           environmentId={props.environmentId}
           threadId={props.threadId}
@@ -150,15 +156,24 @@ function NativeChildWorkContent(props: {
         />
       ) : null}
       {props.subagentId !== undefined ? (
-        <NativeChildStopControl
-          environmentId={props.environmentId}
-          threadId={props.threadId}
-          row={stopResolution.row}
-          selection={stopResolution.selection}
-          disposesNestedWork={stopResolution.disposesNestedWork}
-          sourceLabel={sourceLabel}
-          onStopped={query.refresh}
-        />
+        supportsExactActions ? (
+          <NativeChildStopControl
+            environmentId={props.environmentId}
+            threadId={props.threadId}
+            row={stopResolution.row}
+            selection={stopResolution.selection}
+            disposesNestedWork={stopResolution.disposesNestedWork}
+            sourceLabel={sourceLabel}
+            onStopped={query.refresh}
+          />
+        ) : hasSteerableChild ? (
+          <LegacyNativeChildStopControl
+            environmentId={props.environmentId}
+            threadId={props.threadId}
+            subagentId={props.subagentId}
+            onStopped={query.refresh}
+          />
+        ) : null
       ) : null}
       <DialogFooter variant="bare">
         <Button size="sm" variant="outline" disabled={query.isPending} onClick={query.refresh}>
@@ -285,6 +300,65 @@ function NativeChildSteering(props: {
         >
           {sending ? gt("Working…") : gt("Send message")}
         </Button>
+      </div>
+    </DialogPanel>
+  );
+}
+
+/**
+ * Legacy confirmation-free Stop control used only when the server does not advertise `threadTaskActionsV1`.
+ * Keeps independent authorization and pending state from steering.
+ */
+function LegacyNativeChildStopControl(props: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly subagentId: NodeId;
+  readonly onStopped: () => void;
+}) {
+  const gt = useGT();
+  const allowed = useAtomValue(
+    orchestrationEnvironment.steerNativeChild.permissionAtom(props.environmentId),
+  );
+  const interrupt = useAtomCommand(threadEnvironment.interruptTurn);
+  const [stopping, setStopping] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  if (!allowed && error === null) return null;
+
+  const stop = async () => {
+    if (!allowed || stopping) return;
+    setStopping(true);
+    setError(null);
+    const result = await interrupt({
+      environmentId: props.environmentId,
+      input: { threadId: props.threadId, subagentId: props.subagentId },
+    }).finally(() => setStopping(false));
+    if (result._tag === "Failure") {
+      setError(gt("Could not stop the subagent."));
+    } else {
+      props.onStopped();
+    }
+  };
+
+  return (
+    <DialogPanel>
+      <div className="flex flex-col gap-2">
+        {error ? (
+          <p role="alert" className="text-sm text-destructive-foreground">
+            {error}
+          </p>
+        ) : null}
+        {allowed ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="destructive-outline"
+            disabled={stopping}
+            onClick={() => void stop()}
+          >
+            {stopping ? gt("Stopping…") : gt("Stop subagent")}
+          </Button>
+        ) : null}
       </div>
     </DialogPanel>
   );

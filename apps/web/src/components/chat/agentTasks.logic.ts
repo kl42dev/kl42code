@@ -32,6 +32,53 @@ const ACTIVE_SUBAGENT_STATUSES: ReadonlySet<OrchestrationV2Subagent["status"]> =
 ]);
 
 const CLAUDE_COMPATIBLE_WORKFLOW_DRIVERS: ReadonlySet<string> = new Set(["claudeAgent", "omlx"]);
+const LEGACY_NATIVE_STOP_DRIVERS: ReadonlySet<string> = new Set(["claudeAgent", "omp", "omlx"]);
+
+/**
+ * Legacy Lineage subagent Stop eligibility used only when `threadTaskActionsV1` is absent.
+ * Once `threadTaskActionsV1` is advertised, callers must use `resolveLineageStopEligibility` only.
+ */
+export function isLegacyLineageSubagentStopEligible(input: {
+  readonly canOperate: boolean;
+  readonly origin: OrchestrationV2Subagent["origin"];
+  readonly driver: ProviderDriverKind | undefined;
+  readonly runId: RunId | null;
+  readonly nativeTaskRef: OrchestrationV2Subagent["nativeTaskRef"];
+  readonly nativeStatus: OrchestrationV2Subagent["status"];
+  readonly status: string;
+  readonly startedAt: unknown;
+}): boolean {
+  if (!input.canOperate || !input.startedAt) return false;
+  if (!ACTIVE_SUBAGENT_STATUSES.has(input.status as OrchestrationV2Subagent["status"]))
+    return false;
+  if (input.origin === "app_owned") return true;
+  return (
+    input.origin === "provider_native" &&
+    input.driver !== undefined &&
+    LEGACY_NATIVE_STOP_DRIVERS.has(input.driver) &&
+    input.runId !== null &&
+    input.nativeTaskRef?.strength === "strong" &&
+    input.nativeTaskRef.nativeId !== null &&
+    ACTIVE_SUBAGENT_STATUSES.has(input.nativeStatus)
+  );
+}
+
+/**
+ * Legacy Lineage workflow Stop eligibility used only when `threadTaskActionsV1` is absent.
+ */
+export function isLegacyLineageWorkflowStopEligible(input: {
+  readonly canOperateWorkflow: boolean;
+  readonly workflowStatus: string | undefined;
+  readonly origin: OrchestrationV2Subagent["origin"];
+  readonly driver: ProviderDriverKind | undefined;
+}): boolean {
+  return (
+    input.canOperateWorkflow &&
+    input.workflowStatus === "running" &&
+    input.origin === "provider_native" &&
+    input.driver === "claudeAgent"
+  );
+}
 
 const LOCAL_DELEGATE_ACTIONS: ReadonlySet<ThreadTaskAction> = new Set([
   "removeQueuedDelegate",

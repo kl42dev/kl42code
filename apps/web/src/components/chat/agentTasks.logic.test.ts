@@ -24,6 +24,8 @@ import { describe, expect, it } from "vite-plus/test";
 import { m } from "~/i18n/messages";
 
 import {
+  isLegacyLineageSubagentStopEligible,
+  isLegacyLineageWorkflowStopEligible,
   nativeChildInspectionTaskId,
   presentThreadTaskOutcome,
   presentThreadTaskReadOnlyReason,
@@ -471,5 +473,78 @@ describe("agentTasks.logic", () => {
     );
     expect(stopAllCopy.summary).toContain("3 queued items");
     expect(stopAllCopy.policyNote).toContain("Holds waiting messages");
+  });
+
+  it("gates legacy Lineage subagent and workflow Stops by operate permission and base eligibility", () => {
+    const startedAt = DateTime.makeUnsafe("2026-01-01T10:00:00Z");
+    const strongRef = {
+      driver: ProviderDriverKind.make("omp"),
+      nativeId: "omp-1",
+      strength: "strong" as const,
+    };
+    expect(
+      isLegacyLineageSubagentStopEligible({
+        canOperate: true,
+        origin: "app_owned",
+        driver: ProviderDriverKind.make("claudeAgent"),
+        runId: null,
+        nativeTaskRef: null,
+        nativeStatus: "running",
+        status: "running",
+        startedAt,
+      }),
+    ).toBe(true);
+    expect(
+      isLegacyLineageSubagentStopEligible({
+        canOperate: false,
+        origin: "app_owned",
+        driver: ProviderDriverKind.make("claudeAgent"),
+        runId: RunId.make("r1"),
+        nativeTaskRef: null,
+        nativeStatus: "running",
+        status: "running",
+        startedAt,
+      }),
+    ).toBe(false);
+    expect(
+      isLegacyLineageSubagentStopEligible({
+        canOperate: true,
+        origin: "provider_native",
+        driver: ProviderDriverKind.make("omp"),
+        runId: RunId.make("r1"),
+        nativeTaskRef: strongRef,
+        nativeStatus: "running",
+        status: "running",
+        startedAt,
+      }),
+    ).toBe(true);
+    expect(
+      isLegacyLineageSubagentStopEligible({
+        canOperate: true,
+        origin: "provider_native",
+        driver: ProviderDriverKind.make("omp"),
+        runId: null,
+        nativeTaskRef: strongRef,
+        nativeStatus: "running",
+        status: "running",
+        startedAt,
+      }),
+    ).toBe(false);
+    expect(
+      isLegacyLineageWorkflowStopEligible({
+        canOperateWorkflow: true,
+        workflowStatus: "running",
+        origin: "provider_native",
+        driver: ProviderDriverKind.make("claudeAgent"),
+      }),
+    ).toBe(true);
+    expect(
+      isLegacyLineageWorkflowStopEligible({
+        canOperateWorkflow: false,
+        workflowStatus: "running",
+        origin: "provider_native",
+        driver: ProviderDriverKind.make("claudeAgent"),
+      }),
+    ).toBe(false);
   });
 });

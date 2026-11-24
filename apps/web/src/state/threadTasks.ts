@@ -25,6 +25,7 @@ import { createContext, useContext } from "react";
 import { connectionAtomRuntime } from "../connection/runtime";
 import { randomUUID } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
+import { serverEnvironment } from "./server";
 import { useAtomCommand } from "./use-atom-command";
 import {
   threadTaskPendingKey,
@@ -83,6 +84,7 @@ export interface ThreadTasksOverride {
     environmentId: EnvironmentId,
     selection: ThreadTaskSelectionV1,
   ) => boolean;
+  readonly supportsActions?: boolean;
   readonly dispatchAction?: (input: {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
@@ -137,6 +139,39 @@ export function useIsThreadTaskActionPending(
 
 function isThreadTasksState(value: unknown): value is ThreadTasksState {
   return typeof value === "object" && value !== null && "sync" in value && "cut" in value;
+}
+
+const NULL_SERVER_CONFIG_ATOM = Atom.make<unknown>(null).pipe(
+  Atom.withLabel("web-thread-tasks:null-config"),
+);
+
+export function useSupportsThreadTaskActions(environmentId: EnvironmentId): boolean {
+  const override = useContext(ThreadTasksContext);
+  const explicitOverride =
+    override?.supportsActions !== undefined
+      ? override.supportsActions
+      : override !== null &&
+          (override.dispatchAction !== undefined || override.isActionAllowed !== undefined)
+        ? true
+        : null;
+  const liveConfig = useAtomValue(
+    explicitOverride !== null
+      ? NULL_SERVER_CONFIG_ATOM
+      : serverEnvironment.configValueAtom(environmentId),
+  );
+  if (explicitOverride !== null) return explicitOverride;
+  return (
+    typeof liveConfig === "object" &&
+    liveConfig !== null &&
+    "environment" in liveConfig &&
+    typeof liveConfig.environment === "object" &&
+    liveConfig.environment !== null &&
+    "capabilities" in liveConfig.environment &&
+    typeof liveConfig.environment.capabilities === "object" &&
+    liveConfig.environment.capabilities !== null &&
+    (liveConfig.environment.capabilities as { readonly threadTaskActionsV1?: unknown })
+      .threadTaskActionsV1 === true
+  );
 }
 
 export function useDirectThreadTasks(
