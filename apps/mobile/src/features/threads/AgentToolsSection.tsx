@@ -563,7 +563,6 @@ export function AgentToolsSection(props: AgentToolsSectionProps) {
         {showAction && props.onRefresh ? (
           <Button
             key="tools-action"
-            size="compact"
             tone={presented.canRetry ? "secondary" : "text"}
             label={presented.canRetry ? gt("Retry") : gt("Refresh")}
             accessibilityLabel={

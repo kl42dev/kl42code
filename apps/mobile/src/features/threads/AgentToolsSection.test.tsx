@@ -76,6 +76,7 @@ vi.mock("react-native", () => ({
     <button
       type="button"
       data-testid={testID}
+      role={accessibilityRole}
       data-role={accessibilityRole}
       aria-label={accessibilityLabel}
       aria-description={accessibilityHint}
@@ -114,16 +115,19 @@ vi.mock("../../components/ui/Button", () => ({
     label,
     accessibilityLabel,
     disabled,
+    size,
     onPress,
   }: {
     label: string;
     accessibilityLabel?: string;
     disabled?: boolean;
+    size?: "default" | "compact";
     onPress?: () => void;
   }) => (
     <button
       type="button"
       data-ui-button="true"
+      data-size={size ?? "default"}
       aria-label={accessibilityLabel ?? label}
       disabled={disabled}
       onClick={onPress}
@@ -207,6 +211,7 @@ it("keeps disclosure and Refresh/Retry separately focusable, keeps focus across 
   // Disclosure and Retry are siblings, not nested inside each other.
   expect(disclosure?.contains(retryButton!)).toBe(false);
   expect(retryButton?.getAttribute("aria-label")).toBe("Retry loading tools");
+  expect(retryButton?.getAttribute("data-size")).toBe("default");
 
   act(() => retryButton!.click());
   expect(onRefresh).toHaveBeenCalledOnce();
