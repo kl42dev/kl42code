@@ -239,40 +239,44 @@ export function WsConnectTextAction({
         {label}
       </DialogTrigger>
       {open ? (
-        <WsConnectTextForm
-          label={submitLabel}
-          allowEmpty={allowEmpty}
-          title={title}
-          field={field}
-          initialValue={initialValue}
-          maxLength={maxLength}
-          description={description}
-          onSubmit={onSubmit}
-          onDone={() => setOpen(false)}
-        />
+        <DialogPopup showCloseButton={false}>
+          <DialogHeader>
+            <DialogTitle>{title}</DialogTitle>
+          </DialogHeader>
+          <WsConnectTextForm
+            label={submitLabel}
+            allowEmpty={allowEmpty}
+            field={field}
+            initialValue={initialValue}
+            maxLength={maxLength}
+            description={description}
+            onSubmit={onSubmit}
+            onDone={() => setOpen(false)}
+          />
+        </DialogPopup>
       ) : null}
     </Dialog>
   );
 }
 
-function WsConnectTextForm({
+export function WsConnectTextForm({
   label,
-  allowEmpty,
-  title,
+  allowEmpty = false,
   field,
-  initialValue,
+  initialValue = "",
   maxLength,
   description,
+  focusInput,
   onSubmit,
   onDone,
 }: {
   readonly label: string;
-  readonly allowEmpty: boolean;
-  readonly title: string;
+  readonly allowEmpty?: boolean;
   readonly field: string;
-  readonly initialValue: string;
+  readonly initialValue?: string;
   readonly maxLength: number;
-  readonly description: string | undefined;
+  readonly description?: string | undefined;
+  readonly focusInput?: boolean;
   readonly onSubmit: (value: string) => Promise<WsConnectSettingsResult<unknown>>;
   readonly onDone: () => void;
 }) {
@@ -285,38 +289,34 @@ function WsConnectTextForm({
     if (result.status === "ok") onDone();
   }
   return (
-    <DialogPopup showCloseButton={false}>
-      <DialogHeader>
-        <DialogTitle>{title}</DialogTitle>
-      </DialogHeader>
-      <form
-        method="post"
-        className="flex min-h-0 min-w-0 flex-col"
-        onSubmit={(event) => void submit(event)}
-      >
-        <DialogPanel>
-          <label className="block space-y-1 text-sm">
-            <span>{field}</span>
-            <Input
-              name="value"
-              required={!allowEmpty}
-              maxLength={maxLength}
-              defaultValue={initialValue}
-              disabled={busy}
-              autoComplete="off"
-            />
-          </label>
-          {description ? <p className="text-sm text-muted-foreground">{description}</p> : null}
-          <WsConnectIssueMessage issue={issue} />
-        </DialogPanel>
-        <DialogFooter>
-          <DialogClose render={<Button size="sm" variant="outline" />}>{gt("Cancel")}</DialogClose>
-          <Button type="submit" size="sm" disabled={busy}>
-            {label}
-          </Button>
-        </DialogFooter>
-      </form>
-    </DialogPopup>
+    <form
+      method="post"
+      className="flex min-h-0 min-w-0 flex-col"
+      onSubmit={(event) => void submit(event)}
+    >
+      <DialogPanel>
+        <label className="block space-y-1 text-sm">
+          <span>{field}</span>
+          <Input
+            name="value"
+            required={!allowEmpty}
+            maxLength={maxLength}
+            defaultValue={initialValue}
+            disabled={busy}
+            autoComplete="off"
+            autoFocus={focusInput}
+          />
+        </label>
+        {description ? <p className="text-sm text-muted-foreground">{description}</p> : null}
+        <WsConnectIssueMessage issue={issue} />
+      </DialogPanel>
+      <DialogFooter>
+        <DialogClose render={<Button size="sm" variant="outline" />}>{gt("Cancel")}</DialogClose>
+        <Button type="submit" size="sm" disabled={busy}>
+          {label}
+        </Button>
+      </DialogFooter>
+    </form>
   );
 }
 

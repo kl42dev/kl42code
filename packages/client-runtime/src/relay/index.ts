@@ -27,6 +27,7 @@ export {
   wsConnectTime,
 } from "./wsConnectReview.ts";
 export {
+  filterWsConnectTeamAccounts,
   isWsConnectAdminPromotionBlocked,
   isWsConnectEligibleAdmin,
   isWsConnectLastEligibleAdmin,
