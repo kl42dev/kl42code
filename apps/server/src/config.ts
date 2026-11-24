@@ -9,6 +9,7 @@ import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
 import type { OtlpEndpointSource } from "@t3tools/contracts";
+import { sweepStaleOmpContextPolicyOverlays } from "@t3tools/provider-omp/server/mcpInjection";
 import { sweepStalePendingAttachments } from "./attachmentStore.ts";
 import { markNoCopyOnWrite } from "./noCopyOnWrite.ts";
 import {
@@ -216,6 +217,15 @@ export const ensureServerDirectories = Effect.fn(function* (derivedPaths: Server
   });
   if (swept.deleted > 0) {
     yield* Effect.logInfo("Removed expired attachment uploads.", { deleted: swept.deleted });
+  }
+
+  const sweptOmpPolicies = yield* sweepStaleOmpContextPolicyOverlays(
+    derivedPaths.providerStatusCacheDir,
+  );
+  if (sweptOmpPolicies.deleted > 0) {
+    yield* Effect.logInfo("Removed stale OMP context policy overlays.", {
+      deleted: sweptOmpPolicies.deleted,
+    });
   }
 });
 

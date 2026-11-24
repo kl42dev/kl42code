@@ -1,7 +1,9 @@
 import { OrchestrationV2UserInputQuestion } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import {
@@ -278,15 +280,18 @@ const encodeContextOverlay = Schema.encodeSync(
   ),
 );
 
+const OMP_CONTEXT_POLICY_DIR_PREFIX = "omp-policy-";
+
 export const materializeOmpContextPolicy = Effect.fn("materializeOmpContextPolicy")(function* (
   cacheDir: string,
   atTokens: number,
 ) {
   const fs = yield* FileSystem.FileSystem;
+  const platform = yield* HostProcess.Platform;
   yield* fs.makeDirectory(cacheDir, { recursive: true });
   const directory = yield* fs.makeTempDirectoryScoped({
     directory: cacheDir,
-    prefix: "omp-policy-",
+    prefix: OMP_CONTEXT_POLICY_DIR_PREFIX,
   });
   const overlay = `${directory}/config.yml`;
   yield* fs.writeFileString(
@@ -294,10 +299,33 @@ export const materializeOmpContextPolicy = Effect.fn("materializeOmpContextPolic
     encodeContextOverlay({
       compaction: { thresholdTokens: atTokens, modelThresholdsEnabled: false },
     }),
-    { flag: "wx", mode: 0o400 },
+    platform === "win32" ? { flag: "wx" } : { flag: "wx", mode: 0o400 },
   );
   return overlay;
 });
+
+export const sweepStaleOmpContextPolicyOverlays = Effect.fn("sweepStaleOmpContextPolicyOverlays")(
+  function* (cacheDir: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const entries = yield* fs.readDirectory(cacheDir).pipe(Effect.orElseSucceed(() => []));
+    let deleted = 0;
+    for (const entry of entries) {
+      if (!entry.startsWith(OMP_CONTEXT_POLICY_DIR_PREFIX)) continue;
+      const candidate = path.join(cacheDir, entry);
+      const stat = yield* fs.lstat(candidate).pipe(Effect.orElseSucceed(() => undefined));
+      if (stat?.type !== "Directory") continue;
+      // Clear any read-only bit before recursive deletion (e.g. legacy overlays on Windows).
+      yield* fs.chmod(path.join(candidate, "config.yml"), 0o600).pipe(Effect.ignore);
+      const removed = yield* fs.remove(candidate, { recursive: true }).pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      );
+      if (removed) deleted += 1;
+    }
+    return { deleted };
+  },
+);
 
 const OmpLibraryInput = Schema.Struct({
   harness: Schema.Literal("omp"),

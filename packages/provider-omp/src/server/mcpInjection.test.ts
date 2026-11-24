@@ -104,3 +104,16 @@ it.effect("removes the private read-only policy overlay when launch fails", () =
     expect(yield* fs.readDirectory(scratch)).toEqual([]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+it.effect(
+  "avoids setting the read-only mode bit on win32 so scoped cleanup can delete overlays",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const scratch = yield* fs.makeTempDirectoryScoped();
+      const overlay = yield* materializeOmpContextPolicy(scratch, 40_000).pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+      );
+      expect((yield* fs.stat(overlay)).mode & 0o200).toBe(0o200);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
