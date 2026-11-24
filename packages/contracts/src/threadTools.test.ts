@@ -1,0 +1,395 @@
+import { describe, expect, it } from "@effect/vitest";
+import * as Exit from "effect/Exit";
+import * as Schema from "effect/Schema";
+
+import {
+  v2Projection,
+  v2ThreadShell,
+} from "../../client-runtime/src/state/orchestrationV2TestFixtures.ts";
+import {
+  threadToolsFutureDescriptorFixture,
+  threadToolsReadFixtures,
+  threadToolsRevisionFixture,
+} from "../../client-runtime/src/state/threadToolsFixtures.ts";
+import {
+  ExecutionEnvironmentCapabilities,
+  ForwardCompatibleOptional,
+  OrchestrationV2AppThreadJson,
+  OrchestrationV2ThreadShellJson,
+  THREAD_TOOLS_READ_METHOD,
+  ThreadId,
+  ThreadToolsGroupId,
+  ThreadToolsProviderName,
+  ThreadToolsReadCapabilities,
+  ThreadToolsReadError,
+  ThreadToolsReadInput,
+  ThreadToolsSnapshot,
+  ThreadToolsToolName,
+  ToolkitPolicySummary,
+} from "./index.ts";
+
+const browserStatus = {
+  name: "preview_status",
+  access: "read",
+  effect: "none",
+  destructiveHint: false,
+  protocolListing: "listed",
+  serverListEvidence: "included",
+  callGate: "conditional",
+  requires: ["browser_host"],
+} as const;
+
+const summary = {
+  version: 1,
+  revision: 2,
+  off: ["linkedEnvironments"],
+  unknownOffCount: 0,
+  restrictedWork: "active",
+} as const;
+
+const wire = {
+  version: 1,
+  threadId: "thread-tools-test",
+  sampledAt: 1_700_000_000_000,
+  attachmentGeneration: 4,
+  policy: {
+    revision: 0,
+    off: [],
+    unknownOffCount: 0,
+    restrictedWork: "inactive",
+    edit: "read_only",
+  },
+  attachment: {
+    state: "attached",
+    issued: { browser: "granted", devices: "withheld", backgroundWait: "unknown" },
+    nextAttachment: { browser: "granted", devices: "granted", backgroundWait: "unknown" },
+  },
+  forge: { state: "unknown" },
+  deviceReadiness: "unavailable",
+  catalog: {
+    mode: "mixed",
+    listReturnedAt: 1_699_999_999_999,
+    provenance: "server_list",
+    model: "unconfirmed",
+  },
+  groups: [{ id: "browser", control: "switch", choice: "default", tools: [browserStatus] }],
+  provider: { visibility: "restricted" },
+} as const;
+
+const ownerProvider = {
+  visibility: "owner",
+  driver: "claudeAgent",
+  delivery: "claude_search",
+  native: {
+    coverage: "partial",
+    count: 20,
+    observedAt: wire.sampledAt,
+    knownNames: ["read", "glob"],
+  },
+  mcp: {
+    coverage: "configured",
+    servers: [
+      { ordinal: 1, name: "@scope/name:connector", state: "configured", source: "project" },
+    ],
+  },
+  extensions: { coverage: "observed", plugins: [], observedAt: wire.sampledAt },
+} as const;
+
+const decodeRequest = Schema.decodeUnknownSync(ThreadToolsReadInput);
+const decodeSnapshot = Schema.decodeUnknownSync(ThreadToolsSnapshot);
+const encodeSnapshot = Schema.encodeSync(ThreadToolsSnapshot);
+const decodeProviderName = Schema.decodeSync(ThreadToolsProviderName);
+const decodeProviderNameOption = Schema.decodeOption(ThreadToolsProviderName);
+const jsonBytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
+
+describe("thread Tools read contract", () => {
+  it("takes only a thread ID from the authenticated connection", () => {
+    expect(THREAD_TOOLS_READ_METHOD).toBe("orchestration.readThreadTools");
+    expect(
+      decodeRequest({
+        threadId: "thread-tools-test",
+        environmentId: "other",
+        includeProvider: true,
+      }),
+    ).toEqual({
+      threadId: "thread-tools-test",
+    });
+    expect(() => decodeRequest({ threadId: " " })).toThrow();
+  });
+
+  it("round-trips closed, role-safe reads through the RPC exit codec", () => {
+    const codec = Schema.toCodecJson(
+      Schema.Exit(ThreadToolsSnapshot, ThreadToolsReadError, Schema.Never),
+    );
+    const decode = Schema.decodeUnknownSync(codec);
+    const encode = Schema.encodeSync(codec);
+    const ownerWire = { ...wire, provider: ownerProvider };
+    const ownerExit = { _tag: "Success", value: ownerWire };
+    expect(decode(ownerExit)).toEqual(Exit.succeed({ ...ownerWire, unknownDescriptorCount: 0 }));
+    expect(encode(decode(ownerExit))).toEqual(ownerExit);
+
+    const narrowWire = {
+      ...wire,
+      provider: { ...ownerProvider, visibility: "restricted" },
+      argv: ["fixture-only"],
+    };
+    expect(encode(decode({ _tag: "Success", value: narrowWire }))).toEqual({
+      _tag: "Success",
+      value: wire,
+    });
+  });
+
+  it("preserves the difference between an empty observation and missing evidence", () => {
+    const provider = {
+      ...ownerProvider,
+      native: { coverage: "unknown", knownNames: [] },
+      mcp: { coverage: "observed", servers: [], observedAt: wire.sampledAt },
+      extensions: { coverage: "unknown", plugins: [] },
+    };
+    const snapshot = { ...wire, provider };
+    expect(encodeSnapshot(decodeSnapshot(snapshot))).toEqual(snapshot);
+    expect(() =>
+      decodeSnapshot({ ...wire, catalog: { ...wire.catalog, model: "confirmed" } }),
+    ).toThrow();
+  });
+
+  it("skips future group and tool IDs and counts omitted descriptors locally", () => {
+    const codec = Schema.toCodecJson(
+      Schema.Exit(ThreadToolsSnapshot, ThreadToolsReadError, Schema.Never),
+    );
+    const decode = Schema.decodeUnknownSync(codec);
+    const encode = Schema.encodeSync(codec);
+    const future = {
+      ...wire,
+      groups: [
+        { id: "futureGroup", futureOnly: "arbitrary shape" },
+        {
+          ...wire.groups[0],
+          tools: [{ name: "future_tool", futureOnly: true }, browserStatus],
+        },
+      ],
+    };
+    const result = decode({ _tag: "Success", value: future });
+    expect(result).toEqual(Exit.succeed({ ...wire, unknownDescriptorCount: 2 }));
+    expect(encode(result)).toEqual({ _tag: "Success", value: wire });
+    expect(() =>
+      decodeSnapshot({
+        ...wire,
+        groups: [{ ...wire.groups[0], tools: [{ ...browserStatus, access: "broken" }] }],
+      }),
+    ).toThrow();
+  });
+
+  it("keeps a retryable read error closed to public reasons", () => {
+    const decode = Schema.decodeUnknownSync(ThreadToolsReadError);
+    const encode = Schema.encodeSync(ThreadToolsReadError);
+    const error = { _tag: "ThreadToolsReadError", threadId: wire.threadId, reason: "timeout" };
+    expect(encode(decode({ ...error, cause: "internal diagnostic" }))).toEqual(error);
+    expect(() => decode({ ...error, reason: "raw provider failure" })).toThrow();
+  });
+
+  it("keeps the read capability optional for an older server and invisible to an older client", () => {
+    const NewCapabilities = Schema.Struct({
+      ...ExecutionEnvironmentCapabilities.fields,
+      ...ThreadToolsReadCapabilities.fields,
+    });
+    const decodeBefore = Schema.decodeUnknownSync(ExecutionEnvironmentCapabilities);
+    const decodeAfter = Schema.decodeUnknownSync(NewCapabilities);
+    const encodeAfter = Schema.encodeSync(NewCapabilities);
+    const old = { repositoryIdentity: false, threadForceStop: true };
+    const current = { ...old, threadToolsReadVersion: 1 };
+
+    expect(decodeBefore(current)).toEqual(old);
+    expect(decodeAfter(old)).toEqual(old);
+    expect(decodeAfter(current)).toEqual(current);
+    expect(
+      decodeAfter({ ...current, threadToolsReadVersion: 2 }).threadToolsReadVersion,
+    ).toBeUndefined();
+    expect(encodeAfter(decodeAfter(old))).toEqual(old);
+  });
+
+  it("keeps the optional summary compatible with the existing shell decoder", () => {
+    const ShellWithTools = Schema.Struct({
+      ...OrchestrationV2ThreadShellJson.fields,
+      toolkitPolicySummary: ForwardCompatibleOptional(ToolkitPolicySummary),
+    });
+    const encodeBefore = Schema.encodeSync(OrchestrationV2ThreadShellJson);
+    const decodeBefore = Schema.decodeUnknownSync(OrchestrationV2ThreadShellJson);
+    const decodeAfter = Schema.decodeUnknownSync(ShellWithTools);
+    const encodeAfter = Schema.encodeSync(ShellWithTools);
+    const old = encodeBefore(decodeBefore(encodeBefore(v2ThreadShell)));
+    const current = { ...old, toolkitPolicySummary: summary };
+
+    expect(decodeBefore(current)).toEqual(decodeBefore(old));
+    expect(decodeAfter(old)).not.toHaveProperty("toolkitPolicySummary");
+    expect(encodeAfter(decodeAfter(old))).toEqual(old);
+    expect(encodeAfter(decodeAfter(current))).toEqual(current);
+    expect(
+      decodeAfter({
+        ...old,
+        toolkitPolicySummary: { ...summary, off: ["linkedEnvironments", "futureGroup"] },
+      }).toolkitPolicySummary,
+    ).toEqual({ ...summary, unknownOffCount: 1 });
+  });
+
+  it("decodes an older linked thread payload with no Tools data", () => {
+    const LinkedThreadWithTools = Schema.Struct({
+      ...OrchestrationV2AppThreadJson.fields,
+      toolkitPolicySummary: ForwardCompatibleOptional(ToolkitPolicySummary),
+    });
+    const encode = Schema.encodeSync(OrchestrationV2AppThreadJson);
+    const decode = Schema.decodeSync(LinkedThreadWithTools);
+    const olderPeer = encode(v2Projection.thread);
+
+    expect(decode(olderPeer)).not.toHaveProperty("toolkitPolicySummary");
+    expect(decode({ ...olderPeer, toolkitPolicySummary: summary }).toolkitPolicySummary).toEqual(
+      summary,
+    );
+  });
+
+  it.each([
+    "plugin:connector",
+    "plugin@marketplace",
+    "@scope/name",
+    "@scope/name:connector",
+    "My MCP",
+    "n".repeat(64),
+  ])("preserves approved identifier %s exactly", (name) =>
+    expect(decodeProviderName(name)).toBe(name),
+  );
+
+  it.each([
+    "https://example.invalid",
+    "mailto:test@example.invalid",
+    "/tmp/tool",
+    "C:/work/tool",
+    "\\\\host\\tool",
+    "a/./b",
+    "a..b",
+    "a//b",
+    "a  b",
+    "@scope",
+    " a",
+    "a\n",
+    "é",
+    "n".repeat(65),
+  ])("rejects unsuitable provider identifier %j", (name) =>
+    expect(decodeProviderNameOption(name)._tag).toBe("None"),
+  );
+
+  it("fits the baseline T3 roster with all optional tool evidence populated", () => {
+    const tools = ThreadToolsToolName.literals.map((name) => ({
+      ...browserStatus,
+      name,
+      access: "mixed",
+      effect: "depends_on_action",
+      protocolListing: "deferred",
+      callGate: "missing_background_wait",
+      hiddenReason: "regular_client_search",
+      requires: ["live_caller", "runtime_mode", "link_origin", "action_input"],
+    }));
+    const groups = ThreadToolsGroupId.literals.map((id, index) => ({
+      id,
+      control: id === "core" ? "core" : id === "devices" ? "device_upgrade" : "switch",
+      choice: "unknown",
+      tools: tools.filter(
+        (_, toolIndex) => toolIndex % ThreadToolsGroupId.literals.length === index,
+      ),
+    }));
+    const encoded = encodeSnapshot(decodeSnapshot({ ...wire, groups }));
+    expect(encoded.groups.flatMap((group) => group.tools)).toHaveLength(tools.length);
+    expect(jsonBytes(encoded)).toBeLessThanOrEqual(32 * 1024);
+  });
+
+  it("rejects more than 128 tools across groups and more than 16 groups", () => {
+    const group = (count: number) => ({
+      ...wire.groups[0],
+      tools: Array.from({ length: count }, () => browserStatus),
+    });
+    expect(decodeSnapshot({ ...wire, groups: [group(64), group(64)] }).groups).toHaveLength(2);
+    expect(() => decodeSnapshot({ ...wire, groups: [group(64), group(65)] })).toThrow();
+    expect(() =>
+      decodeSnapshot({ ...wire, groups: Array.from({ length: 17 }, () => group(0)) }),
+    ).toThrow();
+  });
+
+  it("enforces the encoded byte limit using UTF-8 inside the RPC codec", () => {
+    const codec = Schema.toCodecJson(
+      Schema.Exit(ThreadToolsSnapshot, ThreadToolsReadError, Schema.Never),
+    );
+    const decode = Schema.decodeUnknownSync(codec);
+    const encode = Schema.encodeSync(codec);
+    const threadId = "界".repeat(11_000);
+    const oversized = { ...wire, threadId };
+
+    expect(JSON.stringify(oversized).length).toBeLessThan(32 * 1024);
+    expect(jsonBytes(oversized)).toBeGreaterThan(32 * 1024);
+    expect(() => decode({ _tag: "Success", value: oversized })).toThrow();
+    expect(() =>
+      encode(Exit.succeed({ ...decodeSnapshot(wire), threadId: ThreadId.make(threadId) })),
+    ).toThrow();
+  });
+
+  it.each([
+    ["negative revision", { policy: { ...wire.policy, revision: -1 } }],
+    ["oversized Off count", { policy: { ...wire.policy, unknownOffCount: 33 } }],
+    ["edit authority in a read-only snapshot", { policy: { ...wire.policy, edit: "editable" } }],
+    ["unsafe integer incarnation", { attachmentGeneration: Number.MAX_SAFE_INTEGER + 1 }],
+    [
+      "private native identifier",
+      {
+        provider: {
+          ...ownerProvider,
+          native: { ...ownerProvider.native, knownNames: ["native_internal"] },
+        },
+      },
+    ],
+    ["unrecognized delivery", { provider: { ...ownerProvider, delivery: "guess" } }],
+    [
+      "oversized collection",
+      {
+        provider: {
+          ...ownerProvider,
+          mcp: {
+            ...ownerProvider.mcp,
+            servers: Array.from({ length: 33 }, () => ownerProvider.mcp.servers[0]),
+          },
+        },
+      },
+    ],
+    [
+      "invalid ordinal",
+      {
+        provider: {
+          ...ownerProvider,
+          extensions: { ...ownerProvider.extensions, plugins: [{ ordinal: 0, state: "unknown" }] },
+        },
+      },
+    ],
+  ])("rejects %s", (_description, patch) => {
+    expect(() => decodeSnapshot({ ...wire, ...patch })).toThrow();
+  });
+});
+
+describe("shared Tools fixtures", () => {
+  it.each(
+    Object.entries(threadToolsReadFixtures).flatMap(([name, { state }]) =>
+      "snapshot" in state ? [[name, state.snapshot] as const] : [],
+    ),
+  )("round-trips the %s sample", (_name, snapshot) => {
+    expect(decodeSnapshot(encodeSnapshot(snapshot))).toEqual(snapshot);
+  });
+
+  it("decodes the future descriptor fixture to the known inventory and omission count", () => {
+    expect(decodeSnapshot(threadToolsFutureDescriptorFixture.wire)).toEqual(
+      threadToolsFutureDescriptorFixture.expected,
+    );
+  });
+
+  it("preserves both revision samples on the same attachment", () => {
+    const { previous, current } = threadToolsRevisionFixture;
+    expect(current.key.attachmentGeneration).toBe(previous.key.attachmentGeneration);
+    expect(decodeSnapshot(encodeSnapshot(previous.snapshot)).policy.revision).toBe(0);
+    expect(decodeSnapshot(encodeSnapshot(current.snapshot)).policy.revision).toBe(2);
+  });
+});

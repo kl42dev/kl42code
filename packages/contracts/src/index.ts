@@ -54,6 +54,7 @@ export * from "./threadTags.ts";
 export * from "./activePrompts.ts";
 export * from "./threadContextFiles.ts";
 export * from "./threadInstructions.ts";
+export * from "./threadTools.ts";
 export * from "./threadTitle.ts";
 export * from "./t3ProjectFile.ts";
 export * from "./editor.ts";
