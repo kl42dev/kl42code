@@ -1332,6 +1332,186 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       }),
   );
 
+  it.effect(
+    "matches OpenCode 2.x compact outcomes across unreadable end, reconnect backfill, event order, and prep-window wake races",
+    () =>
+      Effect.gen(function* () {
+        const attachment = {
+          providerSessionId: ProviderSessionId.make("provider-session:opencode2-adapter"),
+          providerThreadId: ProviderThreadId.make("provider-thread:opencode2-adapter"),
+          nativeThreadId: SESSION,
+          generation: "gen-oc2-p2-5",
+        };
+        const policySnapshot: ContextPolicySnapshot = {
+          key: { source: "thread", revision: CommandId.make("cmd-oc2-p2-5") },
+          policy: { mode: "threshold", at: { unit: "tokens", value: 90_000 } },
+          basis: { modelSelection: bigPickle },
+          resolution: { status: "pending", reason: "unknownWindow" },
+        };
+        const compactPromptId = (ordinal: number) =>
+          `msg_t3_turn_${SESSION}:attempt:oc2-p2-5-${ordinal}`;
+        const compactAccepted = (ordinal: number) =>
+          replyData("session.compact", {
+            id: compactPromptId(ordinal),
+            sessionID: SESSION,
+            time: { created: 1790656601420 + ordinal },
+            type: "compaction",
+            payload: {},
+            delivery: "steer",
+          });
+        const unreadableSucceeded: ProviderReplayEntry = {
+          type: "emit_inbound",
+          frame: {
+            type: "sdk.event",
+            event: {
+              type: "session.execution.succeeded",
+              data: { sessionID: SESSION },
+            },
+          },
+        };
+        const reconnectWith = (
+          messages: ReadonlyArray<unknown>,
+        ): ReadonlyArray<ProviderReplayEntry> => [
+          { type: "runtime_exit", status: "success" },
+          out("event.subscribe"),
+          out("session.active"),
+          replyData("session.active", {}),
+          out("message.list", { sessionID: SESSION, order: "desc", limit: "50" }),
+          reply("message.list", { data: messages, cursor: {} }),
+        ];
+
+        const gate = makeProviderReplayGate(["after-wake"]);
+        const { runtime, thread: initialThread } = yield* resumed(
+          [
+            // Turn 1: unreadable.execution.ended(session.execution.succeeded) without compaction.ended fails.
+            out("session.compact", { sessionID: SESSION, id: compactPromptId(1) }),
+            compactAccepted(1),
+            unreadableSucceeded,
+            // Turn 2: reconnect backfill idle(succeeded) without compaction receipt fails.
+            out("session.compact", { sessionID: SESSION, id: compactPromptId(2) }),
+            compactAccepted(2),
+            ...reconnectWith([
+              { id: "msg_idle_p2_5_2", time: { created: 2 }, type: "idle", outcome: "succeeded" },
+              { id: compactPromptId(2), time: { created: 1 }, text: "/compact", type: "user" },
+            ]),
+            // Turn 3: reconnect backfill idle(succeeded) with completed compaction receipt succeeds.
+            out("session.compact", { sessionID: SESSION, id: compactPromptId(3) }),
+            compactAccepted(3),
+            ...reconnectWith([
+              { id: "msg_idle_p2_5_3", time: { created: 2 }, type: "idle", outcome: "succeeded" },
+              {
+                id: compactPromptId(3),
+                time: { created: 1 },
+                type: "compaction",
+                status: "completed",
+                reason: "manual",
+                summary: "Compacted while disconnected",
+                recent: "",
+              },
+            ]),
+            // Turn 4: events-before-ACK completes cleanly once compaction.ended + execution.succeeded arrive.
+            out("session.compact", { sessionID: SESSION, id: compactPromptId(4) }),
+            event("session.compaction.started", {
+              sessionID: SESSION,
+              reason: "manual",
+              recent: "",
+            }),
+            event("session.compaction.ended", {
+              sessionID: SESSION,
+              reason: "manual",
+              text: "Events before ACK summary",
+              recent: "",
+            }),
+            event("session.execution.succeeded", { sessionID: SESSION }),
+            compactAccepted(4),
+            // Turn 5: native wake arrives during async preparation (permission update) before compact dispatch.
+            out("agent.list", { "location[directory]": WORK }),
+            reply("agent.list", agentList),
+            out("session.update", { sessionID: SESSION, permissions: "<any>" }),
+            event("session.execution.started", { sessionID: SESSION }),
+            {
+              type: "emit_inbound",
+              frame: { type: "sdk.response", operation: "session.update", data: null },
+              label: "after-wake",
+            },
+          ],
+          { replayGate: gate },
+        );
+
+        let currentThread = initialThread;
+        const runCompact = Effect.fnUntraced(function* (
+          ordinal: number,
+          runtimeMode: "full-access" | "approval-required" = "full-access",
+        ) {
+          const collected = yield* runtime.events.pipe(
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runCollect,
+            Effect.forkScoped,
+          );
+          yield* runtime.compactThread!({
+            ...turnInput(currentThread, bigPickle, runtimeMode),
+            runId: RunId.make(`run:oc2-p2-5-${ordinal}`),
+            runOrdinal: ordinal,
+            providerTurnOrdinal: ordinal,
+            attemptId: RunAttemptId.make(`attempt:oc2-p2-5-${ordinal}`),
+            rootNodeId: NodeId.make(`node:oc2-p2-5-${ordinal}`),
+            contextPolicy: policySnapshot,
+            contextPolicyAttachment: { ...attachment, providerThreadId: currentThread.id },
+          });
+          const events = Array.from(yield* Fiber.join(collected));
+          const lastThread = events.findLast((e) => e.type === "provider_thread.updated");
+          assert(lastThread?.type === "provider_thread.updated");
+          currentThread = lastThread.providerThread;
+          const terminal = events.findLast((e) => e.type === "turn.terminal");
+          assert(terminal?.type === "turn.terminal");
+          const compactions = events.flatMap((e) =>
+            e.type === "turn_item.updated" && e.turnItem.type === "compaction" ? [e.turnItem] : [],
+          );
+          return { terminal, compactions };
+        });
+
+        const t1 = yield* runCompact(1);
+        assert.equal(t1.terminal.status, "failed");
+        assert.deepEqual(t1.compactions, []);
+
+        const t2 = yield* runCompact(2);
+        assert.equal(t2.terminal.status, "failed");
+        assert.deepEqual(t2.compactions, []);
+
+        const t3 = yield* runCompact(3);
+        assert.equal(t3.terminal.status, "completed");
+        assert.equal(t3.compactions.filter((c) => c.status === "completed").length, 1);
+
+        const t4 = yield* runCompact(4);
+        assert.equal(t4.terminal.status, "completed");
+        assert.equal(t4.compactions.filter((c) => c.status === "completed").length, 1);
+
+        const wakeObserved = yield* runtime.events.pipe(
+          Stream.filter(
+            (e) => e.type === "provider_thread.updated" && e.pendingBackgroundWork === true,
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+        const t5Fiber = yield* runtime.compactThread!({
+          ...turnInput(currentThread, bigPickle, "approval-required"),
+          runId: RunId.make("run:oc2-p2-5-5"),
+          runOrdinal: 5,
+          providerTurnOrdinal: 5,
+          attemptId: RunAttemptId.make("attempt:oc2-p2-5-5"),
+          rootNodeId: NodeId.make("node:oc2-p2-5-5"),
+          contextPolicy: policySnapshot,
+          contextPolicyAttachment: { ...attachment, providerThreadId: currentThread.id },
+        }).pipe(Effect.flip, Effect.forkScoped);
+        yield* Fiber.join(wakeObserved);
+        gate.release("after-wake");
+        const t5Error = yield* Fiber.join(t5Fiber);
+        assert(t5Error._tag === "ProviderAdapterProtocolError");
+        assert.equal(t5Error.reason, "previous_turn_active");
+      }),
+  );
+
   it.effect("never sends a saved variant the catalog model does not list", () =>
     Effect.gen(function* () {
       const { runtime, thread } = yield* resumed([

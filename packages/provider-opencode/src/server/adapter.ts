@@ -430,6 +430,9 @@ interface ActiveOpenCodeTurn {
   admissionMessageId: string | null;
   readonly priorWakePromptIds: Set<string>;
   priorWakeSettled: Deferred.Deferred<void> | null;
+  readonly isCompaction: boolean;
+  compactionDispatched: boolean;
+  summarizePending: boolean;
   compactedObserved: boolean;
   interrupted: boolean;
   finalized: boolean;
@@ -2749,6 +2752,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             admissionMessageId: null,
             priorWakePromptIds: new Set(),
             priorWakeSettled: null,
+            isCompaction: false,
+            compactionDispatched: false,
+            summarizePending: false,
             compactedObserved: false,
             interrupted: false,
             finalized: false,
@@ -3325,6 +3331,13 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             case "session.compacted": {
               const state = threads.get(event.properties.sessionID);
               if (state?.activeTurn !== undefined && state.activeTurn !== null) {
+                if (
+                  state.activeTurn.isCompaction &&
+                  state.activeTurn.policyActive &&
+                  (historicalRoot || !state.activeTurn.compactionDispatched)
+                ) {
+                  return;
+                }
                 yield* recordNativeCompaction(state, state.activeTurn);
               }
               return;
@@ -3426,6 +3439,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   advanceOpenCodePromptAdmission(state.activeTurn, "idle");
                   return;
                 }
+                if (state.activeTurn.summarizePending) {
+                  return;
+                }
                 yield* finalizeTurn(
                   state,
                   state.activeTurn,
@@ -3451,6 +3467,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 if (state.activeTurn.admissionPending) {
                   state.activeTurn.admissionStatusSequence++;
                   advanceOpenCodePromptAdmission(state.activeTurn, "idle");
+                  return;
+                }
+                if (state.activeTurn.summarizePending) {
                   return;
                 }
                 yield* finalizeTurn(
@@ -4113,6 +4132,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 admissionMessageId,
                 priorWakePromptIds: new Set(),
                 priorWakeSettled: null,
+                isCompaction,
+                compactionDispatched: false,
+                summarizePending: isCompaction && hasAdmittedContextPolicy(turnInput.contextPolicy),
                 compactedObserved: false,
                 interrupted: false,
                 finalized: false,
@@ -4239,6 +4261,11 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 }
               }
               if (isCompaction) {
+                yield* eventPermit.withPermit(
+                  Effect.sync(() => {
+                    turn.compactionDispatched = true;
+                  }),
+                );
                 yield* sdkCall(
                   "session.summarize",
                   { sessionID: sessionId, ...parsedModel, auto: false },
@@ -4249,72 +4276,94 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                     ),
                 ).pipe(
                   Effect.flatMap((response) =>
-                    Effect.gen(function* () {
-                      const responseError =
-                        response !== null &&
-                        response !== undefined &&
-                        typeof response === "object" &&
-                        "error" in response
-                          ? response.error
-                          : undefined;
-                      const responseData =
-                        response !== null &&
-                        response !== undefined &&
-                        typeof response === "object" &&
-                        "data" in response
-                          ? response.data
-                          : undefined;
-                      if (
-                        turn.policyActive &&
-                        responseError !== undefined &&
-                        responseError !== null
-                      ) {
-                        return yield* finalizeTurn(
+                    eventPermit.withPermit(
+                      Effect.gen(function* () {
+                        turn.summarizePending = false;
+                        if (!turnIsLive(state, turn)) return;
+                        const responseError =
+                          response !== null &&
+                          response !== undefined &&
+                          typeof response === "object" &&
+                          "error" in response
+                            ? response.error
+                            : undefined;
+                        const responseData =
+                          response !== null &&
+                          response !== undefined &&
+                          typeof response === "object" &&
+                          "data" in response
+                            ? response.data
+                            : undefined;
+                        if (
+                          turn.policyActive &&
+                          responseError !== undefined &&
+                          responseError !== null
+                        ) {
+                          return yield* finalizeTurn(
+                            state,
+                            turn,
+                            turn.interrupted ? "interrupted" : "failed",
+                            {
+                              failure: makeProviderFailure({
+                                cause: responseError,
+                                class: "provider_error",
+                              }),
+                            },
+                          );
+                        }
+                        if (
+                          turn.policyActive &&
+                          responseData === false &&
+                          !turn.compactedObserved
+                        ) {
+                          return yield* finalizeTurn(
+                            state,
+                            turn,
+                            turn.interrupted ? "interrupted" : "failed",
+                            {
+                              failure: makeProviderFailure({
+                                message: "OpenCode reported that session compaction did not run.",
+                                class: "provider_error",
+                              }),
+                            },
+                          );
+                        }
+                        if (
+                          !turn.interrupted &&
+                          !turn.finalized &&
+                          turn.contextOverflow === null &&
+                          nativeStreamFailure === null
+                        ) {
+                          yield* emitCompactionItem(state, turn);
+                        }
+                        yield* finalizeTurn(
                           state,
                           turn,
-                          turn.interrupted ? "interrupted" : "failed",
-                          {
-                            failure: makeProviderFailure({
-                              cause: responseError,
-                              class: "provider_error",
-                            }),
-                          },
+                          turn.interrupted ? "interrupted" : "completed",
                         );
-                      }
-                      if (turn.policyActive && responseData === false && !turn.compactedObserved) {
-                        return yield* finalizeTurn(
-                          state,
-                          turn,
-                          turn.interrupted ? "interrupted" : "failed",
-                          {
-                            failure: makeProviderFailure({
-                              message: "OpenCode reported that session compaction did not run.",
-                              class: "provider_error",
-                            }),
-                          },
-                        );
-                      }
-                      if (
-                        !turn.interrupted &&
-                        !turn.finalized &&
-                        turn.contextOverflow === null &&
-                        nativeStreamFailure === null
-                      ) {
-                        yield* emitCompactionItem(state, turn);
-                      }
-                      yield* finalizeTurn(
-                        state,
-                        turn,
-                        turn.interrupted ? "interrupted" : "completed",
-                      );
-                    }),
+                      }),
+                    ),
                   ),
                   Effect.tapError((cause) =>
-                    finalizeTurn(state, turn, turn.interrupted ? "interrupted" : "failed", {
-                      failure: makeProviderFailure({ cause, class: "provider_error" }),
-                    }),
+                    eventPermit.withPermit(
+                      Effect.gen(function* () {
+                        turn.summarizePending = false;
+                        yield* finalizeTurn(
+                          state,
+                          turn,
+                          turn.interrupted ? "interrupted" : "failed",
+                          {
+                            failure: makeProviderFailure({ cause, class: "provider_error" }),
+                          },
+                        );
+                      }),
+                    ),
                   ),
-                  Effect.ensuring(Deferred.succeed(admissionSettled, undefined)),
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      turn.summarizePending = false;
+                    }).pipe(Effect.andThen(Deferred.succeed(admissionSettled, undefined))),
+                  ),
                 );
                 return;
               }

@@ -2272,6 +2272,200 @@ describe("OpenCodeAdapterV2", () => {
       }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 
+  it.effect(
+    "matches OpenCode 1.x compact outcomes across deferred RPC, idle races, event order, and held-wake replay",
+    () =>
+      Effect.gen(function* () {
+        const nativeEvents = asyncEventStream();
+        const status = (type: "busy" | "idle", sessionID = "root-p2-5") => ({
+          type: "session.status" as const,
+          properties: { sessionID, status: { type } },
+        });
+        let summarizeHandler: () => Promise<{ data?: boolean; error?: unknown }> = async () => ({
+          data: true,
+        });
+        const harness = yield* makeOpenCodeRuntimeHarness("compact-settlement-p2-5", "root-p2-5", {
+          event: {
+            subscribe: async (_input: unknown, options: { signal?: AbortSignal }) => {
+              options.signal?.addEventListener("abort", () => nativeEvents.close(), { once: true });
+              return { stream: nativeEvents.stream };
+            },
+          },
+          session: {
+            create: async () => ({
+              data: { id: "root-p2-5", time: { created: 1, updated: 1 } },
+            }),
+            summarize: () => summarizeHandler(),
+          },
+        });
+        const modelSelection = {
+          instanceId: harness.providerThread.providerInstanceId,
+          model: "anthropic/claude-sonnet",
+          options: [],
+        };
+        const attachment = {
+          providerSessionId: harness.runtime.providerSession.id,
+          providerThreadId: harness.providerThread.id,
+          nativeThreadId: "root-p2-5",
+          generation: "gen-oc1-p2-5",
+        };
+        const contextPolicy: ContextPolicySnapshot = {
+          key: { source: "thread", revision: CommandId.make("cmd-oc1-p2-5") },
+          policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+          basis: { modelSelection },
+          resolution: { status: "pending", reason: "unknownWindow" },
+        };
+        let ordinal = 0;
+        const startCompact = Effect.fnUntraced(function* () {
+          ordinal += 1;
+          const runOrdinal = ordinal;
+          const collected = yield* harness.runtime.events.pipe(
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runCollect,
+            Effect.forkScoped,
+          );
+          const turnFiber = yield* harness.runtime.compactThread!({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            appThread: {
+              id: harness.threadId,
+              projectId: ProjectId.make("project-opencode-p2-5-v1"),
+              title: "p2-5-v1",
+              providerInstanceId: modelSelection.instanceId,
+              modelSelection,
+              runtimeMode: "full-access" as const,
+              interactionMode: "default" as const,
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: harness.providerThread.id,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: harness.threadId,
+              },
+              forkedFrom: null,
+              createdBy: "user" as const,
+              creationSource: "web" as const,
+              createdAt: harness.now,
+              updatedAt: harness.now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+            runId: RunId.make(`run-oc1-p2-5-${runOrdinal}`),
+            runOrdinal,
+            providerTurnOrdinal: runOrdinal,
+            attemptId: RunAttemptId.make(`attempt-oc1-p2-5-${runOrdinal}`),
+            rootNodeId: NodeId.make(`root-oc1-p2-5-${runOrdinal}`),
+            modelSelection,
+            runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+            message: {
+              messageId: MessageId.make(`msg-oc1-p2-5-${runOrdinal}`),
+              text: "/compact",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+            contextPolicy,
+            contextPolicyAttachment: attachment,
+          }).pipe(Effect.forkScoped);
+          return { collected, turnFiber };
+        });
+        const collectResult = Effect.fnUntraced(function* (
+          handle: Effect.Success<ReturnType<typeof startCompact>>,
+        ) {
+          yield* Fiber.join(handle.turnFiber);
+          const events = Array.from(yield* Fiber.join(handle.collected));
+          const terminal = events.findLast((e) => e.type === "turn.terminal");
+          assert(terminal?.type === "turn.terminal");
+          const compactions = events.flatMap((e) =>
+            e.type === "turn_item.updated" && e.turnItem.type === "compaction" ? [e.turnItem] : [],
+          );
+          const lastThread = events.findLast((e) => e.type === "provider_thread.updated");
+          assert(lastThread?.type === "provider_thread.updated");
+          return { terminal, compactions, providerThread: lastThread.providerThread };
+        });
+
+        // 1. Deferred summarize + premature same-session idle + { data: false } must fail.
+        const rpc1Started = promiseGate<void>();
+        const rpc1Result = promiseGate<{ data?: boolean; error?: unknown }>();
+        summarizeHandler = () => {
+          rpc1Started.resolve();
+          return rpc1Result.promise;
+        };
+        const h1 = yield* startCompact();
+        yield* Effect.promise(() => rpc1Started.promise);
+        yield* Effect.promise(() => nativeEvents.push(status("idle", "root-p2-5")));
+        yield* Effect.promise(() =>
+          nativeEvents.push({ type: "session.idle", properties: { sessionID: "root-p2-5" } }),
+        );
+        // Drain one tick so the SSE fiber processes both idle events before resolving the RPC.
+        yield* Effect.yieldNow;
+        rpc1Result.resolve({ data: false });
+        const r1 = yield* collectResult(h1);
+        assert.equal(r1.terminal.status, "failed");
+        assert.deepEqual(r1.compactions, []);
+
+        // 2. Held-wake session.compacted replayed into a new compact must not satisfy compactedObserved.
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-p2-5",
+              info: { id: "wake-user-1", role: "user", time: { created: 10 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy", "root-p2-5")));
+        yield* Effect.promise(() =>
+          nativeEvents.push({ type: "session.compacted", properties: { sessionID: "root-p2-5" } }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("idle", "root-p2-5")));
+        summarizeHandler = async () => ({ data: false });
+        const h2 = yield* startCompact();
+        const r2 = yield* collectResult(h2);
+        assert.equal(r2.terminal.status, "failed");
+        assert.deepEqual(r2.compactions, []);
+
+        // 3. Events-before-ACK: live session.compacted + session.idle before { data: true } succeeds cleanly.
+        const rpc3Started = promiseGate<void>();
+        const rpc3Result = promiseGate<{ data?: boolean; error?: unknown }>();
+        summarizeHandler = () => {
+          rpc3Started.resolve();
+          return rpc3Result.promise;
+        };
+        const h3 = yield* startCompact();
+        yield* Effect.promise(() => rpc3Started.promise);
+        yield* Effect.promise(() =>
+          nativeEvents.push({ type: "session.compacted", properties: { sessionID: "root-p2-5" } }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({ type: "session.idle", properties: { sessionID: "root-p2-5" } }),
+        );
+        yield* Effect.yieldNow;
+        rpc3Result.resolve({ data: true });
+        const r3 = yield* collectResult(h3);
+        assert.equal(r3.terminal.status, "completed");
+        assert.equal(r3.compactions.length, 1);
+        assert.equal(r3.compactions[0]?.status, "completed");
+        assert.isNull(r3.providerThread.contextUsage);
+
+        // 4. ACK-before-events: { data: true } before late session.compacted + idle completes once cleanly.
+        summarizeHandler = async () => ({ data: true });
+        const h4 = yield* startCompact();
+        const r4 = yield* collectResult(h4);
+        assert.equal(r4.terminal.status, "completed");
+        assert.equal(r4.compactions.length, 1);
+        assert.isNull(r4.providerThread.contextUsage);
+        yield* Effect.promise(() =>
+          nativeEvents.push({ type: "session.compacted", properties: { sessionID: "root-p2-5" } }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("idle", "root-p2-5")));
+      }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
+  );
+
   it.effect("fails an explicit compaction that OpenCode reports as a context overflow", () =>
     Effect.gen(function* () {
       const nativeEvents = asyncEventStream();

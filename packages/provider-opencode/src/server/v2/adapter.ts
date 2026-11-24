@@ -3038,6 +3038,22 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       yield* emitSubagent(call);
     });
 
+    const succeededTurnTerminal = (turn: ActiveTurn): TurnTerminal =>
+      turn.policyActive === true &&
+      turn.isCompactionTurn === true &&
+      !turn.compactionSucceeded &&
+      !turn.interrupted
+        ? {
+            status: "failed",
+            failure: makeProviderFailure({
+              message:
+                turn.compactionFailed ??
+                "OpenCode completed compaction without compacting the conversation.",
+              class: "provider_error",
+            }),
+          }
+        : { status: turn.interrupted ? "interrupted" : "completed" };
+
     const onTurnEvent = Effect.fnUntraced(function* (
       state: ThreadState,
       turn: ActiveTurn,
@@ -3311,25 +3327,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           turn.heldEnd = undefined;
           return;
         case "session.execution.succeeded":
-          if (
-            turn.policyActive === true &&
-            turn.isCompactionTurn === true &&
-            !turn.compactionSucceeded &&
-            !turn.interrupted
-          ) {
-            return yield* endExecution(state, turn, {
-              status: "failed",
-              failure: makeProviderFailure({
-                message:
-                  turn.compactionFailed ??
-                  "OpenCode completed compaction without compacting the conversation.",
-                class: "provider_error",
-              }),
-            });
-          }
-          return yield* endExecution(state, turn, {
-            status: turn.interrupted ? "interrupted" : "completed",
-          });
+          return yield* endExecution(state, turn, succeededTurnTerminal(turn));
         case "session.execution.interrupted":
           return yield* endExecution(state, turn, { status: "interrupted" });
         case "session.execution.failed": {
@@ -3776,7 +3774,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           state,
           turn,
           event.executionType === "session.execution.succeeded"
-            ? { status: turn.interrupted ? "interrupted" : "completed" }
+            ? succeededTurnTerminal(turn)
             : event.executionType === "session.execution.interrupted"
               ? { status: "interrupted" }
               : {
@@ -3979,6 +3977,29 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             turn.retry = undefined;
           }
           for (const message of recent.toReversed()) {
+            if (
+              turn.policyActive === true &&
+              turn.isCompactionTurn === true &&
+              message.type === "compaction" &&
+              state.active === turn
+            ) {
+              if (message.status === "completed" && !turn.compactionSucceeded) {
+                turn.compaction ??= {
+                  nativeId: `${turn.providerTurn.id}:compaction:${turn.compactions++}`,
+                  startedAt: yield* DateTime.now,
+                };
+                yield* emitCompaction(state, turn, "completed", message.summary);
+              } else if (message.status === "failed" && !turn.compactionSucceeded) {
+                const failureMessage = message.error.message;
+                turn.compactionFailed = failureMessage;
+                turn.compaction ??= {
+                  nativeId: `${turn.providerTurn.id}:compaction:${turn.compactions++}`,
+                  startedAt: yield* DateTime.now,
+                };
+                yield* emitCompaction(state, turn, "failed", failureMessage);
+              }
+              continue;
+            }
             if (message.type !== "assistant" || state.active !== turn) continue;
             const ordinals = { text: 0, reasoning: 0 };
             for (const [index, part] of message.content.entries()) {
@@ -4114,7 +4135,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             }
             const terminal: TurnTerminal =
               ended?.outcome === "succeeded"
-                ? { status: turn.interrupted ? "interrupted" : "completed" }
+                ? succeededTurnTerminal(turn)
                 : ended?.outcome === "failed"
                   ? {
                       status: "failed",
@@ -5410,7 +5431,24 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               yield* cancelStrandedSteers(state);
               if (stagedReverts.has(sessionId)) yield* clearRevert(sessionId);
               yield* prepareTurn(sessionId, state, turnInput);
-              const turn = yield* begin;
+              const turn = yield* isCompaction && policyActive
+                ? lock.withPermit(
+                    Effect.gen(function* () {
+                      if (
+                        state.active !== undefined ||
+                        busy.has(sessionId) ||
+                        state.wakes.some((wake) => wake.running)
+                      ) {
+                        return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                          driver: OPENCODE_PROVIDER,
+                          detail: `OpenCode session ${sessionId} is busy and cannot compact mid-turn`,
+                          reason: "previous_turn_active",
+                        });
+                      }
+                      return yield* begin;
+                    }),
+                  )
+                : begin;
               state.lastModelSelection = turnInput.modelSelection;
               turn.unsent = true;
               if (!(isCompaction && policyActive)) {
