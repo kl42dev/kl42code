@@ -1,6 +1,8 @@
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  CheckpointId,
+  CheckpointRef,
   CommandId,
   EventId,
   MessageId,
@@ -467,6 +469,7 @@ const useFixtureReceipt = Effect.fn("test.useFixtureReceipt")(function* (
   currentRunOnly = false,
   terminalStatus: "completed" | "failed" = "completed",
   failureCode: "no_model" | "turn_limit" = "no_model",
+  checkpointPending = false,
 ) {
   const sink = yield* EventSinkV2;
   const { thread, attempt, node, grant, turnId } = yield* prepareFixtureStart(
@@ -497,7 +500,12 @@ const useFixtureReceipt = Effect.fn("test.useFixtureReceipt")(function* (
         ...base,
         id: EventId.make(`${run.id}:${status}:run`),
         type: "run.updated",
-        payload: { ...run, status, startedAt: now, completedAt },
+        payload: {
+          ...run,
+          status: checkpointPending && status === "completed" ? "waiting" : status,
+          startedAt: now,
+          completedAt: checkpointPending && status === "completed" ? null : completedAt,
+        },
       },
       {
         ...base,
@@ -602,7 +610,7 @@ const useFixtureReceipt = Effect.fn("test.useFixtureReceipt")(function* (
       },
       terminal: true,
     },
-    sink.write({
+    sink.writeWithEffects({
       events: [
         ...lifecycleEvents(terminalStatus),
         {
@@ -647,9 +655,57 @@ const useFixtureReceipt = Effect.fn("test.useFixtureReceipt")(function* (
             ]
           : []),
       ],
+      effects: checkpointPending
+        ? [
+            {
+              id: `effect:checkpoint.capture:${run.id}`,
+              commandId: CommandId.make(`checkpoint:${run.id}`),
+              threadId: run.threadId,
+              request: {
+                type: "checkpoint.capture",
+                runId: run.id,
+                scopeId: node.checkpointScopeId!,
+              },
+            },
+          ]
+        : [],
     }),
   );
-  return { binding, finish };
+  const checkpointId = CheckpointId.make(`checkpoint:${run.id}`);
+  const completeCheckpoint = sink.writeIfRunCurrent({
+    threadId: run.threadId,
+    runId: run.id,
+    activeAttemptId: attempt.id,
+    expectedStatus: "waiting",
+    events: [
+      {
+        ...base,
+        id: EventId.make(`${run.id}:checkpoint`),
+        type: "checkpoint.captured",
+        payload: {
+          id: checkpointId,
+          threadId: run.threadId,
+          scopeId: node.checkpointScopeId!,
+          runId: run.id,
+          nodeId: node.id,
+          parentCheckpointId: null,
+          ordinalWithinScope: 1,
+          appRunOrdinal: run.ordinal,
+          ref: CheckpointRef.make(`refs/t3/${checkpointId}`),
+          status: "ready",
+          files: [],
+          capturedAt: now,
+        },
+      },
+      {
+        ...base,
+        id: EventId.make(`${run.id}:completed-with-checkpoint`),
+        type: "run.updated",
+        payload: { ...run, status: "completed", checkpointId, startedAt: now, completedAt: now },
+      },
+    ],
+  });
+  return { binding, finish, completeCheckpoint };
 });
 
 it.effect.each([[instanceId], [codexInstanceId]] as const)(
@@ -923,6 +979,7 @@ it.effect("uses one automatic linked start for consecutive turn-limit failures",
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const sink = yield* EventSinkV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
     const initial = message(stoppedThread, "turn-limit-original");
     yield* orchestrator.dispatch(create(stoppedThread));
     yield* orchestrator.dispatch(initial);
@@ -1000,8 +1057,21 @@ it.effect("uses one automatic linked start for consecutive turn-limit failures",
         attemptCount: succeedingEffect.attemptCount,
       }),
     );
-    const successful = yield* useFixtureReceipt(succeeding, succeedingEffect, null, true);
+    const successful = yield* useFixtureReceipt(
+      succeeding,
+      succeedingEffect,
+      null,
+      true,
+      "completed",
+      "no_model",
+      true,
+    );
     assert.equal(yield* successful.finish, "committed");
+    assert.equal((yield* runFor(afterRelease)).status, "waiting");
+    const capture = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
+    assert.equal(capture.request.type, "checkpoint.capture");
+    assert.isTrue((yield* successful.completeCheckpoint).committed);
+    assert.isTrue(yield* outbox.succeed({ effectId: capture.id, workerId }));
     const later = message(stoppedThread, "turn-limit-after-success");
     yield* orchestrator.dispatch(later);
     const laterRun = yield* runFor(later);

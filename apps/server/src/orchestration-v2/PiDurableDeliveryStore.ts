@@ -1311,6 +1311,33 @@ const resetAllowanceOnSuccess = Effect.fn("PiDurableDeliveryStore.resetAllowance
   },
 );
 
+export const resetAllowanceOnCheckpoint = Effect.fn(
+  "PiDurableDeliveryStore.resetAllowanceOnCheckpoint",
+)(function* (run: OrchestrationV2Run) {
+  if (run.status !== "completed" || run.checkpointId === null || run.activeAttemptId === null)
+    return;
+  const sql = yield* SqlClient.SqlClient;
+  const [source] = yield* sql<DeliveryRow>`
+      SELECT delivery.* FROM orchestration_v2_pi_durable_deliveries AS delivery
+      JOIN orchestration_v2_pi_durable_steer_allowances AS charged
+        ON charged.thread_id = delivery.thread_id AND charged.storage_id = delivery.storage_id
+        AND charged.conversation_id = delivery.conversation_id
+      JOIN orchestration_v2_projection_provider_threads AS binding
+        ON binding.provider_thread_id = ${run.providerThreadId}
+        AND json_extract(binding.payload_json, '$.nativeThreadRef.nativeId') = delivery.storage_id || '#' || delivery.conversation_id
+      JOIN orchestration_v2_projection_checkpoints AS checkpoint
+        ON checkpoint.checkpoint_id = ${run.checkpointId} AND checkpoint.run_id = ${run.id}
+        AND checkpoint.thread_id = ${run.threadId} AND checkpoint.node_id = ${run.rootNodeId} AND checkpoint.status = 'ready'
+      WHERE delivery.run_id = ${run.id} AND delivery.thread_id = ${run.threadId}
+        AND delivery.attempt_id = ${run.activeAttemptId} AND delivery.instance_id = ${run.providerInstanceId}
+        AND delivery.operation = 'start' AND delivery.phase = 'terminal' AND delivery.fence IS NULL
+        AND json_extract(delivery.envelope_json, '$.currentRunOnly') = 1
+        AND json_extract(delivery.proof_json, '$.kind') = 'admission'
+        AND json_extract(delivery.proof_json, '$.receipt.status') = 'placed'
+    `.pipe(NodeSqliteClient.readOnly);
+  if (source !== undefined) yield* resetAllowanceOnSuccess(source);
+});
+
 export const resetAllowanceForReleasedRun = Effect.fn(
   "PiDurableDeliveryStore.resetAllowanceForReleasedRun",
 )(function* (threadId: ThreadId, runId: RunId, attemptId: RunAttemptId) {

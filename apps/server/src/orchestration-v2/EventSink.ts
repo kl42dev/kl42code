@@ -660,6 +660,19 @@ const layerBase: Layer.Layer<
         if (batch !== undefined) batch.projectedSequence = sequence;
         else yield* recordProjectedSequence(sequence);
       }
+      if (
+        events.some(
+          (event) => event.type === "checkpoint.captured" && event.payload.status === "ready",
+        )
+      ) {
+        for (const { event } of storedEvents) {
+          if (event.type === "run.updated" && event.payload.status === "completed") {
+            yield* PiDurableDeliveryStore.resetAllowanceOnCheckpoint(event.payload).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+            );
+          }
+        }
+      }
       // Read lineage here, on the connection this transaction holds; see makeRunOutcomeRecorder.
       return { storedEvents, outcomes: yield* runOutcomes.prepare(storedEvents) };
     });
