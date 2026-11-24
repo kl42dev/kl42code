@@ -57,6 +57,7 @@
         "src/claude-history-worker.ts!",
         "scripts/cli.ts",
         "scripts/fetch-expo-schema.ts",
+        "scripts/gateway-native-replay.mjs",
         "scripts/probe-claude-fork-local-rollback-replay.ts",
         "scripts/record-pi-durable-state-replay-fixture.ts",
         "scripts/update-test-shard-weights.ts",
