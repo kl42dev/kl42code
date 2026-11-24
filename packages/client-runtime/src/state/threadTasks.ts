@@ -1,17 +1,26 @@
-import type {
-  EnvironmentId,
-  ThreadId,
-  ThreadTaskKey,
-  ThreadTaskRequestId,
-  ThreadTaskRowSelectionV1,
-  ThreadTasksAvailability,
-  ThreadTasksFrameV1,
-  ThreadTasksRowV1,
-  ThreadTasksSourceV1,
-  ThreadTasksStopAllV1,
-  ThreadTaskStopSummaryV1,
+import {
+  ORCHESTRATION_V2_WS_METHODS,
+  WS_METHODS,
+  type EnvironmentId,
+  type ExecutionEnvironmentCapabilities,
+  type ThreadId,
+  type ThreadTaskKey,
+  type ThreadTaskLocator,
+  type ThreadTaskRequestId,
+  type ThreadTaskRowSelectionV1,
+  type ThreadTasksAvailability,
+  type ThreadTasksFrameV1,
+  type ThreadTasksRowV1,
+  type ThreadTasksSourceV1,
+  type ThreadTasksStopAllV1,
+  type ThreadTaskStopSummaryV1,
 } from "@t3tools/contracts";
 import { queuedRunsInDeliveryOrder } from "@t3tools/shared/queuedRunOrder";
+import * as Stream from "effect/Stream";
+import { AsyncResult, Atom } from "effect/reactivity";
+import type { EnvironmentRegistry } from "../connection/registry.ts";
+import { subscribe } from "../rpc/client.ts";
+import { followStreamInEnvironment } from "./environmentStreams.ts";
 import { reuseUnchanged } from "./serverConfigProjection.ts";
 
 type Owner = {
@@ -357,4 +366,282 @@ export function selectThreadTaskAction(
     (row.sourceKey === undefined || cut.sources.get(row.sourceKey)?.availability === "complete")
     ? { ...owner, selection: row.control }
     : null;
+}
+
+/** @public Target specification for the opt-in Tasks subscription atom. */
+export type ThreadTasksSubscriptionTarget =
+  | {
+      readonly mode: "direct";
+      readonly environmentId: EnvironmentId;
+      readonly threadId: ThreadId;
+    }
+  | {
+      readonly mode: "targeted";
+      readonly environmentId: EnvironmentId;
+      readonly threadId: ThreadId;
+      readonly targets: ReadonlyArray<ThreadTaskLocator>;
+    }
+  | {
+      readonly mode: "linked";
+      readonly viaEnvironmentId: EnvironmentId;
+      readonly environmentId: EnvironmentId;
+      readonly threadId: ThreadId;
+    };
+
+/** @public Destination capabilities gating opt-in Tasks reads before subscribing. */
+export type ThreadTasksCapabilities = Pick<
+  ExecutionEnvironmentCapabilities,
+  "threadTasksV1" | "peerThreadTasksRelayV1"
+>;
+
+function hasStringTag(value: unknown, key: string): value is Record<string, string> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as Record<string, unknown>)[key] === "string"
+  );
+}
+
+/** Maps WS/peer Tasks stream failures into closed availability reasons. */
+export function mapThreadTasksStreamError(error: unknown): Unavailable {
+  if (hasStringTag(error, "_tag")) {
+    if (error._tag === "EnvironmentAuthorizationError") return "permission_denied";
+    if (error._tag === "ThreadTasksError" && hasStringTag(error, "reason")) {
+      switch (error.reason) {
+        case "thread_not_found":
+          return "not_found";
+        case "unsupported":
+        case "incompatible":
+          return "unsupported";
+        default:
+          return "offline";
+      }
+    }
+    if (error._tag === "PeerLinkThreadReadError" && hasStringTag(error, "reason")) {
+      switch (error.reason) {
+        case "incompatible":
+          return "unsupported";
+        case "expired":
+          return "expired";
+        case "rejected":
+          return "permission_denied";
+        case "thread_not_found":
+          return "not_found";
+        case "disabled":
+        case "unknown_link":
+        case "unreachable":
+          return "offline";
+      }
+    }
+  }
+  return "offline";
+}
+
+/**
+ * Reduces a Tasks frame stream into `ThreadTasksState` transitions. Retains the previous cut on
+ * reconnect only on the same still-authorized owner and mode, and drops prior data when access
+ * narrows (`permission_denied`, `expired`, `unsupported`, `not_found`).
+ */
+export function followThreadTasksStream<E, R>(input: {
+  readonly owner: Owner;
+  readonly mode: Mode;
+  readonly connectionId: string;
+  readonly initialState?: ThreadTasksState;
+  readonly retainCut?: boolean;
+  readonly frames: Stream.Stream<ThreadTasksFrameV1, E, R>;
+}): Stream.Stream<ThreadTasksState, never, R> {
+  return Stream.suspend(() => {
+    let state = reduceThreadTasks(input.initialState ?? initialThreadTasksState, {
+      kind: "connect",
+      connectionId: input.connectionId,
+      owner: input.owner,
+      mode: input.mode,
+      ...(input.retainCut === undefined ? {} : { retainCut: input.retainCut }),
+    });
+    const emit = (next: ThreadTasksState) => {
+      state = next;
+      return state;
+    };
+    return Stream.make(state).pipe(
+      Stream.concat(
+        input.frames.pipe(
+          Stream.map((frame) =>
+            emit(
+              reduceThreadTasks(state, { kind: "frame", connectionId: input.connectionId, frame }),
+            ),
+          ),
+          Stream.concat(
+            Stream.suspend(() =>
+              state.sync.kind === "unavailable"
+                ? Stream.empty
+                : Stream.make(
+                    emit(
+                      reduceThreadTasks(state, {
+                        kind: "unavailable",
+                        connectionId: input.connectionId,
+                        reason: "offline",
+                      }),
+                    ),
+                  ),
+            ),
+          ),
+          Stream.catch((error) =>
+            Stream.make(
+              emit(
+                reduceThreadTasks(state, {
+                  kind: "unavailable",
+                  connectionId: input.connectionId,
+                  reason: mapThreadTasksStreamError(error),
+                }),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  });
+}
+
+function subscriptionTargetKey(target: ThreadTasksSubscriptionTarget): string {
+  switch (target.mode) {
+    case "direct":
+      return JSON.stringify(["direct", target.environmentId, target.threadId]);
+    case "targeted":
+      return JSON.stringify(["targeted", target.environmentId, target.threadId, target.targets]);
+    case "linked":
+      return JSON.stringify([
+        "linked",
+        target.viaEnvironmentId,
+        target.environmentId,
+        target.threadId,
+      ]);
+  }
+}
+
+function parseSubscriptionTargetKey(key: string): ThreadTasksSubscriptionTarget {
+  const parsed = JSON.parse(key) as
+    | ["direct", EnvironmentId, ThreadId]
+    | ["targeted", EnvironmentId, ThreadId, ReadonlyArray<ThreadTaskLocator>]
+    | ["linked", EnvironmentId, EnvironmentId, ThreadId];
+  switch (parsed[0]) {
+    case "direct":
+      return { mode: "direct", environmentId: parsed[1], threadId: parsed[2] };
+    case "targeted":
+      return {
+        mode: "targeted",
+        environmentId: parsed[1],
+        threadId: parsed[2],
+        targets: parsed[3],
+      };
+    case "linked":
+      return {
+        mode: "linked",
+        viaEnvironmentId: parsed[1],
+        environmentId: parsed[2],
+        threadId: parsed[3],
+      };
+  }
+}
+
+/**
+ * @public Opt-in Tasks subscription atom family for WP3/WP4.
+ * Opens no RPC subscription until mounted, tears down immediately on unmount (`idleTtlMs: 0`),
+ * gates on destination capabilities (`threadTasksV1` / `peerThreadTasksRelayV1`) before opening a
+ * stream, and stays completely decoupled from `threadDetail.ts` and its history reducer.
+ */
+export function createThreadTasksSubscriptionAtomFamily<R, E>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
+  options: {
+    readonly capabilitiesAtom: (
+      environmentId: EnvironmentId,
+    ) => Atom.Atom<ThreadTasksCapabilities | null>;
+  },
+) {
+  let nextConnectionOrdinal = 0;
+
+  const liveStreamFamily = Atom.family((key: string) => {
+    const target = parseSubscriptionTargetKey(key);
+    const transportEnvId =
+      target.mode === "linked" ? target.viaEnvironmentId : target.environmentId;
+    const owner: Owner = { environmentId: target.environmentId, threadId: target.threadId };
+    let retainedState: ThreadTasksState = initialThreadTasksState;
+
+    const frames =
+      target.mode === "linked"
+        ? subscribe(WS_METHODS.peerLinksSubscribeThreadTasks, {
+            environmentId: target.environmentId,
+            threadId: target.threadId,
+          })
+        : subscribe(ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks, {
+            threadId: target.threadId,
+            ...(target.mode === "targeted" ? { targets: [...target.targets] } : {}),
+          });
+
+    return runtime
+      .atom(
+        followStreamInEnvironment(
+          transportEnvId,
+          Stream.suspend(() => {
+            nextConnectionOrdinal += 1;
+            const connectionId = `tasks:${nextConnectionOrdinal}`;
+            return followThreadTasksStream({
+              owner,
+              mode: target.mode,
+              connectionId,
+              initialState: retainedState,
+              retainCut: retainedState.cut !== null,
+              frames,
+            }).pipe(
+              Stream.map((next) => {
+                retainedState = next;
+                return next;
+              }),
+            );
+          }),
+        ),
+      )
+      .pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:live:${key}`));
+  });
+
+  const gatedFamily = Atom.family((key: string) => {
+    const target = parseSubscriptionTargetKey(key);
+    const transportEnvId =
+      target.mode === "linked" ? target.viaEnvironmentId : target.environmentId;
+    const owner: Owner = { environmentId: target.environmentId, threadId: target.threadId };
+
+    return Atom.make((get): ThreadTasksState => {
+      const capabilities = get(options.capabilitiesAtom(transportEnvId));
+      const loading = reduceThreadTasks(initialThreadTasksState, {
+        kind: "connect",
+        connectionId: "pending",
+        owner,
+        mode: target.mode,
+      });
+      if (capabilities === null) return loading;
+      const supported =
+        target.mode === "linked"
+          ? capabilities.peerThreadTasksRelayV1 === true
+          : capabilities.threadTasksV1 === true;
+      if (!supported) {
+        return reduceThreadTasks(loading, {
+          kind: "unavailable",
+          connectionId: "pending",
+          reason: "unsupported",
+        });
+      }
+      const result = get(liveStreamFamily(key));
+      if (AsyncResult.isSuccess(result)) return result.value;
+      if (AsyncResult.isFailure(result)) {
+        return reduceThreadTasks(loading, {
+          kind: "unavailable",
+          connectionId: "pending",
+          reason: "offline",
+        });
+      }
+      return loading;
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:${key}`));
+  });
+
+  return (target: ThreadTasksSubscriptionTarget): Atom.Atom<ThreadTasksState> =>
+    gatedFamily(subscriptionTargetKey(target));
 }

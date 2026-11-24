@@ -1,16 +1,35 @@
+import { it as effectIt } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  EnvironmentAuthorizationError,
+  EnvironmentId,
+  ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2GetNativeChildWorkInput,
+  PeerLinkThreadReadError,
   SubscribeThreadTasksInputV1,
+  ThreadId,
   ThreadTaskStopPageV1,
+  ThreadTasksError,
   ThreadTasksFrameV1,
+  WS_METHODS,
 } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
+import { Atom, AtomRegistry } from "effect/reactivity";
+import { EnvironmentRegistry } from "../connection/registry.ts";
 import {
+  createThreadTasksSubscriptionAtomFamily,
+  followThreadTasksStream,
   initialThreadTasksState,
+  mapThreadTasksStreamError,
   reduceThreadTasks,
   selectThreadTaskAction,
   selectThreadTasks,
+  type ThreadTasksCapabilities,
 } from "./threadTasks.ts";
 import {
   threadTasksFixtureKeys as keys,
@@ -271,4 +290,146 @@ describe("Thread Tasks cuts", () => {
       { state: "unsupported", reason: "provider_unsupported" },
     ]);
   });
+
+  effectIt.effect(
+    "maps typed RPC/peer stream errors and drops prior data when access narrows",
+    () =>
+      Effect.gen(function* () {
+        expect(
+          mapThreadTasksStreamError(
+            new EnvironmentAuthorizationError({
+              message: "denied",
+              requiredScope: "orchestration:read",
+            }),
+          ),
+        ).toBe("permission_denied");
+        expect(
+          mapThreadTasksStreamError(new ThreadTasksError({ reason: "thread_not_found" })),
+        ).toBe("not_found");
+        expect(mapThreadTasksStreamError(new ThreadTasksError({ reason: "incompatible" }))).toBe(
+          "unsupported",
+        );
+        expect(
+          mapThreadTasksStreamError(
+            new PeerLinkThreadReadError({ reason: "expired", label: "Box", message: "expired" }),
+          ),
+        ).toBe("expired");
+        expect(
+          mapThreadTasksStreamError(
+            new PeerLinkThreadReadError({ reason: "rejected", label: "Box", message: "rejected" }),
+          ),
+        ).toBe("permission_denied");
+
+        // Reconnect on same route with offline failure retains stale cut; access narrowing drops it.
+        const initialReady = read();
+        const afterOffline = yield* followThreadTasksStream({
+          owner: local.owner,
+          mode: "direct",
+          connectionId: "conn-2",
+          initialState: initialReady,
+          retainCut: true,
+          frames: Stream.fail(
+            new PeerLinkThreadReadError({ reason: "unreachable", label: "Box", message: "down" }),
+          ),
+        }).pipe(Stream.runLast);
+        expect(afterOffline._tag).toBe("Some");
+        if (afterOffline._tag === "Some") {
+          const view = selectThreadTasks(afterOffline.value);
+          expect(view.status).toBe("unavailable");
+          expect(view.reason).toBe("offline");
+          expect(view.stale).toBe(true);
+          expect(view.rowCount).toBe(selectThreadTasks(initialReady).rowCount);
+          expect(selectThreadTaskAction(afterOffline.value, keys.held)).toBeNull();
+        }
+
+        const afterAuthLoss = yield* followThreadTasksStream({
+          owner: local.owner,
+          mode: "direct",
+          connectionId: "conn-3",
+          initialState: initialReady,
+          retainCut: true,
+          frames: Stream.fail(
+            new EnvironmentAuthorizationError({
+              message: "revoked",
+              requiredScope: "orchestration:read",
+            }),
+          ),
+        }).pipe(Stream.runLast);
+        expect(afterAuthLoss._tag).toBe("Some");
+        if (afterAuthLoss._tag === "Some") {
+          const view = selectThreadTasks(afterAuthLoss.value);
+          expect(view.status).toBe("unavailable");
+          expect(view.reason).toBe("permission_denied");
+          expect(view.rowCount).toBe(0);
+        }
+      }),
+  );
+
+  effectIt.effect(
+    "gates opt-in Tasks subscriptions on capabilities before subscribing and tears down on unmount",
+    () =>
+      Effect.gen(function* () {
+        const envDirect = EnvironmentId.make("env:direct");
+        const envVia = EnvironmentId.make("env:via");
+        const envLinked = EnvironmentId.make("env:linked");
+        const threadId = ThreadId.make("thread:opt-in");
+
+        let openedSubscriptions = 0;
+        const closed = yield* Deferred.make<void>();
+        const framesQueue = yield* Queue.unbounded<ThreadTasksFrameV1>();
+
+        const capsMap = new Map<EnvironmentId, Atom.Writable<ThreadTasksCapabilities | null>>([
+          [envDirect, Atom.make<ThreadTasksCapabilities | null>({})],
+          [envVia, Atom.make<ThreadTasksCapabilities | null>({})],
+        ]);
+
+        const fakeRegistry = EnvironmentRegistry.of({
+          followStream: (_environmentId: EnvironmentId, stream: unknown) =>
+            Stream.suspend(() => {
+              openedSubscriptions += 1;
+              void stream;
+              return Stream.fromQueue(framesQueue).pipe(
+                Stream.ensuring(Deferred.succeed(closed, undefined).pipe(Effect.asVoid)),
+              );
+            }) as never,
+        } as never);
+
+        const runtime = Atom.runtime(Layer.succeed(EnvironmentRegistry, fakeRegistry));
+        const tasksAtom = createThreadTasksSubscriptionAtomFamily(runtime, {
+          capabilitiesAtom: (id) => capsMap.get(id) ?? Atom.make(null),
+        });
+
+        const registry = AtomRegistry.make();
+        yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+
+        // 1. Unsupported direct & linked servers: NEVER open a subscription.
+        const directUnsupported = tasksAtom({ mode: "direct", environmentId: envDirect, threadId });
+        const linkedUnsupported = tasksAtom({
+          mode: "linked",
+          viaEnvironmentId: envVia,
+          environmentId: envLinked,
+          threadId,
+        });
+        expect(selectThreadTasks(registry.get(directUnsupported))).toMatchObject({
+          status: "unavailable",
+          reason: "unsupported",
+        });
+        expect(selectThreadTasks(registry.get(linkedUnsupported))).toMatchObject({
+          status: "unavailable",
+          reason: "unsupported",
+        });
+        expect(openedSubscriptions).toBe(0);
+
+        // 2. Enable direct capability and mount: subscribes, receives frames, and tears down on unmount.
+        registry.set(capsMap.get(envDirect)!, { threadTasksV1: true });
+        expect(ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks).toBe(
+          "orchestration.subscribeThreadTasks",
+        );
+        expect(WS_METHODS.peerLinksSubscribeThreadTasks).toBe("peerLinks.subscribeThreadTasks");
+        const unmount = registry.mount(directUnsupported);
+        expect(openedSubscriptions).toBe(1);
+        unmount();
+        yield* Deferred.await(closed);
+      }).pipe(Effect.scoped),
+  );
 });

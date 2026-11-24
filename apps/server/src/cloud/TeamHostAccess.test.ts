@@ -64,6 +64,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectHttp from "../project/http.ts";
 import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
 import * as TeamHostHttp from "./teamHostHttp.ts";
+import { teamHostLifecycle, teamHostServerConfig } from "./TeamHostView.ts";
 import { EnvironmentSigningKey } from "./environmentKeys.ts";
 import {
   layerTeamHostAuthFixture,
@@ -1376,3 +1377,100 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, TestClock.layer())
     );
   },
 );
+
+it("propagates Team Host profile into config and welcome/ready lifecycle capabilities", () => {
+  const baseEnv = {
+    environmentId: EnvironmentId.make("env:team-host-profile"),
+    label: "Team Host",
+    serverVersion: "0.0.0-test",
+    platform: { os: "linux" as const, arch: "x64" as const },
+    capabilities: {
+      repositoryIdentity: true as const,
+      threadTasksV1: true as const,
+      peerThreadTasksRelayV1: true as const,
+      linkThreadTasksReadV1: true as const,
+    },
+  };
+  const envWithActions = {
+    ...baseEnv,
+    capabilities: {
+      ...baseEnv.capabilities,
+      threadTaskActionsV1: true as const,
+      remoteComposerStopReadV1: true as const,
+    },
+  };
+  const auth = {
+    policy: "loopback" as const,
+    bootstrapMethods: [],
+    sessionMethods: ["dpop-access-token" as const],
+    sessionCookieName: "t3_session",
+  } as never;
+
+  // WP1b descriptor (no action flags on host): neither profile advertises action flags.
+  const wp1bViewer = teamHostServerConfig({
+    environment: baseEnv,
+    auth,
+    serverTime: "2026-11-24T00:00:00.000Z",
+    profile: "viewer",
+  });
+  const wp1bOperator = teamHostServerConfig({
+    environment: baseEnv,
+    auth,
+    serverTime: "2026-11-24T00:00:00.000Z",
+    profile: "trusted-operator",
+  });
+  assert.isTrue(wp1bViewer.environment.capabilities.threadTasksV1);
+  assert.isUndefined(wp1bViewer.environment.capabilities.threadTaskActionsV1);
+  assert.isUndefined(wp1bViewer.environment.capabilities.remoteComposerStopReadV1);
+  assert.isTrue(wp1bOperator.environment.capabilities.threadTasksV1);
+  assert.isUndefined(wp1bOperator.environment.capabilities.threadTaskActionsV1);
+  assert.isUndefined(wp1bOperator.environment.capabilities.remoteComposerStopReadV1);
+
+  // Addendum P3-3: once action flags exist on host, only trusted-operator receives them across config, welcome, and ready.
+  const viewerConfig = teamHostServerConfig({
+    environment: envWithActions,
+    auth,
+    serverTime: "2026-11-24T00:00:00.000Z",
+    profile: "viewer",
+  });
+  const operatorConfig = teamHostServerConfig({
+    environment: envWithActions,
+    auth,
+    serverTime: "2026-11-24T00:00:00.000Z",
+    profile: "trusted-operator",
+  });
+  assert.isTrue(viewerConfig.environment.capabilities.threadTasksV1);
+  assert.isUndefined(viewerConfig.environment.capabilities.threadTaskActionsV1);
+  assert.isUndefined(viewerConfig.environment.capabilities.remoteComposerStopReadV1);
+  assert.isTrue(operatorConfig.environment.capabilities.threadTasksV1);
+  assert.isTrue(operatorConfig.environment.capabilities.threadTaskActionsV1);
+  assert.isTrue(operatorConfig.environment.capabilities.remoteComposerStopReadV1);
+
+  for (const event of [
+    {
+      version: 1 as const,
+      sequence: 1,
+      type: "welcome" as const,
+      payload: { environment: envWithActions, cwd: "/host", projectName: "demo" },
+    },
+    {
+      version: 1 as const,
+      sequence: 2,
+      type: "ready" as const,
+      payload: { environment: envWithActions, at: "2026-11-24T00:00:00.000Z" },
+    },
+  ]) {
+    const viewerEv = teamHostLifecycle(event, "viewer");
+    const operatorEv = teamHostLifecycle(event, "trusted-operator");
+    if (viewerEv.type === "welcome" || viewerEv.type === "ready") {
+      assert.isTrue(viewerEv.payload.environment.capabilities.threadTasksV1);
+      assert.isUndefined(viewerEv.payload.environment.capabilities.threadTaskActionsV1);
+      assert.isUndefined(viewerEv.payload.environment.capabilities.remoteComposerStopReadV1);
+    }
+    if (operatorEv.type === "welcome" || operatorEv.type === "ready") {
+      assert.isTrue(operatorEv.payload.environment.capabilities.threadTasksV1);
+      assert.isTrue(operatorEv.payload.environment.capabilities.threadTaskActionsV1);
+      assert.isTrue(operatorEv.payload.environment.capabilities.remoteComposerStopReadV1);
+    }
+  }
+});
