@@ -10108,7 +10108,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             effect.pipe(
               Effect.onExit((exit) => {
                 const sessionId = turnInput.providerThread.nativeThreadRef?.nativeId;
-                return Exit.isFailure(exit) && sessionId !== undefined
+                return Exit.isFailure(exit) && sessionId != null
                   ? Effect.gen(function* () {
                       if ((yield* Ref.get(activeTurn)) !== null) return;
                       yield* cancelContinuationForSession(sessionId);
