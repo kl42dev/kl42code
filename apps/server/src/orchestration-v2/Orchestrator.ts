@@ -6,6 +6,12 @@ import {
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { ProviderTurnId, withMessageSenderNote } from "@t3tools/contracts";
 import type {
+  PiDurableRecoveryOwner,
+  PiDurableDeliveryProof,
+  PiDurableSteerSeal,
+  PiDurableQueuedFollowUp,
+} from "@t3tools/contracts/piDurableHost";
+import type {
   OrchestrationV2ThreadLinkMetadata,
   GuestShareId,
   OrchestrationV2SearchThreadInput,
@@ -186,7 +192,11 @@ import {
 import * as EffectOutbox from "./EffectOutbox.ts";
 import { withCommandMetrics } from "../observability/Metrics.ts";
 import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
-import type { PiDurableQueueSelection } from "./PiDurableDeliveryStore.ts";
+import type {
+  PiDurableClaim,
+  PiDurableProtectedSteerState,
+  PiDurableQueueSelection,
+} from "./PiDurableDeliveryStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
@@ -432,6 +442,15 @@ export interface OrchestratorV2DispatchResult {
 }
 
 export interface OrchestratorV2Shape {
+  readonly commitProtectedSteer: (
+    threadId: ThreadId,
+    owner: PiDurableRecoveryOwner,
+    proof: PiDurableDeliveryProof,
+  ) => Effect.Effect<boolean, OrchestratorProjectionError>;
+  readonly sealUnsentProtectedSteer: (
+    threadId: ThreadId,
+    claim: PiDurableClaim,
+  ) => Effect.Effect<boolean, OrchestratorProjectionError>;
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
   readonly withProviderQueuesHeld: <A, E, R>(
     instanceId: ProviderInstanceId,
@@ -2128,6 +2147,250 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* eventSink.writeWithEffects({ events: withIds, effects, ...writeOptions });
       }
     });
+
+  const writeProtectedSteerDisposition = Effect.fn("Orchestrator.writeProtectedSteerDisposition")(
+    function* (
+      threadId: ThreadId,
+      state: PiDurableProtectedSteerState,
+      disposition: "placed" | "withdrawn" | "follow-up",
+      seal: PiDurableSteerSeal | undefined,
+      heldBeforePlacement: boolean,
+    ) {
+      const { delivery, followUp, promoted } = state;
+      const messageId = state.request.identity.messageId;
+      const conflict = new OrchestratorProjectionError({
+        threadId,
+        cause: `Protected steer projection does not match ${delivery.effectId}.`,
+      });
+      if (threadId !== delivery.threadId) return yield* conflict;
+      const projection = yield* readCommandProjection(threadId, {
+        keepRunIds: [delivery.runId, followUp.runId],
+        keepMessageId: messageId,
+      });
+      const source = projection.runs.find((run) => run.id === delivery.runId);
+      const sourceAttempt = projection.attempts.find(
+        (attempt) => attempt.id === delivery.attemptId,
+      );
+      const message = projection.messages.find((row) => row.id === messageId);
+      const item = projection.turnItems.find(
+        (row) => row.id === idAllocator.derive.userTurnItem({ messageId }),
+      );
+      const restored = promoted
+        ? projection.runs.find((run) => run.id === followUp.runId)
+        : undefined;
+      if (
+        source === undefined ||
+        sourceAttempt === undefined ||
+        sourceAttempt.providerThreadId === null ||
+        message === undefined ||
+        item?.type !== "user_message" ||
+        message.runId !== (restored?.id ?? source.id) ||
+        (promoted &&
+          (restored?.status !== "queued" || restored.activeAttemptId !== followUp.attemptId))
+      )
+        return yield* conflict;
+
+      const now = yield* DateTime.now;
+      const base = { threadId, providerInstanceId: delivery.instanceId, occurredAt: now };
+      const events: Array<Omit<OrchestrationV2DomainEvent, "id">> = [];
+      let handoff: PiDurableQueuedFollowUp | undefined;
+      let runId = source.id;
+      let nodeId = sourceAttempt.rootNodeId;
+      let providerTurnId: ProviderTurnId | null = ProviderTurnId.make(
+        state.request.identity.providerTurnId,
+      );
+      if (disposition === "follow-up") {
+        if (seal === undefined) return yield* conflict;
+        const held =
+          heldBeforePlacement ||
+          restored?.queueHeld === true ||
+          source.status === "failed" ||
+          (yield* providerHostHoldsQueue(
+            projection.thread.providerInstanceId,
+            delivery.instanceId,
+          )) ||
+          (yield* projectionStore.hasRunInterruptRequest(threadId, source.id));
+        runId = followUp.runId;
+        nodeId = followUp.rootNodeId;
+        providerTurnId = null;
+        const queued = { ...base, runId, nodeId };
+        const providerThreadId = sourceAttempt.providerThreadId;
+        if (restored === undefined) {
+          events.push(
+            {
+              ...queued,
+              type: "run.updated",
+              payload: {
+                id: runId,
+                threadId,
+                ordinal: nextRunOrdinal(projection),
+                providerInstanceId: delivery.instanceId,
+                modelSelection: source.modelSelection,
+                providerThreadId,
+                userMessageId: messageId,
+                rootNodeId: nodeId,
+                activeAttemptId: followUp.attemptId,
+                status: "queued",
+                queueHeld: held,
+                queuePosition: followUp.queueOrdinal,
+                requestedAt: message.createdAt,
+                startedAt: null,
+                completedAt: null,
+                checkpointId: null,
+                contextHandoffId: null,
+                interactionMode: source.interactionMode ?? projection.thread.interactionMode,
+              },
+            },
+            {
+              ...queued,
+              type: "run-attempt.updated",
+              payload: {
+                id: followUp.attemptId,
+                runId,
+                attemptOrdinal: 1,
+                rootNodeId: nodeId,
+                providerInstanceId: delivery.instanceId,
+                providerThreadId,
+                providerTurnId: null,
+                reason: "initial",
+                status: "pending",
+                startedAt: null,
+                completedAt: null,
+              },
+            },
+            {
+              ...queued,
+              type: "node.updated",
+              payload: {
+                id: nodeId,
+                threadId,
+                runId,
+                parentNodeId: null,
+                rootNodeId: nodeId,
+                kind: "root_turn",
+                status: "pending",
+                countsForRun: true,
+                providerThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                runtimeRequestId: null,
+                checkpointScopeId: null,
+                startedAt: null,
+                completedAt: null,
+              },
+            },
+          );
+        } else {
+          const { steerWhenReadyRunId: _deferred, ...queuedRun } = restored;
+          const attempt = projection.attempts.find(({ id }) => id === followUp.attemptId);
+          const node = projection.nodes.find(({ id }) => id === nodeId);
+          if (attempt === undefined || node === undefined) return yield* conflict;
+          events.push(
+            {
+              ...queued,
+              type: "run.updated",
+              payload: { ...queuedRun, providerThreadId, queueHeld: held },
+            },
+            { ...queued, type: "run-attempt.updated", payload: { ...attempt, providerThreadId } },
+            { ...queued, type: "node.updated", payload: { ...node, providerThreadId } },
+          );
+        }
+        handoff = {
+          version: 1,
+          ...followUp,
+          steerEffectId: delivery.effectId,
+          linkedStartKey: seal.linkedStartKey,
+          binding: delivery.binding,
+          messageId,
+          held,
+        };
+      } else if (restored !== undefined) {
+        events.push(...queuedRunCancellationEvents(projection, restored, now));
+      }
+
+      const target = { ...base, runId, nodeId };
+      const updatedMessage = { ...message, runId, nodeId, updatedAt: now };
+      events.push(
+        { ...target, type: "message.updated", payload: updatedMessage },
+        {
+          ...target,
+          type: "turn-item.updated",
+          payload: {
+            ...item,
+            runId,
+            nodeId,
+            providerThreadId: sourceAttempt.providerThreadId,
+            providerTurnId,
+            inputIntent: disposition === "follow-up" ? "queued_turn" : item.inputIntent,
+            status:
+              disposition === "follow-up"
+                ? "pending"
+                : disposition === "placed"
+                  ? "completed"
+                  : "cancelled",
+            completedAt: disposition === "follow-up" ? null : now,
+            updatedAt: now,
+          },
+        },
+      );
+      yield* writeSystemEvents(events);
+      return handoff;
+    },
+  );
+
+  const commitProtectedSteer = Effect.fn("Orchestrator.commitProtectedSteer")(function* (
+    threadId: ThreadId,
+    owner: PiDurableRecoveryOwner,
+    proof: PiDurableDeliveryProof,
+  ) {
+    return yield* threadDispatch.withLock(
+      threadId,
+      eventSink
+        .commitPiDurableProtectedSteer(owner, proof, (state, disposition) =>
+          disposition === "queued"
+            ? Effect.succeed(undefined)
+            : writeProtectedSteerDisposition(
+                threadId,
+                state,
+                disposition,
+                proof.kind === "steer-seal" ? proof : undefined,
+                false,
+              ),
+        )
+        .pipe(
+          Effect.map((result) => result !== "conflict"),
+          Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
+        ),
+    );
+  });
+
+  const sealUnsentProtectedSteer = Effect.fn("Orchestrator.sealUnsentProtectedSteer")(function* (
+    threadId: ThreadId,
+    claim: PiDurableClaim,
+  ) {
+    return yield* threadDispatch.withLock(
+      threadId,
+      eventSink
+        .sealPiDurableUnsentProtectedSteer(claim, (state, proof, held) =>
+          writeProtectedSteerDisposition(threadId, state, "follow-up", proof, held).pipe(
+            Effect.flatMap((handoff) =>
+              handoff === undefined
+                ? Effect.fail(
+                    new OrchestratorProjectionError({
+                      threadId,
+                      cause: "A sealed steer requires its queued follow-up.",
+                    }),
+                  )
+                : Effect.succeed(handoff),
+            ),
+          ),
+        )
+        .pipe(
+          Effect.map((result) => result === "committed"),
+          Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
+        ),
+    );
+  });
 
   const completionDeliveryRun = (
     projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs">,
@@ -18545,6 +18808,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   return OrchestratorV2.of({
+    commitProtectedSteer,
+    sealUnsentProtectedSteer,
     resumeQueuedRuns,
     withProviderQueuesHeld,
     recoverDelegatedTasks,

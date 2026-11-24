@@ -1245,6 +1245,40 @@ it.effect("reserves a protected chat steer without a live provider session", () 
       commandId: CommandId.make("reconnecting-steer-replay"),
     });
     assert.isTrue(Option.isNone(yield* outbox.claimNext({ workerId })));
+    const owner = state!.source.owner!;
+    assert.isTrue(
+      yield* sink.authorizePiDurableProtectedSteer(
+        { effectId: claim.id, workerId, attemptCount: claim.attemptCount },
+        owner,
+      ),
+    );
+    const sent = (yield* sink.getPiDurableDelivery(claim.id))!;
+    const seal = {
+      version: 1,
+      kind: "steer-seal",
+      reason: "idle",
+      revision: 1,
+      binding: sent.binding,
+      identity: state!.request.identity,
+      fingerprint: sent.envelope!.fingerprint,
+      linkedStartKey: piDurableLinkedStartKey(claim.id),
+    } as const;
+    assert.isTrue(yield* orchestrator.commitProtectedSteer(stoppedThread, owner, seal));
+    assert.isTrue(yield* orchestrator.commitProtectedSteer(stoppedThread, owner, seal));
+    assert.include(yield* runFor(steer), {
+      id: state!.followUp.runId,
+      status: "queued",
+      queuePosition: 1,
+    });
+    assert.deepEqual(
+      yield* sink.getPiDurableLinkedSteerSeal(state!.followUp.runId, state!.followUp.attemptId),
+      seal,
+    );
+    const after = yield* orchestrator.getThreadProjection(stoppedThread);
+    assert.deepEqual(
+      after.messages.filter(({ id }) => id === steer.messageId).map(({ runId }) => runId),
+      [state!.followUp.runId],
+    );
   }).pipe(Effect.provide(layerQueue)),
 );
 
