@@ -1,8 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   classifyThreadTaskStopSummary,
-  findThreadTaskRowForSubagent,
-  selectThreadTaskAction,
+  resolveExactSubagentTaskAction,
   threadTaskSelectionPendingKey,
 } from "@t3tools/client-runtime/state/thread-tasks";
 import {
@@ -12,6 +11,7 @@ import {
   type OrchestrationV2GetNativeChildWorkResult,
   type OrchestrationV2NativeChildWork,
   type ThreadId,
+  type ThreadTaskGeneration,
   type ThreadTaskRowSelectionV1,
   type ThreadTasksRowV1,
 } from "@t3tools/contracts";
@@ -54,13 +54,16 @@ export function NativeChildWorkSheet(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly subagentId?: NodeId;
+  /** Same-observation generation proved by the transcript query; absent until WP1b/WP2b. */
+  readonly provenGeneration?: ThreadTaskGeneration | null;
   readonly onClose: () => void;
 }) {
   const gt = useGT();
   const insets = useSafeAreaInsets();
   const config = useEnvironmentServerConfig(props.environmentId);
-  const supportsTasks = config?.environment.capabilities.threadTasksV1 === true;
   const supportsTaskActions = config?.environment.capabilities.threadTaskActionsV1 === true;
+  const useExactStop =
+    supportsTaskActions && props.subagentId !== undefined && props.provenGeneration != null;
 
   const query = useEnvironmentQuery<OrchestrationV2GetNativeChildWorkResult, unknown>(
     orchestrationEnvironment.nativeChildWork({
@@ -72,7 +75,7 @@ export function NativeChildWorkSheet(props: {
     }),
   );
   const tasks = useTargetedThreadTasks(
-    props.subagentId !== undefined && (supportsTasks || supportsTaskActions)
+    useExactStop && props.subagentId !== undefined
       ? {
           environmentId: props.environmentId,
           threadId: props.threadId,
@@ -80,14 +83,17 @@ export function NativeChildWorkSheet(props: {
         }
       : null,
   );
-  const taskRow =
-    props.subagentId !== undefined && (supportsTasks || supportsTaskActions)
-      ? findThreadTaskRowForSubagent(tasks.view, props.subagentId)
-      : null;
   const taskAction =
-    supportsTaskActions && taskRow !== null
-      ? selectThreadTaskAction(tasks.state, taskRow.key)
+    useExactStop && props.subagentId !== undefined
+      ? resolveExactSubagentTaskAction(tasks.state, {
+          environmentId: props.environmentId,
+          threadId: props.threadId,
+          taskId: props.subagentId,
+          subtype: { kind: "native", work: "subagent" },
+          provenGeneration: props.provenGeneration,
+        })
       : null;
+  const taskRow = taskAction?.row ?? null;
 
   const children = query.data?.children;
   const canSteerAny = children?.some((child) => child.canSteer) === true;
@@ -136,7 +142,7 @@ export function NativeChildWorkSheet(props: {
             environmentId={props.environmentId}
             threadId={props.threadId}
             subagentId={props.subagentId}
-            supportsTaskActions={supportsTaskActions}
+            supportsTaskActions={useExactStop}
             taskRow={taskRow}
             taskSelection={taskAction?.selection ?? null}
             legacyStoppable={canSteerAny}

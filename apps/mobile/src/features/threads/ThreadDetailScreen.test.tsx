@@ -456,11 +456,57 @@ afterEach(() => {
 });
 
 describe("ThreadDetailScreen retained Tasks controls", () => {
-  it("mounts no targeted Force subscription until unresponsive, then dispatches Force immediately without confirm", async () => {
+  it("without a generation proof, does not mount Tasks for Force and keeps legacy Force stop", async () => {
+    mocks.runStop = { state: "unresponsive", runId: RunId.make("run-live") };
+    mocks.forceStopLegacy.mockResolvedValue({
+      _tag: "Success",
+      value: { outcome: "stopped", sharedWithThreadIds: [] },
+    });
     act(() => root.render(<ThreadDetailScreen {...makeProps()} />));
     expect(mocks.targetedCalls).toEqual([null]);
 
+    const forceAction = mocks.capturedFloatingStatus?.action;
+    expect(forceAction?.label).toBe("Force stop");
+    await act(async () => forceAction!.onPress());
+    expect(mocks.confirm).not.toHaveBeenCalled();
+    expect(mocks.applyTaskAction).not.toHaveBeenCalled();
+    expect(mocks.forceStopLegacy).toHaveBeenCalledExactlyOnceWith({
+      environmentId: EnvironmentId.make("env-local"),
+      input: { threadId: ThreadId.make("thread"), runId: RunId.make("run-live") },
+    });
+
+    // When threadForceStop is not advertised, no Force stop is offered without a generation proof.
+    act(() =>
+      root.render(
+        <ThreadDetailScreen
+          {...makeProps({
+            capabilities: {
+              repositoryIdentity: false,
+              threadTasksV1: true,
+              threadTaskActionsV1: true,
+            },
+          })}
+        />,
+      ),
+    );
+    expect(mocks.capturedFloatingStatus?.action).toBeNull();
+  });
+
+  it("with a proven attempt generation, mounts targeted Force only when unresponsive, rejects replaced attempts, and dispatches immediately", async () => {
+    const genLive = "2".repeat(64);
+    const genReplaced = "9".repeat(64);
+    act(() =>
+      root.render(<ThreadDetailScreen {...makeProps()} forceStopProvenGeneration={genLive} />),
+    );
+    expect(mocks.targetedCalls).toEqual([null]);
+
     mocks.runStop = { state: "unresponsive", runId: RunId.make("run-live") };
+    // Replaced attempt (mismatched generation) hides Force and does not fall back to legacy Force.
+    act(() =>
+      root.render(<ThreadDetailScreen {...makeProps()} forceStopProvenGeneration={genReplaced} />),
+    );
+    expect(mocks.capturedFloatingStatus?.action).toBeNull();
+
     mocks.applyTaskAction.mockResolvedValue({
       kind: "receipt",
       receipt: {
@@ -480,7 +526,9 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
         },
       },
     });
-    act(() => root.render(<ThreadDetailScreen {...makeProps()} />));
+    act(() =>
+      root.render(<ThreadDetailScreen {...makeProps()} forceStopProvenGeneration={genLive} />),
+    );
     expect(mocks.targetedCalls.at(-1)).toEqual({
       environmentId: EnvironmentId.make("env-local"),
       threadId: ThreadId.make("thread"),
@@ -499,6 +547,7 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
         kind: "row",
         action: "forceStop",
         locator: { kind: "run", runId: RunId.make("run-live") },
+        expectedGeneration: genLive,
       }),
     });
     expect(mocks.forceStopLegacy).not.toHaveBeenCalled();
@@ -604,6 +653,7 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
       root.render(
         <ThreadDetailScreen
           {...makeProps()}
+          forceStopProvenGeneration={"2".repeat(64)}
           connectionStateLabel="offline"
           connectionError="Lost connection"
         />,

@@ -11,6 +11,7 @@ import {
   NodeId,
   ThreadId,
   type OrchestrationV2GetNativeChildWorkResult,
+  type ThreadTasksRowV1,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { act, type ReactNode } from "react";
@@ -25,6 +26,7 @@ const { Slot, mocks } = vi.hoisted(() => ({
       boolean | undefined
     >,
     tasksState: null as ThreadTasksState | null,
+    targetedCalls: [] as Array<unknown>,
     canApplyTaskAction: true,
     taskPending: false,
     taskFeedback: null as ThreadTaskActionFeedback | null,
@@ -110,7 +112,8 @@ vi.mock("../../state/use-atom-command", () => ({
     cmd.key === "interrupt" ? mocks.interrupt : mocks.steer,
 }));
 vi.mock("../../state/threadTasks", () => ({
-  useTargetedThreadTasks: () => {
+  useTargetedThreadTasks: (target: unknown) => {
+    mocks.targetedCalls.push(target);
     const state = mocks.tasksState ?? initialThreadTasksState;
     return { state, view: selectThreadTasks(state) };
   },
@@ -135,6 +138,7 @@ beforeEach(() => {
   root = createRoot(container);
   mocks.capabilities = { threadTasksV1: true, threadTaskActionsV1: true };
   mocks.tasksState = reduceThreadTasksFixture(threadTasksFixtures.local);
+  mocks.targetedCalls.length = 0;
   mocks.canApplyTaskAction = true;
   mocks.taskPending = false;
   mocks.taskFeedback = null;
@@ -160,8 +164,71 @@ afterEach(() => {
   act(() => root.unmount());
 });
 
+const OMP_GEN = (103).toString(16).padStart(64, "0");
+
+function makeSheetTasksState(
+  rows: ReadonlyArray<ThreadTasksRowV1>,
+  environmentId = EnvironmentId.make("local-owner"),
+): ThreadTasksState {
+  return reduceThreadTasksFixture({
+    owner: { environmentId, threadId: ThreadId.make("thread") },
+    mode: "targeted",
+    frames: [
+      {
+        version: 1,
+        epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
+        revision: 1,
+        kind: "reset",
+        ownerAvailability: "complete",
+        totalCount: rows.length,
+      },
+      {
+        version: 1,
+        epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
+        revision: 1,
+        kind: "rows",
+        index: 0,
+        entries: rows.map((row) => ({ kind: "row" as const, row })),
+      },
+      {
+        version: 1,
+        epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
+        revision: 1,
+        kind: "ready",
+        totalCount: rows.length,
+        finalChunkIndex: 0,
+      },
+    ],
+  });
+}
+
 describe("NativeChildWorkSheet", () => {
-  it("shows OMP nested-work disposal notice and dispatches Stop immediately while Send is busy", async () => {
+  it("without a generation proof, does not subscribe to Tasks or dispatch exact Stop and keeps legacy Stop", async () => {
+    mocks.interrupt.mockResolvedValue({ _tag: "Success" });
+    act(() =>
+      root.render(
+        <NativeChildWorkSheet
+          environmentId={EnvironmentId.make("local-owner")}
+          threadId={ThreadId.make("thread")}
+          subagentId={NodeId.make("omp-native-child")}
+          onClose={() => {}}
+        />,
+      ),
+    );
+    expect(mocks.targetedCalls).toEqual([null]);
+    expect(container.textContent).not.toContain("also disposes its nested work");
+
+    const stopBtn = button("Stop subagent")!;
+    expect(stopBtn.disabled).toBe(false);
+    await act(async () => stopBtn.click());
+    expect(mocks.applyTaskAction).not.toHaveBeenCalled();
+    expect(mocks.interrupt).toHaveBeenCalledExactlyOnceWith({
+      environmentId: EnvironmentId.make("local-owner"),
+      input: { threadId: ThreadId.make("thread"), subagentId: NodeId.make("omp-native-child") },
+    });
+  });
+
+  it("with a proven native subagent generation, shows OMP disposal notice and dispatches Stop immediately while Send is busy", async () => {
     let resolveSteer!: (value: unknown) => void;
     mocks.steer.mockReturnValue(new Promise((resolve) => (resolveSteer = resolve)));
     const receipt = {
@@ -188,9 +255,10 @@ describe("NativeChildWorkSheet", () => {
     act(() =>
       root.render(
         <NativeChildWorkSheet
-          environmentId={EnvironmentId.make("env-local")}
+          environmentId={EnvironmentId.make("local-owner")}
           threadId={ThreadId.make("thread")}
           subagentId={NodeId.make("omp-native-child")}
+          provenGeneration={OMP_GEN}
           onClose={() => {}}
         />,
       ),
@@ -216,18 +284,86 @@ describe("NativeChildWorkSheet", () => {
     await act(async () => stopBtn.click());
 
     expect(mocks.applyTaskAction).toHaveBeenCalledExactlyOnceWith({
-      environmentId: EnvironmentId.make("env-local"),
+      environmentId: EnvironmentId.make("local-owner"),
       threadId: ThreadId.make("thread"),
       selection: expect.objectContaining({
         kind: "row",
         action: "stopNativeChild",
         locator: { kind: "subagent", taskId: NodeId.make("omp-native-child") },
+        expectedGeneration: OMP_GEN,
       }),
     });
     expect(container.textContent).toContain("already ended");
     expect(mocks.refresh).toHaveBeenCalledTimes(1);
 
     await act(async () => resolveSteer({ _tag: "Success" }));
+  });
+
+  it("rejects workflow, delegate, and mismatched A-to-B generations in NativeChildWorkSheet without legacy fallback", () => {
+    const genA = "a".repeat(64);
+    const genB = "b".repeat(64);
+    const taskId = NodeId.make("omp-native-child");
+
+    // Workflow row with matching generation is rejected (sheet only permits native subagent stopNativeChild).
+    mocks.tasksState = makeSheetTasksState([
+      {
+        key: "1".repeat(64),
+        kind: "native",
+        work: "workflow",
+        status: "running",
+        subagent: { kind: "subagent", taskId },
+        control: {
+          kind: "row",
+          action: "stopWorkflow",
+          locator: { kind: "subagent", taskId },
+          expectedGeneration: genA,
+        },
+      },
+    ]);
+    act(() =>
+      root.render(
+        <NativeChildWorkSheet
+          environmentId={EnvironmentId.make("local-owner")}
+          threadId={ThreadId.make("thread")}
+          subagentId={taskId}
+          provenGeneration={genA}
+          onClose={() => {}}
+        />,
+      ),
+    );
+    expect(button("Stop subagent")).toBeUndefined();
+    expect(button("Stop workflow")).toBeUndefined();
+
+    // A-to-B generation mismatch (Tasks moved to genB while transcript proves genA) hides Stop.
+    mocks.tasksState = makeSheetTasksState([
+      {
+        key: "1".repeat(64),
+        kind: "native",
+        work: "subagent",
+        status: "running",
+        disposesNestedWork: true,
+        subagent: { kind: "subagent", taskId },
+        control: {
+          kind: "row",
+          action: "stopNativeChild",
+          locator: { kind: "subagent", taskId },
+          expectedGeneration: genB,
+        },
+      },
+    ]);
+    act(() =>
+      root.render(
+        <NativeChildWorkSheet
+          environmentId={EnvironmentId.make("local-owner")}
+          threadId={ThreadId.make("thread")}
+          subagentId={taskId}
+          provenGeneration={genA}
+          onClose={() => {}}
+        />,
+      ),
+    );
+    expect(button("Stop subagent")).toBeUndefined();
+    expect(container.textContent).not.toContain("also disposes its nested work");
   });
 
   it("allows read-only OMP child inspection without rendering a Stop button", () => {

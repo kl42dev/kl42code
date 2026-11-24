@@ -178,8 +178,7 @@ import { threadStreamHaptics } from "./threadStreamHaptics";
 import { useAtomCommand } from "../../state/use-atom-command";
 import {
   classifyThreadTaskStopSummary,
-  findThreadTaskRowForForceStop,
-  selectThreadTaskAction,
+  resolveExactForceStopTaskAction,
   threadTaskSelectionPendingKey,
 } from "@t3tools/client-runtime/state/thread-tasks";
 import {
@@ -243,7 +242,7 @@ import type { ThreadContentPresentation } from "./threadContentPresentation";
 import { resolveThreadFeedSubmissionAnchor } from "./thread-feed-scroll-position";
 import { useOpenLinkedThread } from "./useOpenLinkedThread";
 import { useGlobalVoiceInput } from "../voice-input/VoiceInputProvider";
-import type { OrchestrationV2ProviderSession } from "@t3tools/contracts";
+import type { OrchestrationV2ProviderSession, ThreadTaskGeneration } from "@t3tools/contracts";
 import { voiceInputBlocksSubmission } from "@t3tools/client-runtime/voice-input";
 
 export interface ThreadDetailScreenProps {
@@ -305,6 +304,8 @@ export interface ThreadDetailScreenProps {
   readonly resolveDelivery?: ThreadComposerProps["resolveDelivery"];
   readonly activeRunTarget?: ComposerRunTarget | null;
   readonly stopPending?: boolean;
+  /** Same-observation attempt generation proved by the unresponsive banner; absent until WP1b/WP2b. */
+  readonly forceStopProvenGeneration?: ThreadTaskGeneration | null;
   readonly isSavingQueuedEdit: boolean;
   readonly onCancelQueuedRunEdit: () => void;
   readonly onRemoveQueuedEditAttachment: (attachmentId: string) => void;
@@ -617,9 +618,10 @@ function ThreadDetailBody(
     runStop.state === "unresponsive" &&
     contentPresentationKind === "ready";
   const forceRunId = runStop?.runId;
-  // Mount a narrow targeted Force subscription only while the unresponsive banner is shown.
+  // Exact Force stop requires attempt generation proof from the same observation as the banner.
+  const useExactForceStop = supportsTaskActions && props.forceStopProvenGeneration != null;
   const forceTasks = useTargetedThreadTasks(
-    forceBannerVisible && supportsTaskActions && forceRunId !== undefined
+    useExactForceStop && forceBannerVisible && forceRunId !== undefined
       ? {
           environmentId: props.environmentId,
           threadId: props.selectedThread.id,
@@ -627,16 +629,18 @@ function ThreadDetailBody(
         }
       : null,
   );
-  const forceTaskRow =
-    forceBannerVisible && supportsTaskActions
-      ? findThreadTaskRowForForceStop(forceTasks.view, forceRunId)
-      : null;
   const forceTaskAction =
-    forceTaskRow === null ? null : selectThreadTaskAction(forceTasks.state, forceTaskRow.key);
-  const forceSelection =
-    forceTaskAction?.selection.action === "forceStop" ? forceTaskAction.selection : null;
+    useExactForceStop && forceBannerVisible
+      ? resolveExactForceStopTaskAction(forceTasks.state, {
+          environmentId: props.environmentId,
+          threadId: props.selectedThread.id,
+          runId: forceRunId,
+          provenGeneration: props.forceStopProvenGeneration,
+        })
+      : null;
+  const forceSelection = forceTaskAction?.selection ?? null;
   const canForceStopTasks = useThreadTaskActionPermission(
-    forceBannerVisible && supportsTaskActions ? props.environmentId : null,
+    useExactForceStop && forceBannerVisible ? props.environmentId : null,
     forceSelection,
   );
   const forcePendingKey =
@@ -653,15 +657,15 @@ function ThreadDetailBody(
     useAtomValue(orchestrationEnvironment.forceStopThread.permissionAtom(props.environmentId)) &&
     props.serverConfig?.environment.capabilities.threadForceStop === true &&
     forceRunId !== undefined;
-  const canForceStop = supportsTaskActions
+  const canForceStop = useExactForceStop
     ? forceSelection !== null && canForceStopTasks
     : canForceStopLegacy;
   const [forceStoppingKey, setForceStoppingKey] = useState<string | null>(null);
-  const forceStopping = supportsTaskActions
+  const forceStopping = useExactForceStop
     ? forceTaskPending
     : forceStoppingKey === selectedThreadKey;
   const forceStop = async () => {
-    if (supportsTaskActions) {
+    if (useExactForceStop) {
       if (forceSelection === null || forceTaskPending) return;
       const outcome = await applyTaskAction({
         environmentId: props.environmentId,

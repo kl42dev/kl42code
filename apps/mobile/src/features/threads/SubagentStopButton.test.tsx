@@ -13,6 +13,7 @@ import {
   RunId,
   ThreadId,
   type OrchestrationV2Subagent,
+  type ThreadTasksRowV1,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { act, type ReactNode } from "react";
@@ -150,8 +151,80 @@ afterEach(() => {
   act(() => root.unmount());
 });
 
+const OMP_GEN = (103).toString(16).padStart(64, "0");
+
+function makeTasksState(
+  rows: ReadonlyArray<ThreadTasksRowV1>,
+  environmentId = EnvironmentId.make("env-local"),
+): ThreadTasksState {
+  return reduceThreadTasksFixture({
+    owner: { environmentId, threadId: ThreadId.make("thread") },
+    mode: "targeted",
+    frames: [
+      {
+        version: 1,
+        epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
+        revision: 1,
+        kind: "reset",
+        ownerAvailability: "complete",
+        totalCount: rows.length,
+      },
+      {
+        version: 1,
+        epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
+        revision: 1,
+        kind: "rows",
+        index: 0,
+        entries: rows.map((row) => ({ kind: "row" as const, row })),
+      },
+      {
+        version: 1,
+        epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
+        revision: 1,
+        kind: "ready",
+        totalCount: rows.length,
+        finalChunkIndex: 0,
+      },
+    ],
+  });
+}
+
 describe("SubagentStopButton", () => {
-  it("dispatches the captured Tasks selection immediately without confirmation and surfaces stale receipts", async () => {
+  it("without a generation proof, does not mount Tasks or dispatch exact Stop and keeps legacy Stop", async () => {
+    mocks.interruptTurnLegacy.mockResolvedValue({ _tag: "Success" });
+    const subagent = makeSubagent();
+    act(() =>
+      root.render(
+        <SubagentStopButton environmentId={EnvironmentId.make("env-local")} subagent={subagent} />,
+      ),
+    );
+    expect(mocks.targetedCalls).toEqual([null]);
+
+    const btn = container.querySelector("button");
+    expect(btn).not.toBeNull();
+    await act(async () => btn!.click());
+    expect(mocks.confirm).not.toHaveBeenCalled();
+    expect(mocks.applyTaskAction).not.toHaveBeenCalled();
+    expect(mocks.interruptTurnLegacy).toHaveBeenCalledExactlyOnceWith({
+      environmentId: EnvironmentId.make("env-local"),
+      input: { threadId: ThreadId.make("thread"), subagentId: NodeId.make("omp-native-child") },
+    });
+
+    // Missing run on a legacy native subagent shows no Stop.
+    const missingRun = makeSubagent({ runId: null });
+    act(() =>
+      root.render(
+        <SubagentStopButton
+          environmentId={EnvironmentId.make("env-local")}
+          subagent={missingRun}
+        />,
+      ),
+    );
+    expect(container.querySelector("button")).toBeNull();
+  });
+
+  it("with a matching generation proof, dispatches exact Stop immediately and enforces A-to-B, subtype, ownership, and exact labels", async () => {
+    const localOwner = EnvironmentId.make("local-owner");
     mocks.applyTaskAction.mockResolvedValue({
       kind: "receipt",
       receipt: {
@@ -174,51 +247,184 @@ describe("SubagentStopButton", () => {
     const subagent = makeSubagent();
     act(() =>
       root.render(
-        <SubagentStopButton environmentId={EnvironmentId.make("env-local")} subagent={subagent} />,
+        <SubagentStopButton
+          environmentId={localOwner}
+          subagent={subagent}
+          provenGeneration={OMP_GEN}
+        />,
       ),
     );
     expect(mocks.targetedCalls).toContainEqual({
-      environmentId: EnvironmentId.make("env-local"),
+      environmentId: localOwner,
       threadId: ThreadId.make("thread"),
       targets: [{ kind: "subagent", taskId: NodeId.make("omp-native-child") }],
     });
 
     const btn = container.querySelector("button");
-    expect(btn).not.toBeNull();
+    expect(btn?.getAttribute("aria-label")).toBe("Stop agent Inspect cache");
     await act(async () => btn!.click());
 
     expect(mocks.confirm).not.toHaveBeenCalled();
     expect(mocks.applyTaskAction).toHaveBeenCalledExactlyOnceWith({
-      environmentId: EnvironmentId.make("env-local"),
+      environmentId: localOwner,
       threadId: ThreadId.make("thread"),
       selection: expect.objectContaining({
         kind: "row",
         action: "stopNativeChild",
         locator: { kind: "subagent", taskId: NodeId.make("omp-native-child") },
+        expectedGeneration: OMP_GEN,
       }),
     });
     expect(mocks.interruptTurnLegacy).not.toHaveBeenCalled();
     expect(mocks.stopWorkflowLegacy).not.toHaveBeenCalled();
     expect(mocks.alert).toHaveBeenCalledTimes(1);
+
+    // A-to-B arrival order 1: Tasks cut moves to genB while subagent still proves genA -> hidden (no legacy fallback).
+    const genA = "a".repeat(64);
+    const genB = "b".repeat(64);
+    mocks.tasksState = makeTasksState(
+      [
+        {
+          key: "1".repeat(64),
+          kind: "native",
+          work: "subagent",
+          status: "running",
+          subagent: { kind: "subagent", taskId: NodeId.make("omp-native-child") },
+          control: {
+            kind: "row",
+            action: "stopNativeChild",
+            locator: { kind: "subagent", taskId: NodeId.make("omp-native-child") },
+            expectedGeneration: genB,
+          },
+        },
+      ],
+      localOwner,
+    );
+    act(() =>
+      root.render(
+        <SubagentStopButton
+          environmentId={localOwner}
+          subagent={subagent}
+          provenGeneration={genA}
+        />,
+      ),
+    );
+    expect(container.querySelector("button")).toBeNull();
+
+    // A-to-B arrival order 2: subagent proves genB while Tasks cut still has genA -> hidden.
+    mocks.tasksState = makeTasksState(
+      [
+        {
+          key: "1".repeat(64),
+          kind: "native",
+          work: "subagent",
+          status: "running",
+          subagent: { kind: "subagent", taskId: NodeId.make("omp-native-child") },
+          control: {
+            kind: "row",
+            action: "stopNativeChild",
+            locator: { kind: "subagent", taskId: NodeId.make("omp-native-child") },
+            expectedGeneration: genA,
+          },
+        },
+      ],
+      localOwner,
+    );
+    act(() =>
+      root.render(
+        <SubagentStopButton
+          environmentId={localOwner}
+          subagent={subagent}
+          provenGeneration={genB}
+        />,
+      ),
+    );
+    expect(container.querySelector("button")).toBeNull();
+
+    // Queued delegate uses exact "Remove" label (not "Stop agent") and rejects remote/local mismatch.
+    const queuedDelegate = makeSubagent({
+      id: NodeId.make("delegate-1"),
+      origin: "app_owned",
+      childThreadId: ThreadId.make("child-1"),
+      status: "pending",
+      title: "Queued worker",
+    });
+    mocks.tasksState = makeTasksState(
+      [
+        {
+          key: "2".repeat(64),
+          kind: "delegate",
+          status: "queued",
+          subagent: { kind: "subagent", taskId: NodeId.make("delegate-1") },
+          control: {
+            kind: "row",
+            action: "removeQueuedDelegate",
+            locator: { kind: "subagent", taskId: NodeId.make("delegate-1") },
+            expectedGeneration: genA,
+          },
+        },
+      ],
+      localOwner,
+    );
+    act(() =>
+      root.render(
+        <SubagentStopButton
+          environmentId={localOwner}
+          subagent={queuedDelegate}
+          provenGeneration={genA}
+        />,
+      ),
+    );
+    expect(container.querySelector("button")?.getAttribute("aria-label")).toBe(
+      "Remove Queued worker",
+    );
+
+    // Same row is rejected for a remote delegate projection.
+    const remoteDelegate = makeSubagent({
+      id: NodeId.make("delegate-1"),
+      origin: "app_owned",
+      remoteChild: {
+        environmentId: EnvironmentId.make("env-remote"),
+        threadId: ThreadId.make("remote-child"),
+      },
+      status: "pending",
+      title: "Remote worker",
+    });
+    act(() =>
+      root.render(
+        <SubagentStopButton
+          environmentId={localOwner}
+          subagent={remoteDelegate}
+          provenGeneration={genA}
+        />,
+      ),
+    );
+    expect(container.querySelector("button")).toBeNull();
   });
 
-  it("does not subscribe for ended subagents and never falls back to legacy Stop on Tasks-capable servers", () => {
+  it("does not subscribe for ended subagents and never falls back to legacy Stop when exact Stop is proven read-only", () => {
+    const localOwner = EnvironmentId.make("local-owner");
     const completed = makeSubagent({ status: "completed" });
     act(() =>
       root.render(
-        <SubagentStopButton environmentId={EnvironmentId.make("env-local")} subagent={completed} />,
+        <SubagentStopButton
+          environmentId={localOwner}
+          subagent={completed}
+          provenGeneration={OMP_GEN}
+        />,
       ),
     );
     expect(mocks.targetedCalls).toEqual([null]);
     expect(container.querySelector("button")).toBeNull();
 
-    // Active read-only OMP child on Tasks-capable server hides Stop (no legacy fallback).
+    // Active read-only OMP child with a generation proof hides Stop (no legacy fallback).
     const readOnlyChild = makeSubagent({ id: NodeId.make("omp-read-only-child") });
     act(() =>
       root.render(
         <SubagentStopButton
-          environmentId={EnvironmentId.make("env-local")}
+          environmentId={localOwner}
           subagent={readOnlyChild}
+          provenGeneration={OMP_GEN}
         />,
       ),
     );

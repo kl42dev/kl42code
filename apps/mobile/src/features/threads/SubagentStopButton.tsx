@@ -2,14 +2,16 @@ import { useAtomValue } from "@effect/atom-react";
 import { isActiveSubagentStatus } from "@t3tools/client-runtime/state/subagentRuntime";
 import {
   classifyThreadTaskStopSummary,
-  findThreadTaskRowForSubagent,
-  selectThreadTaskAction,
+  resolveExactSubagentTaskAction,
   threadTaskSelectionPendingKey,
+  type ThreadTaskSubagentTargetSubtype,
 } from "@t3tools/client-runtime/state/thread-tasks";
 import {
   AuthOrchestrationOperateScope,
   type EnvironmentId,
   type OrchestrationV2Subagent,
+  type ThreadTaskAction,
+  type ThreadTaskGeneration,
 } from "@t3tools/contracts";
 import { useGT, useMessages } from "gt-react-native";
 import { useState } from "react";
@@ -37,9 +39,50 @@ import {
   threadTaskReceiptSummaryLabel,
 } from "./threadTasksPresentation";
 
+function subagentTargetSubtype(
+  subagent: Pick<OrchestrationV2Subagent, "origin" | "remoteChild" | "workflow">,
+): ThreadTaskSubagentTargetSubtype {
+  if (subagent.origin === "app_owned") {
+    return {
+      kind: "delegate",
+      ownership: subagent.remoteChild !== undefined ? "remote" : "local",
+    };
+  }
+  return {
+    kind: "native",
+    work: subagent.workflow !== undefined ? "workflow" : "subagent",
+  };
+}
+
+function exactActionAccessibilityLabel(
+  action: ThreadTaskAction,
+  label: string,
+  stopping: boolean,
+  gt: ReturnType<typeof useGT>,
+): string {
+  switch (action) {
+    case "removeQueuedDelegate":
+    case "removeQueuedRemoteDelegate":
+      return stopping ? gt("Removing {label}", { label }) : gt("Remove {label}", { label });
+    case "cancelDelegateStart":
+    case "cancelRemoteDelegateStart":
+      return stopping ? gt("Cancelling {label}", { label }) : gt("Cancel {label}", { label });
+    case "stopWorkflow":
+      return stopping
+        ? gt("Stopping workflow {label}", { label })
+        : gt("Stop workflow {label}", { label });
+    default:
+      return stopping
+        ? gt("Stopping agent {label}", { label })
+        : gt("Stop agent {label}", { label });
+  }
+}
+
 export function SubagentStopButton(props: {
   readonly environmentId: EnvironmentId;
   readonly subagent: OrchestrationV2Subagent;
+  /** Same-observation generation proved by the subagent projection; absent until WP1b/WP2b. */
+  readonly provenGeneration?: ThreadTaskGeneration | null;
   readonly className?: string;
 }) {
   const gt = useGT();
@@ -47,10 +90,11 @@ export function SubagentStopButton(props: {
   const config = useEnvironmentServerConfig(props.environmentId);
   const supportsTaskActions = config?.environment.capabilities.threadTaskActionsV1 === true;
   const active = isActiveSubagentStatus(props.subagent.status);
+  // Exact Stop requires generation proof from the same observation as the rendered row.
+  const useExactStop = supportsTaskActions && props.provenGeneration != null;
 
-  // Mount a narrow targeted Tasks subscription only while an active subagent row is rendered.
   const tasks = useTargetedThreadTasks(
-    supportsTaskActions && active
+    useExactStop && active
       ? {
           environmentId: props.environmentId,
           threadId: props.subagent.threadId,
@@ -58,14 +102,19 @@ export function SubagentStopButton(props: {
         }
       : null,
   );
-  const taskRow =
-    supportsTaskActions && active
-      ? findThreadTaskRowForSubagent(tasks.view, props.subagent.id)
+  const taskAction =
+    useExactStop && active
+      ? resolveExactSubagentTaskAction(tasks.state, {
+          environmentId: props.environmentId,
+          threadId: props.subagent.threadId,
+          taskId: props.subagent.id,
+          subtype: subagentTargetSubtype(props.subagent),
+          provenGeneration: props.provenGeneration,
+        })
       : null;
-  const taskAction = taskRow === null ? null : selectThreadTaskAction(tasks.state, taskRow.key);
   const taskSelection = taskAction?.selection ?? null;
   const canApplyTaskAction = useThreadTaskActionPermission(
-    supportsTaskActions ? props.environmentId : null,
+    useExactStop ? props.environmentId : null,
     taskSelection,
   );
   const taskPendingKey =
@@ -75,8 +124,8 @@ export function SubagentStopButton(props: {
   const taskPending = useThreadTaskActionPending(taskPendingKey);
   const applyTaskAction = useApplyThreadTaskAction();
 
-  // Legacy path (older servers without threadTaskActionsV1): separate workflow vs subagent permissions.
-  const legacyTarget = supportsTaskActions ? null : resolveSubagentStopTarget(props.subagent);
+  // Legacy path when exact Stop is unavailable or lacks generation proof.
+  const legacyTarget = useExactStop ? null : resolveSubagentStopTarget(props.subagent);
   const canStopWorkflowLegacy = useAtomValue(
     orchestrationEnvironment.stopWorkflow.permissionAtom(props.environmentId),
   );
@@ -88,7 +137,7 @@ export function SubagentStopButton(props: {
   const interruptTurn = useAtomCommand(threadEnvironment.interruptTurn);
   const [legacyStopping, setLegacyStopping] = useState(false);
 
-  if (supportsTaskActions) {
+  if (useExactStop) {
     if (taskSelection === null || !canApplyTaskAction) return null;
   } else {
     const canStopLegacy =
@@ -97,16 +146,16 @@ export function SubagentStopButton(props: {
     if (legacyTarget === null || !canStopLegacy) return null;
   }
 
-  const workflow = supportsTaskActions
-    ? taskSelection?.action === "stopWorkflow" || props.subagent.workflow !== undefined
+  const workflow = useExactStop
+    ? taskSelection?.action === "stopWorkflow"
     : legacyTarget?.kind === "workflow";
-  const stopping = supportsTaskActions ? taskPending : legacyStopping;
+  const stopping = useExactStop ? taskPending : legacyStopping;
   const label =
     props.subagent.workflow?.name ??
     resolveSubagentRowPresentation(props.subagent, false, messages).title;
 
   const stop = async () => {
-    if (supportsTaskActions) {
+    if (useExactStop) {
       if (taskSelection === null || taskPending) return;
       const outcome = await applyTaskAction({
         environmentId: props.environmentId,
@@ -114,8 +163,18 @@ export function SubagentStopButton(props: {
         selection: taskSelection,
       });
       if (outcome.kind === "error") {
+        const errorTitle =
+          taskSelection.action === "removeQueuedDelegate" ||
+          taskSelection.action === "removeQueuedRemoteDelegate"
+            ? gt("Could not remove agent")
+            : taskSelection.action === "cancelDelegateStart" ||
+                taskSelection.action === "cancelRemoteDelegateStart"
+              ? gt("Could not cancel agent")
+              : workflow
+                ? gt("Could not stop workflow")
+                : gt("Could not stop agent");
         Dialog.alert(
-          workflow ? gt("Could not stop workflow") : gt("Could not stop agent"),
+          errorTitle,
           threadTaskFeedbackMessage({ kind: "error", reason: outcome.reason }, messages),
         );
       } else if (outcome.kind === "receipt") {
@@ -140,20 +199,23 @@ export function SubagentStopButton(props: {
     }
   };
 
+  const accessibilityLabel =
+    useExactStop && taskSelection !== null
+      ? exactActionAccessibilityLabel(taskSelection.action, label, stopping, gt)
+      : workflow
+        ? stopping
+          ? gt("Stopping workflow {label}", { label })
+          : gt("Stop workflow {label}", { label })
+        : stopping
+          ? gt("Stopping agent {label}", { label })
+          : gt("Stop agent {label}", { label });
+
   return (
     <View className={props.className}>
       <IconButton
         icon="stop.fill"
         variant="danger"
-        accessibilityLabel={
-          workflow
-            ? stopping
-              ? gt("Stopping workflow {label}", { label })
-              : gt("Stop workflow {label}", { label })
-            : stopping
-              ? gt("Stopping agent {label}", { label })
-              : gt("Stop agent {label}", { label })
-        }
+        accessibilityLabel={accessibilityLabel}
         disabled={stopping}
         onPress={() => void stop()}
       />

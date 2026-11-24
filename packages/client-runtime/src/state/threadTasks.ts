@@ -10,6 +10,8 @@ import {
   type GetThreadTaskStopInputV1,
   type NodeId,
   type RunId,
+  type ThreadTaskAction,
+  type ThreadTaskGeneration,
   type ThreadTaskKey,
   type ThreadTaskLocator,
   type ThreadTaskRequestId,
@@ -536,12 +538,52 @@ function allViewRows(
   return rows;
 }
 
+/** @public Subtype and ownership classification for correlating retained subagent controls. */
+export type ThreadTaskSubagentTargetSubtype =
+  | { readonly kind: "native"; readonly work: "subagent" | "workflow" }
+  | { readonly kind: "delegate"; readonly ownership: "local" | "remote" };
+
+function matchesSubagentSubtype(
+  row: ThreadTasksRowV1,
+  subtype: ThreadTaskSubagentTargetSubtype,
+): boolean {
+  if (subtype.kind === "native") {
+    return row.kind === "native" && row.work === subtype.work;
+  }
+  return row.kind === "delegate";
+}
+
+function matchesSubagentAction(
+  action: ThreadTaskAction,
+  subtype: ThreadTaskSubagentTargetSubtype,
+): boolean {
+  if (subtype.kind === "native") {
+    return subtype.work === "workflow" ? action === "stopWorkflow" : action === "stopNativeChild";
+  }
+  if (subtype.ownership === "remote") {
+    return (
+      action === "removeQueuedRemoteDelegate" ||
+      action === "cancelRemoteDelegateStart" ||
+      action === "interruptRemoteDelegatedTurn"
+    );
+  }
+  return (
+    action === "removeQueuedDelegate" ||
+    action === "cancelDelegateStart" ||
+    action === "interruptDelegatedTurn"
+  );
+}
+
 /** @public Correlates a retained subagent or workflow control to its Tasks row via `subagent` identity first. */
 export function findThreadTaskRowForSubagent(
   view: Pick<ThreadTasksView, "rows" | "childrenByParent">,
   taskId: NodeId,
+  subtype?: ThreadTaskSubagentTargetSubtype,
 ): ThreadTasksRowV1 | null {
-  const rows = allViewRows(view);
+  const rows =
+    subtype === undefined
+      ? allViewRows(view)
+      : allViewRows(view).filter((row) => matchesSubagentSubtype(row, subtype));
   return (
     rows.find(
       (row) =>
@@ -558,25 +600,101 @@ export function findThreadTaskRowForSubagent(
   );
 }
 
-/** @public Correlates an unresponsive Force banner to its captured `forceStop` row without guessing across runs. */
+/** @public Correlates an unresponsive Force banner to its captured `forceStop` row for an explicit run ID. */
 export function findThreadTaskRowForForceStop(
   view: Pick<ThreadTasksView, "rows" | "childrenByParent">,
-  runId?: RunId,
+  runId: RunId | undefined,
 ): ThreadTasksRowV1 | null {
-  const rows = allViewRows(view).filter(
-    (row) => row.control.kind === "row" && row.control.action === "forceStop",
+  if (runId === undefined) return null;
+  return (
+    allViewRows(view).find(
+      (row) =>
+        row.kind === "run" &&
+        row.control.kind === "row" &&
+        row.control.action === "forceStop" &&
+        row.control.locator.kind === "run" &&
+        row.control.locator.runId === runId,
+    ) ?? null
   );
-  if (runId !== undefined) {
-    return (
-      rows.find(
-        (row) =>
-          row.control.kind === "row" &&
-          row.control.locator.kind === "run" &&
-          row.control.locator.runId === runId,
-      ) ?? null
-    );
+}
+
+/** @public Verified exact action paired with the authoritative row it came from. */
+export type ThreadTaskExactActionResolution = Owner & {
+  readonly row: ThreadTasksRowV1;
+  readonly selection: ThreadTaskRowSelectionV1;
+};
+
+/**
+ * @public Resolves an exact retained subagent/workflow action only when owner, subtype,
+ * and same-observation `expectedGeneration` all match the live Tasks cut.
+ */
+export function resolveExactSubagentTaskAction(
+  state: ThreadTasksState,
+  input: {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly taskId: NodeId;
+    readonly subtype: ThreadTaskSubagentTargetSubtype;
+    readonly provenGeneration: ThreadTaskGeneration | null | undefined;
+  },
+): ThreadTaskExactActionResolution | null {
+  if (input.provenGeneration == null) return null;
+  if (
+    state.owner === null ||
+    state.owner.environmentId !== input.environmentId ||
+    state.owner.threadId !== input.threadId
+  ) {
+    return null;
   }
-  return rows.length === 1 ? (rows[0] ?? null) : null;
+  const row = findThreadTaskRowForSubagent(selectThreadTasks(state), input.taskId, input.subtype);
+  if (row === null) return null;
+  const selected = selectThreadTaskAction(state, row.key);
+  if (selected === null) return null;
+  if (
+    selected.selection.locator.kind !== "subagent" ||
+    selected.selection.locator.taskId !== input.taskId
+  ) {
+    return null;
+  }
+  if (!matchesSubagentAction(selected.selection.action, input.subtype)) return null;
+  if (selected.selection.expectedGeneration !== input.provenGeneration) return null;
+  return { ...selected, row };
+}
+
+/**
+ * @public Resolves an exact retained Force stop action only when owner, run ID,
+ * and same-observation attempt `expectedGeneration` all match the live Tasks cut.
+ */
+export function resolveExactForceStopTaskAction(
+  state: ThreadTasksState,
+  input: {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly runId: RunId | undefined;
+    readonly provenGeneration: ThreadTaskGeneration | null | undefined;
+  },
+): ThreadTaskExactActionResolution | null {
+  if (input.runId === undefined || input.provenGeneration == null) return null;
+  if (
+    state.owner === null ||
+    state.owner.environmentId !== input.environmentId ||
+    state.owner.threadId !== input.threadId
+  ) {
+    return null;
+  }
+  const row = findThreadTaskRowForForceStop(selectThreadTasks(state), input.runId);
+  if (row === null) return null;
+  const selected = selectThreadTaskAction(state, row.key);
+  if (selected === null) return null;
+  if (
+    selected.selection.action !== "forceStop" ||
+    selected.selection.locator.kind !== "run" ||
+    selected.selection.locator.runId !== input.runId
+  ) {
+    return null;
+  }
+  if (selected.selection.expectedGeneration !== input.provenGeneration) return null;
+  return { ...selected, row };
 }
 
 /** @public */

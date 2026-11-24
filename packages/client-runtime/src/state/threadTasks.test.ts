@@ -26,6 +26,7 @@ import {
   ThreadTasksFrameV1,
   WS_METHODS,
   type ServerConfig,
+  type ThreadTasksRowV1,
 } from "@t3tools/contracts";
 import { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
@@ -40,6 +41,8 @@ import {
   initialThreadTasksState,
   reduceThreadTasks,
   reduceThreadTasksFixture,
+  resolveExactForceStopTaskAction,
+  resolveExactSubagentTaskAction,
   selectThreadTaskAction,
   selectThreadTasks,
   threadTaskRowPendingKey,
@@ -339,14 +342,290 @@ describe("Thread Tasks cuts", () => {
     };
     expect(findThreadTaskRowForForceStop(singleForceView, RunId.make("run-a"))?.key).toBe(k1);
     expect(findThreadTaskRowForForceStop(singleForceView, RunId.make("run-b"))).toBeNull();
-    expect(findThreadTaskRowForForceStop(singleForceView)?.key).toBe(k1);
+    expect(findThreadTaskRowForForceStop(singleForceView, undefined)).toBeNull();
 
     const ambiguousForceView = {
       rows: [forceRow("run-a", k1), forceRow("run-b", k2)],
       childrenByParent: new Map(),
     };
     expect(findThreadTaskRowForForceStop(ambiguousForceView, RunId.make("run-b"))?.key).toBe(k2);
-    expect(findThreadTaskRowForForceStop(ambiguousForceView)).toBeNull();
+    expect(findThreadTaskRowForForceStop(ambiguousForceView, undefined)).toBeNull();
+  });
+
+  it("enforces same-observation generation, ownership, and subtype on exact retained Stops", () => {
+    const envId = EnvironmentId.make("local-owner");
+    const otherEnvId = EnvironmentId.make("other-owner");
+    const threadId = ThreadId.make("thread");
+    const taskId = NodeId.make("reused-node");
+    const genA = "a".repeat(64);
+    const genB = "b".repeat(64);
+    const makeReadyState = (
+      rows: ReadonlyArray<ThreadTasksRowV1>,
+      owner = { environmentId: envId, threadId },
+    ) =>
+      reduceThreadTasksFixture({
+        owner,
+        mode: "targeted",
+        frames: [
+          {
+            version: 1,
+            epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
+            revision: 1,
+            kind: "reset",
+            ownerAvailability: "complete",
+            totalCount: rows.length,
+          },
+          {
+            version: 1,
+            epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
+            revision: 1,
+            kind: "rows",
+            index: 0,
+            entries: rows.map((row) => ({ kind: "row" as const, row })),
+          },
+          {
+            version: 1,
+            epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
+            revision: 1,
+            kind: "ready",
+            totalCount: rows.length,
+            finalChunkIndex: 0,
+          },
+        ],
+      });
+
+    const nativeSubagentRow = (generation: string): ThreadTasksRowV1 => ({
+      key: "1".repeat(64),
+      kind: "native",
+      work: "subagent",
+      status: "running",
+      subagent: { kind: "subagent", taskId },
+      control: {
+        kind: "row",
+        action: "stopNativeChild",
+        locator: { kind: "subagent", taskId },
+        expectedGeneration: generation,
+      },
+    });
+    const workflowRow = (generation: string): ThreadTasksRowV1 => ({
+      key: "2".repeat(64),
+      kind: "native",
+      work: "workflow",
+      status: "running",
+      subagent: { kind: "subagent", taskId },
+      control: {
+        kind: "row",
+        action: "stopWorkflow",
+        locator: { kind: "subagent", taskId },
+        expectedGeneration: generation,
+      },
+    });
+    const delegateRow = (
+      action:
+        | "removeQueuedDelegate"
+        | "cancelDelegateStart"
+        | "interruptDelegatedTurn"
+        | "removeQueuedRemoteDelegate"
+        | "cancelRemoteDelegateStart"
+        | "interruptRemoteDelegatedTurn",
+      generation: string,
+    ): ThreadTasksRowV1 => ({
+      key: "3".repeat(64),
+      kind: "delegate",
+      status: "queued",
+      subagent: { kind: "subagent", taskId },
+      control: {
+        kind: "row",
+        action,
+        locator: { kind: "subagent", taskId },
+        expectedGeneration: generation,
+      },
+    });
+
+    const stateA = makeReadyState([nativeSubagentRow(genA)]);
+    const stateB = makeReadyState([nativeSubagentRow(genB)]);
+
+    // Missing generation proof is never allowed.
+    expect(
+      resolveExactSubagentTaskAction(stateA, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "subagent" },
+        provenGeneration: null,
+      }),
+    ).toBeNull();
+
+    // Matching generation, ownership, and subtype succeeds.
+    expect(
+      resolveExactSubagentTaskAction(stateA, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "subagent" },
+        provenGeneration: genA,
+      })?.selection.expectedGeneration,
+    ).toBe(genA);
+
+    // A-to-B update in BOTH arrival orders is rejected:
+    // 1) Tasks updated to B while displayed projection still proves A.
+    expect(
+      resolveExactSubagentTaskAction(stateB, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "subagent" },
+        provenGeneration: genA,
+      }),
+    ).toBeNull();
+    // 2) Displayed projection updated to B while Tasks still holds A.
+    expect(
+      resolveExactSubagentTaskAction(stateA, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "subagent" },
+        provenGeneration: genB,
+      }),
+    ).toBeNull();
+
+    // Ownership mismatch is rejected.
+    expect(
+      resolveExactSubagentTaskAction(stateA, {
+        environmentId: otherEnvId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "subagent" },
+        provenGeneration: genA,
+      }),
+    ).toBeNull();
+
+    // Native subagent vs workflow mismatch is rejected in both directions.
+    const wfState = makeReadyState([workflowRow(genA)]);
+    expect(
+      resolveExactSubagentTaskAction(wfState, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "subagent" },
+        provenGeneration: genA,
+      }),
+    ).toBeNull();
+    expect(
+      resolveExactSubagentTaskAction(stateA, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "workflow" },
+        provenGeneration: genA,
+      }),
+    ).toBeNull();
+    expect(
+      resolveExactSubagentTaskAction(wfState, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "workflow" },
+        provenGeneration: genA,
+      })?.selection.action,
+    ).toBe("stopWorkflow");
+
+    // Local vs remote delegate ownership mismatch is rejected in both directions.
+    const localDelegateState = makeReadyState([delegateRow("removeQueuedDelegate", genA)]);
+    const remoteDelegateState = makeReadyState([delegateRow("removeQueuedRemoteDelegate", genA)]);
+    expect(
+      resolveExactSubagentTaskAction(localDelegateState, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "delegate", ownership: "remote" },
+        provenGeneration: genA,
+      }),
+    ).toBeNull();
+    expect(
+      resolveExactSubagentTaskAction(remoteDelegateState, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "delegate", ownership: "local" },
+        provenGeneration: genA,
+      }),
+    ).toBeNull();
+    expect(
+      resolveExactSubagentTaskAction(localDelegateState, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "delegate", ownership: "local" },
+        provenGeneration: genA,
+      })?.selection.action,
+    ).toBe("removeQueuedDelegate");
+    expect(
+      resolveExactSubagentTaskAction(remoteDelegateState, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "delegate", ownership: "remote" },
+        provenGeneration: genA,
+      })?.selection.action,
+    ).toBe("removeQueuedRemoteDelegate");
+
+    // Force stop requires runId, matching owner, and matching attempt generation.
+    const forceState = (generation: string) =>
+      makeReadyState([
+        {
+          key: "4".repeat(64),
+          kind: "run",
+          status: "unresponsive",
+          control: {
+            kind: "row",
+            action: "forceStop",
+            locator: { kind: "run", runId: RunId.make("run-1") },
+            expectedGeneration: generation,
+          },
+        },
+      ]);
+    expect(
+      resolveExactForceStopTaskAction(forceState(genA), {
+        environmentId: envId,
+        threadId,
+        runId: undefined,
+        provenGeneration: genA,
+      }),
+    ).toBeNull();
+    expect(
+      resolveExactForceStopTaskAction(forceState(genA), {
+        environmentId: envId,
+        threadId,
+        runId: RunId.make("run-1"),
+        provenGeneration: null,
+      }),
+    ).toBeNull();
+    // Replaced attempt rejected in both arrival orders.
+    expect(
+      resolveExactForceStopTaskAction(forceState(genB), {
+        environmentId: envId,
+        threadId,
+        runId: RunId.make("run-1"),
+        provenGeneration: genA,
+      }),
+    ).toBeNull();
+    expect(
+      resolveExactForceStopTaskAction(forceState(genA), {
+        environmentId: envId,
+        threadId,
+        runId: RunId.make("run-1"),
+        provenGeneration: genB,
+      }),
+    ).toBeNull();
+    expect(
+      resolveExactForceStopTaskAction(forceState(genA), {
+        environmentId: envId,
+        threadId,
+        runId: RunId.make("run-1"),
+        provenGeneration: genA,
+      })?.selection.action,
+    ).toBe("forceStop");
   });
 
   it("scopes pending state and feedback to destination, row generation and action", () => {
