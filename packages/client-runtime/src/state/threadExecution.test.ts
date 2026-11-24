@@ -539,6 +539,38 @@ describe("thread execution presentation", () => {
         runs: [{ ...recovering, activeAttemptId: null }, queued],
       })?.retryTarget,
     ).toBeUndefined();
+
+    for (const queuedRecovery of [
+      { state: "reconnecting" as const },
+      { state: "recovering" as const, blocker: "linux-teardown-unverified" as const },
+      { state: "draining" as const },
+      { state: "blocked" as const, blocker: "stop-stalled" as const },
+      { state: "blocked" as const, blocker: "ownership-unverified" as const },
+      { state: "blocked" as const, blocker: "receipt-unverified" as const },
+      { state: "blocked" as const, blocker: "incompatible-server" as const },
+      { state: "blocked" as const },
+    ]) {
+      const queuedBlocked = {
+        ...projection,
+        runs: [
+          { ...original, status: "completed" as const },
+          { ...queued, managedHostRecovery: queuedRecovery },
+        ],
+      };
+      expect(canResumeThread(queuedBlocked, null, true)).toBe(false);
+    }
+
+    const repeatedFailureQueued = {
+      ...projection,
+      runs: [
+        { ...original, status: "failed" as const },
+        {
+          ...queued,
+          managedHostRecovery: { state: "blocked" as const, blocker: "repeated-failure" as const },
+        },
+      ],
+    };
+    expect(canResumeThread(repeatedFailureQueued, null, true)).toBe(true);
   });
 
   it("does not expose a queued-only run as interruptible", () => {

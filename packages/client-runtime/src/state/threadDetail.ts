@@ -99,9 +99,13 @@ function queueWorkflowStatesEqual(
   return (
     left.activeRun === right.activeRun &&
     left.isHeld === right.isHeld &&
+    left.canResumeQueue === right.canResumeQueue &&
     left.canSendNow === right.canSendNow &&
     left.canPromoteToSteer === right.canPromoteToSteer &&
     left.promoteSkipsCompaction === right.promoteSkipsCompaction &&
+    left.queueActionBlockedRecovery?.state === right.queueActionBlockedRecovery?.state &&
+    left.queueActionBlockedRecovery?.blocker === right.queueActionBlockedRecovery?.blocker &&
+    left.queueActionBlockedRecovery?.retryable === right.queueActionBlockedRecovery?.retryable &&
     left.queuedRuns.length === right.queuedRuns.length &&
     left.queuedRuns.every(
       (queued, index) =>

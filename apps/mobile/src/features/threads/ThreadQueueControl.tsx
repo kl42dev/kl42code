@@ -11,6 +11,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { threadQueueActionBlockedReason } from "@t3tools/client-runtime/state/thread-execution";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
 import type { ChatAttachment, EnvironmentId, RunId, ThreadId } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
@@ -157,6 +158,10 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
   const [previewFile, setPreviewFile] = useState<FilePreviewSource | null>(null);
   const busyRef = useRef(false);
   const queuedRuns = workflow?.queuedRuns ?? [];
+  const queueBlockedReason = threadQueueActionBlockedReason(
+    workflow?.queueActionBlockedRecovery,
+    m,
+  );
 
   const hadQueuedRuns = useRef(queuedRuns.length > 0);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pops the navigator once the server-side queue empties after it had runs
@@ -198,6 +203,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
       return;
     }
     if (action !== "steer" && action !== "remove") return;
+    if (action === "steer" && queueBlockedReason !== null) return;
     busyRef.current = true;
     setBusyRunId(runId);
     void Haptics.selectionAsync();
@@ -241,11 +247,17 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
           <Text className="text-sm text-foreground-muted">
             <T>Queue paused</T>
           </Text>
+          {queueBlockedReason !== null ? (
+            <Text accessibilityLiveRegion="polite" className="text-sm text-foreground-muted">
+              {queueBlockedReason}
+            </Text>
+          ) : null}
           <Button
             label={gt("Resume queue")}
-            disabled={resuming || busyRunId !== null}
+            accessibilityHint={queueBlockedReason ?? undefined}
+            disabled={resuming || busyRunId !== null || !workflow.canResumeQueue}
             onPress={async () => {
-              if (busyRef.current) return;
+              if (busyRef.current || !workflow?.canResumeQueue) return;
               busyRef.current = true;
               setResuming(true);
               const result = await resumeHeldQueue({
@@ -265,6 +277,10 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
             }}
           />
         </View>
+      ) : queueBlockedReason !== null && queuedRuns.length > 0 ? (
+        <Text accessibilityLiveRegion="polite" className="py-3 text-sm text-foreground-muted">
+          {queueBlockedReason}
+        </Text>
       ) : null}
       {editBlockedReason !== null && queuedRuns.length > 0 ? (
         <Text className="py-3 text-sm text-foreground-muted">{editBlockedReason}</Text>
@@ -287,6 +303,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
             (workflow?.canPromoteToSteer ?? false) &&
             (run.freshContext !== true || workflow?.promoteSkipsCompaction === true),
           canSendNow: workflow?.canSendNow ?? false,
+          queueBlockedReason,
           editBlocked: editBlockedReason !== null,
           isEditing: editing?.runId === run.id,
           isGuestMessage: context?.guest !== undefined,
@@ -310,7 +327,7 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                   shouldOpenOnLongPress
                   style={{ flex: 1 }}
                   actions={[
-                    ...(workflow?.canPromoteToSteer || workflow?.canSendNow
+                    ...(controls.showSendAction
                       ? [
                           {
                             id: "steer",
@@ -374,7 +391,8 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                         )}
                         {title}
                       </Text>
-                      {recoveryLabel === undefined ? null : (
+                      {recoveryLabel === undefined ||
+                      recoveryLabel === queueBlockedReason ? null : (
                         <Text className="text-xs text-foreground-muted">{recoveryLabel}</Text>
                       )}
                     </View>
@@ -387,13 +405,14 @@ export function ThreadQueueSheet({ route }: StaticScreenProps<QueueTarget>) {
                     ) : null}
                   </Pressable>
                 </Menu>
-                {workflow?.canPromoteToSteer || workflow?.canSendNow ? (
+                {controls.showSendAction ? (
                   // Outside the edit row and full row height, so a near miss never opens the editor.
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={gt("Send now, queued message {number}", {
                       number: index + 1,
                     })}
+                    accessibilityHint={queueBlockedReason ?? undefined}
                     disabled={!controls.canSend}
                     onPress={() => void act(run.id, "steer")}
                     className="shrink-0 justify-center self-stretch pl-4 active:opacity-70 disabled:opacity-40"

@@ -1,6 +1,7 @@
 import {
   type ChatAttachment,
   isCompactionCommandMessage,
+  type ManagedProviderRunRecovery,
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2ProviderCapabilities,
 } from "@t3tools/contracts";
@@ -9,6 +10,7 @@ import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
 import type { ThreadStructure } from "./models.ts";
+import { selectThreadQueueActionAvailability } from "./threadExecution.ts";
 
 type Projection = ThreadStructure;
 type Run = Projection["runs"][number];
@@ -37,10 +39,13 @@ export interface ThreadQueueWorkflowState {
   readonly activeRun: Run | null;
   readonly queuedRuns: ReadonlyArray<QueuedThreadRun>;
   readonly isHeld: boolean;
+  readonly canResumeQueue: boolean;
   readonly canPromoteToSteer: boolean;
   /** The active run is a compaction, so promoting a queued message stops it instead of steering. */
   readonly promoteSkipsCompaction: boolean;
   readonly canSendNow: boolean;
+  /** Unresolved managed-host recovery blocking queue dispatch, steering, or resume. */
+  readonly queueActionBlockedRecovery: ManagedProviderRunRecovery | null;
 }
 
 export function resolveActiveThreadRun(projection: Pick<Projection, "runs">): Run | null {
@@ -183,24 +188,28 @@ export function deriveThreadQueueWorkflowState(
     };
   });
 
+  const queueAvailability = selectThreadQueueActionAvailability(projection);
+  const isHeld = projection.runs.some((run) => run.status === "queued" && run.queueHeld === true);
+  const threadOpen = projection.thread.archivedAt == null && projection.thread.deletedAt == null;
+
   return {
     activeRun,
     queuedRuns,
-    isHeld: projection.runs.some((run) => run.status === "queued" && run.queueHeld === true),
-    canSendNow:
-      activeRun === null &&
-      projection.thread.archivedAt == null &&
-      projection.thread.deletedAt == null,
+    isHeld,
+    canResumeQueue: isHeld && queueAvailability.allowed && threadOpen,
+    canSendNow: activeRun === null && queueAvailability.allowed && threadOpen,
     canPromoteToSteer:
-      promoteSkipsCompaction ||
-      ((activeRun?.status === "preparing" || activeRun?.status === "starting") &&
-        (capabilities === undefined ||
-          capabilities.supportsActiveSteering ||
-          capabilities.supportsSteeringByInterruptRestart)) ||
-      (hasRunningProviderTurn(projection, activeRun) &&
-        (capabilities?.supportsActiveSteering === true ||
-          capabilities?.supportsSteeringByInterruptRestart === true)),
+      queueAvailability.allowed &&
+      (promoteSkipsCompaction ||
+        ((activeRun?.status === "preparing" || activeRun?.status === "starting") &&
+          (capabilities === undefined ||
+            capabilities.supportsActiveSteering ||
+            capabilities.supportsSteeringByInterruptRestart)) ||
+        (hasRunningProviderTurn(projection, activeRun) &&
+          (capabilities?.supportsActiveSteering === true ||
+            capabilities?.supportsSteeringByInterruptRestart === true))),
     promoteSkipsCompaction,
+    queueActionBlockedRecovery: queueAvailability.recovery,
   };
 }
 

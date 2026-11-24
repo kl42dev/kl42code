@@ -4,6 +4,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { threadQueueActionBlockedReason } from "@t3tools/client-runtime/state/thread-execution";
 import { deriveThreadQueueWorkflowState } from "@t3tools/client-runtime/state/thread-workflows";
 import { assistantCitationsToPlainText } from "@t3tools/shared/assistantCitations";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
@@ -123,11 +124,16 @@ export function QueuedRunsControl({
   const workflow = projection ? deriveThreadQueueWorkflowState(projection, messages) : null;
   const queued = workflow?.queuedRuns ?? [];
   const activeRun = workflow?.activeRun ?? null;
+  const queueBlockedReason = threadQueueActionBlockedReason(
+    workflow?.queueActionBlockedRecovery,
+    messages,
+  );
   // A fresh message starts its own turn: it may skip compaction, but not steer into a turn.
   const canSendRun = (freshContext: boolean) =>
-    workflow?.canSendNow === true ||
-    (workflow?.canPromoteToSteer === true &&
-      (!freshContext || workflow.promoteSkipsCompaction === true));
+    queueBlockedReason === null &&
+    (workflow?.canSendNow === true ||
+      (workflow?.canPromoteToSteer === true &&
+        (!freshContext || workflow.promoteSkipsCompaction === true)));
   const queuedImageUrlById = new Map(
     queuedImageAttachmentUrls.flatMap((url, index) => {
       const resource = queuedImageAttachmentResources[index];
@@ -270,6 +276,11 @@ export function QueuedRunsControl({
           count: items.length,
         })}
       </span>
+      {queueBlockedReason !== null ? (
+        <p role="status" className="self-end text-end text-xs text-muted-foreground">
+          {queueBlockedReason}
+        </p>
+      ) : null}
       <ol className="flex flex-col items-end gap-3" id={queueListId}>
         {visibleItems.map((item, position) => {
           const previewText = isAttachmentOnlyBootstrapPrompt(item.text)
@@ -307,16 +318,18 @@ export function QueuedRunsControl({
                 onOpenThread={props.onOpenThread}
                 onImageExpand={props.onImageExpand}
               >
-                {canSendRun(item.freshContext) && !isEditing ? (
+                {(canSendRun(item.freshContext) || queueBlockedReason !== null) && !isEditing ? (
                   <>
                     <Tooltip>
                       <TooltipTrigger render={<span className="flex shrink-0" />}>
                         <Button
                           size="xs"
                           variant="ghost-muted"
-                          disabled={item.runId === null || busyRunId !== null}
+                          disabled={
+                            item.runId === null || busyRunId !== null || queueBlockedReason !== null
+                          }
                           onClick={() => {
-                            if (item.runId !== null) {
+                            if (item.runId !== null && queueBlockedReason === null) {
                               void sendQueuedMessage(item.runId);
                             }
                           }}
@@ -326,29 +339,30 @@ export function QueuedRunsControl({
                         </Button>
                       </TooltipTrigger>
                       <TooltipPopup>
-                        {item.serverIndex === 0 && props.steerShortcutLabel
-                          ? workflow?.canSendNow
-                            ? gt("Start a turn with this message ({shortcut})", {
-                                shortcut: props.steerShortcutLabel,
-                              })
-                            : workflow?.promoteSkipsCompaction
-                              ? gt("Skip compaction and send this message ({shortcut})", {
+                        {queueBlockedReason ??
+                          (item.serverIndex === 0 && props.steerShortcutLabel
+                            ? workflow?.canSendNow
+                              ? gt("Start a turn with this message ({shortcut})", {
                                   shortcut: props.steerShortcutLabel,
                                 })
-                              : movesCommandFirst
-                                ? gt("Move this command to the front of the queue ({shortcut})", {
+                              : workflow?.promoteSkipsCompaction
+                                ? gt("Skip compaction and send this message ({shortcut})", {
                                     shortcut: props.steerShortcutLabel,
                                   })
-                                : gt("Send into the current turn ({shortcut})", {
-                                    shortcut: props.steerShortcutLabel,
-                                  })
-                          : workflow?.canSendNow
-                            ? gt("Start a turn with this message")
-                            : workflow?.promoteSkipsCompaction
-                              ? gt("Skip compaction and send this message")
-                              : movesCommandFirst
-                                ? gt("Move this command to the front of the queue")
-                                : gt("Send into the current turn")}
+                                : movesCommandFirst
+                                  ? gt("Move this command to the front of the queue ({shortcut})", {
+                                      shortcut: props.steerShortcutLabel,
+                                    })
+                                  : gt("Send into the current turn ({shortcut})", {
+                                      shortcut: props.steerShortcutLabel,
+                                    })
+                            : workflow?.canSendNow
+                              ? gt("Start a turn with this message")
+                              : workflow?.promoteSkipsCompaction
+                                ? gt("Skip compaction and send this message")
+                                : movesCommandFirst
+                                  ? gt("Move this command to the front of the queue")
+                                  : gt("Send into the current turn"))}
                       </TooltipPopup>
                     </Tooltip>
                   </>
@@ -434,7 +448,7 @@ export function QueuedRunsControl({
                   </>
                 )}
               </QueuedMessage>
-              {recovery ? (
+              {recovery && (recovery.reason ?? recovery.status) !== queueBlockedReason ? (
                 <p className="max-w-full text-end text-xs text-muted-foreground">
                   {recovery.reason ?? recovery.status}
                 </p>

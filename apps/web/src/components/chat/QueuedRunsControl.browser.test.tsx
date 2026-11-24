@@ -16,7 +16,7 @@ import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { AsyncResult, type Atom, AtomRegistry } from "effect/reactivity";
-import { Profiler, useState, type ComponentProps } from "react";
+import { createRef, Profiler, useState, type ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
@@ -89,7 +89,7 @@ import { EMPTY_ENVIRONMENT_THREAD_STATE } from "@t3tools/client-runtime/state/th
 import { act, render as renderUi } from "../../../test/render";
 import { makeStreamingTimelineFixture, makeThreadProjectionFixture } from "../../test-fixtures";
 import { ToastProvider } from "../ui/toast";
-import { QueuedRunsControl } from "./QueuedRunsControl";
+import { QueuedRunsControl, type QueuedRunsControlHandle } from "./QueuedRunsControl";
 import { ExpandedImageDialog } from "./ExpandedImageDialog";
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
 
@@ -442,4 +442,38 @@ it("tells the user why Send now was rejected", async () => {
 
   await page.getByRole("button", { name: "Send now" }).click();
   await vi.waitFor(() => expect(page.getByText(reason).element()).toBeVisible());
+});
+
+it("shows Send now as disabled with the recovery reason and blocks steerNext during recovery", async () => {
+  setup();
+  state.workflow = {
+    activeRun: null,
+    isHeld: true,
+    canResumeQueue: false,
+    canSendNow: false,
+    canPromoteToSteer: false,
+    promoteSkipsCompaction: false,
+    queueActionBlockedRecovery: {
+      state: "blocked",
+      blocker: "credential-unavailable",
+      retryable: true,
+    },
+    queuedRuns: [
+      {
+        run: { id: "run:queued", userMessageId: "message:queued", queueHeld: true },
+        text: "Follow up",
+        attachments: [],
+      },
+    ],
+  };
+  const ref = createRef<QueuedRunsControlHandle>();
+  await using _screen = await renderQueue({ ref });
+
+  const sendNow = page.getByRole("button", { name: "Send now" });
+  await expect.element(sendNow).toBeVisible();
+  await expect.element(sendNow).toBeDisabled();
+  await expect
+    .element(page.getByText("The saved secret reference did not return a usable API key."))
+    .toBeVisible();
+  expect(ref.current?.steerNext(false)).toBe(false);
 });

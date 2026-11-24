@@ -419,4 +419,88 @@ describe("thread workflows", () => {
       expect(resolveLatestMergeBackRun(projection)).toBeNull();
     },
   );
+
+  it("blocks queue dispatch and steering while an original or queued run has unresolved recovery", () => {
+    const blockedOriginal = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: null },
+      runs: [
+        {
+          id: "original",
+          status: "interrupted",
+          ordinal: 1,
+          managedHostRecovery: {
+            state: "blocked",
+            blocker: "credential-unavailable",
+            retryable: true,
+          },
+        },
+        { id: "queued", status: "queued", userMessageId: "message", ordinal: 2, queueHeld: true },
+      ],
+      messages: [{ id: "message", text: "Follow up" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+    expect(blockedOriginal.isHeld).toBe(true);
+    expect(blockedOriginal.canSendNow).toBe(false);
+    expect(blockedOriginal.canPromoteToSteer).toBe(false);
+    expect(blockedOriginal.canResumeQueue).toBe(false);
+    expect(blockedOriginal.queueActionBlockedRecovery).toEqual({
+      state: "blocked",
+      blocker: "credential-unavailable",
+      retryable: true,
+    });
+
+    const reconnectingRunning = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: "provider-thread" },
+      runs: [
+        {
+          id: "active",
+          status: "running",
+          providerThreadId: "provider-thread",
+          activeAttemptId: "attempt-active",
+          ordinal: 1,
+          managedHostRecovery: { state: "reconnecting" },
+        },
+        { id: "queued", status: "queued", userMessageId: "message", ordinal: 2 },
+      ],
+      messages: [{ id: "message", text: "Steer me" }],
+      providerTurns: [{ id: "turn", runAttemptId: "attempt-active", status: "running" }],
+      providerThreads: [
+        { id: "provider-thread", appThreadId: "thread", providerSessionId: "session" },
+      ],
+      providerSessions: [
+        {
+          id: "session",
+          status: "running",
+          capabilities: capabilities({ queued: true, steer: true }),
+        },
+      ],
+    } as never);
+    expect(reconnectingRunning.canPromoteToSteer).toBe(false);
+    expect(reconnectingRunning.canSendNow).toBe(false);
+    expect(reconnectingRunning.queueActionBlockedRecovery).toEqual({ state: "reconnecting" });
+
+    const reconciledFailureHold = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: null },
+      runs: [
+        { id: "original", status: "failed", ordinal: 1 },
+        {
+          id: "queued",
+          status: "queued",
+          userMessageId: "message",
+          ordinal: 2,
+          queueHeld: true,
+          managedHostRecovery: { state: "blocked", blocker: "repeated-failure" },
+        },
+      ],
+      messages: [{ id: "message", text: "Retry after failure" }],
+      providerThreads: [],
+      providerTurns: [],
+      providerSessions: [],
+    } as never);
+    expect(reconciledFailureHold.canSendNow).toBe(true);
+    expect(reconciledFailureHold.canResumeQueue).toBe(true);
+    expect(reconciledFailureHold.queueActionBlockedRecovery).toBeNull();
+  });
 });

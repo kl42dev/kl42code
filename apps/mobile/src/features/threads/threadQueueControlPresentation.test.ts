@@ -103,4 +103,18 @@ describe("threadQueueControlPresentation", () => {
     expect(guest.canEdit).toBe(false);
     expect(guest.canDismiss).toBe(true);
   });
+
+  it("keeps Send now visible but disabled when recovery blocks queue dispatch", () => {
+    const blocked = resolveThreadQueueRowControls({
+      busy: false,
+      canPromoteToSteer: false,
+      canSendNow: false,
+      queueBlockedReason: "The host has not finished stopping.",
+      text: "Follow up",
+    });
+
+    expect(blocked.showSendAction).toBe(true);
+    expect(blocked.canSend).toBe(false);
+    expect(blocked.canDismiss).toBe(true);
+  });
 });
