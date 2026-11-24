@@ -109,6 +109,7 @@ const makeFakeOmp = Effect.gen(function* () {
       }
     | undefined;
   let vetoCommand: string | undefined;
+  let nextStats: "timeout" | "error" | undefined;
   let confirmationCommand: { command: string; id: string; showImmediately: boolean } | undefined;
   let waitingForConfirmation: string | undefined;
   const heldResponses: OmpRpcRecord[] = [];
@@ -220,13 +221,22 @@ const makeFakeOmp = Effect.gen(function* () {
                                       : record["type"] === vetoCommand
                                         ? { cancelled: true }
                                         : {};
-              const success = record["type"] !== "set_ask_dialog" || askDialogSupported;
+              const stats = record["type"] === "get_session_stats" ? nextStats : undefined;
+              if (stats !== undefined) nextStats = undefined;
+              if (stats === "timeout") continue;
+              const success =
+                stats !== "error" && (record["type"] !== "set_ask_dialog" || askDialogSupported);
               const response = {
                 type: "response",
                 id: record["id"],
                 command: record["type"],
                 success,
-                ...(success ? { data } : { error: "Unknown command: set_ask_dialog" }),
+                ...(success
+                  ? { data }
+                  : {
+                      error:
+                        stats === "error" ? "Stats unavailable" : "Unknown command: set_ask_dialog",
+                    }),
               };
               if (waitingForConfirmation !== undefined) {
                 heldResponses.push(response);
@@ -288,6 +298,9 @@ const makeFakeOmp = Effect.gen(function* () {
     },
     setEntries: (value: unknown) => {
       entries = value;
+    },
+    failNextStats: (failure: "timeout" | "error") => {
+      nextStats = failure;
     },
     veto: (command: string) => {
       vetoCommand = command;
@@ -389,7 +402,19 @@ const openRuntime = Effect.fnUntraced(function* (
         .takeRequest("extension_ui_response", ...otherRequests)
         .pipe(Effect.map((response) => ({ type: "provider response" as const, response }))),
     );
-  return { runtime, takeEvent, takeUiRequest, takeUiOutcome };
+  const respond = Effect.fnUntraced(function* (
+    nativeId: string,
+    requestId: Parameters<typeof runtime.respondToRuntimeRequest>[0]["requestId"],
+    decision: "accept" | "acceptForSession" = "acceptForSession",
+  ) {
+    yield* runtime.respondToRuntimeRequest({ requestId, decision });
+    assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+      type: "extension_ui_response",
+      id: nativeId,
+      confirmed: true,
+    });
+  });
+  return { runtime, takeEvent, takeUiRequest, takeUiOutcome, respond };
 });
 
 const smallForm = (
@@ -469,7 +494,348 @@ const startTurn = Effect.fnUntraced(function* (
   });
 });
 
+const approvalThreadInput = {
+  threadId: THREAD_ID,
+  modelSelection: modelSelection("default"),
+  runtimePolicy,
+};
+const supervisedPolicy = { ...runtimePolicy, runtimeMode: "approval-required" } as const;
+const childApproval = (id: string) => ({
+  ...confirmation(id),
+  rootSessionId: "fixture-session",
+  subagent: { agentId: "child", sessionId: "child-session" },
+});
+const writeApprovalSession = Effect.fnUntraced(function* (
+  files: FileSystem.FileSystem,
+  path: string,
+  id: string,
+) {
+  yield* files.writeFileString(path, `${JSON.stringify({ type: "session", id })}\n`);
+  return yield* files.realPath(path);
+});
+
 describe("OmpAdapterV2", () => {
+  it.effect("queries Omp only before reusing an untagged root grant", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      fake.setCapabilities({ childApprovals: 1 });
+      const { runtime, takeUiOutcome, respond } = yield* openRuntime(fake);
+      yield* runtime.ensureThread(approvalThreadInput);
+      for (const frame of [
+        confirmation("first"),
+        { ...confirmation("unmatched"), message: "Different" },
+        childApproval("child"),
+      ]) {
+        yield* fake.emit(frame);
+        const outcome = yield* takeUiOutcome(frame.id, "get_session_stats");
+        if (outcome.type !== "new approval")
+          assert.fail(`Uncached dialog sent ${outcome.response["type"]}`);
+        yield* respond(frame.id, outcome.request.id);
+      }
+      yield* fake.emit(childApproval("child-repeat"));
+      const outcome = yield* takeUiOutcome("child-repeat", "get_session_stats");
+      assert.deepEqual(outcome, {
+        type: "provider response",
+        response: { type: "extension_ui_response", id: "child-repeat", confirmed: true },
+      });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["timeout", "error"] as const)(
+    "preserves Omp grants after a verification %s",
+    (failure) =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeOmp;
+        const { runtime, takeUiRequest, takeUiOutcome, respond } = yield* openRuntime(fake);
+        yield* runtime.ensureThread(approvalThreadInput);
+        const unrelated = (id: string) => ({ ...confirmation(id), message: "Another grant" });
+        for (const frame of [confirmation("first"), unrelated("other")]) {
+          yield* fake.emit(frame);
+          yield* respond(frame.id, (yield* takeUiRequest(frame.id)).id);
+        }
+        yield* fake.emit({ ...confirmation("pending"), message: "Independent dialog" });
+        const pending = yield* takeUiRequest("pending");
+        fake.failNextStats(failure);
+        yield* fake.emit(confirmation("fallback"));
+        yield* fake.takeRequest("get_session_stats");
+        if (failure === "timeout") {
+          const answering = yield* respond("pending", pending.id, "accept").pipe(Effect.forkScoped);
+          yield* TestClock.adjust("1999 millis");
+          const answeredWhileChecking = answering.pollUnsafe() !== undefined;
+          yield* TestClock.adjust("1 millis");
+          yield* Fiber.join(answering);
+          assert.isTrue(
+            answeredWhileChecking,
+            "An independent dialog can be answered during the check",
+          );
+        }
+        const fallback = yield* takeUiOutcome("fallback");
+        if (fallback.type !== "new approval") assert.fail("Expected a fallback confirmation");
+        yield* respond("fallback", fallback.request.id);
+        for (const frame of [unrelated("other-repeat"), confirmation("repeat")]) {
+          yield* fake.emit(frame);
+          assert.deepEqual(yield* takeUiOutcome(frame.id), {
+            type: "provider response",
+            response: { type: "extension_ui_response", id: frame.id, confirmed: true },
+          });
+        }
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("bounds an Omp verification by the dialog deadline", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const { runtime, takeUiRequest, takeEvent, respond } = yield* openRuntime(fake);
+      yield* runtime.ensureThread(approvalThreadInput);
+      yield* fake.emit(confirmation("first"));
+      yield* respond("first", (yield* takeUiRequest("first")).id);
+      fake.failNextStats("timeout");
+      yield* fake.emit({ ...confirmation("short"), timeout: 100 });
+      yield* fake.takeRequest("get_session_stats");
+      const expired = yield* takeEvent(
+        (event) =>
+          event.type === "runtime_request.updated" &&
+          event.runtimeRequest.nativeRequestRef?.nativeId === "short" &&
+          event.runtimeRequest.status === "expired",
+      ).pipe(Effect.forkScoped);
+      yield* TestClock.adjust("100 millis");
+      const expiredOnTime = expired.pollUnsafe() !== undefined;
+      yield* TestClock.adjust("1900 millis");
+      yield* Fiber.join(expired);
+      assert.isTrue(expiredOnTime);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["takeover", "veto", "turn"] as const)(
+    "keeps the active Omp policy and grant after failed %s",
+    (operation) =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeOmp;
+        const files = yield* FileSystem.FileSystem;
+        const dir = yield* files.makeTempDirectoryScoped();
+        const source = yield* writeApprovalSession(files, `${dir}/source.jsonl`, "fixture-session");
+        const target = yield* writeApprovalSession(files, `${dir}/target.jsonl`, "target");
+        fake.setNativeSession("fixture-session", source);
+        const { runtime, takeUiRequest, takeUiOutcome, respond } = yield* openRuntime(fake);
+        const thread = yield* runtime.ensureThread(approvalThreadInput);
+        yield* fake.emit(confirmation("first"));
+        yield* respond("first", (yield* takeUiRequest("first")).id);
+        if (operation === "turn") {
+          yield* startTurn(
+            runtime,
+            thread,
+            "invalid-model-format",
+            [],
+            "Hello omp",
+            undefined,
+            1,
+            THREAD_ID,
+            false,
+            "default",
+            "approval-required",
+          ).pipe(Effect.flip);
+        } else {
+          if (operation === "veto") fake.veto("switch_session");
+          yield* runtime
+            .resumeThread({
+              providerThread: {
+                ...thread,
+                ...(operation === "takeover" ? { providerSessionId: null } : {}),
+                nativeThreadRef: { ...thread.nativeThreadRef!, nativeId: target },
+              },
+              runtimePolicy: supervisedPolicy,
+            })
+            .pipe(Effect.flip);
+        }
+        yield* fake.emit(confirmation("repeat"));
+        assert.deepEqual(yield* takeUiOutcome("repeat"), {
+          type: "provider response",
+          response: { type: "extension_ui_response", id: "repeat", confirmed: true },
+        });
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("rejects a late grant issued before an Omp mode downgrade", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const { runtime, takeUiRequest, takeUiOutcome, respond } = yield* openRuntime(fake);
+      const thread = yield* runtime.ensureThread(approvalThreadInput);
+      yield* fake.emit(confirmation("old"));
+      const old = yield* takeUiRequest("old");
+      yield* startTurn(
+        runtime,
+        thread,
+        "default",
+        [],
+        "Hello omp",
+        undefined,
+        1,
+        THREAD_ID,
+        false,
+        "default",
+        "approval-required",
+      );
+      yield* respond("old", old.id);
+      yield* fake.emit(confirmation("repeat"));
+      const outcome = yield* takeUiOutcome("repeat");
+      if (outcome.type !== "new approval")
+        assert.fail("A fresh approval is required under the stricter policy");
+      yield* respond("repeat", outcome.request.id);
+      yield* fake.emit(confirmation("regranted"));
+      assert.equal((yield* takeUiOutcome("regranted")).type, "provider response");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("asks during Omp registration before changing the thread binding", () =>
+    Effect.gen(function* () {
+      const files = yield* FileSystem.FileSystem;
+      const dir = yield* files.makeTempDirectoryScoped();
+      const path = yield* writeApprovalSession(files, `${dir}/source.jsonl`, "fixture-session");
+      const fake = yield* makeFakeOmp;
+      fake.setNativeSession("fixture-session", path);
+      fake.claimSessionOnTitle();
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const { runtime, takeUiRequest, takeUiOutcome, respond } = yield* openRuntime(fake).pipe(
+        Effect.provideService(
+          FileSystem.FileSystem,
+          FileSystem.makeNoop({
+            ...files,
+            realPath: (path) =>
+              Effect.gen(function* () {
+                yield* Deferred.succeed(entered, undefined);
+                yield* Deferred.await(release);
+                return yield* files.realPath(path);
+              }),
+          }),
+        ),
+      );
+      const thread = yield* runtime.ensureThread(approvalThreadInput);
+      yield* fake.emit(confirmation("first"));
+      yield* respond("first", (yield* takeUiRequest("first")).id);
+      const registration = yield* runtime
+        .resumeThread({ providerThread: thread })
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(entered);
+      yield* fake.emit(confirmation("during"));
+      const outcome = yield* takeUiOutcome("during", "get_session_stats");
+      assert.equal(outcome.type, "new approval");
+      if (outcome.type !== "new approval") return;
+      yield* respond("during", outcome.request.id, "accept");
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(registration);
+      yield* fake.emit(confirmation("after"));
+      assert.equal((yield* takeUiOutcome("after")).type, "provider response");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("expires an Omp grant when an identity notification arrives while unbound", () =>
+    Effect.gen(function* () {
+      const files = yield* FileSystem.FileSystem;
+      const dir = yield* files.makeTempDirectoryScoped();
+      const path = yield* writeApprovalSession(files, `${dir}/source.jsonl`, "fixture-session");
+      const fake = yield* makeFakeOmp;
+      fake.setNativeSession("fixture-session", path);
+      fake.claimSessionOnTitle();
+      const { runtime, takeUiRequest, takeUiOutcome, respond } = yield* openRuntime(fake);
+      const thread = yield* runtime.ensureThread(approvalThreadInput);
+      yield* fake.emit(confirmation("first"));
+      yield* respond("first", (yield* takeUiRequest("first")).id);
+      fake.confirmDuring("switch_session", "hook", false);
+      const registration = yield* runtime
+        .resumeThread({ providerThread: thread })
+        .pipe(Effect.forkScoped);
+      yield* fake.takeRequest("switch_session");
+      yield* fake.emit({
+        type: "session_identity_changed",
+        sessionId: "intermediate",
+        sessionFile: path,
+      });
+      yield* fake.emit(confirmation("hook"));
+      yield* respond("hook", (yield* takeUiRequest("hook")).id, "accept");
+      yield* Fiber.join(registration);
+      yield* fake.emit(confirmation("after"));
+      assert.equal((yield* takeUiOutcome("after")).type, "new approval");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("asks a tagged Omp child during a native rollback hook", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      fake.setCapabilities({ childApprovals: 1 });
+      const { runtime, takeUiRequest, takeUiOutcome, respond } = yield* openRuntime(fake);
+      const thread = yield* runtime.ensureThread(approvalThreadInput);
+      yield* fake.emit(childApproval("first"));
+      yield* respond("first", (yield* takeUiRequest("first")).id);
+      fake.setEntries({
+        entries: [
+          { id: "kept", type: "message", parentId: null },
+          { id: "discarded", type: "message", parentId: "kept" },
+        ],
+        leafId: "discarded",
+      });
+      fake.confirmDuring("fork", "hook", false);
+      fake.veto("fork");
+      const rollback = yield* runtime
+        .rollbackThread({
+          providerThread: thread,
+          target: {
+            type: "thread_start",
+            checkpointId: CheckpointId.make("rollback"),
+            appRunOrdinal: 0,
+          },
+          providerThreadTurns: [
+            {
+              id: ProviderTurnId.make("discarded"),
+              providerThreadId: thread.id,
+              nodeId: NodeId.make("discarded"),
+              runAttemptId: null,
+              nativeTurnRef: { driver: thread.driver, strength: "strong", nativeId: "discarded" },
+              ordinal: 1,
+              status: "completed",
+              startedAt: null,
+              completedAt: null,
+            },
+          ],
+        })
+        .pipe(Effect.flip, Effect.forkScoped);
+      yield* fake.takeRequest("fork");
+      yield* fake.emit(childApproval("hook"));
+      const hook = yield* takeUiOutcome("hook");
+      if (hook.type !== "new approval") assert.fail("Rollback must suspend reuse of child grants");
+      yield* respond("hook", hook.request.id, "accept");
+      yield* Fiber.join(rollback);
+      yield* fake.emit(childApproval("after"));
+      assert.equal((yield* takeUiOutcome("after")).type, "provider response");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("asks during Omp compaction and remembers fresh approvals", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const { runtime, takeUiRequest, takeUiOutcome, takeEvent, respond } =
+        yield* openRuntime(fake);
+      const thread = yield* runtime.ensureThread(approvalThreadInput);
+      yield* fake.emit(confirmation("first"));
+      yield* respond("first", (yield* takeUiRequest("first")).id);
+      fake.confirmDuring("compact", "hook", false);
+      yield* startTurn(runtime, thread, "default", [], "/compact");
+      yield* fake.takeRequest("compact");
+      yield* fake.emit({ ...confirmation("fresh"), message: "Compact-only dialog" });
+      const fresh = yield* takeUiOutcome("fresh", "get_session_stats");
+      if (fresh.type !== "new approval") assert.fail("Expected an immediate fresh request");
+      yield* respond("fresh", fresh.request.id);
+      yield* fake.emit(confirmation("hook"));
+      const hook = yield* takeUiOutcome("hook", "get_session_stats");
+      if (hook.type !== "new approval")
+        assert.fail("A busy serial command must skip the identity check");
+      yield* respond("hook", hook.request.id, "accept");
+      yield* takeEvent((event) => event.type === "turn.terminal");
+      yield* fake.emit({ ...confirmation("fresh-repeat"), message: "Compact-only dialog" });
+      assert.equal((yield* takeUiOutcome("fresh-repeat")).type, "provider response");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect.each([
     { boundary: "same native session", reuse: true },
     { boundary: "same-file resume", reuse: true },
@@ -548,15 +914,12 @@ describe("OmpAdapterV2", () => {
       });
       const changesDuringVerification =
         boundary === "identity change between a dialog and its verification";
-      if (changesDuringVerification)
-        fake.changeIdentityOn("get_session_stats", targetId, targetFile, false);
       yield* fake.emit(
         boundary === "child confirmation after a rollback"
           ? childConfirmation("first", sourceId)
           : confirmation("first"),
       );
       const original = yield* takeUiRequest("first");
-      if (changesDuringVerification) fake.setNativeSession(targetId, targetFile);
       const grant = Effect.gen(function* () {
         yield* runtime.respondToRuntimeRequest({
           requestId: original.id,
@@ -677,7 +1040,16 @@ describe("OmpAdapterV2", () => {
           } else {
             const snapshot = yield* rollback;
             assert.equal(snapshot.providerThread.nativeThreadRef?.nativeId, targetFile);
-            if (boundary === "late answer after a rollback") yield* grant;
+            if (boundary === "late answer after a rollback") {
+              yield* fake.emit({ ...confirmation("replacement"), message: "New session" });
+              const replacement = yield* takeUiRequest("replacement");
+              yield* runtime.respondToRuntimeRequest({
+                requestId: replacement.id,
+                decision: "acceptForSession",
+              });
+              yield* fake.takeRequest("extension_ui_response");
+              yield* grant;
+            }
           }
           break;
         }
@@ -700,7 +1072,8 @@ describe("OmpAdapterV2", () => {
           break;
         case "same native file in another T3 thread": {
           const resumed = yield* runtime.resumeThread({
-            providerThread: { ...providerThread, appThreadId: targetThreadId },
+            providerThread,
+            threadId: targetThreadId,
           });
           assert.equal(resumed.appThreadId, targetThreadId);
           assert.equal(resumed.nativeThreadRef?.nativeId, sourceFile);
@@ -734,17 +1107,15 @@ describe("OmpAdapterV2", () => {
           const interrupted = boundary === "confirmation after interruption of a serialized RPC";
           const command = switching ? "switch_session" : "set_model";
           if (switching) fake.changeIdentityOn(command, targetId, targetFile, true);
-          fake.confirmDuring(command, "hook", !interrupted);
+          fake.confirmDuring(command, "hook", switching);
           const operation = yield* (
             switching
               ? runtime.resumeThread({ providerThread: targetThread }).pipe(Effect.asVoid)
               : startTurn(runtime, providerThread, "openai/selected")
           ).pipe(Effect.forkScoped);
           yield* fake.takeRequest(command);
-          if (interrupted) {
-            yield* Fiber.interrupt(operation);
-            yield* fake.emit(confirmation("hook"));
-          }
+          if (interrupted) yield* Fiber.interrupt(operation);
+          if (!switching) yield* fake.emit({ ...confirmation("hook"), message: "Model hook" });
           const hook = yield* takeUiOutcome("hook", "get_state", "get_session_stats");
           assert.equal(
             hook.type,
@@ -767,7 +1138,13 @@ describe("OmpAdapterV2", () => {
         }
       }
 
-      const repeat = confirmation("repeat");
+      if (changesDuringVerification)
+        fake.changeIdentityOn("get_session_stats", targetId, targetFile, false);
+      const repeat =
+        boundary === "confirmation during a serialized model change" ||
+        boundary === "confirmation after interruption of a serialized RPC"
+          ? { ...confirmation("repeat"), message: "Model hook" }
+          : confirmation("repeat");
       yield* fake.emit(
         boundary === "different confirmation text"
           ? { ...repeat, message: "Different" }
