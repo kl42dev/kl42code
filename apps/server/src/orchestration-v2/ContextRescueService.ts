@@ -565,17 +565,30 @@ const make = Effect.gen(function* () {
       readonly seed?: ContextRescueRecord["seed"];
       readonly target?: ContextRescueRecord["target"];
       readonly dropSeed?: boolean;
+      readonly clearClaim?: boolean;
       readonly guard?: Effect.Effect<boolean, ContextRescueError>;
       readonly events?: ReadonlyArray<OrchestrationV2DomainEvent>;
     },
   ) {
     const { seed, ...rest } = expected.record;
-    const { reason: priorReason, ...currentReceipt } = expected.record.receipt;
+    const {
+      reason: priorReason,
+      runId: priorRunId,
+      messageId: priorMessageId,
+      ...currentReceipt
+    } = expected.record.receipt;
     const reason = change.reason ?? (change.phase === "delivered" ? undefined : priorReason);
+    const keepClaim = change.phase !== "prepared" && input?.clearClaim !== true;
     const keptSeed = input?.dropSeed === true ? undefined : (input?.seed ?? seed);
     const next: ContextRescueRecord = {
       ...rest,
-      receipt: { ...currentReceipt, ...change, ...(reason === undefined ? {} : { reason }) },
+      receipt: {
+        ...currentReceipt,
+        ...(keepClaim && priorRunId !== undefined ? { runId: priorRunId } : {}),
+        ...(keepClaim && priorMessageId !== undefined ? { messageId: priorMessageId } : {}),
+        ...change,
+        ...(reason === undefined ? {} : { reason }),
+      },
       ...(input?.target === undefined ? {} : { target: input.target }),
       ...(keptSeed === undefined ? {} : { seed: keptSeed }),
     };
@@ -1265,6 +1278,22 @@ const make = Effect.gen(function* () {
         const generation = (yield* store.readThread(threadId)).stopGeneration;
         const run = runs[0];
         const config = yield* settings.getSettings;
+        if (
+          generation !== row.record.stopGeneration ||
+          thread.activeProviderThreadId !== target.providerThreadId ||
+          thread.deletedAt !== null ||
+          thread.archivedAt !== null ||
+          !resolveProjectProviderInstanceEnabled(
+            config,
+            thread.projectId,
+            turn.modelSelection.instanceId,
+          ) ||
+          run?.status !== "running" ||
+          run.activeAttemptId !== turn.attemptId ||
+          turn.message.messageId !== row.record.receipt.messageId
+        ) {
+          return "stale-cut" as const;
+        }
         const nativeId = turn.providerThread.nativeThreadRef?.nativeId;
         const nativeMatches =
           target.binding.kind === "confirmed"
@@ -1278,36 +1307,41 @@ const make = Effect.gen(function* () {
                   nativeThreadId: nativeId,
                   excludeProviderThreadId: target.providerThreadId,
                 })));
-        return (
-          generation === row.record.stopGeneration &&
-          thread.activeProviderThreadId === target.providerThreadId &&
-          thread.deletedAt === null &&
-          thread.archivedAt === null &&
-          sameSelection(thread.modelSelection, target.selection) &&
-          sameSelection(turn.modelSelection, target.selection) &&
-          resolveProjectProviderInstanceEnabled(
-            config,
-            thread.projectId,
-            turn.modelSelection.instanceId,
-          ) &&
-          run?.status === "running" &&
-          run.activeAttemptId === turn.attemptId &&
-          turn.message.messageId === row.record.receipt.messageId &&
-          turn.providerThread.id === target.providerThreadId &&
-          nativeMatches &&
-          runtime.instanceId === target.selection.instanceId
-        );
+        if (
+          !sameSelection(thread.modelSelection, target.selection) ||
+          !sameSelection(turn.modelSelection, target.selection) ||
+          turn.providerThread.id !== target.providerThreadId ||
+          !nativeMatches ||
+          runtime.instanceId !== target.selection.instanceId
+        ) {
+          return "prompt-incompatible" as const;
+        }
+        return "ok" as const;
       });
       const adapter = yield* adapters.get(target.selection.instanceId).pipe(Effect.option);
       const fresh = Option.getOrUndefined(adapter)?.contextRescue?.fresh;
       const send = runtime.deliverRescueSeed;
-      if (
-        seed.digest !== contextRescueJsonDigest(seed.payload) ||
-        !(yield* verifyAuthority(row.record, "delivery")) ||
-        !(yield* makeGuard())
-      ) {
-        yield* releaseUnissued(threadId, runId, "seed-unavailable");
+      if (seed.digest !== contextRescueJsonDigest(seed.payload)) {
+        yield* move(
+          row,
+          {
+            phase: "seed-unavailable",
+            reason: "seed-unavailable",
+            queueHeld: true,
+            seedTransfer: "not-sent",
+          },
+          { dropSeed: true, clearClaim: true },
+        );
         return yield* new ContextRescueError({ threadId, reason: "seed-unavailable" });
+      }
+      if (!(yield* verifyAuthority(row.record, "delivery"))) {
+        yield* releaseUnissued(threadId, runId, "forbidden");
+        return yield* new ContextRescueError({ threadId, reason: "forbidden" });
+      }
+      const guardResult = yield* makeGuard();
+      if (guardResult !== "ok") {
+        yield* releaseUnissued(threadId, runId, guardResult);
+        return yield* new ContextRescueError({ threadId, reason: guardResult });
       }
       if (
         fresh === undefined ||
@@ -1324,23 +1358,33 @@ const make = Effect.gen(function* () {
         .withLock(
           threadId,
           Effect.gen(function* () {
-            if (!(yield* verifyAuthority(row.record, "delivery"))) return undefined;
-            return yield* move(
+            if (!(yield* verifyAuthority(row.record, "delivery"))) {
+              return { status: "forbidden" as const };
+            }
+            const locked = yield* move(
               row,
               { phase: "delivering", seedTransfer: "unconfirmed" },
               {
-                guard: makeGuard().pipe(asPublicError(threadId)),
+                guard: makeGuard().pipe(
+                  Effect.map((result) => result === "ok"),
+                  asPublicError(threadId),
+                ),
               },
             );
+            return locked === undefined
+              ? { status: "interrupted" as const }
+              : { status: "ok" as const, row: locked };
           }),
         )
         .pipe(
-          Effect.flatMap((issuing) =>
+          Effect.flatMap((entered) =>
             Effect.gen(function* () {
-              if (issuing === undefined) {
-                yield* releaseUnissued(threadId, runId, "interrupted");
-                return yield* new ContextRescueError({ threadId, reason: "interrupted" });
+              if (entered.status !== "ok") {
+                const reason = entered.status === "forbidden" ? "forbidden" : "interrupted";
+                yield* releaseUnissued(threadId, runId, reason);
+                return yield* new ContextRescueError({ threadId, reason });
               }
+              const issuing = entered.row;
               const result = yield* Effect.raceFirst(
                 send({ receiptId, seed, turn, binding: target.binding }).pipe(
                   Effect.orElseSucceed(() => ({ type: "unknown" as const })),
@@ -1426,18 +1470,21 @@ const make = Effect.gen(function* () {
 
   const recover = Effect.fn("ContextRescueService.recover")(function* () {
     cuts.clear();
+    const recoveredRunIds = new Set<RunId>();
     for (const row of yield* store.listUnsettled()) {
       if (row === undefined) continue;
       const { receipt, seed } = row.record;
+      if (
+        (receipt.phase === "claimed" || receipt.phase === "delivering") &&
+        receipt.runId !== undefined
+      ) {
+        recoveredRunIds.add(receipt.runId);
+      }
       if (receipt.phase !== "prepared") {
         yield* outbox.signalCancellations([contextRescueCancellationId(receipt.id)]);
       }
-      if (
-        receipt.phase === "prepared" &&
-        seed !== undefined &&
-        seed.digest === contextRescueJsonDigest(seed.payload)
-      )
-        continue;
+      const seedValid = seed !== undefined && seed.digest === contextRescueJsonDigest(seed.payload);
+      if (receipt.phase === "prepared" && seedValid) continue;
       if (receipt.phase === "delivering") {
         yield* move(row, {
           phase: "delivery-unconfirmed",
@@ -1445,14 +1492,18 @@ const make = Effect.gen(function* () {
           seedTransfer: "unconfirmed",
           queueHeld: true,
         });
-      } else if (receipt.phase === "claimed" && seed !== undefined) {
+      } else if (receipt.phase === "claimed" && seedValid) {
         yield* move(row, { phase: "prepared", queueHeld: true });
       } else if (receipt.replacementCommitted) {
-        yield* move(row, {
-          phase: "seed-unavailable",
-          reason: "seed-unavailable",
-          queueHeld: true,
-        });
+        yield* move(
+          row,
+          {
+            phase: "seed-unavailable",
+            reason: "seed-unavailable",
+            queueHeld: true,
+          },
+          { dropSeed: true, clearClaim: true },
+        );
       } else {
         yield* failAttempt(
           receipt,
@@ -1460,6 +1511,7 @@ const make = Effect.gen(function* () {
         );
       }
     }
+    return recoveredRunIds as ReadonlySet<RunId>;
   });
 
   return {

@@ -2203,3 +2203,245 @@ effectIt.effect(
     }).pipe(Effect.provide(layer));
   },
 );
+
+effectIt.effect(
+  "deliver and recover fence corrupted seeds, classify authority/guard reasons, and clear claim ids on prepared",
+  () => {
+    let authorityAllowed = true;
+    return Effect.gen(function* () {
+      const service = yield* ContextRescue.ContextRescueService;
+      const sink = yield* EventSink.EventSinkV2;
+      const store = yield* Store.ContextRescueStore;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+      const setupClaimed = (name: string) =>
+        Effect.gen(function* () {
+          authorityAllowed = true;
+          const { threadId, events } = yield* makeThread(name, "promotion");
+          yield* sink.write({ events });
+          const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+          yield* service.start(
+            { threadId, cut, requestId: CommandId.make(`start-${name}`) },
+            human,
+          );
+          yield* worker.drain();
+          const prepared = yield* service.status({ threadId }, human);
+          expect(prepared?.phase).toBe("prepared");
+          yield* sink.commitCommand({
+            commandId: CommandId.make(`resume-${name}`),
+            threadId,
+            commandType: "queue.resume",
+            acceptedAt: yield* DateTime.now,
+            events: [],
+            effects: [],
+          });
+          const view = yield* projections.getThreadRecords(threadId, ["providerThreads"]);
+          const replacement = view.providerThreads.find(
+            (pt) => pt.id === view.thread.activeProviderThreadId,
+          )!;
+          const runId = RunId.make(`run-${name}`);
+          const attemptId = RunAttemptId.make(`attempt-${name}`);
+          const nodeId = NodeId.make(`node-${name}`);
+          const messageId = MessageId.make(`msg-${name}`);
+          const now = yield* DateTime.now;
+          const message: OrchestrationV2ConversationMessage = {
+            id: messageId,
+            threadId,
+            runId,
+            nodeId,
+            role: "user",
+            text: "Deliver seed",
+            attachments: [],
+            streaming: false,
+            createdAt: now,
+            updatedAt: now,
+            createdBy: "user",
+            creationSource: "web",
+          };
+          const run: OrchestrationV2Run = {
+            id: runId,
+            threadId,
+            ordinal: 1,
+            providerInstanceId: instanceId,
+            modelSelection: view.thread.modelSelection,
+            providerThreadId: replacement.id,
+            userMessageId: messageId,
+            rootNodeId: nodeId,
+            activeAttemptId: attemptId,
+            status: "starting",
+            requestedAt: now,
+            startedAt: null,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          };
+          yield* sink.commitCommand({
+            commandId: CommandId.make(`claim-${name}`),
+            threadId,
+            commandType: "message.dispatch",
+            acceptedAt: now,
+            events: [
+              {
+                id: EventId.make(`evt-msg-${name}`),
+                type: "message.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: message,
+              },
+              {
+                id: EventId.make(`evt-run-${name}`),
+                type: "run.created",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: run,
+              },
+            ],
+            effects: [
+              {
+                id: `effect-start-${name}`,
+                commandId: CommandId.make(`claim-${name}`),
+                threadId,
+                request: { type: "provider-turn.start", runId, attemptId },
+              },
+            ],
+          });
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make(`evt-run-running-${name}`),
+                type: "run.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: { ...run, status: "running", startedAt: now },
+              },
+            ],
+          });
+          const turn: ProviderAdapter.ProviderAdapterV2TurnInput = {
+            threadId,
+            runId,
+            attemptId,
+            nodeId,
+            providerThread: replacement,
+            modelSelection: view.thread.modelSelection,
+            runtimePolicy: {
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              cwd: "/fixture",
+            },
+            message: { messageId, text: "Deliver seed", attachments: [] },
+          };
+          return { threadId, runId, turn };
+        });
+
+      const runtimeOk = {
+        instanceId,
+        deliverRescueSeed: () =>
+          Effect.succeed({
+            type: "refused" as const,
+            reason: "pre-issue-refused" as const,
+            transfer: "not-sent" as const,
+          }),
+      };
+
+      // 1. Corrupted seed digest in deliver() transitions to terminal seed-unavailable and drops seed.
+      const d1 = yield* setupClaimed("corrupt-deliver");
+      const row1 = (yield* store.getCurrent(d1.threadId))!;
+      expect(
+        yield* store.update(row1, {
+          ...row1.record,
+          seed: { ...row1.record.seed!, digest: "corrupted-digest" },
+        }),
+      ).toBe(true);
+      const err1 = yield* service.deliver(d1.turn, runtimeOk).pipe(Effect.flip);
+      expect(err1.reason).toBe("seed-unavailable");
+      expect(yield* service.status({ threadId: d1.threadId }, human)).toMatchObject({
+        phase: "seed-unavailable",
+        reason: "seed-unavailable",
+        queueHeld: true,
+      });
+      expect((yield* store.getCurrent(d1.threadId))?.record.seed).toBeUndefined();
+      expect(yield* service.getDelivery(d1.threadId, d1.runId)).toBeUndefined();
+
+      // 2. Corrupted seed digest on claimed row in recover() transitions to seed-unavailable (not prepared).
+      const d2 = yield* setupClaimed("corrupt-recover");
+      const row2 = (yield* store.getCurrent(d2.threadId))!;
+      expect(
+        yield* store.update(row2, {
+          ...row2.record,
+          seed: { ...row2.record.seed!, digest: "corrupted-digest-2" },
+        }),
+      ).toBe(true);
+      const recovered2 = yield* service.recover();
+      expect(recovered2.has(d2.runId)).toBe(true);
+      expect(yield* service.status({ threadId: d2.threadId }, human)).toMatchObject({
+        phase: "seed-unavailable",
+        reason: "seed-unavailable",
+        queueHeld: true,
+      });
+      expect((yield* store.getCurrent(d2.threadId))?.record.seed).toBeUndefined();
+      expect(yield* service.getDelivery(d2.threadId, d2.runId)).toBeUndefined();
+
+      // 3. Revoked authority in deliver() classifies as "forbidden" and clears runId/messageId on prepared.
+      const d3 = yield* setupClaimed("revoked-deliver");
+      authorityAllowed = false;
+      const err3 = yield* service.deliver(d3.turn, runtimeOk).pipe(Effect.flip);
+      expect(err3.reason).toBe("forbidden");
+      const status3 = yield* service.status({ threadId: d3.threadId }, human);
+      expect(status3).toMatchObject({ phase: "prepared", reason: "forbidden", queueHeld: true });
+      expect(status3?.runId).toBeUndefined();
+      expect(status3?.messageId).toBeUndefined();
+      expect(yield* service.getDelivery(d3.threadId, d3.runId)).toBeUndefined();
+
+      // 4. Guard mismatch classifies as "prompt-incompatible" and clears claim ids on prepared.
+      const d4 = yield* setupClaimed("guard-mismatch-deliver");
+      const err4 = yield* service
+        .deliver({ ...d4.turn, modelSelection: { ...selection, model: "wrong-model" } }, runtimeOk)
+        .pipe(Effect.flip);
+      expect(err4.reason).toBe("prompt-incompatible");
+      const status4 = yield* service.status({ threadId: d4.threadId }, human);
+      expect(status4).toMatchObject({
+        phase: "prepared",
+        reason: "prompt-incompatible",
+        queueHeld: true,
+      });
+      expect(status4?.runId).toBeUndefined();
+      expect(status4?.messageId).toBeUndefined();
+
+      // 5. Pre-issue not-sent refusal in deliver() and valid-seed recover() from claimed both clear runId/messageId.
+      const d5 = yield* setupClaimed("preissue-refusal-deliver");
+      const err5 = yield* service.deliver(d5.turn, runtimeOk).pipe(Effect.flip);
+      expect(err5.reason).toBe("pre-issue-refused");
+      const status5 = yield* service.status({ threadId: d5.threadId }, human);
+      expect(status5).toMatchObject({
+        phase: "prepared",
+        reason: "pre-issue-refused",
+        queueHeld: true,
+      });
+      expect(status5?.runId).toBeUndefined();
+      expect(status5?.messageId).toBeUndefined();
+      expect(yield* service.getDelivery(d5.threadId, d5.runId)).toBeUndefined();
+
+      const d6 = yield* setupClaimed("valid-claimed-recover");
+      const recovered6 = yield* service.recover();
+      expect(recovered6.has(d6.runId)).toBe(true);
+      const status6 = yield* service.status({ threadId: d6.threadId }, human);
+      expect(status6).toMatchObject({ phase: "prepared", queueHeld: true });
+      expect(status6?.runId).toBeUndefined();
+      expect(status6?.messageId).toBeUndefined();
+      expect(yield* service.getDelivery(d6.threadId, d6.runId)).toBeUndefined();
+    }).pipe(
+      Effect.provide(
+        layerFixture({
+          authority: {
+            capture: () => Effect.undefined,
+            verify: () => Effect.sync(() => authorityAllowed),
+          },
+        }),
+      ),
+    );
+  },
+);
