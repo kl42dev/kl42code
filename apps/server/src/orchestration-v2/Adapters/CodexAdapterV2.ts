@@ -2453,7 +2453,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         if (
           adapterOptions.compatibility !== undefined ||
           library !== undefined ||
-          adapterOptions.isContextPolicyVersionVerified !== undefined
+          adapterOptions.isContextPolicyVersionVerified !== undefined ||
+          verifiedContextPolicyVersions.size > 0
         ) {
           yield* ensureInitialized;
         }
@@ -2664,10 +2665,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const withContextPolicyLock = <A, E, R>(
           effect: Effect.Effect<A, E, R>,
           nativeThreadId: string | null | undefined,
-        ) =>
-          nativeContextPolicyVerified && nativeThreadId != null
-            ? contextPolicyLock.withLock(nativeThreadId, effect)
-            : effect;
+        ): Effect.Effect<A, E, R> =>
+          Effect.suspend(() =>
+            nativeContextPolicyVerified && nativeThreadId != null
+              ? contextPolicyLock.withLock(nativeThreadId, effect)
+              : effect,
+          );
 
         const withContextPolicyEvidence = (
           thread: OrchestrationV2ProviderThread,
@@ -8686,35 +8689,44 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           providerThread: OrchestrationV2ProviderThread,
           threadId: string,
           request: Effect.Effect<A, E, R>,
-        ) => {
-          const execute = request.pipe(
-            Effect.catchIf(isCodexThreadNotFoundError, () =>
-              withContextPolicyLock(resumeForIdleRequest(providerThread, threadId), threadId).pipe(
-                Effect.andThen(request),
-              ),
-            ),
-          );
-          if (!nativeContextPolicyVerified) return execute;
-          // Register under the reload lock, then let an ordinary send use the current binding.
-          return Effect.acquireUseRelease(
-            contextPolicyLock.withLock(
-              threadId,
-              Effect.sync(() => {
-                activeMcpRequestsByThread.set(
+        ) =>
+          Effect.suspend(() => {
+            const execute = request.pipe(
+              Effect.catchIf(isCodexThreadNotFoundError, () =>
+                withContextPolicyLock(
+                  resumeForIdleRequest(providerThread, threadId),
                   threadId,
-                  (activeMcpRequestsByThread.get(threadId) ?? 0) + 1,
-                );
-              }),
-            ),
-            () => execute,
-            () =>
-              Effect.sync(() => {
-                const remaining = (activeMcpRequestsByThread.get(threadId) ?? 1) - 1;
-                if (remaining === 0) activeMcpRequestsByThread.delete(threadId);
-                else activeMcpRequestsByThread.set(threadId, remaining);
-              }),
-          );
-        };
+                ).pipe(Effect.andThen(request)),
+              ),
+            );
+            return ensureInitialized.pipe(
+              Effect.andThen(
+                Effect.suspend(() =>
+                  !nativeContextPolicyVerified
+                    ? execute
+                    : // Register under the reload lock, then let an ordinary send use the current binding.
+                      Effect.acquireUseRelease(
+                        contextPolicyLock.withLock(
+                          threadId,
+                          Effect.sync(() => {
+                            activeMcpRequestsByThread.set(
+                              threadId,
+                              (activeMcpRequestsByThread.get(threadId) ?? 0) + 1,
+                            );
+                          }),
+                        ),
+                        () => execute,
+                        () =>
+                          Effect.sync(() => {
+                            const remaining = (activeMcpRequestsByThread.get(threadId) ?? 1) - 1;
+                            if (remaining === 0) activeMcpRequestsByThread.delete(threadId);
+                            else activeMcpRequestsByThread.set(threadId, remaining);
+                          }),
+                      ),
+                ),
+              ),
+            );
+          });
         const mcpApps: ProviderAdapter.ProviderAdapterV2McpApps = {
           listTools: Effect.fn("CodexAdapterV2.listTools")(
             function* (toolsInput) {
@@ -8935,6 +8947,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           resumeThread: Effect.fn("CodexAdapterV2.resumeThread")(
             function* (threadInput) {
               const nativeThreadId = yield* getNativeThreadId(threadInput.providerThread);
+              yield* ensureInitialized;
               const appThreadId = threadInput.threadId ?? threadInput.providerThread.appThreadId;
               const closing = nativeContextPolicyVerified
                 ? threadClosings.get(nativeThreadId)

@@ -2634,6 +2634,70 @@ describe("CodexAdapterV2 native thread context policy", () => {
         assert.isUndefined(persisted?.contextPolicyNegotiation);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
+
+  it.effect(
+    "applies context policy on resumeThread and guards reload during MCP reads on a fresh session",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* openFixture();
+        const now = yield* DateTime.now;
+        const appThreadId = ThreadId.make("context-policy-fresh-resume");
+        const existing: OrchestrationV2ProviderThread = {
+          id: ProviderThreadId.make("provider-thread:codex:fresh-resume"),
+          driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+          providerInstanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+          providerSessionId: fixture.runtime.providerSessionId,
+          appThreadId,
+          ownerNodeId: null,
+          nativeThreadRef: {
+            driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+            nativeId: "existing-unloaded-native",
+            strength: "strong",
+          },
+          nativeConversationHeadRef: null,
+          status: "idle",
+          firstRunOrdinal: null,
+          lastRunOrdinal: null,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        const initial = admitted("resume-first", threshold(30_000), 200_000);
+        const resumed = yield* fixture.runtime.resumeThread({
+          providerThread: existing,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          contextPolicy: initial,
+        });
+        assert.equal(fixture.nativeLimit(resumed), 30_000);
+        assert.deepEqual(resumed.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 30_000 },
+        });
+
+        const heldRead = yield* fixture.holdResourceRead;
+        const reading = yield* fixture.runtime
+          .mcpApps!.readResource({
+            providerThread: resumed,
+            server: "example",
+            uri: "fixture:resource",
+          })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* heldRead.requested;
+        const duringRead = yield* fixture.send(
+          resumed,
+          admitted("changed-during-read", threshold(60_000), 200_000),
+        );
+        assert.deepEqual(duringRead.at(-1)?.contextPolicyBinding?.result, {
+          status: "pending",
+          reason: "safeSession",
+        });
+        assert.equal(fixture.nativeLimit(resumed), 30_000);
+        yield* heldRead.complete;
+        yield* Fiber.join(reading);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 });
 
 describe("CodexAdapterV2 process exit", () => {
