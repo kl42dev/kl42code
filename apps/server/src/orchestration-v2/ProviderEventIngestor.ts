@@ -43,6 +43,7 @@ import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
   stripProviderFailureImageBytes,
   stripProviderSessionImageBytes,
+  stripProviderSubagentProgress,
   stripRuntimeRequestImageBytes,
   stripUnservedProviderTurnItemImageBytes,
 } from "./toolOutputImageBytes.ts";
@@ -564,7 +565,7 @@ export const layer: Layer.Layer<
                 yield* makeDomainEvent(input, {
                   type: "subagent.updated",
                   threadId: input.event.subagent.threadId,
-                  payload: input.event.subagent,
+                  payload: stripProviderSubagentProgress(input.event.subagent),
                   runId: input.event.subagent.runId,
                   nodeId: input.event.subagent.id,
                 }),

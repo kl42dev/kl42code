@@ -2,6 +2,7 @@ import type {
   OrchestrationV2ProviderFailure,
   OrchestrationV2ProviderSession,
   OrchestrationV2RuntimeRequest,
+  OrchestrationV2Subagent,
   OrchestrationV2TurnItem,
   OrchestrationV2UserInputQuestion,
   ProviderApprovalOption,
@@ -453,6 +454,14 @@ export function stripRuntimeRequestImageBytes(
     : { ...request, responseCapability: { ...responseCapability, reason } };
 }
 
+export function stripProviderSubagentProgress<
+  T extends Pick<OrchestrationV2Subagent, "origin" | "progress">,
+>(subagent: T): T {
+  if (subagent.origin !== "provider_native" || subagent.progress === undefined) return subagent;
+  const progress = stripProviderMediaText(subagent.progress);
+  return progress === subagent.progress ? subagent : { ...subagent, progress };
+}
+
 function stripNullableText(value: string | null, budget: ProviderMediaTextBudget): string | null {
   return value === null ? null : stripProviderMediaText(value, budget);
 }
@@ -667,6 +676,8 @@ export function stripUnservedProviderTurnItemImageBytes(
         ? item
         : { ...item, title, summary, ...(detail === undefined ? {} : { detail }) };
     }
+    case "subagent":
+      return stripProviderSubagentProgress(item);
     case "user_message":
     case "assistant_message":
     case "reasoning":
@@ -683,7 +694,6 @@ export function stripUnservedProviderTurnItemImageBytes(
     case "thread_created":
     case "secret_request":
     case "link_request":
-    case "subagent":
       return item;
     default:
       return item satisfies never;

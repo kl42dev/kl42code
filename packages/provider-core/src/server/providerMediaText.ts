@@ -119,7 +119,7 @@ export function scanProviderMediaText(
 }
 
 export function stripProviderMediaText(value: string, budget = providerMediaTextBudget()): string {
-  return scanProviderMediaText(value, budget) ?? value;
+  return scanProviderMediaText(value, budget) ?? PROVIDER_DATA_OMITTED;
 }
 
 type WebDisplay = Pick<
@@ -144,8 +144,7 @@ export function stripProviderWebDisplay(
   display: WebDisplay,
   budget = providerMediaTextBudget(),
 ): WebDisplay {
-  const cleanText = (value: string) =>
-    scanProviderMediaText(value, budget) ?? PROVIDER_DATA_OMITTED;
+  const cleanText = (value: string) => stripProviderMediaText(value, budget);
   const title = display.title === null ? null : cleanText(display.title);
   const patterns = display.patterns?.map(cleanText);
   const results = display.results?.flatMap((result) => {

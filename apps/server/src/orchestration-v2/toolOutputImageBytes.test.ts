@@ -561,7 +561,13 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     } satisfies OrchestrationV2TurnItem;
     const result = stripUnservedProviderTurnItemImageBytes(approval);
 
-    expect(result === approval).toBe(true);
+    expect(result.type === "approval_request" && result.options?.length === 8).toBe(true);
+    if (result.type !== "approval_request") return;
+    expect(result.options?.slice(0, 6).every((option) => option.label === label)).toBe(true);
+    expect(result.options?.slice(6).map((option) => option.label)).toEqual([
+      "[data omitted]",
+      "[data omitted]",
+    ]);
   });
 
   it("shares one text budget across tool input and output", () => {
@@ -864,7 +870,7 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
         providerInstanceId,
         childThreadId: null,
         prompt: literal,
-        progress: literal,
+        progress: "Reviewing",
         result: literal,
       },
     ];
@@ -872,6 +878,12 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     for (const item of untouched) {
       expect(stripUnservedProviderTurnItemImageBytes(item)).toBe(item);
     }
+    const subagent = untouched.find((item) => item.type === "subagent")!;
+    const progressUpdate = { ...subagent, progress: literal };
+    expect(stripUnservedProviderTurnItemImageBytes(progressUpdate)).toEqual({
+      ...progressUpdate,
+      progress: "Example: [image omitted]",
+    });
   });
 
   it("removes a body copied into other fields of a preview block or nested output", () => {
