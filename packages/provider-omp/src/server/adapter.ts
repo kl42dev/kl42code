@@ -682,6 +682,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const agentScope = yield* AgentScope;
   const fileSystem = yield* FileSystem.FileSystem;
+  const pathService = yield* Path.Path;
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
   const host = yield* ProviderHost.ProviderHost;
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
@@ -769,9 +770,12 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           }),
       });
       const mcpSession = yield* mcpSessions.read(input.threadId, options.instanceId);
-      const provideCacheFs = <A, E, R>(effect: Effect.Effect<A, E, FileSystem.FileSystem | R>) =>
+      const provideCacheFs = <A, E, R>(
+        effect: Effect.Effect<A, E, FileSystem.FileSystem | Path.Path | R>,
+      ) =>
         effect.pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
+          Effect.provideService(Path.Path, pathService),
           Effect.mapError(
             (cause) =>
               new ProviderAdapter.ProviderAdapterOpenSessionError({
@@ -907,7 +911,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         args:
           contextPolicyOverlay === undefined
             ? launch.args
-            : [...launch.args, "--config", contextPolicyOverlay],
+            : [...launch.args, "--config", contextPolicyOverlay.overlayPath],
         name: "omp",
         threadId: input.threadId,
         env: launch.env,

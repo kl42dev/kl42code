@@ -1,3 +1,6 @@
+// @effect-diagnostics nodeBuiltinImport:off - Process-lifetime owner UUID and non-recursive rmdir for safe policy overlay cleanup.
+import * as NodeCrypto from "node:crypto";
+import * as NodeFSP from "node:fs/promises";
 import { OrchestrationV2UserInputQuestion } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
@@ -10,6 +13,7 @@ import {
   T3_LINKED_ENVIRONMENTS_ENV,
   type McpProviderSessionConfig,
 } from "@t3tools/provider-core/server/mcpSession";
+import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import {
   OMP_T3_MCP_EXTENSION_FILENAME,
   OMP_T3_MCP_EXTENSION_SOURCE,
@@ -281,33 +285,149 @@ const encodeContextOverlay = Schema.encodeSync(
 );
 
 const OMP_CONTEXT_POLICY_DIR_PREFIX = "omp-policy-";
+const OMP_CONTEXT_POLICY_OVERLAY_FILE = "config.yml";
+const OMP_CONTEXT_POLICY_OWNER_FILE = "owner.json";
+const OMP_CONTEXT_POLICY_OWNER_STAGING_FILE = "owner.json.tmp";
+const OMP_CONTEXT_POLICY_EXPECTED_FILES: ReadonlySet<string> = new Set([
+  OMP_CONTEXT_POLICY_OVERLAY_FILE,
+  OMP_CONTEXT_POLICY_OWNER_FILE,
+  OMP_CONTEXT_POLICY_OWNER_STAGING_FILE,
+]);
+
+const PositivePid = Schema.Int.check(
+  Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+);
+
+const OmpContextPolicyOwnerRecord = Schema.Struct({
+  version: Schema.Literal(1),
+  kind: Schema.Literal("omp-context-policy-overlay"),
+  entryName: Schema.String.check(Schema.isMinLength(1)),
+  ownerPid: PositivePid,
+  ownerInstanceId: Schema.String.check(Schema.isMinLength(1)),
+  childPid: Schema.NullOr(PositivePid),
+});
+type OmpContextPolicyOwnerRecord = typeof OmpContextPolicyOwnerRecord.Type;
+
+const OmpContextPolicyOwnerJson = Schema.fromJsonString(OmpContextPolicyOwnerRecord);
+const encodeOmpContextPolicyOwner = Schema.encodeSync(OmpContextPolicyOwnerJson);
+const decodeOmpContextPolicyOwner = Schema.decodeUnknownSync(OmpContextPolicyOwnerJson);
+
+const PROCESS_OMP_POLICY_OWNER_ID = NodeCrypto.randomUUID();
+
+function parseOmpContextPolicyOwner(raw: string): OmpContextPolicyOwnerRecord | undefined {
+  try {
+    return decodeOmpContextPolicyOwner(raw);
+  } catch {
+    return undefined;
+  }
+}
+
+function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error instanceof Error && "code" in error && error.code === "EPERM";
+  }
+}
+
+function isProcessGroupAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    signalProcessGroup(pid, 0);
+    return true;
+  } catch (error) {
+    return error instanceof Error && "code" in error && error.code === "EPERM";
+  }
+}
+
+export interface MaterializeOmpContextPolicyOptions {
+  readonly ownerPid?: number;
+  readonly ownerInstanceId?: string;
+  readonly childPid?: number | null;
+}
+
+export interface MaterializedOmpContextPolicy {
+  readonly overlayPath: string;
+  readonly directory: string;
+  readonly recordChildPid: (pid: number) => Effect.Effect<void>;
+}
 
 export const materializeOmpContextPolicy = Effect.fn("materializeOmpContextPolicy")(function* (
   cacheDir: string,
   atTokens: number,
+  options?: MaterializeOmpContextPolicyOptions,
 ) {
   const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const platform = yield* HostProcess.Platform;
   yield* fs.makeDirectory(cacheDir, { recursive: true });
   const directory = yield* fs.makeTempDirectoryScoped({
     directory: cacheDir,
     prefix: OMP_CONTEXT_POLICY_DIR_PREFIX,
   });
-  const overlay = `${directory}/config.yml`;
+  const entryName = path.basename(directory);
+  const ownerPath = path.join(directory, OMP_CONTEXT_POLICY_OWNER_FILE);
+  const ownerStagingPath = path.join(directory, OMP_CONTEXT_POLICY_OWNER_STAGING_FILE);
+  const ownerRecord: OmpContextPolicyOwnerRecord = {
+    version: 1,
+    kind: "omp-context-policy-overlay",
+    entryName,
+    ownerPid: options?.ownerPid ?? process.pid,
+    ownerInstanceId: options?.ownerInstanceId ?? PROCESS_OMP_POLICY_OWNER_ID,
+    childPid: options?.childPid ?? null,
+  };
   yield* fs.writeFileString(
-    overlay,
+    ownerPath,
+    encodeOmpContextPolicyOwner(ownerRecord),
+    platform === "win32" ? { flag: "wx" } : { flag: "wx", mode: 0o600 },
+  );
+  const overlayPath = path.join(directory, OMP_CONTEXT_POLICY_OVERLAY_FILE);
+  yield* fs.writeFileString(
+    overlayPath,
     encodeContextOverlay({
       compaction: { thresholdTokens: atTokens, modelThresholdsEnabled: false },
     }),
     platform === "win32" ? { flag: "wx" } : { flag: "wx", mode: 0o400 },
   );
-  return overlay;
+  const recordChildPid = (pid: number) =>
+    !Number.isInteger(pid) || pid <= 0
+      ? Effect.void
+      : Effect.gen(function* () {
+          const updated: OmpContextPolicyOwnerRecord = { ...ownerRecord, childPid: pid };
+          yield* fs.writeFileString(
+            ownerStagingPath,
+            encodeOmpContextPolicyOwner(updated),
+            platform === "win32" ? undefined : { mode: 0o600 },
+          );
+          yield* fs.rename(ownerStagingPath, ownerPath);
+        }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Failed to record OMP policy overlay child PID.", {
+              directory,
+              pid,
+              cause,
+            }),
+          ),
+        );
+  return { overlayPath, directory, recordChildPid };
 });
 
+export interface SweepOmpContextPolicyOptions {
+  readonly currentOwnerInstanceId?: string;
+  readonly currentPid?: number;
+  readonly isPidAlive?: (pid: number) => boolean;
+}
+
 export const sweepStaleOmpContextPolicyOverlays = Effect.fn("sweepStaleOmpContextPolicyOverlays")(
-  function* (cacheDir: string) {
+  function* (cacheDir: string, options?: SweepOmpContextPolicyOptions) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const platform = yield* HostProcess.Platform;
+    const currentOwnerInstanceId = options?.currentOwnerInstanceId ?? PROCESS_OMP_POLICY_OWNER_ID;
+    const currentPid = options?.currentPid ?? process.pid;
+    const isPidAlive = options?.isPidAlive ?? defaultIsPidAlive;
     const entries = yield* fs.readDirectory(cacheDir).pipe(Effect.orElseSucceed(() => []));
     let deleted = 0;
     for (const entry of entries) {
@@ -315,13 +435,93 @@ export const sweepStaleOmpContextPolicyOverlays = Effect.fn("sweepStaleOmpContex
       const candidate = path.join(cacheDir, entry);
       const stat = yield* fs.lstat(candidate).pipe(Effect.orElseSucceed(() => undefined));
       if (stat?.type !== "Directory") continue;
-      // Clear any read-only bit before recursive deletion (e.g. legacy overlays on Windows).
-      yield* fs.chmod(path.join(candidate, "config.yml"), 0o600).pipe(Effect.ignore);
-      const removed = yield* fs.remove(candidate, { recursive: true }).pipe(
+
+      const children = yield* fs
+        .readDirectory(candidate)
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (
+        children === undefined ||
+        !children.includes(OMP_CONTEXT_POLICY_OWNER_FILE) ||
+        children.some((name) => !OMP_CONTEXT_POLICY_EXPECTED_FILES.has(name))
+      ) {
+        continue;
+      }
+
+      // Every entry inside a policy directory must be a regular file; never follow symlinks.
+      let allRegularFiles = true;
+      const regularFiles = new Set<string>();
+      for (const name of children) {
+        const fileStat = yield* fs
+          .lstat(path.join(candidate, name))
+          .pipe(Effect.orElseSucceed(() => undefined));
+        if (fileStat?.type !== "File") {
+          allRegularFiles = false;
+          break;
+        }
+        regularFiles.add(name);
+      }
+      if (!allRegularFiles) continue;
+
+      const ownerPath = path.join(candidate, OMP_CONTEXT_POLICY_OWNER_FILE);
+      const rawOwner = yield* fs
+        .readFileString(ownerPath)
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (rawOwner === undefined) continue;
+      const owner = parseOmpContextPolicyOwner(rawOwner);
+      if (owner === undefined || owner.entryName !== entry) continue;
+
+      const ownerAlive =
+        owner.ownerInstanceId === currentOwnerInstanceId ||
+        (!(owner.ownerPid === 1 && currentPid === 1) && isPidAlive(owner.ownerPid));
+      if (ownerAlive) continue;
+
+      const childAlive =
+        owner.childPid !== null &&
+        (isPidAlive(owner.childPid) ||
+          (options?.isPidAlive === undefined &&
+            platform !== "win32" &&
+            isProcessGroupAlive(owner.childPid)));
+      if (childAlive) continue;
+
+      // Remove expected regular files individually (owner.json last) without recursive deletion.
+      const deleteOrder = [
+        OMP_CONTEXT_POLICY_OVERLAY_FILE,
+        OMP_CONTEXT_POLICY_OWNER_STAGING_FILE,
+        OMP_CONTEXT_POLICY_OWNER_FILE,
+      ].filter((name) => regularFiles.has(name));
+      let filesRemoved = true;
+      for (const name of deleteOrder) {
+        const filePath = path.join(candidate, name);
+        const latestStat = yield* fs.lstat(filePath).pipe(Effect.orElseSucceed(() => undefined));
+        if (latestStat === undefined) continue;
+        if (latestStat.type !== "File") {
+          filesRemoved = false;
+          break;
+        }
+        // Only clear the read-only attribute on Windows after re-confirming a non-symlink file.
+        if (platform === "win32") {
+          yield* fs.chmod(filePath, 0o600).pipe(Effect.ignore);
+        }
+        const unlinked = yield* fs.remove(filePath).pipe(
+          Effect.as(true),
+          Effect.orElseSucceed(() => false),
+        );
+        if (!unlinked) {
+          filesRemoved = false;
+          break;
+        }
+      }
+      if (!filesRemoved) continue;
+
+      // Non-recursive rmdir refuses to delete if any unexpected entry appeared concurrently.
+      const removedDir = yield* Effect.tryPromise({
+        try: () => NodeFSP.rmdir(candidate),
+        catch: () => false,
+      }).pipe(
         Effect.as(true),
         Effect.orElseSucceed(() => false),
       );
-      if (removed) deleted += 1;
+      if (removedDir) deleted += 1;
     }
     return { deleted };
   },

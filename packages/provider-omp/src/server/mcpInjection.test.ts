@@ -4,10 +4,12 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import {
   buildOmpRpcLaunch,
   materializeOmpContextPolicy,
   resolveOmpLaunchArgs,
+  sweepStaleOmpContextPolicyOverlays,
 } from "./mcpInjection.ts";
 
 it.each([
@@ -95,8 +97,9 @@ it.effect("removes the private read-only policy overlay when launch fails", () =
     const launchFailure = yield* Effect.scoped(
       Effect.gen(function* () {
         const overlay = yield* materializeOmpContextPolicy(scratch, 40_000);
-        if (platform !== "win32") expect((yield* fs.stat(overlay)).mode & 0o777).toBe(0o400);
-        return yield* Effect.fail(overlay);
+        if (platform !== "win32")
+          expect((yield* fs.stat(overlay.overlayPath)).mode & 0o777).toBe(0o400);
+        return yield* Effect.fail(overlay.overlayPath);
       }),
     ).pipe(Effect.flip);
     if (typeof launchFailure !== "string") return yield* launchFailure;
@@ -114,6 +117,95 @@ it.effect(
       const overlay = yield* materializeOmpContextPolicy(scratch, 40_000).pipe(
         Effect.provideService(HostProcess.Platform, "win32"),
       );
-      expect((yield* fs.stat(overlay)).mode & 0o200).toBe(0o200);
+      expect((yield* fs.stat(overlay.overlayPath)).mode & 0o200).toBe(0o200);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "refuses to delete prefix-only directories, directories with unrelated files, or chmod symlinked config.yml",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const platform = yield* HostProcess.Platform;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const abandonedOwner = (entryName: string) =>
+        JSON.stringify({
+          version: 1,
+          kind: "omp-context-policy-overlay",
+          entryName,
+          ownerPid: 999_999_999,
+          ownerInstanceId: "dead-server-instance",
+          childPid: null,
+        });
+
+      const prefixOnly = path.join(root, "omp-policy-unowned");
+      yield* fs.makeDirectory(prefixOnly, { recursive: true });
+      yield* fs.writeFileString(path.join(prefixOnly, "config.yml"), "{}");
+
+      const withExtra = path.join(root, "omp-policy-with-extra");
+      yield* fs.makeDirectory(withExtra, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(withExtra, "owner.json"),
+        abandonedOwner("omp-policy-with-extra"),
+      );
+      yield* fs.writeFileString(path.join(withExtra, "config.yml"), "{}");
+      yield* fs.writeFileString(path.join(withExtra, "notes.txt"), "keep");
+
+      const externalDir = yield* fs.makeTempDirectoryScoped();
+      const externalSecret = path.join(externalDir, "secret.yml");
+      yield* fs.writeFileString(externalSecret, "secret", { mode: 0o400 });
+      const symlinkFileDir = path.join(root, "omp-policy-symlink-file");
+      yield* fs.makeDirectory(symlinkFileDir, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(symlinkFileDir, "owner.json"),
+        abandonedOwner("omp-policy-symlink-file"),
+      );
+      yield* fs.symlink(externalSecret, path.join(symlinkFileDir, "config.yml"));
+
+      const symlinkOwnerDir = path.join(root, "omp-policy-symlink-owner");
+      yield* fs.makeDirectory(symlinkOwnerDir, { recursive: true });
+      const externalOwner = path.join(externalDir, "owner.json");
+      yield* fs.writeFileString(externalOwner, abandonedOwner("omp-policy-symlink-owner"));
+      yield* fs.symlink(externalOwner, path.join(symlinkOwnerDir, "owner.json"));
+      yield* fs.writeFileString(path.join(symlinkOwnerDir, "config.yml"), "{}");
+
+      const verifiedAbandoned = path.join(root, "omp-policy-verified-abandoned");
+      yield* fs.makeDirectory(verifiedAbandoned, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(verifiedAbandoned, "owner.json"),
+        abandonedOwner("omp-policy-verified-abandoned"),
+      );
+      yield* fs.writeFileString(path.join(verifiedAbandoned, "config.yml"), "{}", { mode: 0o400 });
+
+      const result = yield* sweepStaleOmpContextPolicyOverlays(root, {
+        isPidAlive: () => false,
+      });
+      expect(result.deleted).toBe(1);
+      expect(yield* fs.exists(verifiedAbandoned)).toBe(false);
+      expect(yield* fs.exists(prefixOnly)).toBe(true);
+      expect(yield* fs.exists(path.join(withExtra, "notes.txt"))).toBe(true);
+      expect(yield* fs.exists(symlinkFileDir)).toBe(true);
+      expect(yield* fs.exists(symlinkOwnerDir)).toBe(true);
+      if (platform !== "win32") {
+        expect((yield* fs.stat(externalSecret)).mode & 0o777).toBe(0o400);
+      }
+
+      // Simulated win32 path clears read-only bit on verified regular config.yml without following symlinks.
+      const winAbandoned = path.join(root, "omp-policy-win-abandoned");
+      yield* fs.makeDirectory(winAbandoned, { recursive: true });
+      yield* fs.writeFileString(
+        path.join(winAbandoned, "owner.json"),
+        abandonedOwner("omp-policy-win-abandoned"),
+      );
+      yield* fs.writeFileString(path.join(winAbandoned, "config.yml"), "{}", { mode: 0o400 });
+      const winResult = yield* sweepStaleOmpContextPolicyOverlays(root, {
+        isPidAlive: () => false,
+      }).pipe(Effect.provideService(HostProcess.Platform, "win32"));
+      expect(winResult.deleted).toBe(1);
+      expect(yield* fs.exists(winAbandoned)).toBe(false);
+      if (platform !== "win32") {
+        expect((yield* fs.stat(externalSecret)).mode & 0o777).toBe(0o400);
+      }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

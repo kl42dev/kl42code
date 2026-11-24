@@ -17,6 +17,17 @@ it.effect("sweeps orphaned OMP context policy overlay directories on server star
     const orphanedDir = path.join(derivedPaths.providerStatusCacheDir, "omp-policy-crashed");
     yield* fs.makeDirectory(orphanedDir, { recursive: true });
     yield* fs.writeFileString(
+      path.join(orphanedDir, "owner.json"),
+      JSON.stringify({
+        version: 1,
+        kind: "omp-context-policy-overlay",
+        entryName: "omp-policy-crashed",
+        ownerPid: 999_999_999,
+        ownerInstanceId: "crashed-server",
+        childPid: null,
+      }),
+    );
+    yield* fs.writeFileString(
       path.join(orphanedDir, "config.yml"),
       '{"compaction":{"thresholdTokens":40000,"modelThresholdsEnabled":false}}',
       { mode: 0o400 },
