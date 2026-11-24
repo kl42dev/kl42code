@@ -1,5 +1,6 @@
 import {
   canStopManagedHost,
+  isManagedHostStopPending,
   managedHostPresentation,
   managedHostRecoveryTarget,
   managedHostStopDescription,
@@ -42,11 +43,7 @@ export function ManagedProviderHostSettings({
   const [acknowledged, setAcknowledged] = useState<string>();
   const [failure, setFailure] = useState<{ readonly epoch: string; readonly text: string }>();
   const error = failure?.epoch === host.epoch ? failure?.text : undefined;
-  const stopping =
-    (pendingEpoch !== undefined && pendingEpoch === host.epoch) ||
-    (acknowledged !== undefined &&
-      acknowledged === host.epoch &&
-      (host.phase === "idle" || host.phase === "running"));
+  const stopping = isManagedHostStopPending(host, pendingEpoch, acknowledged);
   const display = managedHostPresentation(
     stopping ? { ...host, phase: "stopping", countsKnown: false } : host,
     enabled,

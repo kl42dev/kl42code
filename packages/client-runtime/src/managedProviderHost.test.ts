@@ -14,6 +14,7 @@ import {
   canConfigurePiDurable,
   canRemoveManagedProvider,
   canStopManagedHost,
+  isManagedHostStopPending,
   managedHostPresentation,
   managedHostRecoveryTarget,
   showsPiDurableInstance,
@@ -117,6 +118,17 @@ it("keeps Stop available with a verified epoch while refusing to display stale w
     status: "Finishing work on the previous version",
     counts: "1 active · 3 background · 1 parked",
   });
+});
+
+it("ignores a pending or acknowledged Stop for a replaced epoch", () => {
+  const host = { phase: "running", activeCount: 1, parkedCount: 0, epoch } as const;
+  const replaced = { ...host, epoch: "70fb24fe-1270-41ba-bdf7-4a5a4507df8b" };
+  expect(isManagedHostStopPending(host, epoch, undefined)).toBe(true);
+  expect(isManagedHostStopPending(host, undefined, epoch)).toBe(true);
+  expect(isManagedHostStopPending(replaced, epoch, epoch)).toBe(false);
+  expect(isManagedHostStopPending({ ...host, phase: "recovery-required" }, undefined, epoch)).toBe(
+    false,
+  );
 });
 
 it("only offers recovery retry for the advertised attempt outside a Stop hold", () => {

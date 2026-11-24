@@ -109,6 +109,7 @@ export const ManagedProviderHost = Schema.Struct({
   backgroundCount: ForwardCompatibleOptional(Count),
   queueHeld: ForwardCompatibleOptional(Schema.Boolean),
   removalBlocked: ForwardCompatibleOptional(Schema.Boolean),
+  /** Advertise only when this destination serves retry for the identified original attempt. */
   retryTarget: ForwardCompatibleOptional(ProviderHostRecoveryTarget),
 });
 export type ManagedProviderHost = typeof ManagedProviderHost.Type;

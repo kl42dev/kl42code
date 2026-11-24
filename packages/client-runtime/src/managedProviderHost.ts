@@ -48,12 +48,24 @@ export function canStopManagedHost(host: ManagedProviderHost) {
   return host.epoch !== undefined && host.phase !== "stopping" && host.phase !== "stopped";
 }
 
+export function isManagedHostStopPending(
+  host: ManagedProviderHost | undefined,
+  pendingEpoch: string | undefined,
+  acknowledgedEpoch: string | undefined,
+) {
+  if (host?.epoch === undefined) return false;
+  return (
+    pendingEpoch === host.epoch ||
+    (acknowledgedEpoch === host.epoch && (host.phase === "idle" || host.phase === "running"))
+  );
+}
+
 export function canRemoveManagedProvider(provider: ServerProvider | undefined) {
   return (
     provider?.driver !== PI_DURABLE_DRIVER ||
     (provider.managedHost !== undefined &&
       provider.managedHost.epoch === undefined &&
-      provider.managedHost.phase !== "recovery-required" &&
+      (provider.managedHost.phase === "stopped" || provider.managedHost.phase === "unavailable") &&
       provider.managedHost.removalBlocked !== true &&
       provider.managedHost.recovery === undefined)
   );

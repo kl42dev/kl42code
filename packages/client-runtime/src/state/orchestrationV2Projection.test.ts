@@ -700,6 +700,19 @@ describe("applyOrchestrationV2ProjectionEvent", () => {
       turnItems: requeued!.turnItems.filter((item) => item.id !== steer.id),
     };
     const partial = { partialTimeline: true, latestLocalTurnOrdinal: reply.ordinal };
+    const firstInput = event("turn-item.updated", {
+      ...steer,
+      runId: queuedRunId,
+      inputIntent: "queued_turn",
+      ordinal: 2_000_001,
+    });
+    const reopened = apply(bounded, [starting, firstInput, firstInput], partial);
+    expect(visibleIds(reopened)).toEqual([reply.id, steer.id]);
+    expect(reopened?.visibleTurnItems.at(-1)?.item).toMatchObject({
+      runId: queuedRunId,
+      messageId: steer.messageId,
+      inputIntent: "queued_turn",
+    });
     const failed = event("run.updated", { ...queuedRun, status: "failed" });
     const failedSteer = event("turn-item.updated", {
       ...steer,

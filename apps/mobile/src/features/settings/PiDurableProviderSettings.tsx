@@ -3,6 +3,7 @@ import {
   canRemoveManagedProvider,
   canStopManagedHost,
   getPiDurableConfig,
+  isManagedHostStopPending,
   managedHostPresentation,
   managedHostRecoveryTarget,
   managedHostStopDescription,
@@ -119,12 +120,7 @@ function PiDurableProviderRow({
   const retryTarget = host === undefined ? undefined : managedHostRecoveryTarget(host);
   const error =
     stopError !== undefined && stopError.epoch === hostEpoch ? stopError.text : undefined;
-  const stopping =
-    (pendingEpoch !== undefined && pendingEpoch === hostEpoch) ||
-    (host !== undefined &&
-      acknowledged !== undefined &&
-      acknowledged === hostEpoch &&
-      (host.phase === "running" || host.phase === "idle"));
+  const stopping = isManagedHostStopPending(host, pendingEpoch, acknowledged);
   const stopAllowed = host !== undefined && canStopManagedHost(host) && canStop && !stopping;
   const display =
     host &&

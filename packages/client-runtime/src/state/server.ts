@@ -1892,7 +1892,13 @@ export function createServerEnvironmentAtoms<R, E>(
       concurrency: {
         mode: "singleFlight",
         key: ({ environmentId, input }) =>
-          JSON.stringify([environmentId, input.threadId, input.runId, input.attemptId]),
+          JSON.stringify([
+            environmentId,
+            input.instanceId,
+            input.threadId,
+            input.runId,
+            input.attemptId,
+          ]),
       },
     }),
     updateServer,

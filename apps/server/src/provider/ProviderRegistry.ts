@@ -1982,6 +1982,7 @@ export const layer = Layer.effect(
         const admissionClosed =
           host.phase === "recovery-required" ||
           host.phase === "stopping" ||
+          host.phase === "unavailable" ||
           host.recovery !== undefined ||
           host.queueHeld === true;
         return {
