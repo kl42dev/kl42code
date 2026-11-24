@@ -4,15 +4,22 @@ import {
   EventId,
   MessageId,
   ORCHESTRATION_V2_WS_METHODS,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
   THREAD_TOOLS_READ_METHOD,
   ThreadId,
   type OrchestrationV2Command,
+  type OrchestrationV2ProviderSession,
+  type OrchestrationV2ProviderThread,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ThreadStreamItem,
   type ThreadToolsReadInput,
   type ThreadToolsSnapshot,
   type ToolkitPolicySummary,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -1719,6 +1726,191 @@ describe("team host settings", () => {
         yield* AtomRegistry.mount(registry, strandedAtom);
         expect(registry.get(strandedAtom)).toEqual({ status: "unattributable" });
         expect(requestedThreadIds).toEqual([v2ThreadId, v2ThreadId]);
+      }),
+  );
+
+  it.effect(
+    "invalidates Team Host Tools on same-session same-id provider-thread replacement and drops in-flight retired replies",
+    () =>
+      Effect.gen(function* () {
+        const nativeRowId = ProviderThreadId.make("team-native-row");
+        const instanceId = ProviderInstanceId.make("claudeAgent");
+        const sameSessionId = ProviderSessionId.make("team-same-session");
+        const createdAt = DateTime.makeUnsafe("2026-11-24T10:00:00.000Z");
+        const makeProviderThread = (
+          status: OrchestrationV2ProviderThread["status"],
+          updatedAtIso: string,
+        ): OrchestrationV2ProviderThread => ({
+          id: nativeRowId,
+          driver: ProviderDriverKind.make("claudeAgent"),
+          providerInstanceId: instanceId,
+          providerSessionId: sameSessionId,
+          appThreadId: v2ThreadId,
+          ownerNodeId: null,
+          nativeThreadRef: {
+            driver: ProviderDriverKind.make("claudeAgent"),
+            nativeId: "same-native-id",
+            strength: "strong",
+          },
+          nativeConversationHeadRef: null,
+          status,
+          firstRunOrdinal: null,
+          lastRunOrdinal: null,
+          handoffIds: [],
+          forkedFrom: null,
+          pendingBackgroundTasks: [],
+          createdAt,
+          updatedAt: DateTime.makeUnsafe(updatedAtIso),
+        });
+        const initialProviderThread = makeProviderThread("idle", "2026-11-24T10:00:00.000Z");
+        const initialProjection = {
+          ...v2Projection,
+          thread: {
+            ...v2Projection.thread,
+            activeProviderThreadId: nativeRowId,
+            providerInstanceId: instanceId,
+          },
+          providerThreads: [initialProviderThread],
+          providerSessions: [
+            {
+              id: sameSessionId,
+              driver: ProviderDriverKind.make("claudeAgent"),
+              providerInstanceId: instanceId,
+              status: "ready" as const,
+              cwd: "/workspace/project",
+              model: null,
+              createdAt,
+              updatedAt: createdAt,
+              lastError: null,
+            } as unknown as OrchestrationV2ProviderSession,
+          ],
+        };
+
+        const shellItems = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
+        const threadItems = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+        const secondReplyGate = yield* Deferred.make<void>();
+        const secondReadStarted = yield* Deferred.make<void>();
+        let reads = 0;
+        const { registry, settings, queueLease, when } = yield* setupRealTeamHostTools({
+          readThreadTools: ({ threadId }) =>
+            Effect.gen(function* () {
+              const call = ++reads;
+              if (call === 2) {
+                yield* Deferred.succeed(secondReadStarted, undefined);
+                yield* Deferred.await(secondReplyGate);
+                return {
+                  status: "ready" as const,
+                  snapshot: {
+                    ...threadToolsReadFixtures.teamViewer.state.snapshot,
+                    threadId,
+                    sampledAt: 1_700_000_302_000,
+                    attachmentGeneration: 5,
+                  },
+                };
+              }
+              return {
+                status: "ready" as const,
+                snapshot: {
+                  ...threadToolsReadFixtures.teamViewer.state.snapshot,
+                  threadId,
+                  sampledAt: 1_700_000_300_000 + call * 1_000,
+                  attachmentGeneration: call === 1 ? 4 : 6,
+                },
+              };
+            }),
+        });
+        yield* queueLease({ permissions: viewerAccess.permissions, shellItems, threadItems });
+        const listed = (yield* when((view) => view.status === "ready" && view.rows.length === 1))
+          .rows[0]!;
+        yield* Effect.promise(() => settings.connect(registry, listed.target));
+        const row = (yield* when((view) => view.rows[0]?.phase === "connected")).rows[0]!;
+        const workspace = settings.workspace(registry, row)!;
+
+        yield* Queue.offer(shellItems, {
+          kind: "snapshot",
+          snapshot: {
+            ...v2ShellSnapshot,
+            snapshotSequence: 10,
+            threads: [{ ...v2ThreadShell, activeProviderThreadId: nativeRowId }],
+          },
+        });
+        yield* Queue.offer(threadItems, {
+          kind: "snapshot",
+          snapshotSequence: 10,
+          projection: initialProjection,
+        });
+        yield* AtomRegistry.mount(registry, workspace.shell);
+        yield* AtomRegistry.mount(registry, workspace.thread(v2ThreadId));
+        // Wait for detail snapshot to hydrate before mounting Tools so read #1 observes gen 4 baseline.
+        yield* AtomRegistry.toStream(registry, workspace.thread(v2ThreadId)).pipe(
+          Stream.filter(
+            (result) =>
+              result._tag === "Success" && result.value?.providerThreads[0]?.id === nativeRowId,
+          ),
+          Stream.runHead,
+        );
+        const toolsAtom = workspace.tools(v2ThreadId, true);
+        yield* AtomRegistry.mount(registry, toolsAtom);
+        yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+          Stream.filter(
+            (state) => state.status === "ready" && state.snapshot.attachmentGeneration === 4,
+          ),
+          Stream.runHead,
+        );
+        expect(reads).toBe(1);
+
+        // Same-session, same-ID replacement #1 starts read #2 (gen 5, held in flight).
+        const replace1Time = DateTime.makeUnsafe("2026-11-24T10:01:00.000Z");
+        yield* Queue.offer(threadItems, {
+          kind: "event",
+          sequence: 11,
+          event: {
+            id: EventId.make("evt-team-replace-11"),
+            type: "provider-thread.updated",
+            threadId: v2ThreadId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            providerInstanceId: instanceId,
+            occurredAt: replace1Time,
+            payload: makeProviderThread("active", "2026-11-24T10:01:00.000Z"),
+          },
+        });
+        yield* AtomRegistry.toStream(registry, workspace.thread(v2ThreadId)).pipe(
+          Stream.filter(
+            (result) =>
+              result._tag === "Success" &&
+              result.value?.providerThreads[0] !== undefined &&
+              DateTime.toEpochMillis(result.value.providerThreads[0].updatedAt) ===
+                DateTime.toEpochMillis(replace1Time),
+          ),
+          Stream.runHead,
+        );
+        expect(registry.get(toolsAtom).status).toBe("loading");
+        yield* Deferred.await(secondReadStarted);
+        expect(reads).toBe(2);
+
+        // While read #2 (gen 5) is still in flight, replacement #2 arrives -> cancels read #2, runs read #3 (gen 6).
+        yield* Queue.offer(threadItems, {
+          kind: "event",
+          sequence: 12,
+          event: {
+            id: EventId.make("evt-team-replace-12"),
+            type: "provider-thread.updated",
+            threadId: v2ThreadId,
+            driver: ProviderDriverKind.make("claudeAgent"),
+            providerInstanceId: instanceId,
+            occurredAt: DateTime.makeUnsafe("2026-11-24T10:02:00.000Z"),
+            payload: makeProviderThread("active", "2026-11-24T10:02:00.000Z"),
+          },
+        });
+        yield* Deferred.succeed(secondReplyGate, undefined);
+        const settled = yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+          Stream.filter(
+            (state) => state.status === "ready" && state.snapshot.attachmentGeneration === 6,
+          ),
+          Stream.runHead,
+        );
+        expect(settled._tag).toBe("Some");
+        expect(reads).toBe(3);
       }),
   );
 });
