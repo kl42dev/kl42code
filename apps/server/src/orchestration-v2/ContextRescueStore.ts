@@ -61,6 +61,7 @@ const make = Effect.gen(function* () {
     const [initialThreads, initialPromptThreads, initialReserved] = yield* Effect.all([
       sql<{ readonly threadId: ThreadId }>`
         SELECT thread_id AS threadId FROM orchestration_v2_context_rescue_threads
+        WHERE spent_sequence <> 0 OR prompt_sequence <> 0 OR queue_held <> 0 OR receipt_id IS NOT NULL
       `,
       sql<{ readonly threadId: ThreadId }>`
         SELECT DISTINCT thread_id AS threadId FROM orchestration_v2_context_rescue_prompts
@@ -79,7 +80,6 @@ const make = Effect.gen(function* () {
   const hints = state;
 
   const readThread = Effect.fn("ContextRescueStore.readThread")(function* (threadId: ThreadId) {
-    if (!hints.trackedThreads.has(threadId)) return EMPTY_THREAD_STATE;
     const [row] = yield* sql<{
       readonly spentSequence: number;
       readonly promptSequence: number;
@@ -106,6 +106,10 @@ const make = Effect.gen(function* () {
       receiptRevision: row?.receiptRevision ?? null,
     };
   });
+
+  // Fence-only rows are needed by rescue preflight and exact Stop, never by ordinary turns.
+  const readTrackedThread = (threadId: ThreadId) =>
+    hints.trackedThreads.has(threadId) ? readThread(threadId) : Effect.succeed(EMPTY_THREAD_STATE);
 
   const spend = Effect.fn("ContextRescueStore.spend")(function* (
     threadId: ThreadId,
@@ -289,7 +293,6 @@ const make = Effect.gen(function* () {
   });
 
   const stop = Effect.fn("ContextRescueStore.stop")(function* (threadId: ThreadId) {
-    hints.trackedThreads.add(threadId);
     yield* sql`
       INSERT INTO orchestration_v2_context_rescue_threads (thread_id, stop_generation)
       VALUES (${threadId}, 1)
@@ -321,8 +324,8 @@ const make = Effect.gen(function* () {
   });
 
   const removeThread = Effect.fn("ContextRescueStore.removeThread")(function* (threadId: ThreadId) {
-    if (!hints.trackedThreads.has(threadId) && !hints.stampedThreads.has(threadId)) return;
     yield* sql`DELETE FROM orchestration_v2_context_rescue_threads WHERE thread_id = ${threadId}`;
+    if (!hints.trackedThreads.has(threadId) && !hints.stampedThreads.has(threadId)) return;
     yield* sql`DELETE FROM orchestration_v2_context_rescue_prompts WHERE thread_id = ${threadId}`;
     yield* sql`
       DELETE FROM orchestration_v2_context_rescue_attempts
@@ -332,6 +335,7 @@ const make = Effect.gen(function* () {
 
   return {
     readThread,
+    readTrackedThread,
     spend,
     isNewMessage,
     stampPrompt,

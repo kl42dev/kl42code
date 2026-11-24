@@ -2497,7 +2497,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     cause: unknown,
     queuedRunId?: RunId,
   ) {
-    if ((yield* rescueStore.readThread(threadId)).queueHeld) return;
+    if ((yield* rescueStore.readTrackedThread(threadId)).queueHeld) return;
     const projection = yield* projectionStore.getThreadRecords(
       threadId,
       ["runs", "nodes", "attempts", "providerThreads", "turnItems", "messages"],
@@ -2788,7 +2788,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly userStarted?: boolean;
       },
     ) {
-      const rescue = yield* rescueStore.readThread(threadId);
+      const rescue = yield* rescueStore.readTrackedThread(threadId);
       if (rescue.queueHeld) return;
       yield* reconcileRuntimeModeChange(threadId);
       if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
@@ -7743,7 +7743,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : undefined,
     );
     const rescue = yield* rescueStore
-      .readThread(incoming.threadId)
+      .readTrackedThread(incoming.threadId)
       .pipe(mapDispatchError(incoming));
     const deliveringSeed = rescue.phase === "claimed" || rescue.phase === "delivering";
     if (
@@ -12553,7 +12553,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Thread ${command.threadId} is not active.`,
       });
     }
-    const rescue = yield* rescueStore.readThread(command.threadId).pipe(mapDispatchError(command));
+    const rescue = yield* rescueStore
+      .readTrackedThread(command.threadId)
+      .pipe(mapDispatchError(command));
     if (
       rescue.queueHeld ||
       rescue.phase === "prepared" ||
@@ -13544,7 +13546,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // from a later run (a stop, say) or an active context rescue is not this
     // failure's to release.
     const rescueHeld = (yield* rescueStore
-      .readThread(command.threadId)
+      .readTrackedThread(command.threadId)
       .pipe(mapDispatchError(command))).queueHeld;
     const failureOwnsQueue = !rescueHeld && latestExecutedRun(projection.runs)?.id === state.run.id;
     for (const run of projection.runs) {

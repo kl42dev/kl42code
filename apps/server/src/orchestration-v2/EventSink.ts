@@ -574,7 +574,7 @@ const layerBase: Layer.Layer<
         )?.event;
         if (admission?.type !== "run.created" && admission?.type !== "run.updated") continue;
         const run = admission.payload;
-        const control = yield* rescueStore.readThread(threadId);
+        const control = yield* rescueStore.readTrackedThread(threadId);
         if (control.queueHeld || control.phase === "claimed" || control.phase === "delivering") {
           return yield* new ContextRescueError({ threadId, reason: "busy" });
         }
@@ -1011,7 +1011,7 @@ const layerBase: Layer.Layer<
           const composerMessageId =
             input.rescueComposerMessageId !== undefined &&
             (yield* Effect.gen(function* () {
-              const control = yield* rescueStore.readThread(input.threadId);
+              const control = yield* rescueStore.readTrackedThread(input.threadId);
               return (
                 control.spentSequence > control.promptSequence &&
                 (yield* rescueStore.isNewMessage(input.rescueComposerMessageId!))
@@ -1107,7 +1107,7 @@ const layerBase: Layer.Layer<
                 input.commandType === "thread.merge_back" &&
                 transfer.type === "merge_back"
               ) {
-                const source = yield* rescueStore.readThread(transfer.sourceThreadId);
+                const source = yield* rescueStore.readTrackedThread(transfer.sourceThreadId);
                 if (source.spentSequence > source.promptSequence) {
                   yield* rescueStore.spend(transfer.targetThreadId, sequence);
                 }

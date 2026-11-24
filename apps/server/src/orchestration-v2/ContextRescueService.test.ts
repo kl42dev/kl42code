@@ -29,12 +29,15 @@ import {
   ThreadId,
   type OrchestrationV2ServerCommand,
 } from "@t3tools/contracts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "vite-plus/test";
 import { it as effectIt } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
@@ -1550,7 +1553,9 @@ const layerOrchestratorFixture = (
     readonly prepare?: ProviderAdapter.ProviderContextRescueFreshBinding["prepare"];
     readonly native?: ProviderAdapter.ProviderContextRescueNative;
     readonly plan?: ContextRescue.ContextRescueMethods["Service"]["plan"];
-    readonly databaseLayer?: typeof Sqlite.layerMemory;
+    readonly databaseLayer?: NonNullable<
+      Parameters<typeof ProviderReplayHarness.layerWithRegistry>[2]
+    >["databaseLayer"];
   } = {},
 ) => {
   const port = {
@@ -3358,29 +3363,34 @@ effectIt.effect(
     }),
 );
 
+const recordRescueSql = (queries: string[]) =>
+  Layer.effect(
+    SqlClient.SqlClient,
+    Effect.map(
+      SqlClient.SqlClient,
+      (base) =>
+        new Proxy(base, {
+          apply(target, thisArg, argArray) {
+            const strings = argArray[0];
+            if (Array.isArray(strings)) {
+              const text = strings.join("?");
+              if (text.includes("orchestration_v2_context_rescue_")) {
+                queries.push(text.replace(/\s+/g, " ").trim());
+              }
+            }
+            return Reflect.apply(target, thisArg, argArray);
+          },
+        }),
+    ),
+  );
+
 effectIt.effect(
   "ordinary non-rescue turns and idle EffectWorker ticks execute zero context rescue SQL queries",
   () => {
     const rescueSqlQueries: Array<string> = [];
-    const countingDatabase = Layer.effect(
-      SqlClient.SqlClient,
-      Effect.map(
-        SqlClient.SqlClient,
-        (base) =>
-          new Proxy(base, {
-            apply(target, thisArg, argArray) {
-              const strings = argArray[0];
-              if (Array.isArray(strings)) {
-                const text = strings.join("?");
-                if (text.includes("orchestration_v2_context_rescue_")) {
-                  rescueSqlQueries.push(text.replace(/\s+/g, " ").trim());
-                }
-              }
-              return Reflect.apply(target, thisArg, argArray);
-            },
-          }),
-      ),
-    ).pipe(Layer.provide(Sqlite.layerMemory));
+    const countingDatabase = recordRescueSql(rescueSqlQueries).pipe(
+      Layer.provide(Sqlite.layerMemory),
+    );
 
     const baseLayer = layerOrchestratorFixture({ databaseLayer: countingDatabase });
     const workerLayer = Layer.fresh(EffectWorker.layer).pipe(
@@ -3467,6 +3477,55 @@ effectIt.effect(
       expect(rescueSqlQueries).toEqual([]);
     }).pipe(Effect.provide(workerLayer));
   },
+);
+
+effectIt.effect("an ordinary turn after Stop skips rescue SQL across a database restart", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-rescue-stop-fence-" });
+    const queries: string[] = [];
+    const fixture = () =>
+      layerOrchestratorFixture({
+        databaseLayer: recordRescueSql(queries).pipe(
+          Layer.provide(Sqlite.layerFromPath(path.join(directory, "state.sqlite"))),
+          Layer.provide(NodeServices.layer),
+        ),
+      });
+    const send = Effect.fn("test.sendAfterOrdinaryStop")(function* (threadId: ThreadId) {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const commandId = CommandId.make(`send-${threadId}`);
+      queries.length = 0;
+      yield* orchestrator
+        .dispatch({
+          ...prompt,
+          threadId,
+          commandId,
+          messageId: MessageId.make(`message-${threadId}`),
+        })
+        .pipe(Effect.provideService(AuthenticatedComposerCommand, commandId));
+      return [...queries];
+    });
+    const before = yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      for (const label of ["before-restart", "after-restart"]) {
+        const thread = yield* makeThread(label);
+        yield* sink.write({ events: thread.events });
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make(`stop-${label}`),
+          threadId: thread.threadId,
+        });
+      }
+      return yield* send(ThreadId.make("before-restart"));
+    }).pipe(Effect.provide(fixture()), Effect.scoped);
+    const after = yield* send(ThreadId.make("after-restart")).pipe(
+      Effect.provide(fixture()),
+      Effect.scoped,
+    );
+    expect({ before, after }).toEqual({ before: [], after: [] });
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 effectIt.effect(
