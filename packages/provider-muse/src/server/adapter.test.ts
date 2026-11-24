@@ -3322,4 +3322,117 @@ describe("MuseAdapterV2", () => {
         assert.equal(latestLate.sessionScoped, true);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
+
+  it.effect(
+    "tolerates unrecognized or unordered Muse provenance and optional counts without failing display or terminal paths",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse("p3-1-muse");
+        const harness = yield* makeHarness(fake);
+        const providerThread = harness.providerThread;
+        const nativeSessionId = providerThread.nativeThreadRef!.nativeId!;
+        const attachment = {
+          providerSessionId: ProviderSessionId.make(`session-${INSTANCE_ID}`),
+          providerThreadId: providerThread.id,
+          nativeThreadId: nativeSessionId,
+          generation: "gen-muse-p3-1",
+        };
+        const base = yield* turnInput(providerThread, 1, harness.policy);
+        yield* harness.runtime.startTurn({
+          ...base,
+          contextPolicy: {
+            key: { source: "thread", revision: CommandId.make("cmd-muse-p3-1") },
+            policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+            basis: { modelSelection: base.modelSelection },
+            resolution: { status: "pending", reason: "unknownWindow" },
+          } satisfies ContextPolicySnapshot,
+          contextPolicyAttachment: attachment,
+        });
+        const started = yield* fake.takeCall("turn/start");
+        const nativeId = started.commandId!;
+
+        // 1. Legacy-compatible session/contextUsage with partial sourceRange and empty viewCursor updates display without host failure.
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 42_000,
+          windowTokens: 200_000,
+          viewCursor: "",
+          sourceRange: { stream: { kind: "run", id: nativeId } },
+        });
+        const partialUsage = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 42_000,
+        );
+        assert.isUndefined(partialUsage.providerThread.contextUsage?.policyMeasurement);
+
+        // 2. Inverted/unordered sourceRange (first.sequence > last.sequence) stays display-only and never qualifies.
+        yield* fake.emit("session/tokenUsage", {
+          turnId: nativeId,
+          modelId: base.modelSelection.model,
+          promptTokens: 59_000,
+          usage: { inputTokens: 59_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: {
+            first: { id: "evt-20", sequence: 20 },
+            last: { id: "evt-10", sequence: 10 },
+            stream: { kind: "run", id: nativeId },
+          },
+        });
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 60_000,
+          windowTokens: 200_000,
+          sourceRange: {
+            first: { id: "evt-20", sequence: 20 },
+            last: { id: "evt-10", sequence: 10 },
+            stream: { kind: "run", id: nativeId },
+          },
+        });
+        const invertedUsage = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 60_000,
+        );
+        assert.isUndefined(invertedUsage.providerThread.contextUsage?.policyMeasurement);
+
+        // 3. session/tokenUsage with unrecognized sourceRange and non-string modelId does not break billing/host.
+        yield* fake.emit("session/tokenUsage", {
+          turnId: nativeId,
+          modelId: { id: base.modelSelection.model },
+          promptTokens: 61_000,
+          usage: { inputTokens: 61_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: { stream: { kind: "run", id: nativeId } },
+        });
+
+        // 4. Compaction item with unrecognized optional counts and partial sourceRange still projects cleanly.
+        yield* fake.emit("item/completed", {
+          sourceRange: { stream: { kind: "run", id: nativeId } },
+          item: {
+            itemId: "cmp-p3-1",
+            kind: "compaction",
+            revision: 1,
+            status: "completed",
+            turnId: nativeId,
+            outcome: "compacted",
+            text: "Compacted safely",
+            tokensBefore: "n/a",
+            tokensAfter: -5,
+          },
+        });
+        const compItem = yield* harness.takeEvent(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "compaction",
+        );
+        assert(compItem.turnItem.type === "compaction");
+        assert.equal(compItem.turnItem.status, "completed");
+        assert.isUndefined(compItem.turnItem.beforeTokenCount);
+        assert.isUndefined(compItem.turnItem.afterTokenCount);
+
+        // 5. turn/completed with unrecognized sourceRange settles cleanly as completed without host failure.
+        yield* fake.emit("turn/completed", {
+          turnId: nativeId,
+          terminal: "completed",
+          sourceRange: { unexpected: true },
+        });
+        const terminal = yield* harness.takeEvent("turn.terminal");
+        assert.equal(terminal.status, "completed");
+        assert.isNull(terminal.failure);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 });

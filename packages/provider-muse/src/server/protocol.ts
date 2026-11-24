@@ -3,9 +3,10 @@ import * as Schema from "effect/Schema";
 
 const NonEmptyString = Schema.String.check(Schema.isMinLength(1));
 
+const NonNegativeInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const MuseRecordPosition = Schema.Struct({
   id: NonEmptyString,
-  sequence: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  sequence: NonNegativeInt,
 });
 const MuseStreamRef = Schema.Struct({
   id: NonEmptyString,
@@ -16,6 +17,26 @@ const MuseSourceRange = Schema.Struct({
   last: MuseRecordPosition,
   stream: MuseStreamRef,
 });
+type MuseSourceRange = typeof MuseSourceRange.Type;
+
+const decodeMuseSourceRangeOption = Schema.decodeUnknownOption(MuseSourceRange);
+const decodeNonNegativeIntOption = Schema.decodeUnknownOption(NonNegativeInt);
+
+/** Opportunistically decode a durable sourceRange, requiring a valid ordered sequence range. */
+export function decodeMuseSourceRange(raw: unknown): MuseSourceRange | undefined {
+  if (raw === undefined) return undefined;
+  const decoded = decodeMuseSourceRangeOption(raw);
+  if (decoded._tag === "None") return undefined;
+  const range = decoded.value;
+  return range.first.sequence <= range.last.sequence ? range : undefined;
+}
+
+/** Opportunistically decode optional non-negative integer counts without failing item projection. */
+export function decodeMuseNonNegativeInt(raw: unknown): number | undefined {
+  if (raw === undefined) return undefined;
+  const decoded = decodeNonNegativeIntOption(raw);
+  return decoded._tag === "Some" ? decoded.value : undefined;
+}
 
 const MuseUsage = Schema.Struct({
   inputTokens: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
@@ -72,8 +93,8 @@ export const MuseItem = Schema.Struct({
   outcome: Schema.optional(Schema.String),
   trigger: Schema.optional(Schema.String),
   reason: Schema.optional(Schema.String),
-  tokensBefore: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
-  tokensAfter: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  tokensBefore: Schema.optional(Schema.Unknown),
+  tokensAfter: Schema.optional(Schema.Unknown),
 });
 export type MuseItem = typeof MuseItem.Type;
 
@@ -155,16 +176,16 @@ export type MuseUserInput = typeof MuseUserInput.Type;
 
 export const MuseTokenUsageEvent = Schema.Struct({
   turnId: NonEmptyString,
-  modelId: Schema.optional(Schema.NullOr(Schema.String)),
+  modelId: Schema.optional(Schema.Unknown),
   promptTokens: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   usage: MuseUsage,
-  sourceRange: Schema.optional(MuseSourceRange),
+  sourceRange: Schema.optional(Schema.Unknown),
 });
 export const MuseContextUsage = Schema.Struct({
   usedTokens: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   windowTokens: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
-  viewCursor: Schema.optional(NonEmptyString),
-  sourceRange: Schema.optional(MuseSourceRange),
+  viewCursor: Schema.optional(Schema.Unknown),
+  sourceRange: Schema.optional(Schema.Unknown),
 });
 export const MuseTodoList = Schema.Struct({
   items: Schema.Array(Schema.Struct({ text: Schema.String, status: Schema.String })),
@@ -180,7 +201,6 @@ export const MuseTurnCompleted = Schema.Struct({
     }),
   ),
   usage: Schema.optional(MuseUsage),
-  sourceRange: Schema.optional(MuseSourceRange),
 });
 /** The latest instant a JavaScript Date holds; formatting a later one throws. */
 export const LATEST_DATE_MS = 8.64e15;
@@ -222,7 +242,7 @@ export const MuseCompactResult = Schema.Struct({
 
 export const MuseItemEvent = Schema.Struct({
   item: MuseItem,
-  sourceRange: Schema.optional(MuseSourceRange),
+  sourceRange: Schema.optional(Schema.Unknown),
 });
 export const MuseDelta = Schema.Struct({
   itemId: NonEmptyString,

@@ -65,6 +65,8 @@ import {
   MuseTurnCompleted,
   MuseTurnStartResult,
   MuseUserInput,
+  decodeMuseNonNegativeInt,
+  decodeMuseSourceRange,
   museApprovalChoices,
   museApprovalDecision,
   museApprovalOptions,
@@ -1002,17 +1004,19 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         } else if (item.kind === "reasoning") {
           turnItem = { ...base, type: "reasoning", text, streaming };
         } else if (item.kind === "compaction") {
+          const beforeTokenCount = turn.policyActive
+            ? decodeMuseNonNegativeInt(item.tokensBefore)
+            : undefined;
+          const afterTokenCount = turn.policyActive
+            ? decodeMuseNonNegativeInt(item.tokensAfter)
+            : undefined;
           turnItem = {
             ...base,
             type: "compaction",
             driver: MUSE_PROVIDER,
             summary: text || item.reason,
-            ...(turn.policyActive && item.tokensBefore !== undefined
-              ? { beforeTokenCount: item.tokensBefore }
-              : {}),
-            ...(turn.policyActive && item.tokensAfter !== undefined
-              ? { afterTokenCount: item.tokensAfter }
-              : {}),
+            ...(beforeTokenCount !== undefined ? { beforeTokenCount } : {}),
+            ...(afterTokenCount !== undefined ? { afterTokenCount } : {}),
           };
         } else {
           turnItem = { ...base, ...museToolPresentation(item, status) };
@@ -1664,11 +1668,12 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         }
         if (method === "session/tokenUsage" && !active) {
           const usage = yield* decode(MuseTokenUsageEvent, params);
+          const sourceRange = decodeMuseSourceRange(usage.sourceRange);
           if (
             lastCompletedBoundary !== undefined &&
             usage.turnId === lastCompletedBoundary.nativeId &&
-            usage.sourceRange?.stream.kind === "run" &&
-            usage.sourceRange.stream.id === lastCompletedBoundary.nativeId
+            sourceRange?.stream.kind === "run" &&
+            sourceRange.stream.id === lastCompletedBoundary.nativeId
           ) {
             const normalizedModelId =
               typeof usage.modelId === "string" && usage.modelId.trim().length > 0
@@ -1676,7 +1681,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 : null;
             recordMuseFactModel(
               lastCompletedBoundary.tokenUsageModelByFact,
-              museDurableFactKey(usage.sourceRange),
+              museDurableFactKey(sourceRange),
               normalizedModelId,
             );
           }
@@ -1684,6 +1689,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         }
         if (method === "session/contextUsage") {
           const usage = yield* decode(MuseContextUsage, params);
+          const sourceRange = decodeMuseSourceRange(usage.sourceRange);
           const currentTurn = active?.providerTurn ?? lastProviderTurn;
           const updatedAt = DateTime.formatIso(yield* DateTime.now);
           const baseUsage = toThreadContextUsage(
@@ -1698,27 +1704,27 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               !active.modelChangedAway &&
               !active.unplacedCompactionBarrier &&
               active.expectedModelId !== undefined &&
-              usage.sourceRange?.stream.kind === "run" &&
-              usage.sourceRange.stream.id === active.nativeId &&
+              sourceRange?.stream.kind === "run" &&
+              sourceRange.stream.id === active.nativeId &&
               usage.windowTokens !== undefined &&
               usage.windowTokens > 0
             ) {
               const barrierSeq = active.compactionBarrierSeq ?? -1;
               if (
-                usage.sourceRange.last.sequence > (active.latestRunUsageSeq ?? -1) &&
-                usage.sourceRange.last.sequence > barrierSeq
+                sourceRange.last.sequence > (active.latestRunUsageSeq ?? -1) &&
+                sourceRange.last.sequence > barrierSeq
               ) {
-                const key = museDurableFactKey(usage.sourceRange);
+                const key = museDurableFactKey(sourceRange);
                 const candidate = {
                   usedTokens: usage.usedTokens,
                   windowTokens: usage.windowTokens,
-                  streamId: usage.sourceRange.stream.id,
-                  lastSequence: usage.sourceRange.last.sequence,
+                  streamId: sourceRange.stream.id,
+                  lastSequence: sourceRange.last.sequence,
                   factKey: key,
                 };
                 const recordedModel = active.tokenUsageModelByFact.get(key);
                 if (recordedModel === active.expectedModelId) {
-                  active.latestRunUsageSeq = usage.sourceRange.last.sequence;
+                  active.latestRunUsageSeq = sourceRange.last.sequence;
                   active.qualifiedContextUsage = candidate;
                   active.pendingContextUsage = undefined;
                 } else if (recordedModel === undefined) {
@@ -1739,20 +1745,20 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             thread.id === lastCompletedBoundary.attachment.providerThreadId &&
             thread.nativeThreadRef?.nativeId === lastCompletedBoundary.attachment.nativeThreadId &&
             session.id === lastCompletedBoundary.attachment.providerSessionId &&
-            usage.sourceRange?.stream.kind === "run" &&
-            usage.sourceRange.stream.id === lastCompletedBoundary.nativeId &&
+            sourceRange?.stream.kind === "run" &&
+            sourceRange.stream.id === lastCompletedBoundary.nativeId &&
             usage.windowTokens !== undefined &&
             usage.windowTokens > 0
           ) {
             const recordedModel = lastCompletedBoundary.tokenUsageModelByFact.get(
-              museDurableFactKey(usage.sourceRange),
+              museDurableFactKey(sourceRange),
             );
             if (
               recordedModel === lastCompletedBoundary.expectedModelId &&
-              usage.sourceRange.last.sequence > lastCompletedBoundary.lastQualifiedSeq &&
-              usage.sourceRange.last.sequence > lastCompletedBoundary.compactionBarrierSeq
+              sourceRange.last.sequence > lastCompletedBoundary.lastQualifiedSeq &&
+              sourceRange.last.sequence > lastCompletedBoundary.compactionBarrierSeq
             ) {
-              lastCompletedBoundary.lastQualifiedSeq = usage.sourceRange.last.sequence;
+              lastCompletedBoundary.lastQualifiedSeq = sourceRange.last.sequence;
               nextPolicySampleOrdinal += 1;
               policyMeasurement = {
                 boundary: {
@@ -1867,7 +1873,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           if (itemEvent?.kind === "compaction" && itemEvent.status !== "inProgress") {
             const boundary = lastCompletedBoundary;
             if (boundary !== undefined) {
-              const range = decodedItemEvent?.sourceRange;
+              const range = decodeMuseSourceRange(decodedItemEvent?.sourceRange);
               if (range?.stream.kind === "run" && range.stream.id === boundary.nativeId) {
                 const compSeq = range.last.sequence;
                 boundary.compactionBarrierSeq = Math.max(boundary.compactionBarrierSeq, compSeq);
@@ -1913,7 +1919,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             yield* publishItem(turn, item);
             if (item.kind === "compaction" && item.status !== "inProgress") {
               const compactionStatus = itemStatus(item);
-              const range = decodedItemEvent?.sourceRange;
+              const range = decodeMuseSourceRange(decodedItemEvent?.sourceRange);
               const matchesRootRunRange =
                 range?.stream.kind === "run" && range.stream.id === turn.nativeId;
               let olderReplay = false;
@@ -2042,13 +2048,14 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             break;
           case "session/tokenUsage": {
             const usage = yield* decode(MuseTokenUsageEvent, params);
+            const sourceRange = decodeMuseSourceRange(usage.sourceRange);
             if (
               !turn.compact &&
               usage.turnId === turn.nativeId &&
-              usage.sourceRange?.stream.kind === "run" &&
-              usage.sourceRange.stream.id === turn.nativeId
+              sourceRange?.stream.kind === "run" &&
+              sourceRange.stream.id === turn.nativeId
             ) {
-              const key = museDurableFactKey(usage.sourceRange);
+              const key = museDurableFactKey(sourceRange);
               const normalizedModelId =
                 typeof usage.modelId === "string" && usage.modelId.trim().length > 0
                   ? usage.modelId.trim()
