@@ -2,6 +2,7 @@ import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrat
 import {
   OmlxSettings,
   type ResolvedProviderInstanceEnvironment,
+  type ServerProvider,
   settingsSecretLiteral,
   TextGenerationError,
 } from "@t3tools/contracts";
@@ -40,7 +41,9 @@ import * as ServerConfig from "../../config.ts";
 import {
   createClaudeAdapterV2,
   claudeStaticCapabilities,
+  claudeThreadContextPolicyCapability,
   type ClaudeAdapterV2DriverEnv,
+  type ClaudeContextPolicyQualification,
   type ClaudeProviderFlagSettings,
 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { ProviderDriverError } from "../Errors.ts";
@@ -66,6 +69,24 @@ import {
 const decodeOmlxSettings = Schema.decodeSync(OmlxSettings);
 const OMLX_DRIVER_KIND = T3_INSTRUCTION_DRIVERS.omlx;
 const EMPTY_CLAUDE_CATALOG = Effect.succeed({ models: [] });
+
+// oMLX needs its own proof for each runtime version, endpoint and model.
+const verifiedOmlxContextPolicies: ReadonlyArray<
+  ClaudeContextPolicyQualification & { readonly omlxVersion: string }
+> = [];
+
+function qualifyOmlxContextPolicy(
+  snapshot: ServerProvider,
+): ClaudeContextPolicyQualification | undefined {
+  if (!snapshot.enabled || !snapshot.installed || snapshot.status !== "ready") return undefined;
+  return verifiedOmlxContextPolicies.find(
+    ({ cliVersion, omlxVersion, endpoint, models }) =>
+      snapshot.installedVersion === cliVersion &&
+      snapshot.version === omlxVersion &&
+      snapshot.auth.endpoint === endpoint &&
+      snapshot.models.some((model) => models.has(model.slug)),
+  );
+}
 
 // Ambient Anthropic / cloud-backend credentials must never leak into an oMLX instance.
 const AMBIENT_CLOUD_VARIABLES: ReadonlyArray<string> = [
@@ -212,8 +233,13 @@ export const OmlxDriver: ProviderDriver<OmlxSettings, OmlxDriverEnv> = {
   defaultConfig: (): OmlxSettings => decodeOmlxSettings({}),
   getStaticCapabilities: () => ({
     ...claudeStaticCapabilities,
-    context: { ...claudeStaticCapabilities.context, autoCompaction: { mode: "native" } },
+    context: {
+      ...claudeStaticCapabilities.context,
+      autoCompaction: { mode: "native", threadPolicy: claudeThreadContextPolicyCapability },
+    },
   }),
+  assessNativeThreadContextPolicy: ({ snapshot, declaration }) =>
+    qualifyOmlxContextPolicy(snapshot) === undefined ? undefined : declaration,
   create: Effect.fn("OmlxDriver.create")(function* ({
     instanceId,
     displayName,
@@ -298,6 +324,9 @@ export const OmlxDriver: ProviderDriver<OmlxSettings, OmlxDriverEnv> = {
         ),
         libraryCliVersion: Effect.suspend(() => snapshot.getSnapshot).pipe(
           Effect.map((provider) => provider.installedVersion ?? null),
+        ),
+        contextPolicyQualification: Effect.suspend(() => snapshot.getSnapshot).pipe(
+          Effect.map(qualifyOmlxContextPolicy),
         ),
         onSessionInit: (cwd) => Queue.offer(workspaceRescans, cwd).pipe(Effect.asVoid),
       },

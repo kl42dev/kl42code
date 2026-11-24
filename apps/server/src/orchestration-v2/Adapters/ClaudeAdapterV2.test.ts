@@ -36,6 +36,9 @@ import {
   ChatImageAttachment,
   CheckpointId,
   ClaudeSettings,
+  CommandId,
+  type ContextPolicyBasis,
+  type ContextPolicySnapshot,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   MessageId,
@@ -47,6 +50,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   type ResolvedProviderInstanceEnvironment,
+  resolveContextPolicy,
   ProviderDriverKind,
   type ProviderReplayTranscript,
   type ProviderApprovalDecision,
@@ -56,6 +60,7 @@ import {
   RunId,
   type ServerProvider,
   ThreadId,
+  type ThreadContextPolicy,
 } from "@t3tools/contracts";
 import { mcpAppFromToolItem } from "@t3tools/shared/toolOutput";
 import { assert, describe, it } from "@effect/vitest";
@@ -85,6 +90,8 @@ import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2Pe
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
+
+import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { attachmentRelativePath } from "../../attachmentStore.ts";
@@ -536,9 +543,9 @@ describe("ClaudeAdapterV2 runtime query policy", () => {
     const threshold = (options.settings as { env?: Record<string, string> }).env
       ?.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
     assert.equal(threshold, "400000");
-    assert.deepEqual(ClaudeAdapterV2.claudeStaticCapabilities.context?.autoCompaction, {
+    assert.include(ClaudeAdapterV2.claudeStaticCapabilities.context?.autoCompaction, {
       mode: "native",
-      ...(threshold === undefined ? {} : { scope: "instance" }),
+      scope: "instance",
     });
   });
 
@@ -4027,6 +4034,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly routeModelCatalog?: ClaudeAdapterV2.ClaudeAdapterV2Options["routeModelCatalog"];
     readonly pinTierModelsToSelected?: boolean;
     readonly providerFlagSettings?: ClaudeAdapterV2.ClaudeProviderFlagSettings;
+    readonly driver?: ClaudeAdapterV2.ClaudeAdapterV2Options["driver"];
+    readonly contextPolicyQualification?: ClaudeAdapterV2.ClaudeAdapterV2Options["contextPolicyQualification"];
+    readonly readContextPolicy?: (
+      options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions,
+    ) => NonNullable<ClaudeAdapterV2.ClaudeAgentSdkQuerySession["readContextPolicy"]>;
+    readonly resolveSettings?: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape["resolveSettings"];
   }) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -4084,6 +4097,10 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const openedQueries: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions[] = [];
       const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
         instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+        ...(options?.driver === undefined ? {} : { driver: options.driver }),
+        ...(options?.contextPolicyQualification === undefined
+          ? {}
+          : { contextPolicyQualification: options.contextPolicyQualification }),
         settings: options?.settings ?? DEFAULT_CLAUDE_SETTINGS,
         ...(options?.modelCatalog === undefined ? {} : { modelCatalog: options.modelCatalog }),
         environment: options?.environment ?? {},
@@ -4110,6 +4127,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             ),
         },
         queryRunner: {
+          ...(options?.resolveSettings === undefined
+            ? {}
+            : { resolveSettings: options.resolveSettings }),
           allocateSessionId:
             options?.allocateSessionId ??
             Effect.succeed(options?.nativeSessionId ?? WAKE_NATIVE_SESSION),
@@ -4138,10 +4158,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
                   ),
                 ),
               );
+              const readContextPolicy = options?.readContextPolicy?.(input.options);
               if (options?.freshQueueOnReopen === true && processQueues.length > 0) {
                 processQueues.push(processMessages);
                 return {
                   messages,
+                  ...(readContextPolicy === undefined ? {} : { readContextPolicy }),
                   offer: (message: SDKUserMessage) =>
                     Effect.sync(() => {
                       offeredMessages.push(message);
@@ -4174,6 +4196,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               processQueues.push(sdkMessages);
               return {
                 messages,
+                ...(readContextPolicy === undefined ? {} : { readContextPolicy }),
                 offer: (message) =>
                   Effect.sync(() => {
                     offeredMessages.push(message);
@@ -4226,6 +4249,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const threadId = ThreadId.make("thread-claude-wake");
       const runtime = yield* adapter.openSession({
         threadId,
+        ...(options?.contextPolicyQualification === undefined
+          ? {}
+          : { continuationGeneration: "context-policy-fixture" }),
         providerSessionId: ProviderSessionId.make("provider-session-claude-wake"),
         modelSelection: CLAUDE_TEST_MODEL_SELECTION,
         runtimePolicy: {
@@ -4316,6 +4342,701 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       };
     });
   const makeWakeHarness = makeWakeHarnessWithOptions();
+
+  describe("Claude native context policy", () => {
+    const services = Layer.mergeAll(
+      IdAllocator.layer,
+      McpProviderSessions.layer,
+      ClaudeTestNodeServicesLayer,
+      NodeCrypto.layer,
+    );
+    const version = "2.1.321";
+    const model = CLAUDE_TEST_MODEL_SELECTION.model;
+    const qualification = {
+      cliVersion: version,
+      endpoint: "https://api.anthropic.com",
+      models: new Map(
+        [model, "claude-haiku-4-5", "fixture-omlx"].map((modelId) => [
+          modelId,
+          new Set([100_000, 200_000, 400_000, 1_000_000]),
+        ]),
+      ),
+    };
+    const capability = {
+      mode: "native",
+      thresholds: 1,
+      canDisableRoutine: false,
+      scope: "process",
+      applies: "nextSession",
+      limits: { minTokens: 67_000, maxTokens: 967_000, windowReserveTokens: 33_000 },
+    } as const;
+    const fixed = (value: number) =>
+      ({ mode: "threshold", at: { unit: "tokens", value } }) as const;
+    const share = (basisPoints: number) =>
+      ({ mode: "threshold", at: { unit: "windowShare", basisPoints } }) as const;
+    const policy = (
+      ordinal: number,
+      saved: ThreadContextPolicy | undefined,
+      basis: ContextPolicyBasis,
+    ): ContextPolicySnapshot => {
+      const revision = CommandId.make(`policy-edit-${ordinal}`);
+      return {
+        key: saved === undefined ? { source: "baseline" } : { source: "thread", revision },
+        threadRevision: revision,
+        basis,
+        ...(saved === undefined ? {} : { policy: saved }),
+        capability,
+        resolution: resolveContextPolicy({
+          policy: saved,
+          capability,
+          windowTokens: basis.windowTokens,
+          sessionQualified: false,
+        }),
+      };
+    };
+    type Harness = Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>;
+    const turn = (
+      harness: Harness,
+      now: DateTime.Utc,
+      ordinal: number,
+      savedPolicy: ContextPolicySnapshot,
+      runtimePolicy = CLAUDE_TEST_RUNTIME_POLICY,
+    ) => ({
+      ...makeClaudeTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now,
+        attemptId: RunAttemptId.make(`attempt-policy-${ordinal}`),
+        text: "Continue working.",
+        attachments: [],
+        providerTurnOrdinal: ordinal,
+        modelSelection: savedPolicy.basis.modelSelection,
+        runtimePolicy,
+      }),
+      contextPolicy: savedPolicy,
+      contextPolicyAttachment: {
+        providerSessionId: harness.runtime.providerSessionId,
+        providerThreadId: harness.providerThread.id,
+        nativeThreadId: WAKE_NATIVE_SESSION,
+        generation: "context-policy-fixture",
+      },
+    });
+    const result = (
+      harness: Harness,
+      ordinal: number,
+      modelUsage?: SDKResultMessage["modelUsage"],
+    ) =>
+      harness
+        .offerAndWait(
+          makeResultFrame({
+            uuid: `00000000-0000-4000-8000-0000000010${String(ordinal).padStart(2, "0")}`,
+            result: "Finished.",
+            ...(modelUsage === undefined ? {} : { modelUsage }),
+          }),
+        )
+        .pipe(Effect.andThen(Queue.take(harness.terminalReceipts)));
+    const binding = (harness: Harness) =>
+      harness.events.filter((event) => event.type === "provider_thread.updated").at(-1)
+        ?.providerThread.contextPolicyBinding;
+    const launchWindow = (options: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined) =>
+      typeof options?.settings === "object"
+        ? options.settings.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW
+        : undefined;
+    const enabled = (apiModel: string, window: number, threshold: number) => ({
+      cliVersion: version,
+      model: apiModel,
+      rawMaxTokens: window,
+      autoCompactThreshold: threshold,
+      isAutoCompactEnabled: true,
+    });
+
+    it.effect.each([
+      { name: "minimum", saved: fixed(67_000), cap: 200_000, launch: 100_000, at: 67_000 },
+      {
+        name: "largest below 200K",
+        saved: fixed(166_999),
+        cap: 200_000,
+        launch: 199_999,
+        at: 166_999,
+      },
+      {
+        name: "equal to 200K cap",
+        saved: fixed(167_000),
+        cap: 200_000,
+        reason: "outOfRange" as const,
+      },
+      { name: "share of 1M", saved: share(9_000), cap: 1_000_000, launch: 933_000, at: 900_000 },
+      {
+        name: "equal to 1M cap",
+        saved: fixed(967_000),
+        cap: 1_000_000,
+        reason: "outOfRange" as const,
+      },
+      { name: "unknown window", saved: share(8_000), reason: "unknownWindow" as const },
+      {
+        name: "small oMLX window",
+        saved: share(9_000),
+        cap: 100_000,
+        local: true,
+        reason: "outOfRange" as const,
+      },
+      {
+        name: "unverified oMLX model",
+        saved: fixed(80_000),
+        cap: 200_000,
+        local: true,
+        model: "fixture-other-omlx",
+        reason: "unsupportedThreshold" as const,
+      },
+      {
+        name: "unverified oMLX window",
+        saved: fixed(80_000),
+        cap: 300_000,
+        local: true,
+        reason: "unsupportedThreshold" as const,
+      },
+      {
+        name: "wrong oMLX endpoint",
+        saved: fixed(80_000),
+        cap: 200_000,
+        local: true,
+        endpoint: "http://unqualified.invalid:8000",
+        reason: "unsupportedThreshold" as const,
+      },
+      {
+        name: "native Off",
+        saved: { mode: "off" } as const,
+        cap: 200_000,
+        reason: "unsupportedOff" as const,
+      },
+    ])("fits one point on the owned query ($name)", (row) =>
+      Effect.gen(function* () {
+        const selected = row.local
+          ? { ...CLAUDE_TEST_MODEL_SELECTION, model: row.model ?? "fixture-omlx", options: [] }
+          : CLAUDE_TEST_MODEL_SELECTION;
+        const endpoint = row.local ? "http://omlx.invalid:8000" : qualification.endpoint;
+        const harness = yield* makeWakeHarnessWithOptions({
+          ...(row.local
+            ? {
+                driver: T3_INSTRUCTION_DRIVERS.omlx,
+                modelCatalog: Effect.succeed({ models: [] }),
+                pinTierModelsToSelected: true,
+                providerFlagSettings: { env: { ANTHROPIC_BASE_URL: row.endpoint ?? endpoint } },
+              }
+            : {}),
+          contextPolicyQualification: Effect.succeed({ ...qualification, endpoint }),
+          readContextPolicy: () =>
+            Effect.succeed(enabled(selected.model, row.launch ?? 200_000, row.at ?? 150_000)),
+        });
+        const input = turn(
+          harness,
+          yield* DateTime.now,
+          1,
+          policy(1, row.saved, {
+            modelSelection: selected,
+            ...(row.cap === undefined ? {} : { windowTokens: row.cap }),
+          }),
+        );
+        yield* harness.runtime.startTurn(input);
+        yield* result(harness, 1);
+        const options = harness.getOpenedOptions();
+        const settings = typeof options?.settings === "object" ? options.settings : undefined;
+        assert.equal(launchWindow(options), row.launch?.toString());
+        assert.equal(settings?.autoCompactWindow, row.launch);
+        const actual = binding(harness);
+        assert.deepEqual(actual?.attachment, input.contextPolicyAttachment);
+        assert.deepEqual(actual?.basis, input.contextPolicy.basis);
+        assert.deepEqual(
+          actual?.result,
+          row.reason === "unknownWindow"
+            ? { status: "pending", reason: row.reason }
+            : row.reason !== undefined
+              ? { status: "parked", reason: row.reason }
+              : { status: "applied", target: { mode: "threshold", atTokens: row.at } },
+        );
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect.each([
+      {
+        name: "launch setting",
+        flags: { autoCompactEnabled: false },
+        reason: "providerDisabled" as const,
+      },
+      {
+        name: "project disable",
+        project: { env: { DISABLE_AUTO_COMPACT: "1" } },
+        reason: "providerDisabled" as const,
+      },
+      {
+        name: "all compaction disabled",
+        flags: { env: { DISABLE_COMPACT: "1" } },
+        reason: "managedRestriction" as const,
+      },
+      {
+        name: "managed window",
+        managed: { env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: "160000" } },
+        reason: "managedRestriction" as const,
+      },
+      {
+        name: "different reported threshold",
+        reportedAt: 117_000,
+        reason: "bindingFailed" as const,
+      },
+      {
+        name: "different runtime version",
+        reportedVersion: "2.1.322",
+        reason: "bindingFailed" as const,
+      },
+      {
+        name: "different runtime model",
+        reportedModel: "old-model",
+        reason: "bindingFailed" as const,
+      },
+    ])("keeps a blocked or unconfirmed binding ineffective ($name)", (row) =>
+      Effect.gen(function* () {
+        const managed = row.managed;
+        const harness = yield* makeWakeHarnessWithOptions({
+          contextPolicyQualification: Effect.succeed(qualification),
+          settings: {
+            ...DEFAULT_CLAUDE_SETTINGS,
+            autoCompactWindow: "150000",
+            ...(row.flags === undefined
+              ? {}
+              : { launchArgs: `--settings '${JSON.stringify(row.flags)}'` }),
+          },
+          ...(managed === undefined
+            ? {}
+            : {
+                resolveSettings: async () => ({
+                  effective: managed,
+                  provenance: {},
+                  sources: [{ source: "managed", settings: managed }],
+                }),
+              }),
+          readContextPolicy: () =>
+            Effect.succeed({
+              ...enabled(model, 133_000, row.reportedAt ?? 100_000),
+              cliVersion: row.reportedVersion ?? version,
+              model: row.reportedModel ?? model,
+            }),
+        });
+        if (row.project !== undefined) {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const project = path.join(harness.attachmentsDir, ".claude");
+          yield* fs.makeDirectory(project);
+          yield* fs.writeFileString(
+            path.join(project, "settings.json"),
+            JSON.stringify(row.project),
+          );
+        }
+        const status = row.reason === "bindingFailed" ? "failed" : "parked";
+        yield* harness.runtime.startTurn(
+          turn(
+            harness,
+            yield* DateTime.now,
+            1,
+            policy(1, fixed(100_000), {
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+              windowTokens: 200_000,
+            }),
+            { ...CLAUDE_TEST_RUNTIME_POLICY, cwd: harness.attachmentsDir },
+          ),
+        );
+        yield* result(harness, 1);
+        assert.equal(
+          launchWindow(harness.getOpenedOptions()),
+          status === "failed" ? "133000" : "150000",
+        );
+        const actual = binding(harness)?.result;
+        assert.equal(actual?.status, status);
+        assert.equal(
+          actual !== undefined && "reason" in actual ? actual.reason : undefined,
+          row.reason,
+        );
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect("defers a policy-only reopen while background work owns the query", () =>
+      Effect.gen(function* () {
+        let opened = 0;
+        const harness = yield* makeWakeHarnessWithOptions({
+          close: Queue.shutdown,
+          freshQueueOnReopen: true,
+          contextPolicyQualification: Effect.succeed(qualification),
+          settings: {
+            ...DEFAULT_CLAUDE_SETTINGS,
+            autoCompactWindow: "150000",
+          },
+          beforeOpen: () =>
+            Effect.sync(() => {
+              opened += 1;
+            }),
+          readContextPolicy: () =>
+            Effect.succeed(
+              opened === 1 ? enabled(model, 123_000, 90_000) : enabled(model, 133_000, 100_000),
+            ),
+        });
+        const now = yield* DateTime.now;
+        const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+        yield* harness.runtime.startTurn(turn(harness, now, 1, policy(1, fixed(90_000), basis)));
+        yield* harness.offerAndWait(wakeTaskStarted);
+        yield* result(harness, 1);
+        assert.isTrue(yield* harness.hasPendingBackgroundWork);
+        assert.equal(launchWindow(harness.getOpenedOptions()), "123000");
+
+        const desired = policy(2, fixed(100_000), basis);
+        const denied = yield* harness.runtime
+          .startTurn(
+            turn(harness, now, 2, desired, {
+              ...CLAUDE_TEST_RUNTIME_POLICY,
+              runtimeMode: "approval-required",
+            }),
+          )
+          .pipe(Effect.result);
+        assert.equal(denied._tag, "Failure");
+        if (denied._tag === "Failure") {
+          assert.instanceOf(
+            denied.failure.cause,
+            ClaudeAdapterV2.ClaudeBackgroundWorkBlocksQueryReplacementError,
+          );
+        }
+        yield* harness.runtime.startTurn(turn(harness, now, 3, desired));
+        yield* result(harness, 3);
+        assert.lengthOf(harness.openedQueries, 1);
+        assert.lengthOf(harness.offeredMessages, 2);
+        assert.deepEqual(binding(harness)?.result, {
+          status: "pending",
+          reason: "safeSession" as const,
+        });
+        assert.deepEqual(binding(harness)?.previousApplied?.target, {
+          mode: "threshold",
+          atTokens: 90_000,
+        });
+
+        yield* harness.runtime.startTurn(turn(harness, now, 4, desired));
+        yield* harness.offerAndWait(wakeNotification);
+        yield* result(harness, 4);
+        assert.isFalse(yield* harness.hasPendingBackgroundWork);
+        yield* harness.runtime.startTurn(turn(harness, now, 5, desired));
+        yield* result(harness, 5);
+        assert.lengthOf(harness.openedQueries, 2);
+        assert.equal(harness.getOpenedOptions()?.resume, WAKE_NATIVE_SESSION);
+        assert.equal(launchWindow(harness.getOpenedOptions()), "133000");
+        assert.deepEqual(binding(harness)?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 100_000 },
+        });
+
+        yield* harness.runtime.startTurn(turn(harness, now, 6, policy(3, share(5_000), basis)));
+        yield* result(harness, 6);
+        assert.lengthOf(harness.openedQueries, 2);
+        assert.deepEqual(binding(harness)?.key, {
+          source: "thread",
+          revision: CommandId.make("policy-edit-3"),
+        });
+
+        yield* harness.runtime.startTurn(
+          turn(harness, now, 7, policy(4, { mode: "providerDefaults" }, basis)),
+        );
+        yield* result(harness, 7);
+        assert.lengthOf(harness.openedQueries, 3);
+        assert.equal(harness.getOpenedOptions()?.resume, WAKE_NATIVE_SESSION);
+        assert.equal(launchWindow(harness.getOpenedOptions()), "150000");
+        assert.deepEqual(binding(harness)?.result, {
+          status: "applied",
+          target: { mode: "defaults" },
+        });
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "keeps the ordinary send on its live query if a policy-only reopen cannot prepare",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 123_000, 90_000)),
+            settings: { ...DEFAULT_CLAUDE_SETTINGS, launchArgs: "--settings policy-fixture.json" },
+          });
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const file = path.join(harness.attachmentsDir, "policy-fixture.json");
+          yield* fs.writeFileString(file, "{}");
+          const now = yield* DateTime.now;
+          const runtimePolicy = { ...CLAUDE_TEST_RUNTIME_POLICY, cwd: harness.attachmentsDir };
+          const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+          yield* harness.runtime.startTurn(
+            turn(harness, now, 1, policy(1, fixed(90_000), basis), runtimePolicy),
+          );
+          yield* result(harness, 1);
+          yield* fs.remove(file);
+          yield* harness.runtime.startTurn(
+            turn(harness, now, 2, policy(2, fixed(100_000), basis), runtimePolicy),
+          );
+          yield* result(harness, 2);
+          assert.lengthOf(harness.openedQueries, 1);
+          assert.lengthOf(harness.offeredMessages, 2);
+          assert.deepEqual(binding(harness)?.result, { status: "pending", reason: "safeSession" });
+          assert.deepEqual(binding(harness)?.previousApplied?.target, {
+            mode: "threshold",
+            atTokens: 90_000,
+          });
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect("learns the oMLX window from the matching query before applying a share", () =>
+      Effect.gen(function* () {
+        const selected = { ...CLAUDE_TEST_MODEL_SELECTION, model: "fixture-omlx", options: [] };
+        const endpoint = "http://omlx.invalid:8000";
+        const harness = yield* makeWakeHarnessWithOptions({
+          driver: T3_INSTRUCTION_DRIVERS.omlx,
+          modelCatalog: Effect.succeed({ models: [] }),
+          pinTierModelsToSelected: true,
+          providerFlagSettings: { env: { ANTHROPIC_BASE_URL: endpoint } },
+          contextPolicyQualification: Effect.succeed({ ...qualification, endpoint }),
+          readContextPolicy: () => Effect.succeed(enabled(selected.model, 133_000, 100_000)),
+          freshQueueOnReopen: true,
+          close: Queue.shutdown,
+        });
+        const now = yield* DateTime.now;
+        const desired = policy(1, share(5_000), { modelSelection: selected });
+        yield* harness.runtime.startTurn(turn(harness, now, 1, desired));
+        assert.isUndefined(launchWindow(harness.getOpenedOptions()));
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            ...wakeTurnInit,
+            model: selected.model,
+            claude_code_version: version,
+          }),
+        );
+        yield* harness.offerAndWait(
+          makeAssistantTextFrame({
+            uuid: "00000000-0000-4000-8000-000000001111",
+            text: "First local result.",
+            model: selected.model,
+          }),
+        );
+        yield* result(harness, 1, {
+          [selected.model]: {
+            inputTokens: 75_000,
+            outputTokens: 1,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0,
+            contextWindow: 200_000,
+            maxOutputTokens: 32_000,
+          },
+        });
+        assert.equal(binding(harness)?.basis.windowTokens, 200_000);
+        assert.deepEqual(binding(harness)?.result, { status: "pending", reason: "safeSession" });
+        assert.lengthOf(harness.openedQueries, 1);
+
+        yield* harness.runtime.startTurn(turn(harness, now, 2, desired));
+        yield* result(harness, 2);
+        assert.lengthOf(harness.openedQueries, 2);
+        assert.equal(launchWindow(harness.getOpenedOptions()), "133000");
+        assert.deepEqual(binding(harness)?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 100_000 },
+        });
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect("recomputes shares and parks fixed counts on an updated window or model basis", () =>
+      Effect.gen(function* () {
+        const alternate = {
+          ...CLAUDE_TEST_MODEL_SELECTION,
+          model: "claude-haiku-4-5",
+        };
+        const readings = [
+          enabled(model, 133_000, 100_000),
+          enabled(model, 233_000, 200_000),
+          enabled(alternate.model, 133_000, 100_000),
+        ];
+        let opened = 0;
+        const harness = yield* makeWakeHarnessWithOptions({
+          contextPolicyQualification: Effect.succeed(qualification),
+          freshQueueOnReopen: true,
+          close: Queue.shutdown,
+          beforeOpen: () =>
+            Effect.sync(() => {
+              opened += 1;
+            }),
+          readContextPolicy: () => Effect.succeed(readings[opened - 1]!),
+        });
+        const now = yield* DateTime.now;
+        const send = (ordinal: number, savedPolicy: ContextPolicySnapshot) =>
+          harness.runtime
+            .startTurn(turn(harness, now, ordinal, savedPolicy))
+            .pipe(Effect.andThen(result(harness, ordinal)));
+        yield* send(
+          1,
+          policy(1, share(5_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          }),
+        );
+        assert.equal(launchWindow(harness.getOpenedOptions()), "133000");
+        yield* send(
+          2,
+          policy(1, share(5_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 400_000,
+          }),
+        );
+        assert.equal(launchWindow(harness.getOpenedOptions()), "233000");
+        assert.equal(binding(harness)?.basis.windowTokens, 400_000);
+        yield* send(
+          3,
+          policy(2, fixed(100_000), {
+            modelSelection: alternate,
+            windowTokens: 200_000,
+          }),
+        );
+        assert.deepEqual(binding(harness)?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 100_000 },
+        });
+        yield* send(
+          4,
+          policy(2, fixed(100_000), {
+            modelSelection: alternate,
+            windowTokens: 100_000,
+          }),
+        );
+        assert.equal(harness.getOpenedOptions()?.resume, WAKE_NATIVE_SESSION);
+        assert.isUndefined(launchWindow(harness.getOpenedOptions()));
+        assert.deepEqual(binding(harness)?.result, { status: "parked", reason: "outOfRange" });
+        assert.isUndefined(binding(harness)?.previousApplied);
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "retires confirmation after a live oMLX model switch while preserving the launch flags",
+      () =>
+        Effect.gen(function* () {
+          const modelSelection = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "fixture-omlx",
+            options: [],
+          };
+          const endpoint = "http://omlx.invalid:8000";
+          const harness = yield* makeWakeHarnessWithOptions({
+            driver: T3_INSTRUCTION_DRIVERS.omlx,
+            modelCatalog: Effect.succeed({ models: [] }),
+            pinTierModelsToSelected: true,
+            providerFlagSettings: { env: { ANTHROPIC_BASE_URL: endpoint } },
+            contextPolicyQualification: Effect.succeed({ ...qualification, endpoint }),
+            readContextPolicy: () =>
+              Effect.succeed(enabled(modelSelection.model, 133_000, 100_000)),
+          });
+          const first = turn(
+            harness,
+            yield* DateTime.now,
+            1,
+            policy(1, fixed(100_000), {
+              modelSelection,
+              windowTokens: 200_000,
+            }),
+          );
+          yield* harness.runtime.startTurn(first);
+          const allocator = yield* IdAllocator.IdAllocatorV2;
+          yield* harness.runtime.steerTurn({
+            threadId: harness.threadId,
+            runId: first.runId,
+            providerThread: harness.providerThread,
+            providerTurnId: allocator.derive.providerTurn({
+              driver: T3_INSTRUCTION_DRIVERS.omlx,
+              nativeTurnId: `turn:${first.attemptId}`,
+            }),
+            modelSelection: { ...modelSelection, model: "fixture-omlx-alternate" },
+            message: {
+              createdBy: "user",
+              creationSource: "web",
+              messageId: MessageId.make("steer-context-policy"),
+              text: "Switch models.",
+              attachments: [],
+            },
+          });
+          assert.deepInclude(harness.liveSelectionChanges.at(-1), {
+            env: {
+              ANTHROPIC_BASE_URL: endpoint,
+              CLAUDE_CODE_AUTO_COMPACT_WINDOW: "133000",
+              ANTHROPIC_DEFAULT_OPUS_MODEL: "fixture-omlx-alternate",
+              ANTHROPIC_DEFAULT_SONNET_MODEL: "fixture-omlx-alternate",
+              ANTHROPIC_DEFAULT_HAIKU_MODEL: "fixture-omlx-alternate",
+              ANTHROPIC_SMALL_FAST_MODEL: "fixture-omlx-alternate",
+              CLAUDE_CODE_SUBAGENT_MODEL: "fixture-omlx-alternate",
+            },
+          });
+          yield* result(harness, 1);
+          assert.lengthOf(harness.openedQueries, 1);
+          assert.isUndefined(binding(harness));
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect("keeps same-instance launch flags scoped to the native conversation", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          contextPolicyQualification: Effect.succeed(qualification),
+          readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+          settings: { ...DEFAULT_CLAUDE_SETTINGS, autoCompactWindow: "150000" },
+          freshQueueOnReopen: true,
+          close: Queue.shutdown,
+        });
+        const now = yield* DateTime.now;
+        const first = turn(
+          harness,
+          now,
+          1,
+          policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          }),
+        );
+        yield* harness.runtime.startTurn(first);
+        assert.equal(launchWindow(harness.getOpenedOptions()), "133000");
+
+        const threadId = ThreadId.make("parallel-claude-policy");
+        const sessionId = ProviderSessionId.make("parallel-claude-policy");
+        const nativeId = "parallel-native-claude-policy";
+        const other = yield* harness.adapter.openSession({
+          threadId,
+          providerSessionId: sessionId,
+          modelSelection: first.modelSelection,
+          runtimePolicy: first.runtimePolicy,
+          initialNativeThreadId: nativeId,
+        });
+        const providerThread = {
+          ...first.providerThread,
+          appThreadId: threadId,
+          providerSessionId: sessionId,
+          nativeThreadRef: {
+            driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+            nativeId,
+            strength: "strong" as const,
+          },
+        };
+        yield* other.startTurn(
+          makeClaudeTestTurnInput({
+            threadId,
+            providerThread,
+            now,
+            attemptId: RunAttemptId.make("parallel-claude-policy"),
+            text: "Use the provider's settings.",
+            attachments: [],
+          }),
+        );
+        assert.equal(launchWindow(harness.getOpenedOptions()), "150000");
+        assert.equal(harness.getOpenedOptions()?.sessionId, nativeId);
+        assert.equal(launchWindow(harness.openedQueries[0]), "133000");
+      }).pipe(Effect.provide(services)),
+    );
+
+  });
 
   describe("Claude Library session inputs", () => {
     const library = (revision: string) => ({

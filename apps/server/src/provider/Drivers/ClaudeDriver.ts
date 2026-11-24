@@ -5,7 +5,7 @@ import {
 } from "../providerEndpointStatus.ts";
 import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { claudeManagedSkillRoots, discoverClaudeCapabilityInventory } from "./ClaudeSkills.ts";
-import { ClaudeSettings } from "@t3tools/contracts";
+import { ClaudeSettings, type ServerProvider } from "@t3tools/contracts";
 import * as Cache from "effect/Cache";
 import type * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
@@ -30,6 +30,7 @@ import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEve
 import {
   createClaudeAdapterV2,
   claudeStaticCapabilities,
+  type ClaudeContextPolicyQualification,
   readClaudeLaunchArgSettings,
   type ClaudeAdapterV2DriverEnv,
 } from "../../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
@@ -132,6 +133,28 @@ export const CLAUDE_CONTEXT_FILES: DriverContextFilesDeclaration = {
   sizeLimit: { kind: "unknown" },
 };
 
+// Populate only after the installed-version gate proves the actual trigger and reset.
+const verifiedClaudeContextPolicyModels: ReadonlyMap<
+  string,
+  ClaudeContextPolicyQualification["models"]
+> = new Map();
+
+function qualifyClaudeContextPolicy(
+  snapshot: ServerProvider,
+): ClaudeContextPolicyQualification | undefined {
+  const endpoint = "https://api.anthropic.com";
+  const cliVersion = snapshot.version;
+  if (
+    !snapshot.enabled ||
+    !snapshot.installed ||
+    cliVersion === null ||
+    (snapshot.auth.endpoint !== undefined && snapshot.auth.endpoint !== endpoint)
+  )
+    return undefined;
+  const models = verifiedClaudeContextPolicyModels.get(cliVersion);
+  return models === undefined ? undefined : { cliVersion, endpoint, models };
+}
+
 export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.Path> = {
   driverKind: DRIVER_KIND,
   metadata: {
@@ -142,6 +165,8 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
   configSchema: ClaudeSettings,
   defaultConfig: (): ClaudeSettings => decodeClaudeSettings({}),
   getStaticCapabilities: () => claudeStaticCapabilities,
+  assessNativeThreadContextPolicy: ({ snapshot, declaration }) =>
+    qualifyClaudeContextPolicy(snapshot) === undefined ? undefined : declaration,
   usage: claudeUsageReader,
   create: Effect.fn("ClaudeDriver.create")(function* ({
     instanceId,
@@ -245,6 +270,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
         routeModelCatalog: modelRoutes.route,
         libraryCliVersion: Effect.suspend(() => snapshot.getSnapshot).pipe(
           Effect.map((provider) => provider.version),
+        ),
+        contextPolicyQualification: Effect.suspend(() => snapshot.getSnapshot).pipe(
+          Effect.map(qualifyClaudeContextPolicy),
         ),
       },
     ).pipe(
