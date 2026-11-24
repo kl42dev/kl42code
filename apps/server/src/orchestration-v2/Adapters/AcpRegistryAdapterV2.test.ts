@@ -4235,6 +4235,26 @@ describe("AcpRegistryAdapterV2 context policy", () => {
       unrelatedBinaryWithReplayArg?.context?.autoCompaction?.threadPolicy,
       ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
     );
+
+    const replayScript = "/repo/apps/server/scripts/dev-replay-agent.ts";
+    for (const commandArgs of [
+      ["--eval=void 0", "/tmp/dev-replay-agent.js"],
+      ["-evoid 0", replayScript],
+      ["--print=0", replayScript],
+      ["-p0", replayScript],
+      ["--", replayScript],
+      [replayScript, "--another-argument"],
+      ["/tmp/dev-replay-agent.ts"],
+    ]) {
+      const capabilities = AcpRegistryDriver.getStaticCapabilities?.(
+        decodeAcpRegistryAdapterSettingsSync({ source: "local", commandPath: "node", commandArgs }),
+      );
+      assert.equal(
+        capabilities?.context?.autoCompaction?.threadPolicy?.mode,
+        "t3",
+        commandArgs.join(" "),
+      );
+    }
   });
 
   it.effect(
@@ -4453,9 +4473,8 @@ describe("AcpRegistryAdapterV2 context policy", () => {
         assert.equal(replayAfterTurn?.contextUsage?.usedTokens, 10_000);
         assert.isUndefined(replayAfterTurn?.contextUsage?.policyMeasurement);
 
-        // An unrelated local agent passing a dev-replay-agent path as a non-entry flag value
-        // must NOT be classified as Dev Replay: it keeps negotiated policy and manual compact.
-        const unrelatedInstanceId = ProviderInstanceId.make("acp-local-with-trace-arg");
+        // Node gives the path to the inline launcher as an argument.
+        const unrelatedInstanceId = ProviderInstanceId.make("acp-local-inline-launcher");
         const unrelatedSelection = { instanceId: unrelatedInstanceId, model: "default" } as const;
         const unrelatedRuntime = makeInMemoryAcpRuntime({
           sessionId: "unrelated-local-sess-1",
@@ -4466,7 +4485,7 @@ describe("AcpRegistryAdapterV2 context policy", () => {
           settings: yield* decodeAcpRegistryAdapterSettings({
             source: "local",
             commandPath: "node",
-            commandArgs: ["my-acp.js", "--trace-file", "/tmp/dev-replay-agent.js"],
+            commandArgs: ["--eval=void 0", "/repo/apps/server/scripts/dev-replay-agent.ts"],
           }),
           environment: {},
           selfInvocation: yield* resolveSelfInvocation(),
