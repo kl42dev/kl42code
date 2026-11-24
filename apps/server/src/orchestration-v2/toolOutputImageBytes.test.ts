@@ -696,6 +696,8 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     const quotedSvg = '<svg aria-label="What\'s new"><rect transform="rotate(45)"/></svg>';
     const doctypeSvg =
       '<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg><rect/></svg>';
+    const ipv6DoctypeSvg = '<!DOCTYPE svg SYSTEM "http://[::1]/svg.dtd"><svg><rect/></svg>';
+    const ipv6DoctypeDataUrl = `data:image/svg+xml,${ipv6DoctypeSvg}`;
     const commentSvg = "<!-- icon --><svg><rect/></svg>";
     const svgDataUrl = `data:image/svg+xml,${svg}`;
     const rectDataUrl = "data:image/svg+xml,<svg><rect/></svg>";
@@ -709,6 +711,8 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       vectorDataUrlWithParamsAndPreamble: { type: "image", data: doctypeDataUrl },
       quotedVectorWithoutMime: { type: "image", data: quotedSvg },
       doctypeVectorWithoutMime: { type: "image", data: doctypeSvg },
+      ipv6DoctypeVectorWithoutMime: { type: "image", data: ipv6DoctypeSvg },
+      ipv6DoctypeDataUrlWithoutMime: { type: "image", data: ipv6DoctypeDataUrl },
       commentVectorWithoutMime: { type: "image", data: commentSvg },
       markupExample: { type: "image", data: "<example><svg/></example>" },
       commentMarkupExample: { type: "image", data: "<!-- note --><example><svg/></example>" },
@@ -717,6 +721,10 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       trailingVectorDataUrl: {
         type: "image",
         data: "data:image/svg+xml,<svg><rect/></svg> trailing",
+      },
+      doctypeExternalAndInternalSubset: {
+        type: "image",
+        data: '<!DOCTYPE svg SYSTEM "http://[::1]/svg.dtd" [<!ENTITY a "b">]><svg/>',
       },
       doctypeInternalSubset: {
         type: "image",
@@ -741,6 +749,8 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       vectorDataUrlWithParamsAndPreamble: { type: "image", sizeBytes: doctypeDataUrl.length },
       quotedVectorWithoutMime: { type: "image", sizeBytes: quotedSvg.length },
       doctypeVectorWithoutMime: { type: "image", sizeBytes: doctypeSvg.length },
+      ipv6DoctypeVectorWithoutMime: { type: "image", sizeBytes: ipv6DoctypeSvg.length },
+      ipv6DoctypeDataUrlWithoutMime: { type: "image", sizeBytes: ipv6DoctypeDataUrl.length },
       commentVectorWithoutMime: { type: "image", sizeBytes: commentSvg.length },
       markupExample: { type: "image", data: "<example><svg/></example>" },
       commentMarkupExample: { type: "image", data: "<!-- note --><example><svg/></example>" },
@@ -749,6 +759,10 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       trailingVectorDataUrl: {
         type: "image",
         data: "data:image/svg+xml,<svg><rect/></svg> trailing",
+      },
+      doctypeExternalAndInternalSubset: {
+        type: "image",
+        data: '<!DOCTYPE svg SYSTEM "http://[::1]/svg.dtd" [<!ENTITY a "b">]><svg/>',
       },
       doctypeInternalSubset: {
         type: "image",

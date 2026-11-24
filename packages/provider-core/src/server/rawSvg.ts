@@ -1,5 +1,5 @@
 const XML_SPACE = /[\t\r\n \ufeff]*/y;
-const DOCTYPE_SVG = /<!doctype\s+svg(?:[\t\r\n ][^<>[]*)?>/iy;
+const DOCTYPE_SVG = /<!doctype\s+svg(?=[\t\r\n >])/iy;
 const TAG_NAME = /<(\/)?([a-z_][\w:.-]*)(?=[\t\r\n />])/iy;
 const MAX_OPEN_TAGS = 512;
 
@@ -8,7 +8,7 @@ function sectionEnd(value: string, start: number, token: string): number | undef
   return found === -1 ? undefined : found + token.length;
 }
 
-function tagEnd(value: string, start: number): number | undefined {
+function tagEnd(value: string, start: number, rejectBracket = false): number | undefined {
   let attributeQuote: string | undefined;
   for (let index = start; index < value.length; index += 1) {
     const char = value[index];
@@ -17,6 +17,8 @@ function tagEnd(value: string, start: number): number | undefined {
       if (char === attributeQuote) attributeQuote = undefined;
     } else if (char === '"' || char === "'") {
       attributeQuote = char;
+    } else if (rejectBracket && char === "[") {
+      return undefined;
     } else if (char === ">") {
       return index + 1;
     }
@@ -54,7 +56,9 @@ export function rawSvgEnd(value: string, start: number): number | undefined {
     if (tags.length === 0) {
       DOCTYPE_SVG.lastIndex = index;
       if (DOCTYPE_SVG.test(value)) {
-        index = DOCTYPE_SVG.lastIndex;
+        const end = tagEnd(value, DOCTYPE_SVG.lastIndex, true);
+        if (end === undefined) return undefined;
+        index = end;
         continue;
       }
     }
