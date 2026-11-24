@@ -480,7 +480,10 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     ),
   ),
   t3_thread_configure: McpToolAccess.either(
-    (input) => input.modelSelection === undefined && input.activePromptSkills === undefined,
+    (input) =>
+      input.modelSelection === undefined &&
+      input.activePromptSkills === undefined &&
+      input.contextPolicy === undefined,
     McpToolAccess.reads((input) =>
       Effect.gen(function* () {
         const { projection } = yield* readThread(
@@ -506,6 +509,85 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
     ),
     writesThread((input) =>
       Effect.gen(function* () {
+        if (input.contextPolicy !== undefined) {
+          if (input.modelSelection !== undefined || input.activePromptSkills !== undefined) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message:
+                "Set `contextPolicy` in its own `t3_thread_configure` call, separate from `modelSelection` and `activePromptSkills`.",
+            });
+          }
+          const { threads, projection } = yield* readThread(
+            input.threadId,
+            ["providerThreads", "providerSessions", "providerTurns"],
+            { latestProviderTurnUsageOnly: true },
+          );
+          const { thread } = projection;
+          if (thread.lineage?.relationshipToParent === "subagent") {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message: "Context policy cannot be edited on a subagent thread.",
+            });
+          }
+          const commandId = yield* newCommandId();
+          const result = yield* threads
+            .dispatch({
+              type: "thread.context-policy.set",
+              threadId: thread.id,
+              commandId,
+              contextPolicy: input.contextPolicy,
+            })
+            .pipe(Effect.mapError(dispatchFailure));
+          let nextProjection = projection;
+          let nextThread: OrchestrationV2AppThread | undefined;
+          for (const stored of result.storedEvents ?? []) {
+            if (
+              stored.event.type === "thread.metadata-updated" &&
+              stored.event.threadId === thread.id
+            ) {
+              nextThread = stored.event.payload;
+              break;
+            }
+          }
+          if (nextThread === undefined) {
+            if (Equal.equals(thread.contextPolicy ?? null, input.contextPolicy)) {
+              nextThread = thread;
+            } else {
+              const refreshed = yield* readThread(
+                thread.id,
+                ["providerThreads", "providerSessions", "providerTurns"],
+                { latestProviderTurnUsageOnly: true },
+              );
+              nextProjection = refreshed.projection;
+              if (
+                Equal.equals(refreshed.projection.thread.contextPolicy ?? null, input.contextPolicy)
+              ) {
+                nextThread = refreshed.projection.thread;
+              } else {
+                const { contextPolicy: _old, contextPolicyGate: _gate, ...rest } = thread;
+                nextThread = {
+                  ...rest,
+                  ...(input.contextPolicy === null ? {} : { contextPolicy: input.contextPolicy }),
+                  contextPolicyRevision: commandId,
+                };
+              }
+            }
+          }
+          const state = yield* readThreadContextPolicyState({
+            ...nextProjection,
+            thread: nextThread,
+          });
+          return {
+            sequence: result.sequence,
+            contextPolicyAck: {
+              threadId: nextThread.id,
+              contextPolicy: nextThread.contextPolicy ?? null,
+              revision: nextThread.contextPolicyRevision ?? null,
+              effectiveSource: state.effectiveSource,
+              effectiveStatus: state.effectiveStatus,
+            },
+          };
+        }
         const {
           threads,
           projection: { thread },

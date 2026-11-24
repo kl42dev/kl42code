@@ -198,10 +198,20 @@ const threadConfiguration = Schema.Struct({
   contextPolicy: Schema.optional(Schema.NullOr(ThreadContextPolicy)),
   contextPolicyState: Schema.optional(ThreadContextPolicyState),
 });
+export const ThreadConfigureContextPolicyResult = Schema.Struct({
+  sequence: NonNegativeInt,
+  contextPolicyAck: Schema.Struct({
+    threadId: ThreadId,
+    contextPolicy: Schema.NullOr(ThreadContextPolicy),
+    revision: Schema.NullOr(CommandId),
+    effectiveSource: Schema.Literals(["thread", "project", "baseline"]),
+    effectiveStatus: ThreadContextPolicyEffectiveStatus,
+  }),
+});
 const ThreadConfigureTool = Tool.make("t3_thread_configure", {
   ...commandTool,
   description:
-    'Read thread settings. Change active prompts only when asked. Send {"activePromptSkills":[]} for off, {"activePromptSkills":null} to inherit project or environment defaults, or a list of skill names to pin. Omitting the field keeps the selection. Reads omit inherited pins. Set provider, model and options with `modelSelection` from `orchestrator_capabilities`. Permission modes stay. Omit `threadId` for this thread.',
+    "Read thread settings. Change active prompts or context policy only when asked. `activePromptSkills`: `[]` off, `null` inherits project/env defaults, or skill names to pin (reads omit inherited). `contextPolicy` (own call; never edit provider config): `null` inherits project default, or `providerDefaults`/`off`/`threshold`. `modelSelection` from `orchestrator_capabilities`. Permission modes stay. Omit `threadId` for this thread.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
@@ -211,8 +221,13 @@ const ThreadConfigureTool = Tool.make("t3_thread_configure", {
         Schema.Array(ActivePromptSkillName).check(Schema.isMaxLength(MAX_ACTIVE_PROMPT_SKILLS)),
       ),
     ),
+    contextPolicy: Schema.optional(Schema.NullOr(ThreadContextPolicy)),
   }),
-  success: Schema.Union([threadConfiguration, OrchestrationV2DispatchCommandResult]),
+  success: Schema.Union([
+    threadConfiguration,
+    ThreadConfigureContextPolicyResult,
+    OrchestrationV2DispatchCommandResult,
+  ]),
   dependencies: [
     ...commandTool.dependencies,
     ServerSettings.ServerSettingsService,
