@@ -3315,7 +3315,16 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               nativeThreadId: resumeId,
             });
             const legacyCopy = `${sessionDir}/${encodeURIComponent(threadInput.threadId)}-${encodeURIComponent(sourceIdentity)}.jsonl`;
-            if (yield* fileSystem.exists(legacyCopy)) resumeId = legacyCopy;
+            const hasLegacyCopy = yield* fileSystem.exists(legacyCopy).pipe(
+              Effect.catchIf(
+                (error) =>
+                  error.cause instanceof Error &&
+                  "code" in error.cause &&
+                  error.cause.code === "ENAMETOOLONG",
+                () => Effect.succeed(false),
+              ),
+            );
+            if (hasLegacyCopy) resumeId = legacyCopy;
           }
           resumeId = yield* fileSystem
             .realPath(resumeId)
