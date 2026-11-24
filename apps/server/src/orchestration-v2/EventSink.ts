@@ -175,6 +175,15 @@ export interface EventSinkV2Shape {
   readonly parkPiDurableLinkedStart: (
     ...args: Parameters<typeof PiDurableDeliveryStore.parkLinkedStart>
   ) => Effect.Effect<boolean, EventSinkV2Error>;
+  readonly findPiDurableAutomaticLinkedStarts: (
+    threadId: ThreadId,
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof PiDurableDeliveryStore.findAutomaticLinkedStarts>>,
+    EventSinkV2Error
+  >;
+  readonly claimPiDurableAutomaticLinkedStart: (
+    claim: PiDurableDeliveryStore.PiDurableClaim,
+  ) => Effect.Effect<boolean, EventSinkV2Error>;
   readonly getPiDurableAdmittedStart: (
     ...args: Parameters<typeof PiDurableDeliveryStore.getAdmittedStart>
   ) => Effect.Effect<
@@ -309,6 +318,7 @@ export interface EventSinkV2Shape {
     readonly updateDelegatedCompletionOnlyRunId?: RunId;
     readonly providerHostQueueResume?: ProviderHostQueueResume;
     readonly piDurableQueueRecheckSource?: string;
+    readonly resetPiDurableAllowance?: true;
   }) => Effect.Effect<
     {
       readonly receipt: CommandReceiptStore.CommandReceiptV2;
@@ -1026,6 +1036,28 @@ const layerBase: Layer.Layer<
           }
 
           const runId = input.updateDelegatedCompletionOnlyRunId;
+          const releasedRuns: { readonly runId: RunId; readonly attemptId: RunAttemptId }[] = [];
+          if (input.resetPiDurableAllowance === true) {
+            for (const event of input.events) {
+              if (
+                event.type !== "run.updated" ||
+                event.payload.status !== "queued" ||
+                event.payload.queueHeld !== false ||
+                event.payload.activeAttemptId === null
+              )
+                continue;
+              const previous = yield* projectionStore.getRun(event.threadId, event.payload.id);
+              if (
+                previous?.queueHeld === true &&
+                previous.activeAttemptId === event.payload.activeAttemptId
+              ) {
+                releasedRuns.push({
+                  runId: event.payload.id,
+                  attemptId: event.payload.activeAttemptId,
+                });
+              }
+            }
+          }
           const normalized = yield* normalizeEvents(
             runId === undefined
               ? input.events
@@ -1053,6 +1085,13 @@ const layerBase: Layer.Layer<
               resume.holdSequence
           ) {
             yield* persistProviderHostQueueHold(resume.instanceId, false, input.acceptedAt);
+          }
+          for (const released of releasedRuns) {
+            yield* PiDurableDeliveryStore.resetAllowanceForReleasedRun(
+              input.threadId,
+              released.runId,
+              released.attemptId,
+            ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
           }
           yield* effectOutbox.enqueue(input.effects);
           const receipt: CommandReceiptStore.CommandReceiptV2 = {
@@ -1600,6 +1639,19 @@ const layerBase: Layer.Layer<
           ),
           (parked) => (parked ? effectOutbox.notifyAvailable() : Effect.void),
         ).pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
+      findPiDurableAutomaticLinkedStarts: (threadId) =>
+        PiDurableDeliveryStore.findAutomaticLinkedStarts(threadId).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      claimPiDurableAutomaticLinkedStart: (claim) =>
+        sql
+          .withTransaction(
+            PiDurableDeliveryStore.claimAutomaticLinkedStart(claim).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+            ),
+          )
+          .pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
       getPiDurableAdmittedStart: (...args) =>
         PiDurableDeliveryStore.getAdmittedStart(...args).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),

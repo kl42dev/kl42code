@@ -229,6 +229,7 @@ export const reserveStart = Effect.fn("PiDurableDeliveryStore.reserveStart")(fun
   readonly effectId: string;
   readonly threadId: ThreadId;
   readonly runId: RunId;
+  readonly automaticStopSequence?: number;
 }) {
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{
@@ -264,12 +265,14 @@ export const reserveStart = Effect.fn("PiDurableDeliveryStore.reserveStart")(fun
   }
   if (run.native_id !== null && existing === undefined && run.fresh_context !== 1)
     return yield* new PiDurableDeliveryConflict({ effectId: input.effectId });
+  if (input.automaticStopSequence !== undefined && linked === undefined)
+    return yield* new PiDurableDeliveryConflict({ effectId: input.effectId });
   const binding = existing ?? { storageId: NodeCrypto.randomUUID(), conversationId: 1 };
   const creationId =
     existing === undefined
       ? creationDigest(run.instance_id, input.runId, run.attempt_id, input.effectId)
       : null;
-  yield* sql`
+  const inserted = yield* sql`
     INSERT INTO orchestration_v2_pi_durable_deliveries
       (effect_id, operation, thread_id, instance_id, run_id, attempt_id, message_id,
        storage_id, conversation_id, creation_id)
@@ -277,7 +280,16 @@ export const reserveStart = Effect.fn("PiDurableDeliveryStore.reserveStart")(fun
       ${input.runId}, ${run.attempt_id}, ${run.message_id},
       ${binding.storageId}, ${binding.conversationId}, ${creationId})
     ON CONFLICT(effect_id) DO NOTHING
+    RETURNING effect_id
   `;
+  if (linked !== undefined && inserted.length === 1) {
+    yield* sql`
+      UPDATE orchestration_v2_pi_durable_steer_handoffs
+      SET automatic_start_effect_id = ${input.automaticStopSequence === undefined ? null : input.effectId},
+        automatic_stop_sequence = ${input.automaticStopSequence ?? null}
+      WHERE run_id = ${input.runId} AND attempt_id = ${run.attempt_id}
+    `;
+  }
 });
 
 export const cancelUnsentStart = Effect.fn("PiDurableDeliveryStore.cancelUnsentStart")(
@@ -364,6 +376,17 @@ export const authorizeSend = Effect.fn("PiDurableDeliveryStore.authorizeSend")(f
       existing.permissionRevision !== envelope.permissionRevision)
   )
     return false;
+  if (row.operation === "start") {
+    const automatic = yield* getAutomaticStart(row);
+    if (
+      automatic !== undefined &&
+      (automatic.automatic_start_effect_id !== claim.effectId ||
+        (yield* queueStopSequence(row.thread_id, row.instance_id)) !==
+          automatic.automatic_stop_sequence ||
+        !(yield* allowanceIsCurrent(row, automatic.automatic_stop_sequence)))
+    )
+      return false;
+  }
   const encoded = yield* encodeEnvelope(envelope);
   const updated = yield* sql`
     UPDATE orchestration_v2_pi_durable_deliveries
@@ -718,6 +741,191 @@ export const getLinkedReadiness = Effect.fn("PiDurableDeliveryStore.getLinkedRea
   return blocker;
 });
 
+const queueStopSequence = Effect.fn("PiDurableDeliveryStore.queueStopSequence")(function* (
+  threadId: string,
+  instanceId: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const [row] = yield* sql<{ readonly sequence: number }>`
+      SELECT COALESCE(MAX(sequence), 0) AS sequence
+      FROM orchestration_events
+      WHERE (
+        aggregate_kind = 'provider-host' AND stream_id = ${instanceId}
+        AND event_type = 'provider-host.queue-hold.updated' AND json_extract(payload_json, '$.held') = 1
+      ) OR (
+        aggregate_kind = 'thread' AND stream_id = ${threadId}
+        AND event_type = 'turn-item.updated' AND json_extract(payload_json, '$.type') = 'run_interrupt_request'
+      )
+    `.pipe(NodeSqliteClient.readOnly);
+  return row!.sequence;
+});
+
+export const findAutomaticLinkedStarts = Effect.fn(
+  "PiDurableDeliveryStore.findAutomaticLinkedStarts",
+)(function* (threadId: ThreadId) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{
+    readonly run_id: string;
+    readonly instance_id: string;
+    readonly predecessor_run_id: string;
+    readonly predecessor_attempt_id: string;
+  }>`
+      SELECT queued.run_id, source.instance_id, steer.run_id AS predecessor_run_id,
+        steer.attempt_id AS predecessor_attempt_id
+      FROM orchestration_v2_projection_runs AS queued
+      JOIN orchestration_v2_pi_durable_steer_handoffs AS link
+        ON link.run_id = queued.run_id
+        AND link.attempt_id = json_extract(queued.payload_json, '$.activeAttemptId')
+      JOIN orchestration_v2_pi_durable_deliveries AS steer
+        ON steer.effect_id = link.steer_effect_id AND steer.phase = 'terminal'
+      JOIN orchestration_v2_pi_durable_deliveries AS source
+        ON source.thread_id = steer.thread_id AND source.run_id = steer.run_id
+        AND source.attempt_id = steer.attempt_id AND source.operation = 'start'
+        AND source.phase = 'terminal' AND source.fence IS NULL
+        AND source.storage_id = steer.storage_id AND source.conversation_id = steer.conversation_id
+      JOIN orchestration_v2_projection_provider_threads AS binding
+        ON binding.provider_thread_id = json_extract(queued.payload_json, '$.providerThreadId')
+        AND json_extract(binding.payload_json, '$.nativeThreadRef.nativeId') =
+          steer.storage_id || '#' || steer.conversation_id
+      WHERE queued.thread_id = ${threadId} AND queued.status = 'queued'
+        AND json_extract(queued.payload_json, '$.queueHeld') = 1
+        AND link.predecessor_failed = 1 AND link.failure_code = 'turn_limit'
+        AND link.readiness_reason IS NULL
+        AND binding.status NOT IN ('error', 'closed', 'archived')
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = steer.thread_id AND run_id = steer.run_id AND type = 'run_interrupt_request'
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds
+          WHERE provider_instance_id = source.instance_id
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_pi_durable_deliveries
+          WHERE thread_id = steer.thread_id AND fence IS NOT NULL
+        )
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_pi_durable_steer_allowances AS charged
+          WHERE charged.thread_id = steer.thread_id AND charged.storage_id = steer.storage_id
+            AND charged.conversation_id = steer.conversation_id
+        )
+    `.pipe(NodeSqliteClient.readOnly);
+  return yield* Effect.forEach(rows, (row) =>
+    queueStopSequence(threadId, row.instance_id).pipe(
+      Effect.map((stopSequence) => ({
+        runId: RunId.make(row.run_id),
+        predecessorRunId: row.predecessor_run_id,
+        predecessorAttemptId: row.predecessor_attempt_id,
+        stopSequence,
+      })),
+    ),
+  );
+});
+
+const getAutomaticStart = Effect.fn("PiDurableDeliveryStore.getAutomaticStart")(function* (
+  row: DeliveryRow,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const [automatic] = yield* sql<{
+    readonly automatic_start_effect_id: string;
+    readonly automatic_stop_sequence: number;
+  }>`
+    SELECT automatic_start_effect_id, automatic_stop_sequence
+    FROM orchestration_v2_pi_durable_steer_handoffs
+    WHERE run_id = ${row.run_id} AND attempt_id = ${row.attempt_id}
+      AND automatic_start_effect_id IS NOT NULL
+  `.pipe(NodeSqliteClient.readOnly);
+  return automatic;
+});
+
+const allowanceIsCurrent = Effect.fn("PiDurableDeliveryStore.allowanceIsCurrent")(function* (
+  row: DeliveryRow,
+  stopSequence: number,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const [match] = yield* sql<{ readonly effect_id: string; readonly stop_sequence: number }>`
+    SELECT effect_id, stop_sequence FROM orchestration_v2_pi_durable_steer_allowances
+    WHERE thread_id = ${row.thread_id} AND storage_id = ${row.storage_id}
+      AND conversation_id = ${row.conversation_id}
+  `.pipe(NodeSqliteClient.readOnly);
+  return match?.effect_id === row.effect_id && match.stop_sequence === stopSequence;
+});
+
+export const claimAutomaticLinkedStart = Effect.fn(
+  "PiDurableDeliveryStore.claimAutomaticLinkedStart",
+)(function* (claim: PiDurableClaim) {
+  const sql = yield* SqlClient.SqlClient;
+  const row = yield* getRow(claim.effectId);
+  if (row?.operation !== "start" || row.phase !== "reserved" || row.fence !== null) return false;
+  const automatic = yield* getAutomaticStart(row);
+  if (automatic === undefined) return true;
+  const expectedStop = automatic.automatic_stop_sequence;
+  if (
+    automatic.automatic_start_effect_id !== claim.effectId ||
+    (yield* queueStopSequence(row.thread_id, row.instance_id)) !== expectedStop
+  )
+    return false;
+  const claimed = yield* sql`
+      INSERT INTO orchestration_v2_pi_durable_steer_allowances
+        (thread_id, storage_id, conversation_id, run_id, attempt_id, effect_id, run_ordinal, stop_sequence)
+      SELECT ${row.thread_id}, ${row.storage_id}, ${row.conversation_id}, run.run_id,
+        ${row.attempt_id}, ${claim.effectId}, run.ordinal, ${expectedStop}
+      FROM orchestration_v2_effect_outbox AS outbox
+      JOIN orchestration_v2_projection_runs AS run ON run.run_id = ${row.run_id}
+      WHERE outbox.effect_id = ${claim.effectId} AND outbox.status = 'running'
+        AND outbox.lease_owner = ${claim.workerId} AND outbox.attempt_count = ${claim.attemptCount}
+        AND run.thread_id = ${row.thread_id} AND run.status IN ('starting', 'running')
+        AND json_extract(run.payload_json, '$.activeAttemptId') = ${row.attempt_id}
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds
+          WHERE provider_instance_id = ${row.instance_id}
+        )
+      ON CONFLICT(thread_id, storage_id, conversation_id) DO UPDATE SET effect_id = excluded.effect_id
+      WHERE effect_id = excluded.effect_id AND run_id = excluded.run_id AND attempt_id = excluded.attempt_id
+        AND stop_sequence = excluded.stop_sequence
+      RETURNING effect_id
+    `;
+  return claimed.length === 1;
+});
+
+const resetAllowanceOnSuccess = Effect.fn("PiDurableDeliveryStore.resetAllowanceOnSuccess")(
+  function* (row: DeliveryRow) {
+    const sql = yield* SqlClient.SqlClient;
+    const stopSequence = yield* queueStopSequence(row.thread_id, row.instance_id);
+    yield* sql`
+      DELETE FROM orchestration_v2_pi_durable_steer_allowances AS charged
+      WHERE thread_id = ${row.thread_id} AND storage_id = ${row.storage_id}
+        AND conversation_id = ${row.conversation_id} AND stop_sequence = ${stopSequence}
+        AND EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs AS successful
+          WHERE successful.run_id = ${row.run_id} AND successful.thread_id = charged.thread_id
+            AND json_extract(successful.payload_json, '$.activeAttemptId') = ${row.attempt_id}
+            AND successful.status = 'completed' AND successful.ordinal >= charged.run_ordinal
+        )
+    `;
+  },
+);
+
+export const resetAllowanceForReleasedRun = Effect.fn(
+  "PiDurableDeliveryStore.resetAllowanceForReleasedRun",
+)(function* (threadId: ThreadId, runId: RunId, attemptId: RunAttemptId) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    DELETE FROM orchestration_v2_pi_durable_steer_allowances AS charged
+    WHERE charged.thread_id = ${threadId} AND EXISTS (
+      SELECT 1 FROM orchestration_v2_pi_durable_steer_handoffs AS link
+      JOIN orchestration_v2_pi_durable_deliveries AS steer ON steer.effect_id = link.steer_effect_id
+      WHERE link.run_id = ${runId} AND link.attempt_id = ${attemptId}
+        AND steer.thread_id = charged.thread_id AND steer.storage_id = charged.storage_id
+        AND steer.conversation_id = charged.conversation_id
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds
+          WHERE provider_instance_id = steer.instance_id
+        )
+    )
+  `;
+});
+
 export const parkLinkedStart = Effect.fn("PiDurableDeliveryStore.parkLinkedStart")(function* (
   claim: PiDurableClaim,
   reason: PiDurableLinkedReadinessReason,
@@ -915,6 +1123,8 @@ export const recordUnit = Effect.fn("PiDurableDeliveryStore.recordUnit")(functio
     `;
     if (finalized === undefined) return yield* new PiDurableDeliveryConflict({ effectId });
     yield* recordHandoffFailure(finalized.run_id, finalized.attempt_id);
+    const settled = yield* getRow(effectId);
+    if (settled?.operation === "start") yield* resetAllowanceOnSuccess(settled);
   }
 });
 

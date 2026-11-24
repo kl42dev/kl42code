@@ -464,6 +464,7 @@ const useFixtureReceipt = Effect.fn("test.useFixtureReceipt")(function* (
   providerSessionId: ProviderSessionId | null = null,
   currentRunOnly = false,
   terminalStatus: "completed" | "failed" = "completed",
+  failureCode: "no_model" | "turn_limit" = "no_model",
 ) {
   const sink = yield* EventSinkV2;
   const { thread, attempt, node, grant, turnId } = yield* prepareFixtureStart(
@@ -556,7 +557,7 @@ const useFixtureReceipt = Effect.fn("test.useFixtureReceipt")(function* (
     nodeId: node.id,
     runAttemptId: attempt.id,
     nativeTurnRef: null,
-    ordinal: 1,
+    ordinal: run.ordinal,
     status: "running" as const,
     startedAt: now,
     completedAt: null,
@@ -612,7 +613,7 @@ const useFixtureReceipt = Effect.fn("test.useFixtureReceipt")(function* (
           ? [
               {
                 ...base,
-                id: EventId.make(`${run.id}:no-model`),
+                id: EventId.make(`${run.id}:start-failure`),
                 type: "turn-item.updated" as const,
                 payload: {
                   id: TurnItemId.make(`${run.id}:error-item`),
@@ -626,11 +627,14 @@ const useFixtureReceipt = Effect.fn("test.useFixtureReceipt")(function* (
                   ordinal: 1,
                   type: "error" as const,
                   status: "failed" as const,
-                  title: "Model unavailable",
+                  title: "Run failed",
                   failure: {
-                    class: "validation_error" as const,
-                    code: "no_model",
-                    message: "The fixture model is unavailable.",
+                    class:
+                      failureCode === "no_model"
+                        ? ("validation_error" as const)
+                        : ("provider_error" as const),
+                    code: failureCode,
+                    message: "The fixture run failed.",
                     retryable: false,
                   },
                   startedAt: now,
@@ -817,6 +821,111 @@ it.effect("blocks the exact linked start after its stored worktree is deleted", 
     );
     assert.equal((yield* sink.getPiDurableDelivery(start.id))?.fence, null);
   }).pipe(Effect.provide(Layer.merge(layerQueue, NodeServices.layer))),
+);
+
+it.effect("uses one automatic linked start for consecutive turn-limit failures", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSinkV2;
+    const initial = message(stoppedThread, "turn-limit-original");
+    yield* orchestrator.dispatch(create(stoppedThread));
+    yield* orchestrator.dispatch(initial);
+    const target = yield* runFor(initial);
+    const original = yield* useFixtureReceipt(
+      target,
+      yield* claimStart(target.id),
+      null,
+      true,
+      "failed",
+      "turn_limit",
+    );
+    assert.equal(yield* original.finish, "committed");
+    const steer = {
+      ...message(stoppedThread, "turn-limit-first-steer"),
+      dispatchMode: { type: "steer_active", targetRunId: target.id },
+    } as const;
+    yield* orchestrator.dispatch(steer);
+    yield* orchestrator.resumeQueuedRuns;
+    const followUp = yield* runFor(steer);
+    assert.equal(followUp.status, "starting");
+    const effect = yield* claimStart(followUp.id);
+    const claim = { effectId: effect.id, workerId, attemptCount: effect.attemptCount };
+    assert.isFalse(yield* sink.claimPiDurableAutomaticLinkedStart({ ...claim, attemptCount: 0 }));
+    assert.isTrue(yield* sink.claimPiDurableAutomaticLinkedStart(claim));
+    assert.isTrue(yield* sink.claimPiDurableAutomaticLinkedStart(claim));
+    assert.equal(yield* original.finish, "duplicate");
+
+    const exhausted = yield* useFixtureReceipt(
+      followUp,
+      effect,
+      null,
+      true,
+      "failed",
+      "turn_limit",
+    );
+    assert.equal(yield* exhausted.finish, "committed");
+    const next = {
+      ...message(stoppedThread, "turn-limit-second-steer"),
+      dispatchMode: { type: "steer_active", targetRunId: followUp.id },
+    } as const;
+    yield* orchestrator.dispatch(next);
+    yield* orchestrator.resumeQueuedRuns;
+    const blocked = yield* runFor(next);
+    assert.include(blocked, { status: "queued", queueHeld: true });
+    yield* orchestrator.dispatch({
+      type: "queue.resume",
+      commandId: CommandId.make("allowance-explicit-resume"),
+      threadId: stoppedThread,
+    });
+    assert.equal((yield* runFor(next)).status, "starting");
+    const explicit = yield* claimStart(blocked.id);
+    const continued = yield* useFixtureReceipt(
+      yield* runFor(next),
+      explicit,
+      null,
+      true,
+      "failed",
+      "turn_limit",
+    );
+    assert.equal(yield* continued.finish, "committed");
+    const afterRelease = {
+      ...message(stoppedThread, "turn-limit-after-resume"),
+      dispatchMode: { type: "steer_active", targetRunId: blocked.id },
+    } as const;
+    yield* orchestrator.dispatch(afterRelease);
+    yield* orchestrator.resumeQueuedRuns;
+    const succeeding = yield* runFor(afterRelease);
+    assert.equal(succeeding.status, "starting");
+    const succeedingEffect = yield* claimStart(succeeding.id);
+    assert.isTrue(
+      yield* sink.claimPiDurableAutomaticLinkedStart({
+        effectId: succeedingEffect.id,
+        workerId,
+        attemptCount: succeedingEffect.attemptCount,
+      }),
+    );
+    const successful = yield* useFixtureReceipt(succeeding, succeedingEffect, null, true);
+    assert.equal(yield* successful.finish, "committed");
+    const later = message(stoppedThread, "turn-limit-after-success");
+    yield* orchestrator.dispatch(later);
+    const laterRun = yield* runFor(later);
+    const failed = yield* useFixtureReceipt(
+      laterRun,
+      yield* claimStart(laterRun.id),
+      null,
+      true,
+      "failed",
+      "turn_limit",
+    );
+    assert.equal(yield* failed.finish, "committed");
+    const afterSuccess = {
+      ...message(stoppedThread, "steer-after-success-reset"),
+      dispatchMode: { type: "steer_active", targetRunId: laterRun.id },
+    } as const;
+    yield* orchestrator.dispatch(afterSuccess);
+    yield* orchestrator.resumeQueuedRuns;
+    assert.equal((yield* runFor(afterSuccess)).status, "starting");
+  }).pipe(Effect.provide(layerQueue)),
 );
 
 const sendAfterUnsettle = Effect.fn("test.sendAfterUnsettle")(function* () {

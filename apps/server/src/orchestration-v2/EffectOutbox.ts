@@ -206,6 +206,7 @@ export interface PendingOrchestrationEffectV2 {
   readonly request: OrchestrationEffectRequestV2;
   readonly availableAt?: DateTime.Utc;
   readonly piDurableDecision?: "approve" | "deny";
+  readonly piDurableAutomaticStopSequence?: number;
   readonly piDurableLocalHandoff?: Parameters<
     typeof PiDurableDeliveryStore.sealNeverAuthorizedSteer
   >[0];
@@ -571,6 +572,9 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                   effectId: id,
                   threadId,
                   runId: request.runId,
+                  ...(effect.piDurableAutomaticStopSequence === undefined
+                    ? {}
+                    : { automaticStopSequence: effect.piDurableAutomaticStopSequence }),
                 });
               }
               yield* persist(effect);

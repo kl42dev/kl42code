@@ -28,7 +28,23 @@ export default Effect.gen(function* () {
       readiness_reason TEXT CHECK (readiness_reason IN (
         'workspace-unavailable', 'provider-disabled', 'policy-unavailable', 'binding-unverified'
       )),
-      CHECK ((readiness_reason IS NULL) = (readiness_effect_id IS NULL))
+      automatic_start_effect_id TEXT,
+      automatic_stop_sequence INTEGER CHECK (automatic_stop_sequence >= 0),
+      CHECK ((readiness_reason IS NULL) = (readiness_effect_id IS NULL)),
+      CHECK ((automatic_start_effect_id IS NULL) = (automatic_stop_sequence IS NULL))
+    ) WITHOUT ROWID
+  `;
+  yield* sql`
+    CREATE TABLE orchestration_v2_pi_durable_steer_allowances (
+      thread_id TEXT NOT NULL,
+      storage_id TEXT NOT NULL,
+      conversation_id INTEGER NOT NULL,
+      run_id TEXT NOT NULL,
+      attempt_id TEXT NOT NULL,
+      effect_id TEXT NOT NULL,
+      run_ordinal INTEGER NOT NULL,
+      stop_sequence INTEGER NOT NULL CHECK (stop_sequence >= 0),
+      PRIMARY KEY (thread_id, storage_id, conversation_id)
     ) WITHOUT ROWID
   `;
 });

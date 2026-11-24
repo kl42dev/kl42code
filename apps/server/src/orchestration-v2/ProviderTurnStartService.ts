@@ -714,6 +714,12 @@ export const layer: Layer.Layer<
           ? undefined
           : yield* eventSink.getPiDurableLinkedSteerSeal(run.id, durable.attemptId);
       if (
+        linkedSteerSeal !== undefined &&
+        piDurableClaim !== undefined &&
+        !(yield* eventSink.claimPiDurableAutomaticLinkedStart(piDurableClaim))
+      )
+        return;
+      if (
         run.status === "running" &&
         piDurableClaim !== undefined &&
         durable?.envelope !== undefined

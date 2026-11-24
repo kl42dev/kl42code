@@ -2704,11 +2704,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       },
     ) {
       yield* reconcileRuntimeModeChange(threadId);
-      if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
+      const automaticStarts =
+        options?.userStarted === true
+          ? []
+          : yield* eventSink.findPiDurableAutomaticLinkedStarts(threadId);
+      if (!(yield* projectionStore.canStartQueuedRun(threadId)) && automaticStarts.length === 0)
+        return;
       let projection = yield* readCommandProjection(threadId);
       if (
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
+        (projection.thread.runtimeModeChange !== undefined &&
+          projection.thread.runtimeModeChange !== null &&
+          projection.thread.runtimeModeChange.status !== "applied") ||
         projection.runs.some(isActiveRun)
       ) {
         return;
@@ -2717,9 +2725,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (yield* cancelStaleQuestionWakes(projection)) {
         projection = yield* readCommandProjection(threadId);
       }
+      const predecessor = latestExecutedRun(projection.runs);
+      const automaticByRunId = new Map(
+        automaticStarts
+          .filter(
+            (candidate) =>
+              predecessor?.status === "failed" &&
+              predecessor.id === candidate.predecessorRunId &&
+              predecessor.activeAttemptId === candidate.predecessorAttemptId,
+          )
+          .map((candidate) => [candidate.runId, candidate]),
+      );
+      const nextEligibleRun = () =>
+        automaticByRunId.size === 0
+          ? nextQueuedRun(projection)
+          : queuedRunsInDeliveryOrder(projection).find(
+              (run) => run.queueHeld !== true || automaticByRunId.has(run.id),
+            );
       let storedQueuedRun =
         options?.queuedRunId === undefined
-          ? nextQueuedRun(projection)
+          ? nextEligibleRun()
           : projection.runs.find(
               (run) => run.id === options.queuedRunId && run.status === "queued",
             );
@@ -2759,7 +2784,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ]),
         ]);
         projection = yield* readCommandProjection(threadId);
-        storedQueuedRun = nextQueuedRun(projection);
+        storedQueuedRun = nextEligibleRun();
       }
       // A wake that outlived some of its pull requests tells only the current ones.
       const currentWake =
@@ -2808,6 +2833,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerInstanceId: modelSelection.instanceId,
       };
       const userStarted = options?.userStarted === true;
+      const automaticStart = automaticByRunId.get(queuedRun.id);
+      const holdProjection =
+        automaticByRunId.size === 0
+          ? projection
+          : {
+              ...projection,
+              runs: projection.runs.filter((candidate) => !automaticByRunId.has(candidate.id)),
+            };
       const hostHoldsQueue = () =>
         providerHostHoldsQueue(
           userStarted ? queuedRun.providerInstanceId : projection.thread.providerInstanceId,
@@ -2816,7 +2849,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         hostIsStopping(projection.thread.providerInstanceId, queuedRun.providerInstanceId) ||
         (!userStarted &&
-          (yield* heldManagedRun(projection, queuedRun.providerInstanceId)) !== undefined) ||
+          (yield* heldManagedRun(holdProjection, queuedRun.providerInstanceId)) !== undefined) ||
         (yield* hostHoldsQueue())
       )
         return;
@@ -2866,6 +2899,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? !projectOverride
           : machineInstance !== undefined && !resolveProviderInstanceEnabled(machineInstance);
       const providerFailed =
+        automaticStart === undefined &&
         failureClass !== undefined &&
         failureClass !== "validation_error" &&
         failedRun?.providerInstanceId === queuedRun.providerInstanceId;
@@ -3338,6 +3372,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ordinal,
         status: "starting",
         queuePosition: null,
+        ...(automaticStart === undefined ? {} : { queueHeld: false }),
         startedAt: null,
         contextHandoffId: activeHandoff?.id ?? null,
         ...wakeWorkStartedAt(
@@ -3644,6 +3679,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             commandId,
             threadId,
             request: { type: "provider-turn.start", runId: queuedRun.id },
+            ...(automaticStart === undefined
+              ? {}
+              : {
+                  piDurableAutomaticStopSequence: automaticStart.stopSequence,
+                }),
           },
         ],
       );
@@ -17447,6 +17487,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(plan.piDurableQueueRecheckSource === undefined
           ? {}
           : { piDurableQueueRecheckSource: plan.piDurableQueueRecheckSource }),
+        ...(command.type === "queue.resume" ||
+        command.type === "queued-run.start" ||
+        (command.type === "message.dispatch" &&
+          command.createdBy === "user" &&
+          command.dispatchMode.type !== "steer_active" &&
+          command.dispatchMode.type !== "restart_active")
+          ? { resetPiDurableAllowance: true as const }
+          : {}),
       })
       .pipe(
         Effect.mapError(
