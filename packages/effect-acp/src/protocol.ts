@@ -325,6 +325,69 @@ function normalizeAcpJsonRpcError(
   };
 }
 
+const ACP_PROTOCOL_MESSAGE_FIELDS = [
+  "_tag",
+  "id",
+  "requestId",
+  "tag",
+  "method",
+  "payload",
+  "exit",
+] as const;
+const debugTextEncoder = new TextEncoder();
+
+function structuralDebugMethod(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  return value.length <= 128 && /^[A-Za-z][A-Za-z0-9._:/-]*$/.test(value) ? value : "unknown";
+}
+
+function summarizeProtocolDebugEvent(
+  event: AcpProtocolLogEvent,
+): Readonly<Record<string, unknown>> {
+  const base: Record<string, unknown> = {
+    direction: event.direction,
+    stage: event.stage,
+  };
+  const payload = event.payload;
+  if (typeof payload === "string") {
+    return {
+      ...base,
+      payloadKind: "string",
+      payloadBytes: debugTextEncoder.encode(payload).byteLength,
+    };
+  }
+  if (Array.isArray(payload)) {
+    return { ...base, payloadKind: "array", itemCount: payload.length };
+  }
+  if (typeof payload !== "object" || payload === null) {
+    return { ...base, payloadKind: payload === null ? "null" : typeof payload };
+  }
+  const record = payload as Record<string, unknown>;
+  const method = structuralDebugMethod(record.method ?? record.tag);
+  const requestId = record.requestId ?? record.id;
+  const presentFields = ACP_PROTOCOL_MESSAGE_FIELDS.filter((field) => field in record);
+  return {
+    ...base,
+    payloadKind: "object",
+    ...(method !== undefined ? { method } : {}),
+    ...(typeof requestId === "number" ? { requestId: String(requestId) } : {}),
+    ...(typeof requestId === "string" ? { requestIdType: "string" } : {}),
+    ...(presentFields.length > 0 ? { presentFields } : {}),
+    ...(event.stage === "decode_failed" && typeof record.operation === "string"
+      ? { operation: record.operation }
+      : {}),
+    ...(event.stage === "decode_failed" && typeof record.issueCount === "number"
+      ? { issueCount: record.issueCount }
+      : {}),
+    ...(event.stage === "decode_failed" && Array.isArray(record.issueKinds)
+      ? { issueKinds: record.issueKinds }
+      : {}),
+    ...(event.stage === "decode_failed" && typeof record.maximumPathDepth === "number"
+      ? { maximumPathDepth: record.maximumPathDepth }
+      : {}),
+  };
+}
+
 export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(function* (
   options: AcpPatchedProtocolOptions,
 ): Effect.fn.Return<AcpPatchedProtocol, never, Scope.Scope> {
@@ -363,7 +426,9 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
     }
     return (
       options.logger?.(event) ??
-      Effect.logDebug("ACP protocol event").pipe(Effect.annotateLogs({ event }))
+      Effect.logDebug("ACP protocol event").pipe(
+        Effect.annotateLogs(summarizeProtocolDebugEvent(event)),
+      )
     );
   };
 

@@ -3,6 +3,7 @@
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
+import * as NodeUtil from "node:util";
 
 import type { ThreadId } from "@t3tools/contracts";
 import type * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
@@ -35,12 +36,93 @@ const DEFAULT_MAX_AGE_MS = 14 * DAY_MS;
 const DEFAULT_RETENTION_CHECK_INTERVAL_MS = 5 * 60 * 1_000;
 const DEFAULT_MAX_BUFFERED_BYTES = MEBIBYTE;
 const DEFAULT_MAX_BUFFERED_RECORDS = 512;
-const MAX_RECORD_CHARACTERS = 64 * 1024;
-const MAX_RECORD_FIELDS = 1_024;
+const MAX_RECORD_BYTES = 64 * 1024;
+const MAX_RECORD_NODES = 1_025;
 const MAX_RECORD_DEPTH = 16;
+const MAX_EMBEDDED_JSON_DEPTH = 3;
+const MAX_SUMMARY_DEPTH = 6;
+const MAX_SUMMARY_FIELDS = 128;
+const MAX_SUMMARY_TEXT_BYTES = 8 * 1024;
 const GLOBAL_THREAD_SEGMENT = "_global";
 const LOG_SCOPE = "provider-observability";
-const encodeUnknownJsonString = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const SAFE_IMAGE_MIME_PATTERN = /^image\/[a-z0-9.+-]{1,64}$/i;
+const IMAGE_MIME_KEYS = new Set([
+  "mimeType",
+  "mime_type",
+  "media_type",
+  "mediaType",
+  "mime",
+  "contentType",
+  "content_type",
+]);
+const IMAGE_PAYLOAD_KEYS = new Set([
+  "data",
+  "blob",
+  "base64",
+  "base64Data",
+  "base64_data",
+  "bytes",
+  "image_bytes",
+  "imageBytes",
+  "imageData",
+  "image_data",
+  "content_base64",
+  "contentBase64",
+  "b64_json",
+  "b64Json",
+]);
+const IMAGE_TYPE_VALUES = new Set([
+  "image",
+  "inputimage",
+  "input_image",
+  "image_url",
+  "contentimage",
+  "content_image",
+  "localimage",
+  "local_image",
+]);
+const IMAGE_GENERATION_TYPE_VALUES = new Set(["imagegeneration", "image_generation_call"]);
+const IMAGE_DESCRIPTOR_KEYS = new Set([
+  "source",
+  "file",
+  "url",
+  "uri",
+  "image",
+  "imageUrl",
+  "image_url",
+  "inlineData",
+  "inline_data",
+]);
+const OPAQUE_BASE64_KEYS = new Set(["dataBase64", "deltaBase64", "b64_json", "b64Json"]);
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const MIGHT_CONTAIN_MEDIA_JSON_HINT =
+  /image|base64|data:|inlinedata|inline_data|b64_json|b64json|buffer|blob|\\u/i;
+const OPAQUE_JSON_MEDIA_HINT =
+  /"(?:type|mimeType|mime_type|media_type|mediaType|mime|contentType|content_type)\\*"(?:\s|\\+[nrt])*:(?:\s|\\+[nrt])*\\*"(?:image|input_?image|content_?image|local_?image|generateImage|Buffer)|"(?:images|inlineData|inline_data|b64_json|b64Json|base64Data|base64_data|imageData|image_data|blob|dataBase64|deltaBase64)\\*"(?:\s|\\+[nrt])*:(?:\s|\\+[nrt])*\\*["[{]|data:image\\*\/|\\u00(?:22|5b|7b)/i;
+const INLINE_SVG_DATA_URL_START = /data:image\/svg\+xml[^,\s"' `<>]{0,256},\s*</i;
+const EMBEDDED_IMAGE_DATA_URL_PATTERN =
+  /data:(image\/[a-z0-9.+-]{1,64})((?:;[^,\s"'`<>()[\]{}]{0,64}){0,4}),(?:(?<=;base64(?:;[^;,\s"'`<>()[\]{}]{0,64}){0,3},)[ \t]+(?=[A-Za-z0-9+/_-]))?([^\s"'`<>()[\]{}]*)/gi;
+const OPAQUE_IMAGE_DATA_URL_PATTERN = /data:image\/[^\s"'`<>()[\]{}]*/gi;
+
+type LogValue = null | boolean | number | string | LogRecord | LogValue[];
+interface LogRecord {
+  [key: string]: LogValue | undefined;
+}
+
+type OmittedMediaMetadata = {
+  readonly omittedMedia: true;
+  readonly mimeType?: string;
+  readonly approxBytes?: number;
+};
+type ImageContext =
+  | "image"
+  | "cursor-generation-result"
+  | "cursor-generation-value"
+  | "cursor-user-message"
+  | "cursor-user-images";
+
+const OPAQUE_OMITTED_MEDIA = Object.freeze({ omittedMedia: true } as const);
+const UNREADABLE = Symbol("unreadable provider diagnostic");
 
 const transientCanonicalEventTypes = new Set([
   "content.delta",
@@ -179,29 +261,38 @@ function providerLogPath(directory: string, prefix: string, threadSegment: strin
   return NodePath.join(directory, `${prefix}${threadSegment}.log`);
 }
 
+type ReadProperty = (object: object, key: string) => unknown;
+
 export function shouldPersistProviderEvent(stream: EventNdjsonStream, event: unknown): boolean {
+  return persistsProviderEvent(stream, event, Reflect.get);
+}
+
+function persistsProviderEvent(
+  stream: EventNdjsonStream,
+  event: unknown,
+  read: ReadProperty,
+): boolean {
   if (stream === "orchestration" || typeof event !== "object" || event === null) {
     return true;
   }
   try {
-    const type = Reflect.get(event, "type");
+    const type = read(event, "type");
     if (typeof type === "string" && transientCanonicalEventTypes.has(type)) {
       return false;
     }
     if (stream !== "native") return true;
 
-    const nested = Reflect.get(event, "event");
+    const nested = read(event, "event");
     const envelope = typeof nested === "object" && nested !== null ? nested : event;
     // Decoded frames preserve raw-frame information without duplicating every token delta.
-    if (Reflect.get(envelope, "stage") === "raw") return false;
-    const decodedPayload = Reflect.get(envelope, "payload");
+    const stage = read(envelope, "stage");
+    if (stage === "raw") return false;
+    const decodedPayload = read(envelope, "payload");
     const nativeEvent =
-      Reflect.get(envelope, "stage") === "decoded" &&
-      typeof decodedPayload === "object" &&
-      decodedPayload !== null
+      stage === "decoded" && typeof decodedPayload === "object" && decodedPayload !== null
         ? decodedPayload
         : envelope;
-    const method = Reflect.get(nativeEvent, "method");
+    const method = read(nativeEvent, "method");
     if (
       typeof method === "string" &&
       (transientNativeMethods.has(method) ||
@@ -210,56 +301,56 @@ export function shouldPersistProviderEvent(stream: EventNdjsonStream, event: unk
       return false;
     }
 
-    const nativeType = Reflect.get(nativeEvent, "type");
-    if (nativeType === "system" && Reflect.get(nativeEvent, "subtype") === "thinking_tokens") {
+    const nativeType = read(nativeEvent, "type");
+    if (nativeType === "system" && read(nativeEvent, "subtype") === "thinking_tokens") {
       return false;
     }
     if (nativeType === "message.part.delta") return false;
     if (nativeType === "stream_event") {
-      const streamEvent = Reflect.get(nativeEvent, "event");
+      const streamEvent = read(nativeEvent, "event");
       if (
         typeof streamEvent === "object" &&
         streamEvent !== null &&
-        Reflect.get(streamEvent, "type") === "content_block_delta"
+        read(streamEvent, "type") === "content_block_delta"
       ) {
         return false;
       }
     }
 
     if (nativeType === "interaction.update") {
-      let update = Reflect.get(nativeEvent, "update");
+      let update = read(nativeEvent, "update");
       if (typeof update !== "object" || update === null) return true;
       // Subagent updates arrive wrapped; keep the wrapper when it carries a lifecycle record.
-      if (Reflect.get(update, "type") === "tool-call-delta") {
-        update = Reflect.get(update, "taskUpdate");
+      if (read(update, "type") === "tool-call-delta") {
+        update = read(update, "taskUpdate");
         if (typeof update !== "object" || update === null) return true;
       }
-      const updateType = Reflect.get(update, "type");
+      const updateType = read(update, "type");
       return typeof updateType !== "string" || !transientCursorUpdates.has(updateType);
     }
 
-    const payload = Reflect.get(nativeEvent, "payload");
+    const payload = read(nativeEvent, "payload");
     if (typeof payload !== "object" || payload === null) return true;
 
     if (method === "session/update") {
-      const update = Reflect.get(payload, "update");
+      const update = read(payload, "update");
       if (typeof update !== "object" || update === null) return true;
-      const updateType = Reflect.get(update, "sessionUpdate");
+      const updateType = read(update, "sessionUpdate");
       return typeof updateType !== "string" || !transientAcpUpdates.has(updateType);
     }
 
     if (nativeType === "message.part.updated") {
-      const properties = Reflect.get(payload, "properties");
+      const properties = read(payload, "properties");
       if (typeof properties !== "object" || properties === null) return true;
-      const part = Reflect.get(properties, "part");
+      const part = read(properties, "part");
       if (typeof part !== "object" || part === null) return true;
-      const partType = Reflect.get(part, "type");
+      const partType = read(part, "type");
       if (partType === "text" || partType === "reasoning") return false;
       if (partType === "tool") {
         // Running snapshots repeat growing output.
-        const state = Reflect.get(part, "state");
+        const state = read(part, "state");
         if (typeof state === "object" && state !== null) {
-          return Reflect.get(state, "status") !== "running";
+          return read(state, "status") !== "running";
         }
       }
       return true;
@@ -271,7 +362,7 @@ export function shouldPersistProviderEvent(stream: EventNdjsonStream, event: unk
   }
 }
 
-const summaryFields = [
+const diagnosticScalars = [
   "provider",
   "protocol",
   "kind",
@@ -285,8 +376,14 @@ const summaryFields = [
   "threadId",
   "turnId",
   "requestId",
+  "sessionId",
   "session_id",
+  "processId",
+  "processHandle",
   "status",
+  "savedPath",
+  "filePath",
+  "uri",
   "is_error",
   "api_error_status",
   "terminal_reason",
@@ -295,81 +392,670 @@ const summaryFields = [
   "code",
   "willRetry",
   "message",
+  "stack",
+  "itemCount",
+  "omittedCharacters",
+] as const;
+const diagnosticBranches = [
+  "error",
   "event",
   "payload",
   "params",
   "result",
   "thread",
   "turn",
-  "error",
-  "turns",
-  "items",
-  "content",
 ] as const;
+const summaryFields = [...diagnosticScalars, ...diagnosticBranches, "turns", "items", "content"];
 
-function summarizeProviderEvent(event: unknown): unknown {
-  let remainingFields = 128;
-  let remainingCharacters = 8 * 1024;
-  const summarize = (value: unknown, depth: number): unknown => {
-    if (typeof value === "string") {
-      if (value.length > Math.min(1_024, remainingCharacters)) {
-        return { omittedCharacters: value.length };
-      }
-      remainingCharacters -= value.length;
-      return value;
-    }
-    if (value === null || typeof value === "number" || typeof value === "boolean") return value;
-    if (typeof value !== "object") return undefined;
-    if (Array.isArray(value)) return { itemCount: value.length };
-    const summary: Record<string, unknown> = { truncated: true };
-    if (depth >= 6) return summary;
-    for (const key of summaryFields) {
-      if (remainingFields <= 0) break;
-      const nested = Reflect.get(value, key);
-      if (nested === undefined) continue;
-      remainingFields -= 1;
-      summary[key] = summarize(nested, depth + 1);
-    }
-    return summary;
-  };
+function isLogRecord(value: LogValue | undefined): value is LogRecord {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isObjectLike(value: unknown): value is object {
+  return (typeof value === "object" && value !== null) || typeof value === "function";
+}
+
+function guard<A>(read: () => A): A | typeof UNREADABLE {
   try {
-    return summarize(event, 0);
+    return read();
   } catch {
-    return { truncated: true };
+    return UNREADABLE;
   }
 }
 
-export function boundProviderEventForLogging(event: unknown): unknown {
-  let remainingCharacters = MAX_RECORD_CHARACTERS;
-  let remainingFields = MAX_RECORD_FIELDS;
-  const ancestors = new WeakSet<object>();
-  const fits = (value: unknown, depth: number): boolean => {
-    if (typeof value === "string") {
-      remainingCharacters -= value.length;
-      return remainingCharacters >= 0;
+function makeSnapshotReader(): ReadProperty {
+  const observed = new WeakMap<object, Map<string, unknown>>();
+  return (source, key) => {
+    let fields = observed.get(source);
+    if (fields === undefined) {
+      fields = new Map();
+      observed.set(source, fields);
     }
-    if (typeof value !== "object" || value === null) return true;
-    if (depth > MAX_RECORD_DEPTH || ancestors.has(value)) return false;
-    if (Array.isArray(value) && value.length > remainingFields) return false;
+    if (!fields.has(key))
+      fields.set(
+        key,
+        guard(() => Reflect.get(source, key)),
+      );
+    return fields.get(key);
+  };
+}
+
+function captureDiagnosticEnvelope(event: unknown, read: ReadProperty): LogRecord {
+  let remainingFields = MAX_SUMMARY_FIELDS;
+  let remainingText = MAX_SUMMARY_TEXT_BYTES;
+  const ancestors = new WeakSet<object>();
+  function capture(value: unknown, depth: number): LogRecord {
+    const out: LogRecord = {};
+    if (depth >= MAX_SUMMARY_DEPTH || !isObjectLike(value) || ancestors.has(value)) return out;
+    if (guard(() => Array.isArray(value)) !== false) return out;
     ancestors.add(value);
-    for (const key in value) {
-      if (!Object.hasOwn(value, key)) continue;
+    const proxy = NodeUtil.types.isProxy(value);
+    const ownValue = (key: string) =>
+      proxy || Object.hasOwn(value, key) ? read(value, key) : undefined;
+    for (const key of diagnosticScalars) {
+      if (remainingFields === 0) break;
+      const entry = ownValue(key);
+      if (typeof entry === "string" && entry.length <= Math.min(1024, remainingText)) {
+        out[key] = entry;
+        remainingText -= entry.length;
+      } else if (entry === null || typeof entry === "boolean") {
+        out[key] = entry;
+      } else if (typeof entry === "number" && Number.isFinite(entry)) {
+        out[key] = entry;
+      } else {
+        continue;
+      }
       remainingFields -= 1;
-      remainingCharacters -= key.length;
-      if (
-        remainingFields < 0 ||
-        remainingCharacters < 0 ||
-        !fits(Reflect.get(value, key), depth + 1)
-      )
-        return false;
+    }
+    for (const key of diagnosticBranches) {
+      if (remainingFields === 0) break;
+      const entry = ownValue(key);
+      if (!isObjectLike(entry)) continue;
+      remainingFields -= 1;
+      const nested = capture(entry, depth + 1);
+      if (Object.keys(nested).length > 0) out[key] = nested;
     }
     ancestors.delete(value);
+    return out;
+  }
+  return capture(event, 0);
+}
+
+function restoreDiagnosticEnvelope(value: LogValue, envelope: LogRecord): LogValue {
+  if (Object.keys(envelope).length === 0) return value;
+  if (!isLogRecord(value) || value === OPAQUE_OMITTED_MEDIA) {
+    return { ...envelope, omittedMedia: true };
+  }
+  for (const [key, entry] of Object.entries(envelope)) {
+    const current = value[key];
+    if (current === undefined || current === OPAQUE_OMITTED_MEDIA) {
+      value[key] = entry;
+    } else if (isLogRecord(current) && isLogRecord(entry)) {
+      value[key] = restoreDiagnosticEnvelope(current, entry);
+    }
+  }
+  return value;
+}
+
+function snapshotProviderEvent(event: unknown, read: ReadProperty) {
+  // Reserve failure context before spending the body budget.
+  const envelope = captureDiagnosticEnvelope(event, read);
+  const ancestors = new WeakSet<object>();
+  const serializers = new WeakMap<object, unknown>();
+  const enumerated = new WeakMap<object, string[] | typeof UNREADABLE>();
+  let remainingNodes = MAX_RECORD_NODES;
+  let remainingBytes = MAX_RECORD_BYTES;
+  let summarize = false;
+
+  function omit() {
+    summarize = true;
+    return OPAQUE_OMITTED_MEDIA;
+  }
+
+  function fitsText(value: string): boolean {
+    if (value.length > remainingBytes) return false;
+    const bytes = Buffer.byteLength(value);
+    if (bytes > remainingBytes) {
+      remainingBytes = 0;
+      return false;
+    }
+    remainingBytes -= bytes;
     return true;
+  }
+
+  function keysOf(value: object) {
+    const cached = enumerated.get(value);
+    if (cached !== undefined) return cached;
+    const keys = guard(() => {
+      if (!NodeUtil.types.isProxy(value)) return Object.keys(value);
+      const keys = Reflect.ownKeys(value);
+      if (keys.length > remainingNodes) return UNREADABLE;
+      return keys.filter(
+        (key): key is string =>
+          typeof key === "string" &&
+          Object.getOwnPropertyDescriptor(value, key)?.enumerable === true,
+      );
+    });
+    enumerated.set(value, keys);
+    return keys;
+  }
+
+  function copy(
+    value: unknown,
+    key: string,
+    depth: number,
+    serialize = true,
+  ): LogValue | undefined {
+    if (remainingNodes <= 0) return omit();
+    remainingNodes -= 1;
+    if (value === UNREADABLE) return omit();
+    if (typeof value === "string") return fitsText(value) ? value : omit();
+    if (typeof value === "number") return Number.isFinite(value) ? value : null;
+    if (!isObjectLike(value)) {
+      if (value === null || typeof value === "boolean") return value;
+      return typeof value === "bigint" ? omit() : undefined;
+    }
+    if (depth >= MAX_RECORD_DEPTH) return OPAQUE_OMITTED_MEDIA;
+    if (ancestors.has(value)) return omit();
+    if (ArrayBuffer.isView(value) || NodeUtil.types.isAnyArrayBuffer(value)) {
+      const length = read(value, "byteLength");
+      return length === UNREADABLE
+        ? omit()
+        : makeOmittedMedia(undefined, typeof length === "number" ? length : undefined);
+    }
+
+    ancestors.add(value);
+    try {
+      if (serialize) {
+        const toJSON = read(value, "toJSON");
+        if (toJSON === UNREADABLE) return omit();
+        if (typeof toJSON === "function") {
+          if (!serializers.has(value)) {
+            serializers.set(
+              value,
+              guard(() => Reflect.apply(toJSON, value, [key])),
+            );
+          }
+          const replacement = serializers.get(value);
+          if (replacement !== value) return copy(replacement, key, depth, false);
+        }
+      }
+      if (typeof value === "function") return undefined;
+
+      const array = guard(() => Array.isArray(value));
+      if (array === UNREADABLE) return omit();
+      if (array) {
+        const length = read(value, "length");
+        if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0)
+          return omit();
+        if (length > remainingNodes) {
+          summarize = true;
+          return { itemCount: length };
+        }
+        const entries: LogValue[] = [];
+        for (let index = 0; index < length; index += 1) {
+          if (remainingNodes <= 0) break;
+          const indexKey = String(index);
+          entries.push(copyEntry(value, indexKey, depth + 1) ?? null);
+        }
+        if (entries.length === length) return entries;
+        summarize = true;
+        return { itemCount: length };
+      }
+
+      const keys = keysOf(value);
+      if (keys === UNREADABLE || keys.length > remainingNodes) return omit();
+      const entries: Array<[string, LogValue]> = [];
+      for (const key of keys) {
+        if (remainingNodes <= 0) {
+          omit();
+          break;
+        }
+        if (!fitsText(key)) {
+          remainingNodes -= 1;
+          omit();
+          continue;
+        }
+        const entry = copyEntry(value, key, depth + 1);
+        if (entry !== undefined) entries.push([key, entry]);
+      }
+      return Object.fromEntries(entries);
+    } finally {
+      ancestors.delete(value);
+    }
+  }
+
+  function copyEntry(source: object, key: string, depth: number): LogValue | undefined {
+    return copy(depth > MAX_RECORD_DEPTH ? null : read(source, key), key, depth);
+  }
+
+  const value = copy(event, "", 0) ?? null;
+  return {
+    value: summarize ? restoreDiagnosticEnvelope(value, envelope) : value,
+    envelope,
+    summarize,
   };
-  try {
-    if (fits(event, 0)) return event;
-  } catch {}
-  return summarizeProviderEvent(event);
+}
+
+function formatOmittedMediaPlaceholder(meta: OmittedMediaMetadata): string {
+  const parts = ["omittedMedia"];
+  if (meta.mimeType !== undefined) parts.push(`mimeType=${meta.mimeType}`);
+  if (meta.approxBytes !== undefined) parts.push(`approxBytes=${meta.approxBytes}`);
+  return `[${parts.join(" ")}]`;
+}
+
+function normalizeSafeImageMimeType(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return SAFE_IMAGE_MIME_PATTERN.test(trimmed) ? trimmed.toLowerCase() : undefined;
+}
+
+function makeOmittedMedia(mimeType?: string, approxBytes?: number): OmittedMediaMetadata {
+  const normalizedMime = normalizeSafeImageMimeType(mimeType);
+  return {
+    omittedMedia: true,
+    ...(normalizedMime !== undefined ? { mimeType: normalizedMime } : {}),
+    ...(approxBytes !== undefined && Number.isFinite(approxBytes) && approxBytes >= 0
+      ? { approxBytes: Math.floor(approxBytes) }
+      : {}),
+  };
+}
+
+function approxBase64Bytes(value: string, startIndex: number, endIndex: number): number {
+  let effectiveEnd = endIndex;
+  let padding = 0;
+  while (effectiveEnd > startIndex && padding < 2 && value.charCodeAt(effectiveEnd - 1) === 0x3d) {
+    effectiveEnd -= 1;
+    padding += 1;
+  }
+  return Math.max(0, Math.floor(((effectiveEnd - startIndex) * 3) / 4));
+}
+
+function looksLikeBase64(value: string): boolean {
+  const sample = value.length <= 256 ? value : `${value.slice(0, 128)}${value.slice(-128)}`;
+  return /^[A-Za-z0-9+/_=\r\n-]+$/.test(sample);
+}
+
+function base64ImageMime(value: LogValue | undefined): string | undefined {
+  if (typeof value !== "string" || value.length < 4) return undefined;
+  const prefix = value.slice(0, 32);
+  if (!looksLikeBase64(prefix)) return undefined;
+  const bytes = Buffer.from(prefix, "base64");
+  if (bytes.subarray(0, 8).equals(PNG_SIGNATURE)) return "image/png";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  const header = bytes.toString("latin1", 0, 12);
+  if (header.startsWith("GIF87a") || header.startsWith("GIF89a")) return "image/gif";
+  if (header.startsWith("RIFF") && header.slice(8) === "WEBP") return "image/webp";
+  return undefined;
+}
+
+function parseStandaloneImageDataUrl(trimmed: string): OmittedMediaMetadata | null {
+  if (trimmed.length < 11 || trimmed.slice(0, 11).toLowerCase() !== "data:image/") {
+    return null;
+  }
+  const commaIndex = trimmed.indexOf(",");
+  if (commaIndex === -1 || commaIndex > 256) {
+    return OPAQUE_OMITTED_MEDIA;
+  }
+  const header = trimmed.slice(5, commaIndex);
+  const semiIndex = header.indexOf(";");
+  const rawMime = semiIndex === -1 ? header : header.slice(0, semiIndex);
+  const params = semiIndex === -1 ? "" : header.slice(semiIndex);
+  const mimeType = normalizeSafeImageMimeType(rawMime);
+  if (mimeType === undefined) {
+    return OPAQUE_OMITTED_MEDIA;
+  }
+  const isBase64 = /(?:^|;)base64(?:;|$)/i.test(params);
+  if (isBase64) {
+    if (trimmed.length <= MAX_RECORD_BYTES && /[ \t]/.test(trimmed.slice(commaIndex + 1))) {
+      return null;
+    }
+    return makeOmittedMedia(mimeType, approxBase64Bytes(trimmed, commaIndex + 1, trimmed.length));
+  }
+  return makeOmittedMedia(mimeType, Math.max(0, trimmed.length - (commaIndex + 1)));
+}
+
+function replaceEmbeddedImageDataUrls(value: string): string | OmittedMediaMetadata {
+  if (!/data:image\//i.test(value)) return value;
+  let replaced = value;
+  const inlineSvg = INLINE_SVG_DATA_URL_START.exec(value);
+  if (inlineSvg !== null) {
+    let end = -1;
+    for (const close of value.matchAll(/<\/svg>/gi)) {
+      end = close.index + close[0].length;
+    }
+    if (end < inlineSvg.index + inlineSvg[0].length + "</svg>".length) {
+      return OPAQUE_OMITTED_MEDIA;
+    }
+    const tail = value.slice(end);
+    const bodyStart = inlineSvg.index + inlineSvg[0].indexOf(",") + 1;
+    const metadata = makeOmittedMedia("image/svg+xml", end - bodyStart);
+    replaced = value.slice(0, inlineSvg.index) + formatOmittedMediaPlaceholder(metadata) + tail;
+  }
+  if (
+    /data:image\/svg\+xml/i.test(replaced) &&
+    /<(?:svg\b|\?xml\b|!--|!doctype\b)/i.test(replaced)
+  ) {
+    return OPAQUE_OMITTED_MEDIA;
+  }
+  replaced = replaced.replace(
+    EMBEDDED_IMAGE_DATA_URL_PATTERN,
+    (_full, rawMime: string, params: string, body: string) => {
+      const mimeType = rawMime.toLowerCase();
+      const isBase64 = /(?:^|;)base64(?:;|$)/i.test(params);
+      const approxBytes = isBase64
+        ? approxBase64Bytes(body, 0, body.length)
+        : Buffer.byteLength(body, "utf8");
+      return `[omittedMedia mimeType=${mimeType} approxBytes=${approxBytes}]`;
+    },
+  );
+  if (/data:image\//i.test(replaced)) {
+    replaced = replaced.replace(OPAQUE_IMAGE_DATA_URL_PATTERN, "[omittedMedia]");
+  }
+  return /data:image\//i.test(replaced) ? OPAQUE_OMITTED_MEDIA : replaced;
+}
+
+function imageMimeType(record: LogRecord): string | undefined {
+  for (const key of IMAGE_MIME_KEYS) {
+    const mime = normalizeSafeImageMimeType(record[key]);
+    if (mime !== undefined) return mime;
+  }
+  return normalizeSafeImageMimeType(record.type);
+}
+
+function hasSpecificMimeType(record: LogRecord): boolean {
+  for (const key of IMAGE_MIME_KEYS) {
+    const value = record[key];
+    if (typeof value !== "string") continue;
+    const mime = value.trim().toLowerCase();
+    if (mime !== "" && mime !== "application/octet-stream") return true;
+  }
+  return false;
+}
+
+function hasMalformedImageMime(record: LogRecord): boolean {
+  for (const key of IMAGE_MIME_KEYS) {
+    const value = record[key];
+    if (
+      typeof value === "string" &&
+      /^image\//i.test(value.trim()) &&
+      normalizeSafeImageMimeType(value) === undefined
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function imageType(record: LogRecord): string {
+  return typeof record.type === "string" ? record.type.trim().toLowerCase() : "";
+}
+
+function readOmission(record: LogRecord): OmittedMediaMetadata | undefined {
+  if (record.omittedMedia !== true) return undefined;
+  return makeOmittedMedia(
+    imageMimeType(record),
+    typeof record.approxBytes === "number" ? record.approxBytes : undefined,
+  );
+}
+
+function imageBodyOmission(value: LogValue): OmittedMediaMetadata | undefined {
+  if (typeof value === "string" && value.length > 0) {
+    return (
+      parseStandaloneImageDataUrl(value.trim()) ??
+      makeOmittedMedia(
+        undefined,
+        looksLikeBase64(value) ? approxBase64Bytes(value, 0, value.length) : undefined,
+      )
+    );
+  }
+  if (Array.isArray(value)) return makeOmittedMedia(undefined, value.length);
+  if (isLogRecord(value)) return readOmission(value) ?? OPAQUE_OMITTED_MEDIA;
+  return undefined;
+}
+
+function sanitizeString(value: string, jsonDepth: number): string | OmittedMediaMetadata {
+  const trimmed = value.trim();
+  const standalone = parseStandaloneImageDataUrl(trimmed);
+  if (standalone !== null) return standalone;
+
+  const first = trimmed[0];
+  if (first === "{" || first === "[" || first === '"') {
+    const last = trimmed.at(-1);
+    const complete =
+      (first === "{" && last === "}") ||
+      (first === "[" && last === "]") ||
+      (first === '"' && last === '"' && trimmed.length >= 2);
+    if (
+      complete &&
+      jsonDepth < MAX_EMBEDDED_JSON_DEPTH &&
+      MIGHT_CONTAIN_MEDIA_JSON_HINT.test(trimmed)
+    ) {
+      try {
+        const parsed = JSON.parse(trimmed) as LogValue;
+        if (!fitsRecordNodes(parsed)) return OPAQUE_OMITTED_MEDIA;
+        const sanitized = sanitizePlainValue(parsed, 0, jsonDepth + 1);
+        if (sanitized === parsed) return value;
+        return fitsRecordNodes(sanitized) ? JSON.stringify(sanitized) : OPAQUE_OMITTED_MEDIA;
+      } catch {
+        if (OPAQUE_JSON_MEDIA_HINT.test(trimmed)) return OPAQUE_OMITTED_MEDIA;
+      }
+    } else if (
+      (!complete || jsonDepth >= MAX_EMBEDDED_JSON_DEPTH) &&
+      OPAQUE_JSON_MEDIA_HINT.test(trimmed)
+    ) {
+      return OPAQUE_OMITTED_MEDIA;
+    }
+  }
+
+  return replaceEmbeddedImageDataUrls(value);
+}
+
+function sanitizePlainValue(
+  value: LogValue,
+  depth = 0,
+  jsonDepth = 0,
+  context?: ImageContext,
+): LogValue {
+  if (depth > MAX_RECORD_DEPTH) return OPAQUE_OMITTED_MEDIA;
+  if (typeof value === "string") {
+    const sanitized = sanitizeString(value, jsonDepth);
+    return depth === MAX_RECORD_DEPTH && typeof sanitized !== "string"
+      ? formatOmittedMediaPlaceholder(sanitized)
+      : sanitized;
+  }
+  if (depth === MAX_RECORD_DEPTH && value !== null && typeof value === "object") {
+    return OPAQUE_OMITTED_MEDIA;
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const entries = value.map((entry) => {
+      const isCursorImage =
+        context === "cursor-user-images" && isLogRecord(entry) && entry.type === "base64";
+      const safe = sanitizePlainValue(
+        entry,
+        depth + 1,
+        jsonDepth,
+        isCursorImage ? "image" : undefined,
+      );
+      changed ||= safe !== entry;
+      return safe;
+    });
+    return changed ? entries : value;
+  }
+  if (!isLogRecord(value)) return value;
+
+  const keys = Object.keys(value);
+  if (value.type === "Buffer" && Array.isArray(value.data)) {
+    return makeOmittedMedia(undefined, value.data.length);
+  }
+  if (hasMalformedImageMime(value)) return OPAQUE_OMITTED_MEDIA;
+  const type = imageType(value);
+  const mimeType =
+    imageMimeType(value) ??
+    (typeof value.uri === "string" && !hasSpecificMimeType(value)
+      ? base64ImageMime(value.blob)
+      : undefined);
+  const generation = IMAGE_GENERATION_TYPE_VALUES.has(type);
+  const image =
+    context === "image" ||
+    IMAGE_TYPE_VALUES.has(type) ||
+    mimeType !== undefined ||
+    (context === "cursor-generation-value" &&
+      ((typeof value.imageData === "string" && value.imageData.length > 0) ||
+        (typeof value.image_data === "string" && value.image_data.length > 0)));
+  let changed = false;
+  let omitted: OmittedMediaMetadata | undefined;
+  let reserved: Set<string> | undefined;
+  let suffixes: Map<string, number> | undefined;
+  const entries: Array<[string, LogValue]> = [];
+  for (const key of keys) {
+    const entry = value[key];
+    if (entry === undefined) continue;
+    if ((image && IMAGE_PAYLOAD_KEYS.has(key)) || (generation && key === "result")) {
+      const omission = imageBodyOmission(entry);
+      if (omission !== undefined) {
+        omitted ??= omission;
+        changed = true;
+        continue;
+      }
+    }
+    const inspectedKey = sanitizeString(key, jsonDepth);
+    let safeKey = key;
+    if (inspectedKey !== key) {
+      changed = true;
+      const base =
+        typeof inspectedKey === "string"
+          ? "[omittedMedia]"
+          : formatOmittedMediaPlaceholder(inspectedKey);
+      reserved ??= new Set(keys);
+      suffixes ??= new Map();
+      let suffix = suffixes.get(base) ?? 1;
+      safeKey = suffix === 1 ? base : base + "#" + suffix;
+      while (reserved.has(safeKey)) {
+        suffix += 1;
+        safeKey = base + "#" + suffix;
+      }
+      suffixes.set(base, suffix + 1);
+      reserved.add(safeKey);
+    }
+
+    let childContext: ImageContext | undefined;
+    if (image && IMAGE_DESCRIPTOR_KEYS.has(key)) childContext = "image";
+    if (type === "generateimage" && key === "result") childContext = "cursor-generation-result";
+    if (context === "cursor-generation-result" && key === "value") {
+      childContext = "cursor-generation-value";
+    }
+    if (type === "user-message-appended" && key === "userMessage") {
+      childContext = "cursor-user-message";
+    }
+    if (context === "cursor-user-message" && key === "images") childContext = "cursor-user-images";
+    const binaryMime = OPAQUE_BASE64_KEYS.has(key) ? base64ImageMime(entry) : undefined;
+    const binaryOmission =
+      binaryMime !== undefined && typeof entry === "string"
+        ? makeOmittedMedia(binaryMime, approxBase64Bytes(entry, 0, entry.length))
+        : undefined;
+    const cleaned =
+      binaryOmission === undefined
+        ? sanitizePlainValue(entry, depth + 1, jsonDepth, childContext)
+        : depth + 1 === MAX_RECORD_DEPTH
+          ? formatOmittedMediaPlaceholder(binaryOmission)
+          : binaryOmission;
+    changed ||= cleaned !== entry;
+    entries.push([safeKey, cleaned]);
+  }
+  if (!changed) return value;
+  const result = Object.fromEntries(entries);
+  return omitted === undefined
+    ? result
+    : { ...result, ...makeOmittedMedia(mimeType ?? omitted.mimeType, omitted.approxBytes) };
+}
+
+function extractOmission(record: LogRecord, depth = 0): OmittedMediaMetadata | undefined {
+  const direct = readOmission(record);
+  if (depth >= 4 || (direct?.mimeType !== undefined && direct.approxBytes !== undefined)) {
+    return direct;
+  }
+  let metadata = direct;
+  for (const key of IMAGE_DESCRIPTOR_KEYS) {
+    const descriptor = record[key];
+    if (!isLogRecord(descriptor)) continue;
+    const nested = extractOmission(descriptor, depth + 1);
+    if (nested === undefined) continue;
+    metadata = makeOmittedMedia(
+      metadata?.mimeType ?? nested.mimeType,
+      metadata?.approxBytes ?? nested.approxBytes,
+    );
+    if (metadata.mimeType !== undefined && metadata.approxBytes !== undefined) break;
+  }
+  return metadata;
+}
+
+function summarizeProviderEvent(value: LogValue): LogValue {
+  let remainingFields = MAX_SUMMARY_FIELDS;
+  let remainingText = MAX_SUMMARY_TEXT_BYTES;
+  function summarize(entry: LogValue, depth: number): LogValue {
+    if (typeof entry === "string") {
+      if (entry.length <= Math.min(1_024, remainingText)) {
+        const bytes = Buffer.byteLength(JSON.stringify(entry));
+        if (bytes <= remainingText) {
+          remainingText -= bytes;
+          return entry;
+        }
+      }
+      return { omittedCharacters: entry.length };
+    }
+    if (Array.isArray(entry)) return { itemCount: entry.length };
+    if (!isLogRecord(entry)) return entry;
+
+    const media = extractOmission(entry);
+    const result: LogRecord = media === undefined ? { truncated: true } : { ...media };
+    if (depth >= MAX_SUMMARY_DEPTH) return result;
+    for (const key of summaryFields) {
+      if (remainingFields === 0) break;
+      if (key === "type" && media !== undefined && IMAGE_TYPE_VALUES.has(imageType(entry))) {
+        continue;
+      }
+      const nested = entry[key];
+      if (nested === undefined) continue;
+      remainingFields -= 1;
+      result[key] = summarize(nested, depth + 1);
+    }
+    return result;
+  }
+  return summarize(value, 0);
+}
+
+function fitsRecordNodes(value: LogValue): boolean {
+  let remaining = MAX_RECORD_NODES;
+  function fits(entry: LogValue | undefined, depth: number): boolean {
+    if (remaining-- <= 0) return false;
+    if (depth === MAX_RECORD_DEPTH) return true;
+    if (Array.isArray(entry)) return entry.every((child) => fits(child, depth + 1));
+    return !isLogRecord(entry) || Object.values(entry).every((child) => fits(child, depth + 1));
+  }
+  return fits(value, 0);
+}
+
+function prepareProviderEvent(event: unknown, stream?: EventNdjsonStream) {
+  const read = makeSnapshotReader();
+  if (stream !== undefined && !persistsProviderEvent(stream, event, read)) return undefined;
+  const snapshot = snapshotProviderEvent(event, read);
+  const value = sanitizePlainValue(snapshot.value);
+  if (!snapshot.summarize && fitsRecordNodes(value)) {
+    const payload = JSON.stringify(value);
+    if (Buffer.byteLength(payload) <= MAX_RECORD_BYTES) return { value, payload };
+  }
+  // The JSON copy can leave out non-enumerable error details needed by a summary.
+  const reserved = snapshot.summarize ? undefined : sanitizePlainValue(snapshot.envelope);
+  const summary = summarizeProviderEvent(
+    isLogRecord(reserved) ? restoreDiagnosticEnvelope(value, reserved) : value,
+  );
+  return { value: summary, payload: JSON.stringify(summary) };
+}
+
+export function boundProviderEventForLogging(event: unknown): unknown {
+  return prepareProviderEvent(event)?.value;
 }
 
 export const writeBatchedMessages = Effect.fnUntraced(function* (
@@ -609,16 +1295,6 @@ const drainPending = Effect.fnUntraced(function* (input: {
   ];
 });
 
-const serializeEvent = Effect.fnUntraced(function* (event: unknown) {
-  return yield* encodeUnknownJsonString(event).pipe(
-    Effect.catch((error) =>
-      logWarning("failed to serialize provider event log record", {
-        errorTag: errorTag(error),
-      }).pipe(Effect.as(undefined)),
-    ),
-  );
-});
-
 export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
   filePath: string,
   options: EventNdjsonLogStoreOptions = {},
@@ -741,14 +1417,9 @@ export const makeEventNdjsonLogStore = Effect.fnUntraced(function* (
     if (existing) return existing;
 
     const write = Effect.fnUntraced(function* (event: unknown, threadId: ThreadId | null) {
-      if (!shouldPersistProviderEvent(stream, event)) return;
-      let payload = yield* serializeEvent(boundProviderEventForLogging(event));
-      if (payload === undefined) return;
-      // Escaping can expand strings beyond their input size.
-      if (Buffer.byteLength(payload) > MAX_RECORD_CHARACTERS) {
-        payload = yield* serializeEvent(summarizeProviderEvent(event));
-        if (payload === undefined) return;
-      }
+      const prepared = prepareProviderEvent(event, stream);
+      if (prepared === undefined) return;
+      const { payload } = prepared;
 
       const observedAt = yield* DateTime.now.pipe(Effect.map(DateTime.formatIso));
       const line = `[${observedAt}] ${resolveStreamLabel(stream)}: ${payload}\n`;

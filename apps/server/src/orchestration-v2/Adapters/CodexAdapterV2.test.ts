@@ -866,6 +866,12 @@ describe("CodexAdapterV2 native protocol logging", () => {
         ["thread-1", "thread-1", "thread-2", "thread-2", "thread-2", "thread-2", null],
       );
 
+      const imageUrlBytes = Buffer.from("codex-url-canary-bytes");
+      const imageUrlCanary = imageUrlBytes.toString("base64");
+      const nestedImageBytes = Buffer.from("codex-nested-canary-bytes");
+      const nestedImageCanary = nestedImageBytes.toString("base64");
+      const generatedImageBytes = Buffer.from("codex-generated-canary-bytes");
+      const generatedImageCanary = generatedImageBytes.toString("base64");
       yield* protocolLogger({
         direction: "incoming",
         stage: "decoded",
@@ -876,6 +882,30 @@ describe("CodexAdapterV2 native protocol logging", () => {
             id: "evt-1",
             http_headers: { Authorization: "Bearer secret-codex-token" },
             usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
+            input: [{ type: "image", url: `data:image/png;base64,${imageUrlCanary}` }],
+            nestedJson: JSON.stringify({
+              Authorization: "Bearer secret-nested-token",
+              image: { type: "image", mimeType: "image/png", data: nestedImageCanary },
+            }),
+          },
+        },
+      });
+      yield* protocolLogger({
+        direction: "incoming",
+        stage: "decoded",
+        payload: {
+          method: "item/completed",
+          params: {
+            threadId: "native-1",
+            turnId: "turn-1",
+            item: {
+              type: "imageGeneration",
+              id: "img-gen-1",
+              status: "completed",
+              result: generatedImageCanary,
+              revisedPrompt: "A synthetic generated image",
+              savedPath: "/tmp/img-gen-1.png",
+            },
           },
         },
       });
@@ -886,8 +916,15 @@ describe("CodexAdapterV2 native protocol logging", () => {
           '{"method":"thread/event","params":{"http_headers":{"Authorization":"Bearer secret-codex-token"}}}\n',
       });
 
-      assert.equal(writes.length, 1);
+      assert.equal(writes.length, 2);
       assert.equal(writes[0]?.threadId, threadId);
+      assert.equal(writes[1]?.threadId, threadId);
+      const serializedWrites = JSON.stringify(writes);
+      assert.notInclude(serializedWrites, "secret-codex-token");
+      assert.notInclude(serializedWrites, "secret-nested-token");
+      assert.notInclude(serializedWrites, imageUrlCanary);
+      assert.notInclude(serializedWrites, nestedImageCanary);
+      assert.notInclude(serializedWrites, generatedImageCanary);
       assert.deepEqual(writes[0]?.event, {
         provider: "codex",
         protocol: "codex.app-server",
@@ -903,6 +940,51 @@ describe("CodexAdapterV2 native protocol logging", () => {
               id: "evt-1",
               http_headers: { Authorization: "[REDACTED]" },
               usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
+              input: [
+                {
+                  type: "image",
+                  url: {
+                    omittedMedia: true,
+                    mimeType: "image/png",
+                    approxBytes: imageUrlBytes.byteLength,
+                  },
+                },
+              ],
+              nestedJson: JSON.stringify({
+                Authorization: "[REDACTED]",
+                image: {
+                  type: "image",
+                  mimeType: "image/png",
+                  omittedMedia: true,
+                  approxBytes: nestedImageBytes.byteLength,
+                },
+              }),
+            },
+          },
+        },
+      });
+      assert.deepEqual(writes[1]?.event, {
+        provider: "codex",
+        protocol: "codex.app-server",
+        kind: "protocol",
+        providerSessionId,
+        event: {
+          direction: "incoming",
+          stage: "decoded",
+          payload: {
+            method: "item/completed",
+            params: {
+              threadId: "native-1",
+              turnId: "turn-1",
+              item: {
+                type: "imageGeneration",
+                id: "img-gen-1",
+                status: "completed",
+                revisedPrompt: "A synthetic generated image",
+                savedPath: "/tmp/img-gen-1.png",
+                omittedMedia: true,
+                approxBytes: generatedImageBytes.byteLength,
+              },
             },
           },
         },
