@@ -26,12 +26,13 @@ import {
   type OmpGatewayExchangeReply,
   type OmpGatewayExchangeRequest,
   type OmpGatewayProcess,
-  type OmpGatewayProcessError,
+  OmpGatewayProcessError,
   type WsOmpActivationReceipt,
   type WsOmpMaintenanceOperation,
   type WsOmpRuntimeInspection,
   type WsOmpRuntimeStatus,
 } from "@t3tools/provider-omp/server";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -63,6 +64,7 @@ const PRIVATE_AUTH_FILES = [
 ] as const;
 const DEFAULT_DRAIN_TIMEOUT_MS = 15_000;
 const MANAGED_OAUTH_METHOD_ID = "claude-subscription-oauth";
+const isOmpGatewayProcessError = Schema.is(OmpGatewayProcessError);
 
 const SIGNED_OUT_ACCOUNT: OmpGatewayAccountSnapshot = {
   credentialGeneration: 0,
@@ -90,6 +92,7 @@ export class OmpGatewaySignInError extends Schema.TaggedError<
     "stale-revision",
     "busy",
     "drain-timeout",
+    "drain-failed",
     "port-in-use",
     "sign-in-in-progress",
     "stale-flow",
@@ -125,6 +128,8 @@ export class OmpGatewaySignInError extends Schema.TaggedError<
         return "WS OMP runtime is busy with an active turn or sign-in.";
       case "drain-timeout":
         return "Managed WS OMP gateway did not finish draining before the maintenance deadline.";
+      case "drain-failed":
+        return "Managed WS OMP gateway did not confirm refresh persistence, store close, lease release, and clean exit.";
       case "port-in-use":
         return OMP_GATEWAY_PROTOCOL.portInUseMessage;
       case "sign-in-in-progress":
@@ -532,7 +537,12 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
       }
       return { ok: true as const };
     }
-    return { ok: false as const, cause: drained.cause };
+    const failure = Cause.squash(drained.cause);
+    const reason =
+      isOmpGatewayProcessError(failure) && failure.reason === "drain-timeout"
+        ? ("drain-timeout" as const)
+        : ("drain-failed" as const);
+    return { ok: false as const, reason, cause: drained.cause };
   });
 
   // Always drain/terminate any active child cleanly when the server shuts down.
@@ -1553,7 +1563,8 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
         terminateOnDrainFailure: false,
       });
       if (!retired.ok) {
-        // Drain timed out: defer activation and keep admission fenced until the child exits.
+        // Any unclean drain outcome refuses activation and keeps admission fenced until the child exits
+        // and the active receipt is reconciled.
         yield* stateLock.withPermit(
           Effect.gen(function* () {
             if (runningChild === childToDrain) {
@@ -1566,7 +1577,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
             yield* publishRuntimeStatus(sharedWithOmpInstance, true);
           }),
         );
-        return yield* new OmpGatewaySignInError({ reason: "drain-timeout" });
+        return yield* new OmpGatewaySignInError({ reason: retired.reason });
       }
     }
 

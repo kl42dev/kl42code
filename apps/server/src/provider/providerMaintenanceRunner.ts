@@ -85,6 +85,7 @@ export class WsOmpRuntimeMaintenanceError extends Schema.TaggedError<
     "busy",
     "drain-deferred",
     "drain-timeout",
+    "drain-failed",
     "already-running",
     "deactivate-blocked",
     "rollback-unavailable",
@@ -999,6 +1000,11 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
           case "drain-timeout":
             return new WsOmpRuntimeMaintenanceError({
               reason: "drain-timeout",
+              detail: error.message,
+            });
+          case "drain-failed":
+            return new WsOmpRuntimeMaintenanceError({
+              reason: "drain-failed",
               detail: error.message,
             });
           case "busy":

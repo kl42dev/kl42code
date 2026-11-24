@@ -565,6 +565,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
   let draining = false;
   let cleanDrainAckReceived = false;
   let readyReceived = false;
+  let stdoutViolated = false;
   let stderrBytes = 0;
 
   const killProcessGroup = (signal: NodeJS.Signals): boolean => {
@@ -597,6 +598,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
   }).pipe(Effect.scoped, Effect.ignore);
 
   const exitDeferred = yield* Deferred.make<number, OmpGatewayProcessError>();
+  const stdoutDone = yield* Deferred.make<void>();
   const awaitDeadline = (kind: OmpGatewayDeadlineKind, ms: number): Effect.Effect<void> =>
     options.deadlineFactory?.(kind, ms) ?? Effect.sleep(Duration.millis(ms));
 
@@ -733,14 +735,16 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
     }
   });
 
-  const failProtocol = (cause?: unknown) =>
-    breakChannel(
+  const failProtocol = (cause?: unknown) => {
+    stdoutViolated = true;
+    return breakChannel(
       new OmpGatewayProcessError({
         reason: "protocol-violation",
         ...(cause === undefined ? {} : { cause }),
       }),
       true,
     );
+  };
 
   const applyAccountUpdate = Effect.fnUntraced(function* (
     account: OmpGatewayAccountSnapshot,
@@ -1146,12 +1150,15 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       ),
     );
     if (!violated && framer.hasTrailingBytes()) {
+      stdoutViolated = true;
       yield* failProtocol();
     }
   }).pipe(
     Effect.matchCauseEffect({
-      onFailure: (cause) =>
-        breakChannel(new OmpGatewayProcessError({ reason: "channel-closed", cause }), true),
+      onFailure: (cause) => {
+        stdoutViolated = true;
+        return breakChannel(new OmpGatewayProcessError({ reason: "channel-closed", cause }), true);
+      },
       onSuccess: Effect.fnUntraced(function* () {
         if (!readyReceived && !(yield* Deferred.isDone(readyDeferred))) {
           // Zero-frame stdout EOF before ready: end stdin and observe real OS exitCode
@@ -1172,6 +1179,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
         );
       }),
     }),
+    Effect.ensuring(Deferred.succeed(stdoutDone, undefined)),
     Effect.forkIn(scope),
   );
 
@@ -1689,40 +1697,72 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
     timeoutMs = DEFAULT_DRAIN_TIMEOUT_MS,
   ) {
     draining = true;
-    const reply = yield* sendControl({
+    // R-DEADLINE-3 & R-DRAIN-2: one single combined deadline covers drain send, drain.ack,
+    // all three success claims, clean stdout EOF, stdin EOF, and confirmed OS exit code 0.
+    const requestId = yield* nextRequestId("ctl");
+    const deferred = yield* Deferred.make<OmpGatewayChildFrame, OmpGatewayProcessError>();
+    pendingControls.set(requestId, {
       expectedType: "drain.ack",
-      buildFrame: (requestId) => ({
+      deferred,
+    });
+    const runDrain = Effect.gen(function* () {
+      yield* sendFrame({
         type: "drain",
         childGeneration: options.childGeneration,
         requestId,
         reason,
-      }),
-      timeoutMs,
-      deadlineKind: "drain",
-    }).pipe(
-      Effect.mapError((error) =>
-        error.reason === "request-timeout"
-          ? new OmpGatewayProcessError({ reason: "drain-timeout", cause: error })
-          : new OmpGatewayProcessError({ reason: "drain-failed", cause: error }),
-      ),
+      }).pipe(
+        Effect.mapError(
+          (error) => new OmpGatewayProcessError({ reason: "drain-failed", cause: error }),
+        ),
+      );
+      const reply = yield* Effect.raceFirst(
+        Deferred.await(deferred),
+        Deferred.await(transportDown),
+      ).pipe(
+        Effect.mapError(
+          (error) => new OmpGatewayProcessError({ reason: "drain-failed", cause: error }),
+        ),
+      );
+      if (
+        reply.type !== "drain.ack" ||
+        !reply.refreshPersisted ||
+        !reply.storeClosed ||
+        !reply.leaseReleased
+      ) {
+        return yield* new OmpGatewayProcessError({ reason: "drain-failed" });
+      }
+      cleanDrainAckReceived = true;
+      // End stdin cleanly so the child exits normally after flushing drain.ack.
+      yield* Queue.end(outgoing);
+      const [exitCode] = yield* Effect.all(
+        [
+          Deferred.await(exitDeferred).pipe(
+            Effect.mapError(
+              (error) => new OmpGatewayProcessError({ reason: "drain-failed", cause: error }),
+            ),
+          ),
+          Deferred.await(stdoutDone),
+        ],
+        { concurrency: "unbounded" },
+      );
+      if (stdoutViolated) {
+        return yield* new OmpGatewayProcessError({ reason: "drain-failed" });
+      }
+      if (exitCode !== 0) {
+        return yield* new OmpGatewayProcessError({ reason: "drain-failed", exitCode });
+      }
+      return {
+        refreshPersisted: true,
+        storeClosed: true,
+        leaseReleased: true,
+        exitCode: 0,
+      } satisfies OmpGatewayDrainResult;
+    }).pipe(Effect.ensuring(Effect.sync(() => pendingControls.delete(requestId))));
+
+    return yield* withDeadline(runDrain, awaitDeadline("drain", timeoutMs), () =>
+      Effect.fail(new OmpGatewayProcessError({ reason: "drain-timeout" })),
     );
-    if (reply.type !== "drain.ack" || !reply.storeClosed || !reply.leaseReleased) {
-      return yield* new OmpGatewayProcessError({ reason: "drain-failed" });
-    }
-    cleanDrainAckReceived = reply.refreshPersisted && reply.storeClosed && reply.leaseReleased;
-    // End stdin cleanly so the child exits normally after flushing drain.ack.
-    yield* Queue.end(outgoing);
-    const exitCode = yield* withDeadline(
-      Deferred.await(exitDeferred),
-      awaitDeadline("drain", timeoutMs),
-      () => Effect.fail(new OmpGatewayProcessError({ reason: "drain-timeout" })),
-    );
-    return {
-      refreshPersisted: reply.refreshPersisted,
-      storeClosed: reply.storeClosed,
-      leaseReleased: reply.leaseReleased,
-      exitCode,
-    } satisfies OmpGatewayDrainResult;
   });
 
   return {

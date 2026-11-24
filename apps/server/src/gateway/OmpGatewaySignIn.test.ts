@@ -291,6 +291,34 @@ function handleFrame(frame) {
   }
 
   if (frame.type === "drain") {
+    if (mode === "drain-refresh-false-linger") {
+      writeFrame({
+        type: "drain.ack",
+        childGeneration,
+        requestId: frame.requestId,
+        refreshPersisted: false,
+        storeClosed: true,
+        leaseReleased: true,
+      });
+      connectRendezvous("drain-failed-linger", () => {
+        process.exit(0);
+      });
+      return;
+    }
+    if (mode === "drain-exit-7") {
+      writeFrame({
+        type: "drain.ack",
+        childGeneration,
+        requestId: frame.requestId,
+        refreshPersisted: true,
+        storeClosed: true,
+        leaseReleased: true,
+      });
+      process.exit(7);
+    }
+    if (mode === "drain-lost-ack") {
+      process.exit(0);
+    }
     if (mode === "never-drain") {
       connectRendezvous("stuck-drain", () => {
         process.exit(0);
@@ -1234,6 +1262,107 @@ setInterval(() => {}, 60_000);
           const observedAfter = yield* inspector.observe(orphanPid);
           expect(observedAfter).toBeUndefined();
         }).pipe(Effect.provide(harness));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "refuses activation and keeps fence closed on failed drain persistence, nonzero exit, or lost ack",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        // 1. refreshPersisted=false while child lingers: activation uncalled, admission fenced until child exits.
+        {
+          const { baseDir, scriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+          const rdv = yield* startRendezvous();
+          const harness = makeHarness({
+            baseDir,
+            scriptPath,
+            extraEnv: {
+              SCRIPTED_MODE: "drain-refresh-false-linger",
+              RENDEZVOUS_PORT: String(rdv.port),
+            },
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const statusUpdates = yield* Queue.unbounded<string>();
+            yield* owner.runtimeStatusChanges.pipe(
+              Stream.runForEach((s) => Queue.offer(statusUpdates, s.phase)),
+              Effect.forkScoped({ startImmediately: true }),
+            );
+
+            yield* Effect.scoped(
+              owner.openExchange("preset-1", {
+                exchangeId: "ex-unclean-1",
+                credentialGeneration: 2,
+                lineageTag: "lineage-fixture-a",
+                stream: false,
+                body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+              }),
+            );
+
+            let installCalled = false;
+            const err = yield* owner
+              .withRuntimeMaintenance({
+                operation: "update",
+                run: Effect.sync(() => {
+                  installCalled = true;
+                }),
+              })
+              .pipe(Effect.flip);
+            expect(installCalled).toBe(false);
+            expect(err.reason).toBe("drain-failed");
+            expect(yield* rdv.arrived).toBe("drain-failed-linger");
+
+            // Admission remains fenced while the failed-drain child is still alive.
+            const fenced = yield* owner
+              .withManagedRun("preset-1", Effect.succeed("nope"))
+              .pipe(Effect.flip);
+            expect(fenced.reason).toBe("drain-deferred");
+
+            yield* rdv.release;
+            let phase = "";
+            while (phase !== "ready") {
+              phase = yield* Queue.take(statusUpdates);
+            }
+            expect(yield* owner.withManagedRun("preset-1", Effect.succeed("ok"))).toBe("ok");
+          }).pipe(Effect.provide(harness));
+        }
+
+        // 2. Nonzero exit (exit 7) and lost drain.ack each refuse activation and leave install uncalled.
+        for (const mode of ["drain-exit-7", "drain-lost-ack"] as const) {
+          const { baseDir, scriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+          const harness = makeHarness({
+            baseDir,
+            scriptPath,
+            extraEnv: { SCRIPTED_MODE: mode },
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            yield* Effect.scoped(
+              owner.openExchange("preset-1", {
+                exchangeId: `ex-${mode}`,
+                credentialGeneration: 2,
+                lineageTag: "lineage-fixture-a",
+                stream: false,
+                body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+              }),
+            );
+            let installCalled = false;
+            const err = yield* owner
+              .withRuntimeMaintenance({
+                operation: "update",
+                run: Effect.sync(() => {
+                  installCalled = true;
+                }),
+              })
+              .pipe(Effect.flip);
+            expect(installCalled).toBe(false);
+            expect(err.reason).toBe("drain-failed");
+          }).pipe(Effect.provide(harness));
+        }
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );

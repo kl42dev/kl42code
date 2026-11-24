@@ -2057,3 +2057,268 @@ it.live(
       }),
     ).pipe(Effect.provide(testLayer)),
 );
+
+const DRAIN_STRICT_CHILD_SOURCE = String.raw`
+import * as net from "node:net";
+
+const mode = process.env.DRAIN_MODE ?? "clean";
+const rendezvousPort = process.env.RENDEZVOUS_PORT ? Number(process.env.RENDEZVOUS_PORT) : 0;
+let childGeneration = 1;
+let profileId = "drain-profile";
+
+function writeFrame(frame) {
+  process.stdout.write(JSON.stringify(frame) + "\n");
+}
+
+function notify(tag, onGo) {
+  if (!rendezvousPort) {
+    if (onGo) onGo();
+    return;
+  }
+  const s = net.createConnection({ host: "127.0.0.1", port: rendezvousPort }, () => {
+    s.write(tag + "\n");
+  });
+  s.on("error", () => {});
+  if (onGo) {
+    let b = "";
+    s.on("data", (chunk) => {
+      b += chunk.toString("utf8");
+      if (b.includes("go\n")) {
+        s.end();
+        onGo();
+      }
+    });
+  }
+}
+
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  while (buf.includes("\n")) {
+    const idx = buf.indexOf("\n");
+    const line = buf.slice(0, idx);
+    buf = buf.slice(idx + 1);
+    const frame = JSON.parse(line);
+    if (frame.type === "hello") {
+      childGeneration = frame.childGeneration;
+      profileId = frame.profileId;
+      writeFrame({
+        type: "ready",
+        protocolVersion: 1,
+        profileFormatVersion: 1,
+        capability: "managed-responses-gateway-v1",
+        childGeneration,
+        profileId,
+        runtimeVersion: "19.1.0-ws.900012.1",
+        ompCommit: "1".repeat(40),
+        t3Commit: "2".repeat(40),
+        allowedModels: ["anthropic/claude-opus-5-5"],
+        account: {
+          credentialGeneration: 2,
+          state: "signed-in",
+          accountLabel: "fixture@example.invalid",
+          lineageTag: "lineage-a",
+          authorizedAt: "2026-11-01T00:00:00.000Z",
+          estimatedExpiresAt: "2026-12-01T00:00:00.000Z",
+          invalidatedReason: null,
+          refresherActive: true,
+        },
+      });
+      continue;
+    }
+    if (frame.type === "drain") {
+      if (mode === "lost-ack") {
+        process.exit(0);
+      }
+      if (mode === "refresh-false") {
+        writeFrame({
+          type: "drain.ack",
+          childGeneration,
+          requestId: frame.requestId,
+          refreshPersisted: false,
+          storeClosed: true,
+          leaseReleased: true,
+        });
+        process.exit(0);
+      }
+      if (mode === "store-false") {
+        writeFrame({
+          type: "drain.ack",
+          childGeneration,
+          requestId: frame.requestId,
+          refreshPersisted: true,
+          storeClosed: false,
+          leaseReleased: true,
+        });
+        process.exit(0);
+      }
+      if (mode === "lease-false") {
+        writeFrame({
+          type: "drain.ack",
+          childGeneration,
+          requestId: frame.requestId,
+          refreshPersisted: true,
+          storeClosed: true,
+          leaseReleased: false,
+        });
+        process.exit(0);
+      }
+      if (mode === "exit-7") {
+        writeFrame({
+          type: "drain.ack",
+          childGeneration,
+          requestId: frame.requestId,
+          refreshPersisted: true,
+          storeClosed: true,
+          leaseReleased: true,
+        });
+        process.exit(7);
+      }
+      if (mode === "trailing-bytes") {
+        writeFrame({
+          type: "drain.ack",
+          childGeneration,
+          requestId: frame.requestId,
+          refreshPersisted: true,
+          storeClosed: true,
+          leaseReleased: true,
+        });
+        process.stdout.write("trailing-non-newline");
+        process.exit(0);
+      }
+      if (mode === "ack-then-hold-exit") {
+        writeFrame({
+          type: "drain.ack",
+          childGeneration,
+          requestId: frame.requestId,
+          refreshPersisted: true,
+          storeClosed: true,
+          leaseReleased: true,
+        });
+        notify("acked-holding-exit", () => process.exit(0));
+        return;
+      }
+      writeFrame({
+        type: "drain.ack",
+        childGeneration,
+        requestId: frame.requestId,
+        refreshPersisted: true,
+        storeClosed: true,
+        leaseReleased: true,
+      });
+      process.stdout.end();
+      process.stdin.once("end", () => process.exit(0));
+    }
+  }
+});
+`;
+
+it.live("requires all three drain claims and exit code 0 within one combined deadline", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-gw-drain-strict-" });
+      const scriptPath = path.join(dir, "drain-child.mjs");
+      yield* fs.writeFileString(scriptPath, DRAIN_STRICT_CHILD_SOURCE);
+
+      // Clean drain consumes exactly ONE drain deadline covering ack + EOF + exit 0.
+      let cleanDeadlineCalls = 0;
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const child = yield* spawnManagedOmpGatewayProcess({
+            command: process.execPath,
+            args: [scriptPath],
+            profileId: "drain-clean",
+            profileDir: path.join(dir, "clean"),
+            childGeneration: 1,
+            hostEnv: process.env,
+            extraEnv: { DRAIN_MODE: "clean" },
+            deadlineFactory: (kind) => {
+              if (kind === "drain") {
+                cleanDeadlineCalls += 1;
+                return Effect.never;
+              }
+              return undefined;
+            },
+          });
+          const res = yield* child.drain("maintenance");
+          expect(res).toEqual({
+            refreshPersisted: true,
+            storeClosed: true,
+            leaseReleased: true,
+            exitCode: 0,
+          });
+        }),
+      );
+      expect(cleanDeadlineCalls).toBe(1);
+
+      // Every unclean outcome MUST fail with drain-failed.
+      for (const [mode, gen] of [
+        ["refresh-false", 2],
+        ["store-false", 3],
+        ["lease-false", 4],
+        ["exit-7", 5],
+        ["trailing-bytes", 6],
+        ["lost-ack", 7],
+      ] as const) {
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const child = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: `drain-${mode}`,
+              profileDir: path.join(dir, mode),
+              childGeneration: gen,
+              hostEnv: process.env,
+              extraEnv: { DRAIN_MODE: mode },
+            });
+            const err = yield* child.drain("maintenance").pipe(Effect.flip);
+            expect(err.reason).toBe("drain-failed");
+            if (mode === "exit-7") {
+              expect(err.exitCode).toBe(7);
+            }
+          }),
+        );
+      }
+
+      // Single combined deadline expires when child sends drain.ack cleanly but withholds OS exit.
+      const rendezvous = yield* startRendezvous();
+      const singleDeadline = yield* Deferred.make<void>();
+      let combinedCalls = 0;
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const child = yield* spawnManagedOmpGatewayProcess({
+            command: process.execPath,
+            args: [scriptPath],
+            profileId: "drain-ack-hold",
+            profileDir: path.join(dir, "ack-hold"),
+            childGeneration: 8,
+            hostEnv: process.env,
+            extraEnv: {
+              DRAIN_MODE: "ack-then-hold-exit",
+              RENDEZVOUS_PORT: String(rendezvous.port),
+            },
+            deadlineFactory: (kind) => {
+              if (kind === "drain") {
+                combinedCalls += 1;
+                return Deferred.await(singleDeadline);
+              }
+              return undefined;
+            },
+          });
+          const drainFiber = yield* child.drain("maintenance").pipe(Effect.flip, Effect.forkScoped);
+          expect(yield* rendezvous.arrived).toBe("acked-holding-exit");
+          expect(drainFiber.pollUnsafe()).toBeUndefined();
+          yield* Deferred.succeed(singleDeadline, undefined);
+          const err = yield* Fiber.join(drainFiber);
+          expect(err.reason).toBe("drain-timeout");
+          expect(combinedCalls).toBe(1);
+          yield* rendezvous.release;
+          yield* child.terminate;
+        }),
+      );
+    }),
+  ).pipe(Effect.provide(testLayer)),
+);
