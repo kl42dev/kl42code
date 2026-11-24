@@ -2,7 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 import { NodeId, ThreadId } from "./baseSchemas.ts";
 import { ExecutionEnvironmentCapabilities } from "./environment.ts";
-import { OrchestrationV2PendingBackgroundTask } from "./orchestrationV2.ts";
+import { OrchestrationV2PendingBackgroundTask, OrchestrationV2TaskOwner } from "./index.ts";
 import {
   PeerDelegatedStopRequestV1,
   PeerThreadChildStatusInputV1,
@@ -32,11 +32,18 @@ const decodeLegacyBackgroundTask = Schema.decodeUnknownSync(
 
 describe("Tasks V1 codecs", () => {
   it("keeps earlier roster records readable when owner coordinates are unavailable", () => {
+    const decodeTaskOwner = Schema.decodeUnknownSync(OrchestrationV2TaskOwner);
+    const owner = { providerSessionId: "session", runAttemptId: "attempt" };
     const legacy = { kind: "command", taskId: "job" };
     const updated = {
       ...legacy,
-      taskOwner: { providerSessionId: "session", runAttemptId: "attempt" },
+      taskOwner: owner,
     };
+    expect(decodeTaskOwner(owner)).toEqual(owner);
+    expect(decodeTaskOwner({ providerSessionId: "session" })).toEqual({
+      providerSessionId: "session",
+    });
+    expect(() => decodeTaskOwner({ runAttemptId: "attempt" })).toThrow();
     expect(decodeBackgroundTask(legacy)).toEqual(legacy);
     expect(decodeBackgroundTask(updated)).toEqual(updated);
     expect(decodeLegacyBackgroundTask(updated)).toEqual(legacy);

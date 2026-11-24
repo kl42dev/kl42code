@@ -1035,11 +1035,14 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
 });
 export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChild.Type;
 
-const OrchestrationV2TaskOwner = Schema.Struct({
+/** @public Owner coordinates for WP1b/WP2b task producers and projection reads. */
+export const OrchestrationV2TaskOwner = Schema.Struct({
   providerSessionId: ProviderSessionId,
   runAttemptId: Schema.optionalKey(RunAttemptId),
   providerTurnId: Schema.optionalKey(ProviderTurnId),
 });
+/** @public */
+export type OrchestrationV2TaskOwner = typeof OrchestrationV2TaskOwner.Type;
 
 export const OrchestrationV2Subagent = Schema.Struct({
   id: NodeId,
