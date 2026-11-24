@@ -124,7 +124,7 @@ export type ApplyThreadTaskActionInputV1 = typeof ApplyThreadTaskActionInputV1.T
 export const ThreadTaskQueuePolicy = Schema.Literals(["hold", "clear"]);
 export type ThreadTaskQueuePolicy = typeof ThreadTaskQueuePolicy.Type;
 
-interface ThreadTasksPolicy {
+export interface ThreadTasksPolicy {
   readonly stopAllQueuePolicy: ThreadTaskQueuePolicy;
   readonly allowTrustedOperatorTasksStopAll: boolean;
 }
@@ -202,6 +202,7 @@ export const ThreadTaskOutcomeV1 = Schema.Union([
       "interrupted",
       "cancelled",
       "detached",
+      "disposed",
     ]),
   }),
   Schema.Struct({
@@ -244,6 +245,7 @@ export const ThreadTaskStopSummaryV1 = Schema.Struct({
   operationId: ThreadTaskRequestId,
   revision: NonNegativeInt,
   selectionKind: Schema.Literals(["row", "all"]),
+  settled: Schema.Boolean,
   requestedAt: timestamp,
   totals: Schema.Struct({
     accepted: NonNegativeInt,
@@ -257,11 +259,22 @@ export const ThreadTaskStopSummaryV1 = Schema.Struct({
 });
 export type ThreadTaskStopSummaryV1 = typeof ThreadTaskStopSummaryV1.Type;
 
+const ThreadTaskStopTargetAction = Schema.Union([
+  ThreadTaskAction,
+  Schema.Literals(["holdQueued", "closeCompletionCohort"]),
+]);
+
 export const ThreadTaskStopTargetV1 = Schema.Struct({
   ordinal: NonNegativeInt,
   rowKey: ThreadTaskKey,
-  action: ThreadTaskAction,
+  action: ThreadTaskStopTargetAction,
   expectedGeneration: Schema.optionalKey(ThreadTaskGeneration),
+  leader: Schema.optionalKey(
+    Schema.Struct({
+      operationId: ThreadTaskRequestId,
+      ordinal: NonNegativeInt,
+    }),
+  ),
   outcome: ThreadTaskOutcomeV1,
 });
 export type ThreadTaskStopTargetV1 = typeof ThreadTaskStopTargetV1.Type;
@@ -465,7 +478,7 @@ export const ThreadTasksStopAllV1 = Schema.Struct({
       ]),
       count: PositiveInt,
     }),
-  ).check(Schema.isMaxLength(7)),
+  ).check(Schema.isMinLength(1), Schema.isMaxLength(7)),
   excludedCount: NonNegativeInt,
 });
 export type ThreadTasksStopAllV1 = typeof ThreadTasksStopAllV1.Type;

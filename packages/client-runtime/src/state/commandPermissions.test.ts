@@ -21,6 +21,10 @@ import {
   AuthSourceControlWriteScope,
   ThreadId,
   EnvironmentId,
+  RunId,
+  resolveThreadTaskPermission,
+  type ApplyThreadTaskActionInputV1,
+  type ServerConfig,
   ORCHESTRATION_V2_WS_METHODS,
   ScheduledTaskId,
   WS_METHODS,
@@ -36,7 +40,12 @@ import { Atom, AtomRegistry, AsyncResult } from "effect/reactivity";
 import { EnvironmentRegistry } from "../connection/registry.ts";
 import { createCommandPermissions } from "./commandPermissions.ts";
 import { createEnvironmentRpcCommand, runAtomCommand } from "./runtime.ts";
-import { AVAILABLE_CONNECTION_STATE, BearerConnectionTarget } from "../connection/model.ts";
+import {
+  AVAILABLE_CONNECTION_STATE,
+  BearerConnectionTarget,
+  type PreparedConnection,
+} from "../connection/model.ts";
+import { TeamHostEnrollmentId } from "@t3tools/contracts/teamHostAccess";
 import {
   linkedEnvironmentTransferFailureMessage,
   createPeerLinkEnvironmentAtoms,
@@ -770,3 +779,109 @@ it.effect.each([
     }
   }),
 );
+
+describe("Tasks command permissions", () => {
+  const taskTag = ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction;
+  const remove = {
+    threadId: ThreadId.make("thread"),
+    requestId: "283dc130-a7b7-4d31-a853-5b754e4f353e",
+    selection: {
+      kind: "row",
+      action: "removeQueued",
+      locator: { kind: "run", runId: RunId.make("run") },
+      expectedGeneration: "1".repeat(64),
+    },
+  } satisfies ApplyThreadTaskActionInputV1;
+  const pause = {
+    ...remove,
+    selection: {
+      kind: "row",
+      action: "pauseSchedule",
+      locator: { kind: "schedule", scheduleId: ScheduledTaskId.make("schedule") },
+      expectedGeneration: "2".repeat(64),
+    },
+  } satisfies ApplyThreadTaskActionInputV1;
+
+  it.each([
+    { stopAllQueuePolicy: "hold", allowTrustedOperatorTasksStopAll: false },
+    { stopAllQueuePolicy: "clear", allowTrustedOperatorTasksStopAll: false },
+    { stopAllQueuePolicy: "hold", allowTrustedOperatorTasksStopAll: true },
+    { stopAllQueuePolicy: "clear", allowTrustedOperatorTasksStopAll: true },
+  ] as const)(
+    "uses the shared aggregate gate for $stopAllQueuePolicy/$allowTrustedOperatorTasksStopAll",
+    (policy) => {
+      expect(resolveThreadTaskPermission("ordinary", "all", policy)).toEqual({
+        kind: "all",
+        queuePolicy: policy.stopAllQueuePolicy,
+      });
+      expect(resolveThreadTaskPermission("trusted-operator", "all", policy)).toEqual(
+        policy.allowTrustedOperatorTasksStopAll ? { kind: "all", queuePolicy: "hold" } : null,
+      );
+    },
+  );
+
+  it.effect.each([true, false])(
+    "uses the live destination and action class with support %s",
+    (advertised) =>
+      Effect.gen(function* () {
+        const registry = yield* setup;
+        const target = new BearerConnectionTarget({
+          environmentId: env,
+          label: "target",
+          connectionId: "tasks",
+        });
+        const socket = {
+          initialConfig: Effect.succeed({
+            environment: { capabilities: advertised ? { threadTaskActionsV1: true } : {} },
+          } as ServerConfig),
+        } as unknown as RpcSession;
+        const prepared = { target, httpAuthorization: null } as PreparedConnection;
+        const supervisor = {
+          target,
+          session: yield* SubscriptionRef.make(Option.some(socket)),
+          prepared: yield* SubscriptionRef.make(Option.some(prepared)),
+        } as unknown as EnvironmentSupervisor["Service"];
+        const tasksRuntime = Atom.runtime(
+          Layer.succeed(EnvironmentRegistry, {
+            followStream: (
+              _id: EnvironmentId,
+              stream: Stream.Stream<unknown, unknown, EnvironmentSupervisor>,
+            ) => stream.pipe(Stream.provideService(EnvironmentSupervisor, supervisor)),
+          } as unknown as EnvironmentRegistry["Service"]),
+        );
+        const task = createCommandPermissions(tasksRuntime, taskTag);
+        const ordinary = grant(true);
+        registry.set(sessions(env), AsyncResult.success(ordinary));
+        const removeAtom = task.permissionAtom(env, remove);
+        const pauseAtom = task.permissionAtom(env, pause);
+        expect(task.permissionAtom(env, { ...remove, requestId: "other" })).toBe(removeAtom);
+        expect(pauseAtom).not.toBe(removeAtom);
+        registry.mount(removeAtom);
+        registry.mount(pauseAtom);
+        expect(yield* task.authorize(registry, env, pause).pipe(Effect.isSuccess)).toBe(advertised);
+        expect(registry.get(removeAtom)).toBe(advertised);
+        expect(registry.get(pauseAtom)).toBe(advertised);
+
+        const team = {
+          ...ordinary,
+          teamHost: {
+            enrollmentId: TeamHostEnrollmentId.make("team"),
+            profile: "trusted-operator" as const,
+          },
+        };
+        registry.set(sessions(env), AsyncResult.success(team));
+        expect(yield* task.authorize(registry, env, remove).pipe(Effect.isSuccess)).toBe(
+          advertised,
+        );
+        expect(yield* task.authorize(registry, env, pause).pipe(Effect.isSuccess)).toBe(false);
+        expect(registry.get(pauseAtom)).toBe(false);
+        registry.set(
+          sessions(env),
+          AsyncResult.success({ ...team, teamHost: { ...team.teamHost, profile: "viewer" } }),
+        );
+        expect(yield* task.authorize(registry, env, remove).pipe(Effect.isSuccess)).toBe(false);
+        expect(registry.get(removeAtom)).toBe(false);
+        expect(registry.get(task.permissionAtom(env))).toBe(false);
+      }),
+  );
+});

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
 import { ThreadId } from "./baseSchemas.ts";
 import { ExecutionEnvironmentCapabilities } from "./environment.ts";
+import { OrchestrationV2PendingBackgroundTask } from "./orchestrationV2.ts";
 import {
   PeerDelegatedStopRequestV1,
   PeerThreadChildStatusInputV1,
@@ -21,7 +22,26 @@ const threadId = ThreadId.make("thread-a");
 const encodeFrame = Schema.encodeSync(ThreadTasksFrameV1);
 const decodeChildStatus = Schema.decodeUnknownSync(PeerThreadChildStatusV1);
 
+const decodeBackgroundTask = Schema.decodeUnknownSync(OrchestrationV2PendingBackgroundTask);
+const decodeLegacyBackgroundTask = Schema.decodeUnknownSync(
+  Schema.Struct({
+    kind: Schema.Literal("command"),
+    taskId: Schema.String,
+  }),
+);
+
 describe("Tasks V1 codecs", () => {
+  it("keeps earlier roster records readable when owner coordinates are unavailable", () => {
+    const legacy = { kind: "command", taskId: "job" };
+    const updated = {
+      ...legacy,
+      taskOwner: { providerSessionId: "session", runAttemptId: "attempt" },
+    };
+    expect(decodeBackgroundTask(legacy)).toEqual(legacy);
+    expect(decodeBackgroundTask(updated)).toEqual(updated);
+    expect(decodeLegacyBackgroundTask(updated)).toEqual(legacy);
+  });
+
   it("keeps each capability independent across old and new descriptors", () => {
     const names = [
       "threadTasksV1",

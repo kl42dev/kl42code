@@ -76,6 +76,15 @@ import {
   PeerLinkThreadReadError,
 } from "./peerLink.ts";
 import {
+  ApplyThreadTaskActionInputV1,
+  ApplyThreadTaskActionResultV1,
+  GetThreadTaskStopInputV1,
+  SubscribeThreadTasksInputV1,
+  ThreadTasksError,
+  ThreadTasksFrameV1,
+  ThreadTaskStopPageV1,
+} from "./threadTasks.ts";
+import {
   ChatGptReconnectProfileInput,
   ChatGptReconnectProfile,
   ChatGptImportProfileInput,
@@ -665,6 +674,7 @@ export const WS_METHODS = {
   peerLinksUnlink: "peerLinks.unlink",
   peerLinksAnswerRequest: "peerLinks.answerRequest",
   peerLinksSubscribeThread: "peerLinks.subscribeThread",
+  peerLinksSubscribeThreadTasks: "peerLinks.subscribeThreadTasks",
   peerLinksThreadHistoryPage: "peerLinks.threadHistoryPage",
   peerLinksThreadItem: "peerLinks.threadItem",
   peerLinksPairClient: "peerLinks.pairClient",
@@ -1056,6 +1066,13 @@ const WsPeerLinksSubscribeThreadRpc = Rpc.make(WS_METHODS.peerLinksSubscribeThre
   payload: PeerLinkThreadInput,
   success: OrchestrationV2RpcSchemas.subscribeThread.output,
   error: Schema.Union([PeerLinkThreadReadError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
+const WsPeerLinksSubscribeThreadTasksRpc = Rpc.make(WS_METHODS.peerLinksSubscribeThreadTasks, {
+  payload: PeerLinkThreadInput,
+  success: ThreadTasksFrameV1,
+  error: Schema.Union([ThreadTasksError, PeerLinkThreadReadError, EnvironmentAuthorizationError]),
   stream: true,
 });
 
@@ -2510,6 +2527,25 @@ const WsOrchestrationV2SubscribeThreadRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS
   stream: true,
 });
 
+const WsSubscribeThreadTasksRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks, {
+  payload: SubscribeThreadTasksInputV1,
+  success: ThreadTasksFrameV1,
+  error: Schema.Union([ThreadTasksError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
+const WsApplyThreadTaskActionRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction, {
+  payload: ApplyThreadTaskActionInputV1,
+  success: ApplyThreadTaskActionResultV1,
+  error: Schema.Union([ThreadTasksError, EnvironmentAuthorizationError]),
+});
+
+const WsGetThreadTaskStopRpc = Rpc.make(ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop, {
+  payload: GetThreadTaskStopInputV1,
+  success: ThreadTaskStopPageV1,
+  error: Schema.Union([ThreadTasksError, EnvironmentAuthorizationError]),
+});
+
 const WsOrchestrationV2SubscribeCommandOutputRpc = Rpc.make(
   ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput,
   {
@@ -2711,6 +2747,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsPeerLinksUnlinkRpc,
   WsPeerLinksAnswerRequestRpc,
   WsPeerLinksSubscribeThreadRpc,
+  WsPeerLinksSubscribeThreadTasksRpc,
   WsPeerLinksThreadHistoryPageRpc,
   WsPeerLinksThreadItemRpc,
   WsPeerLinksPairClientRpc,
@@ -2936,6 +2973,9 @@ export const WsRpcGroup = RpcGroup.make(
   WsOrchestrationV2LaunchThreadRpc,
   WsOrchestrationV2SubscribeShellRpc,
   WsOrchestrationV2SubscribeThreadRpc,
+  WsSubscribeThreadTasksRpc,
+  WsApplyThreadTaskActionRpc,
+  WsGetThreadTaskStopRpc,
   WsOrchestrationV2SubscribeCommandOutputRpc,
   WsOrchestrationV2SubscribePromptSuggestionRpc,
 ).middleware(RpcScopeAuthorization);

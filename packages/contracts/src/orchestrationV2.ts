@@ -4149,6 +4149,9 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   launchThread: "orchestration.launchThread",
   subscribeShell: "orchestration.subscribeShell",
   subscribeThread: "orchestration.subscribeThread",
+  subscribeThreadTasks: "orchestration.subscribeThreadTasks",
+  applyThreadTaskAction: "orchestration.applyThreadTaskAction",
+  getThreadTaskStop: "orchestration.getThreadTaskStop",
   subscribeCommandOutput: "orchestration.subscribeCommandOutput",
   subscribePromptSuggestion: "orchestration.subscribePromptSuggestion",
 } as const;

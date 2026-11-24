@@ -24,6 +24,10 @@ import {
   AuthRelayWriteScope,
   AuthTerminalOperateScope,
   ORCHESTRATION_V2_WS_METHODS,
+  type ApplyThreadTaskActionInputV1,
+  resolveThreadTaskPermission,
+  threadTaskPermissionClass,
+  ThreadTasksError,
   type OrchestrationV2Command,
   type OrchestrationV2ThreadLaunchInput,
   AuthTerminalReadScope,
@@ -66,6 +70,8 @@ export const RPC_REQUIRED_SCOPES = {
   [ORCHESTRATION_V2_WS_METHODS.launchThread]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: AuthOrchestrationReadScope,
+  [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: AuthOrchestrationReadScope,
+  [ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion]: AuthOrchestrationReadScope,
   [WS_METHODS.projectsMutate]: AuthOrchestrationOperateScope,
@@ -105,6 +111,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.peerLinksNames]: AuthOrchestrationReadScope,
   // A linked environment's thread is read as this one's own are.
   [WS_METHODS.peerLinksSubscribeThread]: AuthOrchestrationReadScope,
+  [WS_METHODS.peerLinksSubscribeThreadTasks]: AuthOrchestrationReadScope,
   [WS_METHODS.peerLinksThreadHistoryPage]: AuthOrchestrationReadScope,
   [WS_METHODS.peerLinksThreadItem]: AuthOrchestrationReadScope,
   [WS_METHODS.serverUpdateSettings]: AuthSettingsWriteScope,
@@ -362,6 +369,8 @@ const viewerMethods = new Set<string>([
   WS_METHODS.subscribeServerLifecycle,
   ORCHESTRATION_V2_WS_METHODS.subscribeShell,
   ORCHESTRATION_V2_WS_METHODS.subscribeThread,
+  ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks,
+  ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop,
   ORCHESTRATION_V2_WS_METHODS.getArchivedShellSnapshot,
   ORCHESTRATION_V2_WS_METHODS.getThreadFamily,
   ORCHESTRATION_V2_WS_METHODS.getThreadTitles,
@@ -414,6 +423,10 @@ const trustedOperatorCommands = new Set<OrchestrationV2Command["type"]>([
 ]);
 
 function teamHostAllowsRpc(profile: TeamHostProfile, method: string, payload: unknown) {
+  if (method === ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction) {
+    const { selection } = payload as ApplyThreadTaskActionInputV1;
+    return resolveThreadTaskPermission(profile, threadTaskPermissionClass(selection)) !== null;
+  }
   if (viewerMethods.has(method)) return true;
   if (profile !== "trusted-operator") return false;
   if (method === ORCHESTRATION_V2_WS_METHODS.dispatchCommand) {
@@ -471,6 +484,10 @@ export const layer = (
       ),
     );
   });
+
+export const unsupportedThreadTaskAction = Effect.fail(
+  new ThreadTasksError({ reason: "unsupported" }),
+);
 
 /** Retrying can install or restart tools even though ordinary listing is readable. */
 export const requiredScopeForDeviceList = (input: DeviceListInput): AuthEnvironmentScope =>

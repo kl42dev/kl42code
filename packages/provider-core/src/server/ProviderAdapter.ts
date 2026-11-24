@@ -14,6 +14,7 @@ import {
   OrchestrationV2PlanArtifact,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ProviderFailure,
+  type OrchestrationV2ProviderRef,
   OrchestrationV2ProviderRetry,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderTurn,
@@ -37,6 +38,8 @@ import {
   RunId,
   type ServerProviderCapabilities,
   ThreadId,
+  type ThreadTaskKey,
+  type ThreadTaskOutcomeV1,
   TurnItemId,
   UsageTokenTotals,
 } from "@t3tools/contracts";
@@ -856,6 +859,59 @@ type ReadInstructionOverrides = (
   threadId: ThreadId,
 ) => Effect.Effect<T3InstructionOverrides>;
 
+export interface ProviderAdapterV2ExactWorkOwner {
+  readonly threadId: ThreadId;
+  readonly providerInstanceId: ProviderInstanceId;
+  readonly providerThreadId: ProviderThreadId;
+  readonly providerSessionId: ProviderSessionId;
+  readonly runtimeIncarnation: string;
+  readonly bindingIncarnation: string;
+}
+
+export type ProviderAdapterV2ExactWorkHandle = ProviderAdapterV2ExactWorkOwner & {
+  readonly registrationKey: ThreadTaskKey;
+  readonly incarnation: string;
+} & (
+    | {
+        readonly action: "interruptTurn";
+        readonly runId: RunId;
+        readonly attemptId: RunAttemptId;
+        readonly providerTurnId: ProviderTurnId;
+        readonly nativeThreadId: string;
+        readonly nativeTurnId: string;
+      }
+    | {
+        readonly action: "stopNativeChild" | "stopWorkflow";
+        readonly runId: RunId;
+        readonly taskId: NodeId;
+        readonly nativeTaskRef: OrchestrationV2ProviderRef & {
+          readonly strength: "strong";
+          readonly nativeId: string;
+        };
+      }
+    | {
+        readonly action: "stopBackgroundCommand";
+        readonly runId?: RunId;
+        readonly nativeTaskId: string;
+      }
+  );
+
+export type ProviderAdapterV2ExactWorkEvidence = {
+  readonly terminalStatus: "interrupted" | "cancelled" | "completed" | "failed";
+};
+
+export interface ProviderAdapterV2ExactWork {
+  /** Inspect existing registrations without touching activity or calling the provider. */
+  readonly listHandles: (
+    owner: Pick<ProviderAdapterV2ExactWorkOwner, "threadId" | "providerThreadId">,
+  ) => Effect.Effect<ReadonlyArray<ProviderAdapterV2ExactWorkHandle>>;
+  /** Check the captured handle and register evidence at the native request boundary. */
+  readonly issueStop: (input: {
+    readonly handle: ProviderAdapterV2ExactWorkHandle;
+    readonly onEvidence: (evidence: ProviderAdapterV2ExactWorkEvidence) => Effect.Effect<void>;
+  }) => Effect.Effect<Exclude<ThreadTaskOutcomeV1, { readonly state: "confirmed" }>>;
+}
+
 export interface ProviderAdapterV2SessionRuntime {
   readonly readInstructionOverrides?: ReadInstructionOverrides;
   readonly instanceId: ProviderInstanceId;
@@ -929,6 +985,7 @@ export interface ProviderAdapterV2SessionRuntime {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly title: string;
   }) => Effect.Effect<void, ProviderAdapterV2Error>;
+  readonly exactWork?: ProviderAdapterV2ExactWork;
   readonly stopTask?: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly taskId: string;
