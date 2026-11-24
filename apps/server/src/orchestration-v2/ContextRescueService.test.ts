@@ -260,7 +260,8 @@ const order = (first: "soft" | "promotion") => [
 
 const makeThread = Effect.fn("test.makeRescueThread")(function* (
   name: string,
-  first: "soft" | "promotion" = "soft",
+  first: "soft" | "promotion" | "default" = "soft",
+  customOrder?: ReadonlyArray<ContextRescueMethod>,
 ) {
   const now = yield* DateTime.now;
   const threadId = ThreadId.make(name);
@@ -281,6 +282,8 @@ const makeThread = Effect.fn("test.makeRescueThread")(function* (
     createdAt: now,
     updatedAt: now,
   };
+  const contextRescueOrder =
+    customOrder !== undefined ? [...customOrder] : first === "default" ? undefined : order(first);
   const thread: OrchestrationV2AppThread = {
     id: threadId,
     projectId: ProjectId.make("rescue-project"),
@@ -303,7 +306,7 @@ const makeThread = Effect.fn("test.makeRescueThread")(function* (
     settledOverride: null,
     settledAt: null,
     lastVisitedAt: null,
-    contextRescueOrder: order(first),
+    ...(contextRescueOrder === undefined ? {} : { contextRescueOrder }),
   };
   const events: ReadonlyArray<OrchestrationV2DomainEvent> = [
     {
@@ -1560,3 +1563,873 @@ effectIt.effect.each([
     ),
   );
 });
+
+const deliverPreparedSeed = Effect.fn("test.deliverPreparedSeed")(function* (input: {
+  readonly threadId: ThreadId;
+  readonly expectedMethod: ContextRescueMethod;
+  readonly expectedFormat: "text" | "history" | "frames";
+  readonly expectedSelection: typeof selection;
+  readonly suffix: string;
+}) {
+  const service = yield* ContextRescue.ContextRescueService;
+  const sink = yield* EventSink.EventSinkV2;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const now = yield* DateTime.now;
+  const thread = yield* projections.getThread(input.threadId);
+  expect(thread.modelSelection).toEqual(input.expectedSelection);
+  const providerThread = (yield* projections.getThreadSnapshot(
+    input.threadId,
+  )).projection.providerThreads.find((candidate) => candidate.id === thread.activeProviderThreadId);
+  if (providerThread?.nativeThreadRef?.nativeId === undefined) {
+    throw new Error("Expected committed fresh replacement binding.");
+  }
+  const nativeThreadId = providerThread.nativeThreadRef.nativeId;
+  const runId = RunId.make(`run-deliver-${input.suffix}`);
+  const attemptId = RunAttemptId.make(`attempt-deliver-${input.suffix}`);
+  const rootNodeId = NodeId.make(`root-deliver-${input.suffix}`);
+  const messageId = MessageId.make(`msg-deliver-${input.suffix}`);
+  const message: OrchestrationV2ConversationMessage = {
+    id: messageId,
+    threadId: input.threadId,
+    runId,
+    nodeId: rootNodeId,
+    role: "user",
+    text: "Continue after rescue.",
+    attachments: [],
+    streaming: false,
+    createdBy: "user",
+    creationSource: "web",
+    createdAt: now,
+    updatedAt: now,
+  };
+  const run: OrchestrationV2Run = {
+    id: runId,
+    threadId: input.threadId,
+    ordinal: 2,
+    providerInstanceId: instanceId,
+    modelSelection: input.expectedSelection,
+    providerThreadId: providerThread.id,
+    userMessageId: messageId,
+    rootNodeId,
+    activeAttemptId: attemptId,
+    status: "starting",
+    requestedAt: now,
+    startedAt: null,
+    completedAt: null,
+    checkpointId: null,
+    contextHandoffId: null,
+  };
+  yield* sink.commitCommand({
+    commandId: CommandId.make(`resume-${input.suffix}`),
+    commandType: "queue.resume",
+    threadId: input.threadId,
+    acceptedAt: now,
+    effects: [],
+    events: [],
+  });
+  const commandId = CommandId.make(`admit-${input.suffix}`);
+  yield* sink.commitCommand({
+    commandId,
+    commandType: "message.dispatch",
+    threadId: input.threadId,
+    acceptedAt: now,
+    events: [
+      {
+        id: EventId.make(`ev-msg-${input.suffix}`),
+        type: "message.updated",
+        threadId: input.threadId,
+        occurredAt: now,
+        payload: message,
+      },
+      {
+        id: EventId.make(`ev-run-${input.suffix}`),
+        type: "run.created",
+        threadId: input.threadId,
+        occurredAt: now,
+        payload: run,
+      },
+    ],
+    effects: [
+      {
+        id: `start-run-${input.suffix}`,
+        commandId,
+        threadId: input.threadId,
+        request: { type: "provider-turn.start", runId },
+      },
+    ],
+  });
+  yield* sink.write({
+    events: [
+      {
+        id: EventId.make(`ev-running-${input.suffix}`),
+        type: "run.updated",
+        threadId: input.threadId,
+        occurredAt: now,
+        payload: { ...run, status: "running", startedAt: now },
+      },
+    ],
+  });
+  let deliveredSeed: ProviderAdapter.ProviderContextRescueSeed | undefined;
+  yield* service.deliver(
+    {
+      appThread: thread,
+      threadId: input.threadId,
+      runId,
+      attemptId,
+      rootNodeId,
+      providerThread,
+      modelSelection: input.expectedSelection,
+      runOrdinal: 2,
+      providerTurnOrdinal: 1,
+      message: {
+        messageId,
+        text: message.text,
+        attachments: [],
+        createdBy: message.createdBy,
+        creationSource: message.creationSource,
+      },
+      runtimePolicy: {
+        cwd: "/fixture",
+        runtimeMode: thread.runtimeMode,
+        interactionMode: thread.interactionMode,
+      },
+    },
+    {
+      instanceId,
+      deliverRescueSeed: ({ seed }) =>
+        Effect.sync(() => {
+          deliveredSeed = seed;
+          return { type: "accepted", value: { nativeThreadId } } as const;
+        }),
+    },
+  );
+  expect(deliveredSeed?.method).toBe(input.expectedMethod);
+  expect(deliveredSeed?.format).toBe(input.expectedFormat);
+  expect(yield* service.status({ threadId: input.threadId }, human)).toMatchObject({
+    phase: "delivered",
+    method: input.expectedMethod,
+    seedTransfer: "confirmed",
+  });
+  return deliveredSeed!;
+});
+
+const promotedSelection = { instanceId, model: "large-fixture" };
+const realVisionRoute = {
+  imageTokens: () => 40,
+  textTokens: (text: string) => Math.ceil(Buffer.byteLength(text) / 3),
+  frameOverheadBytes: 128,
+} as const;
+
+effectIt.effect.each([
+  {
+    name: "default order prepares and delivers Shake (position 1)",
+    actor: "human" as const,
+    expectedMethod: "shake" as const,
+    expectedFormat: "history" as const,
+    expectedVisited: ["shake"] as const,
+    expectedSelection: selection,
+    formats: ["text", "history", "frames"] as const,
+    maxWireBytes: 250_000,
+    withVision: true,
+    withPromotion: true,
+    softAvailable: true,
+    assistantSuffix: "",
+  },
+  {
+    name: "default order advances past unavailable Shake to Handoff (position 2)",
+    actor: "human" as const,
+    expectedMethod: "handoff" as const,
+    expectedFormat: "text" as const,
+    expectedVisited: ["shake", "handoff"] as const,
+    expectedSelection: selection,
+    formats: ["text"] as const,
+    maxWireBytes: 32_768,
+    withVision: false,
+    withPromotion: false,
+    softAvailable: true,
+    assistantSuffix: "",
+  },
+  {
+    name: "default order advances to Snapcompact with real vision frames (position 3)",
+    actor: "human" as const,
+    expectedMethod: "snapcompact" as const,
+    expectedFormat: "frames" as const,
+    expectedVisited: ["shake", "handoff", "snapcompact"] as const,
+    expectedSelection: selection,
+    formats: ["frames"] as const,
+    maxWireBytes: 250_000,
+    withVision: true,
+    withPromotion: false,
+    softAvailable: false,
+    assistantSuffix: `\n${"Source fixture.ts\n".repeat(110)}Use 年 as canary.`,
+  },
+  {
+    name: "default order advances to Soft for human when Handoff exceeds delivery budget (position 4)",
+    actor: "human" as const,
+    expectedMethod: "soft" as const,
+    expectedFormat: "text" as const,
+    expectedVisited: ["shake", "handoff", "snapcompact", "soft"] as const,
+    expectedSelection: selection,
+    formats: ["text"] as const,
+    maxWireBytes: 4_608,
+    withVision: false,
+    withPromotion: false,
+    softAvailable: true,
+    assistantSuffix: `\n${Array.from({ length: 12 }, (_, index) => `Open issue: item-${index}-${"X".repeat(360)}`).join("\n")}`,
+  },
+  {
+    name: "authorized agent runs full default order reaching Soft (position 4)",
+    actor: "agent" as const,
+    expectedMethod: "soft" as const,
+    expectedFormat: "text" as const,
+    expectedVisited: ["shake", "handoff", "snapcompact", "soft"] as const,
+    expectedSelection: selection,
+    formats: ["text"] as const,
+    maxWireBytes: 4_608,
+    withVision: false,
+    withPromotion: false,
+    softAvailable: true,
+    assistantSuffix: `\n${Array.from({ length: 12 }, (_, index) => `Open issue: item-${index}-${"X".repeat(360)}`).join("\n")}`,
+  },
+  {
+    name: "default order advances through all earlier methods to Promotion for human (position 5)",
+    actor: "human" as const,
+    expectedMethod: "promotion" as const,
+    expectedFormat: "history" as const,
+    expectedVisited: ["shake", "handoff", "snapcompact", "soft", "promotion"] as const,
+    expectedSelection: promotedSelection,
+    formats: [] as const,
+    maxWireBytes: 2_000,
+    withVision: false,
+    withPromotion: true,
+    softAvailable: false,
+    assistantSuffix: "",
+  },
+  {
+    name: "authorized agent runs full default order reaching Promotion (position 5)",
+    actor: "agent" as const,
+    expectedMethod: "promotion" as const,
+    expectedFormat: "history" as const,
+    expectedVisited: ["shake", "handoff", "snapcompact", "soft", "promotion"] as const,
+    expectedSelection: promotedSelection,
+    formats: [] as const,
+    maxWireBytes: 2_000,
+    withVision: false,
+    withPromotion: true,
+    softAvailable: false,
+    assistantSuffix: "",
+  },
+])("real Seeds.layer end-to-end: $name", (fixture) => {
+  const access = fixture.actor === "agent" ? agent : human;
+  const summary = TextGeneration.RescueSummary.of({
+    resolve: () =>
+      Effect.succeed(
+        !fixture.softAvailable
+          ? { type: "unavailable", reason: "unqualified" }
+          : {
+              type: "available",
+              generator: {
+                route: {
+                  key: "e2e-soft-route",
+                  kind: "standalone",
+                  selection: {
+                    instanceId: ProviderInstanceId.make("fixture-generator"),
+                    model: "fixture",
+                  },
+                  destination: "https://summary.test",
+                  maxInputBytes: 6_144,
+                  maxOutputTokens: 1_024,
+                },
+                generateRescueSummary: () =>
+                  Effect.succeed({
+                    type: "accepted",
+                    text: JSON.stringify({
+                      goal: {
+                        sourceId: "accepted-item",
+                        text: "Fix the date export without changing UTC.",
+                      },
+                      facts: [
+                        {
+                          kind: "remaining",
+                          sourceIds: ["accepted-assistant-item"],
+                          text: "Finish tests in src/export.ts.",
+                        },
+                      ],
+                    }),
+                  }),
+              },
+            },
+      ),
+  });
+  const methods = Seeds.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.succeed(TextGeneration.RescueSummary, summary),
+        Layer.succeed(Seeds.ContextRescuePlanning, {
+          assess: () =>
+            Effect.succeed({
+              current: {
+                selection,
+                windowTokens: 200_000,
+                maxWireBytes: fixture.maxWireBytes,
+                reservedWireBytes: 512,
+                reservedContextTokens: 16_000,
+                formats: fixture.formats,
+                ...(fixture.withVision ? { vision: realVisionRoute } : {}),
+              },
+              promotions: fixture.withPromotion
+                ? [
+                    {
+                      selection: promotedSelection,
+                      windowTokens: 1_000_000,
+                      maxWireBytes: 950_000,
+                      reservedWireBytes: 512,
+                      reservedContextTokens: 16_000,
+                      formats: ["history"],
+                    },
+                  ]
+                : [],
+            }),
+        }),
+      ),
+    ),
+  );
+  return Effect.gen(function* () {
+    const service = yield* ContextRescue.ContextRescueService;
+    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const slug = `${fixture.expectedMethod}-${fixture.actor}`;
+    const { threadId, providerThread, events, now } = yield* makeThread(`e2e-${slug}`, "default");
+    yield* sink.write({
+      events: [
+        ...events,
+        ...committedRescueHistory(threadId, providerThread, now, {
+          assistantSuffix: fixture.assistantSuffix,
+        }),
+      ],
+    });
+    const preflight = yield* service.preflight({ threadId, route: "fresh" }, access);
+    expect(preflight.orderSource).toBe("default");
+    expect(preflight.order).toEqual(ContextRescueMethod.literals);
+    const cut = requiredCut(preflight);
+    const reserved = yield* service.start(
+      { threadId, cut, requestId: CommandId.make(`start-${slug}`) },
+      access,
+    );
+    yield* worker.drain();
+    const prepared = yield* service.status({ threadId }, human);
+    expect(prepared).toMatchObject({
+      id: reserved.id,
+      phase: "prepared",
+      method: fixture.expectedMethod,
+      replacementCommitted: true,
+      queueHeld: true,
+      seedTransfer: "not-sent",
+    });
+    expect(prepared?.candidates.map(({ method }) => method)).toEqual(fixture.expectedVisited);
+
+    // Server restart while Prepared must preserve valid real seeds across all five methods.
+    yield* service.recover();
+    expect(yield* service.status({ threadId }, human)).toMatchObject({
+      id: reserved.id,
+      phase: "prepared",
+      method: fixture.expectedMethod,
+      replacementCommitted: true,
+      queueHeld: true,
+      seedTransfer: "not-sent",
+    });
+
+    const delivered = yield* deliverPreparedSeed({
+      threadId,
+      expectedMethod: fixture.expectedMethod,
+      expectedFormat: fixture.expectedFormat,
+      expectedSelection: fixture.expectedSelection,
+      suffix: slug,
+    });
+    if (fixture.expectedMethod === "snapcompact") {
+      expect(delivered.payload).toMatchObject({
+        sidecar: expect.stringContaining("Use 年 as canary."),
+        images: expect.arrayContaining([
+          expect.objectContaining({ number: 1, base64: expect.stringMatching(/^iVBORw0KGgo/u) }),
+        ]),
+      });
+    } else if (fixture.expectedMethod === "promotion") {
+      expect(delivered.payload).toMatchObject({
+        messages: expect.arrayContaining([
+          expect.objectContaining({ role: "user" }),
+          expect.objectContaining({ role: "assistant" }),
+        ]),
+      });
+    } else if (fixture.expectedMethod === "handoff") {
+      expect(delivered.payload).toContain("Verified progress\nUnknown.");
+      expect(delivered.payload).toContain("src/export.ts");
+    }
+  }).pipe(Effect.provide(layerFixture({ methods })));
+});
+
+effectIt.effect(
+  "real Seeds.layer advances from pre-issue-refused Soft to Promotion and delivers",
+  () => {
+    const summary = TextGeneration.RescueSummary.of({
+      resolve: () =>
+        Effect.succeed({
+          type: "available",
+          generator: {
+            route: {
+              key: "soft-refused-route",
+              kind: "standalone",
+              selection: {
+                instanceId: ProviderInstanceId.make("fixture-generator"),
+                model: "fixture",
+              },
+              destination: "https://summary.test",
+              maxInputBytes: 6_144,
+              maxOutputTokens: 1_024,
+            },
+            generateRescueSummary: () =>
+              Effect.succeed({
+                type: "refused",
+                reason: "pre-issue-refused",
+                transfer: "not-sent",
+              }),
+          },
+        }),
+    });
+    const methods = Seeds.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.succeed(TextGeneration.RescueSummary, summary),
+          Layer.succeed(Seeds.ContextRescuePlanning, {
+            assess: () =>
+              Effect.succeed({
+                current: {
+                  selection,
+                  windowTokens: 200_000,
+                  maxWireBytes: 32_768,
+                  reservedWireBytes: 512,
+                  reservedContextTokens: 16_000,
+                  formats: ["text"],
+                },
+                promotions: [
+                  {
+                    selection: promotedSelection,
+                    windowTokens: 1_000_000,
+                    maxWireBytes: 950_000,
+                    reservedWireBytes: 512,
+                    reservedContextTokens: 16_000,
+                    formats: ["history"],
+                  },
+                ],
+              }),
+          }),
+        ),
+      ),
+    );
+    return Effect.gen(function* () {
+      const service = yield* ContextRescue.ContextRescueService;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const { threadId, providerThread, events, now } = yield* makeThread(
+        "e2e-soft-refused-promo",
+        "default",
+        ["soft", "promotion", "shake", "handoff", "snapcompact"],
+      );
+      yield* sink.write({
+        events: [...events, ...committedRescueHistory(threadId, providerThread, now)],
+      });
+      const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+      yield* service.start(
+        { threadId, cut, requestId: CommandId.make("start-soft-refused-promo") },
+        human,
+      );
+      yield* worker.drain();
+      const status = yield* service.status({ threadId }, human);
+      expect(status).toMatchObject({ phase: "prepared", method: "promotion" });
+      expect(status?.candidates).toMatchObject([
+        { method: "soft", disposition: "failed", transfer: "not-sent" },
+        { method: "promotion", disposition: "prepared", transfer: "not-sent" },
+      ]);
+      yield* deliverPreparedSeed({
+        threadId,
+        expectedMethod: "promotion",
+        expectedFormat: "history",
+        expectedSelection: promotedSelection,
+        suffix: "soft-refused-promo",
+      });
+    }).pipe(Effect.provide(layerFixture({ methods })));
+  },
+);
+
+effectIt.effect(
+  "real Seeds.layer Stop interrupts in-flight Soft and Snapcompact preparation and discards Prepared Snapcompact",
+  () =>
+    Effect.gen(function* () {
+      // 1. Stop during Soft issuing interrupts the generator and keeps the old binding.
+      const softEntered = yield* Deferred.make<void>();
+      const softCancelled = yield* Deferred.make<void>();
+      const softMethods = Seeds.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(TextGeneration.RescueSummary, {
+              resolve: () =>
+                Effect.succeed({
+                  type: "available",
+                  generator: {
+                    route: {
+                      key: "stop-soft-route",
+                      kind: "standalone",
+                      selection: {
+                        instanceId: ProviderInstanceId.make("fixture-generator"),
+                        model: "fixture",
+                      },
+                      destination: "https://summary.test",
+                      maxInputBytes: 6_144,
+                      maxOutputTokens: 1_024,
+                    },
+                    generateRescueSummary: () =>
+                      Deferred.succeed(softEntered, undefined).pipe(
+                        Effect.andThen(Effect.never),
+                        Effect.onInterrupt(() =>
+                          Deferred.succeed(softCancelled, undefined).pipe(Effect.asVoid),
+                        ),
+                      ),
+                  },
+                }),
+            }),
+            Layer.succeed(Seeds.ContextRescuePlanning, {
+              assess: () =>
+                Effect.succeed({
+                  current: {
+                    selection,
+                    windowTokens: 200_000,
+                    maxWireBytes: 32_768,
+                    reservedWireBytes: 512,
+                    reservedContextTokens: 16_000,
+                    formats: ["text"],
+                  },
+                  promotions: [],
+                }),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ContextRescue.ContextRescueService;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const { threadId, providerThread, events, now } = yield* makeThread(
+          "stop-real-soft",
+          "soft",
+        );
+        yield* sink.write({
+          events: [...events, ...committedRescueHistory(threadId, providerThread, now)],
+        });
+        const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+        const started = yield* service.start(
+          { threadId, cut, requestId: CommandId.make("stop-real-soft-req") },
+          human,
+        );
+        const running = yield* worker.drain().pipe(Effect.forkChild);
+        yield* Deferred.await(softEntered);
+        yield* stop(threadId, "stop-during-real-soft");
+        yield* Deferred.await(softCancelled);
+        yield* Fiber.join(running);
+        expect(yield* service.status({ threadId }, human)).toMatchObject({
+          id: started.id,
+          phase: "stopped",
+          queueHeld: true,
+          replacementCommitted: false,
+          candidates: [expect.objectContaining({ method: "soft", transfer: "unconfirmed" })],
+        });
+        expect((yield* projections.getThread(threadId)).activeProviderThreadId).toBe(
+          providerThread.id,
+        );
+      }).pipe(Effect.provide(layerFixture({ methods: softMethods })));
+
+      // 2. Stop during Snapcompact preparation interrupts cleanly; Stop while Prepared discards seed.
+      const snapEntered = yield* Deferred.make<void>();
+      const snapCancelled = yield* Deferred.make<void>();
+      let snapAssessCalls = 0;
+      const snapMethods = Seeds.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(TextGeneration.RescueSummary, {
+              resolve: () => Effect.succeed({ type: "unavailable", reason: "unqualified" }),
+            }),
+            Layer.succeed(Seeds.ContextRescuePlanning, {
+              assess: () =>
+                Effect.suspend(() => {
+                  snapAssessCalls += 1;
+                  const fit = {
+                    current: {
+                      selection,
+                      windowTokens: 200_000,
+                      maxWireBytes: 250_000,
+                      reservedWireBytes: 512,
+                      reservedContextTokens: 16_000,
+                      formats: ["frames"] as const,
+                      vision: realVisionRoute,
+                    },
+                    promotions: [],
+                  };
+                  if (snapAssessCalls === 2) {
+                    return Deferred.succeed(snapEntered, undefined).pipe(
+                      Effect.andThen(Effect.never),
+                      Effect.onInterrupt(() =>
+                        Deferred.succeed(snapCancelled, undefined).pipe(Effect.asVoid),
+                      ),
+                    );
+                  }
+                  return Effect.succeed(fit);
+                }),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ContextRescue.ContextRescueService;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const { threadId, providerThread, events, now } = yield* makeThread(
+          "stop-real-snap",
+          "default",
+        );
+        yield* sink.write({
+          events: [
+            ...events,
+            ...committedRescueHistory(threadId, providerThread, now, {
+              assistantSuffix: `\n${"Source fixture.ts\n".repeat(110)}Use 年 as canary.`,
+            }),
+          ],
+        });
+        const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+        const started = yield* service.start(
+          { threadId, cut, requestId: CommandId.make("stop-real-snap-req") },
+          human,
+        );
+        const running = yield* worker.drain().pipe(Effect.forkChild);
+        yield* Deferred.await(snapEntered);
+        yield* stop(threadId, "stop-during-real-snap");
+        yield* Deferred.await(snapCancelled);
+        yield* Fiber.join(running);
+        expect(yield* service.status({ threadId }, human)).toMatchObject({
+          id: started.id,
+          phase: "stopped",
+          queueHeld: true,
+          replacementCommitted: false,
+        });
+        expect((yield* projections.getThread(threadId)).activeProviderThreadId).toBe(
+          providerThread.id,
+        );
+
+        // Start again cleanly (calls 3+ return immediately) and Stop once Prepared -> discarded.
+        const cut2 = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+        const started2 = yield* service.start(
+          { threadId, cut: cut2, requestId: CommandId.make("stop-prepared-snap-req") },
+          human,
+        );
+        yield* worker.drain();
+        expect(yield* service.status({ threadId }, human)).toMatchObject({
+          id: started2.id,
+          phase: "prepared",
+          method: "snapcompact",
+          replacementCommitted: true,
+        });
+        yield* stop(threadId, "stop-prepared-real-snap");
+        expect(yield* service.status({ threadId }, human)).toMatchObject({
+          id: started2.id,
+          phase: "discarded",
+          queueHeld: true,
+          replacementCommitted: true,
+        });
+        expect((yield* projections.getThread(threadId)).activeProviderThreadId).not.toBe(
+          providerThread.id,
+        );
+      }).pipe(Effect.provide(layerFixture({ methods: snapMethods })));
+    }),
+);
+
+effectIt.effect(
+  "real Seeds.layer recover() closes reserved and issuing Soft attempts while preserving confirmed transfer evidence",
+  () =>
+    Effect.gen(function* () {
+      const makeSoftLayer = (
+        onGenerate: () => Effect.Effect<
+          { readonly type: "accepted"; readonly text: string } | { readonly type: "unknown" },
+          never
+        >,
+      ) =>
+        Seeds.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(TextGeneration.RescueSummary, {
+                resolve: () =>
+                  Effect.succeed({
+                    type: "available",
+                    generator: {
+                      route: {
+                        key: "recover-soft-route",
+                        kind: "standalone",
+                        selection: {
+                          instanceId: ProviderInstanceId.make("fixture-generator"),
+                          model: "fixture",
+                        },
+                        destination: "https://summary.test",
+                        maxInputBytes: 6_144,
+                        maxOutputTokens: 1_024,
+                      },
+                      generateRescueSummary: () => onGenerate(),
+                    },
+                  }),
+              }),
+              Layer.succeed(Seeds.ContextRescuePlanning, {
+                assess: () =>
+                  Effect.succeed({
+                    current: {
+                      selection,
+                      windowTokens: 200_000,
+                      maxWireBytes: 32_768,
+                      reservedWireBytes: 512,
+                      reservedContextTokens: 16_000,
+                      formats: ["text", "history"],
+                    },
+                    promotions: [],
+                  }),
+              }),
+            ),
+          ),
+        );
+
+      // 1. Restart before Soft issue (reserved) -> interrupted, zero Soft calls.
+      let reservedGenerations = 0;
+      yield* Effect.gen(function* () {
+        const service = yield* ContextRescue.ContextRescueService;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const { threadId, providerThread, events, now } = yield* makeThread(
+          "recover-real-reserved",
+          "soft",
+        );
+        yield* sink.write({
+          events: [...events, ...committedRescueHistory(threadId, providerThread, now)],
+        });
+        const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+        const started = yield* service.start(
+          { threadId, cut, requestId: CommandId.make("recover-reserved-req") },
+          human,
+        );
+        yield* service.recover();
+        expect(yield* worker.drain()).toBe(0);
+        expect(reservedGenerations).toBe(0);
+        expect(yield* service.status({ threadId }, human)).toMatchObject({
+          id: started.id,
+          phase: "failed",
+          reason: "interrupted",
+          queueHeld: true,
+        });
+      }).pipe(
+        Effect.provide(
+          layerFixture({
+            methods: makeSoftLayer(() =>
+              Effect.sync(() => {
+                reservedGenerations += 1;
+                return { type: "unknown" as const };
+              }),
+            ),
+          }),
+        ),
+      );
+
+      // 2. Restart mid-flight during Soft issuing -> outcome-unknown, unconfirmed transfer, no retry.
+      const issuingEntered = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const service = yield* ContextRescue.ContextRescueService;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const { threadId, providerThread, events, now } = yield* makeThread(
+          "recover-real-issuing",
+          "soft",
+        );
+        yield* sink.write({
+          events: [...events, ...committedRescueHistory(threadId, providerThread, now)],
+        });
+        const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+        const started = yield* service.start(
+          { threadId, cut, requestId: CommandId.make("recover-issuing-req") },
+          human,
+        );
+        const running = yield* worker.drain().pipe(Effect.forkChild);
+        yield* Deferred.await(issuingEntered);
+        yield* Fiber.interrupt(running);
+        yield* service.recover();
+        expect(yield* worker.drain()).toBe(0);
+        expect(yield* service.status({ threadId }, human)).toMatchObject({
+          id: started.id,
+          phase: "failed",
+          reason: "outcome-unknown",
+          candidates: [expect.objectContaining({ method: "soft", transfer: "unconfirmed" })],
+        });
+      }).pipe(
+        Effect.provide(
+          layerFixture({
+            methods: makeSoftLayer(() =>
+              Deferred.succeed(issuingEntered, undefined).pipe(Effect.andThen(Effect.never)),
+            ),
+          }),
+        ),
+      );
+
+      // 3. Restart after Soft accepted, mid-fresh.prepare -> outcome-unknown preserving confirmed Soft transfer.
+      const freshEntered = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const service = yield* ContextRescue.ContextRescueService;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const { threadId, providerThread, events, now } = yield* makeThread(
+          "recover-real-confirmed",
+          "soft",
+        );
+        yield* sink.write({
+          events: [...events, ...committedRescueHistory(threadId, providerThread, now)],
+        });
+        const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+        const started = yield* service.start(
+          { threadId, cut, requestId: CommandId.make("recover-confirmed-req") },
+          human,
+        );
+        const running = yield* worker.drain().pipe(Effect.forkChild);
+        yield* Deferred.await(freshEntered);
+        yield* Fiber.interrupt(running);
+        yield* service.recover();
+        expect(yield* worker.drain()).toBe(0);
+        expect(yield* service.status({ threadId }, human)).toMatchObject({
+          id: started.id,
+          phase: "failed",
+          reason: "outcome-unknown",
+          preparationTransfer: "unconfirmed",
+          candidates: [expect.objectContaining({ method: "soft", transfer: "confirmed" })],
+        });
+      }).pipe(
+        Effect.provide(
+          layerFixture({
+            methods: makeSoftLayer(() =>
+              Effect.succeed({
+                type: "accepted" as const,
+                text: JSON.stringify({
+                  goal: {
+                    sourceId: "accepted-item",
+                    text: "Fix the date export without changing UTC.",
+                  },
+                  facts: [],
+                }),
+              }),
+            ),
+            prepare: () =>
+              Deferred.succeed(freshEntered, undefined).pipe(Effect.andThen(Effect.never)),
+          }),
+        ),
+      );
+    }),
+);
