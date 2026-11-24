@@ -1241,28 +1241,22 @@ export const layer: Layer.Layer<
       if (request.threadId !== owner.threadId) {
         return yield* new ThreadTasksError({ reason: "thread_not_found" });
       }
-      const live = yield* store.isThreadLive(owner.threadId);
-      if (!live) {
-        return yield* new ThreadTasksError({ reason: "thread_not_found" });
-      }
       return yield* store.readPage({
         threadId: owner.threadId,
         audience: authority.audience,
         page: request.page,
         operationKind: "tasks",
+        requireLiveThread: true,
       });
     });
 
     const recent: ThreadTaskStopReader["recent"] = Effect.fn("ThreadTaskStopService.recent")(
       function* ({ owner, authority }) {
-        const live = yield* store.isThreadLive(owner.threadId);
-        if (!live) {
-          return yield* new ThreadTasksError({ reason: "thread_not_found" });
-        }
         return yield* store.readRecentSummaries({
           threadId: owner.threadId,
           audience: authority.audience,
           operationKind: "tasks",
+          requireLiveThread: true,
         });
       },
     );
@@ -1527,6 +1521,14 @@ export const layer: Layer.Layer<
                           resolveSummaryOrConflict(inserted, authority.audience, expectedReplay),
                         ),
                       ),
+                  afterCommit: (resolved) =>
+                    resolved.committedNew
+                      ? store.notifyCommitted({
+                          threadId: owner.threadId,
+                          operationId: request.requestId,
+                          hasPendingWork: false,
+                        })
+                      : Effect.void,
                 })
                 .pipe(
                   Effect.mapError((error) =>
@@ -1534,15 +1536,7 @@ export const layer: Layer.Layer<
                   ),
                 );
 
-              const resolved = applied.receipt;
-              if (resolved.committedNew) {
-                pendingNotification = {
-                  threadId: owner.threadId,
-                  operationId: request.requestId,
-                  hasPendingWork: false,
-                };
-              }
-              return { kind: "short_circuit", receipt: resolved.summary };
+              return { kind: "short_circuit", receipt: applied.receipt.summary };
             }
 
             const mappedTargets: Array<ThreadTaskStopPlanTargetInput> = plan.targets.map(
@@ -1612,13 +1606,13 @@ export const layer: Layer.Layer<
               authority.audience,
               expectedReplay,
             );
-            if (resolved.committedNew) {
-              pendingNotification = {
-                threadId: owner.threadId,
-                operationId: request.requestId,
-                hasPendingWork: resolved.hasPendingWork,
-              };
-            }
+            pendingNotification = resolved.committedNew
+              ? {
+                  threadId: owner.threadId,
+                  operationId: request.requestId,
+                  hasPendingWork: resolved.hasPendingWork,
+                }
+              : null;
             return resolved.summary;
           }),
           writeStaleRefusal: Effect.fnUntraced(function* ({ reason }) {
@@ -1651,21 +1645,22 @@ export const layer: Layer.Layer<
               authority.audience,
               expectedReplay,
             );
-            if (resolved.committedNew) {
-              pendingNotification = {
-                threadId: owner.threadId,
-                operationId: request.requestId,
-                hasPendingWork: false,
-              };
-            }
+            pendingNotification = resolved.committedNew
+              ? {
+                  threadId: owner.threadId,
+                  operationId: request.requestId,
+                  hasPendingWork: false,
+                }
+              : null;
             return resolved.summary;
           }),
+          afterCommit: () => {
+            const notification = pendingNotification;
+            pendingNotification = null;
+            return notification === null ? Effect.void : store.notifyCommitted(notification);
+          },
         })
         .pipe(Effect.mapError((error) => (isThreadTasksError(error) ? error : mapUnavailable())));
-
-      if (pendingNotification !== null) {
-        yield* store.notifyCommitted(pendingNotification);
-      }
 
       if (commitResult.status === "thread_deleted") {
         return yield* new ThreadTasksError({ reason: "thread_not_found" });

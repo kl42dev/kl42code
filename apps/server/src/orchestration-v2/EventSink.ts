@@ -286,6 +286,7 @@ export interface EventSinkV2Shape {
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly cancelPendingStarts: ReadonlyArray<ThreadTaskPendingStartCancellation>;
     readonly writeReceipt: Effect.Effect<Receipt, E>;
+    readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
   }) => Effect.Effect<CommitThreadTaskStopResult<Receipt>, EventSinkV2Error | E>;
   readonly commitProjectCommand: (input: {
     readonly commandId: CommandId;
@@ -984,6 +985,7 @@ const layerBase: Layer.Layer<
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
       readonly cancelPendingStarts: ReadonlyArray<ThreadTaskPendingStartCancellation>;
       readonly writeReceipt: Effect.Effect<Receipt, E>;
+      readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
     }): Effect.Effect<CommitThreadTaskStopResult<Receipt>, EventSinkV2Error | E> =>
       commitThenPublish(
         [input.threadId, ...projectedThreadIds(input.events)],
@@ -1088,6 +1090,9 @@ const layerBase: Layer.Layer<
             }
             if (result.storedEvents.length > 0) {
               yield* publishStoredEvents(result.storedEvents, result.outcomes);
+            }
+            if (input.afterCommit !== undefined) {
+              yield* input.afterCommit(result.receipt);
             }
           }),
       ).pipe(

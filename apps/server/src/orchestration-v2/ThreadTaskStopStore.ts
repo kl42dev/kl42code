@@ -193,12 +193,14 @@ export interface ThreadTaskStopStoreShape {
     readonly threadId: ThreadId;
     readonly audience: ThreadTaskAudience;
     readonly operationKind?: ThreadTaskStopOperationKind;
+    readonly requireLiveThread?: boolean;
   }) => Effect.Effect<ReadonlyArray<ThreadTaskStopSummaryV1>, ThreadTasksError>;
   readonly readPage: (input: {
     readonly threadId: ThreadId;
     readonly audience: ThreadTaskAudience;
     readonly page: GetThreadTaskStopInputV1["page"];
     readonly operationKind?: ThreadTaskStopOperationKind;
+    readonly requireLiveThread?: boolean;
   }) => Effect.Effect<ThreadTaskStopPageV1, ThreadTasksError>;
   readonly claimNextTarget: (input: {
     readonly workerId: string;
@@ -988,16 +990,20 @@ export class ThreadTaskStopStore extends Context.Service<
         const hidesSchedulesFor = (audience: ThreadTaskAudience): boolean =>
           audience === "viewer" || audience === "trusted-operator";
 
+        const isThreadLiveInTx = Effect.fnUntraced(function* (threadId: ThreadId) {
+          const rows = yield* sql<{ readonly deleted_at: string | null }>`
+            SELECT deleted_at
+            FROM orchestration_v2_projection_threads
+            WHERE thread_id = ${threadId}
+          `.pipe(Effect.mapError(mapUnavailable));
+          return rows.length === 1 && rows[0]!.deleted_at === null;
+        });
+
         const service: ThreadTaskStopStoreShape = {
           isThreadLive: Effect.fn("ThreadTaskStopStore.isThreadLive")(function* (
             threadId: ThreadId,
           ) {
-            const rows = yield* sql<{ readonly deleted_at: string | null }>`
-              SELECT deleted_at
-              FROM orchestration_v2_projection_threads
-              WHERE thread_id = ${threadId}
-            `.pipe(NodeSqliteClient.readOnly, Effect.mapError(mapUnavailable));
-            return rows.length === 1 && rows[0]!.deleted_at === null;
+            return yield* isThreadLiveInTx(threadId).pipe(NodeSqliteClient.readOnly);
           }),
 
           getRunQueueGeneration: Effect.fn("ThreadTaskStopStore.getRunQueueGeneration")(function* ({
@@ -1014,24 +1020,32 @@ export class ThreadTaskStopStore extends Context.Service<
           }),
 
           getOperation: (operationId) =>
-            loadOperationWithTargets(operationId).pipe(NodeSqliteClient.readOnly),
+            sql
+              .withTransaction(loadOperationWithTargets(operationId))
+              .pipe(NodeSqliteClient.readOnly, Effect.mapError(toThreadTasksError)),
 
           getOperationInTransaction: loadOperationWithTargets,
 
           insertOperationInTransaction,
 
           insertOperation: Effect.fn("ThreadTaskStopStore.insertOperation")(function* (input) {
-            const result = yield* sql
-              .withTransaction(insertOperationInTransaction(input))
-              .pipe(Effect.mapError(toThreadTasksError));
-            if (result.kind === "inserted") {
-              yield* notifyCommitted({
-                threadId: result.operation.threadId,
-                operationId: result.operation.operationId,
-                hasPendingWork: result.hasPendingWork,
-              });
-            }
-            return result;
+            return yield* Effect.uninterruptibleMask((restore) =>
+              restore(
+                sql
+                  .withTransaction(insertOperationInTransaction(input))
+                  .pipe(Effect.mapError(toThreadTasksError)),
+              ).pipe(
+                Effect.tap((result) =>
+                  result.kind === "inserted"
+                    ? notifyCommitted({
+                        threadId: result.operation.threadId,
+                        operationId: result.operation.operationId,
+                        hasPendingWork: result.hasPendingWork,
+                      })
+                    : Effect.void,
+                ),
+              ),
+            );
           }),
 
           notifyCommitted,
@@ -1040,99 +1054,109 @@ export class ThreadTaskStopStore extends Context.Service<
             threadId,
             audience,
             operationKind = "tasks",
+            requireLiveThread = false,
           }) {
             const hideSchedules = hidesSchedulesFor(audience);
-            const unresolvedOps = yield* (
-              hideSchedules
-                ? sql<OperationRow>`
-                  SELECT op.*
-                  FROM orchestration_v2_thread_task_stop_operations AS op
-                  WHERE op.thread_id = ${threadId}
-                    AND op.operation_kind = ${operationKind}
-                    AND EXISTS (
-                      SELECT 1
-                      FROM orchestration_v2_thread_task_stop_targets AS t
-                      WHERE t.operation_id = op.operation_id
-                        AND t.outcome_state IN ('accepted', 'outstanding')
-                        AND t.action NOT IN ('pauseSchedule', 'resumeSchedule')
-                    )
-                  ORDER BY op.requested_at DESC, op.operation_id DESC
-                `
-                : sql<OperationRow>`
-                  SELECT op.*
-                  FROM orchestration_v2_thread_task_stop_operations AS op
-                  WHERE op.thread_id = ${threadId}
-                    AND op.operation_kind = ${operationKind}
-                    AND op.settled = 0
-                  ORDER BY op.requested_at DESC, op.operation_id DESC
-                `
-            ).pipe(NodeSqliteClient.readOnly, Effect.mapError(mapUnavailable));
+            return yield* sql
+              .withTransaction(
+                Effect.gen(function* () {
+                  if (requireLiveThread && !(yield* isThreadLiveInTx(threadId))) {
+                    return yield* new ThreadTasksError({ reason: "thread_not_found" });
+                  }
+                  const unresolvedOps = yield* (
+                    hideSchedules
+                      ? sql<OperationRow>`
+                        SELECT op.*
+                        FROM orchestration_v2_thread_task_stop_operations AS op
+                        WHERE op.thread_id = ${threadId}
+                          AND op.operation_kind = ${operationKind}
+                          AND EXISTS (
+                            SELECT 1
+                            FROM orchestration_v2_thread_task_stop_targets AS t
+                            WHERE t.operation_id = op.operation_id
+                              AND t.outcome_state IN ('accepted', 'outstanding')
+                              AND t.action NOT IN ('pauseSchedule', 'resumeSchedule')
+                          )
+                        ORDER BY op.requested_at DESC, op.operation_id DESC
+                      `
+                      : sql<OperationRow>`
+                        SELECT op.*
+                        FROM orchestration_v2_thread_task_stop_operations AS op
+                        WHERE op.thread_id = ${threadId}
+                          AND op.operation_kind = ${operationKind}
+                          AND op.settled = 0
+                        ORDER BY op.requested_at DESC, op.operation_id DESC
+                      `
+                  ).pipe(Effect.mapError(mapUnavailable));
 
-            const settledOps = yield* (
-              hideSchedules
-                ? sql<OperationRow>`
-                  SELECT op.*
-                  FROM orchestration_v2_thread_task_stop_operations AS op
-                  WHERE op.thread_id = ${threadId}
-                    AND op.operation_kind = ${operationKind}
-                    AND (
-                      op.operation_refusal_reason IS NOT NULL
-                      OR EXISTS (
-                        SELECT 1
-                        FROM orchestration_v2_thread_task_stop_targets AS t
-                        WHERE t.operation_id = op.operation_id
-                          AND t.action NOT IN ('pauseSchedule', 'resumeSchedule')
-                      )
-                    )
-                    AND NOT EXISTS (
-                      SELECT 1
-                      FROM orchestration_v2_thread_task_stop_targets AS t
-                      WHERE t.operation_id = op.operation_id
-                        AND t.outcome_state IN ('accepted', 'outstanding')
-                        AND t.action NOT IN ('pauseSchedule', 'resumeSchedule')
-                    )
-                  ORDER BY op.requested_at DESC, op.operation_id DESC
-                  LIMIT ${RECENT_SETTLED_LIMIT}
-                `
-                : sql<OperationRow>`
-                  SELECT op.*
-                  FROM orchestration_v2_thread_task_stop_operations AS op
-                  WHERE op.thread_id = ${threadId}
-                    AND op.operation_kind = ${operationKind}
-                    AND op.settled = 1
-                  ORDER BY op.requested_at DESC, op.operation_id DESC
-                  LIMIT ${RECENT_SETTLED_LIMIT}
-                `
-            ).pipe(NodeSqliteClient.readOnly, Effect.mapError(mapUnavailable));
+                  const settledOps = yield* (
+                    hideSchedules
+                      ? sql<OperationRow>`
+                        SELECT op.*
+                        FROM orchestration_v2_thread_task_stop_operations AS op
+                        WHERE op.thread_id = ${threadId}
+                          AND op.operation_kind = ${operationKind}
+                          AND (
+                            op.operation_refusal_reason IS NOT NULL
+                            OR EXISTS (
+                              SELECT 1
+                              FROM orchestration_v2_thread_task_stop_targets AS t
+                              WHERE t.operation_id = op.operation_id
+                                AND t.action NOT IN ('pauseSchedule', 'resumeSchedule')
+                            )
+                          )
+                          AND NOT EXISTS (
+                            SELECT 1
+                            FROM orchestration_v2_thread_task_stop_targets AS t
+                            WHERE t.operation_id = op.operation_id
+                              AND t.outcome_state IN ('accepted', 'outstanding')
+                              AND t.action NOT IN ('pauseSchedule', 'resumeSchedule')
+                          )
+                        ORDER BY op.requested_at DESC, op.operation_id DESC
+                        LIMIT ${RECENT_SETTLED_LIMIT}
+                      `
+                      : sql<OperationRow>`
+                        SELECT op.*
+                        FROM orchestration_v2_thread_task_stop_operations AS op
+                        WHERE op.thread_id = ${threadId}
+                          AND op.operation_kind = ${operationKind}
+                          AND op.settled = 1
+                        ORDER BY op.requested_at DESC, op.operation_id DESC
+                        LIMIT ${RECENT_SETTLED_LIMIT}
+                      `
+                  ).pipe(Effect.mapError(mapUnavailable));
 
-            const combined: Array<ThreadTaskStopOperationRecord> = [];
-            const seen = new Set<string>();
-            for (const row of [...unresolvedOps, ...settledOps]) {
-              if (seen.has(row.operation_id)) continue;
-              seen.add(row.operation_id);
-              combined.push(decodeOperationRow(row));
-            }
-            combined.sort((a, b) => {
-              const timeCmp = DateTime.formatIso(b.requestedAt).localeCompare(
-                DateTime.formatIso(a.requestedAt),
-              );
-              return timeCmp !== 0 ? timeCmp : b.operationId.localeCompare(a.operationId);
-            });
+                  const combined: Array<ThreadTaskStopOperationRecord> = [];
+                  const seen = new Set<string>();
+                  for (const row of [...unresolvedOps, ...settledOps]) {
+                    if (seen.has(row.operation_id)) continue;
+                    seen.add(row.operation_id);
+                    combined.push(decodeOperationRow(row));
+                  }
+                  combined.sort((a, b) => {
+                    const timeCmp = DateTime.formatIso(b.requestedAt).localeCompare(
+                      DateTime.formatIso(a.requestedAt),
+                    );
+                    return timeCmp !== 0 ? timeCmp : b.operationId.localeCompare(a.operationId);
+                  });
 
-            const targetsByOp = yield* loadTargetsForOperations(
-              combined.map((op) => op.operationId),
-            ).pipe(NodeSqliteClient.readOnly);
+                  const targetsByOp = yield* loadTargetsForOperations(
+                    combined.map((op) => op.operationId),
+                  );
 
-            const summaries: Array<ThreadTaskStopSummaryV1> = [];
-            for (const op of combined) {
-              const summary = summarizeThreadTaskOperation(
-                op,
-                targetsByOp.get(op.operationId) ?? [],
-                audience,
-              );
-              if (summary !== null) summaries.push(summary);
-            }
-            return summaries;
+                  const summaries: Array<ThreadTaskStopSummaryV1> = [];
+                  for (const op of combined) {
+                    const summary = summarizeThreadTaskOperation(
+                      op,
+                      targetsByOp.get(op.operationId) ?? [],
+                      audience,
+                    );
+                    if (summary !== null) summaries.push(summary);
+                  }
+                  return summaries;
+                }),
+              )
+              .pipe(NodeSqliteClient.readOnly, Effect.mapError(toThreadTasksError));
           }),
 
           readPage: Effect.fn("ThreadTaskStopStore.readPage")(function* ({
@@ -1140,6 +1164,7 @@ export class ThreadTaskStopStore extends Context.Service<
             audience,
             page,
             operationKind = "tasks",
+            requireLiveThread = false,
           }) {
             const hideSchedules = hidesSchedulesFor(audience);
 
@@ -1153,67 +1178,76 @@ export class ThreadTaskStopStore extends Context.Service<
                 afterOrdinal = decoded.value.o;
               }
 
-              const opRows = yield* sql<OperationRow>`
-                SELECT *
-                FROM orchestration_v2_thread_task_stop_operations
-                WHERE operation_id = ${page.operationId}
-                  AND thread_id = ${threadId}
-                  AND operation_kind = ${operationKind}
-              `.pipe(NodeSqliteClient.readOnly, Effect.mapError(mapUnavailable));
-              const opRow = opRows[0];
-              if (opRow === undefined) {
-                return yield* new ThreadTasksError({ reason: "receipt_not_found" });
-              }
-              const op = decodeOperationRow(opRow);
+              return yield* sql
+                .withTransaction(
+                  Effect.gen(function* () {
+                    if (requireLiveThread && !(yield* isThreadLiveInTx(threadId))) {
+                      return yield* new ThreadTasksError({ reason: "thread_not_found" });
+                    }
+                    const opRows = yield* sql<OperationRow>`
+                      SELECT *
+                      FROM orchestration_v2_thread_task_stop_operations
+                      WHERE operation_id = ${page.operationId}
+                        AND thread_id = ${threadId}
+                        AND operation_kind = ${operationKind}
+                    `.pipe(Effect.mapError(mapUnavailable));
+                    const opRow = opRows[0];
+                    if (opRow === undefined) {
+                      return yield* new ThreadTasksError({ reason: "receipt_not_found" });
+                    }
+                    const op = decodeOperationRow(opRow);
 
-              if (hideSchedules && op.operationRefusalReason === null) {
-                const counts = yield* sql<{
-                  readonly total: number;
-                  readonly visible: number;
-                }>`
-                  SELECT
-                    COUNT(*) AS total,
-                    SUM(CASE WHEN action NOT IN ('pauseSchedule', 'resumeSchedule') THEN 1 ELSE 0 END) AS visible
-                  FROM orchestration_v2_thread_task_stop_targets
-                  WHERE operation_id = ${op.operationId}
-                `.pipe(NodeSqliteClient.readOnly, Effect.mapError(mapUnavailable));
-                const total = Number(counts[0]?.total ?? 0);
-                const visible = Number(counts[0]?.visible ?? 0);
-                if (total > 0 && visible === 0) {
-                  return yield* new ThreadTasksError({ reason: "receipt_not_found" });
-                }
-              }
+                    if (hideSchedules && op.operationRefusalReason === null) {
+                      const counts = yield* sql<{
+                        readonly total: number;
+                        readonly visible: number;
+                      }>`
+                        SELECT
+                          COUNT(*) AS total,
+                          SUM(CASE WHEN action NOT IN ('pauseSchedule', 'resumeSchedule') THEN 1 ELSE 0 END) AS visible
+                        FROM orchestration_v2_thread_task_stop_targets
+                        WHERE operation_id = ${op.operationId}
+                      `.pipe(Effect.mapError(mapUnavailable));
+                      const total = Number(counts[0]?.total ?? 0);
+                      const visible = Number(counts[0]?.visible ?? 0);
+                      if (total > 0 && visible === 0) {
+                        return yield* new ThreadTasksError({ reason: "receipt_not_found" });
+                      }
+                    }
 
-              const rows = yield* sql<TargetRow>`
-                SELECT *
-                FROM orchestration_v2_thread_task_stop_targets
-                WHERE operation_id = ${op.operationId}
-                  AND ${afterOrdinal === null ? sql`1 = 1` : sql`ordinal > ${afterOrdinal}`}
-                  AND ${hideSchedules ? sql`action NOT IN ('pauseSchedule', 'resumeSchedule')` : sql`1 = 1`}
-                ORDER BY ordinal ASC
-                LIMIT ${MAX_PAGE_ENTRIES + 1}
-              `.pipe(NodeSqliteClient.readOnly, Effect.mapError(mapUnavailable));
+                    const rows = yield* sql<TargetRow>`
+                      SELECT *
+                      FROM orchestration_v2_thread_task_stop_targets
+                      WHERE operation_id = ${op.operationId}
+                        AND ${afterOrdinal === null ? sql`1 = 1` : sql`ordinal > ${afterOrdinal}`}
+                        AND ${hideSchedules ? sql`action NOT IN ('pauseSchedule', 'resumeSchedule')` : sql`1 = 1`}
+                      ORDER BY ordinal ASC
+                      LIMIT ${MAX_PAGE_ENTRIES + 1}
+                    `.pipe(Effect.mapError(mapUnavailable));
 
-              const hasMoreBeyondWindow = rows.length > MAX_PAGE_ENTRIES;
-              const decodedRows = yield* Effect.forEach(
-                rows.slice(0, MAX_PAGE_ENTRIES),
-                decodeTargetRow,
-              );
-              const wireTargets = decodedRows.map(toWireTarget);
+                    const hasMoreBeyondWindow = rows.length > MAX_PAGE_ENTRIES;
+                    const decodedRows = yield* Effect.forEach(
+                      rows.slice(0, MAX_PAGE_ENTRIES),
+                      decodeTargetRow,
+                    );
+                    const wireTargets = decodedRows.map(toWireTarget);
 
-              return packPageEntries(
-                wireTargets,
-                hasMoreBeyondWindow,
-                (slice, nextCursor) => ({
-                  version: 1,
-                  kind: "targets",
-                  operationId: op.operationId,
-                  revision: op.revision,
-                  targets: slice,
-                  ...(nextCursor !== undefined ? { cursor: nextCursor } : {}),
-                }),
-                (last) => encodeCursor({ v: 1, o: last.ordinal }),
-              );
+                    return packPageEntries(
+                      wireTargets,
+                      hasMoreBeyondWindow,
+                      (slice, nextCursor) => ({
+                        version: 1,
+                        kind: "targets",
+                        operationId: op.operationId,
+                        revision: op.revision,
+                        targets: slice,
+                        ...(nextCursor !== undefined ? { cursor: nextCursor } : {}),
+                      }),
+                      (last) => encodeCursor({ v: 1, o: last.ordinal }),
+                    );
+                  }),
+                )
+                .pipe(NodeSqliteClient.readOnly, Effect.mapError(toThreadTasksError));
             }
 
             let cursorTuple: { readonly r: string; readonly id: ThreadTaskRequestId } | null = null;
@@ -1225,65 +1259,74 @@ export class ThreadTaskStopStore extends Context.Service<
               cursorTuple = { r: decoded.value.r, id: decoded.value.id };
             }
 
-            const opRows = yield* sql<OperationRow>`
-              SELECT op.*
-              FROM orchestration_v2_thread_task_stop_operations AS op
-              WHERE op.thread_id = ${threadId}
-                AND op.operation_kind = ${operationKind}
-                AND ${
-                  cursorTuple === null
-                    ? sql`1 = 1`
-                    : sql`(op.requested_at < ${cursorTuple.r} OR (op.requested_at = ${cursorTuple.r} AND op.operation_id < ${cursorTuple.id}))`
-                }
-                AND ${
-                  hideSchedules
-                    ? sql`(
-                        op.operation_refusal_reason IS NOT NULL
-                        OR EXISTS (
-                          SELECT 1
-                          FROM orchestration_v2_thread_task_stop_targets AS t
-                          WHERE t.operation_id = op.operation_id
-                            AND t.action NOT IN ('pauseSchedule', 'resumeSchedule')
-                        )
-                      )`
-                    : sql`1 = 1`
-                }
-              ORDER BY op.requested_at DESC, op.operation_id DESC
-              LIMIT ${MAX_PAGE_ENTRIES + 1}
-            `.pipe(NodeSqliteClient.readOnly, Effect.mapError(mapUnavailable));
+            return yield* sql
+              .withTransaction(
+                Effect.gen(function* () {
+                  if (requireLiveThread && !(yield* isThreadLiveInTx(threadId))) {
+                    return yield* new ThreadTasksError({ reason: "thread_not_found" });
+                  }
+                  const opRows = yield* sql<OperationRow>`
+                    SELECT op.*
+                    FROM orchestration_v2_thread_task_stop_operations AS op
+                    WHERE op.thread_id = ${threadId}
+                      AND op.operation_kind = ${operationKind}
+                      AND ${
+                        cursorTuple === null
+                          ? sql`1 = 1`
+                          : sql`(op.requested_at < ${cursorTuple.r} OR (op.requested_at = ${cursorTuple.r} AND op.operation_id < ${cursorTuple.id}))`
+                      }
+                      AND ${
+                        hideSchedules
+                          ? sql`(
+                              op.operation_refusal_reason IS NOT NULL
+                              OR EXISTS (
+                                SELECT 1
+                                FROM orchestration_v2_thread_task_stop_targets AS t
+                                WHERE t.operation_id = op.operation_id
+                                  AND t.action NOT IN ('pauseSchedule', 'resumeSchedule')
+                              )
+                            )`
+                          : sql`1 = 1`
+                      }
+                    ORDER BY op.requested_at DESC, op.operation_id DESC
+                    LIMIT ${MAX_PAGE_ENTRIES + 1}
+                  `.pipe(Effect.mapError(mapUnavailable));
 
-            const hasMoreBeyondWindow = opRows.length > MAX_PAGE_ENTRIES;
-            const ops = opRows.slice(0, MAX_PAGE_ENTRIES).map(decodeOperationRow);
-            const targetsByOp = yield* loadTargetsForOperations(
-              ops.map((op) => op.operationId),
-            ).pipe(NodeSqliteClient.readOnly);
+                  const hasMoreBeyondWindow = opRows.length > MAX_PAGE_ENTRIES;
+                  const ops = opRows.slice(0, MAX_PAGE_ENTRIES).map(decodeOperationRow);
+                  const targetsByOp = yield* loadTargetsForOperations(
+                    ops.map((op) => op.operationId),
+                  );
 
-            const summaries: Array<ThreadTaskStopSummaryV1> = [];
-            for (const op of ops) {
-              const summary = summarizeThreadTaskOperation(
-                op,
-                targetsByOp.get(op.operationId) ?? [],
-                audience,
-              );
-              if (summary !== null) summaries.push(summary);
-            }
+                  const summaries: Array<ThreadTaskStopSummaryV1> = [];
+                  for (const op of ops) {
+                    const summary = summarizeThreadTaskOperation(
+                      op,
+                      targetsByOp.get(op.operationId) ?? [],
+                      audience,
+                    );
+                    if (summary !== null) summaries.push(summary);
+                  }
 
-            return packPageEntries(
-              summaries,
-              hasMoreBeyondWindow,
-              (slice, nextCursor) => ({
-                version: 1,
-                kind: "history",
-                receipts: slice,
-                ...(nextCursor !== undefined ? { cursor: nextCursor } : {}),
-              }),
-              (last) =>
-                encodeCursor({
-                  v: 1,
-                  r: DateTime.formatIso(last.requestedAt),
-                  id: last.operationId,
+                  return packPageEntries(
+                    summaries,
+                    hasMoreBeyondWindow,
+                    (slice, nextCursor) => ({
+                      version: 1,
+                      kind: "history",
+                      receipts: slice,
+                      ...(nextCursor !== undefined ? { cursor: nextCursor } : {}),
+                    }),
+                    (last) =>
+                      encodeCursor({
+                        v: 1,
+                        r: DateTime.formatIso(last.requestedAt),
+                        id: last.operationId,
+                      }),
+                  );
                 }),
-            );
+              )
+              .pipe(NodeSqliteClient.readOnly, Effect.mapError(toThreadTasksError));
           }),
 
           claimNextTarget: Effect.fnUntraced(function* ({
@@ -1461,10 +1504,13 @@ export class ThreadTaskStopStore extends Context.Service<
           notifyOutcomeRecorded,
 
           recordOutcome: Effect.fn("ThreadTaskStopStore.recordOutcome")(function* (input) {
-            const result = yield* sql
-              .withTransaction(recordOutcomeInTransaction(input))
-              .pipe(Effect.mapError(toThreadTasksError));
-            yield* notifyOutcomeRecorded(result);
+            const result = yield* Effect.uninterruptibleMask((restore) =>
+              restore(
+                sql
+                  .withTransaction(recordOutcomeInTransaction(input))
+                  .pipe(Effect.mapError(toThreadTasksError)),
+              ).pipe(Effect.tap(notifyOutcomeRecorded)),
+            );
             return { updated: result.updated, currentOutcome: result.currentOutcome };
           }),
 

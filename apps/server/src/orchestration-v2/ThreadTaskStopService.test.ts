@@ -36,6 +36,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -44,6 +45,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -528,6 +530,198 @@ describe("ThreadTaskStopStore", () => {
           [2, 3],
         );
       }).pipe(Effect.provide(makeStoreLayer())),
+  );
+
+  it.effect(
+    "keeps receipt reads snapshot-consistent across revision transitions and publishes post-commit changes even if the RPC disconnects",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-wp2a-p2-1-" });
+        const dbPath = path.join(dir, "state.sqlite");
+
+        // Open a real WAL file-backed SQLite database with separate reader and writer handles.
+        const writerSqlite = NodeSqliteClient.layer({ filename: dbPath });
+        const readerSqlite = NodeSqliteClient.layer({ filename: dbPath, readonly: true });
+
+        const opId = uuid(2101);
+        const writerCtx = yield* Layer.build(
+          Layer.provideMerge(Layer.fresh(ThreadTaskStopStore.layer), writerSqlite),
+        );
+        const writerStore = Context.get(writerCtx, ThreadTaskStopStore);
+        const writerSql = Context.get(writerCtx, SqlClient.SqlClient);
+        yield* writerSql`PRAGMA journal_mode = WAL`;
+        yield* runMigrations().pipe(Effect.provideService(SqlClient.SqlClient, writerSql));
+        const inserted = yield* writerStore.insertOperation({
+          operationId: opId,
+          threadId,
+          operationKind: "tasks",
+          selectionKind: "row",
+          requestMethod: "applyThreadTaskAction",
+          destinationEnvironmentId: envId,
+          principal: "op-1",
+          audience: "ordinary",
+          canonicalRequestDigest: digest,
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: rowKeyA,
+              action: "interruptTurn",
+              expectedGeneration: genA,
+              targetKind: "provider",
+              outcome: { state: "accepted" },
+            },
+          ],
+        });
+        assert.strictEqual(inserted.kind, "inserted");
+
+        // Intercept the reader SqlClient so it pauses right AFTER reading the operations header
+        // and BEFORE reading the target rows, while a real writer commits revision 2 + confirmed.
+        const headerRead = yield* Deferred.make<void>();
+        const writerCommitted = yield* Deferred.make<void>();
+        let armed = true;
+
+        const readerCtx = yield* Layer.build(readerSqlite);
+        const readerClient = Context.get(readerCtx, SqlClient.SqlClient);
+        const wrappedReaderClient = new Proxy(readerClient, {
+          apply(target, thisArg, argArray) {
+            const stmt = Reflect.apply(target, thisArg, argArray);
+            const rawParts = Array.isArray(argArray[0]) ? argArray[0].join("") : "";
+            if (armed && rawParts.includes("FROM orchestration_v2_thread_task_stop_operations")) {
+              armed = false;
+              return Effect.tap(stmt, () =>
+                Deferred.succeed(headerRead, undefined).pipe(
+                  Effect.andThen(Deferred.await(writerCommitted)),
+                ),
+              );
+            }
+            return stmt;
+          },
+        });
+
+        const pausedReaderCtx = yield* Layer.build(
+          Layer.fresh(ThreadTaskStopStore.layer).pipe(
+            Layer.provide(Layer.succeed(SqlClient.SqlClient, wrappedReaderClient)),
+          ),
+        );
+        const pausedReaderStore = Context.get(pausedReaderCtx, ThreadTaskStopStore);
+
+        const pageFiber = yield* pausedReaderStore
+          .readPage({
+            threadId,
+            audience: "ordinary",
+            page: { kind: "targets", operationId: opId },
+          })
+          .pipe(Effect.forkChild);
+
+        yield* Deferred.await(headerRead);
+        const updated = yield* writerStore.recordOutcome({
+          operationId: opId,
+          ordinal: 0,
+          outcome: { state: "confirmed", disposition: "interrupted" },
+          source: "evidence",
+        });
+        assert.isTrue(updated.updated);
+        yield* Deferred.succeed(writerCommitted, undefined);
+
+        const page = yield* Fiber.join(pageFiber);
+        if (page.kind !== "targets") return assert.fail("expected targets page");
+        // Revision and target outcome MUST come from the same snapshot: revision 1 must pair with
+        // 'accepted', never revision 1 with revision 2's 'confirmed'.
+        if (page.revision === 1) {
+          assert.strictEqual(page.targets[0]?.outcome.state, "accepted");
+        } else {
+          assert.strictEqual(page.revision, 2);
+          assert.strictEqual(page.targets[0]?.outcome.state, "confirmed");
+        }
+
+        // Part B: Protected post-commit receipt change publication survives immediate RPC disconnect
+        // right as commitThreadTaskStopPlan finishes committing in EventSink.
+        const harness = makeIntegrationHarness();
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const stopStore = yield* ThreadTaskStopStore;
+          const tasksRead = yield* ThreadTasksService;
+          const authSessions = yield* AuthSessions.AuthSessionRepository;
+          const enrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
+
+          const tid = ThreadId.make("thread:p2-1-disconnect");
+          yield* createThread(tid);
+          yield* sendMessage(tid, "first", "start_immediately");
+          yield* sendMessage(tid, "second", "queue_after_active");
+          const work = yield* tasksRead.readLocal({
+            owner: { environmentId: envId, threadId: tid },
+            authority: defaultAuthority,
+          });
+          const queueCand = work.candidates.find(
+            (c): c is Extract<ThreadTaskCandidate, { readonly kind: "row" }> =>
+              c.kind === "row" && c.selection.action === "removeQueued",
+          )!;
+
+          const commitReturned = yield* Deferred.make<void>();
+          const releaseReturn = yield* Deferred.make<void>();
+          const wrappedOrchestrator: Orchestrator.OrchestratorV2["Service"] = {
+            ...orchestrator,
+            commitThreadTaskStopPlan: (input) =>
+              orchestrator
+                .commitThreadTaskStopPlan(input)
+                .pipe(
+                  Effect.tap(() =>
+                    Deferred.succeed(commitReturned, undefined).pipe(
+                      Effect.andThen(Deferred.await(releaseReturn)),
+                    ),
+                  ),
+                ),
+          };
+          const disconnectingStopService = yield* Effect.provide(
+            ThreadTaskStopService,
+            Layer.fresh(layerThreadTaskStopService).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(Orchestrator.OrchestratorV2, wrappedOrchestrator),
+                  Layer.succeed(ThreadTaskStopStore, stopStore),
+                  Layer.succeed(ThreadTasksService, tasksRead),
+                  Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
+                  Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
+                ),
+              ),
+            ),
+          );
+
+          const changesQueue = yield* Queue.unbounded<{
+            readonly operationId: ThreadTaskRequestId;
+          }>();
+          const subFiber = yield* stopStore.changes.pipe(
+            Stream.runForEach((evt) => Queue.offer(changesQueue, evt).pipe(Effect.asVoid)),
+            Effect.forkScoped,
+          );
+          yield* Effect.yieldNow;
+
+          const disconnectOpId = uuid(2102);
+          const rpcFiber = yield* disconnectingStopService
+            .apply({
+              owner: { environmentId: envId, threadId: tid },
+              authority: defaultAuthority,
+              request: {
+                threadId: tid,
+                requestId: disconnectOpId,
+                selection: queueCand.selection,
+              },
+            })
+            .pipe(Effect.forkChild);
+
+          // Wait until EventSink committed the receipt, then disconnect (interrupt) the RPC fiber!
+          yield* Deferred.await(commitReturned);
+          yield* Fiber.interrupt(rpcFiber);
+          yield* Effect.yieldNow;
+
+          const observed = yield* Queue.poll(changesQueue);
+          yield* Fiber.interrupt(subFiber);
+          assert.isTrue(Option.isSome(observed));
+          assert.strictEqual(Option.getOrThrow(observed).operationId, disconnectOpId);
+        }).pipe(Effect.provide(harness));
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 });
 

@@ -504,6 +504,7 @@ interface CommitThreadTaskStopPlanInput<Receipt, E> {
   readonly writeStaleRefusal: (input: {
     readonly reason: "stale_generation" | "stale_action_set";
   }) => Effect.Effect<Receipt, E>;
+  readonly afterCommit?: (receipt: Receipt) => Effect.Effect<void>;
 }
 
 interface ExecuteLocalDelegateStopInput<E> {
@@ -18114,6 +18115,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   },
                 ],
               }),
+              ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
             })
             .pipe(Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)));
           if (committed.status === "thread_deleted") {
@@ -18161,6 +18163,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               events: [],
               cancelPendingStarts: [],
               writeReceipt: input.writeStaleRefusal({ reason: staleReason }),
+              ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
             })
             .pipe(Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)));
           if (staleCommitted.status === "committed") {
@@ -18658,6 +18661,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             events: emittedEvents,
             cancelPendingStarts,
             writeReceipt: input.writeReceipt({ outcomes }),
+            ...(input.afterCommit !== undefined ? { afterCommit: input.afterCommit } : {}),
           })
           .pipe(Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)));
 
