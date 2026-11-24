@@ -1,3 +1,4 @@
+import { type ProviderSessionId, ToolkitPolicySummary } from "@t3tools/contracts";
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
 import { applyOrchestrationV2ThreadVisit, pendingGuestMessageCount } from "@t3tools/contracts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
@@ -549,6 +550,18 @@ export interface OlderSettledThreadsListing {
   readonly counts: ReadonlyArray<OrchestrationV2OlderSettledCount>;
 }
 
+export interface ThreadToolsContext {
+  readonly projectId: ProjectId;
+  readonly instanceId: ProviderInstanceId;
+  readonly providerThreadId: ProviderThreadId | null;
+  readonly providerSessionId: ProviderSessionId | null;
+  readonly cwd: string | null;
+  readonly projectPresent: boolean;
+  readonly delegated: boolean;
+  readonly extensionActivityCount: number | null;
+  readonly toolkitPolicySummary: ToolkitPolicySummary | undefined;
+}
+
 export interface ProjectionStoreV2Shape {
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
@@ -674,6 +687,9 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2AppThread, ProjectionStoreV2Error>;
   /** Like getThread, but a missing thread is null, so an expected miss is not an error span. */
+  readonly findThreadToolsContext: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ThreadToolsContext | null, ProjectionStoreReadError>;
   readonly findThread: (
     threadId: ThreadId,
   ) => Effect.Effect<OrchestrationV2AppThread | null, ProjectionStoreV2Error>;
@@ -1466,6 +1482,8 @@ const PullRequestThread = OrchestrationV2AppThreadJsonSchema.mapFields(
 const decodePullRequestThread = Schema.decodeUnknownEffect(
   Schema.fromJsonString(PullRequestThread),
 );
+
+const decodeToolsSummary = Schema.decodeUnknownEffect(Schema.fromJsonString(ToolkitPolicySummary));
 
 const decodeThreadPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2AppThreadJsonSchema),
@@ -6043,6 +6061,60 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ),
       );
 
+    const findThreadToolsContext: ProjectionStoreV2Shape["findThreadToolsContext"] = Effect.fn(
+      "ProjectionStore.findThreadToolsContext",
+    )(
+      function* (threadId) {
+        const [row] = yield* sql<{
+          project_id: ProjectId;
+          provider_instance_id: ProviderInstanceId;
+          active_provider_thread_id: ProviderThreadId | null;
+          provider_session_id: ProviderSessionId | null;
+          cwd: string | null;
+          project_present: 0 | 1;
+          relationship: string | null;
+          extension_count: number | null;
+          summary_json: string | null;
+        }>`
+        SELECT
+          t.project_id,
+          t.provider_instance_id,
+          t.active_provider_thread_id,
+          s.provider_session_id,
+          COALESCE(json_extract(t.payload_json, '$.worktreePath'), p.workspace_root) AS cwd,
+          p.project_id IS NOT NULL AS project_present,
+          json_extract(t.payload_json, '$.lineage.relationshipToParent') AS relationship,
+          json_array_length(s.payload_json, '$.extensionStatuses') AS extension_count,
+          json_extract(t.payload_json, '$.toolkitPolicySummary') AS summary_json
+        FROM orchestration_v2_projection_threads AS t
+        LEFT JOIN projection_projects AS p ON p.project_id = t.project_id AND p.deleted_at IS NULL
+        LEFT JOIN orchestration_v2_projection_provider_threads AS n
+          ON n.provider_thread_id = t.active_provider_thread_id AND n.thread_id = t.thread_id
+          AND n.provider_instance_id = t.provider_instance_id
+        LEFT JOIN orchestration_v2_projection_provider_session_bindings AS b
+          ON b.provider_session_id = n.provider_session_id AND b.thread_id = t.thread_id
+        LEFT JOIN orchestration_v2_projection_provider_sessions AS s
+          ON s.provider_session_id = b.provider_session_id AND s.provider_instance_id = t.provider_instance_id
+        WHERE t.thread_id = ${threadId} AND t.deleted_at IS NULL
+      `;
+        if (row === undefined) return null;
+        return {
+          projectId: row.project_id,
+          instanceId: row.provider_instance_id,
+          providerThreadId: row.active_provider_thread_id,
+          providerSessionId: row.provider_session_id,
+          cwd: row.cwd,
+          projectPresent: row.project_present === 1,
+          delegated: row.relationship === "subagent",
+          extensionActivityCount: row.extension_count,
+          toolkitPolicySummary:
+            row.summary_json === null ? undefined : yield* decodeToolsSummary(row.summary_json),
+        };
+      },
+      (effect, threadId) =>
+        effect.pipe(Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause }))),
+    );
+
     const selectThread = (threadId: ThreadId) =>
       sql<PayloadRow>`
         SELECT payload_json FROM orchestration_v2_projection_threads
@@ -9909,6 +9981,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getThreadShell: readOnReader(getThreadShell),
       findGuestShareThreadId: readOnReader(findGuestShareThreadId),
       getThread: readOnReader(getThread),
+      findThreadToolsContext: readOnReader(findThreadToolsContext),
       findThread: readOnReader(findThread),
       getSettlementCandidates: readOnReader(getSettlementCandidates),
       getThreadsWithPullRequests: readOnReader(getThreadsWithPullRequests),

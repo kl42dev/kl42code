@@ -1,3 +1,4 @@
+import type { ThreadToolsSnapshot } from "@t3tools/contracts";
 import type { T3InstructionOverrides } from "./orchestrationInstructions.ts";
 import type { OrchestrationV2NativeChildWork } from "@t3tools/contracts";
 import type { OrchestrationV2HistoricalMessage } from "@t3tools/contracts";
@@ -640,8 +641,26 @@ export const ProviderAdapterV2Error = Schema.Union([
 ]);
 export type ProviderAdapterV2Error = typeof ProviderAdapterV2Error.Type;
 
+type OwnerToolFacts = Extract<ThreadToolsSnapshot["provider"], { readonly visibility: "owner" }>;
+
+export interface ProviderThreadToolsFacts {
+  readonly attachment?: ThreadToolsSnapshot["attachment"]["state"];
+  readonly delivery?: OwnerToolFacts["delivery"];
+  readonly native?: OwnerToolFacts["native"];
+  readonly mcp?: OwnerToolFacts["mcp"];
+  readonly extensions?: OwnerToolFacts["extensions"];
+}
+
+export interface ProviderThreadToolsObservation {
+  readonly threadId: ThreadId;
+  readonly providerThreadId?: ProviderThreadId;
+  readonly cwd: string | null;
+  readonly facts: ProviderThreadToolsFacts | undefined;
+}
+
 export interface ProviderAdapterV2OpenSessionInput {
   readonly continuationGeneration?: string;
+  readonly observeThreadTools?: (sample: ProviderThreadToolsObservation) => void;
   readonly threadId: ThreadId;
   readonly providerSessionId: ProviderSessionId;
   readonly modelSelection: ModelSelection;
@@ -1001,6 +1020,13 @@ export class ProviderAdapterV2 extends Context.Service<
     readonly launchEnvironment?: NodeJS.ProcessEnv;
     readonly readInstructionOverrides?: ReadInstructionOverrides;
     readonly readCapabilityInventory?: (cwd: string) => Effect.Effect<ProviderCapabilityInventory>;
+    /** Published at adapter construction so an inventory read never requests capabilities. */
+    readonly publishedBackgroundWait?: boolean;
+    /** Reads already captured, workspace-scoped configuration only. */
+    readonly peekThreadToolsConfigured?: (
+      cwd: string,
+      threadId?: ThreadId,
+    ) => Effect.Effect<ProviderThreadToolsFacts | undefined>;
     /** Session policy, which can depend on a health probe or a provider handshake. */
     readonly getCapabilities: () => Effect.Effect<
       OrchestrationV2ProviderCapabilities,

@@ -586,7 +586,13 @@ describe("CodexAdapterV2 Library projection", () => {
         (yield* adapter.readCapabilityInventory!("/another-cwd")).mcp.coverage,
         "unknown",
       );
+      const cwd = CODEX_TEST_RUNTIME_POLICY.cwd!;
+      assert.deepEqual((yield* adapter.peekThreadToolsConfigured!(cwd))?.mcp?.servers, [
+        { ordinal: 1, state: "configured", source: "unknown", name: "user-server" },
+      ]);
+      assert.isUndefined(yield* adapter.peekThreadToolsConfigured!("/another-cwd"));
       account = "account-b";
+      assert.isUndefined(yield* adapter.peekThreadToolsConfigured!(cwd));
       assert.equal(
         (yield* adapter.readCapabilityInventory!(CODEX_TEST_RUNTIME_POLICY.cwd!)).mcp.coverage,
         "unknown",

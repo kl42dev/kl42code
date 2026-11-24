@@ -1,6 +1,7 @@
 import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import {
   codexConfigInventory,
+  codexThreadToolFacts,
   unknownCapabilityInventory,
 } from "@t3tools/provider-core/server/capabilityInventory";
 import type { ProviderCapabilityInventory } from "@t3tools/contracts";
@@ -2094,7 +2095,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
   const inventories = new Map<
     string,
-    { identity: string; inventory: ProviderCapabilityInventory }
+    {
+      identity: string;
+      inventory: ProviderCapabilityInventory;
+      tools: ReturnType<typeof codexThreadToolFacts>;
+    }
   >();
   const observeConfig = Effect.fn("CodexAdapterV2.observeConfig")(function* (
     cwd: string | null | undefined,
@@ -2104,7 +2109,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
     if (!cwd) return;
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
     inventories.delete(cwd);
-    inventories.set(cwd, { identity, inventory: codexConfigInventory(config, checkedAt) });
+    const inventory = codexConfigInventory(config, checkedAt);
+    inventories.set(cwd, { identity, inventory, tools: codexThreadToolFacts(config, checkedAt) });
     if (inventories.size > 32) inventories.delete(inventories.keys().next().value!);
   });
   const appServerAdapter = {
@@ -2118,6 +2124,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
       const entry = inventories.get(cwd);
       return entry?.identity === identity ? entry.inventory : unknownCapabilityInventory();
     }),
+    peekThreadToolsConfigured: Effect.fn("CodexAdapterV2.peekThreadToolsConfigured")(function* (
+      cwd: string,
+    ) {
+      const identity = yield* adapterOptions.inventoryIdentity ?? Effect.succeed("");
+      const entry = inventories.get(cwd);
+      return entry?.identity === identity ? entry.tools : undefined;
+    }),
+    publishedBackgroundWait: false,
     getCapabilities: Effect.fn("CodexAdapterV2.getCapabilities")(function () {
       return Effect.succeed(CodexProviderCapabilitiesV2);
     }),
@@ -2126,6 +2140,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
     }),
     openSession: Effect.fn("CodexAdapterV2.openSession")(
       function* (input) {
+        const recordMcpDelivery = (
+          threadId: ThreadId,
+          cwd: string | null,
+          mcp: McpProviderSession.McpProviderSessionConfig | undefined,
+        ) =>
+          input.observeThreadTools?.({
+            threadId,
+            cwd,
+            facts:
+              mcp === undefined
+                ? { attachment: "unattached" }
+                : { attachment: "attached", delivery: "codex_split" },
+          });
         const sessionGeneration = input.continuationGeneration;
         const scope = yield* Scope.Scope;
         const resolvedRuntime =
@@ -8291,16 +8318,25 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   mcpSession,
                   modelSelection: threadInput.modelSelection,
                   runtimePolicy: threadInput.runtimePolicy,
-                }),
-              ),
-              Effect.flatMap((params) =>
-                client.request("thread/start", {
-                  ...params,
-                  // Codex tags the child's MCP calls with thread_source "subagent".
-                  ...(IdAllocator.isDelegatedTaskThread(threadInput.threadId)
-                    ? { threadSource: "subagent" }
-                    : {}),
-                }),
+                }).pipe(
+                  Effect.flatMap((params) =>
+                    client
+                      .request("thread/start", {
+                        ...params,
+                        // Codex tags the child's MCP calls with thread_source "subagent".
+                        ...(IdAllocator.isDelegatedTaskThread(threadInput.threadId)
+                          ? { threadSource: "subagent" }
+                          : {}),
+                      })
+                      .pipe(
+                        Effect.tap(() =>
+                          Effect.sync(() =>
+                            recordMcpDelivery(threadInput.threadId, params.cwd ?? null, mcpSession),
+                          ),
+                        ),
+                      ),
+                  ),
+                ),
               ),
               Effect.map((response): OrchestrationV2ProviderThread => {
                 if (usageStateForThread(response.thread.id).pricing === undefined) {
@@ -8328,19 +8364,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             function* (threadInput) {
               const nativeThreadId = yield* getNativeThreadId(threadInput.providerThread);
               const appThreadId = threadInput.threadId ?? threadInput.providerThread.appThreadId;
-              const resume = resumeNativeThread(nativeThreadId, {
-                excludeTurns: true,
-                ...(yield* threadRuntimeParams({
-                  threadId: appThreadId,
-                  mcpSession: yield* readMcpSession(appThreadId),
-                  ...(threadInput.modelSelection === undefined
-                    ? {}
-                    : { modelSelection: threadInput.modelSelection }),
-                  ...(threadInput.runtimePolicy === undefined
-                    ? {}
-                    : { runtimePolicy: threadInput.runtimePolicy }),
-                })),
+              const mcpSession = yield* readMcpSession(appThreadId);
+              const params = yield* threadRuntimeParams({
+                threadId: appThreadId,
+                mcpSession,
+                ...(threadInput.modelSelection === undefined
+                  ? {}
+                  : { modelSelection: threadInput.modelSelection }),
+                ...(threadInput.runtimePolicy === undefined
+                  ? {}
+                  : { runtimePolicy: threadInput.runtimePolicy }),
               });
+              const resume = resumeNativeThread(nativeThreadId, { excludeTurns: true, ...params });
               // Codex resumes an active goal's turns right after the response; own them before it.
               const previousRoot = rootProviderThreads.get(nativeThreadId);
               rootProviderThreads.set(nativeThreadId, threadInput.providerThread);
@@ -8360,6 +8395,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   }),
                 ),
               );
+              if (appThreadId !== null)
+                recordMcpDelivery(appThreadId, params.cwd ?? null, mcpSession);
               if (usageState.pricing === beforeResume) {
                 usageState.pricing = undefined;
                 rememberThreadServiceTier(nativeThreadId, response.serviceTier);

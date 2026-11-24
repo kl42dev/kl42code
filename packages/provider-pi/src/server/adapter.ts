@@ -523,6 +523,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: options.instanceId,
     driver: PI_PROVIDER,
+    publishedBackgroundWait: false,
     getCapabilities: Effect.fn("PiAdapter.getCapabilities")(function () {
       return Effect.succeed(PiProviderCapabilitiesV2);
     }),
@@ -607,6 +608,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             args: scopedLaunch.args,
             cwd,
             env: launch.env,
+          });
+          input.observeThreadTools?.({
+            threadId: input.threadId,
+            cwd: input.runtimePolicy.cwd,
+            facts:
+              mcpSession === undefined || extensionPath === undefined
+                ? { attachment: "unattached" }
+                : { attachment: "attached", delivery: "pi_extension" },
           });
           // Its tools carry T3CODE_THREAD_ID, so port discovery must scan while Pi runs.
           const trackAgent = host.trackAgent;

@@ -132,6 +132,7 @@ function layerProjectionStore(
   return Layer.succeed(
     ProjectionStore.ProjectionStoreV2,
     ProjectionStore.ProjectionStoreV2.of({
+      findThreadToolsContext: () => Effect.die("Unexpected Tools read"),
       apply: () => Effect.void,
       getLimitRecoveryCandidates: () => Effect.die("unused getLimitRecoveryCandidates"),
       getLimitRecoveryWakeAt: () => Effect.die("unused getLimitRecoveryWakeAt"),
@@ -208,6 +209,8 @@ function layerSessions(
   return Layer.succeed(
     ProviderSessionManager.ProviderSessionManagerV2,
     ProviderSessionManager.ProviderSessionManagerV2.of({
+      peek: () => Effect.succeedNone,
+      peekThreadToolsAttachment: () => Effect.undefined,
       readInstructionSessionContext: () => Effect.die("Unexpected instruction session read"),
       shutdown: Effect.void,
       open: () => Effect.die("unused open"),

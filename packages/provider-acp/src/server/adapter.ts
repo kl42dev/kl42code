@@ -2150,6 +2150,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
     readInstructionOverrides: Effect.fn("AcpAdapter.readInstructionOverrides")(function () {
       return Effect.succeed({ acpHarness });
     }),
+    publishedBackgroundWait: false,
     getCapabilities: Effect.fn("AcpAdapter.getCapabilities")(function* () {
       return yield* readCapabilities;
     }),
@@ -8165,10 +8166,35 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               prepareClaimableTerminalEnvironment(yield* readMcpContext(input.threadId));
               return yield* startAcpRuntime(input.threadId);
             });
+        const recordMcpDelivery = (
+          threadId: ThreadId,
+          mcp: AcpMcpContext,
+          started: AcpSessionRuntime.AcpSessionRuntimeStartResult,
+        ) => {
+          const supported = started.initializeResult.agentCapabilities?.mcpCapabilities;
+          const delivery =
+            supported?.acp === true && mcp.acpServers.length > 0
+              ? "acp_over_acp"
+              : supported?.http === true && mcp.httpServers.length > 0
+                ? "acp_http"
+                : mcp.servers.length > 0
+                  ? "acp_stdio"
+                  : undefined;
+          input.observeThreadTools?.({
+            threadId,
+            cwd: input.runtimePolicy.cwd,
+            facts:
+              delivery === undefined
+                ? { attachment: "unattached" }
+                : { attachment: "unknown", delivery },
+          });
+        };
         yield* Ref.set(activeSessionId, started.sessionId);
         yield* Ref.set(loadingSessionId, null);
         yield* setActiveSessionSetup(started);
-        rememberTerminalEnvironment(started.sessionId, yield* readMcpContext(input.threadId));
+        const startedMcp = yield* readMcpContext(input.threadId);
+        rememberTerminalEnvironment(started.sessionId, startedMcp);
+        recordMcpDelivery(input.threadId, startedMcp, started);
         yield* runtime.drainEvents;
         const steersWithPrompt = flavor.steersWithPrompt?.(started.initializeResult) === true;
         const capabilities = negotiatedCapabilities(
@@ -8201,6 +8227,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   });
           }).pipe(Effect.onError(() => Ref.set(loadingSessionId, null)));
           rememberTerminalEnvironment(activated.sessionId, yield* readMcpContext(threadId));
+          if (threadId !== null) recordMcpDelivery(threadId, mcpContext, activated);
           return activated;
         });
 

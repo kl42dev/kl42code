@@ -15,6 +15,7 @@ const makeProviderRegistryMock = (
   reloadSecretsAndRefresh: () => Effect.succeed(providers),
   applySecretAndRefresh: () => Effect.succeed(providers),
   refreshAfterUpdate: () => Effect.succeed(providers),
+  peekThreadToolsProvider: () => Effect.undefined,
   readCapabilityInventory: () => Effect.succeed(null),
   refreshWorkspaceSnapshot: () => Effect.succeed(providers),
   workspaceSkillInventory: () => Effect.succeed({ outcome: "missing", snapshot: undefined }),

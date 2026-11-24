@@ -4513,6 +4513,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           yield* Effect.sleep(MCP_TOOL_RELOAD_SETTLE);
         }
       }
+      input.observeThreadTools?.({
+        threadId: turnInput.threadId,
+        cwd: turnInput.runtimePolicy.cwd,
+        facts:
+          wanted === undefined
+            ? { attachment: "unattached" }
+            : { attachment: mcpAvailable ? "attached" : "unknown", delivery: "opencode_managed" },
+      });
       state.mcpRegistrationFailed = wanted !== undefined && !mcpAvailable;
       const instructions = buildOpenCode2Instructions({
         hasT3Mcp: mcpAvailable,
@@ -5630,6 +5638,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId,
     driver,
+    publishedBackgroundWait: OpenCode2ProviderCapabilities.tools.supportsBackgroundWait === true,
     getCapabilities: Effect.fn("OpencodeAdapter.getCapabilities")(function () {
       return Effect.succeed({
         ...OpenCode2ProviderCapabilities,

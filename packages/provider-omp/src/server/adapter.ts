@@ -1,7 +1,10 @@
 import * as Path from "effect/Path";
 import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { readOmpProjectedInventory } from "./capabilityInventory.ts";
-import { unknownCapabilityInventory } from "@t3tools/provider-core/server/capabilityInventory";
+import {
+  configuredThreadToolFacts,
+  unknownCapabilityInventory,
+} from "@t3tools/provider-core/server/capabilityInventory";
 import type { ProviderCapabilityInventory } from "@t3tools/contracts";
 import { mergeOmpSubagentTranscript, type OmpSubagentTranscript } from "./subagentWork.ts";
 import { ompTodoSteps } from "./todo.ts";
@@ -533,13 +536,28 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       ...(payload === undefined ? {} : { payload }),
     });
 
-  const inventories = new Map<string, ProviderCapabilityInventory>();
+  const inventories = new Map<
+    string,
+    {
+      readonly threadId: ThreadId;
+      readonly inventory: ProviderCapabilityInventory;
+      readonly tools: ReturnType<typeof configuredThreadToolFacts>;
+    }
+  >();
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: options.instanceId,
     driver: OMP_PROVIDER,
     readCapabilityInventory: Effect.fn("ProviderAdapter.readCapabilityInventory")((cwd: string) =>
-      Effect.sync(() => inventories.get(cwd) ?? unknownCapabilityInventory()),
+      Effect.sync(() => inventories.get(cwd)?.inventory ?? unknownCapabilityInventory()),
     ),
+    peekThreadToolsConfigured: Effect.fn("OmpAdapterV2.peekThreadToolsConfigured")(
+      (cwd: string, threadId?: ThreadId) =>
+        Effect.sync(() => {
+          const sample = inventories.get(cwd);
+          return sample?.threadId === threadId ? sample?.tools : undefined;
+        }),
+    ),
+    publishedBackgroundWait: false,
     getCapabilities: Effect.fn("OmpAdapter.getCapabilities")(function () {
       return Effect.succeed(OmpProviderCapabilitiesV2);
     }),
@@ -589,13 +607,21 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         extensionPath,
         runtimeMode: input.runtimePolicy.runtimeMode,
       });
-      if (library !== undefined) {
-        const inventory = yield* readOmpProjectedInventory(
-          library.pluginDirs,
-          input.providerSessionId,
-        );
+      const projectedInventory =
+        library === undefined
+          ? undefined
+          : yield* readOmpProjectedInventory(library.pluginDirs, input.providerSessionId);
+      const configuredTools =
+        projectedInventory === undefined
+          ? undefined
+          : configuredThreadToolFacts(projectedInventory);
+      if (projectedInventory !== undefined && configuredTools !== undefined) {
         inventories.delete(cwd);
-        inventories.set(cwd, inventory);
+        inventories.set(cwd, {
+          threadId: input.threadId,
+          inventory: projectedInventory,
+          tools: configuredTools,
+        });
         if (inventories.size > 32) inventories.delete(inventories.keys().next().value!);
       }
       const scopedLaunch = yield* agentScope.wrap({
@@ -627,6 +653,18 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             }),
         ),
       );
+      input.observeThreadTools?.({
+        threadId: input.threadId,
+        cwd: input.runtimePolicy.cwd,
+        facts: {
+          ...configuredTools,
+          attachment:
+            mcpSession === undefined || extensionPath === undefined ? "unattached" : "attached",
+          ...(mcpSession === undefined || extensionPath === undefined
+            ? {}
+            : { delivery: "omp_extension" }),
+        },
+      });
       // Detached children can keep stdout open after Omp exits.
       if (scopeUnit !== undefined) {
         yield* connection.exited.pipe(

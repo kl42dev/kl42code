@@ -6928,8 +6928,28 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             updatedAt: now,
           },
         });
+        yield* projectionStore.apply({
+          id: EventId.make(`event:bounded-provider-scope:attach:${threadId}`),
+          type: "thread.metadata-updated",
+          threadId,
+          occurredAt: now,
+          payload: { ...makeThread(threadId), activeProviderThreadId: providerThreadId },
+        });
       }
 
+      const context = yield* projectionStore.findThreadToolsContext(targetThreadId);
+      assert.equal(context?.instanceId, providerInstanceId);
+      assert.equal(
+        context?.providerSessionId,
+        ProviderSessionId.make(`provider-session:${targetThreadId}`),
+      );
+      assert.equal(
+        context?.providerThreadId,
+        ProviderThreadId.make(`provider-thread:${targetThreadId}`),
+      );
+      assert.isNull(
+        yield* projectionStore.findThreadToolsContext(ThreadId.make("thread:missing-tools")),
+      );
       const snapshot = yield* projectionStore.getThreadSnapshotWindow(targetThreadId, {
         rowLimit: 10,
       });

@@ -1154,6 +1154,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
   return ProviderAdapter.ProviderAdapterV2.of({
     instanceId: adapterOptions.instanceId,
     driver: CursorAgentSdk.CURSOR_PROVIDER,
+    publishedBackgroundWait: CursorProviderCapabilitiesV2.tools.supportsBackgroundWait === true,
     getCapabilities: Effect.fn("CursorAdapter.getCapabilities")(function () {
       return Effect.succeed(CursorProviderCapabilitiesV2);
     }),
@@ -3118,6 +3119,15 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 onBackgroundShell: (shell) => onBackgroundShell(turnInput, shell),
               })
               .pipe(Effect.mapError(classifyCursorModelRejection(turnInput.modelSelection)));
+            input.observeThreadTools?.({
+              threadId: turnInput.threadId,
+              providerThreadId: turnInput.providerThread.id,
+              cwd: turnInput.runtimePolicy.cwd,
+              facts:
+                mcpServers === undefined
+                  ? { attachment: "unattached" }
+                  : { attachment: "attached", delivery: "cursor_turn_config" },
+            });
             // A resume sends no new instructions, and a native one still continues the stopped request.
             if (resume === undefined) {
               yield* Ref.set(told, {

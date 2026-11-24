@@ -21,6 +21,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderSessionId,
+  ProviderThreadId,
   RunId,
   ThreadId,
   ThreadInstructionsReadError,
@@ -2498,6 +2499,83 @@ it.effect(
     }),
 );
 
+it.effect(
+  "observes only the live attachment with the matching instance, thread and workspace",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const threadId = ThreadId.make("thread:tools-attachment");
+      const native = ProviderThreadId.make("provider-thread:tools-attachment");
+      const policy = { ...runtimePolicy, cwd: process.cwd() };
+      const facts = {
+        mcp: { coverage: "observed", servers: [{ ordinal: 1, state: "ready", name: "Trusted" }] },
+      } as const;
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId, now: yield* DateTime.now }),
+          ],
+        });
+        const open = { threadId, providerSessionId, modelSelection, runtimePolicy: policy };
+        yield* manager.open(open);
+        const input = {
+          providerSessionId,
+          threadId,
+          providerThreadId: native,
+          instanceId: modelSelection.instanceId,
+          cwd: policy.cwd,
+        };
+        const first = yield* manager.peekThreadToolsAttachment(input);
+        assert.deepEqual(first?.facts, facts);
+        assert.isUndefined(
+          (yield* manager.peekThreadToolsAttachment({
+            ...input,
+            cwd: "/a-different-checkout",
+          }))?.facts,
+        );
+        assert.isUndefined(
+          (yield* manager.peekThreadToolsAttachment({
+            ...input,
+            providerThreadId: ProviderThreadId.make("other-native-thread"),
+          }))?.facts,
+        );
+        assert.isUndefined(
+          yield* manager.peekThreadToolsAttachment({
+            ...input,
+            instanceId: ProviderInstanceId.make("different-instance"),
+          }),
+        );
+        yield* manager.close(providerSessionId);
+        assert.isUndefined(yield* manager.peekThreadToolsAttachment(input));
+        yield* manager.open(open);
+        const second = yield* manager.peekThreadToolsAttachment(input);
+        assert.notEqual(second?.incarnation, first?.incarnation);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1_000,
+            beforeOpen: (input) =>
+              Effect.sync(() =>
+                input.observeThreadTools?.({
+                  threadId,
+                  providerThreadId: native,
+                  cwd: policy.cwd,
+                  facts,
+                }),
+              ),
+          }),
+        ),
+      );
+    }),
+);
+
 it.effect.each(["session metadata", "session status changes", "provider work"] as const)(
   "ProviderSessionManagerV2 expires idle sessions according to %s",
   (activity) =>
@@ -2587,6 +2665,8 @@ it.effect.each(["session metadata", "session status changes", "provider work"] a
           );
         }
         const afterSequence = yield* eventSink.latestSequence({ threadId });
+        assert.equal(Option.getOrUndefined(yield* manager.peek(providerSessionId)), runtime);
+        assert.isTrue(Option.isNone(yield* manager.peek(providerSessionId, "superseded")));
         yield* TestClock.adjust("100 millis");
         assert.equal(yield* manager.isLive(providerSessionId), activity !== "session metadata");
         if (activity !== "session metadata") {

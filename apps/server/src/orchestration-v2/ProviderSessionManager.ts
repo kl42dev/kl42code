@@ -60,6 +60,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as LibrarySessionPreparation from "../library/LibrarySessionPreparation.ts";
 import type { T3InstructionOverrides } from "@t3tools/provider-core/server/orchestrationInstructions";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import type { McpProviderSessionConfig } from "@t3tools/provider-core/server/mcpSession";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -256,6 +257,20 @@ interface InstructionSessionContext {
   readonly overrides?: T3InstructionOverrides;
 }
 
+interface ToolsAttachmentIncarnation {
+  readonly incarnation: number;
+  readonly loadedKey?: string;
+  readonly catalogMayBeShared?: boolean;
+}
+
+interface ThreadToolsAttachment {
+  readonly incarnation: number;
+  readonly driver: ProviderDriverKind;
+  readonly evidenceCredentialId: string | undefined;
+  readonly capabilities: McpProviderSessionConfig["capabilities"];
+  readonly facts: ProviderAdapter.ProviderThreadToolsFacts | undefined;
+}
+
 export interface ProviderSessionManagerV2Shape {
   readonly readInstructionSessionContext: (
     threadId: ThreadId,
@@ -283,6 +298,17 @@ export interface ProviderSessionManagerV2Shape {
     Option.Option<ProviderAdapter.ProviderAdapterV2SessionRuntime>,
     ProviderSessionManagerV2Error
   >;
+  readonly peek: (
+    providerSessionId: ProviderSessionId,
+    continuationGeneration?: string,
+  ) => Effect.Effect<Option.Option<ProviderAdapter.ProviderAdapterV2SessionRuntime>>;
+  readonly peekThreadToolsAttachment: (input: {
+    readonly providerSessionId: ProviderSessionId;
+    readonly threadId: ThreadId;
+    readonly providerThreadId: ProviderThreadId | null;
+    readonly instanceId: ProviderInstanceId;
+    readonly cwd: string | null;
+  }) => Effect.Effect<ThreadToolsAttachment | undefined>;
   readonly isLive: (
     providerSessionId: ProviderSessionId,
     continuationGeneration?: string,
@@ -360,6 +386,7 @@ interface LibraryAdmissions {
 interface LiveSessionEntry {
   readonly continuationGeneration: string;
   readonly attachedThreadIds: ReadonlySet<ThreadId>;
+  readonly toolsIncarnations: ReadonlyMap<ThreadId, ToolsAttachmentIncarnation>;
   readonly libraryByThread: LibraryAdmissions;
   readonly loadedProviderThreadKeyByThread: ReadonlyMap<ThreadId, string>;
   /** null marks an unknown catalog; undefined means MCP refresh is not configured. */
@@ -628,6 +655,21 @@ export const layerWithOptions = (
           }),
       );
       const sessions = yield* Ref.make(new Map<string, LiveSessionEntry>());
+      const reusedCredentials = new WeakSet<McpProviderSessionConfig>();
+      let toolsIncarnation = 0;
+      const threadToolFacts = new Map<string, ProviderAdapter.ProviderThreadToolsObservation>();
+      const toolFactsKey = (generation: string, threadId: ThreadId) => `${generation}\0${threadId}`;
+      const observeThreadTools = (
+        generation: string,
+        sample: ProviderAdapter.ProviderThreadToolsObservation,
+      ) => {
+        const key = toolFactsKey(generation, sample.threadId);
+        threadToolFacts.delete(key);
+        if (sample.facts === undefined) return;
+        threadToolFacts.set(key, sample);
+        const oldest = threadToolFacts.keys().next();
+        if (threadToolFacts.size > 256 && !oldest.done) threadToolFacts.delete(oldest.value);
+      };
       // Retry per released entry; reusing ids must not lose cleanup for earlier threads.
       const releaseRecordRetries = yield* FiberSet.make();
       const nextSubscriberId = yield* Ref.make(0);
@@ -798,6 +840,7 @@ export const layerWithOptions = (
                     // A credential issued while the lineage read failed is replaced once it works.
                     (resolved.thread.subagent === true) === subagent
                   ) {
+                    reusedCredentials.add(existing);
                     return yield* reserveMcpCredential(
                       threadId,
                       providerInstanceId,
@@ -1995,9 +2038,23 @@ export const layerWithOptions = (
           ) {
             linkedEnvironmentsByThread.set(input.threadId, input.linkedEnvironments);
           }
+          const previousTools = entry.toolsIncarnations.get(input.threadId);
+          const toolsIncarnations =
+            previousTools === undefined || previousTools.loadedKey === input.providerThreadKey
+              ? entry.toolsIncarnations
+              : new Map(entry.toolsIncarnations).set(input.threadId, {
+                  incarnation:
+                    previousTools.loadedKey === undefined
+                      ? previousTools.incarnation
+                      : ++toolsIncarnation,
+                  loadedKey: input.providerThreadKey,
+                  // The bearer can survive a native replacement, so its old lists cannot prove the new catalog.
+                  catalogMayBeShared: previousTools.loadedKey !== undefined,
+                });
           const updated = new Map(current);
           updated.set(key, {
             ...entry,
+            toolsIncarnations,
             loadedProviderThreadKeyByThread,
             linkedEnvironmentsByThread,
           });
@@ -2069,12 +2126,19 @@ export const layerWithOptions = (
                       if (entry?.runtime !== runtime || !entry.attachedThreadIds.has(threadId)) {
                         return [false, current] as const;
                       }
-                      if (mcpCredentialId === undefined) return [true, current] as const;
                       const mcpCredentialIdByThread = new Map(entry.mcpCredentialIdByThread);
-                      mcpCredentialIdByThread.set(threadId, mcpCredentialId);
+                      if (mcpCredentialId !== undefined)
+                        mcpCredentialIdByThread.set(threadId, mcpCredentialId);
+                      const toolsIncarnations = new Map(entry.toolsIncarnations).set(threadId, {
+                        incarnation: ++toolsIncarnation,
+                      });
                       return [
                         true,
-                        new Map(current).set(key, { ...entry, mcpCredentialIdByThread }),
+                        new Map(current).set(key, {
+                          ...entry,
+                          mcpCredentialIdByThread,
+                          toolsIncarnations,
+                        }),
                       ] as const;
                     }),
                   ),
@@ -3353,7 +3417,62 @@ export const layerWithOptions = (
         ),
       );
 
+      const peek: ProviderSessionManagerV2Shape["peek"] = Effect.fn("ProviderSessionManager.peek")(
+        function* (providerSessionId, continuationGeneration) {
+          const entry = (yield* Ref.get(sessions)).get(sessionKey(providerSessionId));
+          if (
+            entry === undefined ||
+            (continuationGeneration !== undefined &&
+              entry.continuationGeneration !== continuationGeneration)
+          )
+            return Option.none();
+          return Option.some(entry.exposedRuntime);
+        },
+      );
+
+      const peekThreadToolsAttachment: ProviderSessionManagerV2Shape["peekThreadToolsAttachment"] =
+        Effect.fn("ProviderSessionManager.peekThreadToolsAttachment")(function* (input) {
+          const { providerSessionId, threadId, providerThreadId, instanceId, cwd } = input;
+          const key = sessionKey(providerSessionId);
+          const entry = (yield* Ref.get(sessions)).get(key);
+          const attachment = entry?.toolsIncarnations.get(threadId);
+          if (
+            entry === undefined ||
+            attachment === undefined ||
+            entry.runtime.instanceId !== instanceId
+          ) {
+            return undefined;
+          }
+          const config = yield* mcpSessions.read(threadId, instanceId);
+          const current = (yield* Ref.get(sessions)).get(key);
+          if (current?.toolsIncarnations.get(threadId) !== attachment) return undefined;
+          const ownConfig =
+            config?.providerSessionId === current.mcpCredentialIdByThread.get(threadId)
+              ? config
+              : undefined;
+          const facts = threadToolFacts.get(toolFactsKey(entry.continuationGeneration, threadId));
+          return {
+            incarnation: attachment.incarnation,
+            driver: entry.runtime.driver,
+            evidenceCredentialId:
+              ownConfig !== undefined &&
+              !attachment.catalogMayBeShared &&
+              !reusedCredentials.has(ownConfig)
+                ? ownConfig.providerSessionId
+                : undefined,
+            capabilities: ownConfig?.capabilities,
+            facts:
+              cwd !== null &&
+              facts?.cwd === cwd &&
+              (facts.providerThreadId === undefined || facts.providerThreadId === providerThreadId)
+                ? facts.facts
+                : undefined,
+          };
+        });
+
       return ProviderSessionManagerV2.of({
+        peek,
+        peekThreadToolsAttachment,
         readInstructionSessionContext,
         shutdown,
         open: (input) =>
@@ -3479,6 +3598,8 @@ export const layerWithOptions = (
                   input.modelSelection.instanceId,
                   adapter.openSession({
                     continuationGeneration,
+                    observeThreadTools: (sample) =>
+                      observeThreadTools(continuationGeneration, sample),
                     threadId: input.threadId,
                     providerSessionId: input.providerSessionId,
                     modelSelection: input.modelSelection,
@@ -3538,6 +3659,7 @@ export const layerWithOptions = (
               const entry: LiveSessionEntry = {
                 continuationGeneration,
                 attachedThreadIds: new Set([input.threadId]),
+                toolsIncarnations: new Map([[input.threadId, { incarnation: ++toolsIncarnation }]]),
                 libraryByThread,
                 loadedProviderThreadKeyByThread: new Map(),
                 openedWithLinkedEnvironments,
@@ -3766,6 +3888,9 @@ export const layerWithOptions = (
               }
               const attachedThreadIds = new Set(entry.attachedThreadIds);
               attachedThreadIds.delete(input.threadId);
+              const toolsIncarnations = new Map(entry.toolsIncarnations);
+              toolsIncarnations.delete(input.threadId);
+              threadToolFacts.delete(toolFactsKey(entry.continuationGeneration, input.threadId));
               entry.libraryByThread.byThread.delete(input.threadId);
               const loadedProviderThreadKeyByThread = new Map(
                 entry.loadedProviderThreadKeyByThread,
@@ -3786,6 +3911,7 @@ export const layerWithOptions = (
               const updatedEntry = {
                 ...entry,
                 attachedThreadIds,
+                toolsIncarnations,
                 loadedProviderThreadKeyByThread,
                 linkedEnvironmentsByThread,
                 mcpCredentialIdByThread,
