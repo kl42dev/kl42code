@@ -658,10 +658,7 @@ export function NewTaskDraftScreen(props: {
       Dialog.alert(title, detail);
       return null;
     }
-    const imageBlockReason = gatewayImageBlockReason(
-      modelSelection.instanceId,
-      draft.attachments.some((attachment) => attachment.type === "image"),
-    );
+    const imageBlockReason = gatewayImageBlockReason(modelSelection.instanceId, draft.attachments);
     if (imageBlockReason) {
       Dialog.alert(m(gatewayImagesUnavailableMessage), m(imageBlockReason));
       return null;

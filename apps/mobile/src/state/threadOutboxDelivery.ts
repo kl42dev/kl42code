@@ -887,7 +887,7 @@ export function createThreadOutboxDelivery(): {
     }
     const imageBlockReason = gatewayImageBlockReason(
       settings.modelSelection.instanceId,
-      queuedMessage.attachments.some((attachment) => attachment.type === "image"),
+      queuedMessage.attachments,
     );
     if (imageBlockReason) return yield* restoreQueuedMessage(queuedMessage, m(imageBlockReason));
     // The server would refuse this mode in settings sync, which retries forever; stop first.
@@ -1093,7 +1093,7 @@ export function createThreadOutboxDelivery(): {
     }
     const imageBlockReason = gatewayImageBlockReason(
       settings.modelSelection.instanceId,
-      queuedMessage.attachments.some((attachment) => attachment.type === "image"),
+      queuedMessage.attachments,
     );
     if (imageBlockReason) return yield* restoreQueuedMessage(queuedMessage, m(imageBlockReason));
     const runtimeModeDenial = managedRuntimeModeDenial(

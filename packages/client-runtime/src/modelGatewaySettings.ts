@@ -94,11 +94,28 @@ export function isGatewayProvider(provider: Pick<ServerProvider, "instanceId" | 
   return provider.gatewayStatus !== undefined || isModelGatewayInstanceId(provider.instanceId);
 }
 
+function isGatewayBlockedImageAttachment(attachment: {
+  readonly type: string;
+  readonly mimeType?: string | undefined;
+}): boolean {
+  return (
+    attachment.type === "image" ||
+    (attachment.type === "file" &&
+      typeof attachment.mimeType === "string" &&
+      /^image\//i.test(attachment.mimeType))
+  );
+}
+
 export function gatewayImageBlockReason(
   instanceId: ProviderInstanceId,
-  hasImages: boolean,
+  attachments: ReadonlyArray<{
+    readonly type: string;
+    readonly mimeType?: string | undefined;
+  }>,
 ): string | undefined {
-  return hasImages && isModelGatewayInstanceId(instanceId) ? gatewayImageBlockMessage : undefined;
+  return isModelGatewayInstanceId(instanceId) && attachments.some(isGatewayBlockedImageAttachment)
+    ? gatewayImageBlockMessage
+    : undefined;
 }
 
 export type GatewayPresetRow = {

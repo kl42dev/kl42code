@@ -6,6 +6,7 @@ import type * as CodexClient from "effect-codex-app-server/client";
 import type * as CodexError from "effect-codex-app-server/errors";
 import {
   ClaudeSettings,
+  ContextHandoffId,
   MessageId,
   MODEL_GATEWAY_DRIVER,
   NodeId,
@@ -13,10 +14,15 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
   RunAttemptId,
   RunId,
   ThreadId,
+  TurnItemId,
+  type ChatAttachment,
   type GatewayPresetEntry,
+  type OrchestrationV2ContextHandoff,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -46,10 +52,12 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import { resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as Claude from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import * as Codex from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import { deliverContextHandoffs } from "../orchestration-v2/ContextHandoffDelivery.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as CodexInstallation from "../provider/CodexInstallation.ts";
@@ -1764,6 +1772,368 @@ it.live(
           ).pipe(
             Layer.provideMerge(
               ServerConfig.layerTest(process.cwd(), { prefix: "t3-gateway-codex-usage-" }),
+            ),
+            Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        ),
+      );
+    }),
+);
+
+it.live(
+  "refuses file-kind image attachments on both harnesses and refuses images before Codex handoff injection",
+  () =>
+    Effect.gen(function* () {
+      const claudeOpens: Claude.ClaudeAgentSdkQueryOpenInput[] = [];
+      const injectedRequests: unknown[] = [];
+      const turnStartRequests: unknown[] = [];
+
+      const claudeRunner = Layer.mock(Claude.ClaudeAgentSdkQueryRunner, {
+        allocateSessionId: Effect.sync(() => SecureRandom.uuidV4Unsafe()),
+        assertComplete: Effect.void,
+        open: (input) =>
+          Effect.sync(() => {
+            claudeOpens.push(input);
+          }).pipe(
+            Effect.andThen(
+              new Claude.ClaudeAgentSdkQueryRunnerError({
+                method: "open",
+                cause: "Unexpected Claude launch during image refusal test.",
+              }),
+            ),
+          ),
+      });
+
+      const codexClientFactory = Layer.succeed(Codex.CodexAppServerClientFactory, {
+        open: () =>
+          Effect.gen(function* () {
+            const nativeThreadId = "thread-gateway-image-refusal";
+            const closed = yield* Deferred.make<never, CodexError.CodexAppServerError>();
+            const requestImpl = (method: string, params?: unknown) => {
+              if (method === "config/read") {
+                return Effect.succeed({ config: { mcp_servers: {} } });
+              }
+              if (method === "initialize") {
+                return Effect.succeed({
+                  userAgent: "T3 Code/0.171.0-alpha.13",
+                  codexHome: "/fixture/codex",
+                  platformFamily: "unix",
+                  platformOs: "macos",
+                });
+              }
+              if (method === "thread/start") {
+                return Effect.succeed({
+                  thread: {
+                    id: nativeThreadId,
+                    sessionId: nativeThreadId,
+                    projectId: null,
+                    forkedFromId: null,
+                    preview: "",
+                    ephemeral: false,
+                    modelProvider: "openai",
+                    createdAt: 1_782_622_440,
+                    updatedAt: 1_782_622_440,
+                    status: { type: "idle" },
+                    path: `/fixture/${nativeThreadId}.jsonl`,
+                    cwd: process.cwd(),
+                    cliVersion: "0.171.0-alpha.13",
+                    source: "vscode",
+                    threadSource: null,
+                    agentNickname: null,
+                    agentRole: null,
+                    gitInfo: null,
+                    name: null,
+                    turns: [],
+                  },
+                  model: "glm-5.3",
+                  modelProvider: "openai",
+                  serviceTier: null,
+                  cwd: process.cwd(),
+                  instructionSources: [],
+                  approvalPolicy: "on-request",
+                  approvalsReviewer: "user",
+                  sandbox: { type: "workspaceWrite", writableRoots: [], networkAccess: false },
+                  reasoningEffort: "medium",
+                });
+              }
+              if (method === "thread/inject_items") {
+                injectedRequests.push(params);
+                return Effect.succeed({});
+              }
+              if (method === "turn/start") {
+                turnStartRequests.push(params);
+                return Effect.succeed({
+                  turn: { id: "turn-unexpected", items: [], status: "inProgress", error: null },
+                });
+              }
+              return Effect.succeed({});
+            };
+            const client: CodexClient.CodexAppServerClient["Service"] = {
+              raw: {
+                request: (method: string, params?: unknown) => requestImpl(method, params),
+                notify: () => Effect.void,
+              } as unknown as CodexClient.CodexAppServerClient["Service"]["raw"],
+              awaitTermination: Deferred.await(closed),
+              request: ((method: string, params?: unknown) =>
+                requestImpl(
+                  method,
+                  params,
+                )) as CodexClient.CodexAppServerClient["Service"]["request"],
+              notify: () => Effect.void,
+              handleServerRequest: () => Effect.void,
+              handleServerNotification: () => Effect.void,
+              handleUnknownServerRequest: () => Effect.void,
+              handleUnknownServerNotification: () => Effect.void,
+            };
+            return client;
+          }),
+      });
+
+      const versionStub = Layer.succeed(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) => {
+          if (!ChildProcess.isStandardCommand(command) || command.args.join(" ") !== "--version") {
+            return Effect.die("Only the fixture version probe may spawn.");
+          }
+          const isClaude = command.command.includes("claude");
+          return Effect.succeed(
+            versionProcess(isClaude ? "2.1.330 (Claude Code)" : "codex-cli 0.171.0-alpha.13"),
+          );
+        }),
+      );
+
+      const claudeInstanceId = ProviderInstanceId.make("model-gateway-claude-img");
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const config = yield* ServerConfig.ServerConfig;
+        const store = yield* ServerSecretStore.ServerSecretStore;
+        const gateway = yield* ModelGateway.ModelGateway;
+        yield* store.set(
+          "model-gateway-glm",
+          new TextEncoder().encode(SecureRandom.uuidV4Unsafe()),
+        );
+
+        const pngAttachment: ChatAttachment = {
+          type: "image",
+          id: "gateway-img-1",
+          name: "screenshot.png",
+          mimeType: "image/png",
+          sizeBytes: 4,
+        };
+        const filePngAttachment: ChatAttachment = {
+          type: "file",
+          id: "gateway-file-img-1",
+          name: "document-photo.png",
+          mimeType: "image/png",
+          sizeBytes: 4,
+        };
+        const fileSvgAttachment: ChatAttachment = {
+          type: "file",
+          id: "gateway-file-svg-1",
+          name: "diagram.svg",
+          mimeType: "image/svg+xml",
+          sizeBytes: 4,
+        };
+        const textFileAttachment: ChatAttachment = {
+          type: "file",
+          id: "gateway-file-txt-1",
+          name: "notes.txt",
+          mimeType: "text/plain",
+          sizeBytes: 4,
+        };
+        for (const attachment of [pngAttachment, filePngAttachment]) {
+          const savedPath = resolveAttachmentPath({
+            attachmentsDir: config.attachmentsDir,
+            attachment,
+          });
+          if (savedPath === null) throw new Error("Expected a saved attachment path.");
+          yield* fs.makeDirectory(path.dirname(savedPath), { recursive: true });
+          yield* fs.writeFile(savedPath, new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+        }
+
+        // 1. Claude gateway preset refuses file-kind image attachments up front before launching.
+        const claudeInstance = yield* GatewayProviderInstance.create(
+          claudeInstanceId,
+          claudePreset,
+        );
+        const claudeRuntimePolicy = { ...sessionInput.runtimePolicy, cwd: config.baseDir };
+        const claudeModelSelection = { instanceId: claudeInstanceId, model: "glm-5.3" };
+        const claudeSessionInput = {
+          ...sessionInput,
+          modelSelection: claudeModelSelection,
+          runtimePolicy: claudeRuntimePolicy,
+        };
+        const claudeSession =
+          yield* claudeInstance.orchestrationAdapter.openSession(claudeSessionInput);
+        const claudeThread = yield* claudeSession.ensureThread(claudeSessionInput);
+        for (const attachment of [filePngAttachment, fileSvgAttachment]) {
+          const baseTurn = claudeTurn(claudeThread, claudeRuntimePolicy);
+          const result = yield* claudeSession
+            .startTurn({
+              ...baseTurn,
+              modelSelection: claudeModelSelection,
+              appThread: {
+                ...baseTurn.appThread,
+                providerInstanceId: claudeInstanceId,
+                modelSelection: claudeModelSelection,
+              },
+              message: { ...baseTurn.message, attachments: [attachment] },
+            })
+            .pipe(Effect.result);
+          expect(Result.isFailure(result)).toBe(true);
+          if (Result.isFailure(result)) {
+            expect(result.failure._tag).toBe("ProviderAdapterProtocolError");
+            if (result.failure._tag === "ProviderAdapterProtocolError") {
+              expect(result.failure.detail).toBe(
+                "Images are unavailable on model gateway presets.",
+              );
+            }
+          }
+        }
+        const claudeSteerResult = yield* claudeSession
+          .steerTurn({
+            threadId: claudeSessionInput.threadId,
+            runId: RunId.make("fixture-run"),
+            providerThread: claudeThread,
+            providerTurnId: ProviderTurnId.make("fixture-turn"),
+            message: {
+              ...claudeTurn(claudeThread, claudeRuntimePolicy).message,
+              attachments: [filePngAttachment],
+            },
+            modelSelection: claudeModelSelection,
+          })
+          .pipe(Effect.result);
+        expect(Result.isFailure(claudeSteerResult)).toBe(true);
+        if (
+          Result.isFailure(claudeSteerResult) &&
+          claudeSteerResult.failure._tag === "ProviderAdapterProtocolError"
+        ) {
+          expect(claudeSteerResult.failure.detail).toBe(
+            "Images are unavailable on model gateway presets.",
+          );
+        }
+        expect(claudeOpens).toHaveLength(0);
+        expect(gateway.boundPort()).toBeUndefined();
+
+        // 2. Codex gateway preset refuses images (including file-kind images) in prepareStartTurn
+        //    before pending handoffs are injected or persisted.
+        const codexInstance = yield* GatewayProviderInstance.create(instanceId, preset);
+        const codexRuntimePolicy = { ...sessionInput.runtimePolicy, cwd: config.baseDir };
+        const codexSessionInput = { ...sessionInput, runtimePolicy: codexRuntimePolicy };
+        const codexSession =
+          yield* codexInstance.orchestrationAdapter.openSession(codexSessionInput);
+        const codexThread = yield* codexSession.ensureThread(codexSessionInput);
+        expect(codexSession.prepareStartTurn).toBeDefined();
+        expect(codexSession.injectHistory).toBeDefined();
+
+        const now = DateTime.makeUnsafe("2026-01-01T00:00:00Z");
+        const pendingHandoff: OrchestrationV2ContextHandoff = {
+          id: ContextHandoffId.make("handoff:gateway-image"),
+          threadId: codexSessionInput.threadId,
+          targetRunId: RunId.make("fixture-run"),
+          fromProviderThreadIds: [],
+          toProviderThreadId: codexThread.id,
+          coveredRunOrdinals: { from: 1, to: 1 },
+          strategy: "full_thread_summary",
+          status: "ready",
+          summaryMessageId: null,
+          summaryText: "",
+          history: {
+            messages: [
+              {
+                itemId: TurnItemId.make("item:prior"),
+                role: "user",
+                text: "Prior conversation context",
+                threadId: codexSessionInput.threadId,
+                runId: RunId.make("run:prior"),
+                providerThreadId: ProviderThreadId.make("provider-thread:prior"),
+                status: "completed",
+                kind: "user_message",
+              },
+            ],
+            coverage: "Historical context.",
+            omittedItems: 0,
+          },
+          createdByProviderInstanceId: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        const persistedHandoffs: OrchestrationV2ContextHandoff[] = [];
+        for (const attachment of [pngAttachment, filePngAttachment]) {
+          const baseTurn = claudeTurn(codexThread, codexRuntimePolicy);
+          const turn = {
+            ...baseTurn,
+            message: { ...baseTurn.message, attachments: [attachment] },
+          };
+          const outcome = yield* Effect.gen(function* () {
+            const prepared = yield* codexSession.prepareStartTurn!(turn);
+            yield* deliverContextHandoffs({
+              handoffs: [pendingHandoff],
+              providerThread: codexThread,
+              budget: 100_000,
+              alreadyDeliveredItemIds: new Set(),
+              inject: (history) =>
+                codexSession.injectHistory!({ providerThread: codexThread, ...history }),
+              persist: (handoff) =>
+                Effect.sync(() => {
+                  persistedHandoffs.push(handoff);
+                }),
+            });
+            yield* codexSession.startTurn(prepared);
+          }).pipe(Effect.result);
+
+          expect(Result.isFailure(outcome)).toBe(true);
+          if (Result.isFailure(outcome)) {
+            expect(outcome.failure._tag).toBe("ProviderAdapterProtocolError");
+            if (outcome.failure._tag === "ProviderAdapterProtocolError") {
+              expect(outcome.failure.detail).toBe(
+                "Images are unavailable on model gateway presets.",
+              );
+            }
+          }
+          expect(injectedRequests).toHaveLength(0);
+          expect(persistedHandoffs).toHaveLength(0);
+          expect(turnStartRequests).toHaveLength(0);
+        }
+
+        // Non-image files still pass prepareStartTurn without error.
+        const textTurn = {
+          ...claudeTurn(codexThread, codexRuntimePolicy),
+          message: {
+            ...claudeTurn(codexThread, codexRuntimePolicy).message,
+            attachments: [textFileAttachment],
+          },
+        };
+        const preparedText = yield* codexSession.prepareStartTurn!(textTurn).pipe(Effect.result);
+        expect(Result.isSuccess(preparedText)).toBe(true);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            claudeRunner,
+            codexClientFactory,
+            versionStub,
+            ModelGateway.layer,
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            ProviderInstallationGate.layer,
+            PortScanner.layerTest,
+            Layer.mock(CodexInstallation.CodexInstallation)({
+              managedDirectory: "/fixture/managed",
+            }),
+            GatewayCredentials.layer.pipe(Layer.provideMerge(ServerSecretStore.layer)),
+            ServerSettingsService.layerTest({
+              providerInstances: {
+                [instanceId]: { ...preset, driver: MODEL_GATEWAY_DRIVER },
+                [claudeInstanceId]: { ...claudePreset, driver: MODEL_GATEWAY_DRIVER },
+              },
+            }),
+            Layer.succeed(SpawnExecutableResolution, (command) => `/fixture/${command}`),
+            Layer.succeed(HostProcess.Environment, {}),
+          ).pipe(
+            Layer.provideMerge(
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-gateway-image-refusal-" }),
             ),
             Layer.provideMerge(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
           ),

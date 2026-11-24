@@ -656,7 +656,7 @@ export function useComposerSend(input: ComposerSendInput) {
       });
       const imageBlockReason = gatewayImageBlockReason(
         sendCtx.selectedModelSelection.instanceId,
-        snapshot.images.length > 0,
+        snapshot.attachments,
       );
       if (imageBlockReason) {
         setThreadError(activeThread.id, m(imageBlockReason));
@@ -818,10 +818,10 @@ export function useComposerSend(input: ComposerSendInput) {
         previewAnnotations: sendContextPreviewAnnotations,
         direct: directAnnotation,
       });
-    const imageBlockReason = gatewayImageBlockReason(
-      ctxSelectedModelSelection.instanceId,
-      composerImages.length > 0,
-    );
+    const imageBlockReason = gatewayImageBlockReason(ctxSelectedModelSelection.instanceId, [
+      ...composerImages,
+      ...composerFiles,
+    ]);
     if (multipleModelSelections === null && imageBlockReason) {
       setThreadError(activeThread.id, m(imageBlockReason));
       return;
@@ -1090,7 +1090,7 @@ export function useComposerSend(input: ComposerSendInput) {
       }
       const imageBlockReason = gatewayImageBlockReason(
         resolved.selection.instanceId,
-        sendSnapshot.images.length > 0,
+        sendSnapshot.attachments,
       );
       if (imageBlockReason) {
         setThreadError(threadIdForSend, m(imageBlockReason));

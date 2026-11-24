@@ -12,6 +12,7 @@ import {
   type ServerProviderCapabilities,
   TextGenerationError,
 } from "@t3tools/contracts";
+import { isImageAttachment } from "@t3tools/provider-core/server/attachmentPrompt";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import { defaultProviderContinuationIdentity } from "@t3tools/provider-core/server/driver";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -515,7 +516,7 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
   ) =>
     (input.modelSelection === undefined ? Effect.void : checkSelection(input.modelSelection)).pipe(
       Effect.andThen(
-        input.message.attachments.some((attachment) => attachment.type === "image")
+        input.message.attachments.some(isImageAttachment)
           ? Effect.fail(
               new ProviderAdapter.ProviderAdapterProtocolError({
                 driver,
@@ -558,12 +559,19 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
         yield* checkSelection(input.modelSelection);
         const session = yield* adapter.openSession(input);
         const { compactThread: _compactThread, ...base } = session;
+        const prepareStartTurn = session.prepareStartTurn;
         return {
           ...base,
           getModelContextWindow: (selection) => {
             const route = findGatewayRoute(preset, selection.model);
             return Result.isSuccess(route) ? route.success.contextWindow : undefined;
           },
+          ...(prepareStartTurn === undefined
+            ? {}
+            : {
+                prepareStartTurn: (input) =>
+                  checkTurn(input).pipe(Effect.andThen(() => prepareStartTurn(input))),
+              }),
           startTurn: (input) => checkTurn(input).pipe(Effect.andThen(session.startTurn(input))),
           steerTurn: (input) => checkTurn(input).pipe(Effect.andThen(session.steerTurn(input))),
           ...(session.applyModelSelection === undefined

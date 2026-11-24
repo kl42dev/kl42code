@@ -185,10 +185,28 @@ describe("gateway settings", () => {
     expect(gatewaySetupShowsKey("conflict", false)).toBe(false);
   });
 
-  it("blocks image sends only for a preset", () => {
-    expect(gatewayImageBlockReason(claudeId, false)).toBeUndefined();
-    expect(gatewayImageBlockReason(ProviderInstanceId.make("claudeAgent"), true)).toBeUndefined();
-    expect(mFallback(gatewayImageBlockReason(claudeId, true)!)).toMatch(/remove the images/i);
+  it("blocks image sends, including file-kind image attachments, only for a preset", () => {
+    const ordinaryId = ProviderInstanceId.make("claudeAgent");
+    const imageAttachment = { type: "image", mimeType: "image/png" };
+    const fileImageAttachment = { type: "file", mimeType: "image/png" };
+    const svgFileAttachment = { type: "file", mimeType: "IMAGE/SVG+XML" };
+    const pdfFileAttachment = { type: "file", mimeType: "application/pdf" };
+    const unknownAttachment = { type: "future-kind", mimeType: "image/png" };
+
+    expect(gatewayImageBlockReason(claudeId, [])).toBeUndefined();
+    expect(gatewayImageBlockReason(claudeId, [pdfFileAttachment])).toBeUndefined();
+    expect(gatewayImageBlockReason(claudeId, [unknownAttachment])).toBeUndefined();
+    expect(gatewayImageBlockReason(ordinaryId, [imageAttachment])).toBeUndefined();
+    expect(gatewayImageBlockReason(ordinaryId, [fileImageAttachment])).toBeUndefined();
+    expect(mFallback(gatewayImageBlockReason(claudeId, [imageAttachment])!)).toMatch(
+      /remove the images/i,
+    );
+    expect(mFallback(gatewayImageBlockReason(claudeId, [fileImageAttachment])!)).toMatch(
+      /remove the images/i,
+    );
+    expect(
+      mFallback(gatewayImageBlockReason(claudeId, [pdfFileAttachment, svgFileAttachment])!),
+    ).toMatch(/remove the images/i);
   });
 
   it.each([

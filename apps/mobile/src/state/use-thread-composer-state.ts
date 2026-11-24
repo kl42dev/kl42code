@@ -743,10 +743,7 @@ export function useThreadComposerState(input: {
       return null;
     }
     const modelSelection = draft.modelSelection ?? thread.modelSelection;
-    const imageBlockReason = gatewayImageBlockReason(
-      modelSelection.instanceId,
-      attachments.some((attachment) => attachment.type === "image"),
-    );
+    const imageBlockReason = gatewayImageBlockReason(modelSelection.instanceId, attachments);
     if (imageBlockReason) {
       Dialog.alert(m(gatewayImagesUnavailableMessage), m(imageBlockReason));
       return null;
