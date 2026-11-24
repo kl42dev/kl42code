@@ -93,4 +93,22 @@ describe("TeamHostWorkspace", () => {
       expect(onRefresh).toHaveBeenCalledOnce();
     }
   });
+
+  it("hides Team Host Tools inventory immediately when the workspace leaves connected phase on lease expiry", async () => {
+    const { workspace } = makeWorkspace({ profile: "viewer" });
+    await using screen = await render(<TeamHostWorkspace workspace={workspace} close={vi.fn()} />);
+
+    await userEvent.click(screen.getByRole("button", { name: "Shared team thread" }));
+    await userEvent.click(screen.getByRole("button", { name: "Tools" }));
+    await expect.element(screen.getByText("T3 tool groups")).toBeVisible();
+
+    const expiredWorkspace: TeamHostWorkspaceView = {
+      ...workspace,
+      phase: "connecting",
+    };
+    await screen.rerender(<TeamHostWorkspace workspace={expiredWorkspace} close={vi.fn()} />);
+
+    await expect.element(screen.getByText("Connecting…")).toBeVisible();
+    await expect.element(screen.getByText("T3 tool groups")).not.toBeInTheDocument();
+  });
 });

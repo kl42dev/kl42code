@@ -5,6 +5,7 @@ import {
   MessageId,
   ORCHESTRATION_V2_WS_METHODS,
   THREAD_TOOLS_READ_METHOD,
+  ThreadId,
   type OrchestrationV2Command,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ThreadStreamItem,
@@ -743,6 +744,7 @@ describe("team host settings", () => {
         }> = [];
         let nextSnapshot: ThreadToolsSnapshot = {
           ...threadToolsReadFixtures.teamViewer.state.snapshot,
+          threadId: v2ThreadId,
           sampledAt: 1_700_000_001_000,
         };
         const readThreadTools: TeamHostThreadToolsReader = ({
@@ -816,6 +818,7 @@ describe("team host settings", () => {
         // Same-profile renewal keeps workspace.key for the open thread, but issues a fresh tools atom and fresh read.
         nextSnapshot = {
           ...threadToolsReadFixtures.teamViewer.state.snapshot,
+          threadId: v2ThreadId,
           sampledAt: 1_700_000_002_000,
         };
         const lease2 = yield* queueLease({
@@ -856,6 +859,7 @@ describe("team host settings", () => {
         // Profile replacement clears Lease 2's settled atom and binds Lease 3 to its own atom and session.
         nextSnapshot = {
           ...threadToolsReadFixtures.teamOperator.state.snapshot,
+          threadId: v2ThreadId,
           sampledAt: 1_700_000_003_000,
         };
         const lease3 = yield* queueLease({
@@ -1040,6 +1044,7 @@ describe("team host settings", () => {
           status: "ready",
           snapshot: {
             ...threadToolsReadFixtures.teamViewer.state.snapshot,
+            threadId: v2ThreadId,
             sampledAt: 1_700_000_011_000,
           },
         });
@@ -1086,6 +1091,7 @@ describe("team host settings", () => {
           status: "ready",
           snapshot: {
             ...threadToolsReadFixtures.teamViewer.state.snapshot,
+            threadId: v2ThreadId,
             sampledAt: 1_700_000_012_000,
           },
         });
@@ -1119,6 +1125,7 @@ describe("team host settings", () => {
           status: "ready",
           snapshot: {
             ...threadToolsReadFixtures.teamViewer.state.snapshot,
+            threadId: v2ThreadId,
             sampledAt: 1_700_000_013_000,
           },
         });
@@ -1137,6 +1144,7 @@ describe("team host settings", () => {
           status: "ready",
           snapshot: {
             ...threadToolsReadFixtures.teamOperator.state.snapshot,
+            threadId: v2ThreadId,
             sampledAt: 1_700_000_014_000,
           },
         });
@@ -1187,9 +1195,23 @@ describe("team host settings", () => {
             ...v2ThreadShell,
             ...(summary === undefined ? {} : { toolkitPolicySummary: summary }),
           }) as typeof v2ThreadShell;
-        const snapshotFor = (sampledAt: number): ThreadToolsSnapshot => ({
+        const snapshotFor = (
+          sampledAt: number,
+          summary?: ToolkitPolicySummary,
+        ): ThreadToolsSnapshot => ({
           ...threadToolsReadFixtures.teamViewer.state.snapshot,
+          threadId: v2ThreadId,
           sampledAt,
+          policy:
+            summary === undefined
+              ? threadToolsReadFixtures.teamViewer.state.snapshot.policy
+              : {
+                  revision: summary.revision,
+                  off: summary.off,
+                  unknownOffCount: summary.unknownOffCount,
+                  restrictedWork: summary.restrictedWork,
+                  edit: "read_only",
+                },
         });
 
         const runRemovalOrderCase = Effect.fn("TestTeamHostSettings.runRemovalOrderCase")(
@@ -1200,6 +1222,7 @@ describe("team host settings", () => {
             const shellItems = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
             const threadItems = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
             let readCount = 0;
+            let currentSummary: ToolkitPolicySummary | undefined = input.initialSummary;
             let pendingRead: Deferred.Deferred<{
               readonly status: "ready";
               readonly snapshot: ThreadToolsSnapshot;
@@ -1214,7 +1237,10 @@ describe("team host settings", () => {
                   pendingRead = null;
                   return yield* Deferred.await(gate);
                 }
-                return { status: "ready", snapshot: snapshotFor(1_700_000_000_000 + call * 1_000) };
+                return {
+                  status: "ready",
+                  snapshot: snapshotFor(1_700_000_000_000 + call * 1_000, currentSummary),
+                };
               });
 
             const { registry, settings, queueLease, when } = yield* setupRealTeamHostTools({
@@ -1310,6 +1336,7 @@ describe("team host settings", () => {
             expect(readCount).toBe(1);
 
             // Publish removal on the first stream at sequence 20 while the other stream stays at seq 10/11.
+            currentSummary = undefined;
             if (input.order === "shell-first") {
               yield* Queue.offer(shellItems, {
                 kind: "thread.updated",
@@ -1385,6 +1412,7 @@ describe("team host settings", () => {
               ...input.initialSummary,
               revision: input.initialSummary.revision + 1,
             };
+            currentSummary = reappliedSummary;
             const obsoleteGate = yield* Deferred.make<{
               readonly status: "ready";
               readonly snapshot: ThreadToolsSnapshot;
@@ -1409,6 +1437,7 @@ describe("team host settings", () => {
             });
             expect(yield* Queue.take(startedReads)).toBe(3);
 
+            currentSummary = undefined;
             if (input.order === "shell-first") {
               yield* Queue.offer(shellItems, {
                 kind: "thread.updated",
@@ -1546,6 +1575,150 @@ describe("team host settings", () => {
           removalCount: 0,
         });
         expect(legacyReads).toBe(1);
+      }),
+  );
+
+  it.effect(
+    "suppresses delayed earlier shell revisions and blocks missing native ancestors on Team Host through the shared controller",
+    () =>
+      Effect.gen(function* () {
+        const rev1Summary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 1,
+          off: ["browser"],
+          unknownOffCount: 0,
+          restrictedWork: "inactive",
+        };
+        const rev2Summary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 2,
+          off: ["browser"],
+          unknownOffCount: 0,
+          restrictedWork: "active",
+        };
+        const missingIntermediateId = ThreadId.make("team-missing-parent");
+        const strandedGrandchildId = ThreadId.make("team-stranded-grandchild");
+        const strandedGrandchildShell = {
+          ...v2ThreadShell,
+          id: strandedGrandchildId,
+          title: "Stranded native grandchild",
+          creationSource: "provider" as const,
+          lineage: {
+            rootThreadId: v2ThreadId,
+            parentThreadId: missingIntermediateId,
+            relationshipToParent: "subagent" as const,
+          },
+        };
+        const shellItems = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
+        const threadItems = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+        const requestedThreadIds: Array<ThreadId> = [];
+        let activeSummary: ToolkitPolicySummary | undefined = rev2Summary;
+        const { registry, settings, queueLease, when } = yield* setupRealTeamHostTools({
+          readThreadTools: ({ threadId }) =>
+            Effect.sync(() => {
+              requestedThreadIds.push(threadId);
+              return {
+                status: "ready",
+                snapshot: {
+                  ...threadToolsReadFixtures.teamViewer.state.snapshot,
+                  threadId,
+                  sampledAt: 1_700_000_200_000 + requestedThreadIds.length * 1_000,
+                  policy:
+                    activeSummary === undefined
+                      ? threadToolsReadFixtures.teamViewer.state.snapshot.policy
+                      : {
+                          revision: activeSummary.revision,
+                          off: activeSummary.off,
+                          unknownOffCount: activeSummary.unknownOffCount,
+                          restrictedWork: activeSummary.restrictedWork,
+                          edit: "read_only",
+                        },
+                },
+              };
+            }),
+        });
+        yield* queueLease({
+          permissions: viewerAccess.permissions,
+          shellItems,
+          threadItems,
+        });
+        const listed = (yield* when((view) => view.status === "ready" && view.rows.length === 1))
+          .rows[0]!;
+        yield* Effect.promise(() => settings.connect(registry, listed.target));
+        const row = (yield* when((view) => view.rows[0]?.phase === "connected")).rows[0]!;
+        const workspace = settings.workspace(registry, row)!;
+
+        yield* Queue.offer(shellItems, {
+          kind: "snapshot",
+          snapshot: {
+            ...v2ShellSnapshot,
+            snapshotSequence: 10,
+            threads: [
+              { ...v2ThreadShell, toolkitPolicySummary: rev2Summary } as typeof v2ThreadShell,
+              strandedGrandchildShell,
+            ],
+          },
+        });
+        yield* Queue.offer(threadItems, {
+          kind: "snapshot",
+          snapshotSequence: 10,
+          projection: {
+            ...v2Projection,
+            thread: {
+              ...v2Projection.thread,
+              toolkitPolicySummary: rev2Summary,
+            } as typeof v2Projection.thread,
+          },
+        });
+        yield* AtomRegistry.mount(registry, workspace.shell);
+        yield* AtomRegistry.mount(registry, workspace.thread(v2ThreadId));
+        const summaryAtom = workspace.toolsSummary(v2ThreadId);
+        yield* AtomRegistry.mount(registry, summaryAtom);
+        const toolsAtom = workspace.tools(v2ThreadId, true);
+        yield* AtomRegistry.mount(registry, toolsAtom);
+        yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+          Stream.filter((state) => state.status === "ready"),
+          Stream.runHead,
+        );
+        expect(requestedThreadIds).toEqual([v2ThreadId]);
+
+        // Detail removes summary at seq 20; delayed earlier shell update (rev 1 at seq 11) arrives after.
+        activeSummary = undefined;
+        yield* Queue.offer(threadItems, {
+          kind: "event",
+          sequence: 20,
+          event: {
+            id: EventId.make("evt-team-remove-20"),
+            type: "thread.metadata-updated",
+            threadId: v2ThreadId,
+            occurredAt: v2Now,
+            payload: v2Projection.thread,
+          },
+        });
+        yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+          Stream.filter(
+            (state) => state.status === "ready" && state.snapshot.sampledAt === 1_700_000_202_000,
+          ),
+          Stream.runHead,
+        );
+        expect(requestedThreadIds).toEqual([v2ThreadId, v2ThreadId]);
+
+        // Delayed earlier shell rev 1 at seq 11 MUST NOT resurrect the summary or issue another read.
+        yield* Queue.offer(shellItems, {
+          kind: "thread.updated",
+          sequence: 11,
+          location: "active",
+          thread: { ...v2ThreadShell, toolkitPolicySummary: rev1Summary } as typeof v2ThreadShell,
+        });
+        yield* Effect.isSuccess(row.handle!.run(Effect.void));
+        expect(registry.get(summaryAtom).summary).toBeUndefined();
+        expect(requestedThreadIds).toEqual([v2ThreadId, v2ThreadId]);
+
+        // Provider-native grandchild with missing intermediate ancestor settles to unattributable with 0 reads.
+        const strandedAtom = workspace.tools(strandedGrandchildId, true);
+        yield* AtomRegistry.mount(registry, strandedAtom);
+        expect(registry.get(strandedAtom)).toEqual({ status: "unattributable" });
+        expect(requestedThreadIds).toEqual([v2ThreadId, v2ThreadId]);
       }),
   );
 });

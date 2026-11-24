@@ -6,6 +6,14 @@ import {
   type ThreadToolsGroupId,
 } from "@t3tools/contracts";
 import {
+  INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER,
+  advanceToolkitPolicySummaryTracker,
+  resolveThreadToolsTarget,
+  selectLinkedThreadToolsState,
+  selectThreadToolkitPolicySummary,
+  type ThreadToolsLineageLookupRow,
+} from "@t3tools/client-runtime/state/thread-tools";
+import {
   threadToolsFutureDescriptorFixture,
   threadToolsReadFixtures,
   threadToolsRevisionFixture,
@@ -21,17 +29,9 @@ import {
   presentDirectToolsSnapshot,
   presentLinkedToolsSummary,
   presentThreadToolsState,
-  readOptionalToolkitPolicySummary,
   resolveDirectFixtureState,
-  resolveDirectToolsReadiness,
-  resolveThreadToolsCapability,
-  resolveThreadToolsGrant,
-  resolveThreadToolsTarget,
-  selectDirectToolkitPolicySummary,
-  selectLinkedThreadToolsState,
   shouldStackToolsRow,
   THREAD_TOOLS_COPY,
-  type NativeChildAttributionThread,
 } from "./agentTools.logic";
 
 const decodeSnapshot = Schema.decodeUnknownSync(ThreadToolsSnapshot);
@@ -42,6 +42,7 @@ describe("agentTools.logic", () => {
       "loading",
       "unsupported",
       "forbidden",
+      "unattributable",
       "read_only",
       "linked_summary",
       "linked_unknown",
@@ -60,7 +61,7 @@ describe("agentTools.logic", () => {
     }
   });
 
-  it("gates direct reads independently on expansion, capability v1, and orchestration:read scope", () => {
+  it("gates direct fixtures on expansion, capability v1, and orchestration:read scope and never leaks owner data", () => {
     expect(resolveDirectFixtureState(threadToolsReadFixtures.ownerWarm, false)).toEqual({
       status: "collapsed",
     });
@@ -76,79 +77,6 @@ describe("agentTools.logic", () => {
     expect(resolveDirectFixtureState(threadToolsReadFixtures.ownerWarm, true)).toEqual(
       threadToolsReadFixtures.ownerWarm.state,
     );
-
-    // Capability resolution distinguishes missing/loading config from loaded legacy config.
-    expect(resolveThreadToolsCapability(null)).toBe("unknown");
-    expect(resolveThreadToolsCapability(undefined)).toBe("unknown");
-    expect(resolveThreadToolsCapability({ environment: { capabilities: {} } })).toBe("unsupported");
-    expect(
-      resolveThreadToolsCapability({
-        environment: { capabilities: { threadToolsReadVersion: 2 } },
-      }),
-    ).toBe("unsupported");
-    expect(
-      resolveThreadToolsCapability({
-        environment: { capabilities: { threadToolsReadVersion: 1 } },
-      }),
-    ).toBe("supported");
-
-    // Grant resolution distinguishes pending session from confirmed denial.
-    expect(resolveThreadToolsGrant({ hasReadScope: false, readScopeDenied: false })).toBe(
-      "unknown",
-    );
-    expect(resolveThreadToolsGrant({ hasReadScope: false, readScopeDenied: true })).toBe(
-      "forbidden",
-    );
-    expect(resolveThreadToolsGrant({ hasReadScope: true, readScopeDenied: false })).toBe("granted");
-
-    // Pending config or pending auth session reports loading rather than Update required / No access.
-    expect(
-      resolveDirectToolsReadiness({
-        expanded: true,
-        capability: "unknown",
-        grant: "unknown",
-      }),
-    ).toEqual({ status: "loading" });
-    expect(
-      resolveDirectToolsReadiness({
-        expanded: true,
-        capability: "supported",
-        grant: "unknown",
-      }),
-    ).toEqual({ status: "loading" });
-    expect(
-      resolveDirectToolsReadiness({
-        expanded: true,
-        capability: "unsupported",
-        grant: "unknown",
-      }),
-    ).toEqual({ status: "unsupported" });
-  });
-
-  it("drops owner-only payloads immediately on grant downgrade or collapse", () => {
-    expect(
-      resolveDirectToolsReadiness({
-        expanded: true,
-        capability: "supported",
-        grant: "forbidden",
-      }),
-    ).toEqual({ status: "forbidden" });
-
-    expect(
-      resolveDirectToolsReadiness({
-        expanded: true,
-        capability: "unsupported",
-        grant: "granted",
-      }),
-    ).toEqual({ status: "unsupported" });
-
-    expect(
-      resolveDirectToolsReadiness({
-        expanded: false,
-        capability: "supported",
-        grant: "granted",
-      }),
-    ).toEqual({ status: "collapsed" });
 
     // Without orchestration:read on a direct fixture, owner data is never returned.
     expect(
@@ -172,7 +100,7 @@ describe("agentTools.logic", () => {
       ),
     ).toEqual(threadToolsReadFixtures.scopedDirect.state);
 
-    // Linked selector matches C's contract cleanly.
+    // Linked selector matches shared contract cleanly.
     expect(selectLinkedThreadToolsState({ expanded: false })).toEqual({ status: "collapsed" });
     expect(selectLinkedThreadToolsState({ expanded: true })).toEqual({ status: "linked" });
     expect(
@@ -344,14 +272,14 @@ describe("agentTools.logic", () => {
     expect(collapsed.badgeLabel).toBeNull();
   });
 
-  it("decodes optional toolkitPolicySummary from a thread payload safely", () => {
-    expect(readOptionalToolkitPolicySummary(null)).toBeUndefined();
-    expect(readOptionalToolkitPolicySummary({ id: "t1" })).toBeUndefined();
+  it("decodes optional toolkitPolicySummary from a thread payload safely via shared selector", () => {
+    expect(selectThreadToolkitPolicySummary(null)).toBeUndefined();
+    expect(selectThreadToolkitPolicySummary({ id: "t1" })).toBeUndefined();
     expect(
-      readOptionalToolkitPolicySummary({ toolkitPolicySummary: { bad: true } }),
+      selectThreadToolkitPolicySummary({ toolkitPolicySummary: { bad: true } }),
     ).toBeUndefined();
     expect(
-      readOptionalToolkitPolicySummary({
+      selectThreadToolkitPolicySummary({
         toolkitPolicySummary: {
           version: 1,
           revision: 2,
@@ -367,6 +295,39 @@ describe("agentTools.logic", () => {
       unknownOffCount: 1,
       restrictedWork: "active",
     });
+
+    // Unsupported policy edit copy stays read-only and never suggests switching.
+    const unsupportedPolicyView = presentDirectToolsSnapshot(
+      {
+        ...threadToolsReadFixtures.ownerWarm.state.snapshot,
+        policy: {
+          ...threadToolsReadFixtures.ownerWarm.state.snapshot.policy,
+          edit: "unsupported",
+        },
+      },
+      "en",
+      m,
+    );
+    expect(unsupportedPolicyView.policyReadOnlyNote).toBe(
+      "Tool inspection is read-only on this environment.",
+    );
+    expect(unsupportedPolicyView.policyReadOnlyNote.toLowerCase()).not.toContain("switch");
+
+    // Retained samples carry explicit sample time and connection generation provenance.
+    const stalePresented = presentThreadToolsState(threadToolsReadFixtures.stale.state, {
+      locale: "en",
+      resolve: m,
+    });
+    expect(stalePresented.retainedSampleNotice).toMatch(/Earlier sample.*#4/);
+    const errorWithPrevious = presentThreadToolsState(
+      {
+        status: "error",
+        reason: "unavailable",
+        previous: threadToolsReadFixtures.ownerWarm.state.snapshot,
+      },
+      { locale: "en", resolve: m },
+    );
+    expect(errorWithPrevious.retainedSampleNotice).toMatch(/Earlier sample.*#4/);
   });
 
   it("keeps native-child note visible and avoids double-mounting reads across sheet and column", () => {
@@ -511,7 +472,7 @@ describe("agentTools.logic", () => {
     expect(invalidTimeView.provider?.native.coverageNote).toBe("Partial");
   });
 
-  it("respects summary updates and removals across detail and shell streams in either delivery order", () => {
+  it("uses the shared policy-summary observer across detail and shell streams in either delivery order", () => {
     const browserOff = {
       version: 1 as const,
       revision: 2,
@@ -534,20 +495,27 @@ describe("agentTools.logic", () => {
       restrictedWork: "inactive" as const,
     };
 
+    const observe = (input: Parameters<typeof advanceToolkitPolicySummaryTracker>[1]) =>
+      advanceToolkitPolicySummaryTracker(INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER, input).observation;
+
     // Falls back to shell when detail is not loaded yet.
     expect(
-      selectDirectToolkitPolicySummary({
+      observe({
         detail: null,
         shell: { source: { toolkitPolicySummary: browserOff }, sequence: 10 },
       }),
-    ).toEqual({ summary: browserOff, present: true, source: "shell" });
+    ).toMatchObject({ summary: browserOff, present: true, source: "shell" });
 
     // Detail drops summary first while shell still holds stale revision: must NOT show stale 1 off.
-    const detailRemovedFirst = selectDirectToolkitPolicySummary({
-      detail: { thread: { id: "t1" }, sequence: 20 },
+    const detailRemovedFirst = observe({
+      detail: { source: { id: "t1" }, sequence: 20 },
       shell: { source: { toolkitPolicySummary: browserOff }, sequence: 10 },
     });
-    expect(detailRemovedFirst).toEqual({ summary: undefined, present: false, source: "detail" });
+    expect(detailRemovedFirst).toMatchObject({
+      summary: undefined,
+      present: false,
+      source: "detail",
+    });
     expect(
       presentThreadToolsState(
         { status: "collapsed" },
@@ -557,67 +525,67 @@ describe("agentTools.logic", () => {
 
     // Even without sequences, a loaded authoritative detail omitting the field never falls back to stale shell.
     expect(
-      selectDirectToolkitPolicySummary({
-        detail: { thread: { id: "t1" } },
+      observe({
+        detail: { source: { id: "t1" } },
         shell: { source: { toolkitPolicySummary: browserOff } },
       }),
-    ).toEqual({ summary: undefined, present: false, source: "detail" });
+    ).toMatchObject({ summary: undefined, present: false, source: "detail" });
 
     // Shell drops summary first while detail still holds an earlier sequence: newer shell removal wins.
     expect(
-      selectDirectToolkitPolicySummary({
-        detail: { thread: { toolkitPolicySummary: browserOff }, sequence: 10 },
+      observe({
+        detail: { source: { toolkitPolicySummary: browserOff }, sequence: 10 },
         shell: { source: { id: "t1" }, sequence: 20 },
       }),
-    ).toEqual({ summary: undefined, present: false, source: "shell" });
+    ).toMatchObject({ summary: undefined, present: false, source: "shell" });
 
     // Updates delivered on shell before detail, and on detail before shell.
     expect(
-      selectDirectToolkitPolicySummary({
-        detail: { thread: { toolkitPolicySummary: browserOff }, sequence: 10 },
+      observe({
+        detail: { source: { toolkitPolicySummary: browserOff }, sequence: 10 },
         shell: { source: { toolkitPolicySummary: updatedOff }, sequence: 15 },
       }),
-    ).toEqual({ summary: updatedOff, present: true, source: "shell" });
+    ).toMatchObject({ summary: updatedOff, present: true, source: "shell" });
     expect(
-      selectDirectToolkitPolicySummary({
-        detail: { thread: { toolkitPolicySummary: updatedOff }, sequence: 15 },
+      observe({
+        detail: { source: { toolkitPolicySummary: updatedOff }, sequence: 15 },
         shell: { source: { toolkitPolicySummary: browserOff }, sequence: 10 },
       }),
-    ).toEqual({ summary: updatedOff, present: true, source: "detail" });
+    ).toMatchObject({ summary: updatedOff, present: true, source: "detail" });
 
     // Removal of an explicitly present empty summary preserves the presence transition in both orders.
     expect(
-      selectDirectToolkitPolicySummary({
-        detail: { thread: { toolkitPolicySummary: emptySummary }, sequence: 10 },
+      observe({
+        detail: { source: { toolkitPolicySummary: emptySummary }, sequence: 10 },
         shell: { source: { toolkitPolicySummary: emptySummary }, sequence: 10 },
       }),
-    ).toEqual({ summary: emptySummary, present: true, source: "detail" });
+    ).toMatchObject({ summary: emptySummary, present: true, source: "detail" });
     expect(
-      selectDirectToolkitPolicySummary({
-        detail: { thread: { id: "t1" }, sequence: 12 },
+      observe({
+        detail: { source: { id: "t1" }, sequence: 12 },
         shell: { source: { toolkitPolicySummary: emptySummary }, sequence: 10 },
       }),
-    ).toEqual({ summary: undefined, present: false, source: "detail" });
+    ).toMatchObject({ summary: undefined, present: false, source: "detail" });
     expect(
-      selectDirectToolkitPolicySummary({
-        detail: { thread: { toolkitPolicySummary: emptySummary }, sequence: 10 },
+      observe({
+        detail: { source: { toolkitPolicySummary: emptySummary }, sequence: 10 },
         shell: { source: { id: "t1" }, sequence: 12 },
       }),
-    ).toEqual({ summary: undefined, present: false, source: "shell" });
+    ).toMatchObject({ summary: undefined, present: false, source: "shell" });
   });
 
-  it("resolves provider-native children to their owning thread target and flags unavailable attribution", () => {
+  it("resolves provider-native children through the shared resolver and presents unavailable attribution", () => {
     const ownerId = ThreadId.make("owner-thread");
     const childId = ThreadId.make("native-child-thread");
     const grandChildId = ThreadId.make("native-grandchild-thread");
     const orphanId = ThreadId.make("native-orphan-thread");
 
-    const ownerThread: NativeChildAttributionThread = {
+    const ownerThread: ThreadToolsLineageLookupRow = {
       id: ownerId,
       creationSource: "mobile",
       lineage: { rootThreadId: ownerId, parentThreadId: null, relationshipToParent: null },
     };
-    const childThread: NativeChildAttributionThread = {
+    const childThread: ThreadToolsLineageLookupRow = {
       id: childId,
       creationSource: "provider",
       lineage: {
@@ -626,7 +594,7 @@ describe("agentTools.logic", () => {
         relationshipToParent: "subagent",
       },
     };
-    const grandChildThread: NativeChildAttributionThread = {
+    const grandChildThread: ThreadToolsLineageLookupRow = {
       id: grandChildId,
       creationSource: "provider",
       lineage: {
@@ -635,7 +603,7 @@ describe("agentTools.logic", () => {
         relationshipToParent: "subagent",
       },
     };
-    const orphanThread: NativeChildAttributionThread = {
+    const orphanThread: ThreadToolsLineageLookupRow = {
       id: orphanId,
       creationSource: "provider",
       lineage: {
@@ -644,193 +612,36 @@ describe("agentTools.logic", () => {
         relationshipToParent: "subagent",
       },
     };
-    const index = new Map<ThreadId, NativeChildAttributionThread>([
+    const index = new Map<ThreadId, ThreadToolsLineageLookupRow>([
       [ownerId, ownerThread],
       [childId, childThread],
       [grandChildId, grandChildThread],
       [orphanId, orphanThread],
     ]);
 
+    expect(resolveThreadToolsTarget(ownerId, (id) => index.get(id))).toEqual({
+      kind: "self",
+      targetThreadId: ownerId,
+    });
+    expect(resolveThreadToolsTarget(childId, (id) => index.get(id))).toEqual({
+      kind: "owning_thread",
+      targetThreadId: ownerId,
+    });
+    expect(resolveThreadToolsTarget(grandChildId, (id) => index.get(id))).toEqual({
+      kind: "owning_thread",
+      targetThreadId: ownerId,
+    });
+    expect(resolveThreadToolsTarget(orphanId, (id) => index.get(id))).toEqual({
+      kind: "unattributable",
+    });
     expect(
-      resolveThreadToolsTarget({
-        threadId: ownerId,
-        thread: ownerThread,
-        lookupThread: (id) => index.get(id),
-      }),
-    ).toEqual({ kind: "direct", threadId: ownerId, isNativeChild: false });
-
-    // Direct native child queries owner thread, NOT child thread.
-    expect(
-      resolveThreadToolsTarget({
-        threadId: childId,
-        thread: childThread,
-        lookupThread: (id) => index.get(id),
-      }),
-    ).toEqual({ kind: "direct", threadId: ownerId, isNativeChild: true });
-
-    // Nested native child walks up to the owning non-native thread.
-    expect(
-      resolveThreadToolsTarget({
-        threadId: grandChildId,
-        thread: grandChildThread,
-        lookupThread: (id) => index.get(id),
-      }),
-    ).toEqual({ kind: "direct", threadId: ownerId, isNativeChild: true });
-
-    // Native child without parent attribution yields explicit unknown state and never queries child.
-    expect(
-      resolveThreadToolsTarget({
-        threadId: orphanId,
-        thread: orphanThread,
-        lookupThread: (id) => index.get(id),
-      }),
-    ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
-
-    // Missing immediate parent or absent lookup is never treated as a verified direct owner.
-    expect(
-      resolveThreadToolsTarget({
-        threadId: childId,
-        thread: childThread,
-        lookupThread: () => undefined,
-      }),
-    ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
-    expect(
-      resolveThreadToolsTarget({
-        threadId: childId,
-        thread: childThread,
-      }),
-    ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
-
-    // Nested native grandchild with an absent intermediate ancestor returns unavailable even when
-    // rootThreadId is present, because the missing row could be another native child or a separate owner.
-    const missingIntermediateId = ThreadId.make("missing-native-parent");
-    const strandedGrandChildId = ThreadId.make("native-grandchild-missing-parent");
-    const strandedGrandChild: NativeChildAttributionThread = {
-      id: strandedGrandChildId,
-      creationSource: "provider",
-      lineage: {
-        rootThreadId: ownerId,
-        parentThreadId: missingIntermediateId,
-        relationshipToParent: "subagent",
-      },
-    };
-    const indexWithOnlyOwner = new Map<ThreadId, NativeChildAttributionThread>([
-      [ownerId, ownerThread],
-      [strandedGrandChildId, strandedGrandChild],
-    ]);
-    expect(
-      resolveThreadToolsTarget({
-        threadId: strandedGrandChildId,
-        thread: strandedGrandChild,
-        lookupThread: () => undefined,
-      }),
-    ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
-    expect(
-      resolveThreadToolsTarget({
-        threadId: strandedGrandChildId,
-        thread: strandedGrandChild,
-        lookupThread: (id) => indexWithOnlyOwner.get(id),
-      }),
-    ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
-
-    // Multi-hop chain where an ancestor two hops up is missing still returns unavailable.
-    const greatGrandChildId = ThreadId.make("native-great-grandchild");
-    const greatGrandChild: NativeChildAttributionThread = {
-      id: greatGrandChildId,
-      creationSource: "provider",
-      lineage: {
-        rootThreadId: ownerId,
-        parentThreadId: strandedGrandChildId,
-        relationshipToParent: "subagent",
-      },
-    };
-    expect(
-      resolveThreadToolsTarget({
-        threadId: greatGrandChildId,
-        thread: greatGrandChild,
-        lookupThread: (id) => indexWithOnlyOwner.get(id),
-      }),
-    ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
-
-    // Cyclic chains (self-cycle, 2-cycle, or cycle above the current child) return unavailable.
-    const selfCycleId = ThreadId.make("native-self-cycle");
-    const selfCycleThread: NativeChildAttributionThread = {
-      id: selfCycleId,
-      creationSource: "provider",
-      lineage: {
-        rootThreadId: selfCycleId,
-        parentThreadId: selfCycleId,
-        relationshipToParent: "subagent",
-      },
-    };
-    const cycleAId = ThreadId.make("native-cycle-a");
-    const cycleBId = ThreadId.make("native-cycle-b");
-    const cycleDescendantId = ThreadId.make("native-cycle-descendant");
-    const cycleIndex = new Map<ThreadId, NativeChildAttributionThread>([
-      [selfCycleId, selfCycleThread],
-      [
-        cycleAId,
-        {
-          id: cycleAId,
-          creationSource: "provider",
-          lineage: {
-            rootThreadId: cycleAId,
-            parentThreadId: cycleBId,
-            relationshipToParent: "subagent",
-          },
-        },
-      ],
-      [
-        cycleBId,
-        {
-          id: cycleBId,
-          creationSource: "provider",
-          lineage: {
-            rootThreadId: cycleAId,
-            parentThreadId: cycleAId,
-            relationshipToParent: "subagent",
-          },
-        },
-      ],
-      [
-        cycleDescendantId,
-        {
-          id: cycleDescendantId,
-          creationSource: "provider",
-          lineage: {
-            rootThreadId: cycleAId,
-            parentThreadId: cycleAId,
-            relationshipToParent: "subagent",
-          },
-        },
-      ],
-    ]);
-    expect(
-      resolveThreadToolsTarget({
-        threadId: selfCycleId,
-        thread: selfCycleThread,
-        lookupThread: (id) => cycleIndex.get(id),
-      }),
-    ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
-    expect(
-      resolveThreadToolsTarget({
-        threadId: cycleAId,
-        thread: cycleIndex.get(cycleAId),
-        lookupThread: (id) => cycleIndex.get(id),
-      }),
-    ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
-    expect(
-      resolveThreadToolsTarget({
-        threadId: cycleDescendantId,
-        thread: cycleIndex.get(cycleDescendantId),
-        lookupThread: (id) => cycleIndex.get(id),
-      }),
-    ).toEqual({ kind: "attribution_unavailable", isNativeChild: true });
+      resolveThreadToolsTarget(childId, (id) => (id === childId ? childThread : undefined)),
+    ).toEqual({ kind: "unattributable" });
 
     // A non-native delegated subagent is its own verified owner; walking stops there rather than jumping to root.
     const delegatedSubagentId = ThreadId.make("delegated-subagent");
     const delegatedChildId = ThreadId.make("native-child-of-delegated");
-    const delegatedIndex = new Map<ThreadId, NativeChildAttributionThread>([
+    const delegatedIndex = new Map<ThreadId, ThreadToolsLineageLookupRow>([
       [ownerId, ownerThread],
       [
         delegatedSubagentId,
@@ -857,13 +668,10 @@ describe("agentTools.logic", () => {
         },
       ],
     ]);
-    expect(
-      resolveThreadToolsTarget({
-        threadId: delegatedChildId,
-        thread: delegatedIndex.get(delegatedChildId),
-        lookupThread: (id) => delegatedIndex.get(id),
-      }),
-    ).toEqual({ kind: "direct", threadId: delegatedSubagentId, isNativeChild: true });
+    expect(resolveThreadToolsTarget(delegatedChildId, (id) => delegatedIndex.get(id))).toEqual({
+      kind: "owning_thread",
+      targetThreadId: delegatedSubagentId,
+    });
 
     const unavailablePresented = presentThreadToolsState(
       { status: "collapsed" },

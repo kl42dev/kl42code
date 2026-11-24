@@ -6,7 +6,12 @@ import {
   type AgentPanel,
   selectAgentPanelCompaction,
 } from "@t3tools/client-runtime/state/threads";
-import type { ThreadToolsReadState } from "@t3tools/client-runtime/state/thread-tools-fixtures";
+import {
+  selectLinkedThreadToolsState,
+  type ThreadToolsDirectReadRequest,
+  type ThreadToolsOwnerAttribution,
+  type ThreadToolsReadState,
+} from "@t3tools/client-runtime/state/thread-tools";
 import type {
   MessageId,
   ScopedThreadRef,
@@ -26,11 +31,7 @@ import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { useDeadlinePassed } from "../../lib/clock";
 import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { useDirectThreadTools, useLinkedAgentPanel, useMobileAgentPanel } from "./agentPanel.logic";
-import {
-  selectLinkedThreadToolsState,
-  type ThreadToolsDirectReadRequest,
-  type UseDirectThreadToolsPort,
-} from "./agentTools.logic";
+import type { UseDirectThreadToolsPort } from "./agentTools.logic";
 import { AgentToolsSection } from "./AgentToolsSection";
 
 function InspectorSection(props: {
@@ -204,6 +205,15 @@ function sameToolkitPolicySummary(
   );
 }
 
+function sameThreadToolsAttribution(
+  left: ThreadToolsOwnerAttribution | undefined,
+  right: ThreadToolsOwnerAttribution | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined) return false;
+  return left.ownerThreadId === right.ownerThreadId && left.ownerTitle === right.ownerTitle;
+}
+
 function sameThreadToolsReadState(
   left: ThreadToolsReadState,
   right: ThreadToolsReadState,
@@ -217,14 +227,21 @@ function sameThreadToolsReadState(
     case "unattributable":
       return true;
     case "loading":
-      return sameThreadToolsSnapshot(left.previous, (right as typeof left).previous);
+      return (
+        sameThreadToolsSnapshot(left.previous, (right as typeof left).previous) &&
+        sameThreadToolsAttribution(left.attribution, (right as typeof left).attribution)
+      );
     case "ready":
     case "stale":
-      return sameThreadToolsSnapshot(left.snapshot, (right as typeof left).snapshot);
+      return (
+        sameThreadToolsSnapshot(left.snapshot, (right as typeof left).snapshot) &&
+        sameThreadToolsAttribution(left.attribution, (right as typeof left).attribution)
+      );
     case "error":
       return (
         left.reason === (right as typeof left).reason &&
-        sameThreadToolsSnapshot(left.previous, (right as typeof left).previous)
+        sameThreadToolsSnapshot(left.previous, (right as typeof left).previous) &&
+        sameThreadToolsAttribution(left.attribution, (right as typeof left).attribution)
       );
     case "linked":
       return sameToolkitPolicySummary(left.summary, (right as typeof left).summary);
@@ -250,8 +267,10 @@ export function AgentInspector({
   const { panel, compactTarget, environmentLabel, collapsedToolsSummary, toolsTarget } =
     useMobileAgentPanel(threadRef, projectPath);
   const [submitting, setSubmitting] = useState(false);
-  const attributionUnavailable = toolsTarget.kind === "attribution_unavailable";
-  const targetThreadId = toolsTarget.kind === "direct" ? toolsTarget.threadId : threadRef.threadId;
+  const attributionUnavailable = toolsTarget.kind === "unattributable";
+  const isNativeChild = toolsTarget.kind !== "self";
+  const targetThreadId =
+    toolsTarget.kind === "unattributable" ? threadRef.threadId : toolsTarget.targetThreadId;
   const toolsTargetKey = `${threadRef.environmentId}:${threadRef.threadId}:${attributionUnavailable ? "unknown" : targetThreadId}`;
   const [expandedTargetKey, setExpandedTargetKey] = useState<string | null>(null);
   const toolsExpanded = expandedTargetKey === toolsTargetKey;
@@ -343,7 +362,7 @@ export function AgentInspector({
             onRefresh={!active || attributionUnavailable ? undefined : tools.refresh}
             collapsedSummary={displayedCollapsedSummary}
             environmentLabel={environmentLabel}
-            isNativeChild={toolsTarget.isNativeChild}
+            isNativeChild={isNativeChild}
             attributionUnavailable={attributionUnavailable}
           />
         }

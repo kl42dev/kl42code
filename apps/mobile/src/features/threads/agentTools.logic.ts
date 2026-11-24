@@ -1,33 +1,25 @@
 import {
   AuthOrchestrationReadScope,
-  isProviderNativeSubagentThread,
-  ThreadToolsReadCapabilities,
-  ToolkitPolicySummary,
-  type EnvironmentId,
-  type OrchestrationV2AppThread,
-  type ThreadId,
   type ThreadToolsGroupId,
   type ThreadToolsReadError,
   type ThreadToolsSnapshot,
+  type ToolkitPolicySummary,
 } from "@t3tools/contracts";
+import {
+  formatThreadToolsTimestamp,
+  supportsThreadToolsRead,
+  type ThreadToolsDirectReadRequest,
+} from "@t3tools/client-runtime/state/thread-tools";
 import type {
   ThreadToolsCopyKey,
   ThreadToolsReadFixture,
   ThreadToolsReadState,
 } from "@t3tools/client-runtime/state/thread-tools-fixtures";
-import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
 import { msg } from "gt-react-native";
 
 import type { MessageResolver } from "../../i18n/messages";
 
 export const TOOLS_STACK_MIN_WIDTH = 352;
-
-export interface ThreadToolsDirectReadRequest {
-  readonly environmentId: EnvironmentId;
-  readonly threadId: ThreadId;
-  readonly expanded: boolean;
-}
 
 export interface ThreadToolsReadBinding {
   readonly state: ThreadToolsReadState;
@@ -35,7 +27,7 @@ export interface ThreadToolsReadBinding {
 }
 
 /**
- * Port for the direct thread-tools query that Package C supplies in
+ * Port for the direct thread-tools query supplied by
  * `@t3tools/client-runtime/state/thread-tools`.
  */
 export type UseDirectThreadToolsPort = (
@@ -50,9 +42,6 @@ type CapabilityValue = ThreadToolsSnapshot["attachment"]["issued"]["browser"];
 type CallGateCode = NonNullable<DirectTool["callGate"]>;
 type HiddenReasonCode = NonNullable<DirectTool["hiddenReason"]>;
 type RequirementCode = DirectTool["requires"][number];
-
-const decodeReadCapabilities = Schema.decodeUnknownOption(ThreadToolsReadCapabilities);
-const decodePolicySummary = Schema.decodeUnknownOption(ToolkitPolicySummary);
 
 const NATIVE_CHILD_ATTRIBUTION_UNAVAILABLE = msg(
   "Owning thread attribution is unavailable for this provider subagent. Tool status is unknown.",
@@ -117,7 +106,7 @@ const GROUP_CONTROL_LABELS = {
 const POLICY_EDIT_LABELS = {
   read_only: THREAD_TOOLS_COPY.read_only,
   peer_origin: msg("Read-only on this linked view"),
-  unsupported: msg("Toolkit switches are not available on this environment."),
+  unsupported: msg("Tool inspection is read-only on this environment."),
   unavailable: THREAD_TOOLS_COPY.policy_unavailable,
 } as const satisfies Record<ThreadToolsSnapshot["policy"]["edit"], string>;
 
@@ -296,23 +285,6 @@ const PLUGIN_STATE_LABELS = {
   unknown: msg("Unknown"),
 } as const satisfies Record<DirectProvider["extensions"]["plugins"][number]["state"], string>;
 
-const MAX_ECMA_TIME_MS = 8_640_000_000_000_000;
-const dateFormatters = new Map<string, Intl.DateTimeFormat>();
-
-function tryFormatTimestamp(epochMs: number, locale: string): string | null {
-  if (!Number.isFinite(epochMs) || Math.abs(epochMs) > MAX_ECMA_TIME_MS) return null;
-  let formatter = dateFormatters.get(locale);
-  if (formatter === undefined) {
-    formatter = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
-    dateFormatters.set(locale, formatter);
-  }
-  try {
-    return formatter.format(epochMs);
-  } catch {
-    return null;
-  }
-}
-
 export function shouldStackToolsRow(width: number, fontScale: number): boolean {
   return width <= 0 || width < TOOLS_STACK_MIN_WIDTH * Math.max(1, fontScale);
 }
@@ -326,180 +298,14 @@ export function isAgentInspectorReadActive(input: {
   return input.inSheet ? input.sheetOpen && !input.columnSupported : input.auxiliaryPaneVisible;
 }
 
-export type ThreadToolsCapabilityResolution = "unknown" | "supported" | "unsupported";
-export type ThreadToolsGrantResolution = "unknown" | "granted" | "forbidden";
-
-export function resolveThreadToolsCapability(
-  serverConfig: { readonly environment: { readonly capabilities?: unknown } } | null | undefined,
-): ThreadToolsCapabilityResolution {
-  if (serverConfig === null || serverConfig === undefined) return "unknown";
-  const decoded = Option.getOrNull(decodeReadCapabilities(serverConfig.environment.capabilities));
-  return decoded?.threadToolsReadVersion === 1 ? "supported" : "unsupported";
-}
-
-export function resolveThreadToolsGrant(input: {
-  readonly hasReadScope: boolean;
-  readonly readScopeDenied: boolean;
-}): ThreadToolsGrantResolution {
-  if (input.readScopeDenied) return "forbidden";
-  if (input.hasReadScope) return "granted";
-  return "unknown";
-}
-
-export function selectLinkedThreadToolsState(input: {
-  readonly expanded: boolean;
-  readonly summary?: ToolkitPolicySummary | undefined;
-}):
-  | { readonly status: "collapsed" }
-  | { readonly status: "linked"; readonly summary?: ToolkitPolicySummary } {
-  if (!input.expanded) return { status: "collapsed" };
-  return input.summary === undefined
-    ? { status: "linked" }
-    : { status: "linked", summary: input.summary };
-}
-
-export function readOptionalToolkitPolicySummary(
-  thread: unknown,
-): ToolkitPolicySummary | undefined {
-  if (thread === null || typeof thread !== "object" || !("toolkitPolicySummary" in thread)) {
-    return undefined;
-  }
-  const raw = (thread as { readonly toolkitPolicySummary?: unknown }).toolkitPolicySummary;
-  if (raw === undefined) return undefined;
-  return Option.getOrUndefined(decodePolicySummary(raw));
-}
-
-export interface SelectedDirectToolkitSummary {
-  readonly summary: ToolkitPolicySummary | undefined;
-  readonly present: boolean;
-  readonly source: "detail" | "shell" | "none";
-}
-
-/**
- * Selects a direct thread's `toolkitPolicySummary` without falling back to a stale
- * shell copy once the authoritative detail projection (or a strictly newer stream
- * sequence) has removed the field.
- */
-export function selectDirectToolkitPolicySummary(input: {
-  readonly detail: {
-    readonly thread: unknown;
-    readonly sequence?: number | undefined;
-  } | null;
-  readonly shell: {
-    readonly source: unknown;
-    readonly sequence?: number | undefined;
-  } | null;
-}): SelectedDirectToolkitSummary {
-  const { detail, shell } = input;
-  if (detail === null && shell === null) {
-    return { summary: undefined, present: false, source: "none" };
-  }
-  if (detail === null) {
-    const summary = readOptionalToolkitPolicySummary(shell!.source);
-    return { summary, present: summary !== undefined, source: "shell" };
-  }
-  if (shell === null) {
-    const summary = readOptionalToolkitPolicySummary(detail.thread);
-    return { summary, present: summary !== undefined, source: "detail" };
-  }
-  const detailSummary = readOptionalToolkitPolicySummary(detail.thread);
-  const shellSummary = readOptionalToolkitPolicySummary(shell.source);
-  const detailSequence = detail.sequence;
-  const shellSequence = shell.sequence;
-  if (
-    detailSequence !== undefined &&
-    shellSequence !== undefined &&
-    detailSequence > 0 &&
-    shellSequence > 0
-  ) {
-    if (shellSequence > detailSequence) {
-      return { summary: shellSummary, present: shellSummary !== undefined, source: "shell" };
-    }
-    return { summary: detailSummary, present: detailSummary !== undefined, source: "detail" };
-  }
-  if (
-    detailSummary !== undefined &&
-    shellSummary !== undefined &&
-    shellSummary.revision > detailSummary.revision
-  ) {
-    return { summary: shellSummary, present: true, source: "shell" };
-  }
-  return { summary: detailSummary, present: detailSummary !== undefined, source: "detail" };
-}
-
-export type NativeChildAttributionThread = Pick<
-  OrchestrationV2AppThread,
-  "id" | "lineage" | "creationSource"
->;
-
-export type ResolvedThreadToolsTarget =
-  | {
-      readonly kind: "direct";
-      readonly threadId: ThreadId;
-      readonly isNativeChild: boolean;
-    }
-  | {
-      readonly kind: "attribution_unavailable";
-      readonly isNativeChild: true;
-    };
-
-/**
- * Resolves the direct thread whose tool attachment and policy govern this view.
- * Provider-native subagents follow their owning thread's gate rather than their own
- * unattached row; attribution requires positively reaching a non-native ancestor, and
- * a missing or cyclic chain resolves to an explicit unknown state.
- */
-export function resolveThreadToolsTarget(input: {
-  readonly threadId: ThreadId;
-  readonly thread: NativeChildAttributionThread | null | undefined;
-  readonly lookupThread?: (threadId: ThreadId) => NativeChildAttributionThread | null | undefined;
-}): ResolvedThreadToolsTarget {
-  const { threadId, thread, lookupThread } = input;
-  if (thread === null || thread === undefined || !isProviderNativeSubagentThread(thread)) {
-    return { kind: "direct", threadId, isNativeChild: false };
-  }
-  const visited = new Set<ThreadId>([threadId, thread.id]);
-  let parentId = thread.lineage.parentThreadId;
-  while (parentId !== null) {
-    if (visited.has(parentId)) {
-      return { kind: "attribution_unavailable", isNativeChild: true };
-    }
-    visited.add(parentId);
-    const parent = lookupThread?.(parentId);
-    if (parent === undefined || parent === null || parent.id !== parentId) {
-      return { kind: "attribution_unavailable", isNativeChild: true };
-    }
-    if (!isProviderNativeSubagentThread(parent)) {
-      return { kind: "direct", threadId: parent.id, isNativeChild: true };
-    }
-    parentId = parent.lineage.parentThreadId;
-  }
-  return { kind: "attribution_unavailable", isNativeChild: true };
-}
-
-export function resolveDirectToolsReadiness(input: {
-  readonly expanded: boolean;
-  readonly capability: ThreadToolsCapabilityResolution;
-  readonly grant: ThreadToolsGrantResolution;
-}): { readonly status: "collapsed" | "loading" | "unsupported" | "forbidden" } | null {
-  if (!input.expanded) return { status: "collapsed" };
-  if (input.capability === "unknown") return { status: "loading" };
-  if (input.capability === "unsupported") return { status: "unsupported" };
-  if (input.grant === "unknown") return { status: "loading" };
-  if (input.grant === "forbidden") return { status: "forbidden" };
-  return null;
-}
-
 export function resolveDirectFixtureState(
   fixture: DirectFixture,
   expanded: boolean,
 ): ThreadToolsReadState {
-  const readiness = resolveDirectToolsReadiness({
-    expanded,
-    capability: fixture.capabilities.threadToolsReadVersion === 1 ? "supported" : "unsupported",
-    grant: fixture.permissions.includes(AuthOrchestrationReadScope) ? "granted" : "forbidden",
-  });
-  return readiness ?? fixture.state;
+  if (!expanded) return { status: "collapsed" };
+  if (!supportsThreadToolsRead(fixture.capabilities)) return { status: "unsupported" };
+  if (!fixture.permissions.includes(AuthOrchestrationReadScope)) return { status: "forbidden" };
+  return fixture.state;
 }
 
 export interface PresentedToolRow {
@@ -607,7 +413,8 @@ function formatProviderCoverage(
   resolve: MessageResolver,
 ): string {
   const base = resolve(COVERAGE_LABELS[coverage]);
-  const observedTime = observedAt === undefined ? null : tryFormatTimestamp(observedAt, locale);
+  const observedTime =
+    observedAt === undefined ? null : formatThreadToolsTimestamp(observedAt, locale);
   return observedTime === null
     ? base
     : resolve(msg("{coverage} · {time}", { coverage: base, time: observedTime }));
@@ -755,7 +562,7 @@ export function presentDirectToolsSnapshot(
   const forgeObservedTime =
     snapshot.forge.observedAt === undefined
       ? null
-      : tryFormatTimestamp(snapshot.forge.observedAt, locale);
+      : formatThreadToolsTimestamp(snapshot.forge.observedAt, locale);
   const forgeLabel =
     forgeObservedTime === null
       ? forgeState
@@ -765,11 +572,11 @@ export function presentDirectToolsSnapshot(
             time: forgeObservedTime,
           }),
         );
-  const sampledTime = tryFormatTimestamp(snapshot.sampledAt, locale);
+  const sampledTime = formatThreadToolsTimestamp(snapshot.sampledAt, locale);
   const catalogListTime =
     snapshot.catalog.listReturnedAt === undefined
       ? null
-      : tryFormatTimestamp(snapshot.catalog.listReturnedAt, locale);
+      : formatThreadToolsTimestamp(snapshot.catalog.listReturnedAt, locale);
 
   return {
     sampledAtLabel:
@@ -909,11 +716,32 @@ export function presentLinkedToolsSummary(
 export interface PresentedToolsSectionState {
   readonly badgeLabel: string | null;
   readonly banner: { readonly tone: "muted" | "warning" | "danger"; readonly text: string } | null;
+  readonly retainedSampleNotice: string | null;
   readonly snapshotView: PresentedDirectToolsSnapshot | null;
   readonly linkedView: PresentedLinkedToolsSummary | null;
   readonly isLoading: boolean;
   readonly canRefresh: boolean;
   readonly canRetry: boolean;
+}
+
+function formatRetainedSampleNotice(
+  snapshot: ThreadToolsSnapshot,
+  locale: string,
+  resolve: MessageResolver,
+): string {
+  const time = formatThreadToolsTimestamp(snapshot.sampledAt, locale);
+  return time !== null
+    ? resolve(
+        msg("Earlier sample from {time} (connection #{generation}). Not live.", {
+          time,
+          generation: snapshot.attachmentGeneration,
+        }),
+      )
+    : resolve(
+        msg("Earlier sample (sample time unknown, connection #{generation}). Not live.", {
+          generation: snapshot.attachmentGeneration,
+        }),
+      );
 }
 
 function summaryBadgeLabel(
@@ -953,6 +781,7 @@ export function presentThreadToolsState(
       return {
         badgeLabel: null,
         banner: null,
+        retainedSampleNotice: null,
         snapshotView: null,
         linkedView: null,
         isLoading: false,
@@ -963,6 +792,7 @@ export function presentThreadToolsState(
     return {
       badgeLabel: resolve(msg("Unknown")),
       banner: { tone: "muted", text: resolve(NATIVE_CHILD_ATTRIBUTION_UNAVAILABLE) },
+      retainedSampleNotice: null,
       snapshotView: null,
       linkedView: null,
       isLoading: false,
@@ -970,13 +800,20 @@ export function presentThreadToolsState(
       canRetry: false,
     };
   }
-  const snapshotOptions =
-    options.isNativeChild === undefined ? undefined : { isNativeChild: options.isNativeChild };
+  const hasNativeChild =
+    options.isNativeChild === true ||
+    ((state.status === "loading" ||
+      state.status === "ready" ||
+      state.status === "stale" ||
+      state.status === "error") &&
+      state.attribution !== undefined);
+  const snapshotOptions = hasNativeChild ? { isNativeChild: true } : undefined;
   switch (state.status) {
     case "collapsed":
       return {
         badgeLabel: summaryBadgeLabel(options.collapsedSummary, resolve),
         banner: null,
+        retainedSampleNotice: null,
         snapshotView: null,
         linkedView: null,
         isLoading: false,
@@ -987,6 +824,7 @@ export function presentThreadToolsState(
       return {
         badgeLabel: resolve(msg("Update required")),
         banner: { tone: "muted", text: resolve(THREAD_TOOLS_COPY.unsupported) },
+        retainedSampleNotice: null,
         snapshotView: null,
         linkedView: null,
         isLoading: false,
@@ -997,6 +835,7 @@ export function presentThreadToolsState(
       return {
         badgeLabel: resolve(msg("No access")),
         banner: { tone: "muted", text: resolve(THREAD_TOOLS_COPY.forbidden) },
+        retainedSampleNotice: null,
         snapshotView: null,
         linkedView: null,
         isLoading: false,
@@ -1007,6 +846,7 @@ export function presentThreadToolsState(
       return {
         badgeLabel: resolve(msg("Unknown")),
         banner: { tone: "muted", text: resolve(THREAD_TOOLS_COPY.unattributable) },
+        retainedSampleNotice: null,
         snapshotView: null,
         linkedView: null,
         isLoading: false,
@@ -1030,6 +870,10 @@ export function presentThreadToolsState(
               ? resolve(THREAD_TOOLS_COPY.loading)
               : resolve(msg("Refreshing thread tools. Showing the previous sample.")),
         },
+        retainedSampleNotice:
+          state.previous === undefined
+            ? null
+            : formatRetainedSampleNotice(state.previous, locale, resolve),
         snapshotView,
         linkedView: null,
         isLoading: true,
@@ -1051,6 +895,10 @@ export function presentThreadToolsState(
           tone: "danger",
           text: `${resolve(THREAD_TOOLS_COPY.read_error)} ${resolve(ERROR_REASON_LABELS[state.reason])}`,
         },
+        retainedSampleNotice:
+          state.previous === undefined
+            ? null
+            : formatRetainedSampleNotice(state.previous, locale, resolve),
         snapshotView,
         linkedView: null,
         isLoading: false,
@@ -1062,6 +910,7 @@ export function presentThreadToolsState(
       return {
         badgeLabel: snapshotBadgeLabel(state.snapshot, resolve),
         banner: null,
+        retainedSampleNotice: null,
         snapshotView: presentDirectToolsSnapshot(state.snapshot, locale, resolve, snapshotOptions),
         linkedView: null,
         isLoading: false,
@@ -1072,6 +921,7 @@ export function presentThreadToolsState(
       return {
         badgeLabel: snapshotBadgeLabel(state.snapshot, resolve),
         banner: { tone: "warning", text: resolve(THREAD_TOOLS_COPY.stale) },
+        retainedSampleNotice: formatRetainedSampleNotice(state.snapshot, locale, resolve),
         snapshotView: presentDirectToolsSnapshot(state.snapshot, locale, resolve, snapshotOptions),
         linkedView: null,
         isLoading: false,
@@ -1087,6 +937,7 @@ export function presentThreadToolsState(
       return {
         badgeLabel: linkedView.badgeLabel,
         banner: null,
+        retainedSampleNotice: null,
         snapshotView: null,
         linkedView,
         isLoading: false,

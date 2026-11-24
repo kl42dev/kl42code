@@ -445,5 +445,6 @@ it("stacks rows at split width and switches to horizontal rows at wide unfolded 
   expect(screen.container.textContent).toContain(
     "Refreshing thread tools. Showing the previous sample.",
   );
+  expect(screen.container.textContent).toMatch(/Earlier sample.*#4/);
   expect(screen.container.textContent).toContain("Active T3 tool connection");
 });

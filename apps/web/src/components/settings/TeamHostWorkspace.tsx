@@ -103,7 +103,7 @@ function ThreadConversation({
       {projection ? (
         <h4 className="break-all text-sm font-medium">{projection.thread.title}</h4>
       ) : null}
-      <TeamHostAgentToolsSection workspace={workspace} threadId={threadId} />
+      {connected ? <TeamHostAgentToolsSection workspace={workspace} threadId={threadId} /> : null}
       {projection ? (
         projection.messages.length > 0 ? (
           <ol className="max-h-96 space-y-3 overflow-auto">

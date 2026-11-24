@@ -623,6 +623,12 @@ export function AgentToolsSection(props: AgentToolsSectionProps) {
             ) : null}
           </View>
 
+          {presented.retainedSampleNotice ? (
+            <Text className="text-xs font-t3-medium text-foreground-muted">
+              {presented.retainedSampleNotice}
+            </Text>
+          ) : null}
+
           {presented.snapshotView ? (
             <DirectSnapshotBody
               view={presented.snapshotView}

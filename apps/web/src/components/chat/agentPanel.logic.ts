@@ -13,6 +13,7 @@ import {
   type AgentPanelConfig,
 } from "@t3tools/client-runtime/state/threads";
 import type { ScopedThreadRef } from "@t3tools/contracts";
+import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 
 import { connectionAtomRuntime } from "../../connection/runtime";
@@ -20,6 +21,7 @@ import { useQuietThreadProjection, useQuietThreadShell } from "../../state/entit
 import { peerLinkEnvironment } from "../../state/peerLinks";
 import { serverEnvironment } from "../../state/server";
 import { environmentSession } from "../../state/session";
+import { environmentShell } from "../../state/shell";
 import { environmentThreadDetails, environmentThreadShells } from "../../state/threads";
 
 const EMPTY_LINKED_PROJECTION_ATOM = Atom.make(null).pipe(
@@ -35,6 +37,12 @@ const webThreadTools = createEnvironmentThreadToolsAtoms(connectionAtomRuntime, 
       (entry) => entry?.projection ?? null,
     ).pipe(Atom.setIdleTTL(0)),
   threadShellAtom: environmentThreadShells.quietThreadShellAtom,
+  threadSequenceAtom: environmentThreadDetails.sequenceAtom,
+  shellSequenceAtom: (environmentId) =>
+    Atom.map(
+      environmentShell.stateValueAtom(environmentId),
+      (state) => Option.getOrNull(state.snapshot)?.snapshotSequence ?? 0,
+    ).pipe(Atom.setIdleTTL(0)),
 });
 
 export function useLinkedAgentPanel({

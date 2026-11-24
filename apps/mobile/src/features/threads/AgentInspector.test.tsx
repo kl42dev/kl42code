@@ -11,6 +11,10 @@ import {
   type EnvironmentThreadState,
 } from "@t3tools/client-runtime/state/threads";
 import {
+  selectThreadToolkitPolicySummary,
+  type ThreadToolsDirectReadRequest,
+} from "@t3tools/client-runtime/state/thread-tools";
+import {
   threadToolsReadFixtures,
   threadToolsRevisionFixture,
   type ThreadToolsReadFixture,
@@ -20,26 +24,27 @@ import {
   ProjectId,
   ProviderInstanceId,
   ThreadId,
+  type AuthSessionState,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
   type ScopedThreadRef,
+  type ServerConfig,
   type ToolkitPolicySummary,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { act, createContext, use, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
+import { EnvironmentRegistry } from "@t3tools/client-runtime/connection";
 
 import { makeRawThreadShell } from "../../test-fixtures";
-import {
-  isAgentInspectorReadActive,
-  readOptionalToolkitPolicySummary,
-  resolveDirectFixtureState,
-  type ThreadToolsDirectReadRequest,
-} from "./agentTools.logic";
+import { isAgentInspectorReadActive, resolveDirectFixtureState } from "./agentTools.logic";
 
 interface MockPaneSheetProps {
   readonly isOpen: boolean;
@@ -58,6 +63,7 @@ const { mocks } = vi.hoisted(() => {
     Atom.Writable<ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>>
   >();
   const shellStateAtoms = new Map<EnvironmentId, Atom.Writable<EnvironmentShellState>>();
+  const detailStructureAtoms = new Map<string, Atom.Writable<EnvironmentThreadStructure | null>>();
   const detailSequenceAtoms = new Map<string, Atom.Writable<number>>();
   const threadStateAtoms = new Map<
     string,
@@ -70,6 +76,7 @@ const { mocks } = vi.hoisted(() => {
       registry: null as AtomRegistry.AtomRegistry | null,
       indexAtoms,
       shellStateAtoms,
+      detailStructureAtoms,
       detailSequenceAtoms,
       threadStateAtoms,
       linkedViewAtoms,
@@ -98,6 +105,16 @@ function getShellStateAtom(environmentId: EnvironmentId) {
   if (atom === undefined) {
     atom = Atom.make<EnvironmentShellState>(EMPTY_SHELL_STATE);
     mocks.shellStateAtoms.set(environmentId, atom);
+  }
+  return atom;
+}
+
+function getDetailStructureAtom(ref: ScopedThreadRef) {
+  const key = threadRefKey(ref);
+  let atom = mocks.detailStructureAtoms.get(key);
+  if (atom === undefined) {
+    atom = Atom.make<EnvironmentThreadStructure | null>(null);
+    mocks.detailStructureAtoms.set(key, atom);
   }
   return atom;
 }
@@ -242,11 +259,24 @@ vi.mock("../../state/atom-registry", () => ({
     getNodes: () => mocks.registry!.getNodes(),
   },
 }));
-vi.mock("../../state/entities", () => ({
-  useEnvironmentServerConfig: (environmentId: EnvironmentId | null) => {
-    if (environmentId !== null) mocks.directEnvironmentCalls.push(environmentId);
-    return null;
+vi.mock("../../connection/runtime", () => ({
+  connectionAtomRuntime: Atom.runtime(
+    Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
+      run: () => Effect.die("unexpected direct runtime run"),
+      followStream: () => Stream.empty,
+    } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+  ),
+}));
+vi.mock("../../state/server", () => ({
+  serverEnvironment: {
+    configValueAtom: (environmentId: EnvironmentId) =>
+      Atom.make(() => {
+        mocks.directEnvironmentCalls.push(environmentId);
+        return null as ServerConfig | null;
+      }),
   },
+}));
+vi.mock("../../state/entities", () => ({
   useQuietThreadShell: (ref: ScopedThreadRef | null) => {
     if (ref === null) return null;
     const raw = mocks.registry?.get(getIndexAtom(ref.environmentId)).get(ref.threadId) ?? null;
@@ -264,8 +294,14 @@ vi.mock("../../state/use-remote-environment-registry", () => ({
 vi.mock("../../state/threads", () => ({
   environmentThreadShells: {
     environmentThreadIndexAtom: (environmentId: EnvironmentId) => getIndexAtom(environmentId),
+    quietThreadShellAtom: (ref: ScopedThreadRef) =>
+      Atom.map(getIndexAtom(ref.environmentId), (index) => {
+        const raw = index.get(ref.threadId) ?? null;
+        return raw === null ? null : presentThreadShell(ref.environmentId, raw);
+      }),
   },
   environmentThreadDetails: {
+    quietThreadAtom: (ref: ScopedThreadRef) => getDetailStructureAtom(ref),
     sequenceAtom: (ref: ScopedThreadRef) => getDetailSequenceAtom(ref),
   },
   environmentThreads: {
@@ -290,13 +326,12 @@ vi.mock("../../state/peerLinks", () => ({
   },
 }));
 vi.mock("../../state/session", () => ({
-  useEnvironmentScope: (environmentId: EnvironmentId | null) => {
-    if (environmentId !== null) mocks.directEnvironmentCalls.push(environmentId);
-    return false;
-  },
-  useEnvironmentScopeDenied: (environmentId: EnvironmentId | null) => {
-    if (environmentId !== null) mocks.directEnvironmentCalls.push(environmentId);
-    return false;
+  environmentSession: {
+    sessionStateAtom: (environmentId: EnvironmentId) =>
+      Atom.make(() => {
+        mocks.directEnvironmentCalls.push(environmentId);
+        return AsyncResult.initial<AuthSessionState>();
+      }),
   },
 }));
 
@@ -344,7 +379,7 @@ function makeThreadShell(
 }
 
 function makeThreadProjection(thread: OrchestrationV2ThreadShell): OrchestrationV2ThreadProjection {
-  const toolkitPolicySummary = readOptionalToolkitPolicySummary(thread);
+  const toolkitPolicySummary = selectThreadToolkitPolicySummary(thread);
   return {
     thread: withToolkitPolicySummary(
       {
@@ -416,6 +451,7 @@ function setupMocks() {
   mocks.registry = registry;
   mocks.indexAtoms.clear();
   mocks.shellStateAtoms.clear();
+  mocks.detailStructureAtoms.clear();
   mocks.detailSequenceAtoms.clear();
   mocks.threadStateAtoms.clear();
   mocks.linkedViewAtoms.clear();
@@ -449,10 +485,12 @@ function setupMocks() {
     sequence = 1,
   ) => {
     const projection = makeThreadProjection(thread);
-    mocks.detailStructures.set(threadRefKey(ref), {
+    const structure: EnvironmentThreadStructure = {
       environmentId: ref.environmentId,
       projection,
-    });
+    };
+    mocks.detailStructures.set(threadRefKey(ref), structure);
+    registry.set(getDetailStructureAtom(ref), structure);
     registry.set(getDetailSequenceAtom(ref), sequence);
   };
 

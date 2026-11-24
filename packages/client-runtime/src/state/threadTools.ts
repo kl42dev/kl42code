@@ -1,14 +1,18 @@
 import {
   AuthOrchestrationReadScope,
   EnvironmentAuthorizationError,
+  EnvironmentId,
   ThreadToolsReadCapabilities,
   ThreadToolsReadError,
   ToolkitPolicySummary,
+  authScopeRequiredResponse,
   isProviderNativeSubagentThread,
+  type AuthEnvironmentScope,
   type AuthSessionState,
-  type EnvironmentId,
   type ExecutionEnvironmentCapabilities,
   type OrchestrationV2AppThread,
+  type OrchestrationV2ShellSnapshot,
+  type OrchestrationV2ThreadProjection,
   type ProjectId,
   type ScopedThreadRef,
   type ServerConfig,
@@ -16,6 +20,7 @@ import {
   type ThreadToolsReadInput,
   type ThreadToolsSnapshot,
 } from "@t3tools/contracts";
+import type { TeamHostProfile } from "@t3tools/contracts/teamHostAccess";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -28,10 +33,25 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import type { RpcClientError } from "effect/rpc";
 
-import { ConnectionBlockedError, type PreparedConnection } from "../connection/model.ts";
+import {
+  ConnectionBlockedError,
+  type ConnectionAttemptError,
+  type PreparedConnection,
+  type TeamHostHttpAuthorization,
+} from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
-import { isAuthorizationFailure, isRpcClientError, requestThreadToolsRead } from "../rpc/client.ts";
+import type {
+  TeamHostConnection,
+  TeamHostConnectionState,
+} from "../connection/teamHostConnections.ts";
+import {
+  isAuthorizationFailure,
+  isRpcClientError,
+  requestThreadToolsRead,
+  requestThreadToolsReadInSession,
+} from "../rpc/client.ts";
+import type { RpcSession } from "../rpc/session.ts";
 import type { EnvironmentThreadShell, ThreadStructure } from "./models.ts";
 import {
   environmentSessionGenerationAtom,
@@ -53,6 +73,12 @@ export type {
   ThreadToolsReadState,
 } from "./threadToolsFixtures.ts";
 
+export interface ThreadToolsDirectReadRequest {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly expanded: boolean;
+}
+
 export type ThreadToolsTargetResolution =
   | { readonly kind: "self"; readonly targetThreadId: ThreadId }
   | {
@@ -62,8 +88,9 @@ export type ThreadToolsTargetResolution =
     }
   | { readonly kind: "unattributable" };
 
-type ThreadToolsLineageLookupRow = {
-  readonly title?: string | undefined;
+export type ThreadToolsLineageLookupRow = {
+  readonly id?: ThreadId | undefined;
+  readonly title?: string | null | undefined;
   readonly lineage?: OrchestrationV2AppThread["lineage"] | undefined;
   readonly creationSource?: OrchestrationV2AppThread["creationSource"] | undefined;
 };
@@ -80,10 +107,8 @@ function isNativeSubagentRow(row: ThreadToolsLineageLookupRow | null | undefined
 }
 
 /**
- * Resolves the thread whose T3 tool attachment and policy govern `threadId`.
- * Provider-native subagents run inside their owning ancestor's attachment, so
- * they resolve to that owning thread (or `unattributable` when no valid parent
- * exists). Delegated subagents and root threads resolve to themselves.
+ * Resolves the owning thread for `threadId`; native children require positive attribution
+ * to a verified non-native ancestor, otherwise `unattributable` with zero Tools reads.
  */
 export function resolveThreadToolsTarget(
   threadId: ThreadId,
@@ -94,6 +119,7 @@ export function resolveThreadToolsTarget(
     return { kind: "self", targetThreadId: threadId };
   }
   const visited = new Set<ThreadId>([threadId]);
+  if (current?.id !== undefined) visited.add(current.id);
   let parentId = current?.lineage?.parentThreadId ?? null;
   for (let depth = 0; depth < MAX_THREAD_TOOLS_ANCESTOR_DEPTH && parentId !== null; depth += 1) {
     if (visited.has(parentId)) {
@@ -101,8 +127,14 @@ export function resolveThreadToolsTarget(
     }
     visited.add(parentId);
     const ancestor = lookup(parentId);
-    if (ancestor === null || ancestor === undefined) {
-      return { kind: "owning_thread", targetThreadId: parentId };
+    if (
+      ancestor === null ||
+      ancestor === undefined ||
+      (ancestor.id !== undefined && ancestor.id !== parentId) ||
+      ancestor.lineage === undefined ||
+      ancestor.creationSource === undefined
+    ) {
+      return { kind: "unattributable" };
     }
     if (!isNativeSubagentRow(ancestor)) {
       const trimmedTitle = ancestor.title?.trim();
@@ -110,7 +142,7 @@ export function resolveThreadToolsTarget(
         ? { kind: "owning_thread", targetThreadId: parentId, ownerTitle: trimmedTitle }
         : { kind: "owning_thread", targetThreadId: parentId };
     }
-    parentId = ancestor.lineage?.parentThreadId ?? null;
+    parentId = ancestor.lineage.parentThreadId;
   }
   return { kind: "unattributable" };
 }
@@ -131,6 +163,7 @@ export interface ThreadToolsDirectContext {
   readonly attachmentSignature: string;
   readonly attachmentGeneration?: number | undefined;
   readonly summary?: ToolkitPolicySummary | undefined;
+  readonly summaryVersionKey?: string | undefined;
   readonly settingsSignature: string;
   /** Hook for Package E.1: bump when a Set/Reset receipt commits for this thread. */
   readonly policyReceiptGeneration?: number | undefined;
@@ -151,10 +184,25 @@ export type ThreadToolsReadFn<E = ThreadToolsReadFailure> = (
   key: ThreadToolsReadKey,
 ) => Effect.Effect<ThreadToolsSnapshot, E>;
 
-const isToolkitPolicySummary = Schema.is(ToolkitPolicySummary);
+const decodeReadCapabilities = Schema.decodeUnknownOption(ThreadToolsReadCapabilities);
+const decodePolicySummary = Schema.decodeUnknownOption(ToolkitPolicySummary);
 const isThreadToolsReadError = Schema.is(ThreadToolsReadError);
 const isEnvironmentAuthorizationError = Schema.is(EnvironmentAuthorizationError);
 const isConnectionBlockedError = Schema.is(ConnectionBlockedError);
+
+class TeamHostToolsUnsupportedError extends Schema.TaggedError<TeamHostToolsUnsupportedError>()(
+  "TeamHostToolsUnsupportedError",
+  {},
+) {}
+
+function isTeamHostToolsUnsupportedError(error: unknown): error is TeamHostToolsUnsupportedError {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "_tag" in error &&
+    error._tag === "TeamHostToolsUnsupportedError"
+  );
+}
 
 const COLLAPSED_STATE = Object.freeze({ status: "collapsed" as const });
 const COLLAPSED_ATOM = Atom.make<ThreadToolsReadState>(COLLAPSED_STATE).pipe(
@@ -196,146 +244,271 @@ export function supportsThreadToolsRead(
 }
 
 export function selectThreadToolkitPolicySummary(
-  thread:
-    | (Pick<ThreadStructure["thread"], "id"> & ThreadWithToolkitPolicySummary)
-    | (Pick<EnvironmentThreadShell["source"], "id"> & ThreadWithToolkitPolicySummary)
-    | ThreadWithToolkitPolicySummary
-    | null
-    | undefined,
+  thread: unknown,
 ): ToolkitPolicySummary | undefined {
-  const candidate = thread?.toolkitPolicySummary;
-  return isToolkitPolicySummary(candidate) ? candidate : undefined;
-}
-
-function sameToolkitPolicySummary(
-  left: ToolkitPolicySummary | undefined,
-  right: ToolkitPolicySummary | undefined,
-): boolean {
-  if (left === right) return true;
-  if (left === undefined || right === undefined) return false;
-  return summarySignature(left) === summarySignature(right);
-}
-
-/**
- * Stateless authoritative summary selection across detail and shell rows.
- * When both rows carry a summary, prefers the higher revision. When detail is
- * loaded without a summary, does not fall back to a stale shell summary; falls
- * back to shell only while detail is absent.
- */
-export function selectAuthoritativeToolkitPolicySummary(input: {
-  readonly projection:
-    | {
-        readonly thread:
-          | (Pick<ThreadStructure["thread"], "id"> & ThreadWithToolkitPolicySummary)
-          | ThreadWithToolkitPolicySummary;
-      }
-    | null
-    | undefined;
-  readonly shell:
-    | (Pick<EnvironmentThreadShell["source"], "id"> & ThreadWithToolkitPolicySummary)
-    | {
-        readonly source: Pick<EnvironmentThreadShell["source"], "id"> &
-          ThreadWithToolkitPolicySummary;
-      }
-    | ThreadWithToolkitPolicySummary
-    | null
-    | undefined;
-}): ToolkitPolicySummary | undefined {
-  const hasProjection = input.projection !== null && input.projection !== undefined;
-  const projectionSummary = selectThreadToolkitPolicySummary(input.projection?.thread);
-  const shellRecord =
-    input.shell !== null && input.shell !== undefined && "source" in input.shell
-      ? input.shell.source
-      : input.shell;
-  const shellSummary = selectThreadToolkitPolicySummary(shellRecord);
-  if (hasProjection) {
-    if (projectionSummary !== undefined && shellSummary !== undefined) {
-      return projectionSummary.revision >= shellSummary.revision ? projectionSummary : shellSummary;
-    }
-    return projectionSummary;
+  if (thread === null || typeof thread !== "object" || !("toolkitPolicySummary" in thread)) {
+    return undefined;
   }
-  return shellSummary;
+  const candidate = (thread as { readonly toolkitPolicySummary?: unknown }).toolkitPolicySummary;
+  if (candidate === undefined) return undefined;
+  return Option.getOrUndefined(decodePolicySummary(candidate));
+}
+
+export interface ToolkitPolicySummaryStreamInput {
+  readonly source: unknown;
+  readonly sequence?: number | undefined;
+}
+
+export interface ToolkitPolicySummaryObservation {
+  readonly summary: ToolkitPolicySummary | undefined;
+  readonly present: boolean;
+  readonly source: "detail" | "shell" | "none";
+  readonly hasObservedSummary: boolean;
+  readonly removalCount: number;
+  readonly versionKey: string;
+}
+
+export const EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION: ToolkitPolicySummaryObservation = {
+  summary: undefined,
+  present: false,
+  source: "none",
+  hasObservedSummary: false,
+  removalCount: 0,
+  versionKey: "absent:0",
+};
+
+interface StreamSummaryMemory {
+  readonly present: boolean;
+  readonly summaryKey: string | null;
+}
+
+interface PendingUnsequencedRemoval {
+  readonly by: "detail" | "shell";
+  readonly supersededSummaryKey: string | null;
+  readonly supersededRevision: number | null;
+}
+
+export interface ToolkitPolicySummaryTrackerState {
+  readonly observation: ToolkitPolicySummaryObservation;
+  readonly detail: StreamSummaryMemory | null;
+  readonly shell: StreamSummaryMemory | null;
+  readonly absentAtSequence: number | null;
+  readonly pendingUnsequencedRemoval: PendingUnsequencedRemoval | null;
+}
+
+export const INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER: ToolkitPolicySummaryTrackerState = {
+  observation: EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
+  detail: null,
+  shell: null,
+  absentAtSequence: null,
+  pendingUnsequencedRemoval: null,
+};
+
+function formatPolicySummaryKey(summary: ToolkitPolicySummary): string {
+  return `${summary.version}:${summary.revision}:${summary.restrictedWork}:${summary.unknownOffCount}:${summary.off.join(",")}`;
 }
 
 /**
- * Tracks authoritative policy summary updates across independent detail and
- * shell streams so removal on either stream invalidates immediately regardless
- * of delivery order, without resurrecting a lagging stream's stale summary.
+ * Advances the unified detail+shell policy-summary observer across direct and Team Host
+ * surfaces. Tracks authoritative absence watermarks (including initialization after streams
+ * diverge) so delayed earlier revisions cannot resurrect a removed summary, while keeping
+ * legacy servers that never send a summary quiet (`absent:0`).
  */
-function createAuthoritativeToolkitPolicySummaryTracker() {
-  let initialized = false;
-  let prevHasProjection = false;
-  let prevHasShell = false;
-  let prevDetail: ToolkitPolicySummary | undefined;
-  let prevShell: ToolkitPolicySummary | undefined;
-  let current: ToolkitPolicySummary | undefined;
+export function advanceToolkitPolicySummaryTracker(
+  previous: ToolkitPolicySummaryTrackerState,
+  input: {
+    readonly detail: ToolkitPolicySummaryStreamInput | null;
+    readonly shell: ToolkitPolicySummaryStreamInput | null;
+  },
+): ToolkitPolicySummaryTrackerState {
+  const { detail, shell } = input;
+  const detailSummary =
+    detail === null ? undefined : selectThreadToolkitPolicySummary(detail.source);
+  const shellSummary = shell === null ? undefined : selectThreadToolkitPolicySummary(shell.source);
+  const detailKey = detailSummary === undefined ? null : formatPolicySummaryKey(detailSummary);
+  const shellKey = shellSummary === undefined ? null : formatPolicySummaryKey(shellSummary);
+  const detailSeq =
+    detail?.sequence !== undefined && detail.sequence > 0 ? detail.sequence : undefined;
+  const shellSeq = shell?.sequence !== undefined && shell.sequence > 0 ? shell.sequence : undefined;
 
-  return (input: {
-    readonly hasProjection: boolean;
-    readonly detail: ToolkitPolicySummary | undefined;
-    readonly hasShell: boolean;
-    readonly shell: ToolkitPolicySummary | undefined;
-  }): ToolkitPolicySummary | undefined => {
-    const { hasProjection, detail, hasShell, shell } = input;
-    if (!initialized) {
-      initialized = true;
-      prevHasProjection = hasProjection;
-      prevHasShell = hasShell;
-      prevDetail = detail;
-      prevShell = shell;
-      if (hasProjection) {
-        current =
-          detail !== undefined && shell !== undefined
-            ? detail.revision >= shell.revision
-              ? detail
-              : shell
-            : detail;
-      } else {
-        current = shell;
+  let selectedSummary: ToolkitPolicySummary | undefined;
+  let selectedSource: "detail" | "shell" | "none";
+  let selectedSeq: number | undefined;
+  let pendingUnsequencedRemoval = previous.pendingUnsequencedRemoval;
+
+  if (detail === null && shell === null) {
+    selectedSummary = undefined;
+    selectedSource = "none";
+    selectedSeq = undefined;
+    pendingUnsequencedRemoval = null;
+  } else if (detail === null || shell === null) {
+    const onlyShell = detail === null;
+    const candidate = onlyShell ? shellSummary : detailSummary;
+    const seq = onlyShell ? shellSeq : detailSeq;
+    selectedSource = onlyShell ? "shell" : "detail";
+    if (
+      candidate !== undefined &&
+      previous.absentAtSequence !== null &&
+      seq !== undefined &&
+      seq <= previous.absentAtSequence
+    ) {
+      pendingUnsequencedRemoval = null;
+      selectedSummary = undefined;
+      selectedSeq = previous.absentAtSequence;
+    } else if (
+      seq === undefined &&
+      candidate !== undefined &&
+      previous.pendingUnsequencedRemoval !== null &&
+      ((onlyShell && previous.pendingUnsequencedRemoval.by === "detail") ||
+        (!onlyShell && previous.pendingUnsequencedRemoval.by === "shell")) &&
+      previous.pendingUnsequencedRemoval.supersededRevision !== null &&
+      candidate.revision <= previous.pendingUnsequencedRemoval.supersededRevision
+    ) {
+      selectedSummary = undefined;
+      selectedSource = previous.pendingUnsequencedRemoval.by;
+      selectedSeq = undefined;
+    } else {
+      pendingUnsequencedRemoval = null;
+      selectedSummary = candidate;
+      selectedSeq = seq;
+    }
+  } else if (detailSeq !== undefined && shellSeq !== undefined) {
+    pendingUnsequencedRemoval = null;
+    if (shellSeq > detailSeq) {
+      selectedSummary = shellSummary;
+      selectedSource = "shell";
+      selectedSeq = shellSeq;
+    } else {
+      selectedSummary = detailSummary;
+      selectedSource = "detail";
+      selectedSeq = detailSeq;
+    }
+    if (
+      selectedSummary !== undefined &&
+      previous.absentAtSequence !== null &&
+      selectedSeq <= previous.absentAtSequence
+    ) {
+      selectedSummary = undefined;
+      selectedSeq = previous.absentAtSequence;
+    }
+  } else {
+    const shellRemoved = previous.shell?.present === true && shellSummary === undefined;
+    const detailRemoved = previous.detail?.present === true && detailSummary === undefined;
+    const divergedDetailAbsentInit =
+      previous.detail === null && detailSummary === undefined && shellSummary !== undefined;
+    let shellSupersededRemoval = false;
+
+    if (detailSummary === undefined && shellSummary === undefined) {
+      pendingUnsequencedRemoval = null;
+    } else if (
+      shellRemoved &&
+      detailSummary !== undefined &&
+      detailKey === previous.detail?.summaryKey
+    ) {
+      pendingUnsequencedRemoval = {
+        by: "shell",
+        supersededSummaryKey: detailKey,
+        supersededRevision: detailSummary.revision,
+      };
+    } else if (
+      (detailRemoved && shellSummary !== undefined && shellKey === previous.shell?.summaryKey) ||
+      divergedDetailAbsentInit
+    ) {
+      pendingUnsequencedRemoval = {
+        by: "detail",
+        supersededSummaryKey: shellKey,
+        supersededRevision: shellSummary.revision,
+      };
+    } else if (pendingUnsequencedRemoval !== null) {
+      if (pendingUnsequencedRemoval.by === "shell") {
+        if (
+          shellSummary !== undefined ||
+          (detailSummary !== undefined &&
+            detailKey !== pendingUnsequencedRemoval.supersededSummaryKey &&
+            (pendingUnsequencedRemoval.supersededRevision === null ||
+              detailSummary.revision > pendingUnsequencedRemoval.supersededRevision))
+        ) {
+          pendingUnsequencedRemoval = null;
+        }
+      } else if (detailSummary !== undefined) {
+        pendingUnsequencedRemoval = null;
+      } else if (
+        shellSummary !== undefined &&
+        shellKey !== pendingUnsequencedRemoval.supersededSummaryKey &&
+        (pendingUnsequencedRemoval.supersededRevision === null ||
+          shellSummary.revision > pendingUnsequencedRemoval.supersededRevision)
+      ) {
+        pendingUnsequencedRemoval = null;
+        shellSupersededRemoval = true;
       }
-      return current;
     }
 
-    const detailSummaryChanged = !sameToolkitPolicySummary(detail, prevDetail);
-    const shellSummaryChanged = !sameToolkitPolicySummary(shell, prevShell);
-    const detailRemoved =
-      hasProjection &&
-      detail === undefined &&
-      ((prevHasProjection && prevDetail !== undefined) ||
-        (!prevHasProjection && prevShell !== undefined));
-    const shellRemoved = prevHasShell && prevShell !== undefined && hasShell && shell === undefined;
-
-    if (detailRemoved && shellRemoved) {
-      current = undefined;
-    } else if (detailRemoved && !shellSummaryChanged) {
-      current = undefined;
-    } else if (shellRemoved && !detailSummaryChanged) {
-      current = undefined;
-    } else if (detailSummaryChanged && !shellSummaryChanged) {
-      if (detail === undefined) {
-        current = hasProjection ? undefined : shell;
-      } else if (current === undefined || detail.revision >= current.revision) {
-        current = detail;
-      }
-    } else if (shellSummaryChanged && !detailSummaryChanged) {
-      if (shell === undefined) {
-        current = hasShell ? undefined : detail;
-      } else if (current === undefined || shell.revision >= current.revision) {
-        current = shell;
-      }
-    } else if (detailSummaryChanged && shellSummaryChanged) {
-      if (detail !== undefined && shell !== undefined) {
-        current = detail.revision >= shell.revision ? detail : shell;
-      } else {
-        current = detail ?? shell;
-      }
+    if (pendingUnsequencedRemoval !== null) {
+      selectedSummary = undefined;
+      selectedSource = pendingUnsequencedRemoval.by;
+      selectedSeq = pendingUnsequencedRemoval.by === "shell" ? shellSeq : detailSeq;
+    } else if (shellSupersededRemoval) {
+      selectedSummary = shellSummary;
+      selectedSource = "shell";
+      selectedSeq = shellSeq;
+    } else if (
+      detailSummary !== undefined &&
+      shellSummary !== undefined &&
+      shellSummary.revision > detailSummary.revision
+    ) {
+      selectedSummary = shellSummary;
+      selectedSource = "shell";
+      selectedSeq = shellSeq;
+    } else {
+      selectedSummary = detailSummary;
+      selectedSource = "detail";
+      selectedSeq = detailSeq;
     }
+  }
 
-    prevHasProjection = hasProjection;
-    prevHasShell = hasShell;
-    prevDetail = detail;
-    prevShell = shell;
-    return current;
+  const present = selectedSummary !== undefined;
+  const hasObservedSummary = previous.observation.hasObservedSummary || present;
+  const removedNow = previous.observation.present && !present;
+  const removalCount = removedNow
+    ? previous.observation.removalCount + 1
+    : previous.observation.removalCount;
+  const absentAtSequence = present
+    ? null
+    : selectedSeq !== undefined
+      ? previous.absentAtSequence === null
+        ? selectedSeq
+        : Math.max(previous.absentAtSequence, selectedSeq)
+      : previous.absentAtSequence;
+  const versionKey =
+    selectedSummary !== undefined
+      ? `present:${formatPolicySummaryKey(selectedSummary)}`
+      : hasObservedSummary
+        ? `removed:${removalCount}`
+        : "absent:0";
+
+  const observation =
+    previous.observation.versionKey === versionKey &&
+    previous.observation.present === present &&
+    previous.observation.source === selectedSource &&
+    previous.observation.hasObservedSummary === hasObservedSummary &&
+    previous.observation.removalCount === removalCount
+      ? previous.observation
+      : {
+          summary: selectedSummary,
+          present,
+          source: selectedSource,
+          hasObservedSummary,
+          removalCount,
+          versionKey,
+        };
+
+  return {
+    observation,
+    detail:
+      detail === null ? null : { present: detailSummary !== undefined, summaryKey: detailKey },
+    shell: shell === null ? null : { present: shellSummary !== undefined, summaryKey: shellKey },
+    absentAtSequence,
+    pendingUnsequencedRemoval,
   };
 }
 
@@ -389,6 +562,41 @@ function sessionLifecyclePhase(
   }
 }
 
+const UNLOADED_ATTACHMENT_SIGNATURE = "unloaded";
+
+function attachmentSignatureHasLiveSession(signature: string): boolean {
+  if (signature === UNLOADED_ATTACHMENT_SIGNATURE) return false;
+  if (signature.startsWith("shell:")) {
+    const parts = signature.slice("shell:".length).split("|");
+    return parts[1] !== "none";
+  }
+  if (signature.startsWith("detail:")) {
+    const parts = signature.slice("detail:".length).split("|");
+    return parts[1] !== "none" || (parts[3] ?? "").includes(":live:");
+  }
+  return false;
+}
+
+function isInitialAttachmentHydration(
+  previous: string,
+  next: string,
+  lastSnapshot: ThreadToolsSnapshot | undefined,
+): boolean {
+  if (previous === next) return false;
+  if (lastSnapshot?.attachment.state === "unattached" && attachmentSignatureHasLiveSession(next)) {
+    return false;
+  }
+  if (previous === UNLOADED_ATTACHMENT_SIGNATURE) {
+    return next.startsWith("shell:") || next.startsWith("detail:");
+  }
+  if (previous.startsWith("shell:") && next.startsWith("detail:")) {
+    const shellBody = previous.slice("shell:".length);
+    const detailParts = next.slice("detail:".length).split("|");
+    return `${detailParts[0] ?? ""}|${detailParts[1] ?? ""}` === shellBody;
+  }
+  return false;
+}
+
 /**
  * Stable across per-turn `ready`/`running`/`waiting` ticks, but changes on attach, detach,
  * provider switch, or a fresh session incarnation even when the provider reuses a native ID.
@@ -397,6 +605,9 @@ export function deriveThreadToolsAttachmentSignature(
   projection: AttachmentProjectionSlice | null,
   shell: AttachmentShellSlice | null,
 ): string {
+  if (projection === null && shell === null) {
+    return UNLOADED_ATTACHMENT_SIGNATURE;
+  }
   const activeThreadId =
     projection !== null
       ? projection.thread.activeProviderThreadId
@@ -409,31 +620,38 @@ export function deriveThreadToolsAttachmentSignature(
     activeProviderThread?.providerInstanceId ??
     (projection !== null ? projection.thread.providerInstanceId : shell?.providerInstanceId) ??
     "none";
-  const sessions = (projection?.providerSessions ?? [])
+  if (projection === null) {
+    return `shell:${instanceId}|${activeThreadId ?? "none"}`;
+  }
+  const sessions = projection.providerSessions
     .map(
       (session) =>
         `${session.id}:${session.providerInstanceId}:${sessionLifecyclePhase(session.status)}:${DateTime.toEpochMillis(session.createdAt)}`,
     )
     .sort()
     .join(",");
-  return `${instanceId}|${activeThreadId ?? "none"}|${activeProviderThread?.providerSessionId ?? "none"}|${sessions}`;
+  return `detail:${instanceId}|${activeThreadId ?? "none"}|${activeProviderThread?.providerSessionId ?? "none"}|${sessions}`;
 }
 
 export function deriveThreadToolsSettingsSignature(
   config: {
-    readonly capabilities: Pick<ExecutionEnvironmentCapabilities, "issues" | "pullRequests">;
-    readonly settings: Pick<
-      ServerConfig["settings"],
-      | "enableAgentBrowserAccess"
-      | "enableDeviceSupport"
-      | "enableAgentDeviceAccess"
-      | "linkedEnvironmentsEnabled"
-      | "projectSettingsOverrides"
+    readonly capabilities: Partial<
+      Pick<ExecutionEnvironmentCapabilities, "issues" | "pullRequests">
     >;
+    readonly settings?:
+      | Pick<
+          ServerConfig["settings"],
+          | "enableAgentBrowserAccess"
+          | "enableDeviceSupport"
+          | "enableAgentDeviceAccess"
+          | "linkedEnvironmentsEnabled"
+          | "projectSettingsOverrides"
+        >
+      | undefined;
   } | null,
   projectId: ProjectId | null,
 ): string {
-  if (config === null) return "none";
+  if (config === null || config.settings === undefined) return "none";
   const override =
     projectId === null ? undefined : config.settings.projectSettingsOverrides?.[projectId];
   const browser = override?.enableAgentBrowserAccess ?? config.settings.enableAgentBrowserAccess;
@@ -508,6 +726,7 @@ interface DestinationSlot<E> {
   lastPolicyReceiptGeneration: number | undefined;
   lastSummaryPresent: boolean;
   lastSummarySignature: string;
+  lastSummaryVersionKey: string;
   reconciledRevision: number | undefined;
   reconciledAttachmentGeneration: number | undefined;
   currentContext: ThreadToolsDirectContext | undefined;
@@ -531,6 +750,7 @@ function makeFreshSlot<E>(): DestinationSlot<E> {
     lastPolicyReceiptGeneration: undefined,
     lastSummaryPresent: false,
     lastSummarySignature: "absent",
+    lastSummaryVersionKey: EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION.versionKey,
     reconciledRevision: undefined,
     reconciledAttachmentGeneration: undefined,
     currentContext: undefined,
@@ -608,6 +828,7 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
       slot.lastPolicyReceiptGeneration = context.policyReceiptGeneration;
       slot.lastSummaryPresent = context.summary !== undefined;
       slot.lastSummarySignature = summarySignature(context.summary);
+      slot.lastSummaryVersionKey = context.summaryVersionKey ?? slot.lastSummarySignature;
 
       const capturedMountEpoch = slot.mountEpoch;
       const capturedGrantGeneration = context.grantGeneration;
@@ -657,6 +878,13 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
         };
         if (Exit.isFailure(exit)) {
           if (Cause.hasInterruptsOnly(exit.cause)) return;
+          const failureError = Option.getOrNull(Cause.findErrorOption(exit.cause));
+          if (isTeamHostToolsUnsupportedError(failureError)) {
+            slot.lastSnapshot = undefined;
+            slot.state = { status: "unsupported" };
+            bumpVersion();
+            return;
+          }
           if (isAuthErrorCause(exit.cause)) {
             slot.lastSnapshot = undefined;
             slot.state = { status: "forbidden" };
@@ -769,6 +997,7 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
         slot.lastPolicyReceiptGeneration = undefined;
         slot.lastSummaryPresent = false;
         slot.lastSummarySignature = "absent";
+        slot.lastSummaryVersionKey = EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION.versionKey;
         slot.reconciledRevision = undefined;
         slot.reconciledAttachmentGeneration = undefined;
         slot.currentContext = undefined;
@@ -870,11 +1099,31 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
 
       const nextSummaryPresent = context.summary !== undefined;
       const nextSummarySig = summarySignature(context.summary);
-      const summaryRemoved = slot.hasStartedFetch && slot.lastSummaryPresent && !nextSummaryPresent;
+      const nextSummaryVersionKey = context.summaryVersionKey ?? nextSummarySig;
+      const summaryRemoved =
+        slot.hasStartedFetch &&
+        ((slot.lastSummaryPresent && !nextSummaryPresent) ||
+          (context.summaryVersionKey !== undefined &&
+            !nextSummaryPresent &&
+            nextSummaryVersionKey !== slot.lastSummaryVersionKey));
       const summaryChanged =
         slot.hasStartedFetch &&
-        nextSummarySig !== slot.lastSummarySignature &&
-        (summaryRemoved || !snapshotMatchesSummary(slot.lastSnapshot, context.summary));
+        (summaryRemoved ||
+          (nextSummaryVersionKey !== slot.lastSummaryVersionKey &&
+            !snapshotMatchesSummary(slot.lastSnapshot, context.summary)) ||
+          (nextSummarySig !== slot.lastSummarySignature &&
+            !snapshotMatchesSummary(slot.lastSnapshot, context.summary)));
+
+      if (
+        slot.hasStartedFetch &&
+        isInitialAttachmentHydration(
+          slot.lastAttachmentSignature,
+          context.attachmentSignature,
+          slot.lastSnapshot,
+        )
+      ) {
+        slot.lastAttachmentSignature = context.attachmentSignature;
+      }
 
       const needFetch =
         !slot.hasStartedFetch ||
@@ -903,6 +1152,7 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
       } else {
         slot.lastSummaryPresent = nextSummaryPresent;
         slot.lastSummarySignature = nextSummarySig;
+        slot.lastSummaryVersionKey = nextSummaryVersionKey;
         if (
           (slot.state.status === "ready" ||
             slot.state.status === "stale" ||
@@ -928,11 +1178,7 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
   });
 
   return {
-    directAtom: (target: {
-      readonly environmentId: EnvironmentId;
-      readonly threadId: ThreadId;
-      readonly expanded: boolean;
-    }): Atom.Atom<ThreadToolsReadState> =>
+    directAtom: (target: ThreadToolsDirectReadRequest): Atom.Atom<ThreadToolsReadState> =>
       target.expanded
         ? destinationFamily(`${target.environmentId}\u0000${target.threadId}`)
         : COLLAPSED_ATOM,
@@ -963,6 +1209,8 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
     ) => Atom.Atom<AsyncResult.AsyncResult<AuthSessionState, unknown>>;
     readonly threadStructureAtom: (ref: ScopedThreadRef) => Atom.Atom<ThreadStructure | null>;
     readonly threadShellAtom: (ref: ScopedThreadRef) => Atom.Atom<EnvironmentThreadShell | null>;
+    readonly threadSequenceAtom?: (ref: ScopedThreadRef) => Atom.Atom<number>;
+    readonly shellSequenceAtom?: (environmentId: EnvironmentId) => Atom.Atom<number>;
     readonly read?: ThreadToolsReadFn;
   },
 ) {
@@ -1056,6 +1304,37 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
     Atom.make(0).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tools:receipt:${key}`)),
   );
 
+  const summaryAtomFamily = Atom.family((key: string) => {
+    const separator = key.indexOf("\u0000");
+    const environmentId = key.slice(0, separator) as EnvironmentId;
+    const threadId = key.slice(separator + 1) as ThreadId;
+    const ref: ScopedThreadRef = { environmentId, threadId };
+    let tracker = INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER;
+    return Atom.make((get): ToolkitPolicySummaryObservation => {
+      const projection = get(options.threadStructureAtom(ref));
+      const shell = get(options.threadShellAtom(ref));
+      // Read sequences non-reactively via `get.once` so streaming ticks never churn the observer.
+      const detailSequence =
+        projection === null
+          ? undefined
+          : ((options.threadSequenceAtom !== undefined
+              ? get.once(options.threadSequenceAtom(ref))
+              : undefined) ?? (projection as { readonly sequence?: number }).sequence);
+      const shellSequence =
+        shell === null
+          ? undefined
+          : ((options.shellSequenceAtom !== undefined
+              ? get.once(options.shellSequenceAtom(environmentId))
+              : undefined) ?? (shell as { readonly sequence?: number }).sequence);
+      tracker = advanceToolkitPolicySummaryTracker(tracker, {
+        detail:
+          projection === null ? null : { source: projection.thread, sequence: detailSequence },
+        shell: shell === null ? null : { source: shell.source, sequence: shellSequence },
+      });
+      return tracker.observation;
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tools:summary:${key}`));
+  });
+
   const contextAtom = Atom.family((key: string) => {
     const separator = key.indexOf("\u0000");
     const environmentId = key.slice(0, separator) as EnvironmentId;
@@ -1063,9 +1342,6 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
     const configAtom = options.serverConfigAtom(environmentId);
     const grantAtom = grantStateAtom(environmentId);
     const transportAtom = transportConnectedAtom(environmentId);
-    const summaryTrackerAtom = Atom.make(() =>
-      createAuthoritativeToolkitPolicySummaryTracker(),
-    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tools:summary-tracker:${key}`));
     return Atom.make((get): ThreadToolsDirectContext => {
       const serverConfig = get(configAtom);
       const { grant, grantGeneration } = get(grantAtom);
@@ -1086,7 +1362,10 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
       const policyReceiptGeneration = get(
         receiptGenerationAtom(`${environmentId}\u0000${targetThreadId}`),
       );
-      const selectSummary = get(summaryTrackerAtom);
+      const summaryObservation =
+        target.kind === "unattributable"
+          ? EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION
+          : get(summaryAtomFamily(`${environmentId}\u0000${targetThreadId}`));
       const capability: ThreadToolsDirectContext["capability"] =
         serverConfig === null
           ? "unknown"
@@ -1101,12 +1380,8 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
         transportConnected: transport !== "disconnected",
         target,
         attachmentSignature: deriveThreadToolsAttachmentSignature(projection, shell),
-        summary: selectSummary({
-          hasProjection: projection !== null,
-          detail: selectThreadToolkitPolicySummary(projection?.thread),
-          hasShell: shell !== null,
-          shell: selectThreadToolkitPolicySummary(shell?.source),
-        }),
+        summary: summaryObservation.summary,
+        summaryVersionKey: summaryObservation.versionKey,
         settingsSignature: deriveThreadToolsSettingsSignature(
           serverConfig === null
             ? null
@@ -1139,6 +1414,8 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
 
   return {
     directAtom: atoms.directAtom,
+    summaryAtom: (ref: ScopedThreadRef): Atom.Atom<ToolkitPolicySummaryObservation> =>
+      summaryAtomFamily(`${ref.environmentId}\u0000${ref.threadId}`),
     /** Hook for Package E.1: invalidate an expanded Tools read after a Set/Reset receipt commits. */
     invalidateThread: (registry: AtomRegistry.AtomRegistry, ref: ScopedThreadRef) => {
       registry.update(
@@ -1146,5 +1423,433 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
         (count) => count + 1,
       );
     },
+  };
+}
+
+export type TeamHostThreadToolsReadOutcome =
+  | { readonly status: "unsupported" }
+  | { readonly status: "forbidden" }
+  | { readonly status: "ready"; readonly snapshot: ThreadToolsSnapshot }
+  | { readonly status: "error"; readonly reason: ThreadToolsReadError["reason"] };
+
+export interface TeamHostThreadToolsReadInput {
+  readonly threadId: ThreadId;
+  readonly capabilities: ThreadToolsReadCapabilities;
+  readonly session: RpcSession;
+  readonly prepared: PreparedConnection;
+  readonly authorization: TeamHostHttpAuthorization;
+}
+
+export type TeamHostThreadToolsReader = (
+  input: TeamHostThreadToolsReadInput,
+) => Effect.Effect<
+  TeamHostThreadToolsReadOutcome,
+  never,
+  EnvironmentSupervisor.EnvironmentSupervisor
+>;
+
+export interface TeamHostLeaseIdentity {
+  readonly generation: number;
+  readonly profile: TeamHostProfile;
+  readonly permissions: ReadonlyArray<AuthEnvironmentScope>;
+  readonly expiresAtEpochMs: number;
+}
+
+export function extractTeamHostLease(state: TeamHostConnectionState): TeamHostLeaseIdentity | null {
+  if (state.closed || state.connection.phase !== "connected" || state.access === null) {
+    return null;
+  }
+  return {
+    generation: state.connection.generation,
+    profile: state.access.profile,
+    permissions: state.access.permissions,
+    expiresAtEpochMs: state.access.expiresAtEpochMs,
+  };
+}
+
+export function sameTeamHostLease(
+  left: TeamHostLeaseIdentity | null,
+  right: TeamHostLeaseIdentity | null,
+): boolean {
+  if (left === right) return true;
+  if (left === null || right === null) return false;
+  return (
+    left.generation === right.generation &&
+    left.profile === right.profile &&
+    left.expiresAtEpochMs === right.expiresAtEpochMs &&
+    left.permissions.length === right.permissions.length &&
+    left.permissions.every((scope, index) => scope === right.permissions[index])
+  );
+}
+
+const defaultTeamHostReadThreadTools: TeamHostThreadToolsReader = ({
+  threadId,
+  session,
+  prepared,
+}) =>
+  requestThreadToolsReadInSession(session, { threadId }, { prepared }).pipe(
+    Effect.map((snapshot): TeamHostThreadToolsReadOutcome => ({ status: "ready", snapshot })),
+    Effect.catchCause((cause): Effect.Effect<TeamHostThreadToolsReadOutcome> => {
+      if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+      if (isAuthErrorCause(cause)) {
+        return Effect.succeed({ status: "forbidden" });
+      }
+      return Effect.succeed({ status: "error", reason: mapReadErrorReason(cause) });
+    }),
+  );
+
+type TeamHostLeaseSessionInfo =
+  | { readonly kind: "ended" }
+  | { readonly kind: "unavailable" }
+  | {
+      readonly kind: "ready";
+      readonly session: RpcSession;
+      readonly prepared: PreparedConnection;
+      readonly authorization: TeamHostHttpAuthorization;
+      readonly capabilities: ThreadToolsReadCapabilities;
+      readonly config: ServerConfig;
+      readonly leaseEnded: Effect.Effect<void>;
+      readonly isCurrentLease: Effect.Effect<
+        boolean,
+        never,
+        EnvironmentSupervisor.EnvironmentSupervisor
+      >;
+    };
+
+/**
+ * Lease- and captured-session-bound Team Host Tools controller built directly on
+ * `createThreadToolsAtoms`. Drops samples and cancels in-flight reads immediately on
+ * lease expiry, replacement, downgrade, or disconnect, and pins RPC dispatch to the
+ * verified session and prepared authorization.
+ */
+export function createTeamHostThreadToolsAtoms<R, E>(
+  runtime: Atom.AtomRuntime<R, E>,
+  options: {
+    readonly leaseKey: number;
+    readonly lease: TeamHostLeaseIdentity;
+    readonly handle: TeamHostConnection;
+    readonly shellAtom: Atom.Atom<
+      AsyncResult.AsyncResult<OrchestrationV2ShellSnapshot | null, unknown>
+    >;
+    readonly detailProjectionAtom: (
+      threadId: ThreadId,
+    ) => Atom.Atom<OrchestrationV2ThreadProjection | null>;
+    readonly summaryAtom: (threadId: ThreadId) => Atom.Atom<ToolkitPolicySummaryObservation>;
+    readonly readSummaryVersionKey: (threadId: ThreadId) => string;
+    readonly readThreadTools?: TeamHostThreadToolsReader;
+  },
+) {
+  const destinationId = EnvironmentId.make(`team-host-lease:${options.leaseKey}`);
+
+  const leaseStateAtom = runtime
+    .atom(
+      options.handle.state.pipe(
+        Stream.map((state) => ({
+          closed: state.closed,
+          lease: extractTeamHostLease(state),
+        })),
+        Stream.changesWith(
+          (left, right) =>
+            left.closed === right.closed && sameTeamHostLease(left.lease, right.lease),
+        ),
+      ),
+      { initialValue: { closed: false, lease: options.lease as TeamHostLeaseIdentity | null } },
+    )
+    .pipe(Atom.setIdleTTL(0), Atom.withLabel(`team-host-tools:lease-state:${options.leaseKey}`));
+
+  const sessionInfoAtom = runtime
+    .atom(
+      options.handle.follow(
+        Stream.unwrap(
+          Effect.gen(function* () {
+            const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+            const state = yield* SubscriptionRef.get(supervisor.state);
+            const session = Option.getOrUndefined(yield* SubscriptionRef.get(supervisor.session));
+            const prepared = Option.getOrUndefined(yield* SubscriptionRef.get(supervisor.prepared));
+            const access = prepared?.httpAuthorization;
+            if (
+              supervisor.target._tag !== "TeamHostConnectionTarget" ||
+              state.phase !== "connected" ||
+              session === undefined ||
+              prepared === undefined ||
+              access?._tag !== "TeamHost" ||
+              state.generation !== options.lease.generation ||
+              access.expiresAtEpochMs !== options.lease.expiresAtEpochMs ||
+              !sameStringList(access.permissions, options.lease.permissions) ||
+              !(yield* Effect.isSuccess(access.valid))
+            ) {
+              return Stream.succeed<TeamHostLeaseSessionInfo>({ kind: "ended" });
+            }
+            const leaseEnded = Effect.raceFirst(
+              access.ended === undefined ? Effect.never : access.ended.pipe(Effect.ignore),
+              session.closed === undefined ? Effect.never : session.closed.pipe(Effect.ignore),
+            );
+            const isCurrentLease = Effect.gen(function* () {
+              const currentState = yield* SubscriptionRef.get(supervisor.state);
+              const currentSessionValue = Option.getOrUndefined(
+                yield* SubscriptionRef.get(supervisor.session),
+              );
+              const currentPrepared = Option.getOrUndefined(
+                yield* SubscriptionRef.get(supervisor.prepared),
+              );
+              return (
+                currentState.phase === "connected" &&
+                currentState.generation === state.generation &&
+                currentSessionValue === session &&
+                currentPrepared === prepared &&
+                (yield* Effect.isSuccess(access.valid))
+              );
+            });
+            const configRace = yield* Effect.raceFirst(
+              session.initialConfig.pipe(
+                Effect.option,
+                Effect.map((value) => ({ _tag: "value" as const, value })),
+              ),
+              leaseEnded.pipe(Effect.as({ _tag: "ended" as const })),
+            );
+            if (configRace._tag === "ended" || !(yield* isCurrentLease)) {
+              return Stream.succeed<TeamHostLeaseSessionInfo>({ kind: "ended" });
+            }
+            if (Option.isNone(configRace.value)) {
+              return Stream.succeed<TeamHostLeaseSessionInfo>({ kind: "unavailable" });
+            }
+            const config = configRace.value.value;
+            const capabilities: ThreadToolsReadCapabilities = Option.getOrElse(
+              decodeReadCapabilities(config.environment.capabilities),
+              (): ThreadToolsReadCapabilities => ({}),
+            );
+            return Stream.concat(
+              Stream.succeed<TeamHostLeaseSessionInfo>({
+                kind: "ready",
+                session,
+                prepared,
+                authorization: access,
+                capabilities,
+                config,
+                leaseEnded,
+                isCurrentLease,
+              }),
+              Stream.fromEffect(leaseEnded).pipe(
+                Stream.as<TeamHostLeaseSessionInfo>({ kind: "ended" }),
+              ),
+            );
+          }),
+        ),
+      ),
+    )
+    .pipe(Atom.setIdleTTL(0), Atom.withLabel(`team-host-tools:session-info:${options.leaseKey}`));
+
+  let activeSessionInfo: Extract<TeamHostLeaseSessionInfo, { readonly kind: "ready" }> | null =
+    null;
+
+  const contextAtom = Atom.family((threadId: ThreadId) =>
+    Atom.make((get): ThreadToolsDirectContext => {
+      const leaseState = AsyncResult.getOrElse(get(leaseStateAtom), () => ({
+        closed: false,
+        lease: options.lease as TeamHostLeaseIdentity | null,
+      }));
+      if (leaseState.closed) {
+        activeSessionInfo = null;
+        return {
+          capability: "supported",
+          grant: "allowed",
+          grantGeneration: 2,
+          transportConnected: false,
+          attachmentSignature: "closed",
+          settingsSignature: "none",
+        };
+      }
+      if (leaseState.lease === null || !sameTeamHostLease(leaseState.lease, options.lease)) {
+        activeSessionInfo = null;
+        return {
+          capability: "unknown",
+          grant: "unknown",
+          grantGeneration: 3,
+          transportConnected: true,
+          attachmentSignature: "expired",
+          settingsSignature: "none",
+        };
+      }
+      if (!leaseState.lease.permissions.includes(AuthOrchestrationReadScope)) {
+        activeSessionInfo = null;
+        return {
+          capability: "supported",
+          grant: "forbidden",
+          grantGeneration: 4,
+          transportConnected: true,
+          attachmentSignature: "forbidden",
+          settingsSignature: "none",
+        };
+      }
+
+      const shellResult = get(options.shellAtom);
+      const shellSnapshot = shellResult._tag === "Success" ? shellResult.value : null;
+      const lookupRow = (id: ThreadId) => {
+        const detailProjection = get(options.detailProjectionAtom(id));
+        const shellRow =
+          shellSnapshot?.threads.find((candidate) => candidate.id === id) ??
+          shellSnapshot?.archivedThreads.find((candidate) => candidate.id === id) ??
+          null;
+        return detailProjection?.thread ?? shellRow ?? null;
+      };
+      const target = resolveThreadToolsTarget(threadId, lookupRow);
+      if (target.kind === "unattributable") {
+        return {
+          capability: "supported",
+          grant: "allowed",
+          grantGeneration: 1,
+          transportConnected: true,
+          target,
+          attachmentSignature: "unattributable",
+          settingsSignature: "none",
+        };
+      }
+
+      const targetThreadId = target.kind === "owning_thread" ? target.targetThreadId : threadId;
+      const projection = get(options.detailProjectionAtom(targetThreadId));
+      const shellThread =
+        shellSnapshot?.threads.find((candidate) => candidate.id === targetThreadId) ??
+        shellSnapshot?.archivedThreads.find((candidate) => candidate.id === targetThreadId) ??
+        null;
+      const summaryObservation = get(options.summaryAtom(targetThreadId));
+
+      const sessionResult = get(sessionInfoAtom);
+      if (sessionResult._tag !== "Success") {
+        return {
+          capability: "unknown",
+          grant: "allowed",
+          grantGeneration: 1,
+          transportConnected: true,
+          target,
+          attachmentSignature: deriveThreadToolsAttachmentSignature(projection, shellThread),
+          summary: summaryObservation.summary,
+          summaryVersionKey: summaryObservation.versionKey,
+          settingsSignature: "none",
+        };
+      }
+
+      const sessionInfo = sessionResult.value;
+      if (sessionInfo.kind === "ended") {
+        activeSessionInfo = null;
+        return {
+          capability: "unknown",
+          grant: "unknown",
+          grantGeneration: 3,
+          transportConnected: true,
+          target,
+          attachmentSignature: "expired",
+          settingsSignature: "none",
+        };
+      }
+      if (sessionInfo.kind === "unavailable") {
+        activeSessionInfo = null;
+        return {
+          capability: "unavailable",
+          grant: "allowed",
+          grantGeneration: 1,
+          transportConnected: true,
+          target,
+          attachmentSignature: deriveThreadToolsAttachmentSignature(projection, shellThread),
+          summary: summaryObservation.summary,
+          summaryVersionKey: summaryObservation.versionKey,
+          settingsSignature: "none",
+        };
+      }
+
+      activeSessionInfo = sessionInfo;
+      const capability: ThreadToolsDirectContext["capability"] = supportsThreadToolsRead(
+        sessionInfo.capabilities,
+      )
+        ? "supported"
+        : "unsupported";
+      const projectId = projection?.thread.projectId ?? shellThread?.projectId ?? null;
+      return {
+        capability,
+        grant: "allowed",
+        grantGeneration: 1,
+        transportConnected: true,
+        target,
+        attachmentSignature: deriveThreadToolsAttachmentSignature(projection, shellThread),
+        summary: summaryObservation.summary,
+        summaryVersionKey: summaryObservation.versionKey,
+        settingsSignature: deriveThreadToolsSettingsSignature(
+          {
+            capabilities: sessionInfo.config.environment.capabilities,
+            settings: sessionInfo.config.settings,
+          },
+          projectId,
+        ),
+      };
+    }).pipe(
+      Atom.setIdleTTL(0),
+      Atom.withLabel(`team-host-tools:context:${options.leaseKey}:${threadId}`),
+    ),
+  );
+
+  const read: ThreadToolsReadFn<
+    ThreadToolsReadFailure | ConnectionAttemptError | TeamHostToolsUnsupportedError | E
+  > = ({ input }, registry) => {
+    const captured = activeSessionInfo;
+    if (captured === null) {
+      return Effect.interrupt;
+    }
+    const expectedSummaryVersionKey = options.readSummaryVersionKey(input.threadId);
+    const reader = options.readThreadTools ?? defaultTeamHostReadThreadTools;
+    return options.handle
+      .run(
+        Effect.gen(function* () {
+          if (
+            options.readSummaryVersionKey(input.threadId) !== expectedSummaryVersionKey ||
+            !(yield* captured.isCurrentLease)
+          ) {
+            return yield* Effect.interrupt;
+          }
+          const readRace = yield* Effect.raceFirst(
+            reader({
+              threadId: input.threadId,
+              capabilities: captured.capabilities,
+              session: captured.session,
+              prepared: captured.prepared,
+              authorization: captured.authorization,
+            }).pipe(Effect.map((outcome) => ({ _tag: "value" as const, outcome }))),
+            captured.leaseEnded.pipe(Effect.as({ _tag: "ended" as const })),
+          );
+          if (
+            readRace._tag === "ended" ||
+            options.readSummaryVersionKey(input.threadId) !== expectedSummaryVersionKey ||
+            !(yield* captured.isCurrentLease)
+          ) {
+            return yield* Effect.interrupt;
+          }
+          const { outcome } = readRace;
+          switch (outcome.status) {
+            case "ready":
+              return outcome.snapshot;
+            case "unsupported":
+              return yield* new TeamHostToolsUnsupportedError({});
+            case "forbidden":
+              return yield* new EnvironmentAuthorizationError({
+                ...authScopeRequiredResponse(AuthOrchestrationReadScope),
+                message: `This connection requires ${AuthOrchestrationReadScope}.`,
+              });
+            case "error":
+              return yield* new ThreadToolsReadError({
+                threadId: input.threadId,
+                reason: outcome.reason,
+              });
+          }
+        }),
+      )
+      .pipe(provideAtomRuntime(registry, runtime));
+  };
+
+  const atoms = createThreadToolsAtoms({
+    contextAtom: (_envId, threadId) => contextAtom(threadId),
+    read,
+  });
+
+  return {
+    tools: (threadId: ThreadId, expanded: boolean): Atom.Atom<ThreadToolsReadState> =>
+      atoms.directAtom({ environmentId: destinationId, threadId, expanded }),
   };
 }

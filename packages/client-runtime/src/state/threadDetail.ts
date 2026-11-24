@@ -2,6 +2,7 @@ import {
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
   OrchestrationV2TurnItem,
+  ToolkitPolicySummary,
   type OrchestrationV2ThreadProjection,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
@@ -161,6 +162,9 @@ function toThreadStructure(projection: OrchestrationV2ThreadProjection): ThreadS
 const sameTurnItem = Schema.toEquivalence(OrchestrationV2TurnItem);
 const sameAppThread = Schema.toEquivalence(OrchestrationV2AppThread);
 const sameMessage = Schema.toEquivalence(OrchestrationV2ConversationMessage);
+const sameOptionalToolkitPolicySummary = Schema.toEquivalence(
+  Schema.UndefinedOr(ToolkitPolicySummary),
+);
 
 // Overlays previous's structure on next, so the fields the strip functions
 // remove are exactly the ones ignored here.
@@ -263,16 +267,24 @@ export function sameThreadStructure(
     }
     if (previous[key] !== next[key]) return false;
   }
-  if (
-    previous.thread !== next.thread &&
-    !sameApartFromStripped(
-      sameAppThread,
-      previous.thread,
-      toThreadStructureThread(previous.thread),
-      next.thread,
-    )
-  ) {
-    return false;
+  if (previous.thread !== next.thread) {
+    const prevSummary = (
+      previous.thread as { readonly toolkitPolicySummary?: ToolkitPolicySummary }
+    ).toolkitPolicySummary;
+    const nextSummary = (next.thread as { readonly toolkitPolicySummary?: ToolkitPolicySummary })
+      .toolkitPolicySummary;
+    if (
+      (prevSummary !== nextSummary &&
+        !sameOptionalToolkitPolicySummary(prevSummary, nextSummary)) ||
+      !sameApartFromStripped(
+        sameAppThread,
+        previous.thread,
+        toThreadStructureThread(previous.thread),
+        next.thread,
+      )
+    ) {
+      return false;
+    }
   }
   return (
     sameProjectionArray(previous.messages, next.messages, sameMessageStructure) &&

@@ -1,11 +1,20 @@
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
+import {
+  createEnvironmentThreadToolsAtoms,
+  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
+  resolveThreadToolsTarget,
+  selectThreadToolkitPolicySummary,
+  type ThreadToolsDirectReadRequest,
+  type ThreadToolsLineageLookupRow,
+  type ThreadToolsTargetResolution,
+  type ToolkitPolicySummaryObservation,
+} from "@t3tools/client-runtime/state/thread-tools";
 import {
   quietLinkedAgentPanelProjectionAtom,
   selectAgentPanel,
 } from "@t3tools/client-runtime/state/threads";
 import {
-  AuthOrchestrationReadScope,
   isProviderNativeSubagentThread,
   type EnvironmentId,
   type ScopedThreadRef,
@@ -13,12 +22,13 @@ import {
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom } from "effect/reactivity";
-import { useState } from "react";
 
+import { connectionAtomRuntime } from "../../connection/runtime";
 import { appAtomRegistry } from "../../state/atom-registry";
-import { useEnvironmentServerConfig, useQuietThreadShell } from "../../state/entities";
+import { useQuietThreadShell } from "../../state/entities";
 import { peerLinkEnvironment } from "../../state/peerLinks";
-import { useEnvironmentScope, useEnvironmentScopeDenied } from "../../state/session";
+import { serverEnvironment } from "../../state/server";
+import { environmentSession } from "../../state/session";
 import { environmentShell } from "../../state/shell";
 import {
   environmentThreadDetails,
@@ -30,22 +40,28 @@ import {
   useSavedRemoteConnection,
 } from "../../state/use-remote-environment-registry";
 import { useQuietThreadStructure } from "../../state/use-thread-detail";
-import {
-  readOptionalToolkitPolicySummary,
-  resolveDirectToolsReadiness,
-  resolveThreadToolsCapability,
-  resolveThreadToolsGrant,
-  resolveThreadToolsTarget,
-  selectDirectToolkitPolicySummary,
-  type NativeChildAttributionThread,
-  type ResolvedThreadToolsTarget,
-  type ThreadToolsDirectReadRequest,
-  type ThreadToolsReadBinding,
-} from "./agentTools.logic";
+import type { ThreadToolsReadBinding } from "./agentTools.logic";
+
+const mobileThreadTools = createEnvironmentThreadToolsAtoms(connectionAtomRuntime, {
+  serverConfigAtom: serverEnvironment.configValueAtom,
+  sessionStateAtom: environmentSession.sessionStateAtom,
+  threadStructureAtom: (ref) =>
+    Atom.map(
+      environmentThreadDetails.quietThreadAtom(ref),
+      (entry) => entry?.projection ?? null,
+    ).pipe(Atom.setIdleTTL(0)),
+  threadShellAtom: environmentThreadShells.quietThreadShellAtom,
+  threadSequenceAtom: environmentThreadDetails.sequenceAtom,
+  shellSequenceAtom: (environmentId) =>
+    Atom.map(
+      environmentShell.stateValueAtom(environmentId),
+      (state) => Option.getOrNull(state.snapshot)?.snapshotSequence ?? 0,
+    ).pipe(Atom.setIdleTTL(0)),
+});
 
 interface ScopedLineageSnapshot {
-  readonly threadIndex: ReadonlyMap<ThreadId, NativeChildAttributionThread>;
-  readonly archivedThreads: ReadonlyArray<NativeChildAttributionThread>;
+  readonly threadIndex: ReadonlyMap<ThreadId, ThreadToolsLineageLookupRow>;
+  readonly archivedThreads: ReadonlyArray<ThreadToolsLineageLookupRow>;
 }
 
 const EMPTY_SCOPED_LINEAGE: ScopedLineageSnapshot = {
@@ -56,6 +72,10 @@ const EMPTY_SCOPED_LINEAGE: ScopedLineageSnapshot = {
 const EMPTY_SCOPED_LINEAGE_ATOM = Atom.make<ScopedLineageSnapshot>(EMPTY_SCOPED_LINEAGE).pipe(
   Atom.withLabel("mobile-agent-tools-lineage:empty"),
 );
+
+const EMPTY_SUMMARY_OBSERVATION_ATOM = Atom.make<ToolkitPolicySummaryObservation>(
+  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
+).pipe(Atom.withLabel("mobile-agent-tools-summary:empty"));
 
 const scopedLineageSnapshotAtom = Atom.family((environmentId: EnvironmentId) =>
   Atom.make((get): ScopedLineageSnapshot => {
@@ -71,7 +91,7 @@ function lookupScopedLineageThread(
   environmentId: EnvironmentId,
   id: ThreadId,
   lineage: ScopedLineageSnapshot,
-): NativeChildAttributionThread | undefined {
+): ThreadToolsLineageLookupRow | undefined {
   const fromShell =
     lineage.threadIndex.get(id) ?? lineage.archivedThreads.find((candidate) => candidate.id === id);
   if (fromShell !== undefined) return fromShell;
@@ -97,7 +117,7 @@ export function useLinkedAgentPanel({
   const projection = useAtomValue(quietLinkedAgentPanelProjectionAtom(view));
   return {
     panel: selectAgentPanel({ connection: "linked", projection, environmentLabel: label }),
-    toolkitPolicySummary: readOptionalToolkitPolicySummary(projection?.thread),
+    toolkitPolicySummary: selectThreadToolkitPolicySummary(projection?.thread),
   };
 }
 
@@ -124,54 +144,46 @@ export function useMobileAgentPanel(threadRef: ScopedThreadRef, projectPath: str
     isNativeChild ? scopedLineageSnapshotAtom(threadRef.environmentId) : EMPTY_SCOPED_LINEAGE_ATOM,
     (lineage): ThreadId | null => {
       if (!isNativeChild) return null;
-      const resolved = resolveThreadToolsTarget({
-        threadId: threadRef.threadId,
-        thread,
-        lookupThread: (id) => lookupScopedLineageThread(threadRef.environmentId, id, lineage),
-      });
-      return resolved.kind === "direct" ? resolved.threadId : null;
+      const resolved = resolveThreadToolsTarget(threadRef.threadId, (id) =>
+        id === threadRef.threadId
+          ? thread
+          : lookupScopedLineageThread(threadRef.environmentId, id, lineage),
+      );
+      return resolved.kind === "owning_thread" ? resolved.targetThreadId : null;
     },
   );
-  const toolsTarget: ResolvedThreadToolsTarget = isNativeChild
+  const toolsTarget: ThreadToolsTargetResolution = isNativeChild
     ? resolvedNativeOwnerId === null
-      ? { kind: "attribution_unavailable", isNativeChild: true }
-      : { kind: "direct", threadId: resolvedNativeOwnerId, isNativeChild: true }
-    : resolveThreadToolsTarget({
-        threadId: threadRef.threadId,
-        thread,
-      });
-  // Native children read collapsed summary from the already-warm owner shell without opening a new detail subscription.
+      ? { kind: "unattributable" }
+      : { kind: "owning_thread", targetThreadId: resolvedNativeOwnerId }
+    : { kind: "self", targetThreadId: threadRef.threadId };
+
+  // Non-native threads share the exact policy-summary observer with the expanded read;
+  // native children read only the warm owner shell without opening a cold owner detail stream.
+  const selfSummaryObservation = useAtomValue(
+    toolsTarget.kind === "self"
+      ? mobileThreadTools.summaryAtom(threadRef)
+      : EMPTY_SUMMARY_OBSERVATION_ATOM,
+  );
   const ownerShell = useQuietThreadShell(
-    toolsTarget.kind === "direct" && toolsTarget.isNativeChild
-      ? { environmentId: threadRef.environmentId, threadId: toolsTarget.threadId }
+    toolsTarget.kind === "owning_thread"
+      ? { environmentId: threadRef.environmentId, threadId: toolsTarget.targetThreadId }
       : null,
   );
-  const detailSequence =
-    projection === null
-      ? undefined
-      : appAtomRegistry.get(environmentThreadDetails.sequenceAtom(threadRef));
-  const shellSnapshot = Option.getOrNull(
-    appAtomRegistry.get(environmentShell.stateValueAtom(threadRef.environmentId)).snapshot,
-  );
-  const shellSequence = shell === null ? undefined : shellSnapshot?.snapshotSequence;
   const ownerFallbackSource =
-    toolsTarget.kind === "direct" && toolsTarget.isNativeChild && ownerShell === null
+    toolsTarget.kind === "owning_thread" && ownerShell === null
       ? lookupScopedLineageThread(
           threadRef.environmentId,
-          toolsTarget.threadId,
+          toolsTarget.targetThreadId,
           appAtomRegistry.get(scopedLineageSnapshotAtom(threadRef.environmentId)),
         )
       : undefined;
   const collapsedToolsSummary =
-    toolsTarget.kind === "attribution_unavailable"
+    toolsTarget.kind === "unattributable"
       ? undefined
-      : toolsTarget.isNativeChild
-        ? readOptionalToolkitPolicySummary(ownerShell?.source ?? ownerFallbackSource)
-        : selectDirectToolkitPolicySummary({
-            detail:
-              projection === null ? null : { thread: projection.thread, sequence: detailSequence },
-            shell: shell === null ? null : { source: shell.source, sequence: shellSequence },
-          }).summary;
+      : toolsTarget.kind === "owning_thread"
+        ? selectThreadToolkitPolicySummary(ownerShell?.source ?? ownerFallbackSource)
+        : selfSummaryObservation.summary;
   return {
     panel,
     compactTarget: shell?.modelSelection ?? null,
@@ -181,31 +193,11 @@ export function useMobileAgentPanel(threadRef: ScopedThreadRef, projectPath: str
   };
 }
 
-/**
- * Direct read-only thread-tools hook. When Package C's `@t3tools/client-runtime/state/thread-tools`
- * is composed, replace this entire body (including capability/grant discovery) with C's shared
- * `directAtom(request)` and `registry.refresh(atom)`.
- */
 export function useDirectThreadTools(
   request: ThreadToolsDirectReadRequest,
 ): ThreadToolsReadBinding {
-  const [, setRefreshGeneration] = useState(0);
-  // Passing null while collapsed keeps Tools free of extra config/session subscriptions.
-  const activeEnvironmentId = request.expanded ? request.environmentId : null;
-  const serverConfig = useEnvironmentServerConfig(activeEnvironmentId);
-  const hasReadScope = useEnvironmentScope(activeEnvironmentId, AuthOrchestrationReadScope);
-  const readScopeDenied = useEnvironmentScopeDenied(
-    activeEnvironmentId,
-    AuthOrchestrationReadScope,
-  );
-  const readiness = resolveDirectToolsReadiness({
-    expanded: request.expanded,
-    capability: resolveThreadToolsCapability(serverConfig),
-    grant: resolveThreadToolsGrant({ hasReadScope, readScopeDenied }),
-  });
-  if (readiness !== null) return { state: readiness };
-  return {
-    state: { status: "error", reason: "unavailable" },
-    refresh: () => setRefreshGeneration((current) => current + 1),
-  };
+  const atom = mobileThreadTools.directAtom(request);
+  const state = useAtomValue(atom);
+  const refresh = useAtomRefresh(atom);
+  return { state, refresh };
 }

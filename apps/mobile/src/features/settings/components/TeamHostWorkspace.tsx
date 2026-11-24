@@ -14,10 +14,10 @@ import { useGT } from "gt-react-native";
 import { useContext, useState } from "react";
 import { View } from "react-native";
 
+import { resolveThreadToolsTarget } from "@t3tools/client-runtime/state/thread-tools";
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { AgentToolsSection } from "../../threads/AgentToolsSection";
-import { resolveThreadToolsTarget } from "../../threads/agentTools.logic";
 
 const EMPTY_TEAM_HOST_TOOLS_SUMMARY_ATOM = Atom.make<ToolkitPolicySummaryObservation>(
   EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
@@ -121,13 +121,13 @@ function ThreadConversation({
     shell?.threads.find((candidate) => candidate.id === id) ??
     shell?.archivedThreads.find((candidate) => candidate.id === id);
   const shellThread = lookupShellThread(threadId) ?? null;
-  const toolsTarget = resolveThreadToolsTarget({
-    threadId,
-    thread: projection?.thread ?? shellThread,
-    lookupThread: lookupShellThread,
-  });
-  const attributionUnavailable = toolsTarget.kind === "attribution_unavailable";
-  const targetThreadId = toolsTarget.kind === "direct" ? toolsTarget.threadId : threadId;
+  const toolsTarget = resolveThreadToolsTarget(threadId, (id) =>
+    id === threadId ? (projection?.thread ?? shellThread) : lookupShellThread(id),
+  );
+  const attributionUnavailable = toolsTarget.kind === "unattributable";
+  const isNativeChild = toolsTarget.kind !== "self";
+  const targetThreadId =
+    toolsTarget.kind === "unattributable" ? threadId : toolsTarget.targetThreadId;
   const toolsKey = `${workspace.key}:${threadId}:${attributionUnavailable ? "unknown" : targetThreadId}`;
   const [expandedToolsKey, setExpandedToolsKey] = useState<string | null>(null);
   const toolsExpanded = expandedToolsKey === toolsKey;
@@ -186,7 +186,7 @@ function ThreadConversation({
           onRefresh={attributionUnavailable ? undefined : () => registry.refresh(toolsAtom)}
           collapsedSummary={collapsedToolsSummary}
           environmentLabel={workspace.label}
-          isNativeChild={toolsTarget.isNativeChild}
+          isNativeChild={isNativeChild}
           attributionUnavailable={attributionUnavailable}
         />
       ) : null}

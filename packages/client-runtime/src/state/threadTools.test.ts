@@ -28,13 +28,14 @@ import {
   type ThreadToolsReadState,
 } from "@t3tools/client-runtime/state/thread-tools-fixtures";
 import {
+  INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER,
+  advanceToolkitPolicySummaryTracker,
   createEnvironmentThreadToolsAtoms,
   createThreadToolsAtoms,
   deriveThreadToolsAttachmentSignature,
   deriveThreadToolsSettingsSignature,
   formatThreadToolsTimestamp,
   resolveThreadToolsTarget,
-  selectAuthoritativeToolkitPolicySummary,
   selectLinkedThreadToolsState,
   selectThreadToolkitPolicySummary,
   supportsThreadToolsRead,
@@ -1308,18 +1309,18 @@ describe("threadTools state", () => {
           unmount();
         }
 
-        // Stateless helper matches authoritative precedence across detail and shell.
+        // Unified observer matches authoritative precedence across detail and shell.
         expect(
-          selectAuthoritativeToolkitPolicySummary({
-            projection: makeDetail(undefined),
-            shell: makeShell(committedSummary),
-          }),
+          advanceToolkitPolicySummaryTracker(INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER, {
+            detail: { source: makeDetail(undefined).thread },
+            shell: { source: makeShell(committedSummary).source },
+          }).observation.summary,
         ).toBeUndefined();
         expect(
-          selectAuthoritativeToolkitPolicySummary({
-            projection: null,
-            shell: makeShell(committedSummary),
-          }),
+          advanceToolkitPolicySummaryTracker(INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER, {
+            detail: null,
+            shell: { source: makeShell(committedSummary).source },
+          }).observation.summary,
         ).toEqual(committedSummary);
       }),
   );
@@ -1719,7 +1720,7 @@ describe("threadTools state", () => {
         expect(requestedThreadIds).toHaveLength(callsBeforeOrphan);
         unmountOrphan();
 
-        // 4. Direct helper guards lineage cycles as unattributable and keeps unloaded parent IDs attributable.
+        // 4. Direct helper guards lineage cycles as unattributable and rejects unloaded ancestors.
         const cycleA = ThreadId.make("cycle-a");
         const cycleB = ThreadId.make("cycle-b");
         expect(
@@ -1746,7 +1747,198 @@ describe("threadTools state", () => {
                 }
               : null,
           ),
-        ).toEqual({ kind: "owning_thread", targetThreadId: unloadedOwner });
+        ).toEqual({ kind: "unattributable" });
+
+        // 5. Missing intermediate native ancestor (probe-direct.mjs Finding 4) stays unattributable with 0 RPCs.
+        const missingParentId = ThreadId.make("thread-missing-parent");
+        const strandedGrandchildId = ThreadId.make("thread-stranded-grandchild");
+        rowsById.set(
+          strandedGrandchildId,
+          Atom.make<ThreadStructure | null>(
+            makeRow({
+              id: strandedGrandchildId,
+              title: "Stranded native grandchild",
+              creationSource: "provider",
+              relationshipToParent: "subagent",
+              parentThreadId: missingParentId,
+            }),
+          ),
+        );
+        const callsBeforeStranded = requestedThreadIds.length;
+        const strandedAtom = tools.directAtom({
+          environmentId: ENV_A,
+          threadId: strandedGrandchildId,
+          expanded: true,
+        });
+        const unmountStranded = registry.mount(strandedAtom);
+        expect(registry.get(strandedAtom)).toEqual({ status: "unattributable" });
+        expect(requestedThreadIds).toHaveLength(callsBeforeStranded);
+        unmountStranded();
+      }),
+  );
+
+  it.effect(
+    "suppresses delayed earlier shell revisions after detail removal and after diverged stream initialization",
+    () =>
+      Effect.gen(function* () {
+        const registry = yield* makeRegistry;
+        const supportedConfig = {
+          environment: { capabilities: { threadToolsReadVersion: 1 } },
+          settings: DEFAULT_SERVER_SETTINGS,
+        } as unknown as ServerConfig;
+        const allowedSession = AsyncResult.success({
+          authenticated: true,
+          sessionMethod: "bearer",
+          permissions: AuthStandardClientScopes,
+        } as unknown as AuthSessionState);
+        const runtime = Atom.runtime(
+          Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
+            run: () => Effect.die("unexpected run"),
+            followStream: () => Stream.empty,
+          } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+        );
+
+        const rev1Summary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 1,
+          off: ["browser"],
+          unknownOffCount: 0,
+          restrictedWork: "inactive",
+        };
+        const rev2Summary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 2,
+          off: ["browser"],
+          unknownOffCount: 0,
+          restrictedWork: "active",
+        };
+        const rev3Summary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 3,
+          off: ["devices"],
+          unknownOffCount: 0,
+          restrictedWork: "active",
+        };
+
+        // 1. Direct probe-direct.mjs Finding 2: detail removes rev 2 at seq 13; delayed earlier shell rev 1 arrives at seq 11.
+        const makeDetail = (summary: ToolkitPolicySummary | undefined, sequence: number) =>
+          ({
+            sequence,
+            thread: {
+              id: THREAD_ID,
+              projectId: ProjectId.make("proj-1"),
+              activeProviderThreadId: null,
+              providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+              ...(summary === undefined ? {} : { toolkitPolicySummary: summary }),
+            },
+            providerThreads: [],
+            providerSessions: [],
+          }) as unknown as ThreadStructure;
+        const makeShell = (summary: ToolkitPolicySummary | undefined, sequence: number) =>
+          ({
+            id: THREAD_ID,
+            sequence,
+            projectId: ProjectId.make("proj-1"),
+            activeProviderThreadId: null,
+            providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+            source: {
+              id: THREAD_ID,
+              ...(summary === undefined ? {} : { toolkitPolicySummary: summary }),
+            },
+          }) as unknown as EnvironmentThreadShell;
+
+        const detailAtom = Atom.make<ThreadStructure | null>(makeDetail(rev2Summary, 10));
+        const shellAtom = Atom.make<EnvironmentThreadShell | null>(makeShell(rev2Summary, 10));
+        let calls = 0;
+        let response: ThreadToolsSnapshot = revisionTwoSnapshot;
+        const tools = createEnvironmentThreadToolsAtoms(runtime, {
+          serverConfigAtom: () => Atom.make<ServerConfig | null>(supportedConfig),
+          sessionStateAtom: () => Atom.make(allowedSession),
+          threadStructureAtom: () => detailAtom,
+          threadShellAtom: () => shellAtom,
+          read: () => {
+            calls += 1;
+            return Effect.succeed(response);
+          },
+        });
+        const atom = tools.directAtom({
+          environmentId: ENV_A,
+          threadId: THREAD_ID,
+          expanded: true,
+        });
+        const unmount = registry.mount(atom);
+        expect(yield* awaitStatus(registry, atom, "ready")).toEqual(
+          Option.some({ status: "ready", snapshot: revisionTwoSnapshot }),
+        );
+        expect(calls).toBe(1);
+
+        // Detail removes summary at seq 13 while shell still holds seq 10.
+        response = ownerWarmSnapshot;
+        registry.set(detailAtom, makeDetail(undefined, 13));
+        expect(yield* awaitStatus(registry, atom, "ready")).toEqual(
+          Option.some({ status: "ready", snapshot: ownerWarmSnapshot }),
+        );
+        expect(calls).toBe(2);
+
+        // Delayed earlier shell update (rev 1 at seq 11 < 13) MUST NOT resurrect summary or trigger another read.
+        registry.set(shellAtom, makeShell(rev1Summary, 11));
+        expect(registry.get(atom)).toEqual({ status: "ready", snapshot: ownerWarmSnapshot });
+        expect(calls).toBe(2);
+        unmount();
+
+        // 2. Shared observer initialized AFTER streams diverged (detail absent at seq 13, shell has rev 2 at seq 10),
+        //    then detail drops while delayed earlier shell rev 1 arrives at seq 12 <= 13: must NOT resurrect!
+        let divergedSeq = advanceToolkitPolicySummaryTracker(
+          INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER,
+          {
+            detail: { source: { id: THREAD_ID }, sequence: 13 },
+            shell: { source: { id: THREAD_ID, toolkitPolicySummary: rev2Summary }, sequence: 10 },
+          },
+        );
+        expect(divergedSeq.observation.summary).toBeUndefined();
+        expect(divergedSeq.observation.versionKey).toBe("absent:0");
+
+        divergedSeq = advanceToolkitPolicySummaryTracker(divergedSeq, {
+          detail: null,
+          shell: { source: { id: THREAD_ID, toolkitPolicySummary: rev1Summary }, sequence: 12 },
+        });
+        expect(divergedSeq.observation.summary).toBeUndefined();
+        expect(divergedSeq.observation.present).toBe(false);
+
+        // Strictly newer seq 14 > 13 IS accepted.
+        divergedSeq = advanceToolkitPolicySummaryTracker(divergedSeq, {
+          detail: null,
+          shell: { source: { id: THREAD_ID, toolkitPolicySummary: rev3Summary }, sequence: 14 },
+        });
+        expect(divergedSeq.observation.summary).toEqual(rev3Summary);
+        expect(divergedSeq.observation.present).toBe(true);
+
+        // 3. Unsequenced diverged initialization (detail loaded absent, shell has rev 2),
+        //    then shell sends delayed rev 1 (and even after detail drops): must NOT resurrect!
+        let divergedUnseq = advanceToolkitPolicySummaryTracker(
+          INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER,
+          {
+            detail: { source: { id: THREAD_ID } },
+            shell: { source: { id: THREAD_ID, toolkitPolicySummary: rev2Summary } },
+          },
+        );
+        expect(divergedUnseq.observation.summary).toBeUndefined();
+        divergedUnseq = advanceToolkitPolicySummaryTracker(divergedUnseq, {
+          detail: { source: { id: THREAD_ID } },
+          shell: { source: { id: THREAD_ID, toolkitPolicySummary: rev1Summary } },
+        });
+        expect(divergedUnseq.observation.summary).toBeUndefined();
+        divergedUnseq = advanceToolkitPolicySummaryTracker(divergedUnseq, {
+          detail: null,
+          shell: { source: { id: THREAD_ID, toolkitPolicySummary: rev1Summary } },
+        });
+        expect(divergedUnseq.observation.summary).toBeUndefined();
+        // Strictly newer rev 3 > 2 IS accepted.
+        divergedUnseq = advanceToolkitPolicySummaryTracker(divergedUnseq, {
+          detail: null,
+          shell: { source: { id: THREAD_ID, toolkitPolicySummary: rev3Summary } },
+        });
+        expect(divergedUnseq.observation.summary).toEqual(rev3Summary);
       }),
   );
 
