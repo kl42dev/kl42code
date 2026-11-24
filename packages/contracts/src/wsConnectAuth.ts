@@ -14,6 +14,7 @@ const teamPath = `${teamsPath}/:teamId` as const;
 export const WS_CONNECT_CAPABILITIES_PATH = "/v1/ws-connect/capabilities";
 export const WsConnectCapabilities = Schema.Struct({
   teamsV1: Schema.optionalKey(Schema.Boolean),
+  teamAccountsV1: Schema.optionalKey(Schema.Boolean),
   teamMemberAddOnlyV1: Schema.optionalKey(Schema.Boolean),
   accountAdminV2: Schema.optionalKey(Schema.Boolean),
   accountDisplayNameV1: Schema.optionalKey(Schema.Boolean),
@@ -58,6 +59,7 @@ export const WS_CONNECT_TEAM_PATHS = {
   team: teamPath,
   members: `${teamPath}/members`,
   member: `${teamPath}/members/:userId`,
+  accounts: `${teamPath}/accounts`,
   adminTeams: adminTeamsPath,
   adminTeam: `${adminTeamsPath}/:teamId`,
 } as const;
@@ -355,6 +357,12 @@ const WsConnectTeamMember = Schema.Struct({
 });
 export type WsConnectTeamMember = typeof WsConnectTeamMember.Type;
 
+const WsConnectTeamAccount = Schema.Struct({
+  ...WsConnectAccountIdentity.fields,
+  status: Schema.Literals(["enabled", "disabled", "closed"]),
+});
+export type WsConnectTeamAccount = typeof WsConnectTeamAccount.Type;
+
 export const WsConnectListMyTeamsResponse = Schema.Struct({ teams: Schema.Array(WsConnectMyTeam) });
 export type WsConnectListMyTeamsResponse = typeof WsConnectListMyTeamsResponse.Type;
 export const WsConnectListAdminTeamsResponse = Schema.Struct({
@@ -367,6 +375,10 @@ export const WsConnectListTeamMembersResponse = Schema.Struct({
   members: Schema.Array(WsConnectTeamMember),
 });
 export type WsConnectListTeamMembersResponse = typeof WsConnectListTeamMembersResponse.Type;
+export const WsConnectListTeamAccountsResponse = Schema.Struct({
+  accounts: Schema.Array(WsConnectTeamAccount),
+});
+export type WsConnectListTeamAccountsResponse = typeof WsConnectListTeamAccountsResponse.Type;
 export const WsConnectTeamMemberResponse = Schema.Struct({ member: WsConnectTeamMember });
 export type WsConnectTeamMemberResponse = typeof WsConnectTeamMemberResponse.Type;
 

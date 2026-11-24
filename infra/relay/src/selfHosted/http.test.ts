@@ -494,6 +494,7 @@ describe("self-hosted HTTP routes", () => {
       expect(discovery.headers.get("cache-control")).toBe("no-store");
       expect.soft(yield* Effect.promise(() => discovery.json())).toEqual({
         teamsV1: true,
+        teamAccountsV1: true,
         teamMemberAddOnlyV1: true,
         accountAdminV2: true,
         accountDisplayNameV1: true,
@@ -513,6 +514,25 @@ describe("self-hosted HTTP routes", () => {
         username: "team-member",
         password,
       });
+      const { account: disabled } = yield* activateTestUser(auth, admin.accessToken, {
+        username: "alpha-disabled",
+        password,
+      });
+      yield* auth.setUserStatus(admin.accessToken, disabled.userId, false);
+      const { account: closed } = yield* activateTestUser(auth, admin.accessToken, {
+        username: "zeta-closed",
+        password,
+      });
+      yield* auth.setDisplayName(
+        admin.accessToken,
+        { displayName: "Former Colleague" },
+        closed.userId,
+      );
+      yield* auth.closeUser(admin.accessToken, closed.userId);
+      yield* auth.issueInvitation(admin.accessToken, {
+        purpose: "activate",
+        username: "pending-account",
+      });
       const teamAdmin = teamAdminSession.account;
       const member = { ...memberSession.account, enabled: true };
       const actors = {
@@ -531,7 +551,7 @@ describe("self-hosted HTTP routes", () => {
         json({ name: "Research", initialAdminUserId: teamAdmin.userId }, actors.installationAdmin),
       );
       expect(created.status).toBe(201);
-      const read = (response: Response) => Effect.promise(() => response.json());
+      const read = (response: Response) => Effect.promise(() => response.json().catch(() => null));
       const decodeCapabilities = Schema.decodeUnknownEffect(WsConnectCapabilities);
       expect(yield* decodeCapabilities({})).toEqual({});
       expect(yield* decodeCapabilities({ teamsV1: true, futureFeature: true })).toEqual({
@@ -551,11 +571,13 @@ describe("self-hosted HTTP routes", () => {
       const adminTeamPath = `${adminTeams}/${team.id}`;
       const membersPath = `${teamPath}/members`;
       const memberPath = `${membersPath}/${member.userId}`;
+      const accountsPath = `${teamPath}/accounts`;
       const hidesTeamFromNonMember = Effect.fnUntraced(function* (teamId: string) {
         const path = `${teams}/${teamId}`;
         const rosterEntry = `${path}/members/${member.userId}`;
         const requests = [
           ["GET", `${path}/members`, undefined],
+          ["GET", `${path}/accounts`, undefined],
           ["PATCH", path, { name: "Hidden" }],
           ["PUT", rosterEntry, { role: "member" }],
           ["DELETE", rosterEntry, undefined],
@@ -591,6 +613,34 @@ describe("self-hosted HTTP routes", () => {
       expect((yield* putMember(actors.teamAdmin)).status).toBe(200);
       expect((yield* putMember(actors.teamAdmin, "admin", true)).status).toBe(403);
 
+      for (const [headers, status, code] of [
+        [undefined, 401, "invalid_session"],
+        [actors.installationAdmin, 403, "team_admin_required"],
+        [actors.member, 403, "team_admin_required"],
+      ] as const) {
+        const response = yield* send(accountsPath, headers ? { headers } : undefined);
+        expect.soft([response.status, yield* read(response)]).toEqual([status, { code }]);
+      }
+      const accountList = yield* send(accountsPath, { headers: actors.teamAdmin });
+      expect.soft(accountList.headers.get("cache-control")).toBe("no-store");
+      expect.soft([accountList.status, yield* read(accountList)]).toEqual([
+        200,
+        {
+          accounts: [
+            { userId: disabled.userId, username: disabled.username, status: "disabled" },
+            { userId: teamAdmin.userId, username: teamAdmin.username, status: "enabled" },
+            { userId: member.userId, username: member.username, status: "enabled" },
+            { userId: admin.account.userId, username: admin.account.username, status: "enabled" },
+            {
+              userId: closed.userId,
+              username: closed.username,
+              displayName: "Former Colleague",
+              status: "closed",
+            },
+          ],
+        },
+      ]);
+
       const list = (headers: Record<string, string>, path: string) => send(path, { headers });
       const rename = (headers: Record<string, string>) =>
         send(teamPath, { ...json({ name: "Design" }, headers), method: "PATCH" });
@@ -625,6 +675,10 @@ describe("self-hosted HTTP routes", () => {
         expect.soft(results, operation).toEqual(status);
       }
       yield* hidesTeamFromNonMember(team.id);
+      const archived = yield* send(accountsPath, { headers: actors.teamAdmin });
+      expect
+        .soft([archived.status, yield* read(archived)])
+        .toEqual([404, { code: "team_not_found" }]);
 
       expect(yield* read(yield* list(actors.teamAdmin, teams))).toEqual({
         teams: [

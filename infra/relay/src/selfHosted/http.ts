@@ -20,6 +20,7 @@ import {
   type WsConnectListAdminTeamsResponse,
   type WsConnectListMyTeamsResponse,
   type WsConnectListSessionsResponse,
+  type WsConnectListTeamAccountsResponse,
   type WsConnectListTeamMembersResponse,
   type WsConnectListUsersResponse,
   WsConnectLoginRequest,
@@ -503,6 +504,17 @@ const layerTeamRoutes = HttpRouter.use(
       }).pipe(mapAuthErrors),
     );
     yield* router.add(
+      "GET",
+      paths.accounts,
+      Effect.gen(function* () {
+        const token = yield* readBearer;
+        const { teamId } = yield* teamParams;
+        return HttpServerResponse.jsonUnsafe({
+          accounts: yield* teams.listAccounts(token, teamId),
+        } satisfies WsConnectListTeamAccountsResponse);
+      }).pipe(mapAuthErrors),
+    );
+    yield* router.add(
       "PUT",
       paths.member,
       Effect.gen(function* () {
@@ -639,6 +651,7 @@ const layerCapabilities = (teamHostLinks: boolean) =>
     WS_CONNECT_CAPABILITIES_PATH,
     HttpServerResponse.jsonUnsafe({
       teamsV1: true,
+      teamAccountsV1: true,
       teamMemberAddOnlyV1: true,
       accountAdminV2: true,
       accountDisplayNameV1: true,

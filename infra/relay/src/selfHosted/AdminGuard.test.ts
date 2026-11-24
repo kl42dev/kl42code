@@ -143,6 +143,7 @@ describe("WS Connect administrator guard", () => {
     withServices(
       Effect.gen(function* () {
         const { auth, teams, first, second } = yield* fixture;
+        const { $client: sql } = yield* RelayDb.RelayDb;
         const token = first.accessToken;
         const team = yield* teams.createTeam(token, { name: "Managed roster" });
         const { invitation } = yield* auth.issueInvitation(token, {
@@ -193,10 +194,15 @@ describe("WS Connect administrator guard", () => {
         }
         expect.soft(yield* teams.listMembers(token, team.id)).toEqual(members);
 
+        const auditCount = sql`SELECT count(*)::int AS count FROM ws_connect_audit_events`;
+        const beforeListing = yield* auditCount;
+        const accounts = yield* teams.listAccounts(token, team.id);
+        expect(yield* auditCount).toEqual(beforeListing);
         yield* teams.removeMember(token, team.id, memberId);
         expect((yield* teams.listMembers(token, team.id)).map(({ userId }) => userId)).toEqual([
           first.account.userId,
         ]);
+        expect(yield* teams.listAccounts(token, team.id)).toEqual(accounts);
       }),
     ),
   );

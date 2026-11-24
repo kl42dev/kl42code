@@ -4,9 +4,10 @@ import {
   type WsConnectMyTeam,
   type WsConnectPutTeamMemberRequest,
   type WsConnectTeam,
+  type WsConnectTeamAccount,
   type WsConnectTeamMember,
 } from "@t3tools/contracts/wsConnectAuth";
-import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -65,6 +66,10 @@ export class Teams extends Context.Service<
       token: Bearer,
       teamId: string,
     ) => Effect.Effect<ReadonlyArray<WsConnectTeamMember>, Failure>;
+    readonly listAccounts: (
+      token: Bearer,
+      teamId: string,
+    ) => Effect.Effect<ReadonlyArray<WsConnectTeamAccount>, Failure>;
     readonly putMember: (
       token: Bearer,
       teamId: string,
@@ -316,6 +321,32 @@ const make = Effect.gen(function* () {
     );
   }, persisted("listTeamMembers"));
 
+  const listAccounts = Effect.fn("wsConnect.teams.listAccounts")(function* (
+    token: Bearer,
+    teamId: string,
+  ) {
+    return yield* auth.withAccountSession(token, { lock: "share" }, ({ actor }) =>
+      Effect.gen(function* () {
+        yield* requireTeamAdmin(teamId, actor, "share");
+        const rows = yield* db
+          .select({
+            userId: users.userId,
+            username: users.username,
+            displayName: users.displayName,
+            state: users.state,
+            enabled: users.enabled,
+          })
+          .from(users)
+          .where(inArray(users.state, ["active", "closed"]))
+          .orderBy(asc(users.username), asc(users.userId));
+        return rows.map((row): WsConnectTeamAccount => ({
+          ...LocalAuth.accountIdentityView(row),
+          status: row.state === "closed" ? "closed" : row.enabled ? "enabled" : "disabled",
+        }));
+      }),
+    );
+  }, persisted("listTeamAccounts"));
+
   const putMember = Effect.fn("wsConnect.teams.putMember")(function* (
     token: Bearer,
     teamId: string,
@@ -424,6 +455,7 @@ const make = Effect.gen(function* () {
     authorizeWrite,
     rename,
     listMembers,
+    listAccounts,
     putMember,
     removeMember,
   });
