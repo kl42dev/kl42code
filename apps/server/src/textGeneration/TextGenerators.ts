@@ -202,9 +202,7 @@ export const make = Effect.gen(function* () {
   ) {
     const approved = yield* assessRescueSummary(input);
     if (approved.type !== "qualified") return approved;
-    const generateRescueSummary = Effect.fn("TextGenerators.generateRescueSummary")(function* (
-      prompt: string,
-    ) {
+    const generateRescueSummary = Effect.fnUntraced(function* (prompt: string) {
       const stale = { type: "refused", reason: "stale-cut", transfer: "not-sent" } as const;
       if (Buffer.byteLength(prompt) > approved.route.maxInputBytes)
         return TextGenerationOperations.rescueSummaryNotSent;

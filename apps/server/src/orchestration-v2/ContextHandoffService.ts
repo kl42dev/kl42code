@@ -56,7 +56,7 @@ const redactRescueText = (text: string) => {
     )
     .replace(/(https?:\/\/)[^\s/@]+@/giu, "$1[redacted]@")
     .replace(
-      /\b((?:api[_-]?key|access[_-]?token|password|client[_-]?secret)\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)/giu,
+      /(["']?\b(?:api[_-]?key|access[_-]?token|password|client[_-]?secret)\b["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|[^\s,;}\]]+)/giu,
       "$1[redacted]",
     );
 };

@@ -96,7 +96,7 @@ const decodeRescueEvent = Schema.decodeUnknownOption(
 );
 
 // The route owner must qualify the exact binary, effective settings, authentication and limits.
-export const generateClaudeRescueSummary = Effect.fn("ClaudeTextGeneration.generateRescueSummary")(
+export const generateClaudeRescueSummary = Effect.fnUntraced(
   function* (input: {
     readonly binaryPath: string;
     readonly model: string;

@@ -654,7 +654,7 @@ const Capture = Schema.Struct({
   generator: Schema.optionalKey(ContextRescueGeneratorChoice),
 });
 const decodeCapture = Schema.decodeUnknownOption(Capture);
-const decodePlan = Schema.decodeUnknownSync(ContextRescuePlan);
+const decodePlan = Schema.decodeUnknownOption(ContextRescuePlan);
 
 function unavailable(
   method: ContextRescueMethod,
@@ -706,7 +706,7 @@ const make = Effect.gen(function* () {
           .quoteRescue({ ...billing, inputTokens, outputTokens })
           .pipe(Effect.map((estimate) => estimate ?? ({ source: "unknown" } as const)));
 
-  const load = Effect.fn("ContextRescueSeeds.load")(function* (input: PlanningRequest) {
+  const load = Effect.fnUntraced(function* (input: PlanningRequest) {
     const captured = Option.getOrUndefined(
       decodeCapture({
         version: 1,
@@ -764,7 +764,7 @@ const make = Effect.gen(function* () {
     };
   }, Effect.withTracerEnabled(false));
 
-  const candidate = Effect.fn("ContextRescueSeeds.candidate")(function* (
+  const candidate = Effect.fnUntraced(function* (
     method: ContextRescueMethod,
     snapshot: Effect.Success<ReturnType<typeof load>>,
   ): Effect.fn.Return<PlannedCandidate> {
@@ -895,16 +895,23 @@ const make = Effect.gen(function* () {
     };
   }, Effect.withTracerEnabled(false));
 
-  const plan = Effect.fn("ContextRescueSeeds.plan")(function* (
+  const plan = Effect.fnUntraced(function* (
     input: Parameters<ContextRescueMethods["Service"]["plan"]>[0],
   ) {
     const snapshot = yield* load(input);
     return yield* Effect.forEach(input.order, (method) =>
-      candidate(method, snapshot).pipe(Effect.map((result) => decodePlan(result.plan))),
+      candidate(method, snapshot).pipe(
+        Effect.map((result) =>
+          Option.getOrElse(
+            decodePlan(result.plan),
+            () => unavailable(method, "source-unavailable").plan,
+          ),
+        ),
+      ),
     );
   }, Effect.withTracerEnabled(false));
 
-  const prepare = Effect.fn("ContextRescueSeeds.prepare")(function* (
+  const prepare = Effect.fnUntraced(function* (
     input: Parameters<ContextRescueMethods["Service"]["prepare"]>[0],
   ) {
     const { plan, source, issue } = input;
@@ -916,9 +923,11 @@ const make = Effect.gen(function* () {
     if (current.preparation === "unavailable" && current.plan.candidate.reason === "busy") {
       return { type: "refused", reason: "busy", transfer: "not-sent" } as const;
     }
+    const decoded = decodePlan(current.plan);
     if (
       current.preparation === "unavailable" ||
-      contextRescueJsonDigest(decodePlan(current.plan)) !== contextRescueJsonDigest(plan) ||
+      Option.isNone(decoded) ||
+      contextRescueJsonDigest(decoded.value) !== contextRescueJsonDigest(plan) ||
       "reason" in snapshot
     ) {
       return yield* stale();

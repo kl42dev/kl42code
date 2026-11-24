@@ -64,7 +64,7 @@ import {
 import { OpenCode2OrchestratorReplayHarness } from "./Adapters/OpenCode2AdapterV2.testkit.ts";
 import { OpenCodeOrchestratorReplayHarness } from "./Adapters/OpenCodeAdapterV2.testkit.ts";
 import { PiOrchestratorReplayHarness } from "./Adapters/PiAdapterV2.testkit.ts";
-import { readRescueHistory } from "./ContextHandoffService.ts";
+import { makeRescueRedactor, readRescueHistory } from "./ContextHandoffService.ts";
 import {
   buildHandoff,
   buildPromotion,
@@ -868,6 +868,7 @@ describe("bounded rescue planning on long and oversized conversations", () => {
     turns: ReadonlyArray<{ readonly user: string; readonly assistant: string }>,
     knownCredentials: ReadonlyArray<string> = [],
     options?: {
+      readonly extraSoftRouteFields?: Readonly<Record<string, unknown>>;
       readonly frameLimits?: Readonly<{
         readonly maxFrames?: number;
         readonly maxSidecarBytes?: number;
@@ -1168,6 +1169,7 @@ describe("bounded rescue planning on long and oversized conversations", () => {
                           destination: "https://summary.test",
                           maxInputBytes: 6_144,
                           maxOutputTokens: 1_024,
+                          ...options?.extraSoftRouteFields,
                         },
                         generateRescueSummary: () => Effect.die("preflight must not call model"),
                       },
@@ -1347,6 +1349,40 @@ describe("bounded rescue planning on long and oversized conversations", () => {
           reason: "prompt-incompatible",
         });
         expect(frameSnap?.privateInput).toMatchObject({ detail: "frame-budget" });
+      }),
+  );
+
+  effectIt.effect(
+    "redacts JSON-quoted secrets and fails closed instead of throwing payload-bearing decode defects",
+    () =>
+      Effect.gen(function* () {
+        const redact = makeRescueRedactor([]);
+        const jsonSample =
+          '{"api_key": "my-secret-value", "password": "hunter2", "access_token": "tok123", "client_secret": "sec456"}';
+        const redactedJson = redact(jsonSample);
+        expect(redactedJson).toBe(
+          '{"api_key": [redacted], "password": [redacted], "access_token": [redacted], "client_secret": [redacted]}',
+        );
+        expect(redact("{'api_key': 'single-val', 'password': 'pw2'}")).toBe(
+          "{'api_key': [redacted], 'password': [redacted]}",
+        );
+        expect(redact('{"api_key": "part1\\"part2", "ok": 1}')).toBe(
+          '{"api_key": [redacted], "ok": 1}',
+        );
+        expect(redact('{"api_key": unquoted123}')).toBe('{"api_key": [redacted]}');
+
+        const plans = yield* planLongHistory(
+          "malformed-plan",
+          [{ user: "Private conversation canary must not leak.", assistant: "Reply." }],
+          [],
+          { extraSoftRouteFields: { nonJson: Number.NaN } },
+        );
+        const soft = plans.find((plan) => plan.candidate.method === "soft");
+        expect(soft?.candidate).toMatchObject({
+          disposition: "unavailable",
+          reason: "source-unavailable",
+        });
+        expect(JSON.stringify(soft)).not.toContain("Private conversation canary");
       }),
   );
 });

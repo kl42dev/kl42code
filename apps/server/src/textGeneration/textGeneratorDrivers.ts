@@ -214,7 +214,7 @@ const decodeRescueReply = Schema.decodeUnknownOption(
   ),
 );
 
-export const generateStandaloneRescueSummary = Effect.fn("TextGenerator.generateRescueSummary")(
+export const generateStandaloneRescueSummary = Effect.fnUntraced(
   function* (input: {
     readonly kind: TextGeneratorKind;
     readonly connection: TextGeneratorConnection;

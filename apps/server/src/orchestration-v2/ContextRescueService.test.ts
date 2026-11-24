@@ -1087,6 +1087,10 @@ const committedRescueHistory = (
   threadId: ThreadId,
   providerThread: OrchestrationV2ProviderThread,
   now: DateTime.Utc,
+  options?: {
+    readonly userSuffix?: string;
+    readonly assistantSuffix?: string;
+  },
 ): ReadonlyArray<OrchestrationV2DomainEvent> => {
   const runId = RunId.make("accepted-run");
   const nodeId = NodeId.make("accepted-root");
@@ -1095,8 +1099,8 @@ const committedRescueHistory = (
   const providerTurnId = ProviderTurnId.make("accepted-turn");
   const messageId = MessageId.make("accepted-message");
   const assistantMessageId = MessageId.make("accepted-assistant-message");
-  const userText = "Fix the date export without changing UTC.";
-  const assistantText = "File: src/export.ts\nNext step: add tests.";
+  const userText = `Fix the date export without changing UTC.${options?.userSuffix ?? ""}`;
+  const assistantText = `File: src/export.ts\nNext step: add tests.${options?.assistantSuffix ?? ""}`;
   const provenance = { createdBy: "user", creationSource: "web" } as const;
   return [
     {
@@ -1338,6 +1342,7 @@ effectIt.effect.each([
   let generatorRouteKey = "summary-fixture";
   const seedCanary = "fixture-private-generated-summary";
   const configuredCredential = "synthetic-sensitive-provider-variable";
+  const sourceCredential = "synthetic-source-provider-variable";
   const summary = TextGeneration.RescueSummary.of({
     resolve: () =>
       Effect.succeed(
@@ -1361,6 +1366,8 @@ effectIt.effect.each([
                   Effect.sync(() => {
                     generations++;
                     expect(prompt).toContain("Fix the date export without changing UTC.");
+                    expect(prompt).not.toContain(sourceCredential);
+                    expect(prompt).not.toContain("json-only-secret");
                     switch (fixture.outcome) {
                       case "not-sent":
                         return {
@@ -1384,7 +1391,7 @@ effectIt.effect.each([
                           text: JSON.stringify({
                             goal: {
                               sourceId: "accepted-item",
-                              text: "Fix the date export without changing UTC.",
+                              text: 'Fix the date export without changing UTC. [redacted] {"api_key": [redacted]}',
                             },
                             facts: [
                               {
@@ -1423,10 +1430,12 @@ effectIt.effect.each([
     ),
   );
   const logEntries: unknown[] = [];
+  const spanNames: string[] = [];
   const spanAttributes: unknown[] = [];
   const tracer = Tracer.make({
     span(options) {
       const span = new Tracer.NativeSpan(options);
+      spanNames.push(options.name);
       spanAttributes.push(span.attributes);
       return span;
     },
@@ -1438,7 +1447,12 @@ effectIt.effect.each([
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const { threadId, providerThread, events, now } = yield* makeThread("real-seed-plans");
     yield* sink.write({
-      events: [...events, ...committedRescueHistory(threadId, providerThread, now)],
+      events: [
+        ...events,
+        ...committedRescueHistory(threadId, providerThread, now, {
+          userSuffix: ` ${sourceCredential} {"api_key": "json-only-secret"}`,
+        }),
+      ],
     });
     const preflight = yield* service.preflight({ threadId, route: "fresh" }, human);
     const cut = requiredCut(preflight);
@@ -1468,6 +1482,8 @@ effectIt.effect.each([
       const detail = yield* service.details({ threadId }, human);
       expect(detail).toMatchObject({ seedText: expect.stringContaining(seedCanary) });
       expect(JSON.stringify(detail).includes(configuredCredential)).toBe(false);
+      expect(JSON.stringify(detail).includes(sourceCredential)).toBe(false);
+      expect(JSON.stringify(detail).includes("json-only-secret")).toBe(false);
       const viewer = {
         principal: { kind: "human", key: "team-viewer" },
         authorize: (_threadId: ThreadId, operation: string) => Effect.succeed(operation === "read"),
@@ -1490,12 +1506,17 @@ effectIt.effect.each([
       expect(teamHost).toContain(reserved.id);
       expect(linked).not.toContain(seedCanary);
       expect(teamHost).not.toContain(seedCanary);
+      expect(linked).not.toContain(configuredCredential);
+      expect(teamHost).not.toContain(configuredCredential);
       expect(JSON.stringify(preflight)).not.toContain("Fix the date export");
       expect(JSON.stringify(logEntries)).not.toContain(seedCanary);
+      expect(JSON.stringify(logEntries)).not.toContain(sourceCredential);
       const attributes = spanAttributes.flatMap((entry) =>
         entry instanceof Map ? [...entry] : [],
       );
       expect(JSON.stringify(attributes)).not.toContain(seedCanary);
+      expect(JSON.stringify(attributes)).not.toContain(sourceCredential);
+      expect(spanNames.filter((name) => name.startsWith("ContextRescueSeeds."))).toEqual([]);
     }
   }).pipe(
     Effect.provide(
@@ -1509,6 +1530,12 @@ effectIt.effect.each([
                 {
                   name: "CUSTOM_PROVIDER_VALUE",
                   value: configuredCredential,
+                  sensitive: true,
+                  valueRedacted: true,
+                },
+                {
+                  name: "SOURCE_PROVIDER_VALUE",
+                  value: sourceCredential,
                   sensitive: true,
                   valueRedacted: true,
                 },
