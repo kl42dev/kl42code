@@ -280,6 +280,11 @@ it("shows the name of an added member at the top of a roster longer than one pag
         displayName: roryWithName.displayName,
         status: "enabled",
       },
+      ...Array.from({ length: 997 }, (_, index) => ({
+        userId: `10000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+        username: `staff-${String(index).padStart(3, "0")}`,
+        status: "enabled",
+      })),
     ],
     nextCursor: "future-cursor",
   };
@@ -340,6 +345,19 @@ it("shows the name of an added member at the top of a roster longer than one pag
       .element(dialog.getByRole("option", { name }))
       .toHaveAttribute("aria-disabled", "true");
   }
+  const list = dialog.getByRole("listbox");
+  expect(list.element().querySelectorAll('[role="option"]')).toHaveLength(20);
+  const viewport = list.element().closest('[data-slot="scroll-area-viewport"]')!;
+  expect(viewport.clientHeight).toBeLessThanOrEqual(256);
+  expect(viewport.scrollHeight).toBeGreaterThan(viewport.clientHeight);
+  await dialog.getByRole("button", { name: "Next page" }).click();
+  await expect.element(dialog.getByRole("option", { name: "staff-017" })).toBeVisible();
+  expect(list.element().querySelectorAll('[role="option"]')).toHaveLength(20);
+  await dialog.getByRole("button", { name: "Previous page" }).click();
+  await expect.element(dialog.getByRole("option", { name: "Rory Quinn (rory)" })).toBeVisible();
+  await dialog.getByRole("button", { name: "Next page" }).click();
+  await search.fill("staff-996");
+  await expect.element(dialog.getByRole("option", { name: "staff-996" })).toBeVisible();
   for (const query of ["rowan", "former"]) {
     await search.fill(query);
     await userEvent.keyboard("{ArrowDown}{Enter}");

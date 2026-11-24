@@ -124,6 +124,11 @@ it("exposes a closed account as a disabled choice with an accessible reason", as
                 username: "rory",
                 status: "enabled",
               },
+              ...Array.from({ length: 998 }, (_, index) => ({
+                userId: `10000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+                username: `staff-${index}`,
+                status: "enabled",
+              })),
             ],
           });
         default:
@@ -163,6 +168,9 @@ it("exposes a closed account as a disabled choice with an accessible reason", as
   }
   const dialog = host.querySelector('[role="dialog"]')!;
   const radios = [...dialog.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+  expect(radios).toHaveLength(20);
+  await act(async () => findButton(dialog, "Load more").click());
+  expect(dialog.querySelectorAll('[role="radio"]')).toHaveLength(40);
   const closed = radios.find((button) => button.getAttribute("aria-label")?.includes("departed"));
   expect(closed).toBeDefined();
   expect(closed?.getAttribute("aria-label")).toMatch(/Former Colleague.*Closed.*departed/u);

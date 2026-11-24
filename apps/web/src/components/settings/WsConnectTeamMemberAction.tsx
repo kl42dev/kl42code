@@ -39,6 +39,7 @@ import {
 
 type AccountListResult = WsConnectSettingsResult<WsConnectListTeamAccountsResponse>;
 type SubmitMember = (userId: string) => Promise<WsConnectSettingsResult<unknown>>;
+const accountPageSize = 20;
 
 export function WsConnectTeamMemberAction({
   title,
@@ -138,17 +139,25 @@ function TeamAccountPicker({
 }) {
   const gt = useGT();
   const [query, setQuery] = useState("");
+  const [accountPage, setAccountPage] = useState(0);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const { busy, issue, run } = useWsConnectRequest();
   const accounts = list?.status === "ok" ? list.value.accounts : [];
   const rows = filterWsConnectTeamAccounts(accounts, roster, query);
-  const ids = rows.map(({ account }) => account.userId);
-  const selected = rows.find(({ account, reason }) => account.userId === selectedId && !reason);
+  const pageStart = accountPage * accountPageSize;
+  const pageRows = rows.slice(pageStart, pageStart + accountPageSize);
+  const ids = pageRows.map(({ account }) => account.userId);
+  const selected = pageRows.find(({ account, reason }) => account.userId === selectedId && !reason);
   const reasonText = {
     alreadyTeamMember: gt("Already in this team"),
     disabled: gt("Disabled"),
     closed: gt("Closed"),
   };
+
+  function changePage(page: number) {
+    setAccountPage(page);
+    setSelectedId(null);
+  }
 
   async function confirm() {
     if (!selected) return;
@@ -175,7 +184,7 @@ function TeamAccountPicker({
             placeholder={gt("Search accounts")}
             onChange={(event) => {
               setQuery(event.target.value);
-              setSelectedId(null);
+              changePage(0);
             }}
           />
           <ComboboxStatus>
@@ -188,9 +197,9 @@ function TeamAccountPicker({
                   : null
               : null}
           </ComboboxStatus>
-          <div className="max-h-64 overflow-y-auto">
-            <ComboboxList>
-              {rows.map(({ account, reason }, index) => (
+          <div className="grid max-h-64 grid-rows-[minmax(0,1fr)] overflow-hidden">
+            <ComboboxList key={ids[0]}>
+              {pageRows.map(({ account, reason }, index) => (
                 <ComboboxItem
                   key={account.userId}
                   value={account.userId}
@@ -209,6 +218,26 @@ function TeamAccountPicker({
             </ComboboxList>
           </div>
         </Combobox>
+        {rows.length > accountPageSize ? (
+          <div className="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy || accountPage === 0}
+              onClick={() => changePage(accountPage - 1)}
+            >
+              {gt("Previous page")}
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy || pageStart + accountPageSize >= rows.length}
+              onClick={() => changePage(accountPage + 1)}
+            >
+              {gt("Next page")}
+            </Button>
+          </div>
+        ) : null}
         <WsConnectIssueMessage issue={list?.status === "error" ? list.issue : issue} />
       </DialogPanel>
       <DialogFooter>
