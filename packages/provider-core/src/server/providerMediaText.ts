@@ -17,7 +17,8 @@ const TEXT_TOKEN = new RegExp(
   "gi",
 );
 const PAGE_TEXT_TOKEN = new RegExp(TEXT_TOKEN.source + /|<svg(?=[\s/>])/.source, "gi");
-const PAGE_MARKUP = /\s*<(?:!doctype\s+(?:html|svg)|html|head|body|svg)\b/iy;
+const PAGE_MARKUP =
+  /\s*<(?:!doctype\s+(?:html\b|svg(?:[\t\r\n ][^<>[]*)?>)|(?:html|head|body|svg)\b)/iy;
 const PAGE_PREAMBLE = /\s*(<!--|<\?xml\b)/iy;
 
 function isPageMarkup(value: string): boolean {
@@ -51,18 +52,8 @@ export function providerMediaTextBudget(): ProviderMediaTextBudget {
   return { remainingBytes: MAX_TEXT_BYTES };
 }
 
-function extraUtf8Bytes(codePoint: number): number {
-  if (codePoint <= 0x7f) return 0;
-  if (codePoint <= 0x7ff) return 1;
-  return 2;
-}
-
-function rawSvgUrlEnd(value: string, start: number): number | undefined {
-  // A newer raw URL can start after a truncated one. Keep the lookaheads disjoint.
-  NEXT_RAW_SVG_URL.lastIndex = start;
-  const limit = NEXT_RAW_SVG_URL.exec(value)?.index ?? value.length;
-  return rawSvgEnd(value, start, limit);
-}
+const extraUtf8Bytes = (codePoint: number): number =>
+  codePoint <= 0x7f ? 0 : codePoint <= 0x7ff ? 1 : 2;
 
 export function rawProviderSvgSize(value: string): number | undefined {
   SVG_START.lastIndex = 0;
@@ -109,7 +100,9 @@ export function scanProviderMediaText(
         if (webSnippet && RAW_SVG_HEADER.test(match[0])) {
           SVG_START.lastIndex = bodyStart;
           if (SVG_START.test(value)) {
-            end = rawSvgUrlEnd(value, SVG_START.lastIndex);
+            NEXT_RAW_SVG_URL.lastIndex = SVG_START.lastIndex;
+            const limit = NEXT_RAW_SVG_URL.exec(value)?.index ?? value.length;
+            end = rawSvgEnd(value, SVG_START.lastIndex, limit);
           }
         }
         if (end === undefined) {

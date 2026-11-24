@@ -566,6 +566,14 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     ["data:image/svg+xml,<!-- icon --><svg><rect/></svg>", "[image omitted]"],
     ["data:image/svg+xml,<SVG><RECT/></SVG>", "[image omitted]"],
     ["data:image/svg+xml,<svg><rect/>", "data:image/svg+xml,<svg><rect/>"],
+    [
+      '<!DOCTYPE svg [<!ENTITY label "Hello">]><svg><text>&label;</text></svg>',
+      '<!DOCTYPE svg [<!ENTITY label "Hello">]><svg><text>&label;</text></svg>',
+    ],
+    [
+      "data:image/svg+xml,<!DOCTYPE svg []><svg><rect/></svg>",
+      "data:image/svg+xml,<!DOCTYPE svg []><svg><rect/></svg>",
+    ],
   ])("strips inline SVG from a fetched page: %s", (input, expected) => {
     expect(boundProviderWebSnippet(input)).toBe(expected);
   });
@@ -695,6 +703,14 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       commentVectorWithoutMime: { type: "image", data: commentSvg },
       markupExample: { type: "image", data: "<example><svg/></example>" },
       commentMarkupExample: { type: "image", data: "<!-- note --><example><svg/></example>" },
+      doctypeInternalSubset: {
+        type: "image",
+        data: '<!DOCTYPE svg [<!ENTITY label "Hello">]><svg><text>&label;</text></svg>',
+      },
+      doctypeEmptyInternalSubset: {
+        type: "image",
+        data: "<!DOCTYPE svg []><svg><rect/></svg>",
+      },
     });
 
     expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
@@ -706,6 +722,14 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       commentVectorWithoutMime: { type: "image", sizeBytes: commentSvg.length },
       markupExample: { type: "image", data: "<example><svg/></example>" },
       commentMarkupExample: { type: "image", data: "<!-- note --><example><svg/></example>" },
+      doctypeInternalSubset: {
+        type: "image",
+        data: '<!DOCTYPE svg [<!ENTITY label "Hello">]><svg><text>&label;</text></svg>',
+      },
+      doctypeEmptyInternalSubset: {
+        type: "image",
+        data: "<!DOCTYPE svg []><svg><rect/></svg>",
+      },
     });
   });
 
