@@ -83,19 +83,6 @@ it("scopes verified Library roots to each launch and keeps native inputs and res
   expect(fork.args).not.toContain("/verified/r1");
   expect(fork.args).not.toContain("/native/plugin");
   expect(fork.args.slice(-2)).toEqual(["--no-extensions", "--no-tools"]);
-  const probe = buildOmpRpcLaunch({
-    ...base,
-    library: { harness: "omp", pluginDirs: ["/verified/r1"] },
-    ephemeral: true,
-    headless: true,
-    disableExtensions: true,
-    disableTools: true,
-  });
-  expect(probe.args.slice(0, 4)).toEqual(["--mode", "rpc", "--no-ui", "--no-session"]);
-  expect(probe.args).not.toContain("/verified/r1");
-  expect(probe.args).not.toContain("/native/extension");
-  expect(probe.args).not.toContain("/native/plugin");
-  expect(probe.args.slice(-2)).toEqual(["--no-extensions", "--no-tools"]);
   expect(first.env.T3CODE_OMP_FORM_BRIDGE).toBe(
     Object.hasOwn(OrchestrationV2UserInputQuestion.fields, "formField") ? "1" : undefined,
   );
@@ -109,7 +96,7 @@ it.effect("removes the private read-only policy overlay when launch fails", () =
     const scratch = yield* fs.makeTempDirectoryScoped();
     const launchFailure = yield* Effect.scoped(
       Effect.gen(function* () {
-        const overlay = yield* materializeOmpContextPolicy(scratch, 40_000);
+        const overlay = yield* materializeOmpContextPolicy(scratch, { thresholdTokens: 40_000 });
         if (platform !== "win32")
           expect((yield* fs.stat(overlay.overlayPath)).mode & 0o777).toBe(0o400);
         return yield* Effect.fail(overlay.overlayPath);
@@ -127,7 +114,7 @@ it.effect(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const scratch = yield* fs.makeTempDirectoryScoped();
-      const overlay = yield* materializeOmpContextPolicy(scratch, 40_000).pipe(
+      const overlay = yield* materializeOmpContextPolicy(scratch, { thresholdTokens: 40_000 }).pipe(
         Effect.provideService(HostProcess.Platform, "win32"),
       );
       expect((yield* fs.stat(overlay.overlayPath)).mode & 0o200).toBe(0o200);

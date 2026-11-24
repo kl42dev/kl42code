@@ -62,7 +62,9 @@ it.effect("does not sweep OMP policy overlays during directory setup before owne
     const overlayRoot = ompContextPolicyOverlayDir(derivedPaths.stateDir);
     yield* fs.makeDirectory(derivedPaths.providerStatusCacheDir, { recursive: true });
 
-    const liveOverlay = yield* materializeOmpContextPolicy(overlayRoot, 40_000);
+    const liveOverlay = yield* materializeOmpContextPolicy(overlayRoot, {
+      thresholdTokens: 40_000,
+    });
     const abandonedInCache = yield* writeOverlayFixture({
       root: derivedPaths.providerStatusCacheDir,
       entryName: "omp-policy-crashed-cache",
@@ -109,7 +111,9 @@ it.effect(
       const isPidAlive = (pid: number) => livePids.has(pid);
 
       // Live owner created via the real materializer (open scope in current process).
-      const liveScoped = yield* materializeOmpContextPolicy(userdataOverlays, 40_000);
+      const liveScoped = yield* materializeOmpContextPolicy(userdataOverlays, {
+        thresholdTokens: 40_000,
+      });
       // Clean restart: predecessor server died and had no surviving OMP child.
       const cleanRestartOrphan = yield* writeOverlayFixture({
         root: userdataOverlays,

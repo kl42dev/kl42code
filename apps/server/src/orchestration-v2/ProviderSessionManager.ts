@@ -281,7 +281,6 @@ export interface ProviderSessionManagerV2Shape {
     readonly contextPolicyAdmission?: true;
     readonly resumeFromSession?: OrchestrationV2ProviderSession;
     readonly initialNativeThreadId?: string;
-    readonly initialNativeModelHint?: ProviderAdapter.ProviderAdapterV2OpenSessionInput["initialNativeModelHint"];
     readonly initialProviderItemIdentityVersion?: 2;
   }) => Effect.Effect<
     ProviderAdapter.ProviderAdapterV2SessionRuntime,
@@ -3665,9 +3664,6 @@ export const layerWithOptions = (
                     ...(input.initialNativeThreadId === undefined
                       ? {}
                       : { initialNativeThreadId: input.initialNativeThreadId }),
-                    ...(input.initialNativeModelHint === undefined
-                      ? {}
-                      : { initialNativeModelHint: input.initialNativeModelHint }),
                     ...(input.initialProviderItemIdentityVersion === undefined
                       ? {}
                       : {

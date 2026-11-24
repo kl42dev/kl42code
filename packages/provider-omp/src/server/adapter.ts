@@ -5,12 +5,7 @@ import { unknownCapabilityInventory } from "@t3tools/provider-core/server/capabi
 import type { ProviderCapabilityInventory } from "@t3tools/contracts";
 import { mergeOmpSubagentTranscript, type OmpSubagentTranscript } from "./subagentWork.ts";
 import { ompTodoSteps } from "./todo.ts";
-import {
-  ompSessionHeaderId,
-  ompSessionIdentityMatches,
-  ompSessionLease,
-  ompSessionRestorableModels,
-} from "./takeover.ts";
+import { ompSessionHeaderId, ompSessionIdentityMatches, ompSessionLease } from "./takeover.ts";
 import { ompAskQuestions, ompAskResponse, ompDialogQuestion } from "./questions.ts";
 import { readOmpForm, type OmpForm } from "./forms.ts";
 import { validateUserInputForm } from "@t3tools/provider-core/server/validateUserInputForm";
@@ -107,11 +102,11 @@ import {
 import {
   buildOmpRpcLaunch,
   materializeOmpContextPolicy,
-  materializeOmpContextPolicyProbe,
   materializeOmpT3McpExtension,
   ompContextPolicyOverlayDir,
   resolveOmpLaunchArgs,
   ompSessionLibrary,
+  type OmpContextThreshold,
 } from "./mcpInjection.ts";
 import { OMP_FILE_CHANGE_TOOLS } from "./mcpExtensionSource.ts";
 
@@ -285,21 +280,48 @@ function ompPolicyResolution(policy: ContextPolicySnapshot, windowTokens: number
   });
 }
 
+function ompPercentThresholdTokens(windowTokens: number, thresholdPercent: number): number {
+  return Math.floor(windowTokens * (thresholdPercent / 100));
+}
+
 function ompLaunchThreshold(input: {
   readonly modelSelection: ModelSelection;
   readonly contextPolicy?: ContextPolicySnapshot;
-}): number | undefined {
+}): OmpContextThreshold | undefined {
   const { contextPolicy: policy } = input;
   if (
-    policy === undefined ||
+    policy?.policy?.mode !== "threshold" ||
+    policy.capability?.mode !== "native" ||
     !modelSelectionsEqual(policy.basis.modelSelection, input.modelSelection) ||
-    policy.resolution.status !== "ready"
+    (policy.resolution.status !== "ready" &&
+      !(policy.resolution.status === "pending" && policy.resolution.reason === "unknownWindow"))
   )
     return undefined;
-  const result = ompPolicyResolution(policy, policy.basis.windowTokens);
-  return result.status === "ready" && result.target.mode === "threshold"
-    ? result.target.atTokens
-    : undefined;
+
+  const { at } = policy.policy;
+  const { windowTokens } = policy.basis;
+  const result = ompPolicyResolution(policy, windowTokens);
+  const atTokens =
+    result.status === "ready" && result.target.mode === "threshold"
+      ? result.target.atTokens
+      : undefined;
+  if (at.unit === "windowShare" && at.basisPoints % 100 === 0) {
+    const thresholdPercent = at.basisPoints / 100;
+    if (
+      windowTokens === undefined ||
+      (atTokens !== undefined &&
+        ompPercentThresholdTokens(windowTokens, thresholdPercent) === atTokens)
+    )
+      return { thresholdTokens: -1, thresholdPercent };
+  }
+  return atTokens === undefined ? undefined : { thresholdTokens: atTokens };
+}
+
+function ompThresholdLaunchKey(threshold: OmpContextThreshold | undefined): string | undefined {
+  if (threshold === undefined) return undefined;
+  return threshold.thresholdPercent === undefined
+    ? String(threshold.thresholdTokens)
+    : `${threshold.thresholdPercent}%`;
 }
 
 type OmpPolicyRestriction =
@@ -341,6 +363,7 @@ function ompSettingsValues(response: unknown) {
       path === "compaction.enabled" ||
       path === "compaction.methodOrder" ||
       path === "compaction.thresholdTokens" ||
+      path === "compaction.thresholdPercent" ||
       path === "compaction.asyncEnabled" ||
       path === "compaction.idleEnabled"
     ) {
@@ -371,41 +394,6 @@ function ompPolicyModel(state: unknown): string | null {
   const provider = recordString(model, "provider");
   const id = recordString(model, "id");
   return provider !== undefined && id !== undefined ? `${provider}/${id}` : null;
-}
-
-function ompCatalogModelEntry(
-  modelsResponse: unknown,
-  state: unknown,
-  selector: string,
-): { readonly slug: string; readonly window: number } | undefined {
-  const candidates = [selector];
-  const colon = selector.lastIndexOf(":");
-  if (colon > 0) candidates.push(selector.slice(0, colon));
-
-  const stateSlug = ompPolicyModel(state);
-  const stateWindow = recordNumber(recordField(state, "model"), "contextWindow");
-  const models = recordField(modelsResponse, "models");
-  for (const slug of candidates) {
-    if (
-      stateSlug === slug &&
-      stateWindow !== undefined &&
-      Number.isSafeInteger(stateWindow) &&
-      stateWindow > 0
-    ) {
-      return { slug, window: stateWindow };
-    }
-    if (!Array.isArray(models)) continue;
-    for (const candidate of models) {
-      const provider = recordString(candidate, "provider");
-      const id = recordString(candidate, "id");
-      if (provider === undefined || id === undefined || `${provider}/${id}` !== slug) continue;
-      const window = recordNumber(candidate, "contextWindow");
-      if (window !== undefined && Number.isSafeInteger(window) && window > 0) {
-        return { slug, window };
-      }
-    }
-  }
-  return undefined;
 }
 
 const ompCompactionMethods: ReadonlySet<unknown> = new Set([
@@ -843,174 +831,9 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         extensionPath,
         runtimeMode: input.runtimePolicy.runtimeMode,
       });
-      const probeColdLaunchThreshold = Effect.fn("OmpAdapter.probeColdLaunchThreshold")(function* (
-        policy: ContextPolicySnapshot,
-      ): Effect.fn.Return<{
-        readonly threshold: number | undefined;
-        readonly baselineWindow: number | undefined;
-        readonly parkedOutOfRange?: { readonly model: string; readonly overlayWindow: number };
-      }> {
-        const emptyProbe = { threshold: undefined, baselineWindow: undefined };
-        const modelSourceNativeId =
-          input.initialNativeModelHint?.nativeThreadId ?? input.initialNativeThreadId;
-        const pinnedModel = input.initialNativeModelHint?.pinnedModel ?? null;
-        const truncatedSource = input.initialNativeModelHint?.truncated === true;
-        let restorableModels: ReadonlyArray<string> = [];
-        if (
-          input.modelSelection.model === OMP_INHERIT_MODEL_SLUG &&
-          modelSourceNativeId !== undefined
-        ) {
-          const content = yield* fileSystem
-            .readFileString(modelSourceNativeId)
-            .pipe(Effect.orElseSucceed(() => undefined));
-          if (content === undefined) return emptyProbe;
-          const parsed = ompSessionRestorableModels(content, {
-            requireUniformBranch: truncatedSource,
-          });
-          if (parsed === "ambiguous") return emptyProbe;
-          restorableModels = parsed;
-        }
-        const probeLaunch = buildOmpRpcLaunch({
-          launchArgs: resolvedLaunchArgs.args,
-          environment: options.environment,
-          mcpSession: undefined,
-          extensionPath: undefined,
-          ephemeral: true,
-          headless: true,
-          disableExtensions: true,
-          disableTools: true,
-        });
-        return yield* Effect.scoped(
-          Effect.gen(function* () {
-            // Probe with compaction.modelThresholdsEnabled: false so shares and range checks
-            // see the exact window tier the owned process will run with when the overlay is applied.
-            const probeOverlay = yield* provideCacheFs(
-              materializeOmpContextPolicyProbe(ompContextPolicyOverlayDir(host.paths.stateDir)),
-            );
-            const scopedProbe = yield* agentScope.wrap({
-              command: options.settings.binaryPath || "omp",
-              args: [...probeLaunch.args, "--config", probeOverlay.overlayPath],
-              name: "omp-probe",
-              env: probeLaunch.env,
-            });
-            const probeScopeUnit = scopedProbe.unit;
-            const stopProbeScope =
-              probeScopeUnit === undefined
-                ? Effect.void
-                : yield* Effect.cached(agentScope.stop(probeScopeUnit));
-            yield* Effect.addFinalizer(() => stopProbeScope);
-            const probeConnection = yield* makeOmpRpcConnection({
-              command: scopedProbe.command,
-              args: scopedProbe.args,
-              cwd,
-              env: probeLaunch.env,
-            });
-            yield* probeOverlay.recordChildPid(probeConnection.pid);
-            yield* Stream.fromQueue(probeConnection.events).pipe(
-              Stream.runDrain,
-              Effect.ignore,
-              Effect.forkScoped,
-            );
-            yield* probeConnection.ready;
-            const state = yield* probeConnection.request({ type: "get_state" }, 2_000);
-            if (recordField(state, "autoCompactionEnabled") === false) return emptyProbe;
-            let targetModel: string | null = null;
-            let windowTokens: number | undefined;
-            if (input.modelSelection.model === OMP_INHERIT_MODEL_SLUG) {
-              if (restorableModels.length === 0) {
-                targetModel = ompPolicyModel(state);
-                windowTokens = ompPolicyWindow(state, input.modelSelection);
-              } else {
-                const modelsData = yield* probeConnection.request(
-                  { type: "get_available_models" },
-                  2_000,
-                );
-                let restored: { readonly slug: string; readonly window: number } | undefined;
-                for (const candidate of restorableModels) {
-                  restored = ompCatalogModelEntry(modelsData, state, candidate);
-                  if (restored !== undefined) break;
-                }
-                if (restored === undefined) return emptyProbe;
-                if (pinnedModel !== null && restored.slug === pinnedModel) {
-                  // T3 will undo its earlier model pin back to OMP's configured startup default.
-                  targetModel = ompPolicyModel(state);
-                  windowTokens = ompPolicyWindow(state, input.modelSelection);
-                } else {
-                  targetModel = restored.slug;
-                  windowTokens = restored.window;
-                }
-              }
-            } else if (ompPolicyModel(state) === input.modelSelection.model) {
-              targetModel = input.modelSelection.model;
-              windowTokens = ompPolicyWindow(state, input.modelSelection);
-            } else {
-              // Query the read-only model catalog instead of set_model so the probe never writes model usage.
-              const modelsData = yield* probeConnection.request(
-                { type: "get_available_models" },
-                2_000,
-              );
-              const entry = ompCatalogModelEntry(modelsData, state, input.modelSelection.model);
-              targetModel = entry?.slug ?? null;
-              windowTokens = entry?.window;
-            }
-            if (
-              windowTokens === undefined ||
-              restrictsOmpPolicy(
-                policyRestriction(input.initialNativeThreadId),
-                policy,
-                windowTokens,
-              )
-            )
-              return { threshold: undefined, baselineWindow: windowTokens };
-            const resolution = ompPolicyResolution(policy, windowTokens);
-            if (
-              resolution.status === "parked" &&
-              resolution.reason === "outOfRange" &&
-              targetModel !== null
-            ) {
-              return {
-                threshold: undefined,
-                baselineWindow: undefined,
-                parkedOutOfRange: { model: targetModel, overlayWindow: windowTokens },
-              };
-            }
-            return {
-              threshold:
-                resolution.status === "ready" && resolution.target.mode === "threshold"
-                  ? resolution.target.atTokens
-                  : undefined,
-              baselineWindow: windowTokens,
-            };
-          }),
-        ).pipe(
-          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-          Effect.orElseSucceed(() => emptyProbe),
-        );
-      });
-      let launchThreshold = policyQualified
+      const launchThreshold = policyQualified
         ? plannedThreshold(input, input.initialNativeThreadId)
         : undefined;
-      let launchBaselineWindow = input.contextPolicy?.basis.windowTokens;
-      let probedOutOfRange: { readonly model: string; readonly overlayWindow: number } | undefined;
-      if (
-        policyQualified &&
-        launchThreshold === undefined &&
-        input.contextPolicy !== undefined &&
-        input.contextPolicy.policy?.mode === "threshold" &&
-        modelSelectionsEqual(input.contextPolicy.basis.modelSelection, input.modelSelection) &&
-        input.contextPolicy.resolution.status === "pending" &&
-        input.contextPolicy.resolution.reason === "unknownWindow" &&
-        !restrictsOmpPolicy(
-          policyRestriction(input.initialNativeThreadId),
-          input.contextPolicy,
-          undefined,
-        )
-      ) {
-        const probed = yield* probeColdLaunchThreshold(input.contextPolicy);
-        launchThreshold = probed.threshold;
-        launchBaselineWindow = probed.baselineWindow;
-        probedOutOfRange = probed.parkedOutOfRange;
-      }
       const contextPolicyOverlay =
         launchThreshold === undefined
           ? undefined
@@ -1429,13 +1252,25 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         const basis = { modelSelection, ...(windowTokens === undefined ? {} : { windowTokens }) };
         const resolution = ompPolicyResolution(policy, windowTokens);
         const autoCompaction = recordField(latestState, "autoCompactionEnabled");
-        const installedThreshold = settings.get("compaction.thresholdTokens");
+        const launchPercent = launchThreshold?.thresholdPercent;
+        const launchAtTokens =
+          launchPercent === undefined
+            ? launchThreshold?.thresholdTokens
+            : windowTokens === undefined
+              ? undefined
+              : ompPercentThresholdTokens(windowTokens, launchPercent);
+        const installedTokens = settings.get("compaction.thresholdTokens");
+        const installedPercent = settings.get("compaction.thresholdPercent");
+        const thresholdSettingsMatch =
+          launchThreshold !== undefined &&
+          installedTokens === launchThreshold.thresholdTokens &&
+          (launchPercent === undefined || installedPercent === launchPercent);
         const oldRestriction = policyRestriction(nativeThreadId);
         const methodOrder = settings.get("compaction.methodOrder");
         const baselineWindow =
           policy.basis.windowTokens ??
           (modelSelectionsEqual(modelSelection, input.modelSelection)
-            ? launchBaselineWindow
+            ? input.contextPolicy?.basis.windowTokens
             : undefined);
         let restriction: OmpPolicyRestriction | undefined;
         if (policy.policy?.mode === "threshold" && autoCompaction === false) {
@@ -1453,24 +1288,6 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           restrictsOmpPolicy(oldRestriction, policy, windowTokens)
         ) {
           restriction = oldRestriction;
-        } else if (
-          launchThreshold === undefined &&
-          probedOutOfRange !== undefined &&
-          model !== null &&
-          probedOutOfRange.model === model &&
-          modelSelectionsEqual(modelSelection, input.modelSelection) &&
-          windowTokens !== undefined
-        ) {
-          const probedResolution = ompPolicyResolution(policy, probedOutOfRange.overlayWindow);
-          if (probedResolution.status === "parked" && probedResolution.reason === "outOfRange") {
-            restriction = {
-              reason: "outOfRange",
-              policy,
-              model,
-              baselineWindow: windowTokens,
-              overlayWindow: probedOutOfRange.overlayWindow,
-            };
-          }
         } else if (
           launchThreshold !== undefined &&
           resolution.status === "parked" &&
@@ -1501,12 +1318,16 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               : { status: "pending", reason: "safeSession" };
         } else if (
           resolution.target.mode === "threshold" &&
-          resolution.target.atTokens !== launchThreshold
+          resolution.target.atTokens !== launchAtTokens
         ) {
           result = { status: "pending", reason: "safeSession" };
-        } else if (autoCompaction !== true || typeof installedThreshold !== "number") {
+        } else if (
+          autoCompaction !== true ||
+          typeof installedTokens !== "number" ||
+          (launchPercent !== undefined && typeof installedPercent !== "number")
+        ) {
           result = { status: "pending", reason: "sessionCheck" };
-        } else if (installedThreshold !== launchThreshold) {
+        } else if (!thresholdSettingsMatch) {
           result = { status: "failed", reason: "bindingFailed" };
         } else {
           result = { status: "applied", target: resolution.target };
@@ -1533,8 +1354,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           result.status !== "applied" &&
           previous?.target.mode === "threshold" &&
           autoCompaction === true &&
-          launchThreshold === previous.target.atTokens &&
-          launchThreshold === installedThreshold &&
+          launchAtTokens === previous.target.atTokens &&
+          thresholdSettingsMatch &&
           policyModel === model &&
           current?.attachment.nativeThreadId === nativeThreadId &&
           current.attachment.providerThreadId === providerThread.id &&
@@ -4700,14 +4521,11 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         ...(policyQualified
           ? {
               contextPolicyReopen: {
-                launchKey: launchThreshold === undefined ? undefined : String(launchThreshold),
-                launchKeyFor: (next) => {
-                  const threshold = plannedThreshold(
-                    next,
-                    threadState?.providerThread.nativeThreadRef?.nativeId,
-                  );
-                  return threshold === undefined ? undefined : String(threshold);
-                },
+                launchKey: ompThresholdLaunchKey(launchThreshold),
+                launchKeyFor: (next) =>
+                  ompThresholdLaunchKey(
+                    plannedThreshold(next, threadState?.providerThread.nativeThreadRef?.nativeId),
+                  ),
                 isIdle: policyReopenIdle(),
               },
             }

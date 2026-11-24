@@ -274,21 +274,17 @@ export const materializeOmpT3McpExtension = Effect.fn("materializeOmpT3McpExtens
   return dest;
 });
 
+const OmpContextThreshold = Schema.Struct({
+  thresholdTokens: Schema.Int,
+  thresholdPercent: Schema.optionalKey(Schema.Int),
+});
+export type OmpContextThreshold = typeof OmpContextThreshold.Type;
+
 const encodeContextOverlay = Schema.encodeSync(
   Schema.fromJsonString(
     Schema.Struct({
       compaction: Schema.Struct({
-        thresholdTokens: Schema.Int,
-        modelThresholdsEnabled: Schema.Literal(false),
-      }),
-    }),
-  ),
-);
-
-const encodeContextProbeOverlay = Schema.encodeSync(
-  Schema.fromJsonString(
-    Schema.Struct({
-      compaction: Schema.Struct({
+        ...OmpContextThreshold.fields,
         modelThresholdsEnabled: Schema.Literal(false),
       }),
     }),
@@ -430,29 +426,17 @@ const materializeOmpConfigOverlay = Effect.fn("materializeOmpConfigOverlay")(fun
 
 export const materializeOmpContextPolicy = Effect.fn("materializeOmpContextPolicy")(function* (
   cacheDir: string,
-  atTokens: number,
+  threshold: OmpContextThreshold,
   options?: MaterializeOmpContextPolicyOptions,
 ) {
   return yield* materializeOmpConfigOverlay(
     cacheDir,
     encodeContextOverlay({
-      compaction: { thresholdTokens: atTokens, modelThresholdsEnabled: false },
+      compaction: { ...threshold, modelThresholdsEnabled: false },
     }),
     options,
   );
 });
-
-export const materializeOmpContextPolicyProbe = Effect.fn("materializeOmpContextPolicyProbe")(
-  function* (cacheDir: string, options?: MaterializeOmpContextPolicyOptions) {
-    return yield* materializeOmpConfigOverlay(
-      cacheDir,
-      encodeContextProbeOverlay({
-        compaction: { modelThresholdsEnabled: false },
-      }),
-      options,
-    );
-  },
-);
 
 export interface SweepOmpContextPolicyOptions {
   readonly currentOwnerInstanceId?: string;
@@ -588,7 +572,6 @@ export function buildOmpRpcLaunch(input: {
   readonly extensionPath: string | undefined;
   readonly sessionPath?: string | undefined;
   readonly ephemeral?: boolean;
-  readonly headless?: boolean;
   readonly disableExtensions?: boolean;
   readonly disableTools?: boolean;
   readonly runtimeMode?: "approval-required" | "auto-accept-edits" | "auto" | "full-access";
@@ -607,8 +590,7 @@ export function buildOmpRpcLaunch(input: {
     input.disableTools === true ? withoutToolSelectionArgs(extensionSafeArgs) : extensionSafeArgs;
   const args = [
     "--mode",
-    input.headless === true ? "rpc" : "rpc-ui",
-    ...(input.headless === true ? ["--no-ui"] : []),
+    "rpc-ui",
     ...(input.ephemeral === true
       ? ["--no-session"]
       : input.sessionPath !== undefined

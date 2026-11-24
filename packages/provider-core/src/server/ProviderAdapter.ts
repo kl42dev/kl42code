@@ -657,11 +657,6 @@ export interface ProviderAdapterV2OpenSessionInput extends ProviderAdapterV2Cont
   readonly promptSuggestions?: Effect.Effect<boolean>;
   readonly resumeFromSession?: OrchestrationV2ProviderSession;
   readonly initialNativeThreadId?: string;
-  readonly initialNativeModelHint?: {
-    readonly nativeThreadId: string;
-    readonly pinnedModel?: string | null;
-    readonly truncated?: boolean;
-  };
   readonly initialProviderItemIdentityVersion?: 2;
   /**
    * Supplies the target app thread's checkout and pinned Library when a native load has no policy.
