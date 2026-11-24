@@ -471,6 +471,21 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       "before [image omitted] after",
     ],
     [
+      "template interpolation in an attribute",
+      'const icon = `data:image/svg+xml,<svg fill="${color}"/>`;',
+      'const icon = `data:image/svg+xml,<svg fill="${color}"/>`;',
+    ],
+    [
+      "template interpolation in text",
+      "const icon = `data:image/svg+xml,<svg><text>${label}</text></svg>`;",
+      "const icon = `data:image/svg+xml,<svg><text>${label}</text></svg>`;",
+    ],
+    [
+      "concatenation after a long string prefix",
+      'const icon = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx data:image/svg+xml,<svg fill=\'" + color + "\'/>";',
+      'const icon = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx data:image/svg+xml,<svg fill=\'" + color + "\'/>";',
+    ],
+    [
       "concatenated attribute",
       'const icon = "data:image/svg+xml,<svg fill=\'" + color + "\'/>";',
       'const icon = "data:image/svg+xml,<svg fill=\'" + color + "\'/>";',

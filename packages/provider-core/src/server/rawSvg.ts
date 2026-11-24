@@ -1,12 +1,26 @@
 const XML_SPACE = /(?:[\t\r\n \ufeff]|\\(?:[nrt]|u000[9ad]))*/iy;
 const TAG_NAME = /<(\\?\/)?([a-z_][\w:.-]*)(?=[\t\r\n /\\>])/iy;
 const MAX_OPEN_TAGS = 512;
-const LITERAL_QUOTE = /(?:^|[=([{,:])\s*(["'`])[^"'`\r\n]*$/u;
+export function svgUrlQuotes(value: string): (end: number) => string | undefined {
+  let index = 0;
+  let quote: string | undefined;
+  return (end) => {
+    for (; index < end; index += 1) {
+      const char = value[index];
+      if (quote !== undefined && char === "\\") {
+        index += 1;
+      } else if (char === quote || (quote !== "`" && (char === "\n" || char === "\r"))) {
+        quote = undefined;
+      } else if (quote === undefined && (char === '"' || char === "'" || char === "`")) {
+        quote = char;
+      }
+    }
+    return quote;
+  };
+}
 
-export function svgUrlQuote(value: string, index: number): string | undefined {
-  const previous = value[index - 1];
-  if (previous === '"' || previous === "'" || previous === "`") return previous;
-  return LITERAL_QUOTE.exec(value.slice(Math.max(0, index - 128), index))?.[1];
+function crossesSourceBoundary(value: string, index: number, quote: string | undefined): boolean {
+  return value[index] === quote || (quote === "`" && value.startsWith("${", index));
 }
 
 function sectionEnd(
@@ -18,10 +32,10 @@ function sectionEnd(
 ): number | undefined {
   for (let index = start; index < limit; index += 1) {
     const char = value[index];
-    if (char === quote) return undefined;
+    if (crossesSourceBoundary(value, index, quote)) return undefined;
     if (char === "\\" && quote !== undefined) {
       const next = value[index + 1];
-      if (next === quote || next === "\\") index += 1;
+      if (next === quote || next === "\\" || (quote === "`" && next === "$")) index += 1;
     }
     if (index + token.length <= limit && value.startsWith(token, index)) {
       return index + token.length;
@@ -39,10 +53,10 @@ function tagEnd(
   let attributeQuote: string | undefined;
   for (let index = start; index < limit; index += 1) {
     const char = value[index];
-    if (char === quote || char === "<") return undefined;
+    if (crossesSourceBoundary(value, index, quote) || char === "<") return undefined;
     if (char === "\\" && quote !== undefined) {
       const next = value[index + 1];
-      if (next === quote || next === "\\") {
+      if (next === quote || next === "\\" || (quote === "`" && next === "$")) {
         if (next === quote) {
           if (attributeQuote === quote) attributeQuote = undefined;
           else if (attributeQuote === undefined) attributeQuote = quote;

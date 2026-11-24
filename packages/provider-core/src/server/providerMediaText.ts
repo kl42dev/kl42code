@@ -1,6 +1,6 @@
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
 
-import { rawSvgEnd, svgUrlQuote } from "./rawSvg.ts";
+import { rawSvgEnd, svgUrlQuotes } from "./rawSvg.ts";
 
 const MAX_TEXT_BYTES = 16 * 1024 * 1024;
 const IMAGE_OMITTED = "[image omitted]";
@@ -38,13 +38,11 @@ function extraUtf8Bytes(codePoint: number): number {
   return 2;
 }
 
-function rawSvgUrlEnd(value: string, start: number, headerStart: number): number | undefined {
-  SVG_START.lastIndex = start;
-  if (!SVG_START.test(value)) return undefined;
+function rawSvgUrlEnd(value: string, start: number, quote: string | undefined): number | undefined {
   // A newer raw URL can start after a truncated one. Keep the lookaheads disjoint.
-  NEXT_RAW_SVG_URL.lastIndex = SVG_START.lastIndex;
+  NEXT_RAW_SVG_URL.lastIndex = start;
   const limit = NEXT_RAW_SVG_URL.exec(value)?.index ?? value.length;
-  return rawSvgEnd(value, SVG_START.lastIndex, limit, svgUrlQuote(value, headerStart));
+  return rawSvgEnd(value, start, limit, quote);
 }
 
 export function rawProviderSvgSize(value: string): number | undefined {
@@ -68,6 +66,7 @@ export function scanProviderMediaText(
   let segments: string[] | undefined;
   let copiedUntil = 0;
   let pageMarkup: boolean | undefined;
+  let quoteAt: ReturnType<typeof svgUrlQuotes> | undefined;
   for (let match = token.exec(value); match !== null; match = token.exec(value)) {
     if (match[0].charCodeAt(0) > 0x7f) {
       budget.remainingBytes -= extraUtf8Bytes(match[0].codePointAt(0)!);
@@ -84,7 +83,11 @@ export function scanProviderMediaText(
         }
       } else {
         if (RAW_SVG_HEADER.test(match[0])) {
-          end = rawSvgUrlEnd(value, bodyStart, match.index);
+          SVG_START.lastIndex = bodyStart;
+          if (SVG_START.test(value)) {
+            quoteAt ??= svgUrlQuotes(value);
+            end = rawSvgUrlEnd(value, SVG_START.lastIndex, quoteAt(match.index));
+          }
         }
         if (end === undefined) {
           IMAGE_URL_START.lastIndex = bodyStart;
