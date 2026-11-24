@@ -492,15 +492,75 @@ const seedRescueSource = Effect.fn("test.seedRescueSource")(function* (
   });
 });
 
-it.effect.each(["reserved", "prepared", "successor"] as const)(
+it.effect.each(["reserved", "prepared", "successor", "revision-bump", "terminal-race"] as const)(
   "production Force Stop acts on the idle rescue it sees (%s)",
   (scenario) =>
     Effect.gen(function* () {
       const agentScope = yield* AgentScope;
       const killEntered = yield* Deferred.make<void>();
       const finishKill = yield* Deferred.make<void>();
+      const forceStopObserved = yield* Deferred.make<void>();
+      const continueForceStop = yield* Deferred.make<void>();
+      const prepareBumped = yield* Deferred.make<void>();
+      const finishPrepare = yield* Deferred.make<void>();
+      let interceptForceStopRead = false;
+      const isRaceScenario = scenario === "revision-bump" || scenario === "terminal-race";
+      const database = !isRaceScenario
+        ? SqlitePersistence.layerMemory
+        : Layer.effect(
+            SqlClient.SqlClient,
+            Effect.map(
+              SqlClient.SqlClient,
+              (sql) =>
+                new Proxy(sql, {
+                  apply(target, receiver, args) {
+                    const chunks = args[0];
+                    const query: Effect.Effect<unknown> = Reflect.apply(target, receiver, args);
+                    if (
+                      !interceptForceStopRead ||
+                      !Array.isArray(chunks) ||
+                      !chunks.join("?").includes("FROM orchestration_v2_context_rescue_threads t")
+                    ) {
+                      return query;
+                    }
+                    interceptForceStopRead = false;
+                    return query.pipe(
+                      Effect.tap(() =>
+                        Deferred.succeed(forceStopObserved, undefined).pipe(
+                          Effect.andThen(Deferred.await(continueForceStop)),
+                        ),
+                      ),
+                    );
+                  },
+                }),
+            ),
+          ).pipe(Layer.provide(SqlitePersistence.layerMemory));
+      const methods = !isRaceScenario
+        ? layerRescueMethodsFixture
+        : Layer.succeed(ContextRescueService.ContextRescueMethods, {
+            plan: () =>
+              Effect.succeed([{ candidate: { method: "shake", disposition: "available" } }]),
+            prepare: () =>
+              Effect.gen(function* () {
+                if (scenario === "revision-bump") {
+                  yield* Deferred.succeed(prepareBumped, undefined);
+                  yield* Deferred.await(finishPrepare);
+                  return {
+                    type: "accepted" as const,
+                    value: {
+                      method: "shake" as const,
+                      format: "text" as const,
+                      payload: "seed",
+                      digest: contextRescueJsonDigest("seed"),
+                    },
+                  };
+                }
+                return { type: "unknown" as const };
+              }),
+          });
       yield* Effect.gen(function* () {
         const rescue = yield* ContextRescueService.ContextRescueService;
+        const rescueStore = yield* ContextRescueStore.ContextRescueStore;
         const threads = yield* ThreadManagementService.ThreadManagementService;
         const threadId = ThreadId.make("production-force-stop-rescue");
         const access = {
@@ -518,12 +578,46 @@ it.effect.each(["reserved", "prepared", "successor"] as const)(
           assert.isTrue(yield* rescue.runOne());
           assert.equal((yield* rescue.status({ threadId }, access))?.phase, "prepared");
         }
-        if (scenario !== "successor") {
+        if (scenario === "reserved" || scenario === "prepared") {
           yield* threads.forceStopThread({ threadId });
           assert.equal(
             (yield* rescue.status({ threadId, receiptId: original.id }, access))?.phase,
             scenario === "prepared" ? "discarded" : "stopped",
           );
+          return;
+        }
+        if (isRaceScenario) {
+          interceptForceStopRead = true;
+          const forceStop = yield* threads.forceStopThread({ threadId }).pipe(Effect.forkScoped);
+          yield* Deferred.await(forceStopObserved);
+          const workerFiber = yield* rescue.runOne().pipe(Effect.forkScoped);
+          if (scenario === "revision-bump") {
+            yield* Deferred.await(prepareBumped);
+            yield* Deferred.succeed(continueForceStop, undefined);
+            yield* Fiber.join(forceStop);
+            assert.equal(
+              (yield* rescue.status({ threadId, receiptId: original.id }, access))?.phase,
+              "stopped",
+            );
+            yield* Deferred.succeed(finishPrepare, undefined);
+            yield* Fiber.join(workerFiber);
+            const finalReceipt = yield* rescue.status({ threadId, receiptId: original.id }, access);
+            assert.equal(finalReceipt?.phase, "stopped");
+            assert.equal(finalReceipt?.replacementCommitted, false);
+            return;
+          }
+          yield* Fiber.join(workerFiber);
+          assert.equal(
+            (yield* rescue.status({ threadId, receiptId: original.id }, access))?.phase,
+            "failed",
+          );
+          yield* Deferred.succeed(continueForceStop, undefined);
+          yield* Fiber.join(forceStop);
+          assert.equal(
+            (yield* rescue.status({ threadId, receiptId: original.id }, access))?.phase,
+            "failed",
+          );
+          assert.equal((yield* rescueStore.readThread(threadId)).stopGeneration, 0);
           return;
         }
 
@@ -553,7 +647,11 @@ it.effect.each(["reserved", "prepared", "successor"] as const)(
         assert.equal(current?.id, replacement.id);
         assert.equal(current?.phase, "reserved");
       }).pipe(
-        Effect.provide(layerTest.pipe(Layer.provide(layerRescueMethodsFixture))),
+        Effect.provide(
+          makeRuntimeTestLayer(layerTestProviderInstanceRegistry, database).pipe(
+            Layer.provide(methods),
+          ),
+        ),
         Effect.provideService(AgentScope, {
           ...agentScope,
           kill:

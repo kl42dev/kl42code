@@ -13,6 +13,7 @@ import {
   type ChatAttachment,
   CommandId,
   ContextRescueError,
+  type ContextRescuePhase,
   isDelegatedAppThread,
   isListedThreadLineage,
   MessageId,
@@ -639,6 +640,13 @@ const FORCE_STOP_REASON = "Force stopped by user";
 const FORCE_STOP_RELEASE_WAIT = "10 seconds";
 const isForceStopThreadError = Schema.is(OrchestrationV2ForceStopThreadError);
 const isContextRescueError = Schema.is(ContextRescueError);
+const isStoppableRescuePhase = (phase: ContextRescuePhase | null) =>
+  phase === "reserved" ||
+  phase === "preparing" ||
+  phase === "issuing" ||
+  phase === "prepared" ||
+  phase === "claimed" ||
+  phase === "delivering";
 
 const make = Effect.gen(function* () {
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
@@ -1430,36 +1438,37 @@ const make = Effect.gen(function* () {
             });
           }
           if (rescueStore !== undefined && rescueSink !== undefined) {
-            const observed = yield* rescueStore.readTrackedThread(input.threadId);
-            const phase = observed.phase;
-            if (
-              phase === "reserved" ||
-              phase === "preparing" ||
-              phase === "issuing" ||
-              phase === "prepared" ||
-              phase === "claimed" ||
-              phase === "delivering"
-            ) {
-              yield* rescueSink
-                .commitCommand({
-                  commandId: CommandId.make(
-                    `server:force-stop:rescue:${observed.receiptId}:${observed.receiptRevision}`,
-                  ),
-                  threadId: input.threadId,
-                  commandType: "context-rescue.force-stop",
-                  acceptedAt: yield* DateTime.now,
-                  expectedRescueStop: observed,
-                  events: [],
-                  effects: [],
-                })
-                .pipe(
-                  Effect.catchTags({
-                    EventSinkWriteError: (error) =>
-                      isContextRescueError(error.cause) && error.cause.reason === "stale-cut"
-                        ? Effect.void
-                        : Effect.fail(error),
-                  }),
-                );
+            let observed = yield* rescueStore.readTrackedThread(input.threadId);
+            const targetReceiptId = observed.receiptId;
+            if (targetReceiptId !== null) {
+              while (
+                observed.receiptId === targetReceiptId &&
+                isStoppableRescuePhase(observed.phase)
+              ) {
+                const committed = yield* rescueSink
+                  .commitCommand({
+                    commandId: CommandId.make(
+                      `server:force-stop:rescue:${observed.receiptId}:${observed.receiptRevision}`,
+                    ),
+                    threadId: input.threadId,
+                    commandType: "context-rescue.force-stop",
+                    acceptedAt: yield* DateTime.now,
+                    expectedRescueStop: observed,
+                    events: [],
+                    effects: [],
+                  })
+                  .pipe(
+                    Effect.as(true),
+                    Effect.catchTags({
+                      EventSinkWriteError: (error) =>
+                        isContextRescueError(error.cause) && error.cause.reason === "stale-cut"
+                          ? Effect.succeed(false)
+                          : Effect.fail(error),
+                    }),
+                  );
+                if (committed) break;
+                observed = yield* rescueStore.readTrackedThread(input.threadId);
+              }
             }
           }
           // Shared scopes are never tracked per thread, so this only kills the thread's own agent.
