@@ -1,3 +1,5 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   AuthStandardClientScopes,
@@ -11,20 +13,41 @@ import {
   ThreadToolsSnapshot,
 } from "@t3tools/contracts";
 import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import { HttpServer } from "effect/http";
 import * as Layer from "effect/Layer";
+import * as NetAddress from "effect/net/NetAddress";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as DeviceService from "../device/DeviceService.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpCatalogEvidence from "../mcp/McpCatalogEvidence.ts";
+import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as CommandOutputHub from "./CommandOutputHub.ts";
+import * as EventSink from "./EventSink.ts";
+import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ThreadToolsService from "./ThreadToolsService.ts";
 
 const threadId = ThreadId.make("thread:tools");
@@ -321,5 +344,516 @@ it.effect(
           .flatMap((group) => group.tools)
           .every((tool) => tool.hiddenReason === "not_attached"),
       ).toBe(true);
+    }),
+);
+
+it.effect(
+  "reports unknown during suspended open/attach, clears on failure or cancellation, and resolves live replacements beside stopped bindings",
+  () =>
+    Effect.gen(function* () {
+      const driver = ProviderDriverKind.make("codex");
+      const instanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId, model: "gpt-5.4" } as const;
+      const cwd = process.cwd();
+      const projectId = ProjectId.make("project:tools-real-writers");
+      const firstThreadId = ThreadId.make("thread:tools-real-writers:1");
+      const secondThreadId = ThreadId.make("thread:tools-real-writers:2");
+      const firstSessionId = ProviderSessionId.make("provider-session:tools-real-writers:1");
+      const secondSessionId = ProviderSessionId.make("provider-session:tools-real-writers:2");
+      const providerThreadId = ProviderThreadId.make("provider-thread:tools-real-writers:1");
+
+      let nextOpenGate:
+        | {
+            readonly started: Deferred.Deferred<void>;
+            readonly release: Deferred.Deferred<
+              void,
+              ProviderAdapter.ProviderAdapterOpenSessionError
+            >;
+            readonly observeOnOpen?: ProviderAdapter.ProviderThreadToolsFacts;
+          }
+        | undefined;
+      let failEnsureThread = false;
+      let postAttachPause:
+        | {
+            readonly threadId: ThreadId;
+            readonly reached: Deferred.Deferred<void>;
+            readonly proceed: Deferred.Deferred<void>;
+          }
+        | undefined;
+
+      const dbLayer = SqlitePersistence.layerMemory;
+      const storesLayer = Layer.merge(EventStore.layer, ProjectionStore.layer).pipe(
+        Layer.provide(dbLayer),
+      );
+      const baseEventSinkLayer = EventSink.layer.pipe(
+        Layer.provide(Layer.mergeAll(storesLayer, dbLayer)),
+      );
+      const eventSinkLayer = Layer.effect(
+        EventSink.EventSinkV2,
+        Effect.gen(function* () {
+          const delegate = yield* EventSink.EventSinkV2;
+          return EventSink.EventSinkV2.of({
+            ...delegate,
+            write: (input) =>
+              delegate.write(input).pipe(
+                Effect.tap(() =>
+                  Effect.gen(function* () {
+                    const pause = postAttachPause;
+                    if (
+                      pause !== undefined &&
+                      input.events.some(
+                        (event) =>
+                          event.type === "provider-session.attached" &&
+                          event.threadId === pause.threadId,
+                      )
+                    ) {
+                      postAttachPause = undefined;
+                      yield* Deferred.succeed(pause.reached, undefined);
+                      yield* Deferred.await(pause.proceed);
+                    }
+                  }),
+                ),
+              ),
+          });
+        }),
+      ).pipe(Layer.provide(baseEventSinkLayer));
+      const mcpRegistryLayer = Layer.effect(
+        McpSessionRegistry.McpSessionRegistry,
+        McpSessionRegistry.__testing.make(),
+      ).pipe(
+        Layer.provide(
+          Layer.succeed(
+            HttpServer.HttpServer,
+            HttpServer.HttpServer.of({
+              address: NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", 43124),
+              serve: (() => Effect.void) as HttpServer.HttpServer["Service"]["serve"],
+            }),
+          ),
+        ),
+        Layer.provide(
+          Layer.succeed(
+            ServerEnvironment.ServerEnvironment,
+            ServerEnvironment.ServerEnvironment.of({
+              getEnvironmentId: Effect.succeed(EnvironmentId.make("env:tools-real-writers")),
+              getDescriptor: Effect.die("unused"),
+            }),
+          ),
+        ),
+      );
+      const adapterRegistryLayer = ProviderAdapterRegistry.layerFromAdapters([
+        ProviderAdapter.ProviderAdapterV2.of({
+          instanceId,
+          driver,
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+          openSession: (input) =>
+            Effect.gen(function* () {
+              const gate = nextOpenGate;
+              nextOpenGate = undefined;
+              if (gate !== undefined) {
+                yield* Deferred.succeed(gate.started, undefined);
+                yield* Deferred.await(gate.release);
+              }
+              if (gate?.observeOnOpen !== undefined) {
+                input.observeThreadTools?.({
+                  threadId: input.threadId,
+                  cwd: input.runtimePolicy.cwd,
+                  facts: gate.observeOnOpen,
+                });
+              }
+              const now = yield* DateTime.now;
+              const queue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+              yield* Effect.addFinalizer(() => Queue.shutdown(queue));
+              const providerSession = {
+                id: input.providerSessionId,
+                driver,
+                providerInstanceId: instanceId,
+                status: "running" as const,
+                cwd: input.runtimePolicy.cwd ?? cwd,
+                model: input.modelSelection.model,
+                capabilities: CodexProviderCapabilitiesV2,
+                createdAt: now,
+                updatedAt: now,
+                lastError: null,
+              };
+              const makeThread = (targetThreadId: ThreadId) => ({
+                id: ProviderThreadId.make(`adapter-derived:${targetThreadId}`),
+                driver,
+                providerInstanceId: instanceId,
+                providerSessionId: input.providerSessionId,
+                appThreadId: targetThreadId,
+                ownerNodeId: null,
+                nativeThreadRef: {
+                  driver,
+                  nativeId: `native:${input.providerSessionId}:${targetThreadId}`,
+                  strength: "strong" as const,
+                },
+                nativeConversationHeadRef: null,
+                status: "idle" as const,
+                firstRunOrdinal: null,
+                lastRunOrdinal: null,
+                handoffIds: [],
+                forkedFrom: null,
+                createdAt: now,
+                updatedAt: now,
+              });
+              return {
+                instanceId,
+                driver,
+                providerSessionId: input.providerSessionId,
+                providerSession,
+                events: Stream.fromQueue(queue),
+                ensureThread: (ensureInput) =>
+                  failEnsureThread
+                    ? Effect.fail(
+                        new ProviderAdapter.ProviderAdapterEnsureThreadError({
+                          driver,
+                          threadId: ensureInput.threadId,
+                          cause: "native load failed",
+                        }),
+                      )
+                    : Effect.succeed(makeThread(ensureInput.threadId)),
+                resumeThread: (resumeInput) => Effect.succeed(resumeInput.providerThread),
+                startTurn: () => Effect.void,
+                steerTurn: () => Effect.void,
+                interruptTurn: () => Effect.void,
+                respondToRuntimeRequest: () => Effect.void,
+                readThreadSnapshot: (snapshotInput) =>
+                  Effect.succeed({
+                    providerThread: snapshotInput.providerThread,
+                    providerTurns: [],
+                    messages: [],
+                    runtimeRequests: [],
+                  }),
+                rollbackThread: (rollbackInput) =>
+                  Effect.succeed({
+                    providerThread: rollbackInput.providerThread,
+                    providerTurns: [],
+                    messages: [],
+                    runtimeRequests: [],
+                  }),
+                forkThread: (forkInput) => Effect.succeed(makeThread(forkInput.targetThreadId)),
+              };
+            }),
+        }),
+      ]);
+      const ingestorLayer = ProviderEventIngestor.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+              getInstance: () => Effect.undefined,
+            }),
+            eventSinkLayer,
+            IdAllocator.layer,
+            storesLayer,
+            ThreadCommandExecutor.layer,
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveBranchName: () => Effect.succeed(null),
+            }),
+          ),
+        ),
+      );
+      const settingsLayer = ServerSettings.layerTest({
+        enableAgentBrowserAccess: true,
+        enableAgentDeviceAccess: false,
+      });
+      const sessionManagerLayer = ProviderSessionManager.layerWithOptions({
+        idleTimeoutMs: 60_000,
+      }).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            adapterRegistryLayer,
+            CommandOutputHub.layer.pipe(Layer.provide(Layer.merge(eventSinkLayer, storesLayer))),
+            eventSinkLayer,
+            IdAllocator.layer,
+            ingestorLayer,
+            mcpRegistryLayer,
+            McpProviderSessions.layer,
+            storesLayer,
+            ProviderInstallationGate.layer,
+            settingsLayer,
+          ),
+        ),
+      );
+      const toolsLayer = ThreadToolsService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            storesLayer,
+            sessionManagerLayer,
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              peekThreadToolsProvider: () => Effect.succeed({ driver, backgroundWait: false }),
+            }),
+            Layer.mock(DeviceService.DeviceService)({
+              state: Effect.succeed({
+                hostStatus: "disabled",
+                hostStatuses: {},
+                hosts: [],
+                devices: [],
+                sessions: [],
+                onboardingCompleted: false,
+                agentAccessEnabled: false,
+                hubBasePath: "",
+                revision: 0,
+              }),
+            }),
+            McpCatalogEvidence.layer,
+            settingsLayer,
+          ),
+        ),
+      );
+      const fullLayer = Layer.mergeAll(
+        storesLayer,
+        eventSinkLayer,
+        IdAllocator.layer,
+        sessionManagerLayer,
+        toolsLayer,
+      ).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const tools = yield* ThreadToolsService.ThreadToolsService;
+        const now = yield* DateTime.now;
+        const createThread = (id: ThreadId) =>
+          Effect.gen(function* () {
+            yield* eventSink.write({
+              events: [
+                {
+                  id: yield* idAllocator.allocate.event({ threadId: id }),
+                  type: "thread.created",
+                  threadId: id,
+                  occurredAt: now,
+                  payload: {
+                    createdBy: "user",
+                    creationSource: "web",
+                    id,
+                    projectId,
+                    title: `Thread ${id}`,
+                    providerInstanceId: instanceId,
+                    modelSelection,
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    branch: null,
+                    worktreePath: cwd,
+                    activeProviderThreadId: null,
+                    lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: id },
+                    forkedFrom: null,
+                    createdAt: now,
+                    updatedAt: now,
+                    archivedAt: null,
+                    settledOverride: null,
+                    settledAt: null,
+                    lastVisitedAt: null,
+                    deletedAt: null,
+                  },
+                },
+              ],
+            });
+          });
+        const hasNotAttached = (snapshot: ThreadToolsSnapshot) =>
+          snapshot.groups
+            .flatMap((group) => group.tools)
+            .some((tool) => tool.hiddenReason === "not_attached");
+        const runtimePolicy = {
+          runtimeMode: "full-access" as const,
+          interactionMode: "default" as const,
+          cwd,
+        };
+
+        yield* createThread(firstThreadId);
+        yield* createThread(secondThreadId);
+
+        // Idle brand-new thread is unattached.
+        const beforeOpen = yield* tools.read({ threadId: firstThreadId }, owner);
+        expect(beforeOpen.attachment.state).toBe("unattached");
+        expect(hasNotAttached(beforeOpen)).toBe(true);
+
+        // 1) Suspended cold open reads as unknown (never unattached), then clears on failure.
+        const failStarted = yield* Deferred.make<void>();
+        const failRelease = yield* Deferred.make<
+          void,
+          ProviderAdapter.ProviderAdapterOpenSessionError
+        >();
+        nextOpenGate = { started: failStarted, release: failRelease };
+        const failingOpen = yield* manager
+          .open({
+            threadId: firstThreadId,
+            providerSessionId: firstSessionId,
+            modelSelection,
+            runtimePolicy,
+          })
+          .pipe(Effect.exit, Effect.forkChild);
+        yield* Deferred.await(failStarted);
+        const whileColdOpening = yield* tools.read({ threadId: firstThreadId }, owner);
+        expect(whileColdOpening.attachment.state).toBe("unknown");
+        expect(hasNotAttached(whileColdOpening)).toBe(false);
+
+        yield* Deferred.fail(
+          failRelease,
+          new ProviderAdapter.ProviderAdapterOpenSessionError({
+            driver,
+            providerSessionId: firstSessionId,
+            cause: "startup failed",
+          }),
+        );
+        expect((yield* Fiber.join(failingOpen))._tag).toBe("Failure");
+        const afterOpenFailed = yield* tools.read({ threadId: firstThreadId }, owner);
+        expect(afterOpenFailed.attachment.state).toBe("unattached");
+        expect(hasNotAttached(afterOpenFailed)).toBe(true);
+
+        // 2) Suspended cold open reads as unknown, then clears on cancellation/interruption.
+        const cancelStarted = yield* Deferred.make<void>();
+        const cancelRelease = yield* Deferred.make<
+          void,
+          ProviderAdapter.ProviderAdapterOpenSessionError
+        >();
+        nextOpenGate = { started: cancelStarted, release: cancelRelease };
+        const cancellingOpen = yield* manager
+          .open({
+            threadId: firstThreadId,
+            providerSessionId: firstSessionId,
+            modelSelection,
+            runtimePolicy,
+          })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(cancelStarted);
+        const whileCancelling = yield* tools.read({ threadId: firstThreadId }, owner);
+        expect(whileCancelling.attachment.state).toBe("unknown");
+        expect(hasNotAttached(whileCancelling)).toBe(false);
+
+        yield* Fiber.interrupt(cancellingOpen);
+        const afterCancelled = yield* tools.read({ threadId: firstThreadId }, owner);
+        expect(afterCancelled.attachment.state).toBe("unattached");
+        expect(hasNotAttached(afterCancelled)).toBe(true);
+
+        // 3) Published runtime survives a native load failure and stays observable.
+        const firstRuntime = yield* manager.open({
+          threadId: firstThreadId,
+          providerSessionId: firstSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        failEnsureThread = true;
+        const loadFailure = yield* firstRuntime
+          .ensureThread({
+            threadId: firstThreadId,
+            modelSelection,
+            runtimePolicy,
+          })
+          .pipe(Effect.exit);
+        failEnsureThread = false;
+        expect(loadFailure._tag).toBe("Failure");
+        const survivingLoadFailure = yield* tools.read({ threadId: firstThreadId }, owner);
+        expect(survivingLoadFailure.attachment.state).toBe("unknown");
+        expect(survivingLoadFailure.attachment.issued.browser).toBe("granted");
+        expect(hasNotAttached(survivingLoadFailure)).toBe(false);
+
+        // Commit the active provider thread pointing to S1, then release S1 via the real writer
+        // (marks S1 stopped without detaching its binding row).
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId: firstThreadId }),
+              type: "provider-thread.updated",
+              threadId: firstThreadId,
+              driver,
+              providerInstanceId: instanceId,
+              occurredAt: now,
+              payload: {
+                id: providerThreadId,
+                driver,
+                providerInstanceId: instanceId,
+                providerSessionId: firstSessionId,
+                appThreadId: firstThreadId,
+                ownerNodeId: null,
+                nativeThreadRef: {
+                  driver,
+                  nativeId: `native:${firstSessionId}:${firstThreadId}`,
+                  strength: "strong",
+                },
+                nativeConversationHeadRef: null,
+                status: "active",
+                firstRunOrdinal: 1,
+                lastRunOrdinal: 1,
+                handoffIds: [],
+                forkedFrom: null,
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+          ],
+        });
+        yield* manager.release({
+          providerSessionId: firstSessionId,
+          reason: "idle_timeout",
+        });
+        const afterRelease = yield* tools.read({ threadId: firstThreadId }, owner);
+        expect(afterRelease.attachment.state).toBe("unattached");
+        expect(afterRelease.attachment.issued.browser).toBe("unknown");
+
+        // 4) Reopen replacement S2 beside stopped S1 binding (n.provider_session_id still = S1).
+        const reopenStarted = yield* Deferred.make<void>();
+        const reopenRelease = yield* Deferred.make<
+          void,
+          ProviderAdapter.ProviderAdapterOpenSessionError
+        >();
+        nextOpenGate = {
+          started: reopenStarted,
+          release: reopenRelease,
+          observeOnOpen: { attachment: "attached", delivery: "codex_split" },
+        };
+        const reopening = yield* manager
+          .open({
+            threadId: firstThreadId,
+            providerSessionId: secondSessionId,
+            modelSelection,
+            runtimePolicy,
+          })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(reopenStarted);
+        const whileReopening = yield* tools.read({ threadId: firstThreadId }, owner);
+        expect(whileReopening.attachment.state).toBe("unknown");
+        expect(hasNotAttached(whileReopening)).toBe(false);
+
+        yield* Deferred.succeed(reopenRelease, undefined);
+        yield* Fiber.join(reopening);
+        const liveReplacement = yield* tools.read({ threadId: firstThreadId }, owner);
+        expect(liveReplacement.attachment.state).toBe("attached");
+        expect(liveReplacement.attachment.issued.browser).toBe("granted");
+        expect(liveReplacement.provider).toMatchObject({
+          visibility: "owner",
+          delivery: "codex_split",
+        });
+        expect(hasNotAttached(liveReplacement)).toBe(false);
+
+        // 5) Shared-runtime ensureThreadAttached window: binding committed before toolsIncarnations.
+        const attachReached = yield* Deferred.make<void>();
+        const attachProceed = yield* Deferred.make<void>();
+        postAttachPause = {
+          threadId: secondThreadId,
+          reached: attachReached,
+          proceed: attachProceed,
+        };
+        const attachingSecond = yield* manager
+          .open({
+            threadId: secondThreadId,
+            providerSessionId: secondSessionId,
+            modelSelection,
+            runtimePolicy,
+          })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(attachReached);
+        const midAttach = yield* tools.read({ threadId: secondThreadId }, owner);
+        expect(midAttach.attachment.state).toBe("unknown");
+        expect(hasNotAttached(midAttach)).toBe(false);
+
+        yield* Deferred.succeed(attachProceed, undefined);
+        yield* Fiber.join(attachingSecond);
+        const afterAttach = yield* tools.read({ threadId: secondThreadId }, owner);
+        expect(afterAttach.attachment.state).toBe("unknown");
+        expect(afterAttach.attachment.issued.browser).toBe("granted");
+        expect(hasNotAttached(afterAttach)).toBe(false);
+      }).pipe(Effect.provide(fullLayer));
     }),
 );

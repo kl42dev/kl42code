@@ -173,19 +173,18 @@ const make = Effect.gen(function* () {
       const owner =
         audience.teamHost === undefined &&
         AuthStandardClientScopes.every((scope) => audience.scopes.includes(scope));
-      const [live, access, device] = yield* Effect.all([
-        thread.providerSessionId === null
-          ? Effect.undefined
-          : sessions.peekThreadToolsAttachment({
-              providerSessionId: thread.providerSessionId,
-              threadId,
-              providerThreadId: thread.providerThreadId,
-              instanceId: thread.instanceId,
-              cwd: thread.cwd,
-            }),
+      const [peeked, access, device] = yield* Effect.all([
+        sessions.peekThreadToolsAttachment({
+          providerSessionId: thread.providerSessionId,
+          threadId,
+          providerThreadId: thread.providerThreadId,
+          instanceId: thread.instanceId,
+          cwd: thread.cwd,
+        }),
         serverSettings.peekAgentToolSettings(thread.projectPresent ? thread.projectId : null),
         devices.state,
       ]);
+      const live = peeked?.pending === true ? undefined : peeked;
       const provider = yield* providers
         .peekThreadToolsProvider({
           threadId,
@@ -209,11 +208,13 @@ const make = Effect.gen(function* () {
         policyRevision: summary?.revision ?? 0,
       });
       const state =
-        live === undefined
+        peeked === undefined
           ? "unattached"
-          : list.catalog.provenance === "server_list"
-            ? "attached"
-            : (live.facts?.attachment ?? "unknown");
+          : live === undefined
+            ? "unknown"
+            : list.catalog.provenance === "server_list"
+              ? "attached"
+              : (live.facts?.attachment ?? "unknown");
       const driver = asDriver(live?.driver ?? provider?.driver);
       const toolGroups = describeMcpToolkits({
         attachment: state,

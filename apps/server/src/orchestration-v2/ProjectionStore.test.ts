@@ -7031,6 +7031,30 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
               lastError: null,
             },
           });
+        const updateSessionStatus = (
+          id: ProviderSessionId,
+          status: "stopped" | "error",
+          updatedAt: DateTime.Utc,
+        ) =>
+          projectionStore.apply({
+            id: EventId.make(`event:tools-startup:update:${id}:${status}`),
+            type: "provider-session.updated",
+            threadId,
+            driver,
+            occurredAt: updatedAt,
+            payload: {
+              id,
+              driver,
+              providerInstanceId,
+              status,
+              cwd: "/workspace/tools-startup",
+              model: modelSelection.model,
+              capabilities: CodexProviderCapabilitiesV2,
+              createdAt: now,
+              updatedAt,
+              lastError: status === "error" ? "runtime failed" : null,
+            },
+          });
 
         yield* projectionStore.apply({
           id: EventId.make("event:tools-startup:thread"),
@@ -7045,7 +7069,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.equal(starting?.providerThreadId, null);
         assert.equal(starting?.providerSessionId, firstSessionId);
 
-        // Steady state after provider-thread.updated commits, then S1 detaches cleanly.
+        // Steady state after provider-thread.updated commits, then whole-session release marks S1
+        // stopped without detaching its binding.
         yield* projectionStore.apply({
           id: EventId.make("event:tools-startup:provider-thread"),
           type: "provider-thread.updated",
@@ -7077,36 +7102,49 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           occurredAt: now,
           payload: makeThread(providerThreadId),
         });
+        const stoppedAt = DateTime.add(now, { seconds: 1 });
+        yield* updateSessionStatus(firstSessionId, "stopped", stoppedAt);
+        // A bound session for another provider instance must not satisfy the fallback.
+        yield* attachSession(otherInstanceSessionId, otherInstanceId, stoppedAt);
+        const stoppedOnly = yield* projectionStore.findThreadToolsContext(threadId);
+        assert.equal(stoppedOnly?.providerThreadId, providerThreadId);
+        assert.equal(stoppedOnly?.providerSessionId, null);
+
+        // Live replacement S2 attaches while S1's stopped binding is still present and
+        // n.provider_session_id still points to S1.
+        const reopenedAt = DateTime.add(now, { seconds: 2 });
+        yield* attachSession(reopenedSessionId, providerInstanceId, reopenedAt, [
+          { key: "ext", text: "ready" },
+        ]);
+        const liveBesideStopped = yield* projectionStore.findThreadToolsContext(threadId);
+        assert.equal(liveBesideStopped?.providerThreadId, providerThreadId);
+        assert.equal(liveBesideStopped?.providerSessionId, reopenedSessionId);
+        assert.equal(liveBesideStopped?.extensionActivityCount, 1);
+
+        // An errored binding with a newer timestamp must not win over a live replacement.
+        const newerAt = DateTime.add(now, { seconds: 3 });
+        yield* attachSession(newerReopenedSessionId, providerInstanceId, newerAt);
+        const latest = yield* projectionStore.findThreadToolsContext(threadId);
+        assert.equal(latest?.providerSessionId, newerReopenedSessionId);
+        assert.equal(latest?.extensionActivityCount, null);
+
+        const erroredAt = DateTime.add(now, { seconds: 4 });
+        yield* updateSessionStatus(newerReopenedSessionId, "error", erroredAt);
+        const liveBesideErrored = yield* projectionStore.findThreadToolsContext(threadId);
+        assert.equal(liveBesideErrored?.providerSessionId, reopenedSessionId);
+        assert.equal(liveBesideErrored?.extensionActivityCount, 1);
+
+        // Explicit detach of S1 leaves live S2 selected and keeps the query indexed.
         yield* projectionStore.apply({
           id: EventId.make("event:tools-startup:detach:1"),
           type: "provider-session.detached",
           threadId,
           driver,
-          occurredAt: now,
-          payload: { providerSessionId: firstSessionId, detachedAt: now },
+          occurredAt: erroredAt,
+          payload: { providerSessionId: firstSessionId, detachedAt: erroredAt },
         });
-        // A bound session for another provider instance must not satisfy the fallback.
-        yield* attachSession(otherInstanceSessionId, otherInstanceId, now);
-        const detached = yield* projectionStore.findThreadToolsContext(threadId);
-        assert.equal(detached?.providerThreadId, providerThreadId);
-        assert.equal(detached?.providerSessionId, null);
-
-        // Reopen: S2 is bound while n.provider_session_id still points to detached S1.
-        const reopenedAt = DateTime.add(now, { seconds: 1 });
-        yield* attachSession(reopenedSessionId, providerInstanceId, reopenedAt, [
-          { key: "ext", text: "ready" },
-        ]);
-        const reopening = yield* projectionStore.findThreadToolsContext(threadId);
-        assert.equal(reopening?.providerThreadId, providerThreadId);
-        assert.equal(reopening?.providerSessionId, reopenedSessionId);
-        assert.equal(reopening?.extensionActivityCount, 1);
-
-        // Multiple bound sessions for the same instance resolve to the newest binding.
-        const newerAt = DateTime.add(now, { seconds: 2 });
-        yield* attachSession(newerReopenedSessionId, providerInstanceId, newerAt);
-        const latest = yield* projectionStore.findThreadToolsContext(threadId);
-        assert.equal(latest?.providerSessionId, newerReopenedSessionId);
-        assert.equal(latest?.extensionActivityCount, null);
+        const afterDetach = yield* projectionStore.findThreadToolsContext(threadId);
+        assert.equal(afterDetach?.providerSessionId, reopenedSessionId);
 
         // Verify fallback stays indexed with no full table scan on sessions or bindings.
         const { statements, tracer } = traceSqlStatements();

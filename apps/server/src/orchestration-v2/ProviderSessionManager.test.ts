@@ -2553,14 +2553,18 @@ it.effect(
           instanceId: modelSelection.instanceId,
           cwd: policy.cwd,
         };
-        const first = yield* manager.peekThreadToolsAttachment(input);
+        const peekLive = (query: Parameters<typeof manager.peekThreadToolsAttachment>[0]) =>
+          manager
+            .peekThreadToolsAttachment(query)
+            .pipe(Effect.map((result) => (result?.pending === true ? undefined : result)));
+        const first = yield* peekLive(input);
         assert.deepEqual(first?.facts, facts);
         assert.isDefined(first?.evidenceCredentialId);
         for (const changed of [
           { cwd: "/a-different-checkout" },
           { providerThreadId: ProviderThreadId.make("other-native-thread") },
         ]) {
-          const mismatch = yield* manager.peekThreadToolsAttachment({ ...input, ...changed });
+          const mismatch = yield* peekLive({ ...input, ...changed });
           assert.isUndefined(mismatch?.facts);
           assert.isUndefined(mismatch?.capabilities);
           assert.isUndefined(mismatch?.evidenceCredentialId);
@@ -2581,22 +2585,22 @@ it.effect(
           observeConfigured!({ cwd: `/other-checkout/${index}`, facts });
         }
         assert.isUndefined(currentConfigured());
-        const evicted = yield* manager.peekThreadToolsAttachment(input);
+        const evicted = yield* peekLive(input);
         assert.equal(evicted?.incarnation, first?.incarnation);
         assert.isUndefined(evicted?.facts);
         assert.isDefined(observeLive);
         observeLive!(liveObservation);
         yield* manager.forgetLoadedProviderThread({ ...load, providerSessionId });
-        const forgotten = yield* manager.peekThreadToolsAttachment(input);
+        const forgotten = yield* peekLive(input);
         assert.isUndefined(forgotten?.evidenceCredentialId);
         assert.isUndefined(forgotten?.facts);
         yield* runtime.resumeThread(load);
-        const reloaded = yield* manager.peekThreadToolsAttachment(input);
+        const reloaded = yield* peekLive(input);
         assert.notEqual(reloaded?.incarnation, first?.incarnation);
         assert.isUndefined(reloaded?.evidenceCredentialId);
         assert.isUndefined(reloaded?.facts);
         observeLive!(liveObservation);
-        assert.deepEqual((yield* manager.peekThreadToolsAttachment(input))?.facts, facts);
+        assert.deepEqual((yield* peekLive(input))?.facts, facts);
         // Replacing the native thread on the same live session and cwd retires prior per-thread facts.
         const replacementThread = {
           ...makeProviderThread({ idAllocator, threadId, providerSessionId, now }),
@@ -2614,7 +2618,7 @@ it.effect(
           runtimePolicy: policy,
         });
         const replacementInput = { ...input, providerThreadId: replacementNative };
-        const replaced = yield* manager.peekThreadToolsAttachment(replacementInput);
+        const replaced = yield* peekLive(replacementInput);
         assert.notEqual(replaced?.incarnation, reloaded?.incarnation);
         assert.isUndefined(replaced?.facts);
         assert.isUndefined(replaced?.evidenceCredentialId);
@@ -2639,10 +2643,7 @@ it.effect(
           runtimePolicy: policy,
         });
         observeOnResume = undefined;
-        assert.deepEqual(
-          (yield* manager.peekThreadToolsAttachment(replacementInput))?.facts,
-          replacementFacts,
-        );
+        assert.deepEqual((yield* peekLive(replacementInput))?.facts, replacementFacts);
         // Session-scoped facts (providerThreadId omitted, as in openSession-only providers) survive reloads.
         const sessionFacts = { attachment: "attached", delivery: "pi_extension" } as const;
         observeLive!({ threadId, cwd: policy.cwd, facts: sessionFacts });
@@ -2659,14 +2660,11 @@ it.effect(
           modelSelection,
           runtimePolicy: policy,
         });
-        assert.deepEqual(
-          (yield* manager.peekThreadToolsAttachment(replacementInput))?.facts,
-          sessionFacts,
-        );
+        assert.deepEqual((yield* peekLive(replacementInput))?.facts, sessionFacts);
         yield* manager.close(providerSessionId);
         assert.isUndefined(yield* manager.peekThreadToolsAttachment(input));
         yield* manager.open(open);
-        const second = yield* manager.peekThreadToolsAttachment(input);
+        const second = yield* peekLive(input);
         assert.notEqual(second?.incarnation, first?.incarnation);
       }).pipe(
         Effect.provide(

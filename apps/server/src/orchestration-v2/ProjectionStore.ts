@@ -6097,7 +6097,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         LEFT JOIN orchestration_v2_projection_provider_session_bindings AS b
           ON b.provider_session_id = n.provider_session_id AND b.thread_id = t.thread_id
         LEFT JOIN orchestration_v2_projection_provider_sessions AS s
-          ON s.provider_session_id = b.provider_session_id AND s.provider_instance_id = t.provider_instance_id
+          ON s.provider_session_id = b.provider_session_id
+          AND s.provider_instance_id = t.provider_instance_id
+          AND s.status NOT IN ('stopped', 'error')
         LEFT JOIN orchestration_v2_projection_provider_sessions AS fallback
           ON s.provider_session_id IS NULL
           AND fallback.provider_session_id = (
@@ -6108,6 +6110,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ON s2.provider_session_id = b2.provider_session_id
             WHERE b2.thread_id = t.thread_id
               AND s2.provider_instance_id = t.provider_instance_id
+              AND s2.status NOT IN ('stopped', 'error')
             ORDER BY s2.updated_at DESC, s2.provider_session_id DESC
             LIMIT 1
           )
