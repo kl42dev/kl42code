@@ -1193,6 +1193,13 @@ export function applyToProjection(
         ),
       };
     case "provider-thread.updated":
+      if (
+        base.providerThreads.some(
+          (thread) => thread.id === event.payload.id && thread.contextRescueRetired === true,
+        )
+      ) {
+        return base;
+      }
       return {
         ...base,
         thread:

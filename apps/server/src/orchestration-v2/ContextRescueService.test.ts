@@ -2445,3 +2445,61 @@ effectIt.effect(
     );
   },
 );
+
+effectIt.effect(
+  "ProjectionStore.applyToProjection ignores late provider-thread.updated events for retired bindings",
+  () =>
+    Effect.gen(function* () {
+      const { threadId, events, now } = yield* makeThread("apply-retired");
+      const created = events[0]!;
+      const initialProviderThread = events[1]!;
+      if (
+        created.type !== "thread.created" ||
+        initialProviderThread.type !== "provider-thread.updated"
+      )
+        throw new Error("expected initial events");
+      const source = initialProviderThread.payload;
+      const replacement: OrchestrationV2ProviderThread = {
+        ...source,
+        id: ProviderThreadId.make("binding-apply-retired-replacement"),
+        nativeThreadRef: {
+          driver,
+          nativeId: "native-apply-retired-replacement",
+          strength: "strong",
+        },
+        firstRunOrdinal: 1,
+        updatedAt: now,
+      };
+      const base = ProjectionStore.emptyProjection(created);
+      const sequence: ReadonlyArray<OrchestrationV2DomainEvent> = [
+        events[1]!,
+        {
+          id: EventId.make("retire-source"),
+          type: "provider-thread.updated",
+          threadId,
+          occurredAt: now,
+          payload: { ...source, status: "closed", contextRescueRetired: true, updatedAt: now },
+        },
+        {
+          id: EventId.make("activate-replacement"),
+          type: "provider-thread.updated",
+          threadId,
+          occurredAt: now,
+          payload: replacement,
+        },
+        // Late update emitted by the retired runtime without contextRescueRetired: true.
+        {
+          id: EventId.make("late-source-update"),
+          type: "provider-thread.updated",
+          threadId,
+          occurredAt: now,
+          payload: { ...source, status: "idle", updatedAt: now },
+        },
+      ];
+      const replayed = sequence.reduce(ProjectionStore.applyToProjection, base);
+      expect(replayed.thread.activeProviderThreadId).toBe(replacement.id);
+      const retiredEntry = replayed.providerThreads.find((pt) => pt.id === source.id);
+      expect(retiredEntry?.contextRescueRetired).toBe(true);
+      expect(retiredEntry?.status).toBe("closed");
+    }),
+);
