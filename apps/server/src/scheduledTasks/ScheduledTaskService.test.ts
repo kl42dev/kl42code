@@ -1236,7 +1236,59 @@ it.effect(
   () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-09-09T12:00:00.000Z"));
-      const sql = yield* SqlClient.SqlClient;
+      const baseSql = yield* SqlClient.SqlClient;
+      const webhookPendingReadGate = yield* Ref.make<{
+        readonly entered: Deferred.Deferred<void>;
+        readonly release: Deferred.Deferred<void>;
+      } | null>(null);
+      const webhookDeliveryFinished = yield* Ref.make<Deferred.Deferred<void> | null>(null);
+      const sql = new Proxy(baseSql, {
+        apply(target, thisArg, argArray) {
+          const res = Reflect.apply(
+            target as (...args: Array<unknown>) => unknown,
+            thisArg,
+            argArray,
+          );
+          const parts = argArray[0];
+          if (Array.isArray(parts) && Effect.isEffect(res)) {
+            const queryText = parts.join(" ");
+            if (
+              queryText.includes("FROM scheduled_task_webhook_pending WHERE delivery_id =") &&
+              queryText.includes("state = 'completed'")
+            ) {
+              return (res as Effect.Effect<unknown, unknown, unknown>).pipe(
+                Effect.tap(() =>
+                  Ref.getAndSet(webhookPendingReadGate, null).pipe(
+                    Effect.flatMap((gate) =>
+                      gate === null
+                        ? Effect.void
+                        : Deferred.succeed(gate.entered, undefined).pipe(
+                            Effect.andThen(Deferred.await(gate.release)),
+                          ),
+                    ),
+                  ),
+                ),
+              );
+            }
+            if (
+              queryText.includes("UPDATE scheduled_task_webhook_deliveries") &&
+              queryText.includes("SET outcome = 'dispatch_failed'")
+            ) {
+              return (res as Effect.Effect<unknown, unknown, unknown>).pipe(
+                Effect.tap(() =>
+                  Ref.getAndSet(webhookDeliveryFinished, null).pipe(
+                    Effect.flatMap((done) =>
+                      done === null ? Effect.void : Deferred.succeed(done, undefined),
+                    ),
+                  ),
+                ),
+              );
+            }
+          }
+          return res;
+        },
+      });
+      const sqlLayer = Layer.succeed(SqlClient.SqlClient, sql);
       const boundThreadId = ThreadId.make("thread:sched-cas");
       const otherThreadId = ThreadId.make("thread:sched-other");
       const projectA = ProjectId.make("project:sched-a");
@@ -1249,15 +1301,16 @@ it.effect(
       const beforeMarkRunningHook = yield* Ref.make<Effect.Effect<void> | null>(null);
 
       const readConfigGeneration = (taskId: ScheduledTaskId) =>
-        sql<{ readonly config_generation: string }>`
+        baseSql<{ readonly config_generation: string }>`
           SELECT config_generation FROM scheduled_tasks WHERE task_id = ${taskId}
         `.pipe(Effect.map((rows) => rows[0]?.config_generation ?? ""));
 
       const layer = Layer.mergeAll(
-        ThreadTaskStopStore.layer,
+        ThreadTaskStopStore.layer.pipe(Layer.provide(sqlLayer)),
         ScheduledTaskService.layer.pipe(
           Layer.provide(
             Layer.mergeAll(
+              sqlLayer,
               ManagedPolicy.layerTest(),
               Layer.mock(ThreadLaunchService.ThreadLaunchService)({
                 launch: () => Effect.succeed({ threadId: boundThreadId, resumed: false } as never),
@@ -1275,6 +1328,10 @@ it.effect(
                 sendToThread: () =>
                   Effect.gen(function* () {
                     yield* Ref.update(sendCount, (n) => n + 1);
+                    const done = yield* Ref.getAndSet(webhookDeliveryFinished, null);
+                    if (done !== null) {
+                      yield* Deferred.succeed(done, undefined);
+                    }
                     const shouldGate = yield* Ref.getAndSet(gateFirstSend, false);
                     if (shouldGate) {
                       yield* Deferred.succeed(sendStarted, undefined);
@@ -1484,23 +1541,16 @@ it.effect(
           reason: "ownership_mismatch",
         });
 
-        // 4. Same-ID recreation through legacy save path mints a fresh config_generation and rejects old token.
+        // 4. Same-ID recreation through real ScheduledTaskService.upsert mints a fresh config_generation and rejects old token.
         const genBeforeDelete = yield* readConfigGeneration(taskId);
         yield* service.delete({ id: taskId });
-        yield* sql`
-          INSERT INTO scheduled_tasks (
-            task_id, title, prompt, enabled, schedule_json, project_id, thread_id, thread_mode,
-            workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode,
-            created_by, creation_source, created_at, updated_at, next_run_at, last_run_at,
-            last_run_status, last_run_error, run_count, webhook_token, webhook_secret
-          ) VALUES (
-            ${taskId}, 'Hourly check', 'Check status v2', 0, '{"type":"interval","everyMs":60000}',
-            ${projectA}, ${boundThreadId}, 'continue', '{"type":"root"}',
-            '{"instanceId":"codex","model":"gpt-5.4"}', 'full-access', 'default',
-            'user', 'web', '2026-09-09T12:00:00.000Z', '2026-09-09T12:00:00.000Z', NULL, NULL,
-            'never', NULL, 0, NULL, NULL
-          )
-        `;
+        yield* service.upsert({
+          ...baseInput,
+          prompt: "Check status v2",
+          enabled: false,
+        });
+        const genAfterRecreate = yield* readConfigGeneration(taskId);
+        assert.notStrictEqual(genAfterRecreate, genBeforeDelete);
         const staleAfterRecreate = yield* service.applyThreadTaskScheduleAction({
           threadId: boundThreadId,
           scheduleId: taskId,
@@ -1513,9 +1563,11 @@ it.effect(
           reason: "stale_generation",
         });
 
-        // 5. Webhook token rotation preserves config_generation; Pause-before-webhook skips admission.
+        // 5. Webhook token rotation preserves config_generation; gating webhook execution AFTER
+        // runTask reads config_generation and BEFORE markRunning proves both pause and same-enabled
+        // semantic edit reject admission at the markRunning config_generation CAS boundary.
         const hookId = ScheduledTaskId.make("task:cas-hook");
-        const { task: hookTask } = yield* service.upsert({
+        const hookInput: ScheduledTaskUpsertInput = {
           id: hookId,
           title: "Webhook",
           prompt: "Handle {{body}}",
@@ -1528,31 +1580,120 @@ it.effect(
           modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
           runtimeMode: "full-access",
           interactionMode: "default",
-        });
+        };
+        const { task: hookTask } = yield* service.upsert(hookInput);
         const hookGen0 = yield* readConfigGeneration(hookId);
         const { task: rotatedHook } = yield* service.rotateWebhookToken({ id: hookId });
         assert.strictEqual(yield* readConfigGeneration(hookId), hookGen0);
         const hookToken = rotatedHook.webhook?.path.split("/").at(-1) ?? "";
         assert.isAbove(hookToken.length, 0);
 
-        yield* service.applyThreadTaskScheduleAction({
-          threadId: boundThreadId,
-          scheduleId: hookId,
-          action: "pauseSchedule",
-          expectedConfigGeneration: hookGen0,
-          recordOutcome: Effect.succeed,
+        // Race 5a: Pause commits AFTER webhook runTask reads enabled=1 & hookGen0 and BEFORE markRunning.
+        const pauseGateEntered = yield* Deferred.make<void>();
+        const pauseGateRelease = yield* Deferred.make<void>();
+        const pauseDeliveryDone = yield* Deferred.make<void>();
+        yield* Ref.set(webhookPendingReadGate, {
+          entered: pauseGateEntered,
+          release: pauseGateRelease,
         });
-        const hookResult = yield* service.triggerWebhook({
+        yield* Ref.set(webhookDeliveryFinished, pauseDeliveryDone);
+        const hookPauseTrigger = yield* service.triggerWebhook({
           hookId: hookTask.id,
           token: hookToken,
           method: "POST",
           path: rotatedHook.webhook?.path ?? "",
           query: "",
           headers: {},
-          body: new TextEncoder().encode("payload"),
-          bodyText: "payload",
+          body: new TextEncoder().encode("payload-pause"),
+          bodyText: "payload-pause",
         });
-        assert.strictEqual(hookResult._tag, "disabled");
+        assert.strictEqual(hookPauseTrigger._tag, "accepted");
+        yield* Deferred.await(pauseGateEntered);
+        const hookPaused = yield* service.applyThreadTaskScheduleAction({
+          threadId: boundThreadId,
+          scheduleId: hookId,
+          action: "pauseSchedule",
+          expectedConfigGeneration: hookGen0,
+          recordOutcome: Effect.succeed,
+        });
+        assert.deepStrictEqual(hookPaused.outcome, { state: "confirmed", disposition: "paused" });
+        yield* Deferred.succeed(pauseGateRelease, undefined);
+        yield* Deferred.await(pauseDeliveryDone);
+        assert.strictEqual(yield* Ref.get(sendCount), 2);
+        const hookAfterPauseRace = (yield* service.list()).tasks.find((t) => t.id === hookId);
+        assert.isFalse(hookAfterPauseRace?.enabled);
+        assert.notStrictEqual(hookAfterPauseRace?.lastRunStatus, "running");
+        const pauseDeliveryRows = yield* baseSql<{
+          readonly outcome: string;
+          readonly error: string | null;
+        }>`
+          SELECT outcome, error FROM scheduled_task_webhook_deliveries
+          WHERE delivery_id = ${hookPauseTrigger.deliveryId}
+        `;
+        assert.deepStrictEqual(pauseDeliveryRows, [
+          {
+            outcome: "dispatch_failed",
+            error: "The task was paused or modified before this delivery ran.",
+          },
+        ]);
+
+        // Race 5b: Semantic edit (enabled stays true!) commits AFTER webhook runTask reads hookGen1
+        // and BEFORE markRunning — exercises the webhook config_generation CAS directly!
+        const hookGen1 = yield* readConfigGeneration(hookId);
+        const hookResumed = yield* service.applyThreadTaskScheduleAction({
+          threadId: boundThreadId,
+          scheduleId: hookId,
+          action: "resumeSchedule",
+          expectedConfigGeneration: hookGen1,
+          recordOutcome: Effect.succeed,
+        });
+        assert.deepStrictEqual(hookResumed.outcome, { state: "confirmed", disposition: "resumed" });
+        const hookGen2 = yield* readConfigGeneration(hookId);
+        const editGateEntered = yield* Deferred.make<void>();
+        const editGateRelease = yield* Deferred.make<void>();
+        const editDeliveryDone = yield* Deferred.make<void>();
+        yield* Ref.set(webhookPendingReadGate, {
+          entered: editGateEntered,
+          release: editGateRelease,
+        });
+        yield* Ref.set(webhookDeliveryFinished, editDeliveryDone);
+        const hookEditTrigger = yield* service.triggerWebhook({
+          hookId: hookTask.id,
+          token: hookToken,
+          method: "POST",
+          path: rotatedHook.webhook?.path ?? "",
+          query: "",
+          headers: {},
+          body: new TextEncoder().encode("payload-edit"),
+          bodyText: "payload-edit",
+        });
+        assert.strictEqual(hookEditTrigger._tag, "accepted");
+        yield* Deferred.await(editGateEntered);
+        yield* service.upsert({
+          ...hookInput,
+          prompt: "Handle updated {{body}}",
+          enabled: true,
+        });
+        assert.notStrictEqual(yield* readConfigGeneration(hookId), hookGen2);
+        yield* Deferred.succeed(editGateRelease, undefined);
+        yield* Deferred.await(editDeliveryDone);
+        assert.strictEqual(yield* Ref.get(sendCount), 2);
+        const hookAfterEditRace = (yield* service.list()).tasks.find((t) => t.id === hookId);
+        assert.isTrue(hookAfterEditRace?.enabled);
+        assert.notStrictEqual(hookAfterEditRace?.lastRunStatus, "running");
+        const editDeliveryRows = yield* baseSql<{
+          readonly outcome: string;
+          readonly error: string | null;
+        }>`
+          SELECT outcome, error FROM scheduled_task_webhook_deliveries
+          WHERE delivery_id = ${hookEditTrigger.deliveryId}
+        `;
+        assert.deepStrictEqual(editDeliveryRows, [
+          {
+            outcome: "dispatch_failed",
+            error: "The task was paused or modified before this delivery ran.",
+          },
+        ]);
 
         // 6. First run bindThread advances config_generation on an unbound continue task.
         const unboundId = ScheduledTaskId.make("task:cas-bind");

@@ -1467,6 +1467,106 @@ const sendMessage = (
     });
   });
 
+const finishChildRunWithAnswer = (
+  childId: ThreadId,
+  runId: RunId,
+  answerText: string,
+  tag: string,
+) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const eventSink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const proj = yield* orchestrator.getThreadProjection(childId);
+    const run = proj.runs.find((r) => r.id === runId)!;
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make(`child-msg:${tag}`),
+          type: "message.updated",
+          threadId: childId,
+          runId,
+          occurredAt: now,
+          payload: {
+            id: MessageId.make(`msg:child:${tag}`),
+            threadId: childId,
+            runId,
+            nodeId: null,
+            role: "assistant",
+            text: answerText,
+            attachments: [],
+            streaming: false,
+            createdBy: "agent",
+            creationSource: "server",
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
+        {
+          id: EventId.make(`child-run-done:${tag}`),
+          type: "run.updated",
+          threadId: childId,
+          runId,
+          occurredAt: now,
+          payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+        },
+      ],
+    });
+  });
+
+/**
+ * Creates a genuinely queued delegated follow-up run through the real orchestrator writers:
+ * 1. Spawns initial delegated task and completes its run through EventSink + recoverDelegatedTasks.
+ * 2. Sends an active follow-up run (creates a new app-owned follow-up task on parent).
+ * 3. Sends a queued follow-up run (bound to that follow-up task with a real SQLite queue_generation).
+ */
+const createQueuedFollowupDelegate = (
+  parentId: ThreadId,
+  parentRun: { readonly id: RunId; readonly rootNodeId: NodeId | null },
+  suffix: string,
+) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    yield* orchestrator.dispatch({
+      type: "delegated_task.request",
+      createdBy: "agent",
+      creationSource: "mcp",
+      commandId: CommandId.make(`delegate:orig:${suffix}`),
+      parentThreadId: parentId,
+      parentRunId: parentRun.id,
+      parentNodeId: parentRun.rootNodeId!,
+      task: `Initial task ${suffix}`,
+      title: `Task ${suffix}`,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+    });
+    const origTask = (yield* orchestrator.getThreadProjection(parentId)).subagents.find(
+      (s) => s.prompt === `Initial task ${suffix}`,
+    )!;
+    const childId = origTask.childThreadId!;
+    const origRun = (yield* orchestrator.getThreadProjection(childId)).runs[0]!;
+    yield* finishChildRunWithAnswer(
+      childId,
+      origRun.id,
+      `Initial answer ${suffix}`,
+      `orig:${suffix}`,
+    );
+    yield* orchestrator.recoverDelegatedTasks;
+
+    // Follow-up #1 starts immediately on the child; follow-up #2 queues behind it and receives
+    // its own app-owned follow-up task row on parent plus a real SQLite queue_generation.
+    yield* sendMessage(childId, `followup-active-${suffix}`, "start_immediately");
+    yield* sendMessage(childId, `followup-queued-${suffix}`, "queue_after_active");
+    const childProj = yield* orchestrator.getThreadProjection(childId);
+    const queuedRun = childProj.runs.find(
+      (r) => r.status === "queued" && r.delegatedTaskId !== undefined,
+    )!;
+    const parentProj = yield* orchestrator.getThreadProjection(parentId);
+    const followupTask = parentProj.subagents.find((s) => s.id === queuedRun.delegatedTaskId)!;
+    return { childId, task: followupTask, queuedRun };
+  });
+
 describe("ThreadTaskStopService integration", () => {
   it.effect("returns unsupported without writing a receipt when ThreadTasksService is absent", () =>
     Effect.gen(function* () {
@@ -2064,38 +2164,114 @@ describe("ThreadTaskStopService integration", () => {
           assert.strictEqual(effectAfterRetry.value.status, "pending");
           assert.strictEqual(effectAfterRetry.value.attemptCount, 1);
 
+          // Shared real-writer setup for Cases 3 & 4: creates a thread with PR watch, completes
+          // turn 1 after spawning two delegates, starts turn 2 (pending initial start), finishes
+          // child A through EventSink + recoverDelegatedTasks to open a genuine completion cohort,
+          // and queues an ordinary message behind turn 2.
+          const eventSink = yield* EventSink.EventSinkV2;
+          const setupCohortAndPendingStart = (targetTid: ThreadId, tag: string, prNumber: number) =>
+            Effect.gen(function* () {
+              yield* createThread(targetTid);
+              yield* orchestrator.dispatch({
+                type: "thread.pull-request.watch",
+                commandId: CommandId.make(`watch:${tag}`),
+                threadId: targetTid,
+                host: "github.com",
+                repository: "pingdotgg/t3code",
+                number: prNumber,
+                watching: true,
+                link: {
+                  url: `https://github.com/pingdotgg/t3code/pull/${prNumber}`,
+                  source: "agent",
+                },
+              });
+              yield* sendMessage(targetTid, `turn-1-${tag}`, "start_immediately");
+              const turn1Proj = yield* orchestrator.getThreadProjection(targetTid);
+              const turn1Run = turn1Proj.runs[0]!;
+              const turn1Attempt = turn1Proj.attempts.find(
+                (a) => a.id === turn1Run.activeAttemptId,
+              )!;
+              for (const childSuffix of ["a", "b"]) {
+                yield* orchestrator.dispatch({
+                  type: "delegated_task.request",
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                  commandId: CommandId.make(`delegate-${childSuffix}:${tag}`),
+                  parentThreadId: targetTid,
+                  parentRunId: turn1Run.id,
+                  parentNodeId: turn1Run.rootNodeId!,
+                  task: `Child ${childSuffix} for ${tag} cohort`,
+                  title: `Child ${childSuffix} for ${tag} cohort`,
+                  modelSelection,
+                  runtimeMode: "full-access",
+                  interactionMode: "default",
+                  completionWake: "always",
+                });
+              }
+              while (true) {
+                const c = yield* outbox.claimNext({ workerId: `setup-${tag}` });
+                if (Option.isNone(c)) break;
+                yield* outbox.succeed({ effectId: c.value.id, workerId: `setup-${tag}` });
+              }
+              const setupNow = yield* DateTime.now;
+              const turn1Done = yield* eventSink.writeIfRunCurrent({
+                threadId: targetTid,
+                runId: turn1Run.id,
+                activeAttemptId: turn1Attempt.id,
+                expectedStatus: "starting",
+                events: [
+                  {
+                    id: EventId.make(`${tag}-turn1-attempt-done`),
+                    type: "run-attempt.updated",
+                    threadId: targetTid,
+                    runId: turn1Run.id,
+                    occurredAt: setupNow,
+                    payload: {
+                      ...turn1Attempt,
+                      status: "completed",
+                      startedAt: setupNow,
+                      completedAt: setupNow,
+                    },
+                  },
+                  {
+                    id: EventId.make(`${tag}-turn1-run-done`),
+                    type: "run.updated",
+                    threadId: targetTid,
+                    runId: turn1Run.id,
+                    occurredAt: setupNow,
+                    payload: {
+                      ...turn1Run,
+                      status: "completed",
+                      startedAt: setupNow,
+                      completedAt: setupNow,
+                    },
+                  },
+                ],
+              });
+              assert.isTrue(turn1Done.committed);
+
+              yield* sendMessage(targetTid, `start-${tag}`, "start_immediately");
+              const childATask = (yield* orchestrator.getThreadProjection(targetTid)).subagents[0]!;
+              const childAThreadId = childATask.childThreadId!;
+              const childARun = (yield* orchestrator.getThreadProjection(childAThreadId)).runs[0]!;
+              yield* finishChildRunWithAnswer(
+                childAThreadId,
+                childARun.id,
+                `Child A answer ${tag}`,
+                `${tag}-child-a`,
+              );
+              yield* orchestrator.recoverDelegatedTasks;
+              yield* sendMessage(targetTid, `queued-${tag}`, "queue_after_active");
+
+              const proj = yield* orchestrator.getThreadProjection(targetTid);
+              const startRun = proj.runs.find((r) => r.status === "starting")!;
+              const startAttempt = proj.attempts.find((a) => a.id === startRun.activeAttemptId)!;
+              return { turn1Run, startRun, startAttempt };
+            });
+
           // Case 3: Whole-set Stop all rollback when start CAS misses with queue + watch + cohort + async intent.
           // Simulate a race where readLocal observes pending start, and right before commit the outbox row is claimed.
-          yield* createThread(tidRollback);
-          yield* orchestrator.dispatch({
-            type: "thread.pull-request.watch",
-            commandId: CommandId.make("watch:rollback"),
-            threadId: tidRollback,
-            host: "github.com",
-            repository: "pingdotgg/t3code",
-            number: 99,
-            watching: true,
-            link: { url: "https://github.com/pingdotgg/t3code/pull/99", source: "agent" },
-          });
-          yield* sendMessage(tidRollback, "start-rb", "start_immediately");
-          yield* sendMessage(tidRollback, "queued-rb", "queue_after_active");
-          const projectionsRb = yield* ProjectionStore.ProjectionStoreV2;
-          const rbStartRun0 = (yield* orchestrator.getThreadProjection(tidRollback)).runs[0]!;
-          yield* projectionsRb.apply({
-            id: EventId.make("cohort:rollback"),
-            type: "run.updated",
-            threadId: tidRollback,
-            runId: rbStartRun0.id,
-            occurredAt: yield* DateTime.now,
-            payload: {
-              ...rbStartRun0,
-              delegatedCompletion: {
-                disposition: "open",
-                nextGeneration: 1,
-                delivery: null,
-              },
-            },
-          });
+          const rbSetup = yield* setupCohortAndPendingStart(tidRollback, "rollback", 99);
           const rbWork = yield* tasksRead.readLocal({
             owner: { environmentId: envId, threadId: tidRollback },
             authority: defaultAuthority,
@@ -2166,10 +2342,18 @@ describe("ThreadTaskStopService integration", () => {
 
           // Verify ENTIRE mutation rolled back: queued run still waiting, watch still active, cohort still open, zero pending async target!
           const projAfterRollback = yield* orchestrator.getThreadProjection(tidRollback);
-          assert.strictEqual(projAfterRollback.runs[0]?.status, "starting");
-          assert.strictEqual(projAfterRollback.runs[0]?.delegatedCompletion?.disposition, "open");
-          assert.strictEqual(projAfterRollback.runs[1]?.status, "queued");
-          assert.isFalse(projAfterRollback.runs[1]?.queueHeld === true);
+          assert.strictEqual(
+            projAfterRollback.runs.find((r) => r.id === rbSetup.turn1Run.id)?.delegatedCompletion
+              ?.disposition,
+            "open",
+          );
+          assert.strictEqual(
+            projAfterRollback.runs.find((r) => r.id === rbSetup.startRun.id)?.status,
+            "starting",
+          );
+          const queuedAfterRb = projAfterRollback.runs.filter((r) => r.status === "queued");
+          assert.strictEqual(queuedAfterRb.length, 1);
+          assert.isTrue(queuedAfterRb.every((r) => r.queueHeld !== true));
           assert.isDefined(projAfterRollback.thread.pullRequests?.[0]?.watch);
           assert.isFalse(yield* stopStore.hasWorkForDrain());
           const rbPage = yield* racingStopService.read({
@@ -2191,147 +2375,10 @@ describe("ThreadTaskStopService integration", () => {
           // advance the observed initial start to `running` BEFORE commitThreadTaskStopPlan's
           // projection read. Must produce the exact same single receipt-only `stale_action_set`
           // refusal with zero partial queue/watch/cohort/async mutations!
-          const eventSink = yield* EventSink.EventSinkV2;
-          yield* createThread(tidPreCommit);
-          yield* orchestrator.dispatch({
-            type: "thread.pull-request.watch",
-            commandId: CommandId.make("watch:precommit"),
-            threadId: tidPreCommit,
-            host: "github.com",
-            repository: "pingdotgg/t3code",
-            number: 100,
-            watching: true,
-            link: { url: "https://github.com/pingdotgg/t3code/pull/100", source: "agent" },
-          });
-          // Run 1 spawns two delegates and completes so finishing child A opens a genuine cohort.
-          yield* sendMessage(tidPreCommit, "turn-1-precommit", "start_immediately");
-          const turn1Proj = yield* orchestrator.getThreadProjection(tidPreCommit);
-          const turn1Run = turn1Proj.runs[0]!;
-          const turn1Attempt = turn1Proj.attempts.find((a) => a.id === turn1Run.activeAttemptId)!;
-          yield* orchestrator.dispatch({
-            type: "delegated_task.request",
-            createdBy: "agent",
-            creationSource: "mcp",
-            commandId: CommandId.make("delegate-a:precommit"),
-            parentThreadId: tidPreCommit,
-            parentRunId: turn1Run.id,
-            parentNodeId: turn1Run.rootNodeId!,
-            task: "Child A for precommit cohort",
-            title: "Child A for precommit cohort",
-            modelSelection,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            completionWake: "always",
-          });
-          yield* orchestrator.dispatch({
-            type: "delegated_task.request",
-            createdBy: "agent",
-            creationSource: "mcp",
-            commandId: CommandId.make("delegate-b:precommit"),
-            parentThreadId: tidPreCommit,
-            parentRunId: turn1Run.id,
-            parentNodeId: turn1Run.rootNodeId!,
-            task: "Child B for precommit cohort",
-            title: "Child B for precommit cohort",
-            modelSelection,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            completionWake: "always",
-          });
-          while (true) {
-            const c = yield* outbox.claimNext({ workerId: "setup-precommit" });
-            if (Option.isNone(c)) break;
-            yield* outbox.succeed({ effectId: c.value.id, workerId: "setup-precommit" });
-          }
-          const setupNow = yield* DateTime.now;
-          const turn1Done = yield* eventSink.writeIfRunCurrent({
-            threadId: tidPreCommit,
-            runId: turn1Run.id,
-            activeAttemptId: turn1Attempt.id,
-            expectedStatus: "starting",
-            events: [
-              {
-                id: EventId.make("precommit-turn1-attempt-done"),
-                type: "run-attempt.updated",
-                threadId: tidPreCommit,
-                runId: turn1Run.id,
-                occurredAt: setupNow,
-                payload: {
-                  ...turn1Attempt,
-                  status: "completed",
-                  startedAt: setupNow,
-                  completedAt: setupNow,
-                },
-              },
-              {
-                id: EventId.make("precommit-turn1-run-done"),
-                type: "run.updated",
-                threadId: tidPreCommit,
-                runId: turn1Run.id,
-                occurredAt: setupNow,
-                payload: {
-                  ...turn1Run,
-                  status: "completed",
-                  startedAt: setupNow,
-                  completedAt: setupNow,
-                },
-              },
-            ],
-          });
-          assert.isTrue(turn1Done.committed);
-
-          // Start run 2 (pending initial start), finish child A to open cohort + queue wake,
-          // and queue an ordinary message behind run 2.
-          yield* sendMessage(tidPreCommit, "start-precommit", "start_immediately");
-          const childATask = (yield* orchestrator.getThreadProjection(tidPreCommit)).subagents[0]!;
-          const childAThreadId = childATask.childThreadId!;
-          const childARun = (yield* orchestrator.getThreadProjection(childAThreadId)).runs[0]!;
-          yield* eventSink.write({
-            events: [
-              {
-                id: EventId.make("precommit-child-a-msg"),
-                type: "message.updated",
-                threadId: childAThreadId,
-                runId: childARun.id,
-                occurredAt: setupNow,
-                payload: {
-                  id: MessageId.make("msg:precommit-child-a-answer"),
-                  threadId: childAThreadId,
-                  runId: childARun.id,
-                  nodeId: null,
-                  role: "assistant",
-                  text: "Child A answer",
-                  attachments: [],
-                  streaming: false,
-                  createdBy: "agent",
-                  creationSource: "server",
-                  createdAt: setupNow,
-                  updatedAt: setupNow,
-                },
-              },
-              {
-                id: EventId.make("precommit-child-a-run-done"),
-                type: "run.updated",
-                threadId: childAThreadId,
-                runId: childARun.id,
-                occurredAt: setupNow,
-                payload: {
-                  ...childARun,
-                  status: "completed",
-                  startedAt: setupNow,
-                  completedAt: setupNow,
-                },
-              },
-            ],
-          });
-          yield* orchestrator.recoverDelegatedTasks;
-          yield* sendMessage(tidPreCommit, "queued-precommit", "queue_after_active");
-
-          const preCommitProj0 = yield* orchestrator.getThreadProjection(tidPreCommit);
-          const preStartRun0 = preCommitProj0.runs.find((r) => r.status === "starting")!;
-          const preStartAttempt0 = preCommitProj0.attempts.find(
-            (a) => a.id === preStartRun0.activeAttemptId,
-          )!;
+          const preSetup = yield* setupCohortAndPendingStart(tidPreCommit, "precommit", 100);
+          const turn1Run = preSetup.turn1Run;
+          const preStartRun0 = preSetup.startRun;
+          const preStartAttempt0 = preSetup.startAttempt;
           const preWork = yield* tasksRead.readLocal({
             owner: { environmentId: envId, threadId: tidPreCommit },
             authority: defaultAuthority,
@@ -2471,7 +2518,6 @@ describe("ThreadTaskStopService integration", () => {
           const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
           const taskStop = yield* ThreadTaskStopService;
           const stopStore = yield* ThreadTaskStopStore;
-          const projections = yield* ProjectionStore.ProjectionStoreV2;
 
           const parentId = ThreadId.make("thread:delegate-parent");
           yield* createThread(parentId);
@@ -2587,42 +2633,21 @@ describe("ThreadTaskStopService integration", () => {
             "queued",
           );
 
-          // Subcase 2: removeQueuedDelegate on a queued delegated task A2 cancels ONLY A2, leaving newer child run B untouched!
-          yield* orchestrator.dispatch({
-            type: "delegated_task.request",
-            createdBy: "agent",
-            creationSource: "mcp",
-            commandId: CommandId.make("delegate:A2"),
-            parentThreadId: parentId,
-            parentRunId: parentRun0.id,
-            parentNodeId: parentRun0.rootNodeId!,
-            task: "Task A2",
-            title: "Task A2",
-            modelSelection,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-          });
-          const parentProj2 = yield* orchestrator.getThreadProjection(parentId);
-          const taskA2 = parentProj2.subagents.find((s) => s.id !== taskA.id)!;
-          const child2Id = taskA2.childThreadId!;
-          const child2Init = yield* orchestrator.getThreadProjection(child2Id);
-          // Queue a newer run B2 behind runA2 while runA2 is still active, then put runA2 in queued state.
-          const runA2 = child2Init.runs[0]!;
+          // Subcase 2: removeQueuedDelegate on a genuinely queued follow-up delegate A2 cancels ONLY A2,
+          // leaving newer queued child run B2 untouched!
+          const followupA2 = yield* createQueuedFollowupDelegate(parentId, parentRun0, "A2");
+          const taskA2 = followupA2.task;
+          const child2Id = followupA2.childId;
+          const runA2 = followupA2.queuedRun;
+          // Queue an even newer follow-up run B2 behind runA2 on the same child thread.
           yield* sendMessage(child2Id, "child2-newer-B2", "queue_after_active");
           const child2After = yield* orchestrator.getThreadProjection(child2Id);
-          const runB2 = child2After.runs[1]!;
-          yield* projections.apply({
-            id: EventId.make("requeue:a2"),
-            type: "run.updated",
-            threadId: child2Id,
-            runId: runA2.id,
-            occurredAt: yield* DateTime.now,
-            payload: { ...runA2, status: "queued", queuePosition: 1 },
-          });
+          const runB2 = child2After.runs.find((r) => r.status === "queued" && r.id !== runA2.id)!;
           const qgA2 = Option.getOrElse(
             yield* stopStore.getRunQueueGeneration({ threadId: child2Id, runId: runA2.id }),
             () => "",
           );
+          assert.isAbove(qgA2.length, 0);
           const delegateQueueFence = {
             kind: "localDelegate" as const,
             taskId: taskA2.id,
@@ -2635,7 +2660,7 @@ describe("ThreadTaskStopService integration", () => {
               messageId: runA2.userMessageId,
               attemptId: runA2.activeAttemptId,
               queueGeneration: qgA2,
-              origin: "agent" as const,
+              origin: "human" as const,
               held: false,
             },
           };
@@ -2698,30 +2723,65 @@ describe("ThreadTaskStopService integration", () => {
             runA2.id,
           );
 
-          // Subcase 3: Finished result on parent task A wins (ended: completed) and preserves result!
-          const now = yield* DateTime.now;
-          yield* projections.apply({
-            id: EventId.make("finish:taskA"),
-            type: "subagent.updated",
-            threadId: parentId,
-            runId: parentRun0.id,
-            nodeId: taskA.id,
-            occurredAt: now,
-            payload: {
-              ...taskA,
-              status: "completed",
-              result: "Final preserved answer",
-              completedAt: now,
-              updatedAt: now,
-            },
+          // Subcase 3: Finished result on parent task A3 (via real EventSink + recoverDelegatedTasks)
+          // wins (ended: completed) and preserves the finished answer!
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("delegate:A3"),
+            parentThreadId: parentId,
+            parentRunId: parentRun0.id,
+            parentNodeId: parentRun0.rootNodeId!,
+            task: "Task A3",
+            title: "Task A3",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
           });
+          const taskA3 = (yield* orchestrator.getThreadProjection(parentId)).subagents.find(
+            (s) => s.prompt === "Task A3",
+          )!;
+          const child3Id = taskA3.childThreadId!;
+          const runA3 = (yield* orchestrator.getThreadProjection(child3Id)).runs[0]!;
+          const child3StartRows = yield* sql<{ readonly effect_id: string }>`
+            SELECT effect_id FROM orchestration_v2_effect_outbox
+            WHERE thread_id = ${child3Id} AND effect_type = 'provider-turn.start' AND status = 'pending'
+          `;
+          const child3StartEffectId = child3StartRows[0]!.effect_id;
+          const finishFence = {
+            kind: "localDelegate" as const,
+            taskId: taskA3.id,
+            child: { environmentId: envId, threadId: child3Id },
+            runId: runA3.id,
+            messageId: runA3.userMessageId,
+            execution: {
+              kind: "initialStart" as const,
+              runId: runA3.id,
+              attemptId: runA3.activeAttemptId!,
+              effectId: child3StartEffectId,
+            },
+          };
+          const finishSel = {
+            kind: "row" as const,
+            action: "cancelDelegateStart" as const,
+            locator: { kind: "subagent" as const, taskId: taskA3.id },
+            expectedGeneration: computeThreadTaskGeneration({
+              destinationEnvironmentId: envId,
+              threadId: parentId,
+              action: "cancelDelegateStart",
+              fence: finishFence,
+            }),
+          };
+          yield* finishChildRunWithAnswer(child3Id, runA3.id, "Final preserved answer", "A3-done");
+          yield* orchestrator.recoverDelegatedTasks;
           yield* Ref.set(extraRef, {
             rows: [
               {
                 key: rowKeyA,
                 kind: "delegate",
                 status: "starting",
-                control: cancelStartSel,
+                control: finishSel,
               },
             ],
             candidates: [
@@ -2729,8 +2789,8 @@ describe("ThreadTaskStopService integration", () => {
                 rowKey: rowKeyA,
                 owner: { environmentId: envId, threadId: parentId },
                 kind: "row",
-                selection: cancelStartSel,
-                fence: delegateCancelStartFence,
+                selection: finishSel,
+                fence: finishFence,
               },
             ],
           });
@@ -2738,7 +2798,7 @@ describe("ThreadTaskStopService integration", () => {
           yield* taskStop.apply({
             owner: { environmentId: envId, threadId: parentId },
             authority: defaultAuthority,
-            request: { threadId: parentId, requestId: opFinished, selection: cancelStartSel },
+            request: { threadId: parentId, requestId: opFinished, selection: finishSel },
           });
           yield* worker.drain();
           const finishedPage = yield* taskStop.read({
@@ -2753,7 +2813,7 @@ describe("ThreadTaskStopService integration", () => {
           });
           assert.strictEqual(
             (yield* orchestrator.getThreadProjection(parentId)).subagents.find(
-              (s) => s.id === taskA.id,
+              (s) => s.id === taskA3.id,
             )?.result,
             "Final preserved answer",
           );
@@ -3562,36 +3622,19 @@ describe("ThreadTaskStopService integration", () => {
           yield* createThread(parentId);
           yield* sendMessage(parentId, "active", "start_immediately");
           const parentRun = (yield* orchestrator.getThreadProjection(parentId)).runs[0]!;
-          yield* orchestrator.dispatch({
-            type: "delegated_task.request",
-            createdBy: "agent",
-            creationSource: "mcp",
-            commandId: CommandId.make("delegate:recovery"),
-            parentThreadId: parentId,
-            parentRunId: parentRun.id,
-            parentNodeId: parentRun.rootNodeId!,
-            task: "Recoverable delegate",
-            title: "Recoverable delegate",
-            modelSelection,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-          });
-          const task = (yield* orchestrator.getThreadProjection(parentId)).subagents[0]!;
-          const childId = task.childThreadId!;
-          const childRun = (yield* orchestrator.getThreadProjection(childId)).runs[0]!;
-          const projections = yield* ProjectionStore.ProjectionStoreV2;
-          yield* projections.apply({
-            id: EventId.make("requeue:recovery-child"),
-            type: "run.updated",
-            threadId: childId,
-            runId: childRun.id,
-            occurredAt: yield* DateTime.now,
-            payload: { ...childRun, status: "queued", queuePosition: 1 },
-          });
+          const recoveryFollowup = yield* createQueuedFollowupDelegate(
+            parentId,
+            parentRun,
+            "recovery",
+          );
+          const task = recoveryFollowup.task;
+          const childId = recoveryFollowup.childId;
+          const childRun = recoveryFollowup.queuedRun;
           const qg = Option.getOrElse(
             yield* stopStore.getRunQueueGeneration({ threadId: childId, runId: childRun.id }),
             () => "",
           );
+          assert.isAbove(qg.length, 0);
 
           const localDelFence = {
             kind: "localDelegate" as const,
@@ -3605,7 +3648,7 @@ describe("ThreadTaskStopService integration", () => {
               messageId: childRun.userMessageId,
               attemptId: childRun.activeAttemptId,
               queueGeneration: qg,
-              origin: "agent" as const,
+              origin: "human" as const,
               held: false,
             },
           };
@@ -3744,7 +3787,9 @@ describe("ThreadTaskStopService integration", () => {
             disposition: "removed",
           });
           assert.strictEqual(
-            (yield* orchestrator.getThreadProjection(childId)).runs[0]?.status,
+            (yield* orchestrator.getThreadProjection(childId)).runs.find(
+              (r) => r.id === childRun.id,
+            )?.status,
             "cancelled",
           );
         }).pipe(Effect.provide(harness));
