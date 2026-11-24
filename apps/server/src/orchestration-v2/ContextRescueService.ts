@@ -98,6 +98,8 @@ export class ContextRescueAuthority extends Context.Service<
 const CUT_LIFETIME_MS = 60_000;
 const PREPARATION_LIFETIME_MS = 180_000;
 const MAX_CUTS = 64;
+const MAX_CUT_BYTES = 18 * 1_048_576;
+const MAX_RETAINED_CUT_BYTES = 64 * 1_048_576;
 const MAX_TEXT_SEED_BYTES = 1_048_576;
 const MAX_HISTORY_SEED_BYTES = 2 * 1_048_576;
 // Snapcompact allows up to 4 x 1 MiB raw PNG frames (~5.59 MiB base64) plus 4 KiB sidecar and manifest framing.
@@ -107,7 +109,6 @@ const MAX_PLAN_METADATA_BYTES = 65_536;
 const utf8Bytes = (value: string) => Buffer.byteLength(value, "utf8");
 
 const planFitsBudget = (plan: ContextRescuePlan): boolean => {
-  if (rescuePayloadBytes(plan.candidate) > MAX_PLAN_METADATA_BYTES) return false;
   if (plan.inputText !== undefined && utf8Bytes(plan.inputText) > MAX_TEXT_SEED_BYTES) return false;
   if (plan.privateInput === undefined) return true;
   if (plan.candidate.method === "snapcompact") {
@@ -140,6 +141,9 @@ const normalizeMethodPlans = (
   order.map((method) => {
     const plan = methodPlans.find(({ candidate }) => candidate.method === method);
     if (plan === undefined) return unavailable(method);
+    if (rescuePayloadBytes(plan.candidate) > MAX_PLAN_METADATA_BYTES) {
+      return unavailable(method, plan.candidate.reason ?? "seed-unavailable");
+    }
     if (!planFitsBudget(plan)) {
       return {
         candidate: {
@@ -169,8 +173,11 @@ const samePrincipal = (a: ContextRescuePrincipal, b: ContextRescuePrincipal) =>
 
 const sameSelection = modelSelectionsEqual;
 
-const unavailable = (method: ContextRescueCandidate["method"]): ContextRescuePlan => ({
-  candidate: { method, disposition: "unavailable", reason: "unsupported", transfer: "not-sent" },
+const unavailable = (
+  method: ContextRescueCandidate["method"],
+  reason: ContextRescueReason = "unsupported",
+): ContextRescuePlan => ({
+  candidate: { method, disposition: "unavailable", reason, transfer: "not-sent" },
 });
 
 const make = Effect.gen(function* () {
@@ -183,7 +190,14 @@ const make = Effect.gen(function* () {
   const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   const methods = Option.getOrUndefined(yield* Effect.serviceOption(ContextRescueMethods));
   const authority = Option.getOrUndefined(yield* Effect.serviceOption(ContextRescueAuthority));
-  const cuts = new Map<string, Cut>();
+  const cuts = new Map<string, { readonly value: Cut; readonly bytes: number }>();
+  let cutBytes = 0;
+  const removeCut = (digest: string) => {
+    const entry = cuts.get(digest);
+    if (entry === undefined) return;
+    cuts.delete(digest);
+    cutBytes -= entry.bytes;
+  };
   const checks = new Map<string, ContextRescueAccess["authorize"]>();
 
   const authorize = Effect.fn("ContextRescueService.authorize")(function* (
@@ -354,8 +368,8 @@ const make = Effect.gen(function* () {
               generator: input.generator,
             })
           : [];
-      const plans = route === "native" ? [] : normalizeMethodPlans(order, methodPlans);
-      const unavailableReason =
+      let plans = route === "native" ? [] : normalizeMethodPlans(order, methodPlans);
+      let unavailableReason: ContextRescueReason | undefined =
         blocker ??
         (route === "fresh" && !plans.some(({ candidate }) => candidate.disposition === "available")
           ? ("no-candidate" as const)
@@ -363,19 +377,34 @@ const make = Effect.gen(function* () {
       let cut: string | undefined;
       if (unavailableReason === undefined && inspection.sourceKey !== undefined) {
         const now = DateTime.toEpochMillis(yield* DateTime.now);
-        cut = contextRescueToken();
-        if (cuts.size >= MAX_CUTS) {
-          const oldest = cuts.keys().next().value;
-          if (oldest !== undefined) cuts.delete(oldest);
-        }
-        cuts.set(contextRescueDigest(cut), {
+        const value: Cut = {
           input,
           principal: access.principal,
           sourceKey: inspection.sourceKey,
           stopGeneration: control.stopGeneration,
           expiresAt: now + CUT_LIFETIME_MS,
           plans,
-        });
+        };
+        const bytes = rescuePayloadBytes(value);
+        if (bytes > MAX_CUT_BYTES) {
+          unavailableReason = "no-candidate";
+          plans = plans.map((plan) =>
+            plan.candidate.disposition === "available"
+              ? unavailable(plan.candidate.method, "seed-unavailable")
+              : plan,
+          );
+        } else {
+          for (const [digest, entry] of cuts) {
+            if (entry.value.expiresAt <= now) removeCut(digest);
+          }
+          for (const digest of cuts.keys()) {
+            if (cuts.size < MAX_CUTS && cutBytes + bytes <= MAX_RETAINED_CUT_BYTES) break;
+            removeCut(digest);
+          }
+          cut = contextRescueToken();
+          cuts.set(contextRescueDigest(cut), { value, bytes });
+          cutBytes += bytes;
+        }
       }
       return {
         version: 1,
@@ -412,7 +441,7 @@ const make = Effect.gen(function* () {
       });
       const previous = yield* lookup;
       if (previous !== undefined) return previous;
-      const cut = cuts.get(cutDigest);
+      const cut = cuts.get(cutDigest)?.value;
       const now = DateTime.toEpochMillis(yield* DateTime.now);
       if (
         cut === undefined ||
@@ -532,7 +561,7 @@ const make = Effect.gen(function* () {
             if (replay !== undefined) return replay;
             return yield* new ContextRescueError({ threadId, reason: "stale-cut" });
           }
-          cuts.delete(cutDigest);
+          removeCut(cutDigest);
           return receipt;
         }),
       );
@@ -1073,7 +1102,7 @@ const make = Effect.gen(function* () {
         return yield* new ContextRescueError({ threadId: input.threadId, reason: "forbidden" });
       yield* authorize(access, input.threadId, "content");
       if (input.cut !== undefined) {
-        const cut = cuts.get(contextRescueDigest(input.cut));
+        const cut = cuts.get(contextRescueDigest(input.cut))?.value;
         if (
           cut === undefined ||
           cut.input.threadId !== input.threadId ||
@@ -1497,6 +1526,7 @@ const make = Effect.gen(function* () {
 
   const recover = Effect.fn("ContextRescueService.recover")(function* () {
     cuts.clear();
+    cutBytes = 0;
     const recoveredRunIds = new Set<RunId>();
     for (const row of yield* store.listUnsettled()) {
       if (row === undefined) continue;

@@ -2137,6 +2137,92 @@ effectIt.effect(
   },
 );
 
+effectIt.effect("bounds rescue disclosure metadata, encoded cuts, and retained bytes", () => {
+  const escapedText = "\0".repeat(1_048_576);
+  return Effect.gen(function* () {
+    const service = yield* ContextRescue.ContextRescueService;
+    const sink = yield* EventSink.EventSinkV2;
+    const store = yield* Store.ContextRescueStore;
+    for (const name of ["candidate-metadata", "cut-encoded", "cut-cache"]) {
+      const { events } = yield* makeThread(name);
+      yield* sink.write({ events });
+    }
+    const threadId = ThreadId.make("candidate-metadata");
+    const preflight = yield* service.preflight({ threadId, route: "fresh" }, human);
+    const receipt = yield* service.start(
+      { threadId, cut: requiredCut(preflight), requestId: CommandId.make("bounded-metadata") },
+      human,
+    );
+    const stored = yield* store.get(receipt.id);
+    const publicPromotion = preflight.candidates.find(({ method }) => method === "promotion");
+    const storedPromotion = stored?.record.plans.find(
+      ({ candidate }) => candidate.method === "promotion",
+    );
+
+    const oversized = yield* service.preflight(
+      { threadId: ThreadId.make("cut-encoded"), route: "fresh" },
+      human,
+    );
+    const cacheThreadId = ThreadId.make("cut-cache");
+    const issueCut = service.preflight({ threadId: cacheThreadId, route: "fresh" }, human);
+    // Each cut retains about 12 MiB of encoded plan text despite its 2 MiB raw size.
+    const cuts = yield* Effect.forEach(Array.from({ length: 6 }), () =>
+      issueCut.pipe(Effect.map(requiredCut)),
+    );
+    const [first, second, latest] = yield* Effect.forEach([cuts[0]!, cuts[1]!, cuts[5]!], (cut) =>
+      service.details({ threadId: cacheThreadId, cut }, human),
+    );
+    expect({
+      disclosure: publicPromotion?.targetSelection === undefined,
+      stored: storedPromotion?.candidate.targetSelection === undefined,
+      reason: publicPromotion?.reason,
+      oversizedCut: oversized.cut !== undefined,
+      oversizedReason: oversized.blocked,
+      evicted: first === null,
+      retained: [second?.inputText?.length, latest?.inputText?.length],
+    }).toEqual({
+      disclosure: true,
+      stored: true,
+      reason: "seed-unavailable",
+      oversizedCut: false,
+      oversizedReason: "no-candidate",
+      evicted: true,
+      retained: [1_048_576, 1_048_576],
+    });
+  }).pipe(
+    Effect.provide(
+      layerFixture({
+        plan: ({ source }) => {
+          if (source.thread.id === "candidate-metadata") {
+            return Effect.succeed([
+              { candidate: { method: "soft", disposition: "available" } },
+              {
+                candidate: {
+                  method: "promotion",
+                  disposition: "available",
+                  targetSelection: {
+                    ...selection,
+                    model: "x".repeat(70_000),
+                  },
+                },
+              },
+            ]);
+          }
+          const methods =
+            source.thread.id === "cut-encoded" ? (["soft", "shake"] as const) : (["soft"] as const);
+          return Effect.succeed(
+            methods.map((method) => ({
+              candidate: { method, disposition: "available" },
+              inputText: escapedText,
+              privateInput: escapedText,
+            })),
+          );
+        },
+      }),
+    ),
+  );
+});
+
 effectIt.effect(
   "ContextRescueClientAuthority matches SessionStore Team Host enrollment and link rules",
   () => {
