@@ -50,6 +50,7 @@ import {
   type PiDurableBinding,
   type PiDurableCreationReservation,
   type PiDurablePreparedDelivery,
+  type PiDurableProtectedSteer,
   type PiDurableSteerSeal,
   type PiDurableRecoveryOwner,
 } from "@t3tools/contracts/piDurableHost";
@@ -718,6 +719,19 @@ export interface ProviderAdapterV2PiDurableDelivery {
   ) => Effect.Effect<void, ProviderAdapterDeliveryUnknownError>;
 }
 
+export interface ProviderAdapterV2PiDurableSteerDelivery {
+  readonly providerThread: OrchestrationV2ProviderThread;
+  readonly binding: PiDurableBinding;
+  readonly steer: PiDurableProtectedSteer;
+  readonly fingerprint: string;
+  readonly previouslyAuthorized: boolean;
+  readonly authorize: (owner: PiDurableRecoveryOwner) => Effect.Effect<boolean>;
+  readonly commit: (
+    owner: PiDurableRecoveryOwner,
+    proof: PiDurableDeliveryProof,
+  ) => Effect.Effect<boolean>;
+}
+
 export interface ProviderAdapterV2EnsureThreadInput {
   readonly threadId: ThreadId;
   readonly title?: string;
@@ -991,6 +1005,9 @@ export interface ProviderAdapterV2SessionRuntime {
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
   readonly steerTurn: (
     input: ProviderAdapterV2SteerInput,
+  ) => Effect.Effect<void, ProviderAdapterV2Error>;
+  readonly steerProtectedTurn?: (
+    input: ProviderAdapterV2PiDurableSteerDelivery,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
   /** Applies a thread's new selection to its running process where the provider can; otherwise it waits for the next turn. */
   readonly applyModelSelection?: (input: {

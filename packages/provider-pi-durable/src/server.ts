@@ -24,7 +24,12 @@ export { isHostError } from "./protocol/management.ts";
 export { makePiDurableSessionRuntime } from "./server/adapter.ts";
 export { makePiDurableDriver } from "./server/driver.ts";
 export { emptyManagedHost, managedHostFromStatus } from "./server/status.ts";
-export { isPiDurableDriver, PI_DURABLE_DRIVER, runUsesPiDurable } from "./server/nativeIds.ts";
+export {
+  isPiDurableDriver,
+  nativeBindingId,
+  PI_DURABLE_DRIVER,
+  runUsesPiDurable,
+} from "./server/nativeIds.ts";
 export { makePiDurableHostPeer, type PiDurablePeer } from "./server/hostPeer.ts";
 /** @public */
 export { NATIVE_SESSION_OFFER, TURN_DELIVERY_FEATURE } from "./protocol/session.ts";

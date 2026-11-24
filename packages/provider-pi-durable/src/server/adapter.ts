@@ -162,13 +162,16 @@ function supportsLinkedStart(
   binding: PiDurableBinding,
   seal: PiDurableSteerSeal,
 ) {
-  const { data } = peer.agreement;
   return (
-    data.state === "compatible" &&
-    data.version.features.includes(CURRENT_RUN_ONLY_FEATURE) &&
+    supportsProtectedSteer(peer) &&
     binding.storageId === seal.binding.storageId &&
     binding.conversationId === seal.binding.conversationId
   );
+}
+
+function supportsProtectedSteer(peer: PiDurablePeer) {
+  const { data } = peer.agreement;
+  return data.state === "compatible" && data.version.features.includes(CURRENT_RUN_ONLY_FEATURE);
 }
 type AdmissionPolicy = Pick<SubmitBody, "modelRevision" | "policy">;
 type Subscribe = Extract<PiDurableSessionResult, { method: "subscribe"; status: "snapshot" }>;
@@ -398,6 +401,7 @@ export const makePiDurableSessionRuntime = Object.assign(
     let createdStorageId: string | undefined;
     let pendingAck: { readonly peer: PiDurablePeer; readonly cancel: () => void } | undefined;
     let active: PendingTurn | undefined;
+    const protectedSteers = new Map<string, Core.ProviderAdapterV2PiDurableSteerDelivery>();
     let closing = false;
     let policyRestricted = false;
     const tightenRuntimeMode = Effect.fn("PiDurable.tightenRuntimeMode")(function* (
@@ -871,6 +875,41 @@ export const makePiDurableSessionRuntime = Object.assign(
         body: { binding, deliveryId, fingerprint },
       });
 
+    const commitProtectedProof = Effect.fn("PiDurable.commitProtectedProof")(function* (
+      input: Core.ProviderAdapterV2PiDurableSteerDelivery,
+      owner: PiDurableRecoveryOwner,
+      proof: PiDurableDeliveryProof,
+    ) {
+      if (!matches(input.steer.identity, proof.identity) || proof.fingerprint !== input.fingerprint)
+        return yield* new HostError({ code: "invalid-frame" });
+      if (!(yield* input.commit(owner, proof))) return;
+      if (proof.kind !== "admission" || proof.receipt.status !== "queued") {
+        protectedSteers.delete(input.steer.identity.deliveryId);
+      }
+    });
+
+    const reconcileProtectedSteers = Effect.fn("PiDurable.reconcileProtectedSteers")(function* (
+      feed: Feed,
+    ) {
+      if (protectedSteers.size === 0 || !supportsProtectedSteer(feed.peer)) return;
+      const owner = recoveryOwner(feed.peer);
+      if (owner === undefined) return;
+      for (const input of protectedSteers.values()) {
+        if (nativeBindingId(input.binding) !== nativeBindingId(feed.binding)) continue;
+        const { proof } = yield* hostRequest(() =>
+          feed.peer.request({
+            method: "lookup-protected-steer",
+            body: {
+              binding: input.binding,
+              deliveryId: input.steer.identity.deliveryId,
+              fingerprint: input.fingerprint,
+            },
+          }),
+        );
+        if (proof !== null) yield* commitProtectedProof(input, owner, proof);
+      }
+    });
+
     async function reconcileFeed(turn: PendingTurn, feed: Feed, now: DateTime.Utc) {
       const root = feed.binding.conversationId === current?.binding.conversationId;
       if (!turn.projector.accepted) {
@@ -913,6 +952,7 @@ export const makePiDurableSessionRuntime = Object.assign(
       }
       if (invalidated) {
         const replacement = yield* refreshFeed(feed);
+        yield* reconcileProtectedSteers(replacement);
         yield* hostRequest(() => reconcileFeed(turn, replacement, now));
         return;
       }
@@ -924,6 +964,7 @@ export const makePiDurableSessionRuntime = Object.assign(
         return;
       if (!turn.projector.accepted || (feed.nativeSequence ?? -1) >= frame.cursor.sequence) return;
       const body = frame.body;
+      if (body.type === "commit" || body.type === "tasks") yield* reconcileProtectedSteers(feed);
       const images =
         coding !== undefined && body.type === "entries"
           ? yield* Effect.promise(() => stageToolImages(turn, feed, body.entries))
@@ -1393,6 +1434,67 @@ export const makePiDurableSessionRuntime = Object.assign(
         ),
       );
     }
+
+    const steerProtectedTurn = Effect.fn("PiDurable.steerProtectedTurn")(
+      function* (input: Core.ProviderAdapterV2PiDurableSteerDelivery) {
+        const resource = current;
+        const turn = active;
+        if (
+          resource === undefined ||
+          resource.thread.id !== input.providerThread.id ||
+          nativeBindingId(resource.binding) !== nativeBindingId(input.binding)
+        )
+          return yield* unknown(input.providerThread);
+        const existing = feeds.get(input.binding.conversationId);
+        if (existing === undefined) return yield* unknown(input.providerThread);
+        const operation = Effect.gen(function* () {
+          const feed =
+            existing.peer.isClosed() || existing.dropped ? yield* refreshFeed(existing) : existing;
+          const owner = recoveryOwner(feed.peer);
+          if (owner === undefined || !supportsProtectedSteer(feed.peer))
+            return yield* new HostError({ code: "incompatible-data" });
+          if (input.previouslyAuthorized) {
+            protectedSteers.set(input.steer.identity.deliveryId, input);
+            return yield* reconcileProtectedSteers(feed);
+          }
+          if (policyRestricted) return yield* new HostError({ code: "unsupported-runtime-mode" });
+          const send = Effect.gen(function* () {
+            if (!(yield* input.authorize(owner))) return;
+            protectedSteers.set(input.steer.identity.deliveryId, input);
+            const result = yield* Effect.result(
+              hostRequest(() =>
+                feed.peer.request({
+                  method: "submit-protected-steer",
+                  body: { binding: input.binding, steer: input.steer, ...turn?.admissionPolicy },
+                }),
+              ),
+            );
+            if (result._tag === "Success") {
+              yield* commitProtectedProof(input, owner, result.success.proof);
+            } else {
+              const confirmed = feed.peer.isClosed() ? yield* refreshFeed(feed) : feed;
+              yield* reconcileProtectedSteers(confirmed);
+            }
+          });
+          if (coding === undefined) return yield* send;
+          if (turn === undefined) return yield* new HostError({ code: "resume-required" });
+          yield* coding.withModelConfig(
+            feed.peer,
+            {
+              threadId: open.threadId,
+              binding: input.binding,
+              runtimePolicy: turn.turn.runtimePolicy,
+            },
+            (revision) =>
+              revision === turn.admissionPolicy?.modelRevision
+                ? send
+                : Effect.fail(new HostError({ code: "stale-model-config" })),
+          );
+        });
+        yield* operation.pipe(Effect.mapError(() => unknown(input.providerThread)));
+      },
+      (operation) => lane.withPermits(1)(Effect.uninterruptible(operation)),
+    );
 
     const steerTurn: Core.ProviderAdapterV2SessionRuntime["steerTurn"] = Effect.fn(
       "PiDurable.steerTurn",
@@ -2104,6 +2206,7 @@ export const makePiDurableSessionRuntime = Object.assign(
         () => active?.uncertain === true || active?.projector.pendingChildren === true,
       ),
       steerTurn,
+      steerProtectedTurn,
       interruptTurn,
       forceStopTurn,
       deliverPiDurableDecision,

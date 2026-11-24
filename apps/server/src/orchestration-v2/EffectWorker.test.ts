@@ -102,6 +102,7 @@ function layerExecutorFor(input: {
       ProviderTurnControlService.ProviderTurnControlServiceV2,
       ProviderTurnControlService.ProviderTurnControlServiceV2.of({
         resolvePiDurableTarget: () => Effect.undefined,
+        steerProtected: () => Effect.void,
         interrupt: input.interrupt ?? (() => Effect.void),
         steer: input.steer ?? (() => Effect.void),
         applyModelSelection: () => Effect.void,

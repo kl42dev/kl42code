@@ -380,6 +380,43 @@ export const layerExecutor: Layer.Layer<
               );
           }
           case "provider-turn.steer":
+            if (effect.protectedPiDurable === true && effect.leaseOwner !== null) {
+              const { threadId, request } = effect;
+              const claim = {
+                effectId: effect.id,
+                attemptCount: effect.attemptCount,
+                workerId: effect.leaseOwner,
+              };
+              return threads.sealUnsentProtectedSteer(threadId, claim).pipe(
+                Effect.flatMap((sealed) =>
+                  sealed
+                    ? Effect.void
+                    : providerTurnControl.steerProtected({
+                        threadId,
+                        claim,
+                        providerThreadId: request.providerThreadId,
+                        commit: (owner, proof) =>
+                          threads.commitProtectedSteer(threadId, owner, proof).pipe(
+                            Effect.tapError((error) =>
+                              Effect.logWarning(
+                                "Could not commit a protected steer receipt",
+                                error,
+                              ),
+                            ),
+                            Effect.orElseSucceed(() => false),
+                          ),
+                      }),
+                ),
+                Effect.mapError(
+                  (cause) =>
+                    new OrchestrationEffectExecutionError({
+                      effectId: effect.id,
+                      effectType: request.type,
+                      cause,
+                    }),
+                ),
+              );
+            }
             if (effect.request.providerSessionId === undefined) {
               return Effect.fail(
                 new OrchestrationEffectExecutionError({

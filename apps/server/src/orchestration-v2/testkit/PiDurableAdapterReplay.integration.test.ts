@@ -17,6 +17,7 @@ import {
 } from "@t3tools/contracts";
 import {
   PiDurableFeedFrame,
+  type PiDurableDeliveryProof,
   type PiDurableDecisionV1,
   type PiDurableWaitV1,
   type PiDurableDeliveryIdentity,
@@ -37,10 +38,12 @@ import {
   HostError,
   hostSupported,
   NATIVE_SESSION_OFFER,
+  PI_DURABLE_CODING_OFFER,
   PI_DURABLE_DRIVER,
   makePiDurableSessionRuntime,
   piDurableWaitId,
   piDurableActionFingerprint,
+  protectedSteerFingerprint,
   type PiDurablePeer,
 } from "@t3tools/provider-pi-durable/server";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
@@ -442,9 +445,12 @@ function replayPeer(
     | "wait-closed"
     | "wait-revoked"
     | "absent"
-    | "image",
+    | "image"
+    | "protected-steer"
+    | "protected-reconnect",
   verifyImageReservation: (input: StageToolImage, effectId: string) => Promise<void>,
 ) {
+  const protectedSteer = loss === "protected-steer" || loss === "protected-reconnect";
   const frames = transcript.entries.flatMap((entry) =>
     entry.type === "emit_inbound" && isFeed(entry.frame) && entry.frame.kind === "feed"
       ? [entry.frame]
@@ -466,6 +472,7 @@ function replayPeer(
   let receipt: Extract<PiDurableSessionResult, { method: "submit" }>["receipt"] | undefined;
   let subscriptionId: string | undefined;
   let binding: Extract<PiDurableSessionResult, { method: "create" }>["binding"] | undefined;
+  let steerProof: Extract<PiDurableDeliveryProof, { kind: "admission" }> | undefined;
 
   function publish(frame: (typeof frames)[number], identity: PiDurableDeliveryIdentity) {
     assert.isDefined(binding);
@@ -540,9 +547,10 @@ function replayPeer(
       case "subscribe": {
         assert.isNotEmpty([...listeners]);
         subscriptionId = command.body.subscriptionId;
-        const barrier = disconnected
-          ? frames.findLast((frame) => frame.body.type === "entries")
-          : undefined;
+        const barrier =
+          disconnected && !protectedSteer
+            ? frames.findLast((frame) => frame.body.type === "entries")
+            : undefined;
         if (barrier !== undefined && receipt !== undefined) {
           for (const frame of frames) {
             if (frame.cursor.sequence > barrier.cursor.sequence) publish(frame, receipt.identity);
@@ -625,12 +633,43 @@ function replayPeer(
             body: { type: "fixture-wait", wait },
           } as const;
           for (const listener of listeners) listener(frame);
-        } else if (loss !== "connection" && loss !== "reconnect" && loss !== "host-stop") {
+        } else if (
+          loss !== "connection" &&
+          loss !== "reconnect" &&
+          loss !== "host-stop" &&
+          !protectedSteer
+        ) {
           for (const frame of frames) publish(frame, identity);
         }
         if (loss === "reply" || loss === "connection") throw new HostError({ code: "timeout" });
         return { method: "submit", receipt };
       }
+      case "submit-protected-steer": {
+        const { steer, binding } = command.body;
+        assert.isUndefined(steerProof);
+        assert.equal(steer.target.deliveryId, receipt?.identity.deliveryId);
+        steerProof = {
+          version: 1,
+          kind: "admission",
+          identity: steer.identity,
+          binding,
+          fingerprint: protectedSteerFingerprint(modelSelection.instanceId, binding, steer),
+          revision: 1,
+          receipt: {
+            id: 10,
+            identity: steer.identity,
+            mode: "steer",
+            status: "queued",
+            afterEntry: 8,
+          },
+        };
+        if (loss === "protected-reconnect") throw new HostError({ code: "timeout" });
+        return { method: command.method, proof: steerProof };
+      }
+      case "lookup-protected-steer":
+        assert.equal(command.body.deliveryId, steerProof?.identity.deliveryId);
+        assert.equal(command.body.fingerprint, steerProof?.fingerprint);
+        return { method: command.method, proof: steerProof ?? null };
       case "compact": {
         assert.isDefined(command.body.maintenance);
         assert.isDefined(subscriptionId);
@@ -686,7 +725,10 @@ function replayPeer(
     instanceId: modelSelection.instanceId,
     agreement: {
       management: 1,
-      data: { state: "compatible", version: NATIVE_SESSION_OFFER.data[0]! },
+      data: {
+        state: "compatible",
+        version: (protectedSteer ? PI_DURABLE_CODING_OFFER : NATIVE_SESSION_OFFER).data[0]!,
+      },
     },
     epoch,
     generation: 1,
@@ -758,6 +800,31 @@ function replayPeer(
       if (receipt === undefined) throw new Error("Expected the admitted fixture turn");
       for (const frame of frames) publish(frame, receipt.identity);
     },
+    placeProtectedSteer() {
+      assert.isDefined(steerProof);
+      assert.isDefined(binding);
+      assert.isDefined(subscriptionId);
+      steerProof = {
+        ...steerProof,
+        revision: 2,
+        receipt: { ...steerProof.receipt, status: "placed", entry: 9 },
+      };
+      if (loss === "protected-reconnect") {
+        disconnected = true;
+        listeners.clear();
+        closed.resolve();
+        return;
+      }
+      for (const listener of listeners)
+        listener({
+          kind: "feed",
+          subscriptionId,
+          binding,
+          cursor: { epoch, sequence: 2 },
+          committedEntry: 9,
+          body: { type: "commit", receipts: [steerProof.receipt], tasks: [], children: [] },
+        });
+    },
     disconnect() {
       disconnected = true;
       listeners.clear();
@@ -795,6 +862,8 @@ it.effect.each([
   ["offline-text", "wait-revoked"],
   ["offline-text", "absent"],
   ["offline-text", "image"],
+  ["offline-text", "protected-steer"],
+  ["offline-text", "protected-reconnect"],
 ] as const)("replays %s with %s through the outbox and ingestion", ([name, loss]) =>
   Effect.gen(function* () {
     const transcript = yield* readReplayFixtureTranscript(new URL(`${name}.jsonl`, workspace));
@@ -840,6 +909,7 @@ it.effect.each([
       attachments,
       historyQueries,
       finishAdmittedTurn,
+      placeProtectedSteer,
     } = replayPeer(transcript, loss, (input, effectId) => {
       const ack = Promise.withResolvers<void>();
       Deferred.doneUnsafe(stageImage, Effect.succeed({ input, effectId, ack }));
@@ -1032,6 +1102,67 @@ it.effect.each([
             assert.equal(delivery?.fence, "recovery");
           }
           if (loss === "reconnect") disconnect();
+          if (loss === "protected-steer" || loss === "protected-reconnect") {
+            const messageId = MessageId.make("protected-steer");
+            const commandId = CommandId.make("protected-steer");
+            const run = state.runs[0]!;
+            yield* orchestrator.dispatch({
+              ...step.command,
+              commandId,
+              messageId,
+              text: "Placement is pending.",
+              dispatchMode: { type: "steer_active", targetRunId: run.id },
+            });
+            yield* worker.drain();
+            const steer = (yield* outbox.listByCommandId(commandId)).find(
+              ({ request }) => request.type === "provider-turn.steer",
+            );
+            assert.isDefined(steer);
+            const admitted = yield* sink.getPiDurableProtectedSteer(steer.id);
+            const current = yield* orchestrator.getThreadProjection(step.command.threadId);
+            const bound = current.providerThreads.find(
+              (thread) => thread.id === run.providerThreadId,
+            );
+            assert.deepInclude(bound, {
+              nativeThreadRef: {
+                driver: PI_DURABLE_DRIVER,
+                nativeId: `${delivery?.binding.storageId}#${delivery?.binding.conversationId}`,
+                strength: "strong",
+              },
+            });
+            assert.isNotNull(bound?.providerSessionId);
+            assert.equal(admitted?.source.phase, "admitted");
+            assert.equal(
+              steer.status,
+              "succeeded",
+              `attempts=${steer.attemptCount} protected=${steer.protectedPiDurable} phase=${admitted?.delivery.phase} fence=${admitted?.delivery.fence}`,
+            );
+            assert.equal(
+              (yield* sink.getPiDurableProtectedSteer(steer!.id))?.disposition,
+              "queued",
+            );
+            const placed = yield* orchestrator.streamStoredEvents.pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "turn-item.updated" &&
+                  event.payload.type === "user_message" &&
+                  event.payload.messageId === messageId &&
+                  event.payload.status === "completed",
+              ),
+              Stream.runHead,
+              Effect.forkScoped({ startImmediately: true }),
+            );
+            placeProtectedSteer();
+            yield* Fiber.join(placed);
+            const saved = yield* sink.getPiDurableProtectedSteer(steer!.id);
+            assert.equal(saved?.disposition, "placed");
+            assert.deepEqual(attachments, loss === "protected-reconnect" ? [epoch] : []);
+            const projection = yield* orchestrator.getThreadProjection(step.command.threadId);
+            assert.lengthOf(projection.runs, 1);
+            assert.equal(projection.runs[0]?.status, "running");
+            assert.equal(projection.messages.find(({ id }) => id === messageId)?.runId, run.id);
+            return;
+          }
           if (compacted !== undefined) yield* Fiber.join(first);
         }
       }

@@ -21,11 +21,16 @@ import * as Stream from "effect/Stream";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { PI_DURABLE_DRIVER } from "@t3tools/provider-pi-durable/server";
+import {
+  PI_DURABLE_DRIVER,
+  protectedSteerFingerprint,
+  nativeBindingId,
+} from "@t3tools/provider-pi-durable/server";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import type { PiDurableClaim } from "./PiDurableDeliveryStore.ts";
 
 const yieldToRuntime = Effect.yieldNow.pipe(
   Effect.andThen(
@@ -74,6 +79,12 @@ export function isPermanentImageSteerRefusal(error: ProviderTurnControlError): b
 }
 
 export interface ProviderTurnControlServiceV2Shape {
+  readonly steerProtected: (input: {
+    readonly threadId: ThreadId;
+    readonly providerThreadId: ProviderThreadId;
+    readonly claim: PiDurableClaim;
+    readonly commit: ProviderAdapter.ProviderAdapterV2PiDurableSteerDelivery["commit"];
+  }) => Effect.Effect<void, unknown>;
   readonly resolvePiDurableTarget: (input: {
     readonly effectId: string;
     readonly threadId: ThreadId;
@@ -481,6 +492,49 @@ export const layer: Layer.Layer<
             ),
           ),
       ),
+      steerProtected: Effect.fn("ProviderTurnControlService.steerProtected")(function* (input) {
+        const state = yield* eventSink.getPiDurableProtectedSteer(input.claim.effectId);
+        if (state === undefined || state.delivery.threadId !== input.threadId) return;
+        const [providerThread] = (yield* projections.getThreadRecords(
+          input.threadId,
+          ["providerThreads"],
+          {
+            providerThreadIds: [input.providerThreadId],
+          },
+        )).providerThreads;
+        if (
+          providerThread?.providerSessionId == null ||
+          providerThread.driver !== PI_DURABLE_DRIVER ||
+          providerThread.nativeThreadRef?.nativeId !== nativeBindingId(state.delivery.binding) ||
+          providerThread.providerInstanceId !== state.delivery.instanceId
+        )
+          return;
+        const session = Option.getOrUndefined(
+          yield* sessions.get(providerThread.providerSessionId),
+        );
+        if (session?.steerProtectedTurn === undefined) return;
+        yield* session.steerProtectedTurn({
+          providerThread,
+          binding: state.delivery.binding,
+          steer: state.request,
+          fingerprint:
+            state.delivery.envelope?.fingerprint ??
+            protectedSteerFingerprint(
+              state.delivery.instanceId,
+              state.delivery.binding,
+              state.request,
+            ),
+          previouslyAuthorized: state.delivery.phase !== "reserved",
+          authorize: (owner) =>
+            eventSink.authorizePiDurableProtectedSteer(input.claim, owner).pipe(
+              Effect.tapError((error) =>
+                Effect.logWarning("Could not authorize protected steering", error),
+              ),
+              Effect.orElseSucceed(() => false),
+            ),
+          commit: input.commit,
+        });
+      }),
       steer: Effect.fn("ProviderTurnControlService.steer")(
         function* (input) {
           const context = yield* projections.getProviderControlContext(input.threadId, input);
