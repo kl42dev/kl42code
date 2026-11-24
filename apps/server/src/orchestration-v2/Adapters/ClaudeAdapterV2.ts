@@ -7328,9 +7328,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           function* (nativeThreadId: string) {
             const thread = (yield* Ref.get(lastProviderThreadByNativeThread)).get(nativeThreadId);
             if (thread === undefined) return;
+            const sessionScoped = (yield* Ref.get(activeTurn))?.nativeThreadId !== nativeThreadId;
             yield* emitProviderEvent({
               type: "provider_thread.updated",
               driver: CLAUDE_PROVIDER,
+              ...(sessionScoped ? { sessionScoped: true } : {}),
               providerThread: { ...thread, updatedAt: yield* DateTime.now },
             });
           },

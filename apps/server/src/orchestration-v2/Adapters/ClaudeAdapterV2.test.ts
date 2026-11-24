@@ -4976,6 +4976,15 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           yield* result(harness, 1);
           assert.lengthOf(harness.openedQueries, 1);
           assert.isUndefined(binding(harness));
+          const activeInvalidation = harness.events.find(
+            (event) =>
+              event.type === "provider_thread.updated" &&
+              event.providerThread.contextPolicyBinding === undefined,
+          );
+          assert.isDefined(activeInvalidation);
+          if (activeInvalidation?.type === "provider_thread.updated") {
+            assert.isUndefined(activeInvalidation.sessionScoped);
+          }
         }).pipe(Effect.provide(services)),
     );
 

@@ -1,9 +1,12 @@
+import { type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import * as NetAddress from "effect/net/NetAddress";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
+  ClaudeSettings,
   CommandId,
   CheckpointId,
   type ContextPolicyBinding,
@@ -25,6 +28,8 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderSessionId,
+  resolveContextPolicy,
+  RunAttemptId,
   RunId,
   ThreadId,
   ThreadInstructionsReadError,
@@ -39,9 +44,12 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 import { HttpServer } from "effect/http";
@@ -56,7 +64,13 @@ import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import { isLiveCallerShell } from "../mcp/threadAccess.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { CLAUDE_PROVIDER } from "./Adapters/ClaudeAdapterV2.ts";
+import {
+  CLAUDE_DEFAULT_INSTANCE_ID,
+  CLAUDE_PROVIDER,
+  claudeThreadContextPolicyCapability,
+  makeClaudeAdapterV2,
+  suppressesClaudeLegacyIdleCompaction,
+} from "./Adapters/ClaudeAdapterV2.ts";
 import {
   CodexProviderCapabilitiesV2,
   normalizeCodexThreadLoadModelSelection,
@@ -7465,4 +7479,418 @@ it.effect("ProviderSessionManagerV2 gives a delegated child its project's device
     });
     assert.isTrue(child?.capabilities?.has("device"));
   }),
+);
+
+const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
+
+it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
+  "ProviderSessionManagerV2 persists cleared Claude contextPolicyBinding on idle %s",
+  (trigger) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const random = yield* SecureRandom.SecureRandom;
+      const cwd = yield* fileSystem.makeTempDirectoryScoped();
+      const sdkMessages = yield* Queue.unbounded<SDKMessage>();
+      const observedEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      const sessionMergedEvents = yield* Ref.make<
+        Queue.Queue<ProviderAdapter.ProviderAdapterV2Event> | undefined
+      >(undefined);
+      const claudeSelection: ModelSelection = {
+        instanceId: CLAUDE_DEFAULT_INSTANCE_ID,
+        model: "claude-sonnet-4-6",
+        options: [{ id: "effort", value: "high" }],
+      };
+      const version = "2.1.321";
+      const nativeSessionId = "claude-idle-policy-native";
+      const revision = CommandId.make("claude-idle-policy-1");
+      const desired: ContextPolicySnapshot = {
+        key: { source: "thread", revision },
+        threadRevision: revision,
+        basis: { modelSelection: claudeSelection, windowTokens: 200_000 },
+        policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+        capability: claudeThreadContextPolicyCapability,
+        resolution: resolveContextPolicy({
+          policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+          capability: claudeThreadContextPolicyCapability,
+          windowTokens: 200_000,
+          sessionQualified: false,
+        }),
+      };
+
+      const isolatedHostLayer = Layer.mergeAll(
+        Layer.succeed(HostProcess.HomeDirectory, cwd),
+        Layer.succeed(HostProcess.Environment, {}),
+      );
+
+      const layerAdapterRegistry = ProviderAdapterRegistry.layerFromAdaptersEffect(
+        Effect.gen(function* () {
+          const idAllocator = yield* IdAllocator.IdAllocatorV2;
+          const adapter = yield* makeClaudeAdapterV2({
+            instanceId: CLAUDE_DEFAULT_INSTANCE_ID,
+            settings: decodeClaudeSettings({}),
+            environment: { CLAUDE_CONFIG_DIR: cwd },
+            attachmentsDir: cwd,
+            fileSystem,
+            path,
+            random,
+            idAllocator,
+            contextPolicyQualification: Effect.succeed({
+              cliVersion: version,
+              endpoint: "https://api.anthropic.com",
+              models: new Map([[claudeSelection.model, new Set([200_000])]]),
+            }),
+            queryRunner: {
+              resolveSettings: async () => ({
+                effective: {},
+                provenance: {},
+                sources: [],
+              }),
+              allocateSessionId: Effect.succeed(nativeSessionId),
+              open: () =>
+                Effect.succeed({
+                  messages: Stream.fromQueue(sdkMessages),
+                  readContextPolicy: Effect.succeed({
+                    cliVersion: version,
+                    model: claudeSelection.model,
+                    rawMaxTokens: 133_000,
+                    autoCompactThreshold: 100_000,
+                    isAutoCompactEnabled: true,
+                  }),
+                  offer: () => Effect.void,
+                  setModel: () => Effect.void,
+                  applyFlagSettings: () => Effect.void,
+                  setPermissionMode: () => Effect.void,
+                  renameSession: () => Effect.void,
+                  backgroundTasks: () => Effect.succeed(false),
+                  mcpServerStatus: Effect.succeed([]),
+                  readMcpResource: () => Effect.die("unused"),
+                  callMcpTool: () => Effect.die("unused"),
+                  mcpAuthenticate: () => Effect.die("unused"),
+                  mcpSubmitOAuthCallbackUrl: () => Effect.die("unused"),
+                  reconnectMcpServer: () => Effect.die("unused"),
+                  listPermissionRules: Effect.succeed([]),
+                  stopTask: () => Effect.void,
+                  interrupt: Effect.void,
+                  close: Queue.shutdown(sdkMessages),
+                }),
+              forkSession: () => Effect.succeed({ sessionId: "claude-idle-policy-forked" }),
+              subagentLaunchToolUseId: () => Effect.succeed(null),
+              subagentModel: () => Effect.succeed(null),
+              assertComplete: Effect.void,
+            },
+          });
+          const wrapped: ProviderAdapter.ProviderAdapterV2["Service"] = {
+            ...adapter,
+            openSession: (openInput) =>
+              adapter.openSession(openInput).pipe(
+                Effect.flatMap((runtime) =>
+                  Effect.gen(function* () {
+                    const merged = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+                    yield* Ref.set(sessionMergedEvents, merged);
+                    yield* runtime.events.pipe(
+                      Stream.runForEach((event) =>
+                        Queue.offer(merged, event).pipe(
+                          Effect.andThen(Queue.offer(observedEvents, event)),
+                        ),
+                      ),
+                      Effect.ensuring(Queue.shutdown(merged)),
+                      Effect.forkScoped,
+                    );
+                    return { ...runtime, events: Stream.fromQueue(merged) };
+                  }),
+                ),
+              ),
+          };
+          return [wrapped];
+        }),
+      );
+
+      const layerProviderEventIngestorTest = ProviderEventIngestor.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+              getInstance: () => Effect.undefined,
+            }),
+            layerTestEventSink,
+            IdAllocator.layer,
+            layerTestStores,
+            ThreadCommandExecutor.layer,
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveBranchName: () => Effect.succeed(null),
+            }),
+          ),
+        ),
+      );
+
+      const layer = Layer.mergeAll(
+        layerTestStores,
+        layerTestEventSink,
+        IdAllocator.layer,
+        layerProviderEventIngestorTest,
+        ProviderSessionManager.layerWithOptions({ idleTimeoutMs: 60_000 }).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              layerAdapterRegistry.pipe(
+                Layer.provideMerge(McpProviderSessions.layer),
+                Layer.provide(
+                  Layer.mergeAll(
+                    IdAllocator.layer,
+                    isolatedHostLayer,
+                    NodeServices.layer,
+                    NodeCrypto.layer,
+                  ),
+                ),
+              ),
+              CommandOutputHub.layer.pipe(
+                Layer.provide(Layer.merge(layerTestEventSink, layerTestStores)),
+              ),
+              layerTestEventSink,
+              IdAllocator.layer,
+              layerProviderEventIngestorTest,
+              layerTestMcpRegistry,
+              layerTestStores,
+              ProviderInstallationGate.layer,
+            ),
+          ),
+        ),
+      ).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make(`thread-claude-idle-policy-${trigger}`);
+        const forkTargetThreadId = ThreadId.make(`thread-claude-idle-policy-fork-${trigger}`);
+        const threadCreated = yield* makeThreadCreatedEvent({
+          idAllocator,
+          threadId,
+          now,
+          selection: claudeSelection,
+          driver: CLAUDE_PROVIDER,
+        });
+        const forkCreated = yield* makeThreadCreatedEvent({
+          idAllocator,
+          threadId: forkTargetThreadId,
+          now,
+          selection: claudeSelection,
+          driver: CLAUDE_PROVIDER,
+        });
+        yield* eventSink.write({ events: [threadCreated, forkCreated] });
+
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: claudeSelection.instanceId,
+          threadId,
+        });
+        const turnRuntimePolicy = { ...runtimePolicy, cwd };
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection: claudeSelection,
+          runtimePolicy: turnRuntimePolicy,
+          contextPolicyAdmission: true,
+          contextPolicy: desired,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection: claudeSelection,
+          runtimePolicy: turnRuntimePolicy,
+        });
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId, providerSessionId }),
+              type: "provider-thread.updated",
+              threadId,
+              driver: CLAUDE_PROVIDER,
+              providerInstanceId: claudeSelection.instanceId,
+              occurredAt: now,
+              payload: providerThread,
+            },
+          ],
+        });
+
+        const turnScope = yield* Scope.make();
+        const subscription = yield* runtime.subscribeEvents!.pipe(
+          Effect.provideService(Scope.Scope, turnScope),
+        );
+        const runId = RunId.make(`run-claude-idle-${trigger}`);
+        const attemptId = RunAttemptId.make(`attempt-claude-idle-${trigger}`);
+        const turnEventsFiber = yield* subscription.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runForEach((event) =>
+            event.type === "provider_thread.updated"
+              ? ingestor
+                  .ingestNormalized({
+                    providerSessionId,
+                    providerInstanceId: claudeSelection.instanceId,
+                    threadId,
+                    event,
+                  })
+                  .pipe(Effect.asVoid)
+              : Effect.void,
+          ),
+          Effect.forkIn(turnScope),
+        );
+
+        yield* runtime.startTurn({
+          appThread: threadCreated.payload,
+          threadId,
+          runId,
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId,
+          rootNodeId: idAllocator.derive.rootNode({ runId }),
+          providerThread,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: MessageId.make(`msg-claude-idle-${trigger}`),
+            text: "Confirm context policy.",
+            attachments: [],
+          },
+          modelSelection: claudeSelection,
+          runtimePolicy: turnRuntimePolicy,
+          contextPolicy: desired,
+          contextPolicyAttachment: {
+            providerSessionId,
+            providerThreadId: providerThread.id,
+            nativeThreadId: nativeSessionId,
+            generation: runtime.contextPolicyGeneration!,
+          },
+        });
+        yield* Queue.offer(sdkMessages, {
+          type: "result",
+          subtype: "success",
+          duration_ms: 1,
+          duration_api_ms: 1,
+          is_error: false,
+          num_turns: 1,
+          result: "Done.",
+          total_cost_usd: 0,
+          usage: {
+            input_tokens: 100,
+            output_tokens: 10,
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: 0,
+          },
+          modelUsage: {},
+          permission_denials: [],
+          uuid: "00000000-0000-4000-8000-000000009001",
+          session_id: nativeSessionId,
+        } as unknown as SDKMessage);
+        yield* Fiber.join(turnEventsFiber);
+        yield* Scope.close(turnScope, Exit.void);
+
+        const beforeIdle = (yield* projectionStore.getThreadRecords(threadId, [
+          "providerThreads",
+        ])).providerThreads.find((candidate) => candidate.id === providerThread.id);
+        assert.deepEqual(beforeIdle?.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 100_000 },
+        });
+        assert.isTrue(
+          suppressesClaudeLegacyIdleCompaction({
+            driver: CLAUDE_PROVIDER,
+            desired,
+            providerThread: beforeIdle,
+            liveGeneration: runtime.contextPolicyGeneration,
+          }),
+        );
+
+        yield* Queue.takeAll(observedEvents);
+        const afterSequence = yield* eventSink.latestSequence({ threadId });
+        const barrierItemId = TurnItemId.make(`barrier-claude-idle-${trigger}`);
+        const barrierSeen = yield* eventSink.stream({ threadId, afterSequence }).pipe(
+          Stream.filter(
+            (stored) =>
+              stored.event.type === "turn-item.updated" &&
+              stored.event.payload.id === barrierItemId,
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+
+        if (trigger === "queryExit") {
+          yield* Queue.shutdown(sdkMessages);
+        } else if (trigger === "forkThread") {
+          yield* runtime.forkThread({
+            sourceProviderThread: beforeIdle!,
+            targetThreadId: forkTargetThreadId,
+            modelSelection: claudeSelection,
+            runtimePolicy: turnRuntimePolicy,
+          });
+        } else {
+          yield* runtime.applyModelSelection!({
+            providerThread: beforeIdle!,
+            modelSelection: {
+              ...claudeSelection,
+              options: [{ id: "effort", value: "medium" }],
+            },
+          });
+        }
+
+        // Wait for ClaudeAdapterV2 to emit its cleared provider_thread.updated before pushing the FIFO barrier.
+        const emitted = yield* Stream.fromQueue(observedEvents).pipe(
+          Stream.filter(
+            (
+              event,
+            ): event is Extract<
+              ProviderAdapter.ProviderAdapterV2Event,
+              { readonly type: "provider_thread.updated" }
+            > =>
+              event.type === "provider_thread.updated" &&
+              event.providerThread.id === providerThread.id &&
+              event.providerThread.contextPolicyBinding === undefined,
+          ),
+          Stream.take(1),
+          Stream.runHead,
+        );
+        assert.isTrue(Option.isSome(emitted));
+
+        const merged = yield* Ref.get(sessionMergedEvents);
+        assert.isDefined(merged);
+        yield* Queue.offer(merged!, {
+          type: "turn_item.updated",
+          driver: CLAUDE_PROVIDER,
+          sessionScoped: true,
+          turnItem: {
+            id: barrierItemId,
+            threadId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: providerThread.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 99,
+            status: "completed",
+            title: "Barrier",
+            message: "Barrier",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "system_notice",
+          },
+        });
+        yield* Fiber.join(barrierSeen);
+
+        const afterIdle = (yield* projectionStore.getThreadRecords(threadId, [
+          "providerThreads",
+        ])).providerThreads.find((candidate) => candidate.id === providerThread.id);
+        assert.isUndefined(afterIdle?.contextPolicyBinding);
+        assert.isFalse(
+          suppressesClaudeLegacyIdleCompaction({
+            driver: CLAUDE_PROVIDER,
+            desired,
+            providerThread: afterIdle,
+            liveGeneration: runtime.contextPolicyGeneration,
+          }),
+        );
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
