@@ -1550,7 +1550,7 @@ const layerOrchestratorFixture = (
     readonly prepare?: ProviderAdapter.ProviderContextRescueFreshBinding["prepare"];
     readonly native?: ProviderAdapter.ProviderContextRescueNative;
     readonly plan?: ContextRescue.ContextRescueMethods["Service"]["plan"];
-    readonly databaseLayer?: Layer.Layer<SqlClient.SqlClient>;
+    readonly databaseLayer?: typeof Sqlite.layerMemory;
   } = {},
 ) => {
   const port = {
@@ -2309,7 +2309,7 @@ effectIt.effect(
                 id: `effect-start-${name}`,
                 commandId: CommandId.make(`claim-${name}`),
                 threadId,
-                request: { type: "provider-turn.start", runId, attemptId },
+                request: { type: "provider-turn.start", runId },
               },
             ],
           });
@@ -2329,7 +2329,10 @@ effectIt.effect(
             threadId,
             runId,
             attemptId,
-            nodeId,
+            appThread: view.thread,
+            runOrdinal: 1,
+            providerTurnOrdinal: 1,
+            rootNodeId: nodeId,
             providerThread: replacement,
             modelSelection: view.thread.modelSelection,
             runtimePolicy: {
@@ -2337,7 +2340,13 @@ effectIt.effect(
               interactionMode: "default",
               cwd: "/fixture",
             },
-            message: { messageId, text: "Deliver seed", attachments: [] },
+            message: {
+              messageId,
+              text: "Deliver seed",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
           };
           return { threadId, runId, turn };
         });

@@ -1482,7 +1482,7 @@ const make = Effect.gen(function* () {
           Effect.ensuring(outbox.clearCancellation(cancellationId)),
         );
     },
-    (effect, turn) => asPublicError(turn.threadId)(effect),
+    (effect, turn) => asPublicError(turn.threadId)(Effect.asVoid(effect)),
   );
 
   const recover = Effect.fn("ContextRescueService.recover")(function* () {

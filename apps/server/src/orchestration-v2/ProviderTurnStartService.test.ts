@@ -3636,7 +3636,8 @@ effectIt.effect(
             id: checkpointScopeId,
             threadId,
             runId,
-            rootNodeId,
+            nodeId: rootNodeId,
+            parentScopeId: null,
             providerThreadId,
             kind: "root_run",
             ordinalWithinParent: 0,
@@ -3658,8 +3659,8 @@ effectIt.effect(
         updatedAt: now,
       };
       const resumeCalls: Array<{
-        readonly importedNativeSession?: boolean;
-        readonly rescueSeedBinding?: boolean;
+        readonly importedNativeSession?: boolean | undefined;
+        readonly rescueSeedBinding?: boolean | undefined;
       }> = [];
       const startRootRun = vi.fn(() => Effect.void);
       const releaseUnissued = vi.fn(() => Effect.void);
@@ -3753,6 +3754,7 @@ effectIt.effect(
           Layer.mergeAll(
             Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
             Layer.mock(ContextRescueService.ContextRescueService)({
+              hasPendingWork: () => false,
               getDelivery: () => Effect.succeed(claimedRow as never),
               releaseUnissued,
               deliver: () => Effect.void,
@@ -3768,7 +3770,7 @@ effectIt.effect(
             }),
             IdAllocator.layer,
             Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
-            Layer.mock(FileSystem.FileSystem)({
+            FileSystem.layerNoop({
               exists: () => Effect.succeed(true),
               realPath: (target: string) => Effect.succeed(target),
             }),
@@ -3953,7 +3955,8 @@ for (const mode of ["ensureThread", "attachRescueThread"] as const) {
               id: checkpointScopeId,
               threadId,
               runId,
-              rootNodeId,
+              nodeId: rootNodeId,
+              parentScopeId: null,
               providerThreadId,
               kind: "root_run",
               ordinalWithinParent: 0,
@@ -4069,6 +4072,7 @@ for (const mode of ["ensureThread", "attachRescueThread"] as const) {
             Layer.mergeAll(
               Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
               Layer.mock(ContextRescueService.ContextRescueService)({
+                hasPendingWork: () => false,
                 getDelivery: () => Effect.succeed(claimedRow as never),
                 releaseUnissued,
                 deliver: () => Effect.void,
@@ -4084,7 +4088,7 @@ for (const mode of ["ensureThread", "attachRescueThread"] as const) {
               }),
               IdAllocator.layer,
               Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
-              Layer.mock(FileSystem.FileSystem)({
+              FileSystem.layerNoop({
                 exists: () => Effect.succeed(true),
                 realPath: (target: string) => Effect.succeed(target),
               }),

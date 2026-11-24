@@ -1528,7 +1528,7 @@ export const layer: Layer.Layer<
               ? true
               : seedClaim.binding.kind === "confirmed"
                 ? loaded.nativeThreadRef?.nativeId !== seedClaim.binding.nativeThreadId
-                : loaded.nativeThreadRef !== null &&
+                : loaded.nativeThreadRef?.nativeId != null &&
                   (loaded.nativeThreadRef.nativeId.trim() === "" ||
                     loaded.nativeThreadRef.nativeId === rescueRecord!.record.source.nativeThreadId);
           if (bindingConflict) {

@@ -1792,8 +1792,9 @@ it.effect(
       Layer.provide(
         Layer.mergeAll(
           Layer.mock(ContextRescueService.ContextRescueService)({
+            hasPendingWork: () => false,
             recover: () => Effect.succeed(new Set([runId])),
-            getDelivery: () => Effect.succeed(undefined),
+            getDelivery: () => Effect.undefined,
           }),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
@@ -1837,7 +1838,7 @@ it.effect(
       expect(
         effects.some(
           (effect) =>
-            effect.request.type === "restart-continuation.dispatch" ||
+            effect.request.type === "provider-runtime.continue" ||
             effect.request.type === "provider-turn.start",
         ),
       ).toBe(false);

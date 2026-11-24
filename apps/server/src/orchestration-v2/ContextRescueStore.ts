@@ -68,7 +68,7 @@ const make = Effect.gen(function* () {
       sql<{ readonly count: number }>`
         SELECT COUNT(*) AS count FROM orchestration_v2_context_rescue_attempts WHERE phase = 'reserved'
       `,
-    ]);
+    ]).pipe(Effect.orDie);
     state = {
       trackedThreads: new Set(initialThreads.map((row) => row.threadId)),
       stampedThreads: new Set(initialPromptThreads.map((row) => row.threadId)),
