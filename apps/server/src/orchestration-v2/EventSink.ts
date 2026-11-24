@@ -1412,8 +1412,8 @@ const layerBase: Layer.Layer<
               input.boundary.owner,
               input.proof,
             ).pipe(Effect.mapError(writerError));
-            if (input.handoff !== undefined) {
-              yield* PiDurableDeliveryStore.recordLinkedSteerStart(input.handoff).pipe(
+            if (input.handoff !== undefined && input.proof.kind === "steer-seal") {
+              yield* PiDurableDeliveryStore.recordLinkedSteerStart(input.handoff, input.proof).pipe(
                 Effect.mapError(writerError),
               );
             }

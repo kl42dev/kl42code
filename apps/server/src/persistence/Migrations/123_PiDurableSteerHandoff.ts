@@ -19,7 +19,10 @@ export default Effect.gen(function* () {
     CREATE TABLE orchestration_v2_pi_durable_steer_handoffs (
       run_id TEXT PRIMARY KEY NOT NULL,
       attempt_id TEXT NOT NULL,
-      steer_effect_id TEXT NOT NULL UNIQUE
+      steer_effect_id TEXT NOT NULL UNIQUE,
+      predecessor_failed INTEGER NOT NULL DEFAULT 0 CHECK (predecessor_failed IN (0, 1)),
+      failure_code TEXT,
+      failure_class TEXT
     ) WITHOUT ROWID
   `;
 });

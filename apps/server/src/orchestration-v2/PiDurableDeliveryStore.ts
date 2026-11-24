@@ -580,12 +580,57 @@ export const checkHandoff = Effect.fn("PiDurableDeliveryStore.checkHandoff")(fun
           SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds WHERE provider_instance_id = ${row.instance_id}
         )
       )
+      AND (
+        ${followUp.held ? 1 : 0} = 1 OR NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs AS predecessor
+          WHERE predecessor.run_id = ${row.run_id} AND predecessor.thread_id = follow.thread_id
+            AND json_extract(predecessor.payload_json, '$.activeAttemptId') = ${row.attempt_id}
+            AND predecessor.status = 'failed'
+        )
+      )
   `;
   if (queued.length !== 1) return yield* new PiDurableDeliveryConflict({ effectId });
 });
 
+const recordHandoffFailure = Effect.fn("PiDurableDeliveryStore.recordHandoffFailure")(function* (
+  predecessorRunId: string,
+  predecessorAttemptId: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const [predecessor] = yield* sql<{
+    readonly code: string | null;
+    readonly class: string | null;
+  }>`
+      SELECT json_extract(error.payload_json, '$.failure.code') AS code,
+        json_extract(error.payload_json, '$.failure.class') AS class
+      FROM orchestration_v2_projection_runs AS run
+      LEFT JOIN orchestration_v2_projection_turn_items AS error
+        ON error.turn_item_id = (
+          SELECT item.turn_item_id FROM orchestration_v2_projection_turn_items AS item
+          JOIN orchestration_v2_projection_provider_turns AS turn
+            ON turn.provider_turn_id = item.provider_turn_id
+          WHERE item.run_id = run.run_id AND item.thread_id = run.thread_id
+            AND item.node_id = json_extract(run.payload_json, '$.rootNodeId')
+            AND turn.run_attempt_id = ${predecessorAttemptId}
+            AND item.type = 'error' AND item.status = 'failed'
+          ORDER BY item.updated_at DESC, item.ordinal DESC, item.turn_item_id DESC LIMIT 1
+        )
+      WHERE run.run_id = ${predecessorRunId} AND run.status = 'failed'
+        AND json_extract(run.payload_json, '$.activeAttemptId') = ${predecessorAttemptId}
+    `.pipe(NodeSqliteClient.readOnly);
+  if (predecessor === undefined) return;
+  yield* sql`
+      UPDATE orchestration_v2_pi_durable_steer_handoffs
+      SET predecessor_failed = 1, failure_code = ${predecessor.code}, failure_class = ${predecessor.class}
+      WHERE predecessor_failed = 0 AND steer_effect_id IN (
+        SELECT effect_id FROM orchestration_v2_pi_durable_deliveries
+        WHERE run_id = ${predecessorRunId} AND attempt_id = ${predecessorAttemptId} AND operation = 'steer'
+      )
+    `;
+});
+
 export const recordLinkedSteerStart = Effect.fn("PiDurableDeliveryStore.recordLinkedSteerStart")(
-  function* (handoff: PiDurableQueuedFollowUp) {
+  function* (handoff: PiDurableQueuedFollowUp, proof: PiDurableSteerSeal) {
     const sql = yield* SqlClient.SqlClient;
     const rows = yield* sql`
       INSERT INTO orchestration_v2_pi_durable_steer_handoffs (run_id, attempt_id, steer_effect_id)
@@ -596,6 +641,7 @@ export const recordLinkedSteerStart = Effect.fn("PiDurableDeliveryStore.recordLi
     `;
     if (rows.length !== 1)
       return yield* new PiDurableDeliveryConflict({ effectId: handoff.steerEffectId });
+    yield* recordHandoffFailure(proof.identity.runId, proof.identity.attemptId);
   },
 );
 
@@ -704,7 +750,7 @@ export const sealNeverAuthorizedSteer = Effect.fn(
         'terminal', ${encoded}, 1)
     `;
   yield* checkHandoff(proof, handoff);
-  yield* recordLinkedSteerStart(handoff);
+  yield* recordLinkedSteerStart(handoff, proof);
   return true;
 });
 
@@ -758,7 +804,7 @@ export const recordUnit = Effect.fn("PiDurableDeliveryStore.recordUnit")(functio
   }
   yield* retainAttachments(effectId, input.attachmentIds ?? []);
   if (input.terminal === true) {
-    const finalized = yield* sql`
+    const [finalized] = yield* sql<{ readonly run_id: string; readonly attempt_id: string }>`
       UPDATE orchestration_v2_pi_durable_deliveries AS delivery
       SET phase = 'terminal' WHERE effect_id = ${effectId} AND phase IN ('admitted', 'terminal')
         AND EXISTS (
@@ -775,9 +821,10 @@ export const recordUnit = Effect.fn("PiDurableDeliveryStore.recordUnit")(functio
               ))
             )
         )
-      RETURNING effect_id
+      RETURNING run_id, attempt_id
     `;
-    if (finalized.length === 0) return yield* new PiDurableDeliveryConflict({ effectId });
+    if (finalized === undefined) return yield* new PiDurableDeliveryConflict({ effectId });
+    yield* recordHandoffFailure(finalized.run_id, finalized.attempt_id);
   }
 });
 

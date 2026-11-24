@@ -15,6 +15,7 @@ import {
   type RunId,
   ScheduledTaskId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
 import type {
   PiDurablePreparedDelivery,
@@ -459,6 +460,7 @@ const useFixtureReceipt = Effect.fn("test.useFixtureReceipt")(function* (
   effect: EffectOutbox.OrchestrationEffectV2,
   providerSessionId: ProviderSessionId | null = null,
   currentRunOnly = false,
+  terminalStatus: "completed" | "failed" = "completed",
 ) {
   const sink = yield* EventSinkV2;
   const { thread, attempt, node, grant, turnId } = yield* prepareFixtureStart(
@@ -480,8 +482,10 @@ const useFixtureReceipt = Effect.fn("test.useFixtureReceipt")(function* (
     providerInstanceId: instanceId,
     occurredAt: now,
   };
-  const lifecycleEvents = (status: "running" | "completed"): OrchestrationV2DomainEvent[] => {
-    const completedAt = status === "completed" ? now : null;
+  const lifecycleEvents = (
+    status: "running" | "completed" | "failed",
+  ): OrchestrationV2DomainEvent[] => {
+    const completedAt = status === "running" ? null : now;
     return [
       {
         ...base,
@@ -594,13 +598,45 @@ const useFixtureReceipt = Effect.fn("test.useFixtureReceipt")(function* (
     },
     sink.write({
       events: [
-        ...lifecycleEvents("completed"),
+        ...lifecycleEvents(terminalStatus),
         {
           ...base,
           id: EventId.make(`${run.id}:finished`),
           type: "provider-turn.updated",
-          payload: { ...turn, status: "completed", completedAt: now },
+          payload: { ...turn, status: terminalStatus, completedAt: now },
         },
+        ...(terminalStatus === "failed"
+          ? [
+              {
+                ...base,
+                id: EventId.make(`${run.id}:no-model`),
+                type: "turn-item.updated" as const,
+                payload: {
+                  id: TurnItemId.make(`${run.id}:error-item`),
+                  threadId: run.threadId,
+                  runId: run.id,
+                  nodeId: node.id,
+                  providerThreadId: thread.id,
+                  providerTurnId: turnId,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 1,
+                  type: "error" as const,
+                  status: "failed" as const,
+                  title: "Model unavailable",
+                  failure: {
+                    class: "validation_error" as const,
+                    code: "no_model",
+                    message: "The fixture model is unavailable.",
+                    retryable: false,
+                  },
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                },
+              },
+            ]
+          : []),
       ],
     }),
   );
@@ -873,43 +909,60 @@ it.effect("commits a local never-authorized seal and rejects a different queue s
   }).pipe(Effect.provide(layerQueue)),
 );
 
-it.effect("queues a stale protected steer under the original binding without releasing Stop", () =>
-  Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const sink = yield* EventSinkV2;
-    const initial = message(stoppedThread, "stopped-steer-target");
-    yield* orchestrator.dispatch(create(stoppedThread));
-    yield* orchestrator.dispatch(initial);
-    const target = yield* runFor(initial);
-    const start = yield* claimStart(target.id);
-    const receipt = yield* useFixtureReceipt(target, start, null, true);
-    yield* orchestrator.withProviderQueuesHeld(instanceId, Effect.void);
-    assert.equal(yield* receipt.finish, "committed");
-    const steer = {
-      ...message(stoppedThread, "stale-protected-steer"),
-      dispatchMode: { type: "steer_active", targetRunId: target.id },
-    } as const;
-    yield* orchestrator.dispatch(steer);
-    assert.isTrue((yield* orchestrator.dispatch(steer)).replayed);
-    const queued = yield* runFor(steer);
-    assert.include(queued, { status: "queued", queueHeld: true });
-    const seal = yield* sink.getPiDurableLinkedSteerSeal(queued.id, queued.activeAttemptId!);
-    assert.equal(seal?.reason, "never-authorized");
-    assert.deepEqual(seal?.binding, receipt.binding);
-    const promote = {
-      type: "queued-message.promote-to-steer",
-      commandId: CommandId.make("promote-after-protected-stop"),
-      threadId: stoppedThread,
-      queuedRunId: queued.id,
-      targetRunId: target.id,
-    } as const;
-    yield* orchestrator.dispatch(promote);
-    assert.isTrue((yield* orchestrator.dispatch(promote)).replayed);
-    assert.include(yield* runFor(steer), {
-      id: queued.id,
-      status: "queued",
-      queueHeld: true,
-      queuePosition: queued.queuePosition,
-    });
-  }).pipe(Effect.provide(layerQueue)),
+it.effect.each([
+  { terminalStatus: "completed", stop: true },
+  { terminalStatus: "failed", stop: false },
+] as const)(
+  "holds a stale protected steer after a $terminalStatus predecessor",
+  ({ terminalStatus, stop }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSinkV2;
+      const initial = message(stoppedThread, "stopped-steer-target");
+      yield* orchestrator.dispatch(create(stoppedThread));
+      yield* orchestrator.dispatch(initial);
+      const target = yield* runFor(initial);
+      const start = yield* claimStart(target.id);
+      const receipt = yield* useFixtureReceipt(target, start, null, true, terminalStatus);
+      if (stop) yield* orchestrator.withProviderQueuesHeld(instanceId, Effect.void);
+      assert.equal(yield* receipt.finish, "committed");
+      const steer = {
+        ...message(stoppedThread, "stale-protected-steer"),
+        dispatchMode: { type: "steer_active", targetRunId: target.id },
+      } as const;
+      yield* orchestrator.dispatch(steer);
+      yield* orchestrator.resumeQueuedRuns;
+      assert.isTrue((yield* orchestrator.dispatch(steer)).replayed);
+      const queued = yield* runFor(steer);
+      assert.include(queued, { status: "queued", queueHeld: true });
+      const seal = yield* sink.getPiDurableLinkedSteerSeal(queued.id, queued.activeAttemptId!);
+      assert.equal(seal?.reason, "never-authorized");
+      assert.deepEqual(seal?.binding, receipt.binding);
+      const sql = yield* SqlClient.SqlClient;
+      const [provenance] = yield* sql`
+      SELECT predecessor_failed, failure_code, failure_class
+      FROM orchestration_v2_pi_durable_steer_handoffs WHERE run_id = ${queued.id}
+    `;
+      assert.deepEqual(
+        provenance,
+        terminalStatus === "failed"
+          ? { predecessor_failed: 1, failure_code: "no_model", failure_class: "validation_error" }
+          : { predecessor_failed: 0, failure_code: null, failure_class: null },
+      );
+      const promote = {
+        type: "queued-message.promote-to-steer",
+        commandId: CommandId.make("promote-after-protected-stop"),
+        threadId: stoppedThread,
+        queuedRunId: queued.id,
+        targetRunId: target.id,
+      } as const;
+      yield* orchestrator.dispatch(promote);
+      assert.isTrue((yield* orchestrator.dispatch(promote)).replayed);
+      assert.include(yield* runFor(steer), {
+        id: queued.id,
+        status: "queued",
+        queueHeld: true,
+        queuePosition: queued.queuePosition,
+      });
+    }).pipe(Effect.provide(Layer.merge(layerQueue, SqlitePersistence.layerMemory))),
 );

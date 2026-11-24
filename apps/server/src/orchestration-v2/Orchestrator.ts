@@ -8820,7 +8820,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(steerWhenReadyRunId === undefined ? {} : { steerWhenReadyRunId }),
         // A restart cancels its run; nobody knows whether the provider read the steer, so a person decides.
         ...(worktreeMissingRun !== undefined ||
-        (localSteer !== undefined && protectedSteerStopped) ||
+        (localSteer !== undefined &&
+          (protectedSteerStopped || localSteer.run.status === "failed")) ||
         steerFollowUpSource?.status === "cancelled" ||
         selectedHostHoldsQueue ||
         managedQueueBarrier !== undefined ||
@@ -12780,6 +12781,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       const held =
         queuedRun.queueHeld === true ||
+        target?.status === "failed" ||
         (yield* providerHostHoldsQueue(
           projection.thread.providerInstanceId,
           modelSelection.instanceId,
