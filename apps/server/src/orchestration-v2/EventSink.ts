@@ -493,49 +493,47 @@ const layerBase: Layer.Layer<
       event: OrchestrationV2DomainEvent,
       binding?: PendingRescueBindingWrite,
     ) {
-      if (
-        event.type === "provider-thread.updated" &&
-        rescueStore.isPendingBinding(event.payload.id)
-      ) {
+      if (event.type === "provider-thread.updated") {
         const mode = binding?.providerThreadId === event.payload.id ? binding.kind : undefined;
         if (mode === "bind") return event;
-        const { providerThreads } = yield* projectionStore
-          .getThreadRecords(event.threadId, ["providerThreads"], {
-            providerThreadIds: [event.payload.id],
-          })
-          .pipe(
-            Effect.catchTags({
-              ProjectionStoreThreadNotFoundError: () => Effect.succeed({ providerThreads: [] }),
-            }),
-          );
-        const current = providerThreads[0];
-        if (current === undefined) return undefined;
-        if (mode === "finalize") {
-          if (current.contextRescueRetired === true) return undefined;
-          return {
-            ...event,
-            payload: {
-              ...current,
-              status: event.payload.status,
-              updatedAt: event.payload.updatedAt,
-            },
-          };
+        if (mode === "finalize" || rescueStore.isPendingBinding(event.payload.id)) {
+          const { providerThreads } = yield* projectionStore
+            .getThreadRecords(event.threadId, ["providerThreads"], {
+              providerThreadIds: [event.payload.id],
+            })
+            .pipe(
+              Effect.catchTags({
+                ProjectionStoreThreadNotFoundError: () => Effect.succeed({ providerThreads: [] }),
+              }),
+            );
+          const current = providerThreads[0];
+          if (current === undefined || current.contextRescueRetired === true) return undefined;
+          if (mode === "finalize") {
+            return {
+              ...event,
+              payload: {
+                ...current,
+                status: event.payload.status,
+                updatedAt: event.payload.updatedAt,
+              },
+            };
+          }
+          if (current.nativeThreadRef === null) {
+            return event.payload.nativeThreadRef === null ? event : undefined;
+          }
+          if (
+            current.nativeThreadRef.nativeId !== event.payload.nativeThreadRef?.nativeId ||
+            current.nativeThreadRef.driver !== event.payload.nativeThreadRef.driver ||
+            current.providerInstanceId !== event.payload.providerInstanceId ||
+            current.providerSessionId !== event.payload.providerSessionId
+          )
+            return undefined;
         }
-        if (
-          current.nativeThreadRef === null ||
-          current.contextRescueRetired === true ||
-          current.nativeThreadRef.nativeId !== event.payload.nativeThreadRef?.nativeId ||
-          current.nativeThreadRef.driver !== event.payload.nativeThreadRef.driver ||
-          current.providerInstanceId !== event.payload.providerInstanceId ||
-          current.providerSessionId !== event.payload.providerSessionId
-        )
-          return undefined;
       }
       if (
         event.type === "run-attempt.updated" &&
         binding?.kind === "finalize" &&
-        event.payload.providerThreadId === binding.providerThreadId &&
-        rescueStore.isPendingBinding(binding.providerThreadId)
+        event.payload.providerThreadId === binding.providerThreadId
       ) {
         const { attempts } = yield* projectionStore.getThreadRecords(event.threadId, ["attempts"], {
           runIds: [event.payload.runId],
@@ -562,8 +560,8 @@ const layerBase: Layer.Layer<
       binding?: PendingRescueBindingWrite,
     ) {
       const hasPendingEvents =
-        rescueStore.hasPendingBindings() &&
-        ((binding?.kind === "finalize" && rescueStore.isPendingBinding(binding.providerThreadId)) ||
+        binding?.kind === "finalize" ||
+        (rescueStore.hasPendingBindings() &&
           offeredEvents.some(
             (event) =>
               event.type === "provider-thread.updated" &&

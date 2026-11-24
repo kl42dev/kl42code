@@ -750,6 +750,7 @@ export const layer: Layer.Layer<
         readonly completedAt?: DateTime.Utc;
         readonly failureItemPersisted: boolean;
         readonly refreshAfterTurn: Effect.Effect<void>;
+        readonly pendingRescueBinding?: boolean;
         readonly writeIfRunCurrent?: {
           readonly activeAttemptId: RunAttemptId;
           readonly expectedStatus: OrchestrationV2Run["status"];
@@ -1025,7 +1026,14 @@ export const layer: Layer.Layer<
             threadId: input.run.threadId,
             runId: input.run.id,
             activeAttemptId: input.writeIfRunCurrent.activeAttemptId,
-            pendingRescueBinding: { providerThreadId: input.providerThread.id, kind: "finalize" },
+            ...(input.pendingRescueBinding === true
+              ? {
+                  pendingRescueBinding: {
+                    providerThreadId: input.providerThread.id,
+                    kind: "finalize" as const,
+                  },
+                }
+              : {}),
             expectedStatus: input.writeIfRunCurrent.expectedStatus,
             ...(input.writeIfRunCurrent.unlessInterruptRequested === true
               ? {
@@ -1171,6 +1179,7 @@ export const layer: Layer.Layer<
                 ),
                 failureItemPersisted: false,
                 refreshAfterTurn,
+                ...(input.pendingRescueBinding === true ? { pendingRescueBinding: true } : {}),
                 writeIfRunCurrent: {
                   activeAttemptId: input.attemptId,
                   expectedStatus: "running",
@@ -1322,6 +1331,7 @@ export const layer: Layer.Layer<
               terminal: settledTerminal,
               failureItemPersisted: settledTerminal.status === "failed",
               refreshAfterTurn,
+              ...(input.pendingRescueBinding === true ? { pendingRescueBinding: true } : {}),
             }).pipe(
               Effect.mapError(
                 (cause) => new RunExecutionIngestError({ runId: input.run.id, cause }),
@@ -2176,6 +2186,7 @@ export const layer: Layer.Layer<
                     ),
                     failureItemPersisted: false,
                     refreshAfterTurn,
+                    ...(input.pendingRescueBinding === true ? { pendingRescueBinding: true } : {}),
                   }).pipe(
                     // Storage failures can be defects; retry both failure channels.
                     Effect.catchCause((writeCause) =>
@@ -2372,6 +2383,9 @@ export const layer: Layer.Layer<
                           ),
                           failureItemPersisted: false,
                           refreshAfterTurn,
+                          ...(input.pendingRescueBinding === true
+                            ? { pendingRescueBinding: true }
+                            : {}),
                         }),
                       ),
                     ),

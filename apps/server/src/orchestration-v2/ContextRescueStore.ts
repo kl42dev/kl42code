@@ -36,6 +36,14 @@ const readAttempt = Effect.fn("ContextRescueStore.decodeAttempt")(function* (
 const messageRevision = (message: OrchestrationV2ConversationMessage) =>
   contextRescueJsonDigest([message.text, message.attachments, message.context]);
 
+const isUnprovedPendingBinding = (record: ContextRescueRecord) =>
+  record.target?.binding.kind === "pending" &&
+  record.target.confirmedNativeThreadId === undefined &&
+  (record.receipt.phase === "prepared" ||
+    record.receipt.phase === "claimed" ||
+    record.receipt.phase === "delivering" ||
+    record.receipt.phase === "delivery-unconfirmed");
+
 const EMPTY_THREAD_STATE = {
   spentSequence: 0,
   promptSequence: 0,
@@ -75,7 +83,10 @@ const make = Effect.gen(function* () {
         SELECT json_extract(payload_json, '$.target.providerThreadId') AS providerThreadId,
           thread_id AS threadId
         FROM orchestration_v2_context_rescue_attempts
-        WHERE json_extract(payload_json, '$.target.binding.kind') = 'pending'
+        WHERE phase IN ('prepared', 'claimed', 'delivering', 'delivery-unconfirmed')
+          AND json_extract(payload_json, '$.target.binding.kind') = 'pending'
+          AND json_extract(payload_json, '$.target.confirmedNativeThreadId') IS NULL
+          AND json_extract(payload_json, '$.target.providerThreadId') IS NOT NULL
       `,
       ]).pipe(Effect.orDie);
     state = {
@@ -275,8 +286,23 @@ const make = Effect.gen(function* () {
     `;
     if (rows.length === 0) return false;
     hints.trackedThreads.add(receipt.threadId);
-    if (next.target?.binding.kind === "pending") {
-      hints.pendingBindings.set(next.target.providerThreadId, receipt.threadId);
+    const pendingProviderThreadId =
+      next.target?.binding.kind === "pending"
+        ? next.target.providerThreadId
+        : expected.record.target?.binding.kind === "pending"
+          ? expected.record.target.providerThreadId
+          : undefined;
+    if (pendingProviderThreadId !== undefined) {
+      const keepPending = isUnprovedPendingBinding(next);
+      yield* sql.afterCommit(
+        Effect.sync(() => {
+          if (keepPending) {
+            hints.pendingBindings.set(pendingProviderThreadId, receipt.threadId);
+          } else {
+            hints.pendingBindings.delete(pendingProviderThreadId);
+          }
+        }),
+      );
     }
     yield* sql`
       UPDATE orchestration_v2_context_rescue_threads SET queue_held = ${receipt.queueHeld ? 1 : 0}
