@@ -308,11 +308,7 @@ export function summarizeThreadTaskOperation(
   const visibleTargets = targets.filter((target) =>
     isTargetVisibleForAudience(audience, target.action),
   );
-  if (
-    targets.length > 0 &&
-    visibleTargets.length === 0 &&
-    operation.operationRefusalReason === null
-  ) {
+  if (targets.length > 0 && visibleTargets.length === 0) {
     return null;
   }
 
@@ -1097,12 +1093,19 @@ export class ThreadTaskStopStore extends Context.Service<
                         WHERE op.thread_id = ${threadId}
                           AND op.operation_kind = ${operationKind}
                           AND (
-                            op.operation_refusal_reason IS NOT NULL
-                            OR EXISTS (
+                            EXISTS (
                               SELECT 1
                               FROM orchestration_v2_thread_task_stop_targets AS t
                               WHERE t.operation_id = op.operation_id
                                 AND t.action NOT IN ('pauseSchedule', 'resumeSchedule')
+                            )
+                            OR (
+                              op.operation_refusal_reason IS NOT NULL
+                              AND NOT EXISTS (
+                                SELECT 1
+                                FROM orchestration_v2_thread_task_stop_targets AS t
+                                WHERE t.operation_id = op.operation_id
+                              )
                             )
                           )
                           AND NOT EXISTS (
@@ -1197,7 +1200,7 @@ export class ThreadTaskStopStore extends Context.Service<
                     }
                     const op = decodeOperationRow(opRow);
 
-                    if (hideSchedules && op.operationRefusalReason === null) {
+                    if (hideSchedules) {
                       const counts = yield* sql<{
                         readonly total: number;
                         readonly visible: number;
@@ -1278,12 +1281,19 @@ export class ThreadTaskStopStore extends Context.Service<
                       AND ${
                         hideSchedules
                           ? sql`(
-                              op.operation_refusal_reason IS NOT NULL
-                              OR EXISTS (
+                              EXISTS (
                                 SELECT 1
                                 FROM orchestration_v2_thread_task_stop_targets AS t
                                 WHERE t.operation_id = op.operation_id
                                   AND t.action NOT IN ('pauseSchedule', 'resumeSchedule')
+                              )
+                              OR (
+                                op.operation_refusal_reason IS NOT NULL
+                                AND NOT EXISTS (
+                                  SELECT 1
+                                  FROM orchestration_v2_thread_task_stop_targets AS t
+                                  WHERE t.operation_id = op.operation_id
+                                )
                               )
                             )`
                           : sql`1 = 1`

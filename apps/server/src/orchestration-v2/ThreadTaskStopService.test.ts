@@ -227,7 +227,9 @@ describe("ThreadTaskStopStore", () => {
         yield* runMigrations();
         const store = yield* ThreadTaskStopStore;
 
-        // Schedule-only operation is visible to ordinary operators but hidden from Team Host.
+        // Schedule-only operations (both confirmed and operation-refused, e.g. expired one-shot
+        // Resume) are visible to ordinary operators but must expose zero trace to Team Host
+        // audiences (both viewer and trusted-operator).
         const schedOp = uuid(10);
         yield* store.insertOperation({
           operationId: schedOp,
@@ -250,6 +252,49 @@ describe("ThreadTaskStopStore", () => {
             },
           ],
         });
+
+        const refusedSchedOp = uuid(12);
+        const insertedRefusedSched = yield* store.insertOperation({
+          operationId: refusedSchedOp,
+          threadId,
+          operationKind: "tasks",
+          selectionKind: "row",
+          requestMethod: "applyThreadTaskAction",
+          destinationEnvironmentId: envId,
+          principal: "op-1",
+          audience: "ordinary",
+          canonicalRequestDigest: digest,
+          operationRefusalReason: "schedule_expired",
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: rowKeyA,
+              action: "resumeSchedule",
+              expectedGeneration: genA,
+              targetKind: "sync",
+              outcome: { state: "refused", reason: "schedule_expired" },
+            },
+          ],
+        });
+        assert.strictEqual(insertedRefusedSched.kind, "inserted");
+
+        // Zero-target visible operation refusal (e.g. stale aggregate Stop all) MUST remain visible
+        // to Team Host audiences while exclusively hidden schedule-only refusals are suppressed.
+        const zeroTargetRefusalOp = uuid(13);
+        const insertedZeroTargetRefusal = yield* store.insertOperation({
+          operationId: zeroTargetRefusalOp,
+          threadId,
+          operationKind: "tasks",
+          selectionKind: "all",
+          requestMethod: "applyThreadTaskAction",
+          destinationEnvironmentId: envId,
+          principal: "op-1",
+          audience: "ordinary",
+          canonicalRequestDigest: digest,
+          operationRefusalReason: "stale_action_set",
+          targets: [],
+        });
+        assert.strictEqual(insertedZeroTargetRefusal.kind, "inserted");
 
         // Composer operation is isolated from Tasks history/recent reads.
         yield* store.insertOperation({
@@ -299,40 +344,84 @@ describe("ThreadTaskStopStore", () => {
           });
         }
 
-        const teamRecent = yield* store.readRecentSummaries({
-          threadId,
-          audience: "trusted-operator",
-        });
-        assert.strictEqual(teamRecent.length, 20);
-        assert.isFalse(teamRecent.some((s) => s.operationId === schedOp));
+        // Ordinary operator sees the refused schedule summary; Team Host profiles see null.
+        assert.isNotNull(
+          summarizeThreadTaskOperation(
+            insertedRefusedSched.operation,
+            insertedRefusedSched.targets,
+            "ordinary",
+          ),
+        );
+        for (const teamAudience of ["viewer", "trusted-operator"] as const) {
+          assert.isNull(
+            summarizeThreadTaskOperation(
+              insertedRefusedSched.operation,
+              insertedRefusedSched.targets,
+              teamAudience,
+            ),
+          );
+          const zeroSummary = summarizeThreadTaskOperation(
+            insertedZeroTargetRefusal.operation,
+            insertedZeroTargetRefusal.targets,
+            teamAudience,
+          );
+          assert.isNotNull(zeroSummary);
+          assert.strictEqual(zeroSummary?.totals.refused, 1);
 
-        const teamSchedErr = yield* store
-          .readPage({
+          const teamRecent = yield* store.readRecentSummaries({
             threadId,
-            audience: "trusted-operator",
-            page: { kind: "targets", operationId: schedOp },
-          })
-          .pipe(Effect.flip);
-        assert.strictEqual(teamSchedErr.reason, "receipt_not_found");
+            audience: teamAudience,
+          });
+          assert.strictEqual(teamRecent.length, 20);
+          assert.isFalse(
+            teamRecent.some((s) => s.operationId === schedOp || s.operationId === refusedSchedOp),
+          );
 
-        const page1 = yield* store.readPage({
-          threadId,
-          audience: "trusted-operator",
-          page: { kind: "history" },
-        });
-        if (page1.kind !== "history") return assert.fail("expected history page");
-        assert.strictEqual(page1.receipts.length, 20);
-        assert.isDefined(page1.cursor);
-        assert.isAtMost(threadTasksJsonBytes(encodePage(page1)), THREAD_TASKS_MAX_FRAME_BYTES);
+          for (const hiddenOp of [schedOp, refusedSchedOp]) {
+            const hiddenErr = yield* store
+              .readPage({
+                threadId,
+                audience: teamAudience,
+                page: { kind: "targets", operationId: hiddenOp },
+              })
+              .pipe(Effect.flip);
+            assert.strictEqual(hiddenErr.reason, "receipt_not_found");
+          }
 
-        const page2 = yield* store.readPage({
-          threadId,
-          audience: "trusted-operator",
-          page: { kind: "history", cursor: page1.cursor },
-        });
-        if (page2.kind !== "history") return assert.fail("expected history page");
-        assert.strictEqual(page2.receipts.length, 5);
-        assert.isUndefined(page2.cursor);
+          const zeroTargetPage = yield* store.readPage({
+            threadId,
+            audience: teamAudience,
+            page: { kind: "targets", operationId: zeroTargetRefusalOp },
+          });
+          if (zeroTargetPage.kind !== "targets") return assert.fail("expected targets page");
+          assert.strictEqual(zeroTargetPage.targets.length, 0);
+
+          const page1 = yield* store.readPage({
+            threadId,
+            audience: teamAudience,
+            page: { kind: "history" },
+          });
+          if (page1.kind !== "history") return assert.fail("expected history page");
+          assert.strictEqual(page1.receipts.length, 20);
+          assert.isDefined(page1.cursor);
+          assert.isAtMost(threadTasksJsonBytes(encodePage(page1)), THREAD_TASKS_MAX_FRAME_BYTES);
+
+          const page2 = yield* store.readPage({
+            threadId,
+            audience: teamAudience,
+            page: { kind: "history", cursor: page1.cursor },
+          });
+          if (page2.kind !== "history") return assert.fail("expected history page");
+          // 25 visible row ops + 1 zero-target visible refusal = 26 total; 2nd page holds 6.
+          assert.strictEqual(page2.receipts.length, 6);
+          assert.isUndefined(page2.cursor);
+          assert.isTrue(page2.receipts.some((s) => s.operationId === zeroTargetRefusalOp));
+          assert.isFalse(
+            page2.receipts.some(
+              (s) => s.operationId === schedOp || s.operationId === refusedSchedOp,
+            ),
+          );
+        }
 
         // Large operation with 65 targets pages cleanly at <= 20 targets and <= 12 KiB per page.
         const bulkOp = uuid(500);
