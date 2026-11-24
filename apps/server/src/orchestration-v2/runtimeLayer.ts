@@ -65,6 +65,8 @@ import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadContextFiles from "./ThreadContextFiles.ts";
 import * as ThreadInstructions from "./ThreadInstructions.ts";
 import * as ThreadForkService from "./ThreadForkService.ts";
+import * as ThreadTaskStopService from "./ThreadTaskStopService.ts";
+import { ThreadTaskStopStore } from "./ThreadTaskStopStore.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
@@ -383,8 +385,25 @@ const layerEffectExecutorProvided = EffectWorker.layerExecutor.pipe(
     ),
   ),
 );
+const layerThreadTaskStopWorkerProvided = ThreadTaskStopService.layerWorker.pipe(
+  Layer.provide(Layer.merge(layerOrchestratorProvided, ThreadTaskStopStore.layer)),
+);
+const layerThreadTaskStopServiceBase = ThreadTaskStopService.layer.pipe(
+  Layer.provide(Layer.merge(layerOrchestratorProvided, ThreadTaskStopStore.layer)),
+);
+const layerThreadTaskStopServiceProvided = ThreadTaskStopService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      layerOrchestratorProvided,
+      ThreadTaskStopStore.layer,
+      layerScheduledTaskProvided,
+    ),
+  ),
+);
 const layerEffectWorkerProvided = EffectWorker.layer.pipe(
-  Layer.provide(Layer.merge(layerStores, layerEffectExecutorProvided)),
+  Layer.provide(
+    Layer.mergeAll(layerStores, layerEffectExecutorProvided, layerThreadTaskStopWorkerProvided),
+  ),
 );
 const layerProviderRuntimeRecoveryProvided = ProviderRuntimeRecoveryService.layer.pipe(
   Layer.provide(
@@ -394,6 +413,7 @@ const layerProviderRuntimeRecoveryProvided = ProviderRuntimeRecoveryService.laye
       layerEventSink,
       IdAllocator.layer,
       ProjectionStore.layer,
+      ThreadTaskStopStore.layer,
     ),
   ),
 );
@@ -419,6 +439,9 @@ export const layer = Layer.mergeAll(
   layerMcpAppRequestsProvided,
   layerMcpSignInProvided,
   layerThreadManagementProvided,
+  ThreadTaskStopStore.layer,
+  layerThreadTaskStopWorkerProvided,
+  layerThreadTaskStopServiceBase,
   layerEffectWorkerProvided,
   layerProviderSessionManagerProvided,
   layerProviderAuthServiceProvided,
@@ -452,6 +475,7 @@ export const layerProduction = Layer.mergeAll(
   layerManagedProjectFoldersProvided,
   layerThreadLaunchProvided,
   layerScheduledTaskProvided,
+  layerThreadTaskStopServiceProvided,
   layerScratchThreadPromotionProvided,
   layerSecretRequestsProvided,
   GuestShareService.layer.pipe(

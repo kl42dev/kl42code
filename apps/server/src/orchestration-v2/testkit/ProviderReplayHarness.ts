@@ -70,6 +70,8 @@ import * as TurnItemPositionStore from "../TurnItemPositionStore.ts";
 import * as RuntimeRequestService from "../RuntimeRequestService.ts";
 import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
 import * as ThreadForkService from "../ThreadForkService.ts";
+import * as ThreadTaskStopService from "../ThreadTaskStopService.ts";
+import { ThreadTaskStopStore } from "../ThreadTaskStopStore.ts";
 import {
   runOrchestratorV2Scenario,
   type OrchestratorV2ScenarioStepError,
@@ -311,6 +313,9 @@ export function layerWithRegistry<Error>(
   | ProviderSessionManager.ProviderSessionManagerV2
   | CommandOutputRecorder.CommandOutputRecorder
   | ThreadCommandExecutor.ThreadCommandExecutor
+  | ThreadTaskStopStore
+  | ThreadTaskStopService.ThreadTaskStopService
+  | ThreadTaskStopService.ThreadTaskStopWorker
   | ServerSettings.ServerSettingsService,
   Error | MigrationError | PlatformError.PlatformError | SqlError
 > {
@@ -587,14 +592,28 @@ export function layerWithRegistry<Error>(
       ),
     ),
   );
+  const layerThreadTaskStopStoreProvided = ThreadTaskStopStore.layer.pipe(
+    Layer.provide(layerDatabase),
+  );
+  const layerThreadTaskStopWorkerProvided = ThreadTaskStopService.layerWorker.pipe(
+    Layer.provide(Layer.merge(layerOrchestratorProvided, layerThreadTaskStopStoreProvided)),
+  );
+  const layerThreadTaskStopServiceProvided = ThreadTaskStopService.layer.pipe(
+    Layer.provide(Layer.merge(layerOrchestratorProvided, layerThreadTaskStopStoreProvided)),
+  );
   const layerEffectWorkerProvided = EffectWorker.layer.pipe(
-    Layer.provide(Layer.merge(layerStores, layerEffectExecutorProvided)),
+    Layer.provide(
+      Layer.mergeAll(layerStores, layerEffectExecutorProvided, layerThreadTaskStopWorkerProvided),
+    ),
   );
   const layerReplayRuntime = Layer.mergeAll(
     layerServerSettings,
     layerEffectOutboxProvided,
     layerOrchestratorProvided,
     layerProviderSessionManagerProvided,
+    layerThreadTaskStopStoreProvided,
+    layerThreadTaskStopWorkerProvided,
+    layerThreadTaskStopServiceProvided,
     layerEffectWorkerProvided,
     layerEventSinkProvided,
     layerContinuationWorkerProvided,
@@ -626,6 +645,7 @@ export function layerWithRegistry<Error>(
               layerEventSinkProvided,
               IdAllocator.layer,
               layerServerSettings,
+              layerThreadTaskStopStoreProvided,
             ),
           ),
         )

@@ -157,6 +157,14 @@ export interface ThreadTaskStopChangeEvent {
   readonly operationId: ThreadTaskRequestId;
 }
 
+/** @public Outcome transition result returned from an in-transaction update. */
+export interface RecordThreadTaskOutcomeInTxResult {
+  readonly updated: boolean;
+  readonly currentOutcome: ThreadTaskOutcomeV1;
+  readonly changedOps: ReadonlyArray<ThreadTaskStopChangeEvent>;
+  readonly notifyAvailable: boolean;
+}
+
 /** @public Service contract for ThreadTaskStopStore. */
 export interface ThreadTaskStopStoreShape {
   readonly isThreadLive: (threadId: ThreadId) => Effect.Effect<boolean, ThreadTasksError>;
@@ -200,6 +208,16 @@ export interface ThreadTaskStopStoreShape {
     readonly ordinal: number;
     readonly workerId: string;
   }) => Effect.Effect<boolean, ThreadTasksError>;
+  readonly recordOutcomeInTransaction: (input: {
+    readonly operationId: ThreadTaskRequestId;
+    readonly ordinal: number;
+    readonly outcome: ThreadTaskOutcomeV1;
+    readonly source: "acceptance" | "evidence" | "reconcile";
+    readonly retryAt?: DateTime.Utc;
+  }) => Effect.Effect<RecordThreadTaskOutcomeInTxResult, ThreadTasksError>;
+  readonly notifyOutcomeRecorded: (
+    result: RecordThreadTaskOutcomeInTxResult,
+  ) => Effect.Effect<void>;
   readonly recordOutcome: (input: {
     readonly operationId: ThreadTaskRequestId;
     readonly ordinal: number;
@@ -822,6 +840,148 @@ export class ThreadTaskStopStore extends Context.Service<
           });
         });
 
+        const recordOutcomeInTransaction: ThreadTaskStopStoreShape["recordOutcomeInTransaction"] =
+          Effect.fn("ThreadTaskStopStore.recordOutcomeInTransaction")(function* ({
+            operationId,
+            ordinal,
+            outcome,
+            source,
+            retryAt,
+          }) {
+            const nowIso = DateTime.formatIso(yield* DateTime.now);
+            const retryAtIso = retryAt !== undefined ? DateTime.formatIso(retryAt) : undefined;
+            const nextOutcomeJson = encodeOutcomeJson(outcome);
+            const terminal = isTerminalThreadTaskOutcome(outcome);
+
+            const rows = yield* sql<TargetRow>`
+                SELECT *
+                FROM orchestration_v2_thread_task_stop_targets
+                WHERE operation_id = ${operationId}
+                  AND ordinal = ${ordinal}
+              `;
+            const currentRow = rows[0];
+            if (currentRow === undefined) {
+              return yield* new ThreadTasksError({ reason: "receipt_not_found" });
+            }
+            const currentOutcome = yield* decodeOutcomeJson(currentRow.outcome_json);
+
+            // Terminal evidence is monotonic: neither acceptance nor later updates may regress it.
+            if (currentRow.phase === "settled" || isTerminalThreadTaskOutcome(currentOutcome)) {
+              return {
+                updated: false,
+                currentOutcome,
+                changedOps: [] as ReadonlyArray<ThreadTaskStopChangeEvent>,
+                notifyAvailable: false,
+              };
+            }
+
+            if (
+              source === "acceptance" &&
+              outcome.state === "accepted" &&
+              currentOutcome.state === "outstanding"
+            ) {
+              return {
+                updated: false,
+                currentOutcome,
+                changedOps: [] as ReadonlyArray<ThreadTaskStopChangeEvent>,
+                notifyAvailable: false,
+              };
+            }
+
+            const nextPhase: ThreadTaskStopTargetPhase = terminal
+              ? "settled"
+              : retryAtIso !== undefined
+                ? "pending"
+                : "issued";
+
+            if (
+              currentRow.phase === nextPhase &&
+              currentRow.outcome_json === nextOutcomeJson &&
+              currentRow.lease_owner === null &&
+              (retryAtIso === undefined || currentRow.available_at === retryAtIso)
+            ) {
+              return {
+                updated: false,
+                currentOutcome,
+                changedOps: [] as ReadonlyArray<ThreadTaskStopChangeEvent>,
+                notifyAvailable: false,
+              };
+            }
+
+            yield* sql`
+                UPDATE orchestration_v2_thread_task_stop_targets
+                SET
+                  phase = ${nextPhase},
+                  outcome_state = ${outcome.state},
+                  outcome_json = ${nextOutcomeJson},
+                  available_at = ${retryAtIso ?? currentRow.available_at},
+                  lease_owner = NULL,
+                  lease_expires_at = NULL,
+                  updated_at = ${nowIso},
+                  settled_at = ${terminal ? nowIso : null}
+                WHERE operation_id = ${operationId}
+                  AND ordinal = ${ordinal}
+              `;
+
+            yield* recomputeOperationHeaderInTx(operationId, nowIso);
+            const changedOps: Array<ThreadTaskStopChangeEvent> = [
+              { threadId: ThreadId.make(currentRow.thread_id), operationId },
+            ];
+
+            // Propagate outcome updates to coalesced followers referencing this leader.
+            const followers = yield* sql<{
+              readonly operation_id: string;
+              readonly ordinal: number;
+              readonly thread_id: string;
+            }>`
+                SELECT operation_id, ordinal, thread_id
+                FROM orchestration_v2_thread_task_stop_targets
+                WHERE leader_operation_id = ${operationId}
+                  AND leader_ordinal = ${ordinal}
+                  AND phase != 'settled'
+              `;
+            const followerOps = new Map<ThreadTaskRequestId, ThreadId>();
+            for (const follower of followers) {
+              const followerOpId = follower.operation_id as ThreadTaskRequestId;
+              yield* sql`
+                  UPDATE orchestration_v2_thread_task_stop_targets
+                  SET
+                    phase = ${terminal ? "settled" : "issued"},
+                    outcome_state = ${outcome.state},
+                    outcome_json = ${nextOutcomeJson},
+                    updated_at = ${nowIso},
+                    settled_at = ${terminal ? nowIso : null}
+                  WHERE operation_id = ${followerOpId}
+                    AND ordinal = ${follower.ordinal}
+                    AND phase != 'settled'
+                `;
+              followerOps.set(followerOpId, ThreadId.make(follower.thread_id));
+            }
+            for (const [followerOpId, followerThreadId] of followerOps) {
+              yield* recomputeOperationHeaderInTx(followerOpId, nowIso);
+              changedOps.push({ threadId: followerThreadId, operationId: followerOpId });
+            }
+
+            return {
+              updated: true,
+              currentOutcome: outcome,
+              changedOps,
+              notifyAvailable: !terminal && retryAtIso !== undefined,
+            };
+          }, Effect.mapError(toThreadTasksError));
+
+        const notifyOutcomeRecorded: ThreadTaskStopStoreShape["notifyOutcomeRecorded"] = Effect.fn(
+          "ThreadTaskStopStore.notifyOutcomeRecorded",
+        )(function* (result) {
+          if (!result.updated) return;
+          if (result.notifyAvailable) {
+            yield* notifyAvailable;
+          }
+          for (const event of result.changedOps) {
+            yield* publishChange(event);
+          }
+        });
+
         const hidesSchedulesFor = (audience: ThreadTaskAudience): boolean =>
           audience === "viewer" || audience === "trusted-operator";
 
@@ -1146,6 +1306,7 @@ export class ThreadTaskStopStore extends Context.Service<
                         OR (
                           phase = 'claimed'
                           AND target_kind IN ('local_delegate', 'remote_delegate', 'composer')
+                          AND NOT (target_kind = 'local_delegate' AND action = 'interruptDelegatedTurn')
                           AND lease_expires_at IS NOT NULL
                           AND lease_expires_at <= ${nowIso}
                         )
@@ -1172,6 +1333,7 @@ export class ThreadTaskStopStore extends Context.Service<
                         OR (
                           phase = 'claimed'
                           AND target_kind IN ('local_delegate', 'remote_delegate', 'composer')
+                          AND NOT (target_kind = 'local_delegate' AND action = 'interruptDelegatedTurn')
                           AND lease_expires_at IS NOT NULL
                           AND lease_expires_at <= ${nowIso}
                         )
@@ -1216,6 +1378,7 @@ export class ThreadTaskStopStore extends Context.Service<
                   OR (
                     phase = 'claimed'
                     AND target_kind IN ('local_delegate', 'remote_delegate', 'composer')
+                    AND NOT (target_kind = 'local_delegate' AND action = 'interruptDelegatedTurn')
                     AND lease_expires_at IS NOT NULL
                   )
                 )
@@ -1288,143 +1451,15 @@ export class ThreadTaskStopStore extends Context.Service<
               .pipe(Effect.mapError(mapUnavailable));
           }),
 
-          recordOutcome: Effect.fn("ThreadTaskStopStore.recordOutcome")(function* ({
-            operationId,
-            ordinal,
-            outcome,
-            source,
-            retryAt,
-          }) {
-            const nowIso = DateTime.formatIso(yield* DateTime.now);
-            const retryAtIso = retryAt !== undefined ? DateTime.formatIso(retryAt) : undefined;
-            const nextOutcomeJson = encodeOutcomeJson(outcome);
-            const terminal = isTerminalThreadTaskOutcome(outcome);
+          recordOutcomeInTransaction,
 
+          notifyOutcomeRecorded,
+
+          recordOutcome: Effect.fn("ThreadTaskStopStore.recordOutcome")(function* (input) {
             const result = yield* sql
-              .withTransaction(
-                Effect.gen(function* () {
-                  const rows = yield* sql<TargetRow>`
-                    SELECT *
-                    FROM orchestration_v2_thread_task_stop_targets
-                    WHERE operation_id = ${operationId}
-                      AND ordinal = ${ordinal}
-                  `;
-                  const currentRow = rows[0];
-                  if (currentRow === undefined) {
-                    return yield* new ThreadTasksError({ reason: "receipt_not_found" });
-                  }
-                  const currentOutcome = yield* decodeOutcomeJson(currentRow.outcome_json);
-
-                  // Terminal evidence is monotonic: neither acceptance nor later updates may regress it.
-                  if (
-                    currentRow.phase === "settled" ||
-                    isTerminalThreadTaskOutcome(currentOutcome)
-                  ) {
-                    return {
-                      updated: false,
-                      currentOutcome,
-                      changedOps: [] as Array<ThreadTaskStopChangeEvent>,
-                    };
-                  }
-
-                  if (
-                    source === "acceptance" &&
-                    outcome.state === "accepted" &&
-                    currentOutcome.state === "outstanding"
-                  ) {
-                    return {
-                      updated: false,
-                      currentOutcome,
-                      changedOps: [] as Array<ThreadTaskStopChangeEvent>,
-                    };
-                  }
-
-                  const nextPhase: ThreadTaskStopTargetPhase = terminal
-                    ? "settled"
-                    : retryAtIso !== undefined
-                      ? "pending"
-                      : "issued";
-
-                  if (
-                    currentRow.phase === nextPhase &&
-                    currentRow.outcome_json === nextOutcomeJson &&
-                    currentRow.lease_owner === null &&
-                    (retryAtIso === undefined || currentRow.available_at === retryAtIso)
-                  ) {
-                    return {
-                      updated: false,
-                      currentOutcome,
-                      changedOps: [] as Array<ThreadTaskStopChangeEvent>,
-                    };
-                  }
-
-                  yield* sql`
-                    UPDATE orchestration_v2_thread_task_stop_targets
-                    SET
-                      phase = ${nextPhase},
-                      outcome_state = ${outcome.state},
-                      outcome_json = ${nextOutcomeJson},
-                      available_at = ${retryAtIso ?? currentRow.available_at},
-                      lease_owner = NULL,
-                      lease_expires_at = NULL,
-                      updated_at = ${nowIso},
-                      settled_at = ${terminal ? nowIso : null}
-                    WHERE operation_id = ${operationId}
-                      AND ordinal = ${ordinal}
-                  `;
-
-                  yield* recomputeOperationHeaderInTx(operationId, nowIso);
-                  const changedOps: Array<ThreadTaskStopChangeEvent> = [
-                    { threadId: ThreadId.make(currentRow.thread_id), operationId },
-                  ];
-
-                  // Propagate outcome updates to coalesced followers referencing this leader.
-                  const followers = yield* sql<{
-                    readonly operation_id: string;
-                    readonly ordinal: number;
-                    readonly thread_id: string;
-                  }>`
-                    SELECT operation_id, ordinal, thread_id
-                    FROM orchestration_v2_thread_task_stop_targets
-                    WHERE leader_operation_id = ${operationId}
-                      AND leader_ordinal = ${ordinal}
-                      AND phase != 'settled'
-                  `;
-                  const followerOps = new Map<ThreadTaskRequestId, ThreadId>();
-                  for (const follower of followers) {
-                    const followerOpId = follower.operation_id as ThreadTaskRequestId;
-                    yield* sql`
-                      UPDATE orchestration_v2_thread_task_stop_targets
-                      SET
-                        phase = ${terminal ? "settled" : "issued"},
-                        outcome_state = ${outcome.state},
-                        outcome_json = ${nextOutcomeJson},
-                        updated_at = ${nowIso},
-                        settled_at = ${terminal ? nowIso : null}
-                      WHERE operation_id = ${followerOpId}
-                        AND ordinal = ${follower.ordinal}
-                        AND phase != 'settled'
-                    `;
-                    followerOps.set(followerOpId, ThreadId.make(follower.thread_id));
-                  }
-                  for (const [followerOpId, followerThreadId] of followerOps) {
-                    yield* recomputeOperationHeaderInTx(followerOpId, nowIso);
-                    changedOps.push({ threadId: followerThreadId, operationId: followerOpId });
-                  }
-
-                  return { updated: true, currentOutcome: outcome, changedOps };
-                }),
-              )
+              .withTransaction(recordOutcomeInTransaction(input))
               .pipe(Effect.mapError(toThreadTasksError));
-
-            if (result.updated) {
-              if (!terminal && retryAtIso !== undefined) {
-                yield* notifyAvailable;
-              }
-              for (const event of result.changedOps) {
-                yield* publishChange(event);
-              }
-            }
+            yield* notifyOutcomeRecorded(result);
             return { updated: result.updated, currentOutcome: result.currentOutcome };
           }),
 
@@ -1529,7 +1564,12 @@ export class ThreadTaskStopStore extends Context.Service<
                       const kind = row.target_kind as ThreadTaskStopTargetKind;
                       const phase = row.phase as ThreadTaskStopTargetPhase;
 
-                      if (kind === "provider" || kind === "force") {
+                      const isProcessBoundLocal =
+                        kind === "provider" ||
+                        kind === "force" ||
+                        (kind === "local_delegate" && row.action === "interruptDelegatedTurn");
+
+                      if (isProcessBoundLocal) {
                         if (phase === "pending") {
                           const changed = yield* applyLeaderTransition(
                             row,

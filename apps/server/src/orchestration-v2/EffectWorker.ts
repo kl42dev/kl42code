@@ -30,6 +30,7 @@ import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import { ThreadTaskStopWorker } from "./ThreadTaskStopService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 
@@ -836,6 +837,7 @@ export const layerWithOptions = (
     Effect.gen(function* () {
       const outbox = yield* EffectOutbox.EffectOutboxV2;
       const executor = yield* OrchestrationEffectExecutorV2;
+      const stopWorkerOpt = yield* Effect.serviceOption(ThreadTaskStopWorker);
       const workerId = options.workerId ?? `orchestration-v2:${process.pid}`;
       const maxAttempts = Math.max(1, options.maxAttempts ?? 5);
       const wasCancelled = (effectId: string) =>
@@ -944,6 +946,9 @@ export const layerWithOptions = (
           if (Exit.isFailure(claimExit)) return yield* Effect.failCause(claimExit.cause);
           const claimed = claimExit.value;
           if (Option.isNone(claimed)) {
+            if (Option.isSome(stopWorkerOpt) && filter.excludeRestartContinuations !== true) {
+              return yield* stopWorkerOpt.value.runOnce;
+            }
             return false;
           }
           const effect = claimed.value;
@@ -1044,13 +1049,26 @@ export const layerWithOptions = (
       );
 
       return OrchestrationEffectWorkerV2.of({
-        awaitWork: outbox.awaitAvailable,
+        awaitWork: Option.match(stopWorkerOpt, {
+          onNone: () => outbox.awaitAvailable,
+          onSome: (stopWorker) => Effect.raceFirst(outbox.awaitAvailable, stopWorker.awaitWork),
+        }),
         runOnce,
         runRecoveryOnce: runOnce({ excludeRestartContinuations: true }),
         // Idle workers poll this; a span per poll would bury useful traces.
         nextClaimableAt: Effect.fnUntraced(
           function* (input) {
-            return yield* outbox.nextClaimableAt(input);
+            const outboxNext = yield* outbox.nextClaimableAt(input);
+            if (Option.isNone(stopWorkerOpt)) {
+              return outboxNext;
+            }
+            const stopNext = yield* stopWorkerOpt.value.nextClaimableAt;
+            if (Option.isNone(outboxNext)) return stopNext;
+            if (Option.isNone(stopNext)) return outboxNext;
+            return DateTime.toEpochMillis(outboxNext.value) <=
+              DateTime.toEpochMillis(stopNext.value)
+              ? outboxNext
+              : stopNext;
           },
           Effect.mapError(
             (cause) =>
