@@ -3316,7 +3316,7 @@ it.effect("records a provider's input rejection at turn start in the terminal er
 );
 
 it.effect(
-  "merges validated context policy evidence from ProviderAdapterTurnStartError and filters stale generations",
+  "merges validated context policy evidence from ProviderAdapterTurnStartError and preserves current evidence when stale",
   () =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
@@ -3330,7 +3330,15 @@ it.effect(
         basis,
         resolution: { status: "ready", target: { mode: "threshold", atTokens: 60_000 } },
       };
-      const runCase = (key: string, attachmentGeneration: string) =>
+      const runCase = (
+        key: string,
+        attachmentGeneration: string,
+        options?: {
+          readonly currentRevision?: CommandId;
+          readonly currentTokens?: number;
+          readonly clearUsageOnError?: boolean;
+        },
+      ) =>
         captureRootRunTermination({
           key,
           shouldFinalizeRun: () => Effect.succeed(true),
@@ -3353,9 +3361,18 @@ it.effect(
               lastRunOrdinal: 1,
               handoffIds: [],
               forkedFrom: null,
+              contextUsage: {
+                usedTokens: 12_000,
+                maxTokens: 200_000,
+                percentUsed: 6,
+                recordedAt: DateTime.formatIso(now),
+              },
               contextPolicyBinding: {
-                key: { source: "thread", revision: CommandId.make("cmd:old") },
-                threadRevision: CommandId.make("cmd:old"),
+                key: {
+                  source: "thread",
+                  revision: options?.currentRevision ?? CommandId.make("cmd:old"),
+                },
+                threadRevision: options?.currentRevision ?? CommandId.make("cmd:old"),
                 basis,
                 attachment: {
                   providerSessionId: ProviderSessionId.make(`session:${key}`),
@@ -3363,7 +3380,10 @@ it.effect(
                   nativeThreadId: "native-1",
                   generation: "gen-current",
                 },
-                result: { status: "applied", target: { mode: "threshold", atTokens: 30_000 } },
+                result: {
+                  status: "applied",
+                  target: { mode: "threshold", atTokens: options?.currentTokens ?? 30_000 },
+                },
               },
               contextPolicyNegotiation: {
                 attachment: {
@@ -3389,6 +3409,7 @@ it.effect(
                 runId: turnInput.runId,
                 providerThread: {
                   ...withoutNegotiation,
+                  ...(options?.clearUsageOnError === true ? { contextUsage: null } : {}),
                   contextPolicyBinding: {
                     key: policy.key,
                     threadRevision: revision,
@@ -3420,14 +3441,22 @@ it.effect(
         assert.isUndefined(validPersisted.payload.contextPolicyNegotiation);
       }
 
-      const stale = yield* runCase("start-failure:binding-stale-gen", "gen-stale");
+      const stale = yield* runCase("start-failure:binding-stale-gen", "gen-stale", {
+        currentRevision: revision,
+        currentTokens: 60_000,
+        clearUsageOnError: true,
+      });
       const stalePersisted = stale.finalEvents.find(
         (event) => event.type === "provider-thread.updated",
       );
       assert.equal(stalePersisted?.type, "provider-thread.updated");
       if (stalePersisted?.type === "provider-thread.updated") {
-        assert.isUndefined(stalePersisted.payload.contextPolicyBinding);
-        assert.isUndefined(stalePersisted.payload.contextPolicyNegotiation);
+        assert.deepInclude(stalePersisted.payload.contextPolicyBinding, {
+          threadRevision: revision,
+          result: { status: "applied", target: { mode: "threshold", atTokens: 60_000 } },
+        });
+        assert.isDefined(stalePersisted.payload.contextPolicyNegotiation);
+        assert.equal(stalePersisted.payload.contextUsage?.maxTokens, 200_000);
       }
     }),
 );

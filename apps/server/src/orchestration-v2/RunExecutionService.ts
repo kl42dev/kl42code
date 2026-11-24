@@ -9,6 +9,8 @@ import {
   type ModelSelection,
   type NodeId,
   type OrchestrationV2AppThread,
+  type ContextPolicyBinding,
+  type ContextPolicyNegotiation,
   type ContextPolicySnapshot,
   type OrchestrationV2CheckpointScope,
   type OrchestrationV2DomainEvent,
@@ -48,10 +50,7 @@ import * as ActivePrompts from "../provider/ActivePrompts.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CheckpointService from "./CheckpointService.ts";
-import {
-  filterContextPolicyEvidence,
-  matchesContextPolicyAttachment,
-} from "./ContextPolicyAttachment.ts";
+import { matchesContextPolicyAttachment } from "./ContextPolicyAttachment.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -643,38 +642,42 @@ function mergeTurnStartFailureProviderThread(
     updated.nativeThreadRef?.nativeId !== current.nativeThreadRef?.nativeId
   )
     return current;
-  const {
-    contextPolicyBinding: _binding,
-    contextPolicyNegotiation: _negotiation,
-    ...base
-  } = current;
-  const merged: OrchestrationV2ProviderThread = {
-    ...base,
-    ...(updated.contextUsage === null ? { contextUsage: null } : {}),
-    ...(updated.contextPolicyBinding === undefined
-      ? {}
-      : { contextPolicyBinding: updated.contextPolicyBinding }),
-    ...(updated.contextPolicyNegotiation === undefined
-      ? {}
-      : { contextPolicyNegotiation: updated.contextPolicyNegotiation }),
-  };
-  return filterContextPolicyEvidence(merged, (evidence) => {
+  const { contextPolicyBinding: incomingBinding, contextPolicyNegotiation: incomingNegotiation } =
+    updated;
+  if (incomingBinding === undefined && incomingNegotiation === undefined) return current;
+  const targetUsage = updated.contextUsage === null ? null : current.contextUsage;
+  const isValidEvidence = (evidence: ContextPolicyBinding | ContextPolicyNegotiation): boolean => {
     const { attachment, basis } = evidence;
     return (
-      !("quality" in evidence) &&
       input.contextPolicyGeneration !== undefined &&
       attachment.generation === input.contextPolicyGeneration &&
-      matchesContextPolicyAttachment(attachment, merged) &&
+      matchesContextPolicyAttachment(attachment, current) &&
       (basis.windowTokens === undefined ||
-        merged.contextUsage?.maxTokens === undefined ||
-        basis.windowTokens === merged.contextUsage.maxTokens) &&
+        targetUsage?.maxTokens === undefined ||
+        basis.windowTokens === targetUsage.maxTokens) &&
       (input.contextPolicy === undefined ||
         (modelSelectionsEqual(basis.modelSelection, input.contextPolicy.basis.modelSelection) &&
           (!("result" in evidence) ||
             (evidence.threadRevision === input.contextPolicy.threadRevision &&
               Equal.equals(evidence.key, input.contextPolicy.key)))))
     );
-  });
+  };
+  if (
+    (incomingBinding !== undefined && !isValidEvidence(incomingBinding)) ||
+    (incomingNegotiation !== undefined && !isValidEvidence(incomingNegotiation))
+  )
+    return current;
+  const {
+    contextPolicyBinding: _binding,
+    contextPolicyNegotiation: _negotiation,
+    ...base
+  } = current;
+  return {
+    ...base,
+    ...(updated.contextUsage === null ? { contextUsage: null } : {}),
+    ...(incomingBinding === undefined ? {} : { contextPolicyBinding: incomingBinding }),
+    ...(incomingNegotiation === undefined ? {} : { contextPolicyNegotiation: incomingNegotiation }),
+  };
 }
 
 export class RunExecutionIngestError extends Schema.TaggedError<RunExecutionIngestError>()(
