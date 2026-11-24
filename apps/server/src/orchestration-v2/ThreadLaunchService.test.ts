@@ -150,6 +150,7 @@ interface HarnessOptions {
   readonly generateTitle?: TextGeneration.TextGeneration["Service"]["generateThreadTitle"];
   readonly generateBranchName?: TextGeneration.TextGeneration["Service"]["generateBranchName"];
   readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
+  readonly orchestratorSettings?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly getLaunchSettings?: ServerSettings.ServerSettingsService["Service"]["getSettings"];
   readonly providers?: ReadonlyArray<ServerProvider>;
   readonly git?: Partial<GitWorkflow.GitWorkflowService["Service"]>;
@@ -169,7 +170,7 @@ function makeHarness(options: HarnessOptions = {}) {
     {
       databaseLayer: layerDatabase,
       runEffectWorker: false,
-      serverSettings: options.serverSettings,
+      serverSettings: options.orchestratorSettings,
     },
   );
   const layerServerSettings = ServerSettings.layerTest(options.serverSettings);
@@ -395,7 +396,7 @@ it.effect.each(
   "attributes $createdBy-configured automations in $target threads without changing their prompt",
   ({ target, createdBy }) => {
     const harness = makeHarness({
-      serverSettings: {
+      orchestratorSettings: {
         projectSettingsOverrides: {
           [projectId]: { contextPolicy: { mode: "off" }, contextPolicyRevision: "saved-default" },
         },
