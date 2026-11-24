@@ -1107,7 +1107,9 @@ const make = Effect.gen(function* () {
             )?.inputText ??
             record.plans.find(({ inputText }) => inputText !== undefined)?.inputText);
       const seedText =
-        record.seed?.format === "text" && typeof record.seed.payload === "string"
+        targetMethod === record.receipt.method &&
+        record.seed?.format === "text" &&
+        typeof record.seed.payload === "string"
           ? record.seed.payload
           : undefined;
       return {

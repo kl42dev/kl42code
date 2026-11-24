@@ -3687,6 +3687,9 @@ effectIt.effect(
         inputText: "Promotion replay preview",
         seedText: "Fixture seed.",
       });
+      expect(yield* service.details({ threadId, receiptId, method: "soft" }, human)).toEqual({
+        receiptId,
+      });
       expect({
         cutDetails,
         queueHeldAfterRetry: queuedAfterRetry.queueHeld,
