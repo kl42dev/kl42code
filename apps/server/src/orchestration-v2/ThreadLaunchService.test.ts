@@ -388,6 +388,31 @@ function launchInput(input: {
   };
 }
 
+it.effect("returns the inherited project context policy when launching a thread", () => {
+  const harness = makeHarness({
+    orchestratorSettings: {
+      projectSettingsOverrides: {
+        [projectId]: { contextPolicy: { mode: "off" }, contextPolicyRevision: "saved-default" },
+      },
+    },
+  });
+  return Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const { threadId, projection } = yield* launches.launch(
+      launchInput({ command: "command:inherit-on-launch", thread: "thread:inherit-on-launch" }),
+    );
+    const { projection: snapshot } = yield* threads.getThreadSnapshotWindow(threadId, {
+      rowLimit: 1,
+    });
+    assert.deepEqual(snapshot.effectiveContextPolicy, {
+      key: { source: "project", projectId, revision: "saved-default" },
+      policy: { mode: "off" },
+    });
+    assert.deepEqual(projection.effectiveContextPolicy, snapshot.effectiveContextPolicy);
+  }).pipe(Effect.provide(harness.layer));
+});
+
 it.effect.each(
   (["new", "existing"] as const).flatMap((target) =>
     (["user", "agent"] as const).map((createdBy) => ({ target, createdBy })),

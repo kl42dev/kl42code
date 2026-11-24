@@ -727,11 +727,6 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const getThreadProjection: ThreadManagementServiceShape["getThreadProjection"] = (threadId) =>
-    ensureProjectionTranscript(threadId).pipe(
-      Effect.andThen(orchestrator.getThreadProjection(threadId)),
-    );
-
   const getCheckpointContext: ThreadManagementServiceShape["getCheckpointContext"] = (threadId) =>
     ensureProjectionTranscript(threadId).pipe(
       Effect.andThen(orchestrator.getCheckpointContext(threadId)),
@@ -739,25 +734,33 @@ const make = Effect.gen(function* () {
 
   const withEffectiveContextPolicy = Effect.fn(
     "ThreadManagementService.withEffectiveContextPolicy",
+  )(function* (projection: OrchestrationV2ThreadProjection) {
+    const settings = yield* Effect.option(serverSettings.getSettings);
+    if (Option.isNone(settings)) return projection;
+    return {
+      ...projection,
+      effectiveContextPolicy: resolveEffectiveContextPolicy(projection.thread, settings.value),
+    };
+  });
+
+  const withEffectiveContextPolicySnapshot = Effect.fn(
+    "ThreadManagementService.withEffectiveContextPolicySnapshot",
   )(function* <Snapshot extends { readonly projection: OrchestrationV2ThreadProjection }>(
     snapshot: Snapshot,
   ) {
-    const settings = yield* Effect.option(serverSettings.getSettings);
-    if (Option.isNone(settings)) return snapshot;
-    const { projection } = snapshot;
-    return {
-      ...snapshot,
-      projection: {
-        ...projection,
-        effectiveContextPolicy: resolveEffectiveContextPolicy(projection.thread, settings.value),
-      },
-    };
+    return { ...snapshot, projection: yield* withEffectiveContextPolicy(snapshot.projection) };
   });
+
+  const getThreadProjection: ThreadManagementServiceShape["getThreadProjection"] = (threadId) =>
+    ensureProjectionTranscript(threadId).pipe(
+      Effect.andThen(orchestrator.getThreadProjection(threadId)),
+      Effect.flatMap(withEffectiveContextPolicy),
+    );
 
   const getThreadSnapshot: ThreadManagementServiceShape["getThreadSnapshot"] = (threadId) =>
     ensureProjectionTranscript(threadId).pipe(
       Effect.andThen(orchestrator.getThreadSnapshot(threadId)),
-      Effect.flatMap(withEffectiveContextPolicy),
+      Effect.flatMap(withEffectiveContextPolicySnapshot),
     );
   // Full-thread exports can otherwise hold every SQLite reader and stall ordinary thread opens.
   const transcriptExportPermits = yield* Semaphore.make(2);
@@ -802,7 +805,7 @@ const make = Effect.gen(function* () {
   ) =>
     ensureProjectionTranscript(threadId).pipe(
       Effect.andThen(orchestrator.getThreadSnapshotWindow(threadId, options)),
-      Effect.flatMap(withEffectiveContextPolicy),
+      Effect.flatMap(withEffectiveContextPolicySnapshot),
     );
 
   const assertDispatchTargetEnabled = (command: OrchestrationV2ServerCommand) => {
