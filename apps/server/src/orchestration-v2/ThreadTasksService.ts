@@ -115,7 +115,7 @@ export interface RemotePeerChildBatchObservation {
   readonly statuses?: ReadonlyMap<ThreadId, PeerThreadChildStatusV1>;
 }
 
-/** @public Optional peer child-status observer wired by the server layer without creating a peer cycle. */
+/** Optional peer child-status observer wired by the server layer without creating a peer cycle. */
 export class ThreadTasksRemoteChildObserver extends Context.Reference<{
   readonly observeBatch: (input: {
     readonly peerEnvironmentId: EnvironmentId;

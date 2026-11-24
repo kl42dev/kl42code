@@ -426,6 +426,9 @@ export const layer = Layer.mergeAll(
   layerProviderRuntimeRecoveryProvided,
   layerProjectionMaintenanceProvided,
   layerLegacyV1ThreadImporterProvided,
+  layerEventSink,
+  EffectOutbox.layer,
+  ProjectionStore.layer,
 );
 
 export const layerProduction = Layer.mergeAll(

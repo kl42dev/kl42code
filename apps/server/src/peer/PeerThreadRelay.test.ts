@@ -5,10 +5,16 @@ import {
   type OrchestrationV2StoredEvent,
   OrchestrationV2ThreadStreamItem,
   type PeerLinkThreadReadError,
+  PEER_LINK_THREAD_CHILD_STATUS_V1_ROUTE,
   PEER_LINK_THREAD_HISTORY_ROUTE,
   PEER_LINK_THREAD_ITEM_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
+  PEER_LINK_THREAD_TASKS_READ_V1_ROUTE,
+  PEER_THREAD_CHILD_STATUS_MAX_BODY_BYTES,
+  type PeerThreadChildStatusV1,
   ThreadId,
+  ThreadTasksFrameV1,
+  type ThreadTaskRequestId,
   TurnItemId,
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
@@ -20,6 +26,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -31,8 +38,12 @@ import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import { TestClock } from "effect/testing";
 
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
-import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { threadTasksSha256 } from "../orchestration-v2/ThreadTasksFraming.ts";
+import * as ThreadTasksService from "../orchestration-v2/ThreadTasksService.ts";
+import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as LinkThreadHttp from "./linkThreadHttp.ts";
 import * as PeerLinks from "./PeerLinks.ts";
@@ -40,7 +51,10 @@ import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./Peer
 import * as PeerThreadRelay from "./PeerThreadRelay.ts";
 
 const laptop = descriptorOf("environment-laptop", "Laptop");
-const box = descriptorOf("environment-box", "Box", { linkThreadStream: true });
+const box = descriptorOf("environment-box", "Box", {
+  linkThreadStream: true,
+  linkThreadTasksReadV1: true,
+});
 const boxThread = ThreadId.make("thread:box");
 const boxItem = TurnItemId.make("item:box");
 const input = { environmentId: box.environmentId, threadId: boxThread };
@@ -67,6 +81,21 @@ const archived = (sequence: number): OrchestrationV2StoredEvent => ({
 const serveBox = Effect.gen(function* () {
   const live = yield* Queue.unbounded<OrchestrationV2StoredEvent, Cause.Done>();
   const closed = yield* Deferred.make<void>();
+  const tasksClosed = yield* Deferred.make<void>();
+  const tasksLive = yield* Queue.unbounded<ThreadTasksFrameV1, Cause.Done>();
+  const childStatusInvalidations = yield* PubSub.unbounded<ThreadId>();
+  const childStatusesRef = yield* Ref.make<ReadonlyMap<ThreadId, PeerThreadChildStatusV1>>(
+    new Map(),
+  );
+  const childStatusCallsRef = yield* Ref.make<
+    ReadonlyArray<{
+      readonly parentEnvironmentId: EnvironmentId;
+      readonly parentThreadId: ThreadId;
+      readonly callerSessionId: string;
+      readonly childThreadIds: ReadonlyArray<ThreadId>;
+    }>
+  >([]);
+  let tasksEpochCounter = 0;
   const threads = Layer.mock(ThreadManagement.ThreadManagementService)({
     getThreadShell: (threadId) => Effect.succeed(threadId === boxThread ? boxShell : null),
     ensureLegacyTranscript: () => Effect.void,
@@ -78,12 +107,89 @@ const serveBox = Effect.gen(function* () {
       Effect.succeed({ snapshotSequence: 7, items: [], hasMoreHistory: false, nextCursor: cursor }),
     getTurnItem: () => Effect.succeed({ item: null }),
   });
+  const threadTasks = Layer.mock(ThreadTasksService.ThreadTasksService)({
+    subscribe: ({ owner, authority }) => {
+      tasksEpochCounter += 1;
+      const epoch =
+        `00000000-0000-4000-8000-${String(tasksEpochCounter).padStart(12, "0")}` as ThreadTaskRequestId;
+      const key = threadTasksSha256(["run", owner.environmentId, owner.threadId, "run:1"]);
+      const initial: ReadonlyArray<ThreadTasksFrameV1> = [
+        {
+          version: 1,
+          epoch,
+          revision: 1,
+          kind: "reset",
+          totalCount: 1,
+          ownerAvailability: "complete",
+        },
+        {
+          version: 1,
+          epoch,
+          revision: 1,
+          kind: "rows",
+          index: 0,
+          entries: [
+            {
+              kind: "row",
+              row: {
+                key,
+                kind: "run",
+                status: "running",
+                title: `audience:${authority.audience}`,
+                control: { kind: "readOnly", reason: "read_only" },
+              },
+            },
+          ],
+        },
+        {
+          version: 1,
+          epoch,
+          revision: 1,
+          kind: "ready",
+          totalCount: 1,
+          finalChunkIndex: 0,
+        },
+      ];
+      return Stream.concat(Stream.fromIterable(initial), Stream.fromQueue(tasksLive)).pipe(
+        Stream.ensuring(Deferred.succeed(tasksClosed, undefined)),
+      );
+    },
+  });
+  const projections = Layer.mock(ProjectionStore.ProjectionStoreV2)({
+    getDelegatedChildActiveStatus: (query) =>
+      Effect.gen(function* () {
+        yield* Ref.update(childStatusCallsRef, (calls) => [...calls, query]);
+        const current = yield* Ref.get(childStatusesRef);
+        return query.childThreadIds.map(
+          (childId): PeerThreadChildStatusV1 =>
+            current.get(childId) ?? { threadId: childId, status: "not_found" },
+        );
+      }),
+  });
+  const eventSink = Layer.mock(EventSink.EventSinkV2)({
+    tasksInvalidations: Stream.fromPubSub(childStatusInvalidations),
+  });
   const peer = yield* servePeer(box, Layer.empty, LinkThreadHttp.layer).pipe(
     Effect.provide(
-      Layer.merge(threads, Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({})),
+      Layer.mergeAll(
+        threads,
+        threadTasks,
+        projections,
+        eventSink,
+        Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({}),
+      ),
     ),
   );
-  return { ...peer, live, closed };
+  return {
+    ...peer,
+    live,
+    closed,
+    tasksLive,
+    tasksClosed,
+    childStatusesRef,
+    childStatusInvalidations,
+    childStatusCallsRef,
+  };
 });
 
 /** A, holding the link and relaying B's threads to its own clients. */
@@ -327,4 +433,295 @@ it.effect("gives up on an answer whose body never arrives", () =>
       expect(yield* Fiber.join(page)).toMatchObject({ reason: "rejected", label: "Box" });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "relays linked Tasks frames with linked audience, fresh epochs, capability gate, and unknown-detail compat",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* serveBox;
+        const a = yield* makeLaptop;
+        yield* linkTo(a.links, b, "read-only");
+
+        // 1. Live linked Tasks read succeeds with linked audience and tears down peer stream on unsubscribe.
+        const received = yield* Queue.unbounded<ThreadTasksFrameV1>();
+        const sub = yield* a.relay.subscribeTasks(input).pipe(
+          Stream.runForEach((frame) => Queue.offer(received, frame)),
+          Effect.forkScoped,
+        );
+        const firstReset = yield* Queue.take(received);
+        const firstRows = yield* Queue.take(received);
+        const firstReady = yield* Queue.take(received);
+        expect(firstReset.kind).toBe("reset");
+        expect(firstRows.kind).toBe("rows");
+        expect(firstReady.kind).toBe("ready");
+        if (firstRows.kind === "rows" && firstRows.entries[0]?.kind === "row") {
+          expect(firstRows.entries[0].row.title).toBe("audience:linked");
+          expect(firstRows.entries[0].row.control).toEqual({
+            kind: "readOnly",
+            reason: "read_only",
+          });
+        }
+        yield* Fiber.interrupt(sub);
+        yield* Deferred.await(b.tasksClosed);
+
+        // 2. Reconnect starts a fresh epoch.
+        const secondReset = yield* a.relay
+          .subscribeTasks(input)
+          .pipe(Stream.take(1), Stream.runCollect);
+        expect(secondReset[0]?.epoch).not.toBe(firstReset.epoch);
+
+        // 3. Peer without linkThreadTasksReadV1 (even with linkThreadStream: true) is rejected as incompatible without hitting HTTP.
+        yield* Ref.set(b.bearers, []);
+        yield* Ref.set(
+          b.descriptor,
+          descriptorOf("environment-box", "Box", { linkThreadStream: true }),
+        );
+        const compatErr = yield* a.relay.subscribeTasks(input).pipe(Stream.runHead, Effect.flip);
+        expect(compatErr).toMatchObject({ reason: "incompatible", label: "Box" });
+        expect(yield* Ref.get(b.bearers)).toEqual([]);
+        yield* Ref.set(b.descriptor, box);
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "intermediary Tasks relay strips unknown future optional details while preserving valid rows",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const a = yield* makeLaptop;
+        const futureEpoch = "00000000-0000-4000-8000-000000000099" as ThreadTaskRequestId;
+        const futureRowKey = threadTasksSha256(["future", "env", "t", "1"]);
+        const futureFrames = [
+          JSON.stringify({
+            version: 1,
+            epoch: futureEpoch,
+            revision: 1,
+            kind: "reset",
+            totalCount: 1,
+            ownerAvailability: "complete",
+          }),
+          JSON.stringify({
+            version: 1,
+            epoch: futureEpoch,
+            revision: 1,
+            kind: "rows",
+            index: 0,
+            entries: [
+              {
+                kind: "row",
+                row: {
+                  key: futureRowKey,
+                  kind: "run",
+                  status: "running",
+                  control: { kind: "readOnly", reason: "read_only" },
+                  navigation: { kind: "future_portal_v2", target: "mars" },
+                },
+              },
+            ],
+          }),
+          JSON.stringify({
+            version: 1,
+            epoch: futureEpoch,
+            revision: 1,
+            kind: "ready",
+            totalCount: 1,
+            finalChunkIndex: 0,
+          }),
+        ];
+        const newerOrigin = yield* servePeer(
+          descriptorOf("environment-newer", "Newer", {
+            linkThreadStream: true,
+            linkThreadTasksReadV1: true,
+          }),
+          Layer.empty,
+          HttpRouter.add(
+            "GET",
+            PEER_LINK_THREAD_TASKS_READ_V1_ROUTE,
+            Effect.succeed(
+              HttpServerResponse.stream(
+                Stream.fromIterable(futureFrames).pipe(
+                  Stream.map((frame) => `data: ${frame}\n\n`),
+                  Stream.concat(Stream.never),
+                  Stream.encodeText,
+                ),
+                { contentType: "text/event-stream" },
+              ),
+            ),
+          ),
+        );
+        yield* linkTo(a.links, newerOrigin, "read-only");
+        const relayedFuture = yield* a.relay
+          .subscribeTasks({
+            environmentId: EnvironmentId.make("environment-newer"),
+            threadId: boxThread,
+          })
+          .pipe(Stream.take(3), Stream.runCollect);
+        expect(relayedFuture.map((f) => f.kind)).toEqual(["reset", "rows", "ready"]);
+        const rowFrame = relayedFuture[1];
+        if (rowFrame?.kind === "rows" && rowFrame.entries[0]?.kind === "row") {
+          expect(rowFrame.entries[0].row.key).toBe(futureRowKey);
+          expect(rowFrame.entries[0].row.navigation).toBeUndefined();
+        }
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "streams POST peer child-status without local parent lookup, enforces 12 KiB / 128-id limits, and updates live",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* serveBox;
+        const a = yield* makeLaptop;
+        yield* linkTo(a.links, b, "read-only");
+
+        const parentThreadId = ThreadId.make("thread:remote-parent-not-on-box");
+        const childActive = ThreadId.make("thread:child-active");
+        const childIdle = ThreadId.make("thread:child-idle");
+        const childMismatch = ThreadId.make("thread:child-mismatch");
+        const childMissing = ThreadId.make("thread:child-missing");
+
+        yield* Ref.set(
+          b.childStatusesRef,
+          new Map<ThreadId, PeerThreadChildStatusV1>([
+            [
+              childActive,
+              { threadId: childActive, status: "active", activity: ["foreground", "watch"] },
+            ],
+            [childIdle, { threadId: childIdle, status: "idle" }],
+            [childMismatch, { threadId: childMismatch, status: "provenance_mismatch" }],
+          ]),
+        );
+
+        // 1. Live observer over PeerThreadRelay.layerThreadTasksRemoteChildObserver:
+        //    receives initial cut (without parentThreadId existing on peer B) and live updates on invalidation.
+        const observerLayer = PeerThreadRelay.layerThreadTasksRemoteChildObserver.pipe(
+          Layer.provide(
+            Layer.merge(
+              Layer.succeed(PeerThreadRelay.PeerThreadRelay, a.relay),
+              Layer.succeed(PeerLinks.PeerLinks, a.links),
+            ),
+          ),
+        );
+        const observerCtx = yield* Layer.build(observerLayer);
+        const observer = Context.get(
+          observerCtx,
+          ThreadTasksService.ThreadTasksRemoteChildObserver,
+        );
+
+        const observations =
+          yield* Queue.unbounded<ThreadTasksService.RemotePeerChildBatchObservation>();
+        const watchFiber = yield* observer
+          .observeBatch({
+            peerEnvironmentId: box.environmentId,
+            parentEnvironmentId: laptop.environmentId,
+            parentThreadId,
+            childThreadIds: [childActive, childIdle, childMismatch, childMissing],
+          })
+          .pipe(
+            Stream.runForEach((obs) => Queue.offer(observations, obs)),
+            Effect.forkScoped,
+          );
+
+        const firstObs = yield* Queue.take(observations);
+        expect(firstObs.availability).toBe("complete");
+        expect(firstObs.label).toBe("Box");
+        expect(firstObs.statuses?.get(childActive)).toEqual({
+          threadId: childActive,
+          status: "active",
+          activity: ["foreground", "watch"],
+        });
+        expect(firstObs.statuses?.get(childIdle)).toEqual({ threadId: childIdle, status: "idle" });
+        expect(firstObs.statuses?.get(childMismatch)).toEqual({
+          threadId: childMismatch,
+          status: "provenance_mismatch",
+        });
+        expect(firstObs.statuses?.get(childMissing)).toEqual({
+          threadId: childMissing,
+          status: "not_found",
+        });
+
+        // Verify callerSessionId was forwarded from the authenticated peer link session.
+        const calls = yield* Ref.get(b.childStatusCallsRef);
+        expect(calls).toHaveLength(1);
+        expect(calls[0]?.parentThreadId).toBe(parentThreadId);
+        expect(calls[0]?.callerSessionId).toBeTruthy();
+
+        // Update childIdle -> active and publish invalidation -> second observation arrives after pacing.
+        yield* Ref.update(b.childStatusesRef, (map) => {
+          const next = new Map(map);
+          next.set(childIdle, {
+            threadId: childIdle,
+            status: "active",
+            activity: ["pendingRequest"],
+          });
+          return next;
+        });
+        yield* PubSub.publish(b.childStatusInvalidations, childIdle);
+        yield* TestClock.adjust("1 millis");
+        yield* TestClock.adjust("300 millis");
+        const secondObs = yield* Queue.take(observations);
+        expect(secondObs.availability).toBe("complete");
+        expect(secondObs.statuses?.get(childIdle)).toEqual({
+          threadId: childIdle,
+          status: "active",
+          activity: ["pendingRequest"],
+        });
+        yield* Fiber.interrupt(watchFiber);
+
+        // 2. Direct HTTP boundary checks on POST /child-status/v1:
+        //    a) Raw body > 12 KiB is rejected with 413 payload_too_large BEFORE JSON parsing.
+        const linkBearer = `Bearer ${(yield* a.links.resolve(box.environmentId)).token}`;
+        const http = yield* HttpClient.HttpClient;
+        const oversizedNotEvenJson = "{".repeat(PEER_THREAD_CHILD_STATUS_MAX_BODY_BYTES + 64);
+        const tooLargeRes = yield* http.execute(
+          HttpClientRequest.post(`${b.url}${PEER_LINK_THREAD_CHILD_STATUS_V1_ROUTE}`).pipe(
+            HttpClientRequest.setHeaders({
+              authorization: linkBearer,
+              "content-type": "application/json",
+            }),
+            HttpClientRequest.bodyText(oversizedNotEvenJson, "application/json"),
+          ),
+        );
+        expect(tooLargeRes.status).toBe(413);
+
+        //    b) > 128 child IDs or duplicates are rejected with 400 invalid_request.
+        const tooManyIdsBody = JSON.stringify({
+          version: 1,
+          parentEnvironmentId: laptop.environmentId,
+          parentThreadId,
+          childThreadIds: Array.from({ length: 129 }, (_, i) => `c${i}`),
+        });
+        const tooManyRes = yield* http.execute(
+          HttpClientRequest.post(`${b.url}${PEER_LINK_THREAD_CHILD_STATUS_V1_ROUTE}`).pipe(
+            HttpClientRequest.setHeaders({
+              authorization: linkBearer,
+              "content-type": "application/json",
+            }),
+            HttpClientRequest.bodyText(tooManyIdsBody, "application/json"),
+          ),
+        );
+        expect(tooManyRes.status).toBe(400);
+
+        // 3. Peer without linkThreadTasksReadV1 maps to availability "unsupported" in the observer.
+        yield* Ref.set(
+          b.descriptor,
+          descriptorOf("environment-box", "Box", { linkThreadStream: true }),
+        );
+        const unsupportedObs = yield* observer
+          .observeBatch({
+            peerEnvironmentId: box.environmentId,
+            parentEnvironmentId: laptop.environmentId,
+            parentThreadId,
+            childThreadIds: [childActive],
+          })
+          .pipe(Stream.runHead);
+        expect(unsupportedObs._tag === "Some" ? unsupportedObs.value.availability : null).toBe(
+          "unsupported",
+        );
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
 );

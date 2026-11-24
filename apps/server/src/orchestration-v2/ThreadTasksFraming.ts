@@ -370,7 +370,6 @@ export function frameThreadTasksPatch(input: {
   return { frames, encodedBytes };
 }
 
-/** @public Used by peer child-status SSE route in Part 4. */
 export function framePeerChildStatuses(input: {
   readonly epoch: ThreadTaskRequestId;
   readonly revision: number;

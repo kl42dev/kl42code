@@ -16,6 +16,7 @@ import {
 import {
   TEAM_HOST_ACCESS_VERSION,
   TEAM_HOST_LINK_APPROVAL_VERSION,
+  type TeamHostProfile,
 } from "@t3tools/contracts/teamHostAccess";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
@@ -45,6 +46,7 @@ export function redactTeamHostHttpResponse(response: HttpServerResponse.HttpServ
 
 function teamHostDescriptor(
   environment: ExecutionEnvironmentDescriptor,
+  profile: TeamHostProfile,
 ): ExecutionEnvironmentDescriptor {
   return {
     ...environment,
@@ -55,6 +57,14 @@ function teamHostDescriptor(
       repositoryIdentity: environment.capabilities.repositoryIdentity,
       shellThreadFamilies: true,
       shellOlderSettled: true,
+      ...(environment.capabilities.threadTasksV1 === true ? { threadTasksV1: true } : {}),
+      ...(profile === "trusted-operator" && environment.capabilities.threadTaskActionsV1 === true
+        ? { threadTaskActionsV1: true }
+        : {}),
+      ...(profile === "trusted-operator" &&
+      environment.capabilities.remoteComposerStopReadV1 === true
+        ? { remoteComposerStopReadV1: true }
+        : {}),
     },
   };
 }
@@ -63,15 +73,16 @@ export function teamHostServerConfig(input: {
   readonly environment: ExecutionEnvironmentDescriptor;
   readonly auth: ServerAuthDescriptor;
   readonly serverTime: string;
+  readonly profile: TeamHostProfile;
   readonly operator?: {
     readonly settings: ServerSettings;
     readonly providers: ServerProviders;
   };
 }): ServerConfig {
-  const { environment, auth, operator, serverTime } = input;
+  const { environment, auth, operator, profile, serverTime } = input;
   const settings = operator?.settings;
   return {
-    environment: teamHostDescriptor(environment),
+    environment: teamHostDescriptor(environment, profile),
     auth: { ...auth, bootstrapMethods: [], sessionMethods: ["dpop-access-token"] },
     cwd: "/",
     keybindingsConfigPath: "/",
@@ -127,14 +138,17 @@ export function teamHostProviders(providers: ServerProviders): ServerProviders {
   }));
 }
 
-export function teamHostLifecycle(event: ServerLifecycleStreamEvent): ServerLifecycleStreamEvent {
+export function teamHostLifecycle(
+  event: ServerLifecycleStreamEvent,
+  profile: TeamHostProfile,
+): ServerLifecycleStreamEvent {
   switch (event.type) {
     case "welcome":
       return {
         ...event,
         payload: {
           ...event.payload,
-          environment: teamHostDescriptor(event.payload.environment),
+          environment: teamHostDescriptor(event.payload.environment, profile),
           cwd: "/",
         },
       };
@@ -143,7 +157,7 @@ export function teamHostLifecycle(event: ServerLifecycleStreamEvent): ServerLife
         ...event,
         payload: {
           at: event.payload.at,
-          environment: teamHostDescriptor(event.payload.environment),
+          environment: teamHostDescriptor(event.payload.environment, profile),
         },
       };
     case "legacyThreadMigration":
