@@ -379,15 +379,79 @@ describe("thread Tools read contract", () => {
   });
 
   it("rejects more than 128 tools across groups and more than 16 groups", () => {
-    const group = (count: number) => ({
+    const group = (id: "browser" | "visuals", prefix: string, count: number) => ({
       ...wire.groups[0],
-      tools: Array.from({ length: count }, () => browserStatus),
+      id,
+      tools: Array.from({ length: count }, (_, index) => ({ name: `${prefix}_${index}` })),
     });
-    expect(decodeSnapshot({ ...wire, groups: [group(64), group(64)] }).groups).toHaveLength(2);
-    expect(() => decodeSnapshot({ ...wire, groups: [group(64), group(65)] })).toThrow();
+    const decoded128 = decodeSnapshot({
+      ...wire,
+      groups: [group("browser", "future_a", 64), group("visuals", "future_b", 64)],
+    });
+    expect(decoded128.groups).toHaveLength(2);
+    expect(decoded128.unknownDescriptorCount).toBe(128);
     expect(() =>
-      decodeSnapshot({ ...wire, groups: Array.from({ length: 17 }, () => group(0)) }),
+      decodeSnapshot({
+        ...wire,
+        groups: [group("browser", "future_a", 64), group("visuals", "future_b", 65)],
+      }),
     ).toThrow();
+    const sixteenGroups = [
+      ...ThreadToolsGroupId.literals.map((id) => ({ ...wire.groups[0], id, tools: [] })),
+      { id: "futureGroup1", tools: [] },
+      { id: "futureGroup2", tools: [] },
+    ];
+    expect(decodeSnapshot({ ...wire, groups: sixteenGroups }).groups).toHaveLength(
+      ThreadToolsGroupId.literals.length,
+    );
+    expect(() =>
+      decodeSnapshot({
+        ...wire,
+        groups: [...sixteenGroups, { id: "futureGroup3", tools: [] }],
+      }),
+    ).toThrow();
+  });
+
+  it("rejects duplicate group IDs, tool names, and provider row ordinals", () => {
+    const baseDecoded = decodeSnapshot({ ...wire, provider: ownerProvider });
+    const emptyBrowser = { ...wire.groups[0], tools: [] };
+    const duplicateGroups = [emptyBrowser, emptyBrowser];
+    const duplicateToolsSameGroup = [{ ...wire.groups[0], tools: [browserStatus, browserStatus] }];
+    const duplicateToolsAcrossGroups = [
+      wire.groups[0],
+      { ...wire.groups[0], id: "visuals" as const, tools: [browserStatus] },
+    ];
+    const duplicateMcpOrdinals = {
+      ...ownerProvider,
+      mcp: {
+        ...ownerProvider.mcp,
+        servers: [
+          { ordinal: 1, state: "ready" as const },
+          { ordinal: 1, state: "failed" as const },
+        ],
+      },
+    };
+    const duplicatePluginOrdinals = {
+      ...ownerProvider,
+      extensions: {
+        ...ownerProvider.extensions,
+        plugins: [
+          { ordinal: 1, state: "enabled" as const },
+          { ordinal: 1, state: "disabled" as const },
+        ],
+      },
+    };
+
+    expect(() => decodeSnapshot({ ...wire, groups: duplicateGroups })).toThrow();
+    expect(() => decodeSnapshot({ ...wire, groups: duplicateToolsSameGroup })).toThrow();
+    expect(() => decodeSnapshot({ ...wire, groups: duplicateToolsAcrossGroups })).toThrow();
+    expect(() => decodeSnapshot({ ...wire, provider: duplicateMcpOrdinals })).toThrow();
+    expect(() => decodeSnapshot({ ...wire, provider: duplicatePluginOrdinals })).toThrow();
+
+    expect(() => encodeSnapshot({ ...baseDecoded, groups: duplicateGroups })).toThrow();
+    expect(() => encodeSnapshot({ ...baseDecoded, groups: duplicateToolsAcrossGroups })).toThrow();
+    expect(() => encodeSnapshot({ ...baseDecoded, provider: duplicateMcpOrdinals })).toThrow();
+    expect(() => encodeSnapshot({ ...baseDecoded, provider: duplicatePluginOrdinals })).toThrow();
   });
 
   it("enforces the encoded byte limit using UTF-8 inside the RPC codec", () => {

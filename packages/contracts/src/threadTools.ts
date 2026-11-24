@@ -294,6 +294,11 @@ const inventoryFields = {
   truncated: Schema.optionalKey(Schema.Boolean),
 };
 const providerRowFields = { ordinal: Ordinal, name: Schema.optionalKey(ThreadToolsProviderName) };
+const hasUniqueOrdinals = Schema.makeFilter(
+  (rows: ReadonlyArray<{ readonly ordinal: number }>) =>
+    new Set(rows.map((row) => row.ordinal)).size === rows.length ||
+    "Provider rows must have unique ordinals.",
+);
 const Provider = Schema.Union([
   Schema.Struct({ visibility: Schema.Literal("restricted") }),
   Schema.Struct({
@@ -346,7 +351,7 @@ const Provider = Schema.Union([
           source: Schema.optionalKey(Schema.Literals(["project", "user", "managed", "unknown"])),
           toolCount: Schema.optionalKey(ObservedCount),
         }),
-      ).check(Schema.isMaxLength(MaxProviderRows)),
+      ).check(Schema.isMaxLength(MaxProviderRows), hasUniqueOrdinals),
     }),
     extensions: Schema.Struct({
       ...inventoryFields,
@@ -355,7 +360,7 @@ const Provider = Schema.Union([
           ...providerRowFields,
           state: Schema.Literals(["enabled", "disabled", "unknown"]),
         }),
-      ).check(Schema.isMaxLength(MaxProviderRows)),
+      ).check(Schema.isMaxLength(MaxProviderRows), hasUniqueOrdinals),
       activityLineCount: Schema.optionalKey(
         NonNegativeInt.check(Schema.isLessThanOrEqualTo(MaxProviderRows)),
       ),
@@ -393,10 +398,27 @@ const WireSnapshot = Schema.Struct({
     Schema.isMaxLength(MaxGroups),
   ),
 });
+const hasUniqueDescriptors = Schema.makeFilter((groups: ReadonlyArray<typeof Group.Type>) => {
+  const groupIds = new Set<string>();
+  const toolNames = new Set<string>();
+  for (const group of groups) {
+    if (groupIds.has(group.id)) {
+      return "Thread Tools responses must not contain duplicate group IDs.";
+    }
+    groupIds.add(group.id);
+    for (const tool of group.tools) {
+      if (toolNames.has(tool.name)) {
+        return "Thread Tools responses must not contain duplicate tool names.";
+      }
+      toolNames.add(tool.name);
+    }
+  }
+  return true;
+});
 const Snapshot = Schema.Struct({
   ...snapshotFields,
   policy: Policy,
-  groups: Schema.Array(Group).check(Schema.isMaxLength(MaxGroups)),
+  groups: Schema.Array(Group).check(Schema.isMaxLength(MaxGroups), hasUniqueDescriptors),
   unknownDescriptorCount: NonNegativeInt,
 });
 
