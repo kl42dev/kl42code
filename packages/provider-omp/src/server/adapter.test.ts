@@ -639,6 +639,7 @@ describe("OmpAdapterV2", () => {
   it.effect("launches and confirms isolated fixed context policy overlays", () =>
     Effect.gen(function* () {
       const files = yield* FileSystem.FileSystem;
+      const host = yield* ProviderHost.ProviderHost;
       const paths = yield* Effect.scoped(
         Effect.gen(function* () {
           const paths = [];
@@ -658,9 +659,16 @@ describe("OmpAdapterV2", () => {
             assert.deepEqual(args.slice(2, 4), ["--config", "/fixture/native.yml"]);
             assert.strictEqual(args.at(-2), "--config");
             const overlay = args.at(-1)!;
+            assert.isTrue(overlay.startsWith(`${host.paths.stateDir}/`));
+            assert.isFalse(overlay.startsWith(`${host.paths.providerStatusCacheDir}/`));
             assert.deepEqual(decodeJsonLine(yield* files.readFileString(overlay)), {
               compaction: { thresholdTokens: atTokens, modelThresholdsEnabled: false },
             });
+            const ownerRecord = decodeJsonLine(
+              yield* files.readFileString(overlay.replace(/config\.yml$/, "owner.json")),
+            ) as { readonly ownerPid?: number; readonly childPid?: number | null };
+            assert.strictEqual(ownerRecord.ownerPid, process.pid);
+            assert.strictEqual(ownerRecord.childPid, FAKE_PID);
             assert.deepEqual(providerThread.contextPolicyBinding, {
               key: policy.key,
               threadRevision: contextRevision,

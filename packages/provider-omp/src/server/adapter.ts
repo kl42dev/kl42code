@@ -103,6 +103,7 @@ import {
   buildOmpRpcLaunch,
   materializeOmpContextPolicy,
   materializeOmpT3McpExtension,
+  ompContextPolicyOverlayDir,
   resolveOmpLaunchArgs,
   ompSessionLibrary,
 } from "./mcpInjection.ts";
@@ -895,7 +896,10 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         launchThreshold === undefined
           ? undefined
           : yield* provideCacheFs(
-              materializeOmpContextPolicy(host.paths.providerStatusCacheDir, launchThreshold),
+              materializeOmpContextPolicy(
+                ompContextPolicyOverlayDir(host.paths.stateDir),
+                launchThreshold,
+              ),
             );
       if (library !== undefined) {
         const inventory = yield* readOmpProjectedInventory(
@@ -938,6 +942,9 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             }),
         ),
       );
+      if (contextPolicyOverlay !== undefined) {
+        yield* contextPolicyOverlay.recordChildPid(connection.pid);
+      }
       // Detached children can keep stdout open after Omp exits.
       if (scopeUnit !== undefined) {
         yield* connection.exited.pipe(

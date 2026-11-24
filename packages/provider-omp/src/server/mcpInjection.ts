@@ -1,6 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off - Process-lifetime owner UUID and non-recursive rmdir for safe policy overlay cleanup.
+// @effect-diagnostics nodeBuiltinImport:off - Process-lifetime owner UUID, path helper, and non-recursive rmdir for safe policy overlay cleanup.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
 import { OrchestrationV2UserInputQuestion } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
@@ -285,6 +286,7 @@ const encodeContextOverlay = Schema.encodeSync(
 );
 
 const OMP_CONTEXT_POLICY_DIR_PREFIX = "omp-policy-";
+const OMP_CONTEXT_POLICY_OVERLAY_DIR_NAME = "omp-policy-overlays";
 const OMP_CONTEXT_POLICY_OVERLAY_FILE = "config.yml";
 const OMP_CONTEXT_POLICY_OWNER_FILE = "owner.json";
 const OMP_CONTEXT_POLICY_OWNER_STAGING_FILE = "owner.json.tmp";
@@ -293,6 +295,10 @@ const OMP_CONTEXT_POLICY_EXPECTED_FILES: ReadonlySet<string> = new Set([
   OMP_CONTEXT_POLICY_OWNER_FILE,
   OMP_CONTEXT_POLICY_OWNER_STAGING_FILE,
 ]);
+
+export function ompContextPolicyOverlayDir(stateDir: string): string {
+  return NodePath.join(stateDir, OMP_CONTEXT_POLICY_OVERLAY_DIR_NAME);
+}
 
 const PositivePid = Schema.Int.check(
   Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
