@@ -13,6 +13,8 @@ import type { InspectorContent } from "./inspector-panes";
  * presented over a sheet that isn't one of the stack's own would race its dismissal.
  */
 export const InspectorSheetContext = createContext<((then?: () => void) => void) | null>(null);
+/** True while the inspector sheet is logically open; flips false as soon as dismissal starts. */
+export const InspectorSheetOpenContext = createContext<boolean>(false);
 
 /** The inspector where the window has no column for it. Its panes draw their own bars. */
 export function WorkspaceInspectorSheet(props: {
@@ -61,14 +63,16 @@ export function WorkspaceInspectorSheet(props: {
       }}
     >
       <InspectorSheetContext value={close}>
-        <RoutedFormSheetContext value={false}>
-          {/* The sheet starts below the status bar. */}
-          <SafeAreaInsetsContext value={{ ...insets, top: 0 }}>
-            <PaneContext value="inspector">
-              <InspectorPanes content={props.content} onClose={() => close()} />
-            </PaneContext>
-          </SafeAreaInsetsContext>
-        </RoutedFormSheetContext>
+        <InspectorSheetOpenContext value={props.open}>
+          <RoutedFormSheetContext value={false}>
+            {/* The sheet starts below the status bar. */}
+            <SafeAreaInsetsContext value={{ ...insets, top: 0 }}>
+              <PaneContext value="inspector">
+                <InspectorPanes content={props.content} onClose={() => close()} />
+              </PaneContext>
+            </SafeAreaInsetsContext>
+          </RoutedFormSheetContext>
+        </InspectorSheetOpenContext>
       </InspectorSheetContext>
     </PaneSheet>
   );

@@ -120,7 +120,10 @@ import {
   useWorkspacePaneState,
 } from "../layout/AdaptiveWorkspaceLayout";
 import { ThreadFileNavigatorPane } from "../files/thread-file-navigator-pane";
-import { InspectorSheetContext } from "../layout/workspace-inspector-sheet";
+import {
+  InspectorSheetContext,
+  InspectorSheetOpenContext,
+} from "../layout/workspace-inspector-sheet";
 import type { InspectorContent } from "../layout/inspector-panes";
 import {
   threadDetailErrorIsCurrent,
@@ -1295,8 +1298,10 @@ function ThreadInspectorPreviewWhileVisible(props: Parameters<typeof ThreadInspe
 function AgentInspectorWhileVisible(props: Parameters<typeof AgentInspector>[0]) {
   const { panes, fileInspector } = useWorkspacePaneState();
   const inSheet = use(InspectorSheetContext) !== null;
+  const sheetOpen = use(InspectorSheetOpenContext);
   const active = isAgentInspectorReadActive({
     inSheet,
+    sheetOpen,
     columnSupported: fileInspector.supported,
     auxiliaryPaneVisible: panes.auxiliaryPaneVisible,
   });

@@ -349,10 +349,11 @@ describe("agentTools.logic", () => {
     );
     expect(nativeChild.nativeChildNote).toBe("Follows the owning thread's read-only tool gate.");
 
-    // Folded sheet active when column is unsupported; stops immediately once column becomes supported.
+    // Folded sheet active only while sheetOpen is true and column is unsupported; stops immediately on close or unfold.
     expect(
       isAgentInspectorReadActive({
         inSheet: true,
+        sheetOpen: true,
         columnSupported: false,
         auxiliaryPaneVisible: false,
       }),
@@ -360,6 +361,15 @@ describe("agentTools.logic", () => {
     expect(
       isAgentInspectorReadActive({
         inSheet: true,
+        sheetOpen: false,
+        columnSupported: false,
+        auxiliaryPaneVisible: false,
+      }),
+    ).toBe(false);
+    expect(
+      isAgentInspectorReadActive({
+        inSheet: true,
+        sheetOpen: true,
         columnSupported: true,
         auxiliaryPaneVisible: true,
       }),
@@ -368,6 +378,7 @@ describe("agentTools.logic", () => {
     expect(
       isAgentInspectorReadActive({
         inSheet: false,
+        sheetOpen: false,
         columnSupported: true,
         auxiliaryPaneVisible: true,
       }),
@@ -375,6 +386,7 @@ describe("agentTools.logic", () => {
     expect(
       isAgentInspectorReadActive({
         inSheet: false,
+        sheetOpen: false,
         columnSupported: true,
         auxiliaryPaneVisible: false,
       }),

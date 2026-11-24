@@ -16,6 +16,7 @@ import { expect, it, vi } from "vite-plus/test";
 
 import {
   applyDirectToolsGate,
+  isAgentInspectorReadActive,
   resolveDirectFixtureState,
   type ThreadToolsDirectReadRequest,
 } from "./agentTools.logic";
@@ -324,4 +325,65 @@ it("shows passive SSE summary in LinkedAgentInspector with zero direct RPC calls
   expect(screen.container.textContent).toContain("Toolkit status is unknown on this linked view.");
   expect(screen.container.textContent).not.toContain("Default");
   expect(mocks.directPortCalls).toEqual([]);
+});
+
+it("keeps folded sheet presentation mounted during dismissal while releasing an in-flight read and ignoring late completion", () => {
+  using screen = setupMocks();
+  const threadRef = {
+    environmentId: EnvironmentId.make("tools-owner"),
+    threadId: ThreadId.make("thread-tools-fixture"),
+  };
+  let inFlightState: import("@t3tools/client-runtime/state/thread-tools-fixtures").ThreadToolsReadState =
+    { status: "loading" };
+  let activeReadGeneration = 0;
+  let released = false;
+  const calls: Array<ThreadToolsDirectReadRequest> = [];
+  const deferredPort = (request: ThreadToolsDirectReadRequest) => {
+    calls.push(request);
+    if (!request.expanded) {
+      if (activeReadGeneration > 0) released = true;
+      return { state: { status: "collapsed" as const } };
+    }
+    if (activeReadGeneration === 0) activeReadGeneration = 1;
+    return { state: inFlightState };
+  };
+  const renderInFoldedSheet = (sheetOpen: boolean) => {
+    const active = isAgentInspectorReadActive({
+      inSheet: true,
+      sheetOpen,
+      columnSupported: false,
+      auxiliaryPaneVisible: false,
+    });
+    screen.render(
+      <AgentInspector
+        threadRef={threadRef}
+        projectPath="/repo"
+        compactDisabled={false}
+        onSendCommand={async () => null}
+        active={active}
+        directToolsPort={deferredPort}
+      />,
+    );
+  };
+
+  renderInFoldedSheet(true);
+  const disclosure = screen.container.querySelector(
+    'button[aria-label="Tools"]',
+  ) as HTMLButtonElement | null;
+  expect(disclosure).not.toBeNull();
+  act(() => disclosure!.click());
+  expect(calls.at(-1)?.expanded).toBe(true);
+  expect(screen.container.textContent).toContain("Loading thread tools…");
+
+  // Sheet close begins: AgentInspector stays mounted for the dismiss animation, but read releases immediately.
+  renderInFoldedSheet(false);
+  expect(released).toBe(true);
+  expect(calls.at(-1)?.expanded).toBe(false);
+  expect(screen.container.textContent).toContain("Session");
+
+  // Deferred read settles late while the dismissing sheet is still mounted: closing view ignores it.
+  inFlightState = threadToolsReadFixtures.ownerWarm.state;
+  renderInFoldedSheet(false);
+  expect(screen.container.textContent).not.toContain("@scope/name:connector");
+  expect(screen.container.textContent).not.toContain("Active T3 tool connection");
 });

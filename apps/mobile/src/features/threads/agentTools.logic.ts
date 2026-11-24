@@ -315,10 +315,11 @@ export function shouldStackToolsRow(width: number, fontScale: number): boolean {
 
 export function isAgentInspectorReadActive(input: {
   readonly inSheet: boolean;
+  readonly sheetOpen: boolean;
   readonly columnSupported: boolean;
   readonly auxiliaryPaneVisible: boolean;
 }): boolean {
-  return input.inSheet ? !input.columnSupported : input.auxiliaryPaneVisible;
+  return input.inSheet ? input.sheetOpen && !input.columnSupported : input.auxiliaryPaneVisible;
 }
 
 export function readThreadToolsCapabilities(capabilities: unknown): ThreadToolsReadCapabilities {
