@@ -378,13 +378,30 @@ it.effect("Soft reports managed standalone restrictions before trying another ro
     const generators = yield* TextGenerators.TextGenerators;
     const found = yield* generators.resolveRescueSummary({ projectId: rescueProjectId });
     expect(found).toEqual({ type: "unavailable", reason: "managed-policy" });
+
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const summary = yield* TextGeneration.RescueSummary;
+    yield* settings.updateSettings({
+      projectSettingsOverrides: { [rescueProjectId]: null },
+      textGenerationModelSelection: { instanceId: ProviderInstanceId.make("codex") },
+    });
+    expect(
+      yield* summary.resolve({
+        projectId: rescueProjectId,
+        codingSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5" },
+      }),
+    ).toEqual({ type: "unavailable", reason: "standalone-managed-policy" });
   }).pipe(
     Effect.provide(
-      rescueLayer({
-        organization: "Fixture",
-        lockedSettings: [],
-        limits: { providers: { allowedDrivers: [ProviderDriverKind.make("codex")] } },
-      }),
+      TextGeneration.layerRescueSummary.pipe(
+        Layer.provideMerge(
+          rescueLayer({
+            organization: "Fixture",
+            lockedSettings: [],
+            limits: { providers: { allowedDrivers: [ProviderDriverKind.make("codex")] } },
+          }),
+        ),
+      ),
     ),
   ),
 );

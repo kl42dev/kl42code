@@ -32,10 +32,11 @@ import type { ProjectionStoreV2Shape } from "./ProjectionStore.ts";
 
 const MAX_RESCUE_RECORDS = 512;
 const MAX_RESCUE_HISTORY_BYTES = 1_048_576;
+const MIN_KNOWN_CREDENTIAL_LENGTH = 4;
 
 export const makeRescueRedactor = (knownCredentials: ReadonlyArray<string>) => {
   const escaped = knownCredentials
-    .filter(Boolean)
+    .filter((credential) => credential.length >= MIN_KNOWN_CREDENTIAL_LENGTH)
     .toSorted((left, right) => right.length - left.length)
     .map((credential) => credential.replace(/[.*+?^$${}()|[\]\\]/gu, "\\$&"));
   const known = escaped.length === 0 ? undefined : new RegExp(escaped.join("|"), "gu");

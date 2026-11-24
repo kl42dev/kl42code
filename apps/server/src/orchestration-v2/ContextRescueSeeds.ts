@@ -192,6 +192,21 @@ export type SnapcompactOutcome =
       readonly detail: string;
     };
 
+function boundUtf8Line(line: string, maxBytes: number): string {
+  if (Buffer.byteLength(line) <= maxBytes) return line;
+  const suffix = "...";
+  const limit = maxBytes - Buffer.byteLength(suffix);
+  let out = "";
+  let bytes = 0;
+  for (const char of line) {
+    const charBytes = Buffer.byteLength(char);
+    if (bytes + charBytes > limit) break;
+    out += char;
+    bytes += charBytes;
+  }
+  return `${out}${suffix}`;
+}
+
 export async function buildSnapcompactOutcome(
   history: History,
   destination: RescueDestination,
@@ -207,11 +222,9 @@ export async function buildSnapcompactOutcome(
   }
   const goal = history.findLast((message) => message.role === "user");
   const budgetForFrames = budget(destination, "frames");
-  const anchor = goal?.text.split("\n", 1)[0] ?? "";
   if (
     goal === undefined ||
     budgetForFrames === 0 ||
-    Buffer.byteLength(anchor) > 1_024 ||
     !Number.isSafeInteger(vision.frameOverheadBytes) ||
     vision.frameOverheadBytes < 0
   ) {
@@ -221,6 +234,7 @@ export async function buildSnapcompactOutcome(
       detail: LOCAL_FIT_REASONS.snapcompact,
     };
   }
+  const anchor = boundUtf8Line(goal.text.split("\n", 1)[0] ?? "", 1_024);
   const wireLimit = destination.maxWireBytes - destination.reservedWireBytes;
   const archive = history.map(({ itemId, role, text }) => ({
     itemId,
@@ -676,7 +690,7 @@ function knownRescueCredentials(settings: Settings) {
   mapSettingsSecrets(settings, (secret) => {
     if (
       secret.sensitive &&
-      secret.value !== "" &&
+      secret.value.length >= 4 &&
       secret.value !== SECRET_REDACTED &&
       !credentials.has(secret.value)
     ) {

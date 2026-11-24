@@ -253,6 +253,27 @@ it("Snapcompact binds ordered PNGs and the exact sidecar to a fitting vision rou
     reason: "busy",
     detail: "busy",
   });
+
+  // A >1 KiB single-line user goal bounds the plain-text anchor while keeping the full goal in frames.
+  const longGoalText = `Fix date export ${"g".repeat(1_200)} TAIL_CANARY`;
+  const longGoalBuilt = await buildSnapcompact(
+    [record("goal", "user", longGoalText), archive[1]!],
+    route,
+  );
+  expect(longGoalBuilt?.seed.method).toBe("snapcompact");
+  const longGoalPayload = longGoalBuilt?.seed.payload as {
+    text: string;
+    readable: ReadonlyArray<{ text: string }>;
+  };
+  const anchorLine = longGoalPayload.text
+    .split("\n")
+    .find((line) => line.startsWith("Last user goal: "));
+  expect(anchorLine).toBeDefined();
+  expect(Buffer.byteLength(anchorLine!.slice("Last user goal: ".length))).toBeLessThanOrEqual(
+    1_024,
+  );
+  expect(anchorLine!.endsWith("...")).toBe(true);
+  expect(longGoalPayload.readable[0]?.text).toContain("TAIL_CANARY");
 });
 
 it("Promotion chooses the smallest same-instance option that fits a complete 800,000-byte replay", () => {
@@ -1399,6 +1420,10 @@ describe("bounded rescue planning on long and oversized conversations", () => {
           '{"api_key": [redacted], "ok": 1}',
         );
         expect(redact('{"api_key": unquoted123}')).toBe('{"api_key": [redacted]}');
+        const shortAware = makeRescueRedactor(["1", "ok", "yes", "real-secret-token"]);
+        expect(shortAware("Step 1: ok, yes, token=real-secret-token")).toBe(
+          "Step 1: ok, yes, token=[redacted]",
+        );
 
         const plans = yield* planLongHistory(
           "malformed-plan",

@@ -79,12 +79,14 @@ export class CodingRescueQualification extends Context.Service<
   }
 >()("t3/textGeneration/TextGeneration/CodingRescueQualification") {}
 
+type RescueSummaryResolution =
+  | Exclude<StandaloneRescueResolution, { type: "unset" }>
+  | { readonly type: "unavailable"; readonly reason: "standalone-managed-policy" };
+
 export class RescueSummary extends Context.Service<
   RescueSummary,
   {
-    readonly resolve: (
-      input: RescueSummaryInput,
-    ) => Effect.Effect<Exclude<StandaloneRescueResolution, { type: "unset" }>>;
+    readonly resolve: (input: RescueSummaryInput) => Effect.Effect<RescueSummaryResolution>;
   }
 >()("t3/textGeneration/TextGeneration/RescueSummary") {}
 
@@ -94,10 +96,15 @@ export const layerRescueSummary = Layer.effect(
     const generators = yield* TextGenerators.TextGenerators;
     const settings = yield* ServerSettings.ServerSettingsService;
     const coding = Option.getOrUndefined(yield* Effect.serviceOption(CodingRescueQualification));
+    const standaloneDisallowed =
+      settings.managedPolicy?.limits?.providers?.allowedDrivers !== undefined;
+    const unqualifiedReason = standaloneDisallowed
+      ? ("standalone-managed-policy" as const)
+      : ("unqualified" as const);
     const resolve = Effect.fn("RescueSummary.resolve")(function* (input: RescueSummaryInput) {
       const standalone = yield* generators.resolveRescueSummary(input);
       if (standalone.type !== "unset") return standalone;
-      if (coding === undefined) return { type: "unavailable", reason: "unqualified" } as const;
+      if (coding === undefined) return { type: "unavailable", reason: unqualifiedReason } as const;
       const committed = yield* settings.getSettings.pipe(Effect.option);
       if (Option.isNone(committed))
         return { type: "unavailable", reason: "settings-unavailable" } as const;
@@ -122,7 +129,7 @@ export const layerRescueSummary = Layer.effect(
         generator.route.maxInputBytes >
           TextGenerationOperations.rescueSummaryInputLimit(8_192, generator.route.maxOutputTokens)
       ) {
-        return { type: "unavailable", reason: "unqualified" } as const;
+        return { type: "unavailable", reason: unqualifiedReason } as const;
       }
       return { type: "available", generator } as const;
     });
