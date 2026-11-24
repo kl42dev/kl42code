@@ -436,22 +436,49 @@ const layerBase: Layer.Layer<
           return false;
       }
     };
-    const notifyTasksInvalidated = Effect.fnUntraced(function* (
+    const publishTasksInvalidated = (threadIds: ReadonlyArray<ThreadId>) =>
+      threadIds.length === 0
+        ? Effect.void
+        : Effect.forEach(
+            threadIds,
+            (threadId) => PubSub.publish(tasksInvalidationPubSub, threadId),
+            { discard: true },
+          );
+    const expandTasksInvalidatedThreads = Effect.fnUntraced(function* (
       threadIds: ReadonlyArray<ThreadId>,
     ) {
-      if (threadIds.length === 0) return;
+      if (threadIds.length === 0) return [] as ReadonlyArray<ThreadId>;
       const expanded = new Set<ThreadId>(threadIds);
-      for (const threadId of threadIds) {
+      for (const threadId of new Set(threadIds)) {
         const parents = yield* Effect.suspend(() =>
           projectionStore.getParentThreadIdsForChild(threadId),
         ).pipe(Effect.catchCause(() => Effect.succeed([] as ReadonlyArray<ThreadId>)));
         for (const parentId of parents) expanded.add(parentId);
       }
-      yield* Effect.forEach(
-        expanded,
-        (threadId) => PubSub.publish(tasksInvalidationPubSub, threadId),
-        { discard: true },
-      );
+      return Array.from(expanded);
+    });
+    const prepareTasksInvalidations = Effect.fnUntraced(function* (
+      events: ReadonlyArray<OrchestrationV2StoredEvent>,
+    ) {
+      const affected: ThreadId[] = [];
+      for (const stored of events) {
+        if (isTasksRelevantEvent(stored.event)) {
+          affected.push(stored.event.threadId);
+          if (
+            stored.event.type === "provider-thread.updated" &&
+            stored.event.payload.appThreadId !== null
+          ) {
+            affected.push(stored.event.payload.appThreadId);
+          }
+        }
+      }
+      return yield* expandTasksInvalidatedThreads(affected);
+    });
+    const notifyTasksInvalidated = Effect.fnUntraced(function* (
+      threadIds: ReadonlyArray<ThreadId>,
+    ) {
+      const expanded = yield* expandTasksInvalidatedThreads(threadIds);
+      yield* publishTasksInvalidated(expanded);
     });
     const liveEventsByType = new Map<
       OrchestrationV2DomainEvent["type"],
@@ -475,31 +502,19 @@ const layerBase: Layer.Layer<
         .pipe(Effect.map((thread) => thread.lineage.relationshipToParent === "subagent")),
     );
     // Recorded before publication, so an interrupted publish cannot lose a committed outcome.
+    // Must stay pure in-memory (no SQL queries) because callers hold `publishLane`.
     const publishStoredEvents = (
       events: ReadonlyArray<OrchestrationV2StoredEvent>,
       outcomes: ReadonlyArray<RunOutcome>,
+      tasksAffectedThreads: ReadonlyArray<ThreadId>,
     ) =>
-      runOutcomes.record(outcomes).pipe(
-        Effect.andThen(eventStore.publishCommitted(events)),
-        Effect.andThen(publishLiveEvents(events)),
-        Effect.andThen(
-          Effect.suspend(() => {
-            const affected: ThreadId[] = [];
-            for (const stored of events) {
-              if (isTasksRelevantEvent(stored.event)) {
-                affected.push(stored.event.threadId);
-                if (
-                  stored.event.type === "provider-thread.updated" &&
-                  stored.event.payload.appThreadId !== null
-                ) {
-                  affected.push(stored.event.payload.appThreadId);
-                }
-              }
-            }
-            return notifyTasksInvalidated(affected);
-          }),
-        ),
-      );
+      runOutcomes
+        .record(outcomes)
+        .pipe(
+          Effect.andThen(eventStore.publishCommitted(events)),
+          Effect.andThen(publishLiveEvents(events)),
+          Effect.andThen(publishTasksInvalidated(tasksAffectedThreads)),
+        );
 
     // Serialize commit and publish; reordered publication makes clients drop earlier sequences.
     const publishLane = yield* Semaphore.make(1);
@@ -668,8 +683,12 @@ const layerBase: Layer.Layer<
         if (batch !== undefined) batch.projectedSequence = sequence;
         else yield* recordProjectedSequence(sequence);
       }
-      // Read lineage here, on the connection this transaction holds; see makeRunOutcomeRecorder.
-      return { storedEvents, outcomes: yield* runOutcomes.prepare(storedEvents) };
+      // Read lineage and Tasks parent invalidations here, on the connection this transaction holds; see makeRunOutcomeRecorder.
+      return {
+        storedEvents,
+        outcomes: yield* runOutcomes.prepare(storedEvents),
+        tasksAffectedThreads: yield* prepareTasksInvalidations(storedEvents),
+      };
     });
 
     // The enclosing write or commit span already traces this per-event projection merge.
@@ -720,7 +739,7 @@ const layerBase: Layer.Layer<
                 AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ${imported.nativeThreadRef.nativeId}
               LIMIT 1
             `;
-            if (owners.length > 0) return { committed: [], outcomes: [] };
+            if (owners.length > 0) return { committed: [], outcomes: [], tasksAffectedThreads: [] };
           }
           // Checkpoint capture can finish after a cohort writer reads its parent run.
           // Merge in this transaction so the event log and projection keep that completion.
@@ -732,19 +751,20 @@ const layerBase: Layer.Layer<
               ? yield* guardUserInputCancellations(events)
               : events,
           );
-          const { storedEvents: committed, outcomes } = yield* appendProjectedEvents(
-            normalized,
-            input.commandId,
-          );
+          const {
+            storedEvents: committed,
+            outcomes,
+            tasksAffectedThreads,
+          } = yield* appendProjectedEvents(normalized, input.commandId);
           yield* effectOutbox.enqueue(input.effects);
-          return { committed, outcomes };
+          return { committed, outcomes, tasksAffectedThreads };
         }).pipe(Effect.withTracerEnabled(false)),
-        ({ committed, outcomes }) =>
+        ({ committed, outcomes, tasksAffectedThreads }) =>
           Effect.gen(function* () {
             if (input.effects.length > 0) {
               yield* effectOutbox.notifyAvailable(input.effects.length);
             }
-            yield* publishStoredEvents(committed, outcomes);
+            yield* publishStoredEvents(committed, outcomes, tasksAffectedThreads);
           }),
       );
       return committed;
@@ -809,12 +829,12 @@ const layerBase: Layer.Layer<
                 ? yield* guardUserInputCancellations(input.events)
                 : input.events,
             );
-            const { storedEvents, outcomes } = yield* appendProjectedEvents(
+            const { storedEvents, outcomes, tasksAffectedThreads } = yield* appendProjectedEvents(
               normalized,
               input.commandId,
             );
             yield* effectOutbox.enqueue(input.effects ?? []);
-            return { committed: true as const, storedEvents, outcomes };
+            return { committed: true as const, storedEvents, outcomes, tasksAffectedThreads };
           }),
           (result) =>
             Effect.gen(function* () {
@@ -828,7 +848,11 @@ const layerBase: Layer.Layer<
                   yield* effectOutbox.notifyPendingStartChanged(startThreads);
                 }
               }
-              yield* publishStoredEvents(result.storedEvents, result.outcomes);
+              yield* publishStoredEvents(
+                result.storedEvents,
+                result.outcomes,
+                result.tasksAffectedThreads,
+              );
             }),
         );
       },
@@ -880,15 +904,15 @@ const layerBase: Layer.Layer<
               ? yield* guardUserInputCancellations(input.events)
               : input.events,
           );
-          const { storedEvents, outcomes } = yield* appendProjectedEvents(
+          const { storedEvents, outcomes, tasksAffectedThreads } = yield* appendProjectedEvents(
             normalized,
             input.commandId,
           );
-          return { committed: true as const, storedEvents, outcomes };
+          return { committed: true as const, storedEvents, outcomes, tasksAffectedThreads };
         }),
         (result) =>
           result.committed
-            ? publishStoredEvents(result.storedEvents, result.outcomes)
+            ? publishStoredEvents(result.storedEvents, result.outcomes, result.tasksAffectedThreads)
             : Effect.void,
       );
     });
@@ -911,12 +935,13 @@ const layerBase: Layer.Layer<
           }
 
           const normalized = yield* normalizeEvents(events);
-          const { storedEvents, outcomes } = yield* appendProjectedEvents(normalized);
-          return { committed: true as const, storedEvents, outcomes };
+          const { storedEvents, outcomes, tasksAffectedThreads } =
+            yield* appendProjectedEvents(normalized);
+          return { committed: true as const, storedEvents, outcomes, tasksAffectedThreads };
         }),
         (result) =>
           result.committed
-            ? publishStoredEvents(result.storedEvents, result.outcomes)
+            ? publishStoredEvents(result.storedEvents, result.outcomes, result.tasksAffectedThreads)
             : Effect.void,
       );
 
@@ -1054,7 +1079,7 @@ const layerBase: Layer.Layer<
               ? input.events
               : yield* updateDelegatedCompletionOnly(input.events, (id) => id === runId),
           );
-          const { storedEvents, outcomes } = yield* appendProjectedEvents(
+          const { storedEvents, outcomes, tasksAffectedThreads } = yield* appendProjectedEvents(
             normalized,
             input.commandId,
           );
@@ -1087,7 +1112,14 @@ const layerBase: Layer.Layer<
                   threadId: input.threadId,
                   ...input.cancelUnsettledEffects,
                 });
-          return { receipt, storedEvents, outcomes, committed: true as const, cancelledEffectIds };
+          return {
+            receipt,
+            storedEvents,
+            outcomes,
+            tasksAffectedThreads,
+            committed: true as const,
+            cancelledEffectIds,
+          };
         }),
         (result) =>
           Effect.gen(function* () {
@@ -1112,7 +1144,13 @@ const layerBase: Layer.Layer<
             if (result.committed && input.effects.length > 0) {
               yield* effectOutbox.notifyAvailable(input.effects.length);
             }
-            if (result.committed) yield* publishStoredEvents(result.storedEvents, result.outcomes);
+            if (result.committed) {
+              yield* publishStoredEvents(
+                result.storedEvents,
+                result.outcomes,
+                result.tasksAffectedThreads,
+              );
+            }
           }),
       );
       return {
