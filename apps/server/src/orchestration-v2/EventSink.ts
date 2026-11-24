@@ -222,9 +222,6 @@ export interface EventSinkV2Shape {
   readonly findPiDurableCausalQueueHolds: (
     ...args: Parameters<typeof PiDurableDeliveryStore.findCausalQueueHolds>
   ) => Effect.Effect<ReadonlyArray<RunId>, EventSinkV2Error>;
-  readonly claimPiDurableAutomaticLinkedStart: (
-    claim: PiDurableDeliveryStore.PiDurableClaim,
-  ) => Effect.Effect<boolean, EventSinkV2Error>;
   readonly getPiDurableSelectedStart: (
     ...args: Parameters<typeof PiDurableDeliveryStore.getSelectedStart>
   ) => Effect.Effect<
@@ -289,6 +286,7 @@ export interface EventSinkV2Shape {
     readonly expectedStatus: OrchestrationV2Run["status"];
     readonly unlessProviderHostQueueHeld?: ProviderInstanceId;
     readonly cancelProviderStart?: boolean;
+    readonly ifStalePiDurableAutomaticStart?: PiDurableDeliveryStore.PiDurableClaim;
     readonly piDurableSend?: Parameters<typeof PiDurableDeliveryStore.authorizeSend>[0];
     readonly piDurableQueueSelection?: PiDurableDeliveryStore.PiDurableQueueSelection;
     /** Also refuse while this run interrupt request is stored without its result. */
@@ -825,6 +823,16 @@ const layerBase: Layer.Layer<
                 storedEvents: [] as ReadonlyArray<OrchestrationV2StoredEvent>,
               };
             }
+            if (
+              input.ifStalePiDurableAutomaticStart !== undefined &&
+              !(yield* PiDurableDeliveryStore.isStaleAutomaticStart(
+                input.ifStalePiDurableAutomaticStart,
+                input.threadId,
+                input.runId,
+                input.activeAttemptId,
+              ).pipe(Effect.provideService(SqlClient.SqlClient, sql)))
+            )
+              return { committed: false as const, storedEvents: [] };
             if (input.unlessInterruptRequested !== undefined) {
               const { requestId, resultId } = input.unlessInterruptRequested;
               const pending = yield* sql<{ readonly pending: number }>`
@@ -2008,14 +2016,6 @@ const layerBase: Layer.Layer<
           Effect.provideService(SqlClient.SqlClient, sql),
           Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
         ),
-      claimPiDurableAutomaticLinkedStart: (claim) =>
-        sql
-          .withTransaction(
-            PiDurableDeliveryStore.claimAutomaticLinkedStart(claim).pipe(
-              Effect.provideService(SqlClient.SqlClient, sql),
-            ),
-          )
-          .pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
       getPiDurableSelectedStart: (...args) =>
         PiDurableDeliveryStore.getSelectedStart(...args).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),

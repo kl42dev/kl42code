@@ -732,12 +732,14 @@ export const layer: Layer.Layer<
         durable === undefined
           ? undefined
           : yield* eventSink.getPiDurableLinkedSteerSeal(run.id, durable.attemptId);
-      if (
-        linkedSteerSeal !== undefined &&
-        piDurableClaim !== undefined &&
-        !(yield* eventSink.claimPiDurableAutomaticLinkedStart(piDurableClaim))
-      )
-        return;
+      const rewindAutomaticStart =
+        linkedSteerSeal === undefined || piDurableClaim === undefined
+          ? Effect.succeed(false)
+          : holdStartingProviderHostRun(run, projection.turnItems, piDurableClaim).pipe(
+              Effect.provideService(EventSink.EventSinkV2, eventSink),
+              Effect.provideService(IdAllocator.IdAllocatorV2, idAllocator),
+            );
+      if (yield* rewindAutomaticStart) return;
       if (
         run.status === "running" &&
         piDurableClaim !== undefined &&
@@ -2412,6 +2414,7 @@ export const layer: Layer.Layer<
                     piDurableSend: { claim: piDurableClaim, owner, envelope },
                   })
                   .pipe(
+                    Effect.tap(({ committed }) => (committed ? Effect.void : rewindAutomaticStart)),
                     Effect.filterOrFail(
                       ({ committed }) => committed,
                       () => "send authorization changed",

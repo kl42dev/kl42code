@@ -7,12 +7,14 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as EventSink from "./EventSink.ts";
+import type { PiDurableClaim } from "./PiDurableDeliveryStore.ts";
 
 export const holdStartingProviderHostRun = Effect.fn("holdStartingProviderHostRun")(function* (
   run: OrchestrationV2Run,
   turnItems: ReadonlyArray<OrchestrationV2TurnItem>,
+  ifStalePiDurableAutomaticStart?: PiDurableClaim,
 ) {
-  if (run.status !== "starting" || run.activeAttemptId === null) return;
+  if (run.status !== "starting" || run.activeAttemptId === null) return false;
   const sink = yield* EventSink.EventSinkV2;
   const ids = yield* IdAllocator.IdAllocatorV2;
   const occurredAt = yield* DateTime.now;
@@ -51,12 +53,14 @@ export const holdStartingProviderHostRun = Effect.fn("holdStartingProviderHostRu
       },
     });
   }
-  yield* sink.writeIfRunCurrent({
+  const { committed } = yield* sink.writeIfRunCurrent({
     threadId: run.threadId,
     runId: run.id,
     activeAttemptId: run.activeAttemptId,
     expectedStatus: "starting",
     cancelProviderStart: true,
+    ...(ifStalePiDurableAutomaticStart === undefined ? {} : { ifStalePiDurableAutomaticStart }),
     events,
   });
+  return committed;
 });

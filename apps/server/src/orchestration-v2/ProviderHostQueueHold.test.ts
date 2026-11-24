@@ -919,60 +919,99 @@ it.effect.each([false, true])(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("blocks the exact linked start after its stored worktree is deleted", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const worktreePath = yield* fs.makeTempDirectoryScoped({ prefix: "pi-linked-worktree-" });
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const sink = yield* EventSinkV2;
-    const outbox = yield* EffectOutbox.EffectOutboxV2;
-    const worker = yield* OrchestrationEffectWorkerV2;
-    const initial = message(stoppedThread, "worktree-original");
-    yield* orchestrator.dispatch({ ...create(stoppedThread), worktreePath });
-    yield* orchestrator.dispatch(initial);
-    const target = yield* runFor(initial);
-    const original = yield* useFixtureReceipt(target, yield* claimStart(target.id), null, true);
-    assert.equal(yield* original.finish, "committed");
-    const steer = {
-      ...message(stoppedThread, "worktree-linked"),
-      dispatchMode: { type: "steer_active", targetRunId: target.id },
-    } as const;
-    yield* orchestrator.dispatch(steer);
-    yield* orchestrator.resumeQueuedRuns;
-    const followUp = yield* runFor(steer);
-    const start = yield* startEffectFor(
-      CommandId.make(`command:system:start-queued:${followUp.id}`),
-    );
+it.effect.each(["missing workspace", "newer Stop"] as const)(
+  "does not spend the automatic allowance before authorization after %s",
+  (cut) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const worktreePath = yield* fs.makeTempDirectoryScoped({ prefix: "pi-linked-worktree-" });
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const worker = yield* OrchestrationEffectWorkerV2;
+        const initial = message(stoppedThread, "worktree-original");
+        yield* orchestrator.dispatch({ ...create(stoppedThread), worktreePath });
+        yield* orchestrator.dispatch(initial);
+        const target = yield* runFor(initial);
+        const original = yield* useFixtureReceipt(
+          target,
+          yield* claimStart(target.id),
+          null,
+          true,
+          "failed",
+          "turn_limit",
+        );
+        assert.equal(yield* original.finish, "committed");
+        const steer = {
+          ...message(stoppedThread, "worktree-linked"),
+          dispatchMode: { type: "steer_active", targetRunId: target.id },
+        } as const;
+        yield* orchestrator.dispatch(steer);
+        yield* orchestrator.resumeQueuedRuns;
+        const followUp = yield* runFor(steer);
+        const start = yield* startEffectFor(
+          CommandId.make(`command:system:start-queued:${followUp.id}`),
+        );
 
-    yield* fs.remove(worktreePath, { recursive: true });
-    yield* worker.drain();
-    const blocker = yield* sink.getPiDurableLinkedReadiness(followUp.id, followUp.activeAttemptId!);
-    assert.deepEqual(blocker, { effectId: start.id, revision: 1, reason: "workspace-unavailable" });
-    const delivery = yield* sink.getPiDurableDelivery(start.id);
-    assert.include(delivery, { phase: "reserved", fence: "recovery", envelope: undefined });
-    assert.include(Option.getOrThrow(yield* outbox.get(start.id)), {
-      status: "pending",
-      attemptCount: 1,
-    });
-    const release = {
-      effectId: start.id,
-      binding: original.binding,
-      owner: { epoch: "00000000-0000-4000-8000-000000000002", controllerGeneration: 1 },
-      proof: { kind: "never-authorized" as const },
-    };
-    assert.isFalse(yield* sink.releasePiDurableDelivery(release));
-    assert.isFalse(
-      yield* sink.releasePiDurableDelivery({ ...release, verifiedReadinessRevision: 2 }),
-    );
-    yield* fs.makeDirectory(worktreePath);
-    assert.isTrue(
-      yield* sink.releasePiDurableDelivery({ ...release, verifiedReadinessRevision: 1 }),
-    );
-    assert.isUndefined(
-      yield* sink.getPiDurableLinkedReadiness(followUp.id, followUp.activeAttemptId!),
-    );
-    assert.equal((yield* sink.getPiDurableDelivery(start.id))?.fence, null);
-  }).pipe(Effect.provide(Layer.merge(layerQueue, NodeServices.layer))),
+        assert.equal(followUp.status, "starting");
+        if (cut === "newer Stop") {
+          // Stop commits the instance hold before it acquires the thread lock for its rewind.
+          yield* sink.holdProviderHostQueue(instanceId);
+        } else {
+          yield* fs.remove(worktreePath, { recursive: true });
+        }
+        yield* worker.drain();
+        assert.deepEqual(
+          yield* sql`SELECT effect_id FROM orchestration_v2_pi_durable_steer_allowances`,
+          [],
+        );
+        if (cut === "newer Stop") {
+          assert.include(yield* runFor(steer), {
+            id: followUp.id,
+            activeAttemptId: followUp.activeAttemptId,
+            status: "queued",
+            queueHeld: true,
+          });
+          yield* assertRetiredStart(start.id);
+          return;
+        }
+        const blocker = yield* sink.getPiDurableLinkedReadiness(
+          followUp.id,
+          followUp.activeAttemptId!,
+        );
+        assert.deepEqual(blocker, {
+          effectId: start.id,
+          revision: 1,
+          reason: "workspace-unavailable",
+        });
+        const delivery = yield* sink.getPiDurableDelivery(start.id);
+        assert.include(delivery, { phase: "reserved", fence: "recovery", envelope: undefined });
+        assert.include(Option.getOrThrow(yield* outbox.get(start.id)), {
+          status: "pending",
+          attemptCount: 1,
+        });
+        const release = {
+          effectId: start.id,
+          binding: original.binding,
+          owner: { epoch: "00000000-0000-4000-8000-000000000002", controllerGeneration: 1 },
+          proof: { kind: "never-authorized" as const },
+        };
+        assert.isFalse(yield* sink.releasePiDurableDelivery(release));
+        assert.isFalse(
+          yield* sink.releasePiDurableDelivery({ ...release, verifiedReadinessRevision: 2 }),
+        );
+        yield* fs.makeDirectory(worktreePath);
+        assert.isTrue(
+          yield* sink.releasePiDurableDelivery({ ...release, verifiedReadinessRevision: 1 }),
+        );
+        assert.isUndefined(
+          yield* sink.getPiDurableLinkedReadiness(followUp.id, followUp.activeAttemptId!),
+        );
+        assert.equal((yield* sink.getPiDurableDelivery(start.id))?.fence, null);
+      }).pipe(Effect.provide(Layer.merge(layerOrchestration(sql), NodeServices.layer)));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 it.effect.each(["credential-unavailable", "model-unavailable"] as const)(
@@ -1040,10 +1079,17 @@ it.effect("uses one automatic linked start for consecutive turn-limit failures",
     const followUp = yield* runFor(steer);
     assert.equal(followUp.status, "starting");
     const effect = yield* claimStart(followUp.id);
-    const claim = { effectId: effect.id, workerId, attemptCount: effect.attemptCount };
-    assert.isFalse(yield* sink.claimPiDurableAutomaticLinkedStart({ ...claim, attemptCount: 0 }));
-    assert.isTrue(yield* sink.claimPiDurableAutomaticLinkedStart(claim));
-    assert.isTrue(yield* sink.claimPiDurableAutomaticLinkedStart(claim));
+    const { grant } = yield* prepareFixtureStart(followUp, effect, true);
+    assert.isFalse(
+      (yield* sink.writeIfRunCurrent({
+        threadId: followUp.threadId,
+        runId: followUp.id,
+        activeAttemptId: followUp.activeAttemptId!,
+        expectedStatus: "starting",
+        piDurableSend: { ...grant, claim: { ...grant.claim, attemptCount: 0 } },
+        events: [],
+      })).committed,
+    );
     assert.equal(yield* original.finish, "duplicate");
 
     const exhausted = yield* useFixtureReceipt(
@@ -1088,13 +1134,6 @@ it.effect("uses one automatic linked start for consecutive turn-limit failures",
     const succeeding = yield* runFor(afterRelease);
     assert.equal(succeeding.status, "starting");
     const succeedingEffect = yield* claimStart(succeeding.id);
-    assert.isTrue(
-      yield* sink.claimPiDurableAutomaticLinkedStart({
-        effectId: succeedingEffect.id,
-        workerId,
-        attemptCount: succeedingEffect.attemptCount,
-      }),
-    );
     const successful = yield* useFixtureReceipt(
       succeeding,
       succeedingEffect,
@@ -1143,7 +1182,6 @@ it.effect.each([
     const db = yield* SqlClient.SqlClient;
     yield* Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const sink = yield* EventSinkV2;
       const sql = yield* SqlClient.SqlClient;
       const allowance = () => sql`SELECT run_id, stop_sequence
         FROM orchestration_v2_pi_durable_steer_allowances WHERE thread_id = ${stoppedThread}`;
@@ -1168,13 +1206,6 @@ it.effect.each([
       yield* orchestrator.resumeQueuedRuns;
       const automatic = yield* runFor(steer);
       const claim = yield* claimStart(automatic.id);
-      assert.isTrue(
-        yield* sink.claimPiDurableAutomaticLinkedStart({
-          effectId: claim.id,
-          workerId,
-          attemptCount: claim.attemptCount,
-        }),
-      );
       const consumed = yield* useFixtureReceipt(
         automatic,
         claim,

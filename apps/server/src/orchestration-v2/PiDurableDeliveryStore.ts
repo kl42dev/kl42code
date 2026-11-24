@@ -623,22 +623,18 @@ export const authorizeSend = Effect.fn("PiDurableDeliveryStore.authorizeSend")(f
       existing.permissionRevision !== envelope.permissionRevision)
   )
     return false;
-  if (row.operation === "start") {
-    const automatic = yield* getAutomaticStart(row);
-    if (
-      automatic !== undefined &&
-      (automatic.automatic_start_effect_id !== claim.effectId ||
-        (yield* queueStopSequence(row.thread_id, row.instance_id)) !==
-          automatic.automatic_stop_sequence ||
-        !(yield* allowanceIsCurrent(row, automatic.automatic_stop_sequence)))
-    )
-      return false;
-  }
+  const automatic = row.operation === "start" ? yield* getAutomaticStart(row) : undefined;
   const encoded = yield* encodeEnvelope(envelope);
   const protectedStartStopSequence =
-    envelope.operation === "start" && envelope.currentRunOnly === true
+    automatic !== undefined || (envelope.operation === "start" && envelope.currentRunOnly === true)
       ? yield* queueStopSequence(row.thread_id, row.instance_id)
       : null;
+  if (
+    automatic !== undefined &&
+    (automatic.automatic_start_effect_id !== claim.effectId ||
+      automatic.automatic_stop_sequence !== protectedStartStopSequence)
+  )
+    return false;
   const updated = yield* sql`
     UPDATE orchestration_v2_pi_durable_deliveries
     SET operation = ${envelope.operation}, phase = 'may-have-sent',
@@ -662,6 +658,11 @@ export const authorizeSend = Effect.fn("PiDurableDeliveryStore.authorizeSend")(f
     RETURNING effect_id
   `;
   if (updated.length === 0) return false;
+  if (
+    automatic !== undefined &&
+    !(yield* spendAutomaticLinkedStart(row, automatic.automatic_stop_sequence))
+  )
+    return yield* new PiDurableDeliveryConflict({ effectId: claim.effectId });
   yield* retainAttachments(claim.effectId, envelope.attachmentIds);
   return true;
 });
@@ -1294,55 +1295,55 @@ const getAutomaticStart = Effect.fn("PiDurableDeliveryStore.getAutomaticStart")(
   return automatic;
 });
 
-const allowanceIsCurrent = Effect.fn("PiDurableDeliveryStore.allowanceIsCurrent")(function* (
-  row: DeliveryRow,
-  stopSequence: number,
-) {
-  const sql = yield* SqlClient.SqlClient;
-  const [match] = yield* sql<{ readonly effect_id: string; readonly stop_sequence: number }>`
-    SELECT effect_id, stop_sequence FROM orchestration_v2_pi_durable_steer_allowances
-    WHERE thread_id = ${row.thread_id} AND storage_id = ${row.storage_id}
-      AND conversation_id = ${row.conversation_id}
-  `.pipe(NodeSqliteClient.readOnly);
-  return match?.effect_id === row.effect_id && match.stop_sequence === stopSequence;
-});
+export const isStaleAutomaticStart = Effect.fn("PiDurableDeliveryStore.isStaleAutomaticStart")(
+  function* (claim: PiDurableClaim, threadId: ThreadId, runId: RunId, attemptId: RunAttemptId) {
+    const row = yield* getRow(claim.effectId);
+    if (
+      row?.operation !== "start" ||
+      row.phase !== "reserved" ||
+      row.envelope_json !== null ||
+      row.fence !== null ||
+      row.thread_id !== threadId ||
+      row.run_id !== runId ||
+      row.attempt_id !== attemptId
+    )
+      return false;
+    const automatic = yield* getAutomaticStart(row);
+    if (
+      automatic?.automatic_start_effect_id !== claim.effectId ||
+      automatic.automatic_stop_sequence === (yield* queueStopSequence(threadId, row.instance_id))
+    )
+      return false;
+    const sql = yield* SqlClient.SqlClient;
+    const [lease] = yield* sql`
+      SELECT 1 FROM orchestration_v2_effect_outbox
+      WHERE effect_id = ${claim.effectId} AND status = 'running'
+        AND lease_owner = ${claim.workerId} AND attempt_count = ${claim.attemptCount}
+    `.pipe(NodeSqliteClient.readOnly);
+    return lease !== undefined;
+  },
+);
 
-export const claimAutomaticLinkedStart = Effect.fn(
-  "PiDurableDeliveryStore.claimAutomaticLinkedStart",
-)(function* (claim: PiDurableClaim) {
-  const sql = yield* SqlClient.SqlClient;
-  const row = yield* getRow(claim.effectId);
-  if (row?.operation !== "start" || row.phase !== "reserved" || row.fence !== null) return false;
-  const automatic = yield* getAutomaticStart(row);
-  if (automatic === undefined) return true;
-  const expectedStop = automatic.automatic_stop_sequence;
-  if (
-    automatic.automatic_start_effect_id !== claim.effectId ||
-    (yield* queueStopSequence(row.thread_id, row.instance_id)) !== expectedStop
-  )
-    return false;
-  const claimed = yield* sql`
+const spendAutomaticLinkedStart = Effect.fn("PiDurableDeliveryStore.spendAutomaticLinkedStart")(
+  function* (row: DeliveryRow, stopSequence: number) {
+    const sql = yield* SqlClient.SqlClient;
+    const claimed = yield* sql`
       INSERT INTO orchestration_v2_pi_durable_steer_allowances
         (thread_id, storage_id, conversation_id, run_id, attempt_id, effect_id, run_ordinal, stop_sequence)
       SELECT ${row.thread_id}, ${row.storage_id}, ${row.conversation_id}, run.run_id,
-        ${row.attempt_id}, ${claim.effectId}, run.ordinal, ${expectedStop}
-      FROM orchestration_v2_effect_outbox AS outbox
-      JOIN orchestration_v2_projection_runs AS run ON run.run_id = ${row.run_id}
-      WHERE outbox.effect_id = ${claim.effectId} AND outbox.status = 'running'
-        AND outbox.lease_owner = ${claim.workerId} AND outbox.attempt_count = ${claim.attemptCount}
-        AND run.thread_id = ${row.thread_id} AND run.status IN ('starting', 'running')
+        ${row.attempt_id}, ${row.effect_id}, run.ordinal, ${stopSequence}
+      FROM orchestration_v2_projection_runs AS run
+      WHERE run.run_id = ${row.run_id} AND run.thread_id = ${row.thread_id}
+        AND run.status IN ('starting', 'running')
         AND json_extract(run.payload_json, '$.activeAttemptId') = ${row.attempt_id}
-        AND NOT EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds
-          WHERE provider_instance_id = ${row.instance_id}
-        )
       ON CONFLICT(thread_id, storage_id, conversation_id) DO UPDATE SET effect_id = excluded.effect_id
       WHERE effect_id = excluded.effect_id AND run_id = excluded.run_id AND attempt_id = excluded.attempt_id
         AND stop_sequence = excluded.stop_sequence
       RETURNING effect_id
     `;
-  return claimed.length === 1;
-});
+    return claimed.length === 1;
+  },
+);
 
 const resetAllowanceOnSuccess = Effect.fn("PiDurableDeliveryStore.resetAllowanceOnSuccess")(
   function* (row: DeliveryRow) {
