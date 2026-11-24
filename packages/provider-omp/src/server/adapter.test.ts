@@ -589,6 +589,44 @@ describe("OmpAdapterV2", () => {
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect("records the fallback under the current Omp policy after a verification timeout", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const { runtime, takeUiOutcome, respond } = yield* openRuntime(fake);
+      const thread = yield* runtime.ensureThread(approvalThreadInput);
+      yield* fake.emit(confirmation("first"));
+      const first = yield* takeUiOutcome("first", "get_session_stats");
+      if (first.type !== "new approval") assert.fail("The initial grant must not wait for a probe");
+      yield* respond("first", first.request.id);
+      fake.failNextStats("timeout");
+      yield* fake.emit(confirmation("fallback"));
+      yield* fake.takeRequest("get_session_stats");
+      yield* startTurn(
+        runtime,
+        thread,
+        "default",
+        [],
+        "Hello omp",
+        undefined,
+        1,
+        THREAD_ID,
+        false,
+        "default",
+        "approval-required",
+      );
+      yield* TestClock.adjust("2 seconds");
+      const fallback = yield* takeUiOutcome("fallback");
+      if (fallback.type !== "new approval")
+        assert.fail("Expected a fresh approval after tightening");
+      yield* respond("fallback", fallback.request.id);
+      yield* fake.emit(confirmation("repeat"));
+      assert.deepEqual(yield* takeUiOutcome("repeat"), {
+        type: "provider response",
+        response: { type: "extension_ui_response", id: "repeat", confirmed: true },
+      });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("bounds an Omp verification by the dialog deadline", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakeOmp;
@@ -613,7 +651,7 @@ describe("OmpAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect.each(["takeover", "veto", "turn"] as const)(
+  it.effect.each(["takeover", "permissive takeover", "veto", "turn"] as const)(
     "keeps the active Omp policy and grant after failed %s",
     (operation) =>
       Effect.gen(function* () {
@@ -623,8 +661,14 @@ describe("OmpAdapterV2", () => {
         const source = yield* writeApprovalSession(files, `${dir}/source.jsonl`, "fixture-session");
         const target = yield* writeApprovalSession(files, `${dir}/target.jsonl`, "target");
         fake.setNativeSession("fixture-session", source);
+        fake.claimSessionOnTitle();
+        const permissiveFailure = operation === "permissive takeover";
+        const policy = permissiveFailure ? supervisedPolicy : runtimePolicy;
         const { runtime, takeUiRequest, takeUiOutcome, respond } = yield* openRuntime(fake);
-        const thread = yield* runtime.ensureThread(approvalThreadInput);
+        const thread = yield* runtime.ensureThread({
+          ...approvalThreadInput,
+          runtimePolicy: policy,
+        });
         yield* fake.emit(confirmation("first"));
         yield* respond("first", (yield* takeUiRequest("first")).id);
         if (operation === "turn") {
@@ -647,14 +691,20 @@ describe("OmpAdapterV2", () => {
             .resumeThread({
               providerThread: {
                 ...thread,
-                ...(operation === "takeover" ? { providerSessionId: null } : {}),
+                ...(operation !== "veto" ? { providerSessionId: null } : {}),
                 nativeThreadRef: { ...thread.nativeThreadRef!, nativeId: target },
               },
-              runtimePolicy: supervisedPolicy,
+              runtimePolicy: permissiveFailure ? runtimePolicy : supervisedPolicy,
             })
             .pipe(Effect.flip);
         }
-        yield* fake.emit(confirmation("repeat"));
+        const message = permissiveFailure ? "Granted after refusal" : "Repeat";
+        if (permissiveFailure) {
+          yield* fake.emit({ ...confirmation("after-refusal"), message });
+          yield* respond("after-refusal", (yield* takeUiRequest("after-refusal")).id);
+          yield* runtime.resumeThread({ providerThread: thread, runtimePolicy: policy });
+        }
+        yield* fake.emit({ ...confirmation("repeat"), message });
         assert.deepEqual(yield* takeUiOutcome("repeat"), {
           type: "provider response",
           response: { type: "extension_ui_response", id: "repeat", confirmed: true },
