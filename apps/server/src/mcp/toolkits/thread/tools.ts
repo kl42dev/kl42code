@@ -211,7 +211,7 @@ export const ThreadConfigureContextPolicyResult = Schema.Struct({
 const ThreadConfigureTool = Tool.make("t3_thread_configure", {
   ...commandTool,
   description:
-    "Read thread settings. Change active prompts or context policy only when asked. `activePromptSkills`: `[]` off, `null` inherits project/env defaults, or skill names to pin (reads omit inherited). `contextPolicy` (own call; never edit provider config): `null` inherits project default, or `providerDefaults`/`off`/`threshold`. `modelSelection` from `orchestrator_capabilities`. Permission modes stay. Omit `threadId` for this thread.",
+    "Read thread settings. Edit active prompts or context policy only when asked. `activePromptSkills`: `[]` off, `null` inherits project/env defaults, or skill names (reads omit inherited). `contextPolicy` (own call; never edit provider config): `null` inherits project default, or `providerDefaults`/`off`/`threshold`. `modelSelection`: `orchestrator_capabilities`. Permission modes stay. Omit `threadId` for this thread.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
