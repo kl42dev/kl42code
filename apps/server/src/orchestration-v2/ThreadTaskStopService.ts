@@ -575,7 +575,14 @@ export function planThreadTasksStopAll(input: {
     plannedTargets.push({ candidate, disposition: "apply" });
   }
 
-  // Stable deterministic target order: queues first, then cohorts, then local/async work.
+  // Stable deterministic target order: queues first (preserving the reader's canonical server
+  // queue delivery order), then cohorts, then local/async work.
+  const rowOrder = new Map<ThreadTaskKey, number>(
+    input.work.rows.map((row, index) => [row.key, index]),
+  );
+  const candidateOrder = new Map<PlannedTarget, number>(
+    plannedTargets.map((entry, index) => [entry, index]),
+  );
   plannedTargets.sort((left, right) => {
     const rank = (entry: PlannedTarget): number => {
       if (entry.candidate.kind === "completionCohort") return 1;
@@ -598,8 +605,17 @@ export function planThreadTasksStopAll(input: {
           return 8;
       }
     };
-    const rankDiff = rank(left) - rank(right);
+    const leftRank = rank(left);
+    const rightRank = rank(right);
+    const rankDiff = leftRank - rightRank;
     if (rankDiff !== 0) return rankDiff;
+    if (leftRank === 0) {
+      const leftOrder = rowOrder.get(left.candidate.rowKey) ?? candidateOrder.get(left) ?? 0;
+      const rightOrder = rowOrder.get(right.candidate.rowKey) ?? candidateOrder.get(right) ?? 0;
+      if (leftOrder !== rightOrder) return leftOrder - rightOrder;
+      const candDiff = (candidateOrder.get(left) ?? 0) - (candidateOrder.get(right) ?? 0);
+      if (candDiff !== 0) return candDiff;
+    }
     const keyCmp = left.candidate.rowKey.localeCompare(right.candidate.rowKey);
     if (keyCmp !== 0) return keyCmp;
     return targetActionForPlannedTarget(left).localeCompare(targetActionForPlannedTarget(right));

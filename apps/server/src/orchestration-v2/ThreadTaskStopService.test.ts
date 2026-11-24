@@ -73,6 +73,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
+import * as QueuedRunOrder from "./QueuedRunOrder.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
@@ -4699,6 +4700,370 @@ describe("ThreadTaskStopService integration", () => {
           );
           assert.isUndefined(taskDAfter?.cancelledRunId);
         }).pipe(Effect.scoped, Effect.provide(harness));
+      }),
+  );
+
+  it.effect(
+    "preserves canonical server queue delivery order in aggregate Stop all planning and receipt ordinals across reordered normal rows and a completion wake",
+    () =>
+      Effect.gen(function* () {
+        const workRef = yield* Ref.make<ThreadTaskActiveWork | null>(null);
+        const harness = makeIntegrationHarness({});
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const eventSink = yield* EventSink.EventSinkV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const stopStore = yield* ThreadTaskStopStore;
+          const authSessions = yield* AuthSessions.AuthSessionRepository;
+          const enrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
+
+          const tid = ThreadId.make("thread:p3-1-queue-order");
+          const owner = { environmentId: envId, threadId: tid };
+          yield* createThread(tid);
+          yield* sendMessage(tid, "parent-turn-0", "start_immediately");
+          const proj0 = yield* orchestrator.getThreadProjection(tid);
+          const run0 = proj0.runs[0]!;
+          const att0 = proj0.attempts.find((a) => a.id === run0.activeAttemptId)!;
+
+          // Spawn a delegate whose completion will create a genuine delegatedCompletion queued wake.
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("delegate:p3-1"),
+            parentThreadId: tid,
+            parentRunId: run0.id,
+            parentNodeId: run0.rootNodeId!,
+            task: "Wake producer",
+            title: "Wake producer",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: "always",
+          });
+          const task = (yield* orchestrator.getThreadProjection(tid)).subagents[0]!;
+          const childId = task.childThreadId!;
+          const childRun = (yield* orchestrator.getThreadProjection(childId)).runs[0]!;
+
+          // Complete parent turn 0 and start parent turn 1 (admitted to running so Stop all skips initialStart).
+          while (true) {
+            const c = yield* outbox.claimNext({ workerId: "p3-1-drain-0" });
+            if (Option.isNone(c)) break;
+            yield* outbox.succeed({ effectId: c.value.id, workerId: "p3-1-drain-0" });
+          }
+          const t0 = yield* DateTime.now;
+          const done0 = yield* eventSink.writeIfRunCurrent({
+            threadId: tid,
+            runId: run0.id,
+            activeAttemptId: att0.id,
+            expectedStatus: "starting",
+            events: [
+              {
+                id: EventId.make("p3-1-att0-done"),
+                type: "run-attempt.updated",
+                threadId: tid,
+                runId: run0.id,
+                occurredAt: t0,
+                payload: { ...att0, status: "completed", startedAt: t0, completedAt: t0 },
+              },
+              {
+                id: EventId.make("p3-1-run0-done"),
+                type: "run.updated",
+                threadId: tid,
+                runId: run0.id,
+                occurredAt: t0,
+                payload: { ...run0, status: "completed", startedAt: t0, completedAt: t0 },
+              },
+            ],
+          });
+          assert.isTrue(done0.committed);
+
+          yield* sendMessage(tid, "parent-active-1", "start_immediately");
+          const proj1 = yield* orchestrator.getThreadProjection(tid);
+          const run1 = proj1.runs.find((r) => r.ordinal === 2)!;
+          const att1 = proj1.attempts.find((a) => a.id === run1.activeAttemptId)!;
+          while (true) {
+            const c = yield* outbox.claimNext({ workerId: "p3-1-drain-1" });
+            if (Option.isNone(c)) break;
+            yield* outbox.succeed({ effectId: c.value.id, workerId: "p3-1-drain-1" });
+          }
+          const run1Admitted = yield* eventSink.writeIfRunCurrent({
+            threadId: tid,
+            runId: run1.id,
+            activeAttemptId: att1.id,
+            expectedStatus: "starting",
+            events: [
+              {
+                id: EventId.make("p3-1-att1-run"),
+                type: "run-attempt.updated",
+                threadId: tid,
+                runId: run1.id,
+                occurredAt: t0,
+                payload: { ...att1, status: "running", startedAt: t0 },
+              },
+              {
+                id: EventId.make("p3-1-run1-run"),
+                type: "run.updated",
+                threadId: tid,
+                runId: run1.id,
+                occurredAt: t0,
+                payload: { ...run1, status: "running", startedAt: t0 },
+              },
+            ],
+          });
+          assert.isTrue(run1Admitted.committed);
+
+          // Queue 3 normal user messages, then reorder m3 ahead of m1 through the real orchestrator.
+          yield* sendMessage(tid, "normal-m1", "queue_after_active");
+          yield* sendMessage(tid, "normal-m2", "queue_after_active");
+          yield* sendMessage(tid, "normal-m3", "queue_after_active");
+          const projBeforeReorder = yield* orchestrator.getThreadProjection(tid);
+          const runByText = (text: string) => {
+            const msg = projBeforeReorder.messages.find((m) => m.text === text)!;
+            return projBeforeReorder.runs.find((r) => r.userMessageId === msg.id)!;
+          };
+          const m1Run = runByText("normal-m1");
+          const m2Run = runByText("normal-m2");
+          const m3Run = runByText("normal-m3");
+          yield* orchestrator.dispatch({
+            type: "queued-run.reorder",
+            commandId: CommandId.make("p3-1-reorder-m3-before-m1"),
+            threadId: tid,
+            runId: m3Run.id,
+            beforeRunId: m1Run.id,
+          });
+
+          // Complete the delegate to materialize a genuine delegatedCompletion queued wake on parent.
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("p3-1-child-msg"),
+                type: "message.updated",
+                threadId: childId,
+                runId: childRun.id,
+                occurredAt: t0,
+                payload: {
+                  id: MessageId.make("msg:p3-1-child"),
+                  threadId: childId,
+                  runId: childRun.id,
+                  nodeId: null,
+                  role: "assistant",
+                  text: "Delegate report",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent",
+                  creationSource: "server",
+                  createdAt: t0,
+                  updatedAt: t0,
+                },
+              },
+              {
+                id: EventId.make("p3-1-child-done"),
+                type: "run.updated",
+                threadId: childId,
+                runId: childRun.id,
+                occurredAt: t0,
+                payload: { ...childRun, status: "completed", completedAt: t0 },
+              },
+            ],
+          });
+          yield* orchestrator.recoverDelegatedTasks;
+          const projAfterRecover = yield* orchestrator.getThreadProjection(tid);
+          const delivery = projAfterRecover.runs.find((r) => r.id === run0.id)?.delegatedCompletion
+            ?.delivery;
+          if (delivery === null || delivery === undefined) {
+            return assert.fail("expected delegatedCompletion delivery");
+          }
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("p3-1-wake-dispatch"),
+            threadId: tid,
+            messageId: delivery.messageId,
+            text: `Delegated task ${delivery.taskIds.join(", ")} reached a terminal state.`,
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+            delegatedCompletion: {
+              parentRunId: run0.id,
+              generation: delivery.generation,
+              taskIds: delivery.taskIds,
+            },
+          });
+
+          // Also add a PR watch with a lexically tiny rowKey so we verify queues still group before watches.
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make("p3-1-watch"),
+            threadId: tid,
+            host: "github.com",
+            repository: "pingdotgg/t3code",
+            number: 301,
+            watching: true,
+            link: { url: "https://github.com/pingdotgg/t3code/pull/301", source: "agent" },
+          });
+
+          const proj = yield* orchestrator.getThreadProjection(tid);
+          const canonicalQueued = QueuedRunOrder.queuedRunsInDeliveryOrder(proj);
+          assert.strictEqual(canonicalQueued.length, 4);
+          const wakeRun = canonicalQueued.find((r) =>
+            QueuedRunOrder.isAutomaticCompletionRun(proj, r),
+          );
+          assert.isDefined(wakeRun);
+          const normalRunsInOrder = canonicalQueued.filter(
+            (r) => !QueuedRunOrder.isAutomaticCompletionRun(proj, r),
+          );
+          assert.deepStrictEqual(
+            normalRunsInOrder.map((r) => r.id),
+            [m3Run.id, m1Run.id, m2Run.id],
+          );
+
+          // Assign opaque rowKeys in STRICTLY REVERSE lexical order of canonical server delivery order.
+          const reverseQueueKeys = [
+            "f".repeat(64) as ThreadTaskKey,
+            "e".repeat(64) as ThreadTaskKey,
+            "d".repeat(64) as ThreadTaskKey,
+            "c".repeat(64) as ThreadTaskKey,
+          ];
+          const watchRowKey = "1".repeat(64) as ThreadTaskKey;
+          const rows: Array<ThreadTaskActiveWork["rows"][number]> = [];
+          const candidates: Array<ThreadTaskCandidate> = [];
+
+          for (const [idx, run] of canonicalQueued.entries()) {
+            const rowKey = reverseQueueKeys[idx]!;
+            const isWake = QueuedRunOrder.isAutomaticCompletionRun(proj, run);
+            const qg = Option.getOrThrow(
+              yield* stopStore.getRunQueueGeneration({ threadId: tid, runId: run.id }),
+            );
+            const fence = {
+              kind: "queue" as const,
+              runId: run.id,
+              messageId: run.userMessageId,
+              attemptId: run.activeAttemptId,
+              queueGeneration: qg,
+              origin: isWake ? ("delegatedCompletion" as const) : ("user" as const),
+              held: run.queueHeld === true,
+            };
+            const selection = {
+              kind: "row" as const,
+              action: "removeQueued" as const,
+              locator: { kind: "queuedRun" as const, runId: run.id, messageId: run.userMessageId },
+              expectedGeneration: computeThreadTaskGeneration({
+                destinationEnvironmentId: envId,
+                threadId: tid,
+                action: "removeQueued",
+                fence,
+              }),
+            };
+            rows.push({ key: rowKey, kind: "queue", status: "queued", control: selection });
+            candidates.push({ rowKey, owner, kind: "row", selection, fence });
+          }
+
+          const pr = proj.thread.pullRequests![0]!;
+          const prKey = { host: pr.host, repository: pr.repository, number: pr.number };
+          const watchFence = {
+            kind: "watch" as const,
+            key: prKey,
+            watchGeneration: pr.watch!.watchGeneration!,
+          };
+          const watchSel = {
+            kind: "row" as const,
+            action: "unwatch" as const,
+            locator: { kind: "watch" as const, ...prKey },
+            expectedGeneration: computeThreadTaskGeneration({
+              destinationEnvironmentId: envId,
+              threadId: tid,
+              action: "unwatch",
+              fence: watchFence,
+            }),
+          };
+          rows.push({ key: watchRowKey, kind: "watch", status: "watching", control: watchSel });
+          candidates.push({
+            rowKey: watchRowKey,
+            owner,
+            kind: "row",
+            selection: watchSel,
+            fence: watchFence,
+          });
+
+          const work: ThreadTaskActiveWork = {
+            owner,
+            ownerAvailability: "complete",
+            sources: [],
+            rows,
+            candidates,
+            backgroundOwners: [],
+          };
+          yield* Ref.set(workRef, work);
+
+          const plan = planThreadTasksStopAll({ owner, audience: "ordinary", work });
+          if (plan.kind !== "ready") return assert.fail("expected ready Stop all plan");
+          assert.deepStrictEqual(
+            plan.targets.map((t) => t.candidate.rowKey),
+            [...reverseQueueKeys, watchRowKey],
+          );
+
+          const stopService = yield* Effect.provide(
+            ThreadTaskStopService,
+            Layer.fresh(layerThreadTaskStopService).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+                  Layer.succeed(ThreadTaskStopStore, stopStore),
+                  Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
+                  Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
+                  Layer.succeed(
+                    ThreadTasksService,
+                    ThreadTasksService.of({
+                      readLocal: () => Ref.get(workRef).pipe(Effect.map((w) => w ?? work)),
+                      readSnapshot: () => Effect.die("unused"),
+                      subscribe: () => Stream.empty,
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          );
+
+          const opId = uuid(3101);
+          const applied = yield* stopService.apply({
+            owner,
+            authority: defaultAuthority,
+            request: {
+              threadId: tid,
+              requestId: opId,
+              selection: { kind: "all", actionSetStamp: plan.stopAll.actionSetStamp },
+            },
+          });
+          assert.strictEqual(applied.receipt.totals.confirmed, 5);
+          const page = yield* stopService.read({
+            owner,
+            authority: defaultAuthority,
+            request: { threadId: tid, page: { kind: "targets", operationId: opId } },
+          });
+          if (page.kind !== "targets") return assert.fail("expected targets page");
+          assert.deepStrictEqual(
+            page.targets.map((t) => ({ ordinal: t.ordinal, rowKey: t.rowKey, action: t.action })),
+            [
+              ...canonicalQueued.map((run, idx) => ({
+                ordinal: idx,
+                rowKey: reverseQueueKeys[idx]!,
+                action: QueuedRunOrder.isAutomaticCompletionRun(proj, run)
+                  ? "removeQueued"
+                  : "holdQueued",
+              })),
+              { ordinal: 4, rowKey: watchRowKey, action: "unwatch" },
+            ],
+          );
+
+          // Underlying held normal runs keep their reordered canonical delivery order unchanged.
+          const projAfter = yield* orchestrator.getThreadProjection(tid);
+          assert.deepStrictEqual(
+            QueuedRunOrder.queuedRunsInDeliveryOrder(projAfter).map((r) => r.id),
+            [m3Run.id, m1Run.id, m2Run.id],
+          );
+        }).pipe(Effect.provide(harness));
       }),
   );
 
