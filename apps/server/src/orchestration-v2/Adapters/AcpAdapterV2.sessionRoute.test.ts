@@ -2,6 +2,9 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
+  CommandId,
+  MessageId,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
@@ -18,7 +21,10 @@ import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSession
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import type { ProviderContinuationRequest } from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import {
+  ProviderContinuationRequests,
+  type ProviderContinuationRequest,
+} from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
 import * as Cause from "effect/Cause";
@@ -29,10 +35,16 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
 import * as DocumentText from "../../provider/DocumentText.ts";
+import * as Orchestrator from "../Orchestrator.ts";
+import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
+import * as ProviderContinuationService from "../ProviderContinuationService.ts";
+import * as ThreadManagementService from "../ThreadManagementService.ts";
+import * as ProviderReplayHarness from "../testkit/ProviderReplayHarness.ts";
 import { makeTurnInput } from "./AcpAdapterV2.testkit.ts";
 
 const node = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
@@ -1531,4 +1543,130 @@ it.effect(
       assert.equal(fixture.offers.length, 0);
       yield* Fiber.join(resume);
     }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "releases a parked approval when Stop cancels its queued wake before provider start and guards stale hooks by generation (R7 P2-1)",
+  () => {
+    const adapter = {
+      instanceId,
+      driver: ProviderDriverKind.make("acp-test"),
+      getCapabilities: () => Effect.succeed(AcpProviderCapabilitiesV2),
+      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+      openSession: () => Effect.die("This replay keeps provider starts pending in the outbox"),
+    } as ProviderAdapter.ProviderAdapterV2["Service"];
+    const server = ProviderReplayHarness.layerWithRegistry(
+      { name: "acp-queued-wake-stop-r7" },
+      ProviderAdapterRegistry.layerFromAdapters([adapter]),
+      { runEffectWorker: false },
+    );
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const queue = yield* Queue.unbounded<ProviderContinuationRequest>();
+      const dispatched = yield* Deferred.make<void>();
+      let terminalWatchCount = 0;
+      yield* Layer.build(
+        ProviderContinuationService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              Layer.succeed(ProviderContinuationRequests, {
+                offer: (request) => Queue.offer(queue, request).pipe(Effect.asVoid),
+                take: Queue.take(queue),
+              }),
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadRecords: orchestrator.getThreadRecords,
+                dispatch: orchestrator.dispatch,
+                streamStoredEventsFrom: (input) => {
+                  terminalWatchCount += 1;
+                  return orchestrator.streamStoredEventsFrom(input);
+                },
+              }),
+            ),
+          ),
+        ),
+      );
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("r7-p2-1-create"),
+        threadId,
+        projectId: ProjectId.make("r7-p2-1-project"),
+        title: "ACP queue fixture",
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      let forwardToQueue = true;
+      const secondOffer = yield* Deferred.make<void>();
+      const fixture = yield* open({
+        wakesOnDetachedPermission: true,
+        onOffer: (request) =>
+          !forwardToQueue
+            ? Deferred.succeed(secondOffer, undefined).pipe(Effect.asVoid)
+            : Queue.offer(queue, {
+                ...request,
+                dispatchIfCurrent: (dispatch) =>
+                  request.dispatchIfCurrent!(dispatch).pipe(
+                    Effect.tap(() => Deferred.succeed(dispatched, undefined)),
+                  ),
+              }).pipe(Effect.asVoid),
+      });
+      yield* fixture.runtime.startTurn(fixture.turnInput(fixture.thread, 1));
+      assert.ok(
+        Option.isSome(
+          yield* fixture.runtime.events.pipe(
+            Stream.filter((event) => event.type === "turn.terminal"),
+            Stream.runHead,
+          ),
+        ),
+      );
+
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("r7-p2-1-foreground"),
+        threadId,
+        messageId: MessageId.make("r7-p2-1-foreground"),
+        text: "Next turn",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const request = yield* fixture
+        .requestApproval("sess-a")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(dispatched);
+      const before = yield* orchestrator.getThreadProjection(threadId);
+      assert.deepEqual(
+        before.runs.map(({ status }) => status),
+        ["starting", "queued"],
+      );
+      assert.equal(terminalWatchCount, 1);
+      assert.equal(request.pollUnsafe(), undefined);
+
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make("r7-p2-1-stop"),
+        threadId,
+      });
+      assert.deepEqual((yield* Fiber.join(request)).outcome, { outcome: "cancelled" });
+      assert.equal(yield* fixture.runtime.hasPendingBackgroundWork!, false);
+
+      // A stale offer's onRunEndedWithoutStarting hook must not cancel a newer offer.
+      forwardToQueue = false;
+      const nextRequest = yield* fixture
+        .requestApproval("sess-a")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(secondOffer);
+      assert.equal(fixture.offers.length, 2);
+      yield* fixture.offers[0]!.onRunEndedWithoutStarting!();
+      assert.equal(nextRequest.pollUnsafe(), undefined);
+      yield* fixture.offers[1]!.onRunEndedWithoutStarting!();
+      assert.deepEqual((yield* Fiber.join(nextRequest)).outcome, { outcome: "cancelled" });
+    }).pipe(Effect.provide(Layer.merge(server, layer)));
+  },
 );
