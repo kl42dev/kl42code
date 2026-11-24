@@ -954,7 +954,7 @@ const make = Effect.gen(function* () {
         preparedBinding.kind === "confirmed"
           ? ({ kind: "confirmed", nativeThreadId: preparedBinding.nativeThreadId } as const)
           : ({ kind: "pending", reservationKey: preparedBinding.reservationKey } as const);
-      const replacementId = ProviderThreadId.make(`rescue:${id}`);
+      const replacementId = ProviderThreadId.make(contextRescueToken());
       const now = yield* DateTime.now;
       const replacement = {
         id: replacementId,

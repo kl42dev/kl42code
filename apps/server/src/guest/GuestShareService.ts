@@ -24,6 +24,7 @@ import {
 import { chatMarkdownImageSources } from "@t3tools/shared/markdownPipeline";
 import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
 import * as Context from "effect/Context";
+import * as Aead from "effect/crypto/Aead";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -38,6 +39,7 @@ import * as Stream from "effect/Stream";
 
 import { base64UrlDecodeUtf8, base64UrlEncode, timingSafeEqualBase64Url } from "../auth/utils.ts";
 import * as PayloadSigner from "../auth/PayloadSigner.ts";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import {
   attachmentFileExtension,
   createAttachmentId,
@@ -72,6 +74,8 @@ import {
 } from "./guestAttachments.ts";
 
 const SIGNING_SECRET_NAME = "guest-share-signing-key";
+const HISTORY_CURSOR_SECRET_NAME = "guest-history-cursor-key";
+const HISTORY_CURSOR_ALGORITHM = Aead.xchacha20Poly1305;
 const SHARE_ID_BYTES = 16;
 const INVITE_SIGNATURE_BYTES = 16;
 const SNAPSHOT_ROW_LIMIT = 600;
@@ -319,6 +323,38 @@ const make = Effect.gen(function* () {
   const analytics = yield* AnalyticsService.AnalyticsService;
   const documents = yield* DocumentText.DocumentText;
   const signer = yield* PayloadSigner.make(SIGNING_SECRET_NAME);
+  const secrets = yield* ServerSecretStore.ServerSecretStore;
+  const aead = yield* Aead.Aead;
+  const historyKey = yield* Effect.cached(
+    secrets
+      .getOrCreateRandom(HISTORY_CURSOR_SECRET_NAME, HISTORY_CURSOR_ALGORITHM.keyLength)
+      .pipe(Effect.flatMap((bytes) => Aead.key(HISTORY_CURSOR_ALGORITHM, bytes))),
+  );
+  const sealHistoryCursor = Effect.fn("GuestShareService.sealHistoryCursor")(
+    function* (shareId: GuestShareId, cursor: string | null) {
+      if (cursor === null) return null;
+      const nonce = yield* random.randomBytes(HISTORY_CURSOR_ALGORITHM.nonceLength);
+      const ciphertext = yield* aead.encrypt(yield* historyKey, Buffer.from(cursor), {
+        nonce,
+        aad: Buffer.from(shareId),
+      });
+      return base64UrlEncode(Buffer.concat([nonce, ciphertext]));
+    },
+    Effect.mapError(() => unavailable),
+  );
+  const openHistoryCursor = Effect.fn("GuestShareService.openHistoryCursor")(
+    function* (shareId: GuestShareId, cursor: string) {
+      if (cursor.length > 6_000) return yield* unavailable;
+      const bytes = Buffer.from(cursor, "base64url");
+      const offset = HISTORY_CURSOR_ALGORITHM.nonceLength;
+      const plaintext = yield* aead.decrypt(yield* historyKey, bytes.subarray(offset), {
+        nonce: bytes.subarray(0, offset),
+        aad: Buffer.from(shareId),
+      });
+      return Buffer.from(plaintext).toString("utf8");
+    },
+    Effect.mapError(() => unavailable),
+  );
   /** A truncated HMAC keeps invite links short. 128 bits is still far beyond guessing range. */
   const inviteSignature = (shareId: string) =>
     signer.sign(`guest-invite:${shareId}`).pipe(
@@ -693,7 +729,13 @@ const make = Effect.gen(function* () {
     });
     const opening: ReadonlyArray<GuestStreamEvent> = [
       { type: "view", view: initialView },
-      { type: "thread", item: openingSnapshot },
+      {
+        type: "thread",
+        item: {
+          ...openingSnapshot,
+          historyCursor: yield* sealHistoryCursor(share.id, openingSnapshot.historyCursor ?? null),
+        },
+      },
     ];
     const events = Stream.fromIterable(opening).pipe(
       Stream.concat(
@@ -784,15 +826,16 @@ const make = Effect.gen(function* () {
     cursor: string,
   ) {
     const { thread, share } = yield* authorize(session, "session");
+    const internalCursor = yield* openHistoryCursor(share.id, cursor);
     const page = yield* orchestrator
-      .getThreadHistoryPage(thread.id, cursor)
+      .getThreadHistoryPage(thread.id, internalCursor)
       .pipe(Effect.mapError(() => unavailable));
     const items = page.items.filter(({ item }) => visibleToGuest(item));
     rememberSent(
       share.id,
       items.map((row) => row.item),
     );
-    return { ...page, items };
+    return { ...page, items, nextCursor: yield* sealHistoryCursor(share.id, page.nextCursor) };
   });
 
   const commandOutput = Effect.fn("GuestShareService.commandOutput")(function* (
