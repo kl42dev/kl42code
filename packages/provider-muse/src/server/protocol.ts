@@ -3,6 +3,20 @@ import * as Schema from "effect/Schema";
 
 const NonEmptyString = Schema.String.check(Schema.isMinLength(1));
 
+const MuseRecordPosition = Schema.Struct({
+  id: NonEmptyString,
+  sequence: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+});
+const MuseStreamRef = Schema.Struct({
+  id: NonEmptyString,
+  kind: NonEmptyString,
+});
+const MuseSourceRange = Schema.Struct({
+  first: MuseRecordPosition,
+  last: MuseRecordPosition,
+  stream: MuseStreamRef,
+});
+
 const MuseUsage = Schema.Struct({
   inputTokens: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   outputTokens: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
@@ -58,6 +72,8 @@ export const MuseItem = Schema.Struct({
   outcome: Schema.optional(Schema.String),
   trigger: Schema.optional(Schema.String),
   reason: Schema.optional(Schema.String),
+  tokensBefore: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
+  tokensAfter: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
 });
 export type MuseItem = typeof MuseItem.Type;
 
@@ -141,10 +157,13 @@ export const MuseTokenUsageEvent = Schema.Struct({
   turnId: NonEmptyString,
   promptTokens: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   usage: MuseUsage,
+  sourceRange: Schema.optional(MuseSourceRange),
 });
 export const MuseContextUsage = Schema.Struct({
   usedTokens: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   windowTokens: Schema.optional(Schema.Int.check(Schema.isGreaterThan(0))),
+  viewCursor: Schema.optional(NonEmptyString),
+  sourceRange: Schema.optional(MuseSourceRange),
 });
 export const MuseTodoList = Schema.Struct({
   items: Schema.Array(Schema.Struct({ text: Schema.String, status: Schema.String })),
@@ -160,6 +179,7 @@ export const MuseTurnCompleted = Schema.Struct({
     }),
   ),
   usage: Schema.optional(MuseUsage),
+  sourceRange: Schema.optional(MuseSourceRange),
 });
 /** The latest instant a JavaScript Date holds; formatting a later one throws. */
 export const LATEST_DATE_MS = 8.64e15;
@@ -199,7 +219,10 @@ export const MuseCompactResult = Schema.Struct({
   reason: Schema.optional(Schema.String),
 });
 
-export const MuseItemEvent = Schema.Struct({ item: MuseItem });
+export const MuseItemEvent = Schema.Struct({
+  item: MuseItem,
+  sourceRange: Schema.optional(MuseSourceRange),
+});
 export const MuseDelta = Schema.Struct({
   itemId: NonEmptyString,
   delta: Schema.String,

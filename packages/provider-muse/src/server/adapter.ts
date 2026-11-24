@@ -1,6 +1,9 @@
 import { MspError, type ProcessExit, type SendUserTurnOptions } from "@muse-code/sdk";
 import {
   MUSE_DEFAULT_MODEL,
+  type ContextPolicyAttachment,
+  type ContextPolicyCapability,
+  type ContextPolicyMeasurement,
   type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
@@ -203,10 +206,23 @@ const MuseProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
+const MUSE_THREAD_CONTEXT_POLICY = {
+  mode: "t3",
+  thresholds: 1,
+  canDisableRoutine: false,
+  scope: "thread",
+  applies: "turnBoundary",
+  nativeMayCompactEarlier: true,
+} as const satisfies ContextPolicyCapability;
+
 export const museStaticCapabilities = ProviderAdapter.makeStaticProviderCapabilities(
   MuseProviderCapabilitiesV2,
   {
-    context: { usageReporting: "live", manualCompaction: true },
+    context: {
+      usageReporting: "live",
+      manualCompaction: true,
+      autoCompaction: { mode: "native", threadPolicy: MUSE_THREAD_CONTEXT_POLICY },
+    },
     usage: {
       tokens: { input: true, output: true, cacheRead: true, cacheWrite: true, reasoning: true },
       costSource: "none",
@@ -249,6 +265,32 @@ interface ActiveTurn {
   flushScheduled: boolean;
   interruptRequested: boolean;
   compact: boolean;
+  qualifiedContextUsage?:
+    | {
+        readonly usedTokens: number;
+        readonly windowTokens: number;
+        readonly streamId: string;
+        readonly lastSequence: number;
+        quality: "exact" | "lowerBound";
+      }
+    | undefined;
+  latestRunUsageSeq?: number | undefined;
+}
+
+function stripUsagePolicyMeasurement<
+  T extends { readonly policyMeasurement?: ContextPolicyMeasurement } | null | undefined,
+>(usage: T): T {
+  if (usage == null || usage.policyMeasurement === undefined) return usage;
+  const { policyMeasurement: _discarded, ...rest } = usage;
+  return rest as T;
+}
+
+function toThreadContextUsage(
+  usage: OrchestrationV2ProviderTurn["tokenUsage"],
+): Exclude<OrchestrationV2ProviderThread["contextUsage"], null | undefined> | undefined {
+  if (usage === undefined) return undefined;
+  const { maxTokens, ...rest } = usage;
+  return maxTokens === null || maxTokens === undefined ? rest : { ...rest, maxTokens };
 }
 
 interface MuseRetryRow {
@@ -481,6 +523,16 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           providerSession: session,
         });
       });
+      let nextPolicySampleOrdinal = 0;
+      const lastQualifiedSeqByStream = new Map<string, number>();
+      const compactionBarrierSeqByStream = new Map<string, number>();
+      let lastCompletedBoundary:
+        | {
+            readonly turn: ActiveTurn;
+            readonly nativeIds: ReadonlySet<string>;
+            readonly attachment: ContextPolicyAttachment;
+          }
+        | undefined;
       const updateThread = Effect.fnUntraced(function* (
         patch: Partial<OrchestrationV2ProviderThread>,
       ) {
@@ -892,6 +944,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             type: "compaction",
             driver: MUSE_PROVIDER,
             summary: text || item.reason,
+            ...(item.tokensBefore === undefined ? {} : { beforeTokenCount: item.tokensBefore }),
+            ...(item.tokensAfter === undefined ? {} : { afterTokenCount: item.tokensAfter }),
           };
         } else {
           turnItem = { ...base, ...museToolPresentation(item, status) };
@@ -910,7 +964,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 ? "assistant_message"
                 : item.kind === "reasoning"
                   ? "reasoning"
-                  : "tool_call",
+                  : item.kind === "compaction"
+                    ? "system"
+                    : "tool_call",
             status,
             countsForRun: false,
             providerThreadId: base.providerThreadId,
@@ -1091,7 +1147,65 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         yield* settleRetries(turn, status === "completed" ? "completed" : "interrupted");
         for (const entry of pending.values())
           if (entry.request.providerTurnId !== null) yield* resolvePending(entry, "cancelled");
-        turn.providerTurn = { ...turn.providerTurn, status, completedAt };
+        lastCompletedBoundary = undefined;
+        let policyMeasurement: ContextPolicyMeasurement | undefined;
+        const attachment = turn.input.contextPolicyAttachment;
+        if (
+          status === "completed" &&
+          !turn.compact &&
+          attachment !== undefined &&
+          attachment.nativeThreadId === nativeSessionId
+        ) {
+          lastCompletedBoundary = {
+            turn,
+            nativeIds: new Set([turn.nativeId, ...turn.joined]),
+            attachment,
+          };
+          const qualified = turn.qualifiedContextUsage;
+          if (qualified !== undefined) {
+            const streamKey = `run:${qualified.streamId}`;
+            const lastSeq = lastQualifiedSeqByStream.get(streamKey) ?? -1;
+            const barrierSeq = compactionBarrierSeqByStream.get(streamKey) ?? -1;
+            if (qualified.lastSequence > lastSeq && qualified.lastSequence > barrierSeq) {
+              lastQualifiedSeqByStream.set(streamKey, qualified.lastSequence);
+              nextPolicySampleOrdinal += 1;
+              policyMeasurement = {
+                boundary: {
+                  runId: turn.input.runId,
+                  attemptId: turn.input.attemptId,
+                  providerTurnId: turn.providerTurn.id,
+                },
+                attachment,
+                basis: {
+                  modelSelection: turn.input.modelSelection,
+                  windowTokens: qualified.windowTokens,
+                },
+                quality: qualified.quality,
+                source: "session",
+                nativeHeadId: turn.nativeId,
+                sampleOrdinal: nextPolicySampleOrdinal,
+              };
+            }
+          }
+        }
+        const clearedTurnUsage = stripUsagePolicyMeasurement(turn.providerTurn.tokenUsage);
+        const qualifiedTokenUsage =
+          policyMeasurement !== undefined && turn.qualifiedContextUsage !== undefined
+            ? {
+                ...clearedTurnUsage,
+                usedTokens: turn.qualifiedContextUsage.usedTokens,
+                maxTokens: turn.qualifiedContextUsage.windowTokens,
+                updatedAt: DateTime.formatIso(completedAt),
+                policyMeasurement,
+              }
+            : clearedTurnUsage;
+        const { tokenUsage: _prevTurnUsage, ...turnWithoutUsage } = turn.providerTurn;
+        turn.providerTurn = {
+          ...turnWithoutUsage,
+          ...(qualifiedTokenUsage === undefined ? {} : { tokenUsage: qualifiedTokenUsage }),
+          status,
+          completedAt,
+        };
         lastProviderTurn = turn.providerTurn;
         yield* emit({
           type: "provider_turn.updated",
@@ -1099,8 +1213,15 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           threadId: turn.input.threadId,
           providerTurn: turn.providerTurn,
         });
+        const nextThreadContextUsage =
+          policyMeasurement !== undefined && qualifiedTokenUsage !== undefined
+            ? toThreadContextUsage(qualifiedTokenUsage)
+            : thread?.contextUsage?.policyMeasurement !== undefined
+              ? stripUsagePolicyMeasurement(thread.contextUsage)
+              : undefined;
         yield* updateThread({
           status: disposition === "broken" ? "error" : "idle",
+          ...(nextThreadContextUsage === undefined ? {} : { contextUsage: nextThreadContextUsage }),
           ...(!turn.compact && status === "completed"
             ? { nativeConversationHeadRef: nativeRef(turn.nativeId) }
             : {}),
@@ -1443,11 +1564,77 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           const usage = yield* decode(MuseContextUsage, params);
           const currentTurn = active?.providerTurn ?? lastProviderTurn;
           const updatedAt = DateTime.formatIso(yield* DateTime.now);
+          const baseUsage = toThreadContextUsage(
+            stripUsagePolicyMeasurement(currentTurn?.tokenUsage),
+          );
+          const resolvedMaxTokens = usage.windowTokens ?? baseUsage?.maxTokens ?? undefined;
+          let policyMeasurement: ContextPolicyMeasurement | undefined;
+          if (active) {
+            if (
+              !active.compact &&
+              usage.sourceRange?.stream.kind === "run" &&
+              owns(active, usage.sourceRange.stream.id) &&
+              usage.windowTokens !== undefined &&
+              usage.windowTokens > 0
+            ) {
+              const streamKey = `run:${usage.sourceRange.stream.id}`;
+              const lastSeq = lastQualifiedSeqByStream.get(streamKey) ?? -1;
+              const barrierSeq = compactionBarrierSeqByStream.get(streamKey) ?? -1;
+              if (
+                usage.sourceRange.last.sequence > (active.latestRunUsageSeq ?? -1) &&
+                usage.sourceRange.last.sequence > lastSeq &&
+                usage.sourceRange.last.sequence > barrierSeq
+              ) {
+                active.latestRunUsageSeq = usage.sourceRange.last.sequence;
+                active.qualifiedContextUsage = {
+                  usedTokens: usage.usedTokens,
+                  windowTokens: usage.windowTokens,
+                  streamId: usage.sourceRange.stream.id,
+                  lastSequence: usage.sourceRange.last.sequence,
+                  quality: "exact",
+                };
+              }
+            }
+          } else if (
+            lastCompletedBoundary !== undefined &&
+            usage.sourceRange?.stream.kind === "run" &&
+            lastCompletedBoundary.nativeIds.has(usage.sourceRange.stream.id) &&
+            usage.windowTokens !== undefined &&
+            usage.windowTokens > 0
+          ) {
+            const streamKey = `run:${usage.sourceRange.stream.id}`;
+            const lastSeq = lastQualifiedSeqByStream.get(streamKey) ?? -1;
+            const barrierSeq = compactionBarrierSeqByStream.get(streamKey) ?? -1;
+            if (
+              usage.sourceRange.last.sequence > lastSeq &&
+              usage.sourceRange.last.sequence > barrierSeq
+            ) {
+              lastQualifiedSeqByStream.set(streamKey, usage.sourceRange.last.sequence);
+              nextPolicySampleOrdinal += 1;
+              policyMeasurement = {
+                boundary: {
+                  runId: lastCompletedBoundary.turn.input.runId,
+                  attemptId: lastCompletedBoundary.turn.input.attemptId,
+                  providerTurnId: lastCompletedBoundary.turn.providerTurn.id,
+                },
+                attachment: lastCompletedBoundary.attachment,
+                basis: {
+                  modelSelection: lastCompletedBoundary.turn.input.modelSelection,
+                  windowTokens: usage.windowTokens,
+                },
+                quality: "exact",
+                source: "session",
+                nativeHeadId: lastCompletedBoundary.turn.nativeId,
+                sampleOrdinal: nextPolicySampleOrdinal,
+              };
+            }
+          }
           const tokenUsage = {
-            ...currentTurn?.tokenUsage,
+            ...baseUsage,
             usedTokens: usage.usedTokens,
-            maxTokens: usage.windowTokens ?? currentTurn?.tokenUsage?.maxTokens ?? undefined,
+            ...(resolvedMaxTokens === undefined ? {} : { maxTokens: resolvedMaxTokens }),
             updatedAt,
+            ...(policyMeasurement === undefined ? {} : { policyMeasurement }),
           };
           yield* updateThread({ contextUsage: tokenUsage });
           if (currentTurn) {
@@ -1462,9 +1649,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           }
           return;
         }
-        const itemEvent = ["item/started", "item/updated", "item/completed"].includes(method)
-          ? (yield* decode(MuseItemEvent, params)).item
+        const decodedItemEvent = ["item/started", "item/updated", "item/completed"].includes(method)
+          ? yield* decode(MuseItemEvent, params)
           : undefined;
+        const itemEvent = decodedItemEvent?.item;
         if (itemEvent) {
           const owner = observedChildren.get(itemEvent.itemId);
           if (owner && owner !== active && itemEvent.turnId === owner.nativeId) {
@@ -1543,7 +1731,40 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               yield* settleRetries(turn, "completed");
             turn.items.set(item.itemId, item);
             turn.dirty.delete(item.itemId);
+            if (
+              (item.kind === "toolCall" || item.kind === "userShell") &&
+              item.status !== "inProgress" &&
+              turn.qualifiedContextUsage?.quality === "exact"
+            ) {
+              turn.qualifiedContextUsage.quality = "lowerBound";
+            }
             yield* publishItem(turn, item);
+            if (item.kind === "compaction" && item.status !== "inProgress") {
+              const compactionStatus = itemStatus(item);
+              turn.qualifiedContextUsage = undefined;
+              lastCompletedBoundary = undefined;
+              if (compactionStatus === "completed") {
+                if (decodedItemEvent?.sourceRange?.stream.kind === "run") {
+                  const streamKey = `run:${decodedItemEvent.sourceRange.stream.id}`;
+                  compactionBarrierSeqByStream.set(
+                    streamKey,
+                    Math.max(
+                      compactionBarrierSeqByStream.get(streamKey) ?? -1,
+                      decodedItemEvent.sourceRange.last.sequence,
+                    ),
+                  );
+                }
+                const { tokenUsage: _cleared, ...turnWithoutUsage } = turn.providerTurn;
+                turn.providerTurn = turnWithoutUsage;
+                if (thread?.contextUsage !== null) {
+                  yield* updateThread({ contextUsage: null });
+                }
+              } else if (thread?.contextUsage?.policyMeasurement !== undefined) {
+                yield* updateThread({
+                  contextUsage: stripUsagePolicyMeasurement(thread.contextUsage),
+                });
+              }
+            }
             if (turn.compact && item.kind === "compaction" && item.status !== "inProgress") {
               yield* finish(
                 turn,
@@ -1638,12 +1859,13 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             yield* settleRetries(turn, "completed");
             const previous = turn.providerTurn.turnTokenUsage;
             const contextUsage = thread?.contextUsage;
+            const baseTurnUsage = stripUsagePolicyMeasurement(turn.providerTurn.tokenUsage);
             turn.providerTurn = {
               ...turn.providerTurn,
               ...(contextUsage
                 ? {
                     tokenUsage: {
-                      ...turn.providerTurn.tokenUsage,
+                      ...baseTurnUsage,
                       usedTokens: contextUsage.usedTokens,
                       inputTokens: usage.usage.inputTokens,
                       outputTokens: usage.usage.outputTokens,
@@ -2177,6 +2399,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           compact,
         };
         yield* Effect.gen(function* () {
+          lastCompletedBoundary = undefined;
           thread = turnInput.providerThread;
           active = turn;
           yield* emit({
@@ -2185,8 +2408,12 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             threadId: turnInput.threadId,
             providerTurn,
           });
+          const clearedThreadUsage = stripUsagePolicyMeasurement(thread.contextUsage);
           yield* updateThread({
             status: "active",
+            ...(clearedThreadUsage === thread.contextUsage
+              ? {}
+              : { contextUsage: clearedThreadUsage }),
             firstRunOrdinal: thread.firstRunOrdinal ?? turnInput.runOrdinal,
             lastRunOrdinal: turnInput.runOrdinal,
           });

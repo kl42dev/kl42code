@@ -24,7 +24,12 @@ import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEve
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import type { ProviderUsageLimitsReport } from "@t3tools/provider-core/server/snapshot";
 import { makeUsageLimits } from "@t3tools/provider-core/server/usageLimits";
-import { enrichMuseSnapshot, latestMuseVersion, museMaintenance } from "./maintenance.ts";
+import {
+  enrichMuseSnapshot,
+  latestMuseVersion,
+  museMaintenance,
+  parseMuseVersion,
+} from "./maintenance.ts";
 import { makeMuseEnvironment } from "./sdk.ts";
 import { museUsageReader } from "./usage.ts";
 import type * as MuseUsageHome from "./MuseUsageHome.ts";
@@ -72,6 +77,10 @@ export const MuseDriver: ProviderDriver<
   configSchema: MuseSettings,
   defaultConfig: () => decodeMuseSettings({}),
   getStaticCapabilities: () => museStaticCapabilities,
+  assessNativeThreadContextPolicy: ({ snapshot, declaration }) =>
+    snapshot.status !== "error" && parseMuseVersion(snapshot.version ?? "") !== null
+      ? declaration
+      : undefined,
   create: Effect.fn("MuseDriver.create")(function* ({
     instanceId,
     displayName,

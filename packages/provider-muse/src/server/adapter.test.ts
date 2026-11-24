@@ -2279,4 +2279,203 @@ describe("MuseAdapterV2", () => {
       assert.strictEqual(child.subagent.result, "budget_exhausted");
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
+
+  it.effect(
+    "qualifies durable Muse sourceRange usage, rejects stale or unmatchable sources, maps compaction counts, and separates ack from outcome",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeMuse();
+        const harness = yield* makeHarness(fake);
+        let providerThread = harness.providerThread;
+        const nativeSessionId = providerThread.nativeThreadRef!.nativeId!;
+        const attachment = {
+          providerSessionId: ProviderSessionId.make(`session-${INSTANCE_ID}`),
+          providerThreadId: providerThread.id,
+          nativeThreadId: nativeSessionId,
+          generation: "gen-muse-1",
+        };
+        const sourceRange = (
+          streamKind: string,
+          streamId: string,
+          sequence: number,
+          id = `evt-${streamId}-${sequence}`,
+        ) => ({
+          first: { id, sequence },
+          last: { id, sequence },
+          stream: { kind: streamKind, id: streamId },
+        });
+        const startAttached = Effect.fnUntraced(function* (ordinal: number, compact = false) {
+          const base = yield* turnInput(providerThread, ordinal, harness.policy);
+          const input = { ...base, contextPolicyAttachment: attachment };
+          yield* compact ? harness.runtime.compactThread!(input) : harness.runtime.startTurn(input);
+          const call = yield* fake.takeCall(compact ? "session/compact" : "turn/start");
+          return { nativeId: call.commandId!, input };
+        });
+
+        // 1. Live session/contextUsage during a running turn updates display only; terminal qualifies it.
+        const turn1 = yield* startAttached(1);
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 90_000,
+          windowTokens: 200_000,
+          viewCursor: "cur-1",
+          sourceRange: sourceRange("run", turn1.nativeId, 10),
+        });
+        const liveUsage = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 90_000,
+        );
+        assert.isUndefined(liveUsage.providerThread.contextUsage?.policyMeasurement);
+        yield* fake.emit("turn/completed", { turnId: turn1.nativeId, terminal: "completed" });
+        const turn1Completed = yield* harness.takeEvent(
+          "provider_turn.updated",
+          (e) => e.providerTurn.completedAt !== null,
+        );
+        const turn1Thread = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.status === "idle",
+        );
+        yield* harness.takeEvent("turn.terminal");
+        providerThread = turn1Thread.providerThread;
+
+        assert.deepStrictEqual(turn1Completed.providerTurn.tokenUsage?.policyMeasurement, {
+          boundary: {
+            runId: turn1.input.runId,
+            attemptId: turn1.input.attemptId,
+            providerTurnId: turn1Completed.providerTurn.id,
+          },
+          attachment,
+          basis: { modelSelection: turn1.input.modelSelection, windowTokens: 200_000 },
+          quality: "exact",
+          source: "session",
+          nativeHeadId: turn1.nativeId,
+          sampleOrdinal: 1,
+        });
+        assert.deepStrictEqual(
+          turn1Thread.providerThread.contextUsage?.policyMeasurement,
+          turn1Completed.providerTurn.tokenUsage?.policyMeasurement,
+        );
+
+        // 2. Late session/contextUsage matching completed root turn with advancing sequence qualifies at sampleOrdinal 2.
+        yield* fake.emit("session/contextUsage", {
+          usedTokens: 95_000,
+          windowTokens: 200_000,
+          viewCursor: "cur-2",
+          sourceRange: sourceRange("run", turn1.nativeId, 11),
+        });
+        const lateQualifiedThread = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 95_000,
+        );
+        const lateQualifiedTurn = yield* harness.takeEvent(
+          "provider_turn.updated",
+          (e) => e.providerTurn.tokenUsage?.usedTokens === 95_000,
+        );
+        providerThread = lateQualifiedThread.providerThread;
+        assert.strictEqual(
+          lateQualifiedThread.providerThread.contextUsage?.policyMeasurement?.sampleOrdinal,
+          2,
+        );
+        assert.deepStrictEqual(
+          lateQualifiedTurn.providerTurn.tokenUsage?.policyMeasurement,
+          lateQualifiedThread.providerThread.contextUsage?.policyMeasurement,
+        );
+
+        // 3. Stale sequence, missing sourceRange, foreign run stream, and session-only stream never qualify or copy old measurement.
+        for (const [usedTokens, extra] of [
+          [95_001, { sourceRange: sourceRange("run", turn1.nativeId, 11) }],
+          [95_002, {}],
+          [95_003, { sourceRange: sourceRange("run", "other-turn", 99) }],
+          [95_004, { sourceRange: sourceRange("session", nativeSessionId, 99) }],
+        ] as const) {
+          yield* fake.emit("session/contextUsage", {
+            usedTokens,
+            windowTokens: 200_000,
+            ...extra,
+          });
+          const updatedThread = yield* harness.takeEvent(
+            "provider_thread.updated",
+            (e) => e.providerThread.contextUsage?.usedTokens === usedTokens,
+          );
+          const updatedTurn = yield* harness.takeEvent(
+            "provider_turn.updated",
+            (e) => e.providerTurn.tokenUsage?.usedTokens === usedTokens,
+          );
+          providerThread = updatedThread.providerThread;
+          assert.isUndefined(updatedThread.providerThread.contextUsage?.policyMeasurement);
+          assert.isUndefined(updatedTurn.providerTurn.tokenUsage?.policyMeasurement);
+        }
+
+        // 4. Ack vs outcome: session/compact { status: "accepted" } emits no completed item; noop item fails turn.
+        const turn2 = yield* startAttached(2, true);
+        yield* fake.emit("item/started", {
+          turnId: turn2.nativeId,
+          item: {
+            itemId: "cmp-noop",
+            kind: "compaction",
+            revision: 1,
+            status: "inProgress",
+            turnId: turn2.nativeId,
+            trigger: "manual",
+          },
+        });
+        const cmpRunning = yield* harness.takeEvent(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "compaction",
+        );
+        assert.strictEqual(cmpRunning.turnItem.status, "running");
+        yield* fake.emit("item/completed", {
+          turnId: turn2.nativeId,
+          item: {
+            itemId: "cmp-noop",
+            kind: "compaction",
+            revision: 2,
+            status: "completed",
+            outcome: "noop",
+            reason: "below_minimum",
+            turnId: turn2.nativeId,
+            trigger: "manual",
+          },
+        });
+        const cmpNoop = yield* harness.takeEvent(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "compaction" && e.turnItem.status !== "running",
+        );
+        assert.strictEqual(cmpNoop.turnItem.status, "failed");
+        const turn2Terminal = yield* harness.takeEvent("turn.terminal");
+        assert.strictEqual(turn2Terminal.status, "failed");
+
+        // 5. Completed compaction maps tokensBefore/tokensAfter and invalidates pre-compaction context usage.
+        const turn3 = yield* startAttached(3, true);
+        yield* fake.emit("item/completed", {
+          turnId: turn3.nativeId,
+          item: {
+            itemId: "cmp-ok",
+            kind: "compaction",
+            revision: 1,
+            status: "completed",
+            outcome: "compacted",
+            tokensBefore: 140_000,
+            tokensAfter: 22_000,
+            text: "Compacted history",
+            turnId: turn3.nativeId,
+            trigger: "manual",
+          },
+        });
+        const cmpDone = yield* harness.takeEvent(
+          "turn_item.updated",
+          (e) => e.turnItem.type === "compaction",
+        );
+        assert(cmpDone.turnItem.type === "compaction");
+        assert.strictEqual(cmpDone.turnItem.status, "completed");
+        assert.strictEqual(cmpDone.turnItem.beforeTokenCount, 140_000);
+        assert.strictEqual(cmpDone.turnItem.afterTokenCount, 22_000);
+        const turn3Thread = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.status === "idle",
+        );
+        const turn3Terminal = yield* harness.takeEvent("turn.terminal");
+        assert.strictEqual(turn3Terminal.status, "completed");
+        assert.isNull(turn3Thread.providerThread.contextUsage);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 });
