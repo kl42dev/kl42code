@@ -80,6 +80,13 @@ export const ManagedProviderRunRecovery = Schema.Struct({
 });
 export type ManagedProviderRunRecovery = typeof ManagedProviderRunRecovery.Type;
 
+/** True when managed-host recovery suspends live execution rather than draining active work. */
+export function recoverySuspendsLiveWork(
+  recovery: ManagedProviderRecoveryDetail | null | undefined,
+): boolean {
+  return recovery != null && recovery.state !== "draining";
+}
+
 const ProviderHostRecoveryTarget = Schema.Struct({
   threadId: ThreadId,
   runId: RunId,

@@ -169,6 +169,11 @@ it.effect(
         reconnecting.projection.runs[0]?.managedHostRecovery,
         cases.reconnecting.run,
       );
+      const reconnectingShell = yield* projections.getThreadShell(threadId);
+      assert.deepEqual(reconnectingShell?.managedHostRecovery, cases.reconnecting.run);
+      assert.isNull(reconnectingShell?.activityRunStatus);
+      assert.isNull(reconnectingShell?.activityRunStartedAt);
+      assert.equal(reconnectingShell?.activeRunId, original.id);
       yield* sink.write({ events: [putRun("reconnected", original)] });
       const connected = yield* projections.getThreadSnapshot(threadId);
       assert.isUndefined(connected.projection.runs[0]?.managedHostRecovery);

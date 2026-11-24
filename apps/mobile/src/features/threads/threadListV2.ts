@@ -38,7 +38,12 @@ import {
   sortPinnedThreadsByOrderKey,
   sortSettledThreads,
 } from "@t3tools/client-runtime/state/thread-sort";
-import { isListedThreadLineage, type EnvironmentId, type ProjectId } from "@t3tools/contracts";
+import {
+  isListedThreadLineage,
+  recoverySuspendsLiveWork,
+  type EnvironmentId,
+  type ProjectId,
+} from "@t3tools/contracts";
 import type { SidebarGroup, SnoozePresetSetting } from "@t3tools/contracts/settings";
 import {
   partitionSidebarGroups,
@@ -83,6 +88,7 @@ export type ThreadListV2Status =
   | "approval"
   | "input"
   | "request"
+  | "recovery"
   | "working"
   | "waiting"
   | "failed"
@@ -302,6 +308,9 @@ export function resolveThreadListV2Status(
   // A guest is waiting on the owner; the agent's own requests come first.
   if ((thread.pendingGuestMessageCount ?? 0) > 0) {
     return "request";
+  }
+  if (recoverySuspendsLiveWork(thread.runtime?.managedHostRecovery)) {
+    return "recovery";
   }
   if (thread.runtime?.status === "running" && thread.blockedOnThreadWait === true) {
     return "waiting";

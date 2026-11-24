@@ -2,7 +2,11 @@ import { presentThreadShell } from "@t3tools/client-runtime/state/models";
 import { threadKey } from "@t3tools/client-runtime/state/entities";
 import { isThreadWorking as isSidebarThreadWorking } from "@t3tools/client-runtime/state/thread-inbox";
 import * as DateTime from "effect/DateTime";
-import { deriveActiveWorkStartedAt } from "../session-logic.ts";
+import {
+  deriveActiveWorkStartedAt,
+  deriveCanInterruptRunningThread,
+  derivePhase,
+} from "../session-logic.ts";
 import { describe, expect, it } from "vite-plus/test";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
@@ -637,6 +641,29 @@ describe("resolveThreadStatusPill", () => {
         },
       }),
     ).toBeNull();
+  });
+
+  it("shows static recovery status without pulsing or running phase during non-draining recovery", () => {
+    for (const [state, expectedLabel] of [
+      ["reconnecting", "Reconnecting to the agent"],
+      ["recovering", "Recovering the agent's work"],
+      ["blocked", "Recovery required"],
+    ] as const) {
+      const runtime = {
+        ...baseThread.runtime,
+        status: "running" as const,
+        activeRunId: RunId.make("run-recovering"),
+        managedHostRecovery: { state },
+      };
+      const thread = { ...baseThread, runtime };
+      expect(resolveSidebarThreadStatus(thread)).toBe("recovery");
+      expect(resolveThreadStatusPill({ thread })).toMatchObject({
+        label: expectedLabel,
+        pulse: false,
+      });
+      expect(derivePhase(runtime)).toBe("ready");
+      expect(deriveCanInterruptRunningThread(true, runtime)).toBe(true);
+    }
   });
 });
 

@@ -175,6 +175,10 @@ const recoveryBlockers = {
   "repeated-failure": msg("Queue held after repeated failure"),
 } satisfies Record<ManagedProviderRecoveryBlocker, string>;
 
+export function managedRecoveryStateMessage(state: ManagedProviderRecoveryDetail["state"]): string {
+  return recoveryStates[state];
+}
+
 export function managedRecoveryPresentation(
   recovery: ManagedProviderRecoveryDetail,
   resolve: MFunctionType = mFallback,

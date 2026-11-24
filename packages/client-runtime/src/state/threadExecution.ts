@@ -11,6 +11,7 @@ import {
   isProviderNativeSubagentThread,
   latestProviderTurnForAttempt,
   PROVIDER_DISPLAY_NAMES,
+  recoverySuspendsLiveWork,
   type ManagedProviderRecoveryBlocker,
   type ManagedProviderRunRecovery,
   type ModelSelection,
@@ -187,8 +188,12 @@ export function deriveLatestThreadRun(projection: ThreadStructure): ThreadRunSum
 
 export function deriveThreadActivityRun(projection: ThreadStructure): ThreadRunSummary | null {
   const run =
-    latestMatchingRun(projection, (candidate) => ACTIVITY_RUN_STATUSES.has(candidate.status)) ??
-    presentedLatestRun(projection);
+    latestMatchingRun(
+      projection,
+      (candidate) =>
+        ACTIVITY_RUN_STATUSES.has(candidate.status) &&
+        !recoverySuspendsLiveWork(candidate.managedHostRecovery),
+    ) ?? presentedLatestRun(projection);
   return run === null ? null : summarizeThreadRun(projection, run);
 }
 
@@ -531,9 +536,12 @@ export function deriveThreadStructureRuntime(
   const usageLimitedRun = presentedUsageLimitRun(projection);
   const latestRunProjection = presentedLatestRun(projection);
   const activityRun = deriveThreadActivityRun(projection);
-  const liveActivityRun = latestMatchingRun(projection, (run) =>
-    ACTIVITY_RUN_STATUSES.has(run.status),
+  const liveActivityRun = latestMatchingRun(
+    projection,
+    (run) =>
+      ACTIVITY_RUN_STATUSES.has(run.status) && !recoverySuspendsLiveWork(run.managedHostRecovery),
   );
+  const managedHostRecovery = findManagedHostRecoveryRun(projection.runs)?.managedHostRecovery;
   const backgroundWorkHoldsRun = backgroundWorkHoldsCompletion(
     derivePendingBackgroundWork({
       latestRun: latestRunProjection,
@@ -545,7 +553,9 @@ export function deriveThreadStructureRuntime(
     }),
   );
   // A pull request watch can hold a thread that never ran.
-  if (latestRun === null && !backgroundWorkHoldsRun) return null;
+  if (latestRun === null && !backgroundWorkHoldsRun && managedHostRecovery === undefined) {
+    return null;
+  }
   const activeRunId =
     latestMatchingRun(projection, (run) => INTERRUPTIBLE_RUN_STATUSES.has(run.status))?.id ?? null;
   const failureItem = latestRootProviderFailureItem(latestRunProjection, projection.turnItems);
@@ -561,6 +571,7 @@ export function deriveThreadStructureRuntime(
       liveActivityRun === null
         ? null
         : DateTime.formatIso(orchestrationV2RunWorkStartedAt(liveActivityRun)),
+    ...(managedHostRecovery === undefined ? {} : { managedHostRecovery }),
     providerInstanceId: projection.thread.providerInstanceId,
     providerName: providerSession?.driver ?? null,
     ...threadErrorSummary(failureItem?.failure ?? null, sessionError),
@@ -701,7 +712,7 @@ export function threadRuntimeHasInterruptibleRun(
   runtime: ThreadStructureRuntime | null | undefined,
 ): boolean {
   return (
-    threadRuntimeIsActive(runtime) &&
+    (threadRuntimeIsActive(runtime) || recoverySuspendsLiveWork(runtime?.managedHostRecovery)) &&
     runtime?.activeRunId !== null &&
     runtime?.activeRunId !== undefined
   );

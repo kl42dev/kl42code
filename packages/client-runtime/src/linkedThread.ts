@@ -1,10 +1,11 @@
-import type {
-  EnvironmentId,
-  OrchestrationV2ThreadHistoryPage,
-  OrchestrationV2ThreadProjection,
-  OrchestrationV2ThreadStreamItem,
-  PeerLinkClientPairingResult,
-  ThreadId,
+import {
+  recoverySuspendsLiveWork,
+  type EnvironmentId,
+  type OrchestrationV2ThreadHistoryPage,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadStreamItem,
+  type PeerLinkClientPairingResult,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
@@ -203,9 +204,10 @@ const WORKING_STATUSES = new Set(["preparing", "queued", "starting", "running", 
 
 /** Whether the thread has work under way, for the note that stands where its composer would. */
 export function isLinkedThreadWorking(projection: OrchestrationV2ThreadProjection): boolean {
+  const runtime = deriveThreadStructureRuntime(projection);
+  if (recoverySuspendsLiveWork(runtime?.managedHostRecovery)) return false;
   return (
-    WORKING_STATUSES.has(deriveThreadStructureRuntime(projection)?.status ?? "") ||
-    deriveRunlessWorkStartedAt(projection) !== null
+    WORKING_STATUSES.has(runtime?.status ?? "") || deriveRunlessWorkStartedAt(projection) !== null
   );
 }
 

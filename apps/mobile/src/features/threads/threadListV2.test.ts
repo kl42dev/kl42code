@@ -181,6 +181,14 @@ describe("resolveThreadListV2Status", () => {
     expect(resolveThreadListV2Status(present({ ...raw, blockedOnThreadWait: false }))).toBe(
       "working",
     );
+
+    for (const state of ["reconnecting", "recovering", "blocked"] as const) {
+      const recovering = present({ ...raw, managedHostRecovery: { state } });
+      expect(resolveThreadListV2Status(recovering)).toBe("recovery");
+    }
+    expect(
+      resolveThreadListV2Status(present({ ...raw, managedHostRecovery: { state: "draining" } })),
+    ).toBe("working");
   });
 
   it("settles a failure the user opened to ready in the row, keeping the raw status", () => {

@@ -20,6 +20,7 @@ import { createModelCapabilities, createModelSelection } from "@t3tools/shared/m
 import { usageLimitBlockedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import { describe, expect, it } from "vite-plus/test";
 
+import { resolveThreadWorkingStartedAt, threadRuntimeIsActive } from "./models.ts";
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
 import {
   canResumeThread,
@@ -588,6 +589,44 @@ describe("thread execution presentation", () => {
       activeRunId: null,
     });
     expect(threadRuntimeHasInterruptibleRun(runtime)).toBe(false);
+  });
+
+  it("suspends live work presentation during non-draining recovery while keeping Stop interruptible", () => {
+    for (const status of ["starting", "running"] as const) {
+      for (const recovery of [
+        { state: "reconnecting" as const },
+        { state: "recovering" as const, blocker: "linux-teardown-unverified" as const },
+        { state: "blocked" as const, blocker: "stop-stalled" as const },
+      ]) {
+        const recoveringRun = {
+          ...run("durable-open", 1, status),
+          startedAt: now,
+          managedHostRecovery: recovery,
+        };
+        const projection = { ...v2Projection, runs: [recoveringRun], updatedAt: now };
+        const runtime = deriveThreadRuntime(projection);
+        const latestRun = deriveThreadActivityRun(projection);
+        expect(runtime?.activeRunId).toBe(recoveringRun.id);
+        expect(runtime?.activityStartedAt).toBeNull();
+        expect(runtime?.managedHostRecovery).toEqual(recovery);
+        expect(threadRuntimeIsActive(runtime)).toBe(false);
+        expect(threadRuntimeHasInterruptibleRun(runtime)).toBe(true);
+        expect(resolveThreadWorkingStartedAt({ latestRun, runtime })).toBeNull();
+      }
+    }
+
+    const drainingRun = {
+      ...run("durable-draining", 1, "running"),
+      startedAt: now,
+      managedHostRecovery: { state: "draining" as const },
+    };
+    const drainingRuntime = deriveThreadRuntime({
+      ...v2Projection,
+      runs: [drainingRun],
+      updatedAt: now,
+    });
+    expect(threadRuntimeIsActive(drainingRuntime)).toBe(true);
+    expect(drainingRuntime?.activityStartedAt).not.toBeNull();
   });
 });
 
