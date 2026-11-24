@@ -932,9 +932,9 @@ export const makePiDurableSessionRuntime = Object.assign(
             },
           ),
         );
+        feed.committedEntry = Math.max(feed.committedEntry, frame.committedEntry);
       }
       feed.nativeSequence = frame.cursor.sequence;
-      feed.committedEntry = Math.max(feed.committedEntry, frame.committedEntry);
       if (frame.body.type === "commit" || frame.body.type === "tasks") {
         yield* hostRequest(() => followOwnedChildren(turn, now));
         if (feed.binding.conversationId === current?.binding.conversationId) {

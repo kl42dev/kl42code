@@ -508,7 +508,11 @@ function replayPeer(
     const cursor = loss.startsWith("wait-")
       ? { ...frame.cursor, sequence: frame.cursor.sequence + 1 }
       : frame.cursor;
-    for (const listener of listeners) listener({ ...frame, cursor, body, binding, subscriptionId });
+    const committedEntry =
+      loss === "image" && body.type === "view" && cursor.sequence === 7 ? 11 : frame.committedEntry;
+    for (const listener of listeners) {
+      listener({ ...frame, cursor, body, binding, subscriptionId, committedEntry });
+    }
   }
 
   function execute(command: PiDurableSessionCommand): PiDurableSessionResult {
