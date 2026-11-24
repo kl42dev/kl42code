@@ -109,7 +109,7 @@ const makeFakeOmp = Effect.gen(function* () {
       }
     | undefined;
   let vetoCommand: string | undefined;
-  let confirmationCommand: { command: string; id: string } | undefined;
+  let confirmationCommand: { command: string; id: string; showImmediately: boolean } | undefined;
   let waitingForConfirmation: string | undefined;
   const heldResponses: OmpRpcRecord[] = [];
   const launchArgs: string[][] = [];
@@ -162,9 +162,10 @@ const makeFakeOmp = Effect.gen(function* () {
                 confirmationCommand !== undefined &&
                 record["type"] === confirmationCommand.command
               ) {
-                waitingForConfirmation = confirmationCommand.id;
+                const { id, showImmediately } = confirmationCommand;
+                waitingForConfirmation = id;
                 confirmationCommand = undefined;
-                yield* emit(confirmation(waitingForConfirmation));
+                if (showImmediately) yield* emit(confirmation(id));
               }
               if (record["type"] === "set_session_name" && relocateOnTitle) {
                 sessionFile = `${sessionFile}.sibling`;
@@ -291,8 +292,8 @@ const makeFakeOmp = Effect.gen(function* () {
     veto: (command: string) => {
       vetoCommand = command;
     },
-    confirmDuring: (command: string, id: string) => {
-      confirmationCommand = { command, id };
+    confirmDuring: (command: string, id: string, showImmediately = true) => {
+      confirmationCommand = { command, id, showImmediately };
     },
     setModel: (value: unknown) => {
       model = value;
@@ -478,6 +479,7 @@ describe("OmpAdapterV2", () => {
     { boundary: "unannounced native file change", reuse: false },
     { boundary: "unannounced native ID change", reuse: false },
     { boundary: "unverifiable native identity", reuse: false },
+    { boundary: "identity change between a dialog and its verification", reuse: false },
     { boundary: "explicit switch", reuse: false },
     { boundary: "new session", reuse: false },
     { boundary: "fork", reuse: false },
@@ -495,6 +497,7 @@ describe("OmpAdapterV2", () => {
     { boundary: "runtime mode relaxation after a downgrade", reuse: false },
     { boundary: "confirmation during an explicit switch", reuse: false },
     { boundary: "confirmation during a serialized model change", reuse: true },
+    { boundary: "confirmation after interruption of a serialized RPC", reuse: true },
   ] as const)("scopes session approvals across $boundary", ({ boundary, reuse }) =>
     Effect.gen(function* () {
       const fake = yield* makeFakeOmp;
@@ -543,12 +546,17 @@ describe("OmpAdapterV2", () => {
         rootSessionId,
         subagent: { agentId: "child", sessionId: "child-session" },
       });
+      const changesDuringVerification =
+        boundary === "identity change between a dialog and its verification";
+      if (changesDuringVerification)
+        fake.changeIdentityOn("get_session_stats", targetId, targetFile, false);
       yield* fake.emit(
         boundary === "child confirmation after a rollback"
           ? childConfirmation("first", sourceId)
           : confirmation("first"),
       );
       const original = yield* takeUiRequest("first");
+      if (changesDuringVerification) fake.setNativeSession(targetId, targetFile);
       const grant = Effect.gen(function* () {
         yield* runtime.respondToRuntimeRequest({
           requestId: original.id,
@@ -720,17 +728,23 @@ describe("OmpAdapterV2", () => {
           );
           break;
         case "confirmation during an explicit switch":
-        case "confirmation during a serialized model change": {
+        case "confirmation during a serialized model change":
+        case "confirmation after interruption of a serialized RPC": {
           const switching = boundary === "confirmation during an explicit switch";
+          const interrupted = boundary === "confirmation after interruption of a serialized RPC";
           const command = switching ? "switch_session" : "set_model";
           if (switching) fake.changeIdentityOn(command, targetId, targetFile, true);
-          fake.confirmDuring(command, "hook");
+          fake.confirmDuring(command, "hook", !interrupted);
           const operation = yield* (
             switching
               ? runtime.resumeThread({ providerThread: targetThread }).pipe(Effect.asVoid)
               : startTurn(runtime, providerThread, "openai/selected")
           ).pipe(Effect.forkScoped);
           yield* fake.takeRequest(command);
+          if (interrupted) {
+            yield* Fiber.interrupt(operation);
+            yield* fake.emit(confirmation("hook"));
+          }
           const hook = yield* takeUiOutcome("hook", "get_state", "get_session_stats");
           assert.equal(
             hook.type,
@@ -747,7 +761,8 @@ describe("OmpAdapterV2", () => {
             id: "hook",
             confirmed: true,
           });
-          yield* Fiber.join(operation);
+          if (interrupted) yield* startTurn(runtime, providerThread, "openai/selected");
+          else yield* Fiber.join(operation);
           break;
         }
       }
