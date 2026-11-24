@@ -6,6 +6,7 @@ const MAX_TEXT_BYTES = 16 * 1024 * 1024;
 const IMAGE_OMITTED = "[image omitted]";
 export const PROVIDER_DATA_OMITTED = "[data omitted]";
 const WEB_SNIPPET_MAX_CHARS = 8_000;
+const WEB_SNIPPET_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 const IMAGE_URL_PARAMETERS = /(?:;[a-z0-9!#$&^.+_=:%@*-]{1,127}){0,8},/.source;
 const TEXT_TOKEN = new RegExp(
@@ -152,16 +153,30 @@ type WebDisplay = Pick<
   "title" | "patterns" | "results"
 >;
 
+function webSnippetGraphemeEnd(text: string, limit: number): number {
+  let start = Math.max(0, limit - 32);
+  // Enter between two plain ASCII characters so a window cannot change regional-indicator parity.
+  while (start > 0 && start > limit - 64) {
+    const before = text.charCodeAt(start - 1);
+    const after = text.charCodeAt(start);
+    if (before >= 32 && before <= 126 && after >= 32 && after <= 126) break;
+    start -= 1;
+  }
+  if (start <= limit - 64) start = 0;
+  const window = text.slice(start, limit + 2);
+  const cluster = WEB_SNIPPET_SEGMENTER.segment(window).containing(limit - start);
+  return cluster === undefined ? limit : start + cluster.index;
+}
+
 export function boundProviderWebSnippet(value: string, budget = providerMediaTextBudget()): string {
   const availableBytes = budget.remainingBytes;
   const text = scanProviderMediaText(value, budget, 0, true);
   if (text === undefined) return `${PROVIDER_DATA_OMITTED} (at least ${value.length} bytes)`;
   if (text.length <= WEB_SNIPPET_MAX_CHARS) return text;
-  // Clip after scrubbing, so a media URL or a Unicode pair cannot be cut in the raw page.
+  // Clip after scrubbing, so the page limit never cuts through the original media body.
   const note = `\n${PROVIDER_DATA_OMITTED} (${availableBytes - budget.remainingBytes} bytes)`;
   const limit = WEB_SNIPPET_MAX_CHARS - note.length;
-  const last = text.charCodeAt(limit - 1);
-  const end = last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
+  const end = webSnippetGraphemeEnd(text, limit);
   return text.slice(0, end) + note;
 }
 

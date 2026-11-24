@@ -577,6 +577,18 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     expect(boundProviderWebSnippet(input)).toBe(expected);
   });
 
+  it.each([
+    ["a combining mark", "e\u0301", 7_971],
+    ["a regional indicator pair", "🇺🇸", 7_970],
+    ["a joined emoji", "👨‍👩‍👧‍👦", 7_969],
+  ] as const)("clips a web snippet before %s", (_label, grapheme, start) => {
+    const prefix = "a".repeat(start);
+    const text = prefix + grapheme + "z".repeat(300);
+    expect(boundProviderWebSnippet(text)).toBe(
+      prefix + "\n[data omitted] (" + Buffer.byteLength(text) + " bytes)",
+    );
+  });
+
   it("shares the text budget across approval labels", () => {
     const label = "label-text".repeat(262_144);
     const uninspected = `${label} data:image/png;base64,U0tJUA==`;
