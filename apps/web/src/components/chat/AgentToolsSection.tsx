@@ -541,6 +541,9 @@ function DirectToolsDisclosure(props: {
       case "forbidden":
         statusAnnouncement = describeThreadToolsCopy("forbidden", resolve);
         break;
+      case "unattributable":
+        statusAnnouncement = describeThreadToolsCopy("unattributable", resolve);
+        break;
       case "ready":
         statusAnnouncement =
           presented === null
@@ -558,6 +561,14 @@ function DirectToolsDisclosure(props: {
         break;
     }
   }
+
+  const ownerAttribution =
+    state.status === "loading" ||
+    state.status === "ready" ||
+    state.status === "stale" ||
+    state.status === "error"
+      ? state.attribution
+      : undefined;
 
   return (
     <section
@@ -607,6 +618,16 @@ function DirectToolsDisclosure(props: {
               className="text-xs text-muted-foreground [overflow-wrap:anywhere]"
             >
               {statusAnnouncement}
+            </p>
+          ) : null}
+
+          {ownerAttribution !== undefined ? (
+            <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">
+              {ownerAttribution.ownerTitle !== undefined
+                ? gt("Showing tool connection and policy from owning thread: {title}", {
+                    title: ownerAttribution.ownerTitle,
+                  })
+                : gt("Showing tool connection and policy from the owning thread.")}
             </p>
           ) : null}
 

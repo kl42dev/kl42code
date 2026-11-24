@@ -402,6 +402,32 @@ describe("AgentPanel read-only Tools section", () => {
     // Recovering to ready removes error and announces status.
     appAtomRegistry.set(mockState.directToolsAtom!, threadToolsReadFixtures.ownerWarm.state);
     await expect.element(screen.getByRole("status")).toMatchTextContent(/Tools updated/);
+
+    // Provider-native child attribution notice and unattributable unknown state.
+    appAtomRegistry.set(mockState.directToolsAtom!, {
+      status: "ready",
+      snapshot: threadToolsReadFixtures.ownerWarm.state.snapshot,
+      attribution: {
+        kind: "owning_thread",
+        ownerThreadId: THREAD_A,
+        ownerTitle: "Parent build thread",
+      },
+    });
+    await expect
+      .element(
+        screen.getByText(
+          "Showing tool connection and policy from owning thread: Parent build thread",
+        ),
+      )
+      .toBeVisible();
+
+    appAtomRegistry.set(mockState.directToolsAtom!, { status: "unattributable" });
+    await expect
+      .element(screen.getByRole("status"))
+      .toHaveTextContent(
+        "Tool details are unavailable because this provider subagent is not linked to an owning thread.",
+      );
+    await expect.element(screen.getByRole("button", { name: "Refresh" })).not.toBeInTheDocument();
     assertNoSwitchesOrResets();
   });
 

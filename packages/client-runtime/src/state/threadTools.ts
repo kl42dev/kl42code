@@ -8,8 +8,10 @@ import {
   ThreadToolsReadError,
   ToolkitPolicySummary,
   WS_METHODS,
+  isProviderNativeSubagentThread,
   type AuthSessionState,
   type ExecutionEnvironmentCapabilities,
+  type OrchestrationV2AppThread,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadProjection,
   type ProjectId,
@@ -66,15 +68,79 @@ import {
 import { sessionDeniesScope } from "./session.ts";
 import type {
   ThreadToolsCopyKey,
+  ThreadToolsOwnerAttribution,
   ThreadToolsReadKey,
   ThreadToolsReadState,
 } from "./threadToolsFixtures.ts";
 
 export type {
   ThreadToolsCopyKey,
+  ThreadToolsOwnerAttribution,
   ThreadToolsReadKey,
   ThreadToolsReadState,
 } from "./threadToolsFixtures.ts";
+
+export type ThreadToolsTargetResolution =
+  | { readonly kind: "self"; readonly targetThreadId: ThreadId }
+  | {
+      readonly kind: "owning_thread";
+      readonly targetThreadId: ThreadId;
+      readonly ownerTitle?: string;
+    }
+  | { readonly kind: "unattributable" };
+
+type ThreadToolsLineageLookupRow = {
+  readonly title?: string | undefined;
+  readonly lineage?: OrchestrationV2AppThread["lineage"] | undefined;
+  readonly creationSource?: OrchestrationV2AppThread["creationSource"] | undefined;
+};
+
+const MAX_THREAD_TOOLS_ANCESTOR_DEPTH = 16;
+
+function isNativeSubagentRow(row: ThreadToolsLineageLookupRow | null | undefined): boolean {
+  if (row === null || row === undefined) return false;
+  if (row.lineage === undefined || row.creationSource === undefined) return false;
+  return isProviderNativeSubagentThread({
+    lineage: row.lineage,
+    creationSource: row.creationSource,
+  });
+}
+
+/**
+ * Resolves the thread whose T3 tool attachment and policy govern `threadId`.
+ * Provider-native subagents run inside their owning ancestor's attachment, so
+ * they resolve to that owning thread (or `unattributable` when no valid parent
+ * exists). Delegated subagents and root threads resolve to themselves.
+ */
+export function resolveThreadToolsTarget(
+  threadId: ThreadId,
+  lookup: (id: ThreadId) => ThreadToolsLineageLookupRow | null | undefined,
+): ThreadToolsTargetResolution {
+  const current = lookup(threadId);
+  if (!isNativeSubagentRow(current)) {
+    return { kind: "self", targetThreadId: threadId };
+  }
+  const visited = new Set<ThreadId>([threadId]);
+  let parentId = current?.lineage?.parentThreadId ?? null;
+  for (let depth = 0; depth < MAX_THREAD_TOOLS_ANCESTOR_DEPTH && parentId !== null; depth += 1) {
+    if (visited.has(parentId)) {
+      return { kind: "unattributable" };
+    }
+    visited.add(parentId);
+    const ancestor = lookup(parentId);
+    if (ancestor === null || ancestor === undefined) {
+      return { kind: "owning_thread", targetThreadId: parentId };
+    }
+    if (!isNativeSubagentRow(ancestor)) {
+      const trimmedTitle = ancestor.title?.trim();
+      return trimmedTitle !== undefined && trimmedTitle.length > 0
+        ? { kind: "owning_thread", targetThreadId: parentId, ownerTitle: trimmedTitle }
+        : { kind: "owning_thread", targetThreadId: parentId };
+    }
+    parentId = ancestor.lineage?.parentThreadId ?? null;
+  }
+  return { kind: "unattributable" };
+}
 
 export type ThreadToolsEnvironmentCapabilities = Partial<ExecutionEnvironmentCapabilities> &
   Partial<ThreadToolsReadCapabilities>;
@@ -88,6 +154,7 @@ export interface ThreadToolsDirectContext {
   readonly grant: "unknown" | "allowed" | "forbidden";
   readonly grantGeneration: number;
   readonly transportConnected?: boolean | undefined;
+  readonly target?: ThreadToolsTargetResolution | undefined;
   readonly attachmentSignature: string;
   readonly attachmentGeneration?: number | undefined;
   readonly summary?: ToolkitPolicySummary | undefined;
@@ -432,6 +499,7 @@ interface DestinationSlot<E> {
   requestGeneration: number;
   hasStartedFetch: boolean;
   grantGeneration: number;
+  lastTargetThreadId: ThreadId | undefined;
   lastManualRefresh: number;
   lastAttachmentSignature: string;
   lastAttachmentGeneration: number | undefined;
@@ -454,6 +522,7 @@ function makeFreshSlot<E>(): DestinationSlot<E> {
     requestGeneration: 0,
     hasStartedFetch: false,
     grantGeneration: -1,
+    lastTargetThreadId: undefined,
     lastManualRefresh: 0,
     lastAttachmentSignature: "",
     lastAttachmentGeneration: undefined,
@@ -495,6 +564,28 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
     const versionAtom = Atom.make(0).pipe(Atom.setIdleTTL(0));
     const slot = makeFreshSlot<E>();
 
+    const attributionFor = (
+      context: ThreadToolsDirectContext | undefined,
+    ): ThreadToolsOwnerAttribution | undefined =>
+      context?.target?.kind === "owning_thread"
+        ? {
+            kind: "owning_thread",
+            ownerThreadId: context.target.targetThreadId,
+            ...(context.target.ownerTitle === undefined
+              ? {}
+              : { ownerTitle: context.target.ownerTitle }),
+          }
+        : undefined;
+
+    const withAttribution = <T extends Record<string, unknown>>(
+      state: T,
+      attribution: ThreadToolsOwnerAttribution | undefined,
+    ): T & { readonly attribution?: ThreadToolsOwnerAttribution } =>
+      attribution === undefined ? state : { ...state, attribution };
+
+    const targetThreadIdFor = (context: ThreadToolsDirectContext | undefined): ThreadId =>
+      context?.target?.kind === "owning_thread" ? context.target.targetThreadId : threadId;
+
     const startFetch = (
       registry: AtomRegistry.AtomRegistry,
       context: ThreadToolsDirectContext,
@@ -502,10 +593,13 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
       notifyAsync: boolean,
     ) => {
       cancelActiveFiber(slot);
+      const effectiveThreadId = targetThreadIdFor(context);
+      const attribution = attributionFor(context);
       const nextRequestGeneration = slot.requestGeneration + 1;
       slot.requestGeneration = nextRequestGeneration;
       slot.hasStartedFetch = true;
       slot.grantGeneration = context.grantGeneration;
+      slot.lastTargetThreadId = effectiveThreadId;
       slot.lastManualRefresh = manualRefresh;
       slot.lastAttachmentSignature = context.attachmentSignature;
       slot.lastAttachmentGeneration = context.attachmentGeneration;
@@ -519,7 +613,7 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
       const capturedSummaryPresent = context.summary !== undefined;
       const requestKey: ThreadToolsReadKey = {
         environmentId,
-        threadId,
+        threadId: effectiveThreadId,
         grantGeneration: context.grantGeneration,
         ...(context.attachmentGeneration === undefined
           ? {}
@@ -527,14 +621,20 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
         ...(context.summary === undefined ? {} : { revision: context.summary.revision }),
         requestGeneration: nextRequestGeneration,
       };
-      slot.state =
+      slot.state = withAttribution(
         slot.lastSnapshot !== undefined
-          ? { status: "loading", previous: slot.lastSnapshot }
-          : { status: "loading" };
+          ? { status: "loading" as const, previous: slot.lastSnapshot }
+          : { status: "loading" as const },
+        attribution,
+      );
 
       let settlingSynchronously = !notifyAsync;
       const fiber = Effect.runFork(
-        options.read({ environmentId, input: { threadId } }, registry, requestKey),
+        options.read(
+          { environmentId, input: { threadId: effectiveThreadId } },
+          registry,
+          requestKey,
+        ),
       );
       slot.activeFiber = fiber;
       fiber.addObserver((exit) => {
@@ -547,6 +647,8 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
         ) {
           return;
         }
+        const liveContext = slot.currentContext ?? context;
+        const liveAttribution = attributionFor(liveContext);
         const bumpVersion = () => {
           if (!settlingSynchronously) {
             registry.update(versionAtom, (count) => count + 1);
@@ -561,25 +663,32 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
             return;
           }
           const reason = mapReadErrorReason(exit.cause);
-          slot.state =
+          slot.state = withAttribution(
             slot.lastSnapshot !== undefined
-              ? { status: "error", reason, previous: slot.lastSnapshot }
-              : { status: "error", reason };
+              ? { status: "error" as const, reason, previous: slot.lastSnapshot }
+              : { status: "error" as const, reason },
+            liveAttribution,
+          );
           bumpVersion();
           return;
         }
 
         const snapshot = exit.value;
-        if (snapshot.threadId !== threadId) {
-          slot.state =
+        if (snapshot.threadId !== effectiveThreadId) {
+          slot.state = withAttribution(
             slot.lastSnapshot !== undefined
-              ? { status: "error", reason: "unavailable", previous: slot.lastSnapshot }
-              : { status: "error", reason: "unavailable" };
+              ? {
+                  status: "error" as const,
+                  reason: "unavailable" as const,
+                  previous: slot.lastSnapshot,
+                }
+              : { status: "error" as const, reason: "unavailable" as const },
+            liveAttribution,
+          );
           bumpVersion();
           return;
         }
 
-        const liveContext = slot.currentContext ?? context;
         const expectedAttachmentGeneration = liveContext.attachmentGeneration;
         if (
           expectedAttachmentGeneration !== undefined &&
@@ -592,7 +701,7 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
             return;
           }
           slot.lastSnapshot = snapshot;
-          slot.state = { status: "stale", snapshot };
+          slot.state = withAttribution({ status: "stale" as const, snapshot }, liveAttribution);
           bumpVersion();
           return;
         }
@@ -611,7 +720,10 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
               ? slot.lastSnapshot
               : snapshot;
           slot.lastSnapshot = retained;
-          slot.state = { status: "stale", snapshot: retained };
+          slot.state = withAttribution(
+            { status: "stale" as const, snapshot: retained },
+            liveAttribution,
+          );
           bumpVersion();
           return;
         }
@@ -622,7 +734,10 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
           slot.lastSnapshot !== undefined &&
           snapshot.policy.revision < slot.lastSnapshot.policy.revision
         ) {
-          slot.state = { status: "stale", snapshot: slot.lastSnapshot };
+          slot.state = withAttribution(
+            { status: "stale" as const, snapshot: slot.lastSnapshot },
+            liveAttribution,
+          );
           bumpVersion();
           return;
         }
@@ -630,7 +745,7 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
         slot.reconciledRevision = undefined;
         slot.reconciledAttachmentGeneration = undefined;
         slot.lastSnapshot = snapshot;
-        slot.state = { status: "ready", snapshot };
+        slot.state = withAttribution({ status: "ready" as const, snapshot }, liveAttribution);
         bumpVersion();
       });
       settlingSynchronously = false;
@@ -645,6 +760,7 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
         cancelActiveFiber(slot);
         slot.hasStartedFetch = false;
         slot.grantGeneration = -1;
+        slot.lastTargetThreadId = undefined;
         slot.lastManualRefresh = 0;
         slot.lastAttachmentSignature = "";
         slot.lastAttachmentGeneration = undefined;
@@ -667,6 +783,30 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
       const context = get(contextAtom);
       const manualRefresh = get(manualRefreshAtom);
       slot.currentContext = context;
+
+      if (context.target?.kind === "unattributable") {
+        cancelActiveFiber(slot);
+        slot.lastSnapshot = undefined;
+        slot.reconciledRevision = undefined;
+        slot.reconciledAttachmentGeneration = undefined;
+        slot.hasStartedFetch = false;
+        slot.lastTargetThreadId = undefined;
+        slot.state = { status: "unattributable" };
+        return slot.state;
+      }
+
+      const effectiveThreadId = targetThreadIdFor(context);
+      const attribution = attributionFor(context);
+      const targetChanged =
+        slot.lastTargetThreadId !== undefined && slot.lastTargetThreadId !== effectiveThreadId;
+      if (targetChanged) {
+        cancelActiveFiber(slot);
+        slot.lastSnapshot = undefined;
+        slot.reconciledRevision = undefined;
+        slot.reconciledAttachmentGeneration = undefined;
+        slot.hasStartedFetch = false;
+        slot.lastTargetThreadId = effectiveThreadId;
+      }
 
       const grantChanged =
         slot.grantGeneration !== -1 && context.grantGeneration !== slot.grantGeneration;
@@ -696,26 +836,34 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
       if (context.transportConnected === false || context.capability === "unavailable") {
         cancelActiveFiber(slot);
         slot.hasStartedFetch = false;
-        slot.state =
+        slot.state = withAttribution(
           slot.lastSnapshot !== undefined
-            ? { status: "error", reason: "unavailable", previous: slot.lastSnapshot }
-            : { status: "error", reason: "unavailable" };
+            ? {
+                status: "error" as const,
+                reason: "unavailable" as const,
+                previous: slot.lastSnapshot,
+              }
+            : { status: "error" as const, reason: "unavailable" as const },
+          attribution,
+        );
         return slot.state;
       }
       if (context.capability === "unknown") {
         cancelActiveFiber(slot);
         slot.lastSnapshot = undefined;
         slot.hasStartedFetch = false;
-        slot.state = { status: "loading" };
+        slot.state = withAttribution({ status: "loading" as const }, attribution);
         return slot.state;
       }
       if (context.grant === "unknown") {
         cancelActiveFiber(slot);
         slot.hasStartedFetch = false;
-        slot.state =
+        slot.state = withAttribution(
           slot.lastSnapshot !== undefined
-            ? { status: "loading", previous: slot.lastSnapshot }
-            : { status: "loading" };
+            ? { status: "loading" as const, previous: slot.lastSnapshot }
+            : { status: "loading" as const },
+          attribution,
+        );
         return slot.state;
       }
 
@@ -730,6 +878,7 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
       const needFetch =
         !slot.hasStartedFetch ||
         grantChanged ||
+        targetChanged ||
         manualRefresh !== slot.lastManualRefresh ||
         context.attachmentSignature !== slot.lastAttachmentSignature ||
         context.attachmentGeneration !== slot.lastAttachmentGeneration ||
@@ -753,6 +902,17 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
       } else {
         slot.lastSummaryPresent = nextSummaryPresent;
         slot.lastSummarySignature = nextSummarySig;
+        if (
+          (slot.state.status === "ready" ||
+            slot.state.status === "stale" ||
+            slot.state.status === "loading" ||
+            slot.state.status === "error") &&
+          (slot.state.attribution?.ownerThreadId !== attribution?.ownerThreadId ||
+            slot.state.attribution?.ownerTitle !== attribution?.ownerTitle)
+        ) {
+          const { attribution: _prev, ...rest } = slot.state;
+          slot.state = withAttribution(rest, attribution) as ThreadToolsReadState;
+        }
       }
 
       return slot.state;
@@ -899,13 +1059,9 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
     const separator = key.indexOf("\u0000");
     const environmentId = key.slice(0, separator) as EnvironmentId;
     const threadId = key.slice(separator + 1) as ThreadId;
-    const ref: ScopedThreadRef = { environmentId, threadId };
     const configAtom = options.serverConfigAtom(environmentId);
     const grantAtom = grantStateAtom(environmentId);
     const transportAtom = transportConnectedAtom(environmentId);
-    const structureAtom = options.threadStructureAtom(ref);
-    const shellAtom = options.threadShellAtom(ref);
-    const receiptAtom = receiptGenerationAtom(key);
     const summaryTrackerAtom = Atom.make(() =>
       createAuthoritativeToolkitPolicySummaryTracker(),
     ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tools:summary-tracker:${key}`));
@@ -913,9 +1069,22 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
       const serverConfig = get(configAtom);
       const { grant, grantGeneration } = get(grantAtom);
       const transport = AsyncResult.getOrElse(get(transportAtom), () => "unknown" as const);
-      const projection = get(structureAtom);
-      const shell = get(shellAtom);
-      const policyReceiptGeneration = get(receiptAtom);
+      const lookupRow = (id: ThreadId) => {
+        const ref: ScopedThreadRef = { environmentId, threadId: id };
+        const structure = get(options.threadStructureAtom(ref));
+        const shell = get(options.threadShellAtom(ref));
+        return structure?.thread ?? shell?.source ?? null;
+      };
+      const target = resolveThreadToolsTarget(threadId, lookupRow);
+      const targetThreadId = target.kind === "owning_thread" ? target.targetThreadId : threadId;
+      const targetRef: ScopedThreadRef = { environmentId, threadId: targetThreadId };
+      const projection =
+        target.kind === "unattributable" ? null : get(options.threadStructureAtom(targetRef));
+      const shell =
+        target.kind === "unattributable" ? null : get(options.threadShellAtom(targetRef));
+      const policyReceiptGeneration = get(
+        receiptGenerationAtom(`${environmentId}\u0000${targetThreadId}`),
+      );
       const selectSummary = get(summaryTrackerAtom);
       const capability: ThreadToolsDirectContext["capability"] =
         serverConfig === null
@@ -929,6 +1098,7 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
         grant,
         grantGeneration,
         transportConnected: transport !== "disconnected",
+        target,
         attachmentSignature: deriveThreadToolsAttachmentSignature(projection, shell),
         summary: selectSummary({
           hasProjection: projection !== null,
@@ -1088,7 +1258,6 @@ export function createTeamHostThreadToolsAtoms<R, E>(
   );
 
   const contextAtom = Atom.family((threadId: ThreadId) => {
-    const threadAtom = options.threadAtom(threadId);
     const summaryTrackerAtom = Atom.make(() =>
       createAuthoritativeToolkitPolicySummaryTracker(),
     ).pipe(
@@ -1098,17 +1267,34 @@ export function createTeamHostThreadToolsAtoms<R, E>(
     return Atom.make((get): ThreadToolsDirectContext => {
       const { grant, grantGeneration, transportConnected, connectionGeneration } =
         get(grantStateAtom);
-      const projection = AsyncResult.getOrElse(get(threadAtom), () => null);
       const shellSnapshot = AsyncResult.getOrElse(get(options.shellAtom), () => null);
+      const lookupRow = (id: ThreadId) => {
+        const proj = AsyncResult.getOrElse(get(options.threadAtom(id)), () => null);
+        const shellRow = shellSnapshot?.threads.find((candidate) => candidate.id === id) ?? null;
+        return proj?.thread ?? shellRow ?? null;
+      };
+      const target = resolveThreadToolsTarget(threadId, lookupRow);
+      const targetThreadId = target.kind === "owning_thread" ? target.targetThreadId : threadId;
+      const projection =
+        target.kind === "unattributable"
+          ? null
+          : AsyncResult.getOrElse(get(options.threadAtom(targetThreadId)), () => null);
       const shellThread =
-        shellSnapshot?.threads.find((candidate) => candidate.id === threadId) ?? null;
+        target.kind === "unattributable"
+          ? null
+          : (shellSnapshot?.threads.find((candidate) => candidate.id === targetThreadId) ?? null);
       const selectSummary = get(summaryTrackerAtom);
 
       let capability: ThreadToolsDirectContext["capability"] = "unknown";
       let effectiveGrant = grant;
       let serverConfig: ServerConfig | null = null;
 
-      if (grant === "allowed" && transportConnected && connectionGeneration !== null) {
+      if (
+        target.kind !== "unattributable" &&
+        grant === "allowed" &&
+        transportConnected &&
+        connectionGeneration !== null
+      ) {
         const streamConfig = AsyncResult.getOrElse(get(liveServerConfigAtom), () => null)?.config;
         if (streamConfig !== undefined) {
           serverConfig = streamConfig;
@@ -1137,6 +1323,7 @@ export function createTeamHostThreadToolsAtoms<R, E>(
         grant: effectiveGrant,
         grantGeneration,
         transportConnected,
+        target,
         attachmentSignature: deriveThreadToolsAttachmentSignature(projection, shellThread),
         summary: selectSummary({
           hasProjection: projection !== null,
@@ -1181,6 +1368,9 @@ const COPY_MESSAGES: Readonly<Record<ThreadToolsCopyKey, string>> = {
   loading: msg("Loading tools…"),
   unsupported: msg("Update this environment's T3 Code server to inspect thread tools."),
   forbidden: msg("This connection does not have permission to inspect thread tools."),
+  unattributable: msg(
+    "Tool details are unavailable because this provider subagent is not linked to an owning thread.",
+  ),
   read_only: msg("Tools are read-only in this release."),
   linked_summary: msg("Showing tool policy summary from the linked thread stream."),
   linked_unknown: msg("Tool settings are unknown from this linked preview."),

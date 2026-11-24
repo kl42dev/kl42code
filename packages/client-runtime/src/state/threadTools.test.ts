@@ -37,6 +37,7 @@ import {
   describeThreadToolsError,
   presentLinkedThreadTools,
   presentThreadToolsSnapshot,
+  resolveThreadToolsTarget,
   selectAuthoritativeToolkitPolicySummary,
   selectLinkedThreadToolsState,
   selectThreadToolkitPolicySummary,
@@ -1667,6 +1668,230 @@ describe("threadTools state", () => {
           expect(calls).toBe(2);
           unmount();
         }
+      }),
+  );
+
+  it.effect(
+    "resolves provider-native child threads to their owning attachment and marks unattributable native children unknown without RPCs",
+    () =>
+      Effect.gen(function* () {
+        const registry = yield* makeRegistry;
+        const ownerThreadId = THREAD_ID;
+        const nativeChildId = ThreadId.make("thread-native-child");
+        const nativeGrandchildId = ThreadId.make("thread-native-grandchild");
+        const delegatedChildId = ThreadId.make("thread-delegated-child");
+        const orphanNativeChildId = ThreadId.make("thread-orphan-native-child");
+
+        const supportedConfig = {
+          environment: { capabilities: { threadToolsReadVersion: 1 } },
+          settings: DEFAULT_SERVER_SETTINGS,
+        } as unknown as ServerConfig;
+        const allowedSession = AsyncResult.success({
+          authenticated: true,
+          sessionMethod: "bearer",
+          permissions: AuthStandardClientScopes,
+        } as unknown as AuthSessionState);
+        const runtime = Atom.runtime(
+          Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
+            run: () => Effect.die("unexpected run"),
+            followStream: () => Stream.empty,
+          } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+        );
+
+        const makeRow = (input: {
+          readonly id: ThreadId;
+          readonly title: string;
+          readonly creationSource: "web" | "provider" | "mcp";
+          readonly relationshipToParent: "root" | "subagent";
+          readonly parentThreadId: ThreadId | null;
+          readonly summary?: ToolkitPolicySummary;
+        }) =>
+          ({
+            thread: {
+              id: input.id,
+              title: input.title,
+              projectId: ProjectId.make("proj-1"),
+              creationSource: input.creationSource,
+              lineage: {
+                relationshipToParent: input.relationshipToParent,
+                parentThreadId: input.parentThreadId,
+              },
+              activeProviderThreadId: null,
+              providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+              ...(input.summary === undefined ? {} : { toolkitPolicySummary: input.summary }),
+            },
+            providerThreads: [],
+            providerSessions: [],
+          }) as unknown as ThreadStructure;
+
+        const ownerRowAtom = Atom.make<ThreadStructure | null>(
+          makeRow({
+            id: ownerThreadId,
+            title: "Parent build thread",
+            creationSource: "web",
+            relationshipToParent: "root",
+            parentThreadId: null,
+          }),
+        );
+        const rowsById = new Map<ThreadId, Atom.Atom<ThreadStructure | null>>([
+          [ownerThreadId, ownerRowAtom],
+          [
+            nativeChildId,
+            Atom.make<ThreadStructure | null>(
+              makeRow({
+                id: nativeChildId,
+                title: "Native child",
+                creationSource: "provider",
+                relationshipToParent: "subagent",
+                parentThreadId: ownerThreadId,
+              }),
+            ),
+          ],
+          [
+            nativeGrandchildId,
+            Atom.make<ThreadStructure | null>(
+              makeRow({
+                id: nativeGrandchildId,
+                title: "Nested native grandchild",
+                creationSource: "provider",
+                relationshipToParent: "subagent",
+                parentThreadId: nativeChildId,
+              }),
+            ),
+          ],
+          [
+            delegatedChildId,
+            Atom.make<ThreadStructure | null>(
+              makeRow({
+                id: delegatedChildId,
+                title: "Delegated child",
+                creationSource: "mcp",
+                relationshipToParent: "subagent",
+                parentThreadId: ownerThreadId,
+              }),
+            ),
+          ],
+          [
+            orphanNativeChildId,
+            Atom.make<ThreadStructure | null>(
+              makeRow({
+                id: orphanNativeChildId,
+                title: "Orphan native child",
+                creationSource: "provider",
+                relationshipToParent: "subagent",
+                parentThreadId: null,
+              }),
+            ),
+          ],
+        ]);
+
+        const requestedThreadIds: Array<ThreadId> = [];
+        const tools = createEnvironmentThreadToolsAtoms(runtime, {
+          serverConfigAtom: () => Atom.make<ServerConfig | null>(supportedConfig),
+          sessionStateAtom: () => Atom.make(allowedSession),
+          threadStructureAtom: (ref) => rowsById.get(ref.threadId) ?? Atom.make(null),
+          threadShellAtom: () => Atom.make(null),
+          read: ({ input }) => {
+            requestedThreadIds.push(input.threadId);
+            return Effect.succeed({
+              ...ownerWarmSnapshot,
+              threadId: input.threadId,
+            });
+          },
+        });
+
+        // 1. Nested provider-native grandchild queries the owning ancestor thread and attributes it.
+        const grandchildAtom = tools.directAtom({
+          environmentId: ENV_A,
+          threadId: nativeGrandchildId,
+          expanded: true,
+        });
+        const unmountGrandchild = registry.mount(grandchildAtom);
+        expect(yield* awaitStatus(registry, grandchildAtom, "ready")).toEqual(
+          Option.some({
+            status: "ready",
+            snapshot: ownerWarmSnapshot,
+            attribution: {
+              kind: "owning_thread",
+              ownerThreadId,
+              ownerTitle: "Parent build thread",
+            },
+          }),
+        );
+        expect(requestedThreadIds).toEqual([ownerThreadId]);
+
+        // Owning thread policy summary change invalidates the native child's open view.
+        registry.set(
+          ownerRowAtom,
+          makeRow({
+            id: ownerThreadId,
+            title: "Parent build thread",
+            creationSource: "web",
+            relationshipToParent: "root",
+            parentThreadId: null,
+            summary: {
+              version: 1,
+              revision: 1,
+              off: ["browser"],
+              unknownOffCount: 0,
+              restrictedWork: "inactive",
+            },
+          }),
+        );
+        expect(requestedThreadIds.length).toBeGreaterThanOrEqual(2);
+        expect(requestedThreadIds.every((id) => id === ownerThreadId)).toBe(true);
+        unmountGrandchild();
+
+        // 2. Delegated child (non-provider creationSource) still reads its own threadId without owning_thread attribution.
+        const delegatedAtom = tools.directAtom({
+          environmentId: ENV_A,
+          threadId: delegatedChildId,
+          expanded: true,
+        });
+        const unmountDelegated = registry.mount(delegatedAtom);
+        expect(yield* awaitStatus(registry, delegatedAtom, "ready")).toEqual(
+          Option.some({
+            status: "ready",
+            snapshot: { ...ownerWarmSnapshot, threadId: delegatedChildId },
+          }),
+        );
+        unmountDelegated();
+
+        // 3. Unattributable provider-native child (parentThreadId: null) settles to unattributable with 0 RPCs.
+        const callsBeforeOrphan = requestedThreadIds.length;
+        const orphanAtom = tools.directAtom({
+          environmentId: ENV_A,
+          threadId: orphanNativeChildId,
+          expanded: true,
+        });
+        const unmountOrphan = registry.mount(orphanAtom);
+        expect(registry.get(orphanAtom)).toEqual({ status: "unattributable" });
+        expect(requestedThreadIds).toHaveLength(callsBeforeOrphan);
+        unmountOrphan();
+
+        // 4. Direct helper guards lineage cycles as unattributable and keeps unloaded parent IDs attributable.
+        const cycleA = ThreadId.make("cycle-a");
+        const cycleB = ThreadId.make("cycle-b");
+        expect(
+          resolveThreadToolsTarget(cycleA, (id) => ({
+            creationSource: "provider",
+            lineage: {
+              relationshipToParent: "subagent",
+              parentThreadId: id === cycleA ? cycleB : cycleA,
+            },
+          })),
+        ).toEqual({ kind: "unattributable" });
+        const unloadedOwner = ThreadId.make("unloaded-owner");
+        expect(
+          resolveThreadToolsTarget(nativeChildId, (id) =>
+            id === nativeChildId
+              ? {
+                  creationSource: "provider",
+                  lineage: { relationshipToParent: "subagent", parentThreadId: unloadedOwner },
+                }
+              : null,
+          ),
+        ).toEqual({ kind: "owning_thread", targetThreadId: unloadedOwner });
       }),
   );
 });
