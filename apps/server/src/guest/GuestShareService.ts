@@ -15,6 +15,7 @@ import {
   type OrchestrationV2CommandOutputFrame,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2GetTurnItemResult,
+  type OrchestrationV2ProviderThread,
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2TurnItem,
   ThreadId,
@@ -30,6 +31,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -204,6 +206,93 @@ interface SentReply {
   readonly text: string;
   sources?: ReadonlyArray<string>;
 }
+
+const withoutGuestRescueMetadata = (thread: OrchestrationV2AppThread): OrchestrationV2AppThread => {
+  const {
+    contextRescueOrder: _order,
+    contextRescueOrderRevision: _orderRevision,
+    contextRescueBoundaryOrdinal: _boundary,
+    ...guest
+  } = thread;
+  return guest;
+};
+
+const withoutGuestRescueProviderThreadMetadata = (
+  providerThread: OrchestrationV2ProviderThread,
+): OrchestrationV2ProviderThread => {
+  const { contextRescueRetired: _retired, ...guest } = providerThread;
+  return guest;
+};
+
+const visibleToGuest = (item: OrchestrationV2TurnItem) =>
+  item.type !== "system_notice" ||
+  (item.contextRescue === undefined && !item.id.startsWith("context-rescue:"));
+
+/** Exhaustive guest domain-event filter: strips rescue fields from every thread/provider-thread event and drops rescue markers. */
+const sanitizeGuestDomainEvent = (
+  event: OrchestrationV2DomainEvent,
+): OrchestrationV2DomainEvent | null => {
+  switch (event.type) {
+    case "thread.created":
+    case "thread.archived":
+    case "thread.unarchived":
+    case "thread.deleted":
+    case "thread.settled":
+    case "thread.unsettled":
+    case "thread.snoozed":
+    case "thread.unsnoozed":
+    case "thread.pinned":
+    case "thread.auto-settle-set":
+    case "thread.unpinned":
+    case "thread.pin-reordered":
+    case "thread.active-reordered":
+    case "thread.tags-updated":
+    case "thread.active-prompts-updated":
+    case "thread.visited":
+    case "thread.marked-unread":
+    case "thread.metadata-updated":
+    case "thread.pull-request-synced":
+    case "thread.issue-synced":
+    case "thread.runtime-mode-updated":
+    case "thread.interaction-mode-updated":
+    case "thread.model-selection-updated":
+    case "thread.provider-switched":
+    case "thread.guest-share-updated":
+      return { ...event, payload: withoutGuestRescueMetadata(event.payload) };
+    case "provider-thread.updated":
+      return { ...event, payload: withoutGuestRescueProviderThreadMetadata(event.payload) };
+    case "turn-item.updated":
+      return visibleToGuest(event.payload) ? event : null;
+    case "thread.pull-request-link-updated":
+    case "thread.visit-recorded":
+    case "run.created":
+    case "run.updated":
+    case "run.background-work-cancelled":
+    case "run.output-submitted":
+    case "run-attempt.created":
+    case "run-attempt.updated":
+    case "node.updated":
+    case "subagent.updated":
+    case "provider-session.attached":
+    case "provider-session.updated":
+    case "provider-session.detached":
+    case "provider-turn.updated":
+    case "runtime-request.updated":
+    case "message.updated":
+    case "plan.updated":
+    case "checkpoint-scope.created":
+    case "checkpoint.captured":
+    case "checkpoint.rollback-requested":
+    case "context-handoff.updated":
+    case "context-transfer.created":
+    case "context-transfer.updated":
+      return event;
+    default: {
+      const _exhaustive: never = event;
+      return _exhaustive;
+    }
+  }
+};
 
 /** The thread record an event carries, for the share and the view. */
 const threadOf = (event: OrchestrationV2DomainEvent): OrchestrationV2AppThread | null => {
@@ -526,19 +615,6 @@ const make = Effect.gen(function* () {
    * The thread as the owner's thread subscription sends it: a bounded snapshot, then the same
    * wire events, batched the same way. Only the share's own state is added.
    */
-  const withoutGuestRescueMetadata = (thread: OrchestrationV2AppThread) => {
-    const {
-      contextRescueOrder: _order,
-      contextRescueOrderRevision: _orderRevision,
-      contextRescueBoundaryOrdinal: _boundary,
-      ...guest
-    } = thread;
-    return guest;
-  };
-  const visibleToGuest = (item: OrchestrationV2TurnItem) =>
-    item.type !== "system_notice" ||
-    (item.contextRescue === undefined && !item.id.startsWith("context-rescue:"));
-
   const stream = Effect.fn("GuestShareService.stream")(function* (session: string) {
     const { thread, share } = yield* authorize(session, "session");
     const snapshot = yield* orchestrator
@@ -571,26 +647,11 @@ const make = Effect.gen(function* () {
     const live = orchestrator
       .streamStoredEventsFrom({ threadId: thread.id, afterSequence: snapshot.snapshotSequence })
       .pipe(
-        Stream.filter(
-          (item) => item.event.type !== "turn-item.updated" || visibleToGuest(item.event.payload),
-        ),
-        Stream.map((item) => {
-          const event = item.event;
-          if (event.type === "provider-thread.updated") {
-            const { contextRescueRetired: _retired, ...payload } = event.payload;
-            return threadStreamEventItem({ ...item, event: { ...event, payload } });
-          }
-          const thread = threadOf(event);
-          if (thread !== null) {
-            return threadStreamEventItem({
-              ...item,
-              event: {
-                ...event,
-                payload: withoutGuestRescueMetadata(thread),
-              } as OrchestrationV2DomainEvent,
-            });
-          }
-          return threadStreamEventItem(item);
+        Stream.filterMap((item) => {
+          const sanitized = sanitizeGuestDomainEvent(item.event);
+          return sanitized === null
+            ? Result.failVoid
+            : Result.succeed(threadStreamEventItem({ ...item, event: sanitized }));
         }),
         // Ending the source here flushes what the coalescer holds, so `ended` is not held back.
         Stream.takeUntil((item) => endsShare(item.event)),
@@ -622,7 +683,7 @@ const make = Effect.gen(function* () {
         ...snapshot.projection,
         thread: withoutGuestRescueMetadata(snapshot.projection.thread),
         providerThreads: snapshot.projection.providerThreads.map(
-          ({ contextRescueRetired: _retired, ...providerThread }) => providerThread,
+          withoutGuestRescueProviderThreadMetadata,
         ),
         turnItems: snapshot.projection.turnItems.filter(visibleToGuest),
         visibleTurnItems: snapshot.projection.visibleTurnItems.filter(({ item }) =>

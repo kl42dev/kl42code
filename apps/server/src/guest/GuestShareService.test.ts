@@ -291,7 +291,7 @@ it.effect("starts a stream with the runs and items already in the thread", () =>
 
 it.effect("omits context rescue metadata and denies direct guest item access", () =>
   Effect.gen(function* () {
-    const { guestShares, credential } = yield* shareThread;
+    const { orchestrator, guestShares, credential } = yield* shareThread;
     const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
     const sink = yield* EventSink.EventSinkV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -305,7 +305,12 @@ it.effect("omits context rescue metadata and denies direct guest item access", (
           type: "thread.metadata-updated",
           threadId,
           occurredAt: now,
-          payload: { ...thread, contextRescueOrder: ContextRescueMethod.literals },
+          payload: {
+            ...thread,
+            contextRescueOrder: ContextRescueMethod.literals,
+            contextRescueOrderRevision: CommandId.make("rescue-order-rev-1"),
+            contextRescueBoundaryOrdinal: 2,
+          },
         },
         {
           id: EventId.make("guest-hidden-rescue"),
@@ -347,21 +352,102 @@ it.effect("omits context rescue metadata and denies direct guest item access", (
         },
       ],
     });
-    const [, snapshot] = Array.from(
-      yield* Stream.runCollect(Stream.take(yield* guestShares.stream(session), 2)),
-    );
-    if (snapshot?.type !== "thread" || snapshot.item.kind !== "snapshot") {
-      return assert.fail("Expected the thread snapshot second.");
-    }
-    assert.isUndefined(snapshot.item.projection.thread.contextRescueOrder);
-    assert.notInclude(
-      snapshot.item.projection.visibleTurnItems.map(({ item }) => item.id),
-      rescueItemId,
-    );
     assert.equal(
       (yield* guestShares.item(session, rescueItemId).pipe(Effect.flip)).reason,
       "unavailable",
     );
+
+    const events = yield* guestShares.stream(session);
+    const updatedThread = yield* projections.getThread(threadId);
+    const liveRescueItemId = TurnItemId.make("context-rescue:guest-live");
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("guest-live-runtime-mode"),
+          type: "thread.runtime-mode-updated",
+          threadId,
+          occurredAt: now,
+          payload: { ...updatedThread, runtimeMode: "auto" },
+        },
+        {
+          id: EventId.make("guest-live-interaction-mode"),
+          type: "thread.interaction-mode-updated",
+          threadId,
+          occurredAt: now,
+          payload: { ...updatedThread, interactionMode: "plan" },
+        },
+        {
+          id: EventId.make("guest-live-visited"),
+          type: "thread.visited",
+          threadId,
+          occurredAt: now,
+          payload: { ...updatedThread, lastVisitedAt: now },
+        },
+        {
+          id: EventId.make("guest-live-pinned"),
+          type: "thread.pinned",
+          threadId,
+          occurredAt: now,
+          payload: { ...updatedThread, pinnedAt: now },
+        },
+        {
+          id: EventId.make("guest-live-rescue-item"),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: liveRescueItemId,
+            type: "system_notice",
+            status: "completed",
+            threadId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 10001,
+            title: null,
+            startedAt: null,
+            completedAt: now,
+            updatedAt: now,
+            message: "Context rescue prepared.",
+          },
+        },
+      ],
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.guest-share.close",
+      commandId: CommandId.make("close-after-rescue-live"),
+      threadId,
+    });
+    const received = Array.from(yield* Stream.runCollect(events));
+    assert.equal(received.at(-1)?.type, "ended");
+    const snapshot = received[1];
+    if (snapshot?.type !== "thread" || snapshot.item.kind !== "snapshot") {
+      return assert.fail("Expected the thread snapshot second.");
+    }
+    assert.isUndefined(snapshot.item.projection.thread.contextRescueOrder);
+    assert.isUndefined(snapshot.item.projection.thread.contextRescueOrderRevision);
+    assert.isUndefined(snapshot.item.projection.thread.contextRescueBoundaryOrdinal);
+    assert.notInclude(
+      snapshot.item.projection.turnItems.map((item) => item.id),
+      rescueItemId,
+    );
+    assert.notInclude(
+      snapshot.item.projection.visibleTurnItems.map(({ item }) => item.id),
+      rescueItemId,
+    );
+    const liveEvents = received.slice(2, -1);
+    assert.isAtLeast(liveEvents.length, 4);
+    for (const item of liveEvents) {
+      if (item.type !== "thread" || item.item.kind !== "event") continue;
+      const serialized = JSON.stringify(item.item.event);
+      assert.notInclude(serialized, "contextRescueOrder");
+      assert.notInclude(serialized, "contextRescueBoundaryOrdinal");
+      assert.notInclude(serialized, "contextRescueRetired");
+      assert.notInclude(serialized, liveRescueItemId);
+    }
   }).pipe(
     Effect.provide(
       Layer.fresh(
