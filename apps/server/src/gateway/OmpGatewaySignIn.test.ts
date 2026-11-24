@@ -1,0 +1,1031 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Scripted child tests use node:crypto for fixture digests and node:net for loopback rendezvous sockets.
+import * as NodeCrypto from "node:crypto";
+import * as NodeNet from "node:net";
+
+import * as NodeCryptoService from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { expect, it } from "@effect/vitest";
+import { ProviderInstanceId } from "@t3tools/contracts";
+import {
+  OMP_GATEWAY_PROTOCOL,
+  wsOmpRuntimePaths,
+  type WsOmpActivationReceipt,
+} from "@t3tools/provider-omp/server";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
+
+import * as ServerConfig from "../config.ts";
+import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
+import * as ModelGateway from "./ModelGateway.ts";
+import { previewPortRefusal } from "./ModelGatewayPreviewPort.ts";
+import * as OmpGatewaySignIn from "./OmpGatewaySignIn.ts";
+
+const SCRIPTED_CHILD_SOURCE = String.raw`
+import * as net from "node:net";
+
+const mode = process.env.SCRIPTED_MODE ?? "normal";
+const runtimeVersion = process.env.SCRIPTED_VERSION ?? "19.1.0-ws.900012.1";
+const ompCommit = process.env.SCRIPTED_OMP_COMMIT ?? "1".repeat(40);
+const t3Commit = process.env.SCRIPTED_T3_COMMIT ?? "2".repeat(40);
+const rendezvousPort = process.env.RENDEZVOUS_PORT ? Number(process.env.RENDEZVOUS_PORT) : 0;
+
+let childGeneration = 1;
+let profileId = "preset-1";
+let credentialGeneration = 2;
+let accountState = process.env.SCRIPTED_INITIAL_STATE ?? "signed-in";
+let activeFlowId = null;
+let activeFlowMode = null;
+
+function writeFrame(frame) {
+  process.stdout.write(JSON.stringify(frame) + "\n");
+}
+
+function accountSnapshot(overrides = {}) {
+  return {
+    credentialGeneration,
+    state: accountState,
+    accountLabel: accountState === "signed-in" ? "fixture@example.invalid (Fixture Org)" : null,
+    lineageTag: accountState === "signed-in" ? "lineage-fixture-a" : null,
+    authorizedAt: accountState === "signed-in" ? "2026-11-01T00:00:00.000Z" : null,
+    estimatedExpiresAt: accountState === "signed-in" ? "2026-12-01T00:00:00.000Z" : null,
+    invalidatedReason: null,
+    refresherActive: accountState === "signed-in",
+    ...overrides,
+  };
+}
+
+function connectRendezvous(tag, onRelease) {
+  if (!rendezvousPort) {
+    onRelease();
+    return;
+  }
+  const socket = net.createConnection({ host: "127.0.0.1", port: rendezvousPort }, () => {
+    socket.write(tag + "\n");
+  });
+  let buf = "";
+  socket.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    if (buf.includes("go\n")) {
+      socket.end();
+      onRelease();
+    }
+  });
+}
+
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  while (true) {
+    const nl = buffer.indexOf("\n");
+    if (nl < 0) break;
+    const line = buffer.slice(0, nl);
+    buffer = buffer.slice(nl + 1);
+    if (!line) continue;
+    handleFrame(JSON.parse(line));
+  }
+});
+
+function handleFrame(frame) {
+  if (frame.type === "hello") {
+    childGeneration = frame.childGeneration;
+    profileId = frame.profileId;
+    writeFrame({
+      type: "ready",
+      protocolVersion: 1,
+      profileFormatVersion: 1,
+      capability: "managed-responses-gateway-v1",
+      childGeneration,
+      profileId,
+      runtimeVersion,
+      ompCommit,
+      t3Commit,
+      allowedModels: ["anthropic/claude-opus-5-5"],
+      account: accountSnapshot(),
+    });
+    return;
+  }
+
+  if (frame.type === "status.get") {
+    writeFrame({
+      type: "status.result",
+      childGeneration,
+      requestId: frame.requestId,
+      account: accountSnapshot(),
+    });
+    return;
+  }
+
+  if (frame.type === "auth.start") {
+    if (mode === "auth-port-in-use") {
+      writeFrame({
+        type: "auth.failed",
+        childGeneration,
+        flowId: frame.flowId,
+        code: "port-in-use",
+        listenerClosed: true,
+      });
+      return;
+    }
+    activeFlowId = frame.flowId;
+    activeFlowMode = frame.mode;
+    writeFrame({
+      type: "auth.authorize",
+      childGeneration,
+      requestId: frame.requestId,
+      flowId: frame.flowId,
+      authorizationUrl:
+        "https://claude.ai/oauth/authorize?response_type=code&client_id=synthetic-client&redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&code_challenge=synthetic-challenge-0123456789&code_challenge_method=S256&state=state-" +
+        frame.flowId,
+      redirectUri: "http://localhost:54545/callback",
+      listenerBound: frame.mode === "local-callback",
+      expiresAt: "2026-11-24T19:00:00.000Z",
+    });
+    return;
+  }
+
+  if (frame.type === "auth.manual_input") {
+    const ok = activeFlowId === frame.flowId;
+    writeFrame({
+      type: "auth.manual_input_result",
+      childGeneration,
+      requestId: frame.requestId,
+      flowId: frame.flowId,
+      accepted: ok,
+      ...(ok ? {} : { reason: "flow-not-found" }),
+    });
+    if (!ok) return;
+    if (mode === "hold-callback-close") {
+      connectRendezvous("auth-received:" + frame.code + ":" + String(frame.state), () => {
+        if (activeFlowMode === "local-callback") {
+          writeFrame({
+            type: "auth.callback_closed",
+            childGeneration,
+            flowId: frame.flowId,
+            port: 54545,
+          });
+        }
+        writeFrame({ type: "auth.verifying", childGeneration, flowId: frame.flowId });
+        credentialGeneration += 1;
+        accountState = "signed-in";
+        activeFlowId = null;
+        writeFrame({
+          type: "auth.completed",
+          childGeneration,
+          flowId: frame.flowId,
+          account: accountSnapshot({ accountLabel: "code:" + frame.code + ":state:" + String(frame.state) }),
+        });
+      });
+      return;
+    }
+    if (activeFlowMode === "local-callback") {
+      writeFrame({
+        type: "auth.callback_closed",
+        childGeneration,
+        flowId: frame.flowId,
+        port: 54545,
+      });
+    }
+    writeFrame({ type: "auth.verifying", childGeneration, flowId: frame.flowId });
+    credentialGeneration += 1;
+    accountState = "signed-in";
+    activeFlowId = null;
+    writeFrame({
+      type: "auth.completed",
+      childGeneration,
+      flowId: frame.flowId,
+      account: accountSnapshot({ accountLabel: "code:" + frame.code + ":state:" + String(frame.state) }),
+    });
+    return;
+  }
+
+  if (frame.type === "auth.cancel") {
+    const cancelled = activeFlowId === frame.flowId;
+    const flowId = frame.flowId;
+    activeFlowId = null;
+    writeFrame({
+      type: "auth.cancel_result",
+      childGeneration,
+      requestId: frame.requestId,
+      flowId,
+      cancelled,
+      listenerClosed: true,
+    });
+    if (mode === "late-complete-after-cancel") {
+      credentialGeneration += 1;
+      accountState = "signed-in";
+      writeFrame({
+        type: "auth.completed",
+        childGeneration,
+        flowId,
+        account: accountSnapshot({ accountLabel: "should-be-ignored" }),
+      });
+    }
+    return;
+  }
+
+  if (frame.type === "auth.sign_out") {
+    credentialGeneration += 1;
+    accountState = "signed-out";
+    writeFrame({
+      type: "auth.sign_out_result",
+      childGeneration,
+      requestId: frame.requestId,
+      account: accountSnapshot(),
+    });
+    return;
+  }
+
+  if (frame.type === "exchange.start") {
+    if (frame.body.scenario === "push-invalidated") {
+      credentialGeneration += 1;
+      accountState = "invalidated";
+      writeFrame({
+        type: "account.updated",
+        childGeneration,
+        account: accountSnapshot({ invalidatedReason: "token-exchange-failed" }),
+      });
+      writeFrame({
+        type: "exchange.error",
+        childGeneration,
+        exchangeId: frame.exchangeId,
+        phase: "pre-headers",
+        code: "sign-in-invalidated",
+        status: 401,
+      });
+      return;
+    }
+    if (frame.body.scenario === "crash") {
+      process.exit(42);
+    }
+    writeFrame({
+      type: "exchange.headers",
+      childGeneration,
+      exchangeId: frame.exchangeId,
+      status: 200,
+      contentType: "application/json",
+      attestedModel: "anthropic/claude-opus-5-5",
+      credentialGeneration: frame.credentialGeneration,
+    });
+    writeFrame({
+      type: "exchange.json",
+      childGeneration,
+      exchangeId: frame.exchangeId,
+      attestedModel: "anthropic/claude-opus-5-5",
+      body: { id: "resp_ok", runtimeVersion, childGeneration },
+      terminal: { status: "completed", stopReason: "end-turn" },
+    });
+    return;
+  }
+
+  if (frame.type === "drain") {
+    if (mode === "never-drain") {
+      connectRendezvous("stuck-drain", () => {
+        process.exit(0);
+      });
+      return;
+    }
+    if (mode === "hold-drain") {
+      connectRendezvous("draining", () => {
+        writeFrame({
+          type: "drain.ack",
+          childGeneration,
+          requestId: frame.requestId,
+          refreshPersisted: true,
+          storeClosed: true,
+          leaseReleased: true,
+        });
+        process.exit(0);
+      });
+      return;
+    }
+    writeFrame({
+      type: "drain.ack",
+      childGeneration,
+      requestId: frame.requestId,
+      refreshPersisted: true,
+      storeClosed: true,
+      leaseReleased: true,
+    });
+    process.exit(0);
+  }
+}
+`;
+
+const startRendezvous = Effect.fn("OmpGatewaySignInTest.startRendezvous")(function* () {
+  const arrived = yield* Deferred.make<string>();
+  const sockets: Array<NodeNet.Socket> = [];
+  const server = yield* Effect.acquireRelease(
+    Effect.promise(
+      () =>
+        new Promise<NodeNet.Server>((resolve, reject) => {
+          const listener = NodeNet.createServer((socket) => {
+            sockets.push(socket);
+            let data = "";
+            socket.on("data", (chunk) => {
+              data += chunk.toString("utf8");
+              if (data.includes("\n")) {
+                Deferred.doneUnsafe(arrived, Exit.succeed(data.trim()));
+              }
+            });
+          });
+          listener.once("error", reject);
+          listener.listen(0, "127.0.0.1", () => {
+            listener.off("error", reject);
+            resolve(listener);
+          });
+        }),
+    ),
+    (listener) =>
+      Effect.promise(
+        () =>
+          new Promise<void>((resolve) => {
+            for (const socket of sockets) socket.destroy();
+            listener.close(() => resolve());
+          }),
+      ),
+  );
+  const address = server.address();
+  if (address === null || typeof address === "string") {
+    throw new Error("Missing rendezvous address.");
+  }
+  return {
+    port: address.port,
+    arrived: Deferred.await(arrived),
+    release: Effect.sync(() => {
+      for (const socket of sockets) {
+        if (!socket.destroyed) socket.write("go\n");
+      }
+    }),
+  };
+});
+
+const installReceiptFixture = Effect.fn("OmpGatewaySignInTest.installReceiptFixture")(
+  function* (input: {
+    readonly baseDir: string;
+    readonly version: string;
+    readonly ompCommit?: string;
+    readonly t3Commit?: string;
+    readonly previous?: WsOmpActivationReceipt | null;
+  }) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const paths = wsOmpRuntimePaths(path, input.baseDir);
+    const distDir = path.join(paths.root, "versions", input.version, "dist");
+    yield* fs.makeDirectory(distDir, { recursive: true });
+    const binaryPath = path.join(distDir, "omp");
+    const content = `#!/bin/sh\necho ${input.version}\n`;
+    yield* fs.writeFileString(binaryPath, content);
+    const receipt: WsOmpActivationReceipt = {
+      version: input.version,
+      releaseTag: "0.1.12-nightly.20261124.ws-900012.1",
+      ompCommit: input.ompCommit ?? "1".repeat(40),
+      t3Commit: input.t3Commit ?? "2".repeat(40),
+      sha256: "a".repeat(64),
+      binarySha256: NodeCrypto.createHash("sha256").update(content).digest("hex"),
+    };
+    yield* fs.writeFileString(
+      path.join(paths.root, "versions", input.version, "receipt.json"),
+      JSON.stringify(receipt),
+    );
+    if (paths.channelMajor === "19") {
+      yield* fs.writeFileString(
+        path.join(paths.root, "active-bridge.json"),
+        JSON.stringify({ active: receipt, previous: input.previous ?? null }),
+      );
+    } else {
+      yield* fs.writeFileString(path.join(paths.root, "active.json"), JSON.stringify(receipt));
+      if (input.previous) {
+        yield* fs.writeFileString(
+          path.join(paths.root, "previous.json"),
+          JSON.stringify(input.previous),
+        );
+      }
+    }
+    return receipt;
+  },
+);
+
+const makeHarness = (options: {
+  readonly baseDir: string;
+  readonly scriptPath: string;
+  readonly enabled?: boolean;
+  readonly verifyManagedReceipt?: (receipt: WsOmpActivationReceipt) => boolean;
+  readonly extraEnv?: NodeJS.ProcessEnv;
+  readonly drainTimeoutMs?: number;
+}) => {
+  const baseLayer = Layer.mergeAll(
+    NodeCryptoService.layer,
+    ServerConfig.ServerConfig.layerTest(options.baseDir, options.baseDir),
+    ProviderInstallationGate.layer,
+    ModelGateway.layer,
+  ).pipe(Layer.provideMerge(NodeServices.layer));
+  const signInLayer =
+    options.enabled === false
+      ? OmpGatewaySignIn.layer
+      : OmpGatewaySignIn.layerWith({
+          enabled: options.enabled ?? true,
+          hostSupportedOverride: true,
+          ...(options.verifyManagedReceipt === undefined
+            ? { verifyManagedReceipt: () => true }
+            : { verifyManagedReceipt: options.verifyManagedReceipt }),
+          ...(options.drainTimeoutMs === undefined
+            ? {}
+            : { drainTimeoutMs: options.drainTimeoutMs }),
+          resolveLaunchSpec: (inspection) => ({
+            command: process.execPath,
+            args: [options.scriptPath],
+            extraEnv: {
+              SCRIPTED_VERSION: inspection.active.version,
+              SCRIPTED_OMP_COMMIT: inspection.active.ompCommit,
+              SCRIPTED_T3_COMMIT: inspection.active.t3Commit,
+              ...options.extraEnv,
+            },
+          }),
+        });
+  return signInLayer.pipe(Layer.provideMerge(baseLayer));
+};
+
+const writeScriptedChild = Effect.fn("OmpGatewaySignInTest.writeScriptedChild")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-signin-" });
+  const scriptPath = path.join(baseDir, "scripted-child.mjs");
+  yield* fs.writeFileString(scriptPath, SCRIPTED_CHILD_SOURCE);
+  return { baseDir, scriptPath };
+});
+
+it.live(
+  "keeps Part B disabled by default and refuses all mutations without spawning or writing",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { baseDir, scriptPath } = yield* writeScriptedChild();
+        yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+        const harness = makeHarness({ baseDir, scriptPath, enabled: false });
+
+        yield* Effect.gen(function* () {
+          const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+          const fs = yield* FileSystem.FileSystem;
+          const gateway = yield* ModelGateway.ModelGateway;
+          expect(owner.isEnabled).toBe(false);
+
+          const startErr = yield* owner
+            .startSignIn({ presetId: "preset-1", ownerSessionId: "s1", mode: "local-callback" })
+            .pipe(Effect.flip);
+          expect(startErr.reason).toBe("feature-disabled");
+
+          const runErr = yield* owner
+            .withManagedRun("preset-1", Effect.succeed("nope"))
+            .pipe(Effect.flip);
+          expect(runErr.reason).toBe("feature-disabled");
+
+          const maintErr = yield* owner
+            .withRuntimeMaintenance({
+              operation: "install",
+              run: Effect.succeed("nope"),
+            })
+            .pipe(Effect.flip);
+          expect(maintErr.reason).toBe("feature-disabled");
+
+          const controller = yield* owner.makeAuthController({
+            presetId: "preset-1",
+            instanceId: ProviderInstanceId.make("model-gateway-claude-omp-preset-1"),
+          });
+          const logoutErr = yield* controller.logout(Effect.void).pipe(Effect.flip);
+          expect(logoutErr.detail).toContain("not enabled");
+
+          expect(gateway.reservedCallbackPorts().size).toBe(0);
+          const profileDir = yield* owner.profileDirFor("preset-1");
+          expect(yield* fs.exists(profileDir)).toBe(false);
+        }).pipe(Effect.provide(harness));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "seals private profiles on missing or incompatible receipts and supports owner-local sign-out and retryable removal",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { baseDir, scriptPath } = yield* writeScriptedChild();
+        const harness = makeHarness({
+          baseDir,
+          scriptPath,
+          verifyManagedReceipt: () => false,
+        });
+
+        yield* Effect.gen(function* () {
+          const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+
+          // Missing runtime refuses sign-in and never creates profile dir.
+          expect((yield* owner.getRuntimeStatus()).phase).toBe("missing");
+          const missingErr = yield* owner
+            .startSignIn({ presetId: "preset-1", ownerSessionId: "s1", mode: "manual-only" })
+            .pipe(Effect.flip);
+          expect(missingErr.reason).toBe("runtime-missing");
+
+          // Pre-C1a / incompatible receipt keeps profile sealed with exact required message.
+          yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+          const incompatibleStatus = yield* owner.getRuntimeStatus();
+          expect(incompatibleStatus).toMatchObject({
+            phase: "incompatible",
+            reason: "incompatible-runtime",
+            message: OMP_GATEWAY_PROTOCOL.incompatibleRuntimeMessage,
+          });
+          const sealedErr = yield* owner
+            .startSignIn({ presetId: "preset-1", ownerSessionId: "s1", mode: "manual-only" })
+            .pipe(Effect.flip);
+          expect(sealedErr.reason).toBe("incompatible-runtime");
+          expect(sealedErr.message).toBe(OMP_GATEWAY_PROTOCOL.incompatibleRuntimeMessage);
+
+          // Simulate pre-existing private auth.sqlite + sidecars; owner-local sign-out cleans them without spawning.
+          const profileDir = yield* owner.profileDirFor("preset-1");
+          yield* fs.makeDirectory(path.join(profileDir, "agent"), { recursive: true });
+          for (const rel of [
+            "auth.sqlite",
+            "auth.sqlite-wal",
+            "auth.sqlite-shm",
+            "agent/auth.sqlite",
+            "agent/auth.sqlite-journal",
+            "agent/auth.sqlite.lock",
+          ]) {
+            yield* fs.writeFileString(path.join(profileDir, rel), "synthetic");
+          }
+          const signedOut = yield* owner.signOutProfile("preset-1");
+          expect(signedOut.state).toBe("signed-out");
+          expect(yield* fs.exists(path.join(profileDir, "auth.sqlite"))).toBe(false);
+          expect(yield* fs.exists(path.join(profileDir, "agent", "auth.sqlite"))).toBe(false);
+          expect(yield* fs.exists(path.join(profileDir, "agent", "auth.sqlite.lock"))).toBe(false);
+
+          // Remove profile deletes the whole private directory and succeeds on retry after partial state.
+          yield* owner.removeProfile("preset-1");
+          expect(yield* fs.exists(profileDir)).toBe(false);
+          yield* owner.removeProfile("preset-1");
+        }).pipe(Effect.provide(harness));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "reserves port 54545 before bind in local-callback mode, blocks preview, releases only on callback_closed, and reports port contention",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { baseDir, scriptPath } = yield* writeScriptedChild();
+        yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+        const rendezvous = yield* startRendezvous();
+        const harness = makeHarness({
+          baseDir,
+          scriptPath,
+          extraEnv: {
+            SCRIPTED_MODE: "hold-callback-close",
+            RENDEZVOUS_PORT: String(rendezvous.port),
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+          const gateway = yield* ModelGateway.ModelGateway;
+
+          const started = yield* owner.startSignIn({
+            presetId: "preset-1",
+            ownerSessionId: "client-1",
+            mode: "local-callback",
+            flowId: "flow-local-1",
+          });
+          expect(started.authorize.listenerBound).toBe(true);
+          expect(gateway.reservedCallbackPorts().has(54545)).toBe(true);
+          const refusedPreview = previewPortRefusal(gateway, "http://127.0.0.1:54545/callback");
+          expect(refusedPreview?.port).toBe(54545);
+
+          // Submit manual callback; child holds auth.callback_closed until rendezvous releases.
+          const submitted = yield* owner.submitManualCallback({
+            flowId: started.flowId,
+            ownerSessionId: "client-1",
+            input: `http://localhost:54545/callback?code=code-local-1&state=${started.authorize.expectedState}`,
+          });
+          expect(submitted).toEqual({ accepted: true });
+          expect(yield* rendezvous.arrived).toBe(
+            `auth-received:code-local-1:${started.authorize.expectedState}`,
+          );
+          // Port MUST still be reserved before auth.callback_closed arrives!
+          expect(gateway.reservedCallbackPorts().has(54545)).toBe(true);
+
+          yield* rendezvous.release;
+          const outcome = yield* started.outcome;
+          expect(outcome.status).toBe("completed");
+          if (outcome.status === "completed") {
+            expect(outcome.account.accountLabel).toBe(
+              `code:code-local-1:state:${started.authorize.expectedState}`,
+            );
+          }
+          // After auth.callback_closed, port 54545 is released and preview is unblocked.
+          expect(gateway.reservedCallbackPorts().has(54545)).toBe(false);
+          expect(previewPortRefusal(gateway, "http://127.0.0.1:54545/callback")).toBeUndefined();
+
+          // Concurrent external reservation on 54545 rejects local-callback with exact message.
+          const holderScope = yield* Scope.make();
+          yield* gateway.reserveCallbackPort(54545).pipe(Scope.provide(holderScope));
+          const busyErr = yield* owner
+            .startSignIn({
+              presetId: "preset-1",
+              ownerSessionId: "client-1",
+              mode: "local-callback",
+              flowId: "flow-busy-port",
+            })
+            .pipe(Effect.flip);
+          expect(busyErr.reason).toBe("port-in-use");
+          expect(busyErr.message).toBe(OMP_GATEWAY_PROTOCOL.portInUseMessage);
+          // Stale failed start MUST NOT have cleared the holder's reservation!
+          expect(gateway.reservedCallbackPorts().has(54545)).toBe(true);
+          yield* Scope.close(holderScope, Exit.void);
+          expect(gateway.reservedCallbackPorts().has(54545)).toBe(false);
+        }).pipe(Effect.provide(harness));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "runs manual-only OAuth with zero port reservation, enforces P3-1 input validation, keeps flow open on invalid input, and ignores late completions after cancel",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { baseDir, scriptPath } = yield* writeScriptedChild();
+        yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+        const harness = makeHarness({
+          baseDir,
+          scriptPath,
+          extraEnv: { SCRIPTED_MODE: "late-complete-after-cancel" },
+        });
+
+        yield* Effect.gen(function* () {
+          const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+          const gateway = yield* ModelGateway.ModelGateway;
+
+          const flow1 = yield* owner.startSignIn({
+            presetId: "preset-1",
+            ownerSessionId: "mobile-1",
+            mode: "manual-only",
+            flowId: "flow-manual-1",
+          });
+          expect(flow1.authorize.listenerBound).toBe(false);
+          expect(gateway.reservedCallbackPorts().size).toBe(0);
+
+          // Wrong owner session rejected without disturbing flow.
+          const wrongOwner = yield* owner
+            .submitManualCallback({
+              flowId: flow1.flowId,
+              ownerSessionId: "other-client",
+              input: "bare-code",
+            })
+            .pipe(Effect.flip);
+          expect(wrongOwner.reason).toBe("stale-flow");
+
+          // P3-1 malformed inputs rejected locally while flow remains open.
+          for (const bad of [
+            `https://evil.example/callback?code=abc&state=${flow1.authorize.expectedState}`,
+            `http://localhost:54545/callback?code=abc&state=wrong-state`,
+            `http://localhost:54545/callback?code=abc%23override&state=${flow1.authorize.expectedState}`,
+            "abc#",
+            "a#b#c",
+          ]) {
+            const rejected = yield* owner.submitManualCallback({
+              flowId: flow1.flowId,
+              ownerSessionId: "mobile-1",
+              input: bad,
+            });
+            expect(rejected.accepted).toBe(false);
+          }
+
+          // Valid code#state still completes the SAME open flow!
+          const accepted = yield* owner.submitManualCallback({
+            flowId: flow1.flowId,
+            ownerSessionId: "mobile-1",
+            input: `code-hash-1#${flow1.authorize.expectedState}`,
+          });
+          expect(accepted).toEqual({ accepted: true });
+          const outcome1 = yield* flow1.outcome;
+          expect(outcome1.status).toBe("completed");
+          if (outcome1.status === "completed") {
+            expect(outcome1.account.accountLabel).toBe(
+              `code:code-hash-1:state:${flow1.authorize.expectedState}`,
+            );
+          }
+
+          // Bare code sends state=null and completes cleanly.
+          const flow2 = yield* owner.startSignIn({
+            presetId: "preset-1",
+            ownerSessionId: "mobile-1",
+            mode: "manual-only",
+            flowId: "flow-manual-2",
+          });
+          expect(
+            yield* owner.submitManualCallback({
+              flowId: flow2.flowId,
+              ownerSessionId: "mobile-1",
+              input: "bare-code-only",
+            }),
+          ).toEqual({ accepted: true });
+          const outcome2 = yield* flow2.outcome;
+          expect(outcome2.status).toBe("completed");
+          if (outcome2.status === "completed") {
+            expect(outcome2.account.accountLabel).toBe("code:bare-code-only:state:null");
+          }
+
+          // Cancel invalidates a late auth.completed frame from the child.
+          const flow3 = yield* owner.startSignIn({
+            presetId: "preset-1",
+            ownerSessionId: "mobile-1",
+            mode: "manual-only",
+            flowId: "flow-cancel-late",
+          });
+          yield* owner.cancelSignIn({ flowId: flow3.flowId, ownerSessionId: "mobile-1" });
+          expect(yield* flow3.outcome).toEqual({ status: "cancelled" });
+          expect((yield* owner.getAccountStatus).account.accountLabel).not.toBe(
+            "should-be-ignored",
+          );
+        }).pipe(Effect.provide(harness));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "rejects maintenance as busy during turn tool-call gaps and sign-in, waits for held refresh save on drain, and defers activation on drain timeout",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { baseDir, scriptPath } = yield* writeScriptedChild();
+        yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+        const drainRendezvous = yield* startRendezvous();
+        const harness = makeHarness({
+          baseDir,
+          scriptPath,
+          extraEnv: {
+            SCRIPTED_MODE: "hold-drain",
+            RENDEZVOUS_PORT: String(drainRendezvous.port),
+          },
+        });
+
+        yield* Effect.gen(function* () {
+          const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+
+          // Spawn child via an initial exchange.
+          const first = yield* Effect.scoped(
+            owner.openExchange("preset-1", {
+              exchangeId: "ex-warmup",
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: false,
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel },
+            }),
+          );
+          expect(first.childGeneration).toBe(1);
+
+          // Busy during Codex turn tool-call gap (run lease held with 0 active exchanges).
+          const gapBusy = yield* owner.withManagedRun(
+            "preset-1",
+            owner
+              .withRuntimeMaintenance({
+                operation: "update",
+                run: Effect.succeed("should-not-run"),
+              })
+              .pipe(Effect.flip),
+          );
+          expect(gapBusy.reason).toBe("busy");
+
+          // Busy during interactive sign-in.
+          const signIn = yield* owner.startSignIn({
+            presetId: "preset-1",
+            ownerSessionId: "s1",
+            mode: "manual-only",
+            flowId: "flow-busy-maint",
+          });
+          const signInBusy = yield* owner
+            .withRuntimeMaintenance({
+              operation: "update",
+              run: Effect.succeed("should-not-run"),
+            })
+            .pipe(Effect.flip);
+          expect(signInBusy.reason).toBe("busy");
+          yield* owner.cancelSignIn({ flowId: signIn.flowId, ownerSessionId: "s1" });
+
+          // Once idle, maintenance drains child and waits for held refresh save BEFORE running activation.
+          let activationRan = false;
+          const maintFiber = yield* owner
+            .withRuntimeMaintenance({
+              operation: "update",
+              run: Effect.sync(() => {
+                activationRan = true;
+                return "activated";
+              }),
+            })
+            .pipe(Effect.forkScoped);
+          expect(yield* drainRendezvous.arrived).toBe("draining");
+          expect(activationRan).toBe(false);
+          yield* drainRendezvous.release;
+          const maintResult = yield* Fiber.join(maintFiber);
+          expect(maintResult.value).toBe("activated");
+          expect(activationRan).toBe(true);
+        }).pipe(Effect.provide(harness));
+
+        // Drain timeout defers activation, keeps admission fenced until child exits, then re-opens.
+        const stuckRendezvous = yield* startRendezvous();
+        const stuckHarness = makeHarness({
+          baseDir,
+          scriptPath,
+          drainTimeoutMs: 60,
+          extraEnv: {
+            SCRIPTED_MODE: "never-drain",
+            RENDEZVOUS_PORT: String(stuckRendezvous.port),
+          },
+        });
+        yield* Effect.gen(function* () {
+          const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+          const statusUpdates = yield* Queue.unbounded<string>();
+          yield* owner.runtimeStatusChanges.pipe(
+            Stream.runForEach((status) => Queue.offer(statusUpdates, status.phase)),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+
+          yield* Effect.scoped(
+            owner.openExchange("preset-1", {
+              exchangeId: "ex-stuck",
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: false,
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel },
+            }),
+          );
+
+          let deferredRan = false;
+          const timeoutErr = yield* owner
+            .withRuntimeMaintenance({
+              operation: "update",
+              run: Effect.sync(() => {
+                deferredRan = true;
+              }),
+            })
+            .pipe(Effect.flip);
+          expect(timeoutErr.reason).toBe("drain-timeout");
+          expect(deferredRan).toBe(false);
+          expect(yield* stuckRendezvous.arrived).toBe("stuck-drain");
+
+          // Admission remains fenced with drain-deferred while stuck child is still alive.
+          const fencedErr = yield* owner
+            .withManagedRun("preset-1", Effect.succeed("nope"))
+            .pipe(Effect.flip);
+          expect(fencedErr.reason).toBe("drain-deferred");
+
+          // Release stuck child so it exits; watcher re-verifies receipt and lifts fence.
+          yield* stuckRendezvous.release;
+          let phase = "";
+          while (phase !== "ready") {
+            phase = yield* Queue.take(statusUpdates);
+          }
+          expect(yield* owner.withManagedRun("preset-1", Effect.succeed("admitted"))).toBe(
+            "admitted",
+          );
+        }).pipe(Effect.provide(stuckHarness));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "retires child on out-of-band receipt replacement, rejects stale generations, revokes grants on invalidation/exit, and preserves profile on disable",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { baseDir, scriptPath } = yield* writeScriptedChild();
+        const v1 = yield* installReceiptFixture({
+          baseDir,
+          version: "19.1.0-ws.900012.1",
+          ompCommit: "1".repeat(40),
+        });
+        const harness = makeHarness({ baseDir, scriptPath });
+
+        yield* Effect.gen(function* () {
+          const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+          const fs = yield* FileSystem.FileSystem;
+          const revocations = yield* Queue.unbounded<OmpGatewaySignIn.OmpGatewayGrantRevocation>();
+          yield* owner.grantRevocations.pipe(
+            Stream.runForEach((event) => Queue.offer(revocations, event)),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+
+          const ex1 = yield* Effect.scoped(
+            owner.openExchange("preset-1", {
+              exchangeId: "ex-v1",
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: false,
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel },
+            }),
+          );
+          expect(ex1.childGeneration).toBe(1);
+
+          // Out-of-band receipt replacement retires child 1 and spawns child 2 with new provenance.
+          yield* installReceiptFixture({
+            baseDir,
+            version: "19.1.0-ws.900012.2",
+            ompCommit: "3".repeat(40),
+            previous: v1,
+          });
+          const ex2 = yield* Effect.scoped(
+            owner.openExchange("preset-1", {
+              exchangeId: "ex-v2",
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: false,
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel },
+            }),
+          );
+          expect(ex2.childGeneration).toBe(2);
+          if (ex2.kind === "json") {
+            expect(ex2.body.runtimeVersion).toBe("19.1.0-ws.900012.2");
+          }
+          expect((yield* Queue.take(revocations)).reason).toBe("runtime-replaced");
+
+          // Passing stale expectedChildGeneration fails cleanly.
+          const staleGenErr = yield* Effect.scoped(
+            owner.openExchange("preset-1", {
+              exchangeId: "ex-stale-gen",
+              expectedChildGeneration: 1,
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: false,
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel },
+            }),
+          ).pipe(Effect.flip);
+          const isSignInError = Schema.is(OmpGatewaySignIn.OmpGatewaySignInError);
+          expect(isSignInError(staleGenErr)).toBe(true);
+          if (isSignInError(staleGenErr)) {
+            expect(staleGenErr.reason).toBe("child-generation-mismatch");
+          }
+
+          // Account invalidation pushes immediate grant revocation.
+          yield* Effect.scoped(
+            owner.openExchange("preset-1", {
+              exchangeId: "ex-invalidate",
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: false,
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, scenario: "push-invalidated" },
+            }),
+          ).pipe(Effect.flip);
+          expect((yield* Queue.take(revocations)).reason).toBe("account-invalidated");
+
+          // Unexpected child crash emits child-exited grant revocation and allows clean restart.
+          yield* Effect.scoped(
+            owner.openExchange("preset-1", {
+              exchangeId: "ex-crash",
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: false,
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, scenario: "crash" },
+            }),
+          ).pipe(Effect.flip);
+          expect((yield* Queue.take(revocations)).reason).toBe("child-exited");
+
+          // Restart cleanly at generation 3, then disable (preserving profile dir) and re-enable.
+          const ex3 = yield* Effect.scoped(
+            owner.openExchange("preset-1", {
+              exchangeId: "ex-restart",
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: false,
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel },
+            }),
+          );
+          expect(ex3.childGeneration).toBe(3);
+
+          const profileDir = yield* owner.profileDirFor("preset-1");
+          yield* owner.disableProfile("preset-1");
+          expect((yield* Queue.take(revocations)).reason).toBe("disabled");
+          expect(yield* fs.exists(profileDir)).toBe(true);
+
+          const ex4 = yield* Effect.scoped(
+            owner.openExchange("preset-1", {
+              exchangeId: "ex-reenable",
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: false,
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel },
+            }),
+          );
+          expect(ex4.childGeneration).toBe(4);
+        }).pipe(Effect.provide(harness));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);

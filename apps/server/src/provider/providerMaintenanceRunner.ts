@@ -14,9 +14,12 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -38,9 +41,17 @@ import {
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import type { ProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
+import {
+  resolveWsOmpOwnerMaintenance,
+  type WsOmpMaintenanceOperation,
+  type WsOmpRuntimeStatus,
+} from "@t3tools/provider-omp/server";
+import * as ServerConfig from "../config.ts";
+import * as OmpGatewaySignIn from "../gateway/OmpGatewaySignIn.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 const isServerProviderUpdateError = Schema.is(ServerProviderUpdateError);
+const isOmpGatewaySignInError = Schema.is(OmpGatewaySignIn.OmpGatewaySignInError);
 
 // Native updaters (`claude update`) download a ~300 MB binary without printing
 // progress, and killing one mid-download leaves a truncated binary that the
@@ -63,6 +74,44 @@ export interface ProviderMaintenanceCommandResult {
   readonly stderrTruncated: boolean;
 }
 
+export class WsOmpRuntimeMaintenanceError extends Schema.TaggedError<
+  WsOmpRuntimeMaintenanceError,
+  { readonly brand: unique symbol }
+>()("WsOmpRuntimeMaintenanceError", {
+  reason: Schema.Literals([
+    "feature-disabled",
+    "host-unsupported",
+    "stale-revision",
+    "busy",
+    "drain-deferred",
+    "drain-timeout",
+    "already-running",
+    "deactivate-blocked",
+    "rollback-unavailable",
+    "command-failed",
+  ]),
+  detail: Schema.String,
+  deactivateBlockedReason: Schema.optionalKey(
+    Schema.Literals([
+      "not-installed",
+      "has-previous-receipt",
+      "shared-with-omp-instance",
+      "busy",
+      "host-unsupported",
+    ]),
+  ),
+  output: Schema.optionalKey(Schema.NullOr(Schema.String)),
+}) {
+  override get message(): string {
+    return this.detail;
+  }
+}
+
+export interface WsOmpRuntimeMaintenanceResult {
+  readonly status: WsOmpRuntimeStatus;
+  readonly output: string | null;
+}
+
 export interface ProviderMaintenanceRunnerShape {
   readonly updateProvider: (
     target:
@@ -73,6 +122,15 @@ export interface ProviderMaintenanceRunnerShape {
           readonly targetVersion?: string | undefined;
         },
   ) => Effect.Effect<ServerProviderUpdatedPayload, ServerProviderUpdateError>;
+  /**
+   * Runs owner-level maintenance (`install` | `update` | `rollback` | `deactivate`) at the
+   * shared WS OMP runtime root without requiring any ordinary OMP instance. Refused while Part B
+   * is disabled (Addendum P2-1).
+   */
+  readonly maintainWsOmpRuntime: (input: {
+    readonly operation: WsOmpMaintenanceOperation;
+    readonly expectedRevision: number;
+  }) => Effect.Effect<WsOmpRuntimeMaintenanceResult, WsOmpRuntimeMaintenanceError>;
 }
 
 export class ProviderMaintenanceRunner extends Context.Service<
@@ -328,17 +386,75 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
   const httpClient = yield* HttpClient.HttpClient;
   const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
   const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
+  const ompGatewaySignInOption = yield* Effect.serviceOption(OmpGatewaySignIn.OmpGatewaySignIn);
+  const serverConfigOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const fileSystemOption = yield* Effect.serviceOption(FileSystem.FileSystem);
+  const pathOption = yield* Effect.serviceOption(Path.Path);
+  const isWsOmpRuntimeMaintenanceError = Schema.is(WsOmpRuntimeMaintenanceError);
   const runMaintenanceCommand = (
-    update: ProviderMaintenanceCommandAction,
-    onProgress: (line: string) => Effect.Effect<void>,
+    update: Pick<ProviderMaintenanceCommandAction, "executable" | "args" | "env">,
+    onProgress?: (line: string) => Effect.Effect<void>,
   ) =>
     runProviderMaintenanceCommandWithSpawner({
       spawner,
       command: update.executable,
       args: update.args,
-      onProgress,
+      ...(onProgress ? { onProgress } : {}),
       ...(update.env ? { env: update.env } : {}),
     });
+
+  const inspectOrdinaryOmpRootUsage = Effect.fn(
+    "ProviderMaintenanceRunner.inspectOrdinaryOmpRootUsage",
+  )(function* (lockKey: string, launcherPath: string) {
+    const ompDriver = ProviderDriverKind.make("omp");
+    const providers = yield* providerRegistry.getProviders;
+    const ompProviders = providers.filter((candidate) => candidate.driver === ompDriver);
+    const sharingInstanceIds: Array<ProviderInstanceId> = [];
+    let sharedWithOmpInstance = false;
+
+    const capabilitiesList = yield* Effect.forEach(
+      ompProviders,
+      (candidate) =>
+        providerRegistry
+          .getProviderMaintenanceCapabilitiesForInstance(candidate.instanceId, candidate.driver)
+          .pipe(Effect.map((capabilities) => ({ candidate, capabilities }))),
+      { concurrency: "unbounded" },
+    );
+    for (const { candidate, capabilities } of capabilitiesList) {
+      if (capabilities.update?.lockKey === lockKey) {
+        sharingInstanceIds.push(candidate.instanceId);
+        if (capabilities.update.binaryPathAfterUpdate === undefined) {
+          sharedWithOmpInstance = true;
+        }
+      }
+    }
+
+    const settingsServiceOption = yield* Effect.serviceOption(ServerSettingsService);
+    if (Option.isSome(settingsServiceOption)) {
+      const settings = yield* settingsServiceOption.value.getSettings.pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      if (settings !== null) {
+        for (const instance of Object.values(settings.providerInstances)) {
+          if (instance.driver !== ompDriver) continue;
+          const instanceConfig = instance.config;
+          const binaryPath =
+            typeof instanceConfig === "object" &&
+            instanceConfig !== null &&
+            !Array.isArray(instanceConfig) &&
+            "binaryPath" in instanceConfig &&
+            typeof instanceConfig.binaryPath === "string"
+              ? instanceConfig.binaryPath.trim()
+              : "";
+          if (binaryPath === launcherPath) {
+            sharedWithOmpInstance = true;
+          }
+        }
+      }
+    }
+
+    return { sharingInstanceIds, sharedWithOmpInstance };
+  });
   // Instances with other homes or accounts can still run the binary this update replaces. The
   // lock key names the package manager location, so other drivers there keep their own package.
   const instancesSharingInstallation = Effect.fn(
@@ -656,14 +772,44 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
             const guarded = command.withRuntimeChange
               ? command.withRuntimeChange(install)
               : install;
-            const result = yield* installationGate.update(
-              sharingInstances,
-              guarded.pipe(
-                Effect.catchTags({
-                  ProviderInstallProcessFailed: ({ result }) => Effect.succeed(result),
-                }),
-              ),
-            );
+            const gateInstall = update.lockKey.startsWith("ws-omp:")
+              ? installationGate.updateSharedRoot(
+                  { rootKey: update.lockKey, instanceIds: sharingInstances },
+                  guarded.pipe(
+                    Effect.catchTags({
+                      ProviderInstallProcessFailed: ({ result }) => Effect.succeed(result),
+                    }),
+                  ),
+                )
+              : installationGate.update(
+                  sharingInstances,
+                  guarded.pipe(
+                    Effect.catchTags({
+                      ProviderInstallProcessFailed: ({ result }) => Effect.succeed(result),
+                    }),
+                  ),
+                );
+            const result =
+              update.lockKey.startsWith("ws-omp:") && Option.isSome(ompGatewaySignInOption)
+                ? yield* ompGatewaySignInOption.value
+                    .withRuntimeMaintenance({
+                      operation: "update",
+                      allowWhenDisabled: true,
+                      sharedWithOmpInstance: true,
+                      run: gateInstall,
+                    })
+                    .pipe(
+                      Effect.map(({ value }) => value),
+                      Effect.mapError((error) =>
+                        isOmpGatewaySignInError(error)
+                          ? new ServerProviderUpdateError({
+                              provider,
+                              reason: error.message,
+                            })
+                          : error,
+                      ),
+                    )
+                : yield* gateInstall;
             const finishedAt = yield* nowIso;
             if (result.timedOut || result.exitCode !== 0) {
               yield* Effect.logWarning("Provider update command failed", {
@@ -791,8 +937,205 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
       );
   });
 
+  const maintainWsOmpRuntime: ProviderMaintenanceRunnerShape["maintainWsOmpRuntime"] = Effect.fn(
+    "ProviderMaintenanceRunner.maintainWsOmpRuntime",
+  )(function* (input) {
+    if (Option.isNone(ompGatewaySignInOption) || !ompGatewaySignInOption.value.isEnabled) {
+      return yield* new WsOmpRuntimeMaintenanceError({
+        reason: "feature-disabled",
+        detail: "Claude subscription gateway runtime maintenance is not enabled on this server.",
+      });
+    }
+    if (
+      Option.isNone(serverConfigOption) ||
+      Option.isNone(fileSystemOption) ||
+      Option.isNone(pathOption)
+    ) {
+      return yield* new WsOmpRuntimeMaintenanceError({
+        reason: "host-unsupported",
+        detail: "Server runtime configuration is unavailable.",
+      });
+    }
+    const ompGatewaySignIn = ompGatewaySignInOption.value;
+    const config = serverConfigOption.value;
+
+    const resolved = yield* resolveWsOmpOwnerMaintenance({
+      baseDir: config.baseDir,
+      env: process.env,
+    }).pipe(
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.provideService(FileSystem.FileSystem, fileSystemOption.value),
+      Effect.provideService(Path.Path, pathOption.value),
+    );
+    if (!resolved.supported) {
+      return yield* new WsOmpRuntimeMaintenanceError({
+        reason: "host-unsupported",
+        detail: resolved.manualCommand,
+      });
+    }
+
+    const command = resolved.commandFor(input.operation);
+    const mapOwnerError = (error: unknown): WsOmpRuntimeMaintenanceError => {
+      if (isWsOmpRuntimeMaintenanceError(error)) {
+        return error;
+      }
+      if (isOmpGatewaySignInError(error)) {
+        switch (error.reason) {
+          case "feature-disabled":
+            return new WsOmpRuntimeMaintenanceError({
+              reason: "feature-disabled",
+              detail: error.message,
+            });
+          case "stale-revision":
+            return new WsOmpRuntimeMaintenanceError({
+              reason: "stale-revision",
+              detail: error.message,
+            });
+          case "drain-deferred":
+            return new WsOmpRuntimeMaintenanceError({
+              reason: "drain-deferred",
+              detail: error.message,
+            });
+          case "drain-timeout":
+            return new WsOmpRuntimeMaintenanceError({
+              reason: "drain-timeout",
+              detail: error.message,
+            });
+          case "busy":
+          case "runtime-changing":
+            return new WsOmpRuntimeMaintenanceError({
+              reason: "busy",
+              detail: error.message,
+            });
+          default:
+            return new WsOmpRuntimeMaintenanceError({
+              reason: "command-failed",
+              detail: error.message,
+            });
+        }
+      }
+      if (isServerProviderUpdateError(error)) {
+        return new WsOmpRuntimeMaintenanceError({
+          reason: "already-running",
+          detail: error.reason,
+        });
+      }
+      return new WsOmpRuntimeMaintenanceError({
+        reason: "command-failed",
+        detail: error instanceof Error ? error.message : "WS OMP runtime maintenance failed.",
+      });
+    };
+
+    const lockedOutcome = yield* commandCoordinator
+      .withCommandLock({
+        targetKey: "ws-omp-owner",
+        lockKey: resolved.lockKey,
+        onQueued: Effect.void,
+        run: Effect.gen(function* () {
+          const usage = yield* inspectOrdinaryOmpRootUsage(resolved.lockKey, resolved.launcherPath);
+          const preStatus = yield* ompGatewaySignIn.getRuntimeStatus({
+            sharedWithOmpInstance: usage.sharedWithOmpInstance,
+          });
+          if (preStatus.revision !== input.expectedRevision) {
+            return Result.fail(
+              new WsOmpRuntimeMaintenanceError({
+                reason: "stale-revision",
+                detail: "WS OMP runtime state changed. Refresh and try again.",
+              }),
+            );
+          }
+          if (input.operation === "deactivate") {
+            if (usage.sharedWithOmpInstance) {
+              return Result.fail(
+                new WsOmpRuntimeMaintenanceError({
+                  reason: "deactivate-blocked",
+                  deactivateBlockedReason: "shared-with-omp-instance",
+                  detail:
+                    "Cannot deactivate the shared WS OMP runtime while an OMP provider instance still uses it.",
+                }),
+              );
+            }
+            if (preStatus.deactivateBlockedReason === "has-previous-receipt") {
+              return Result.fail(
+                new WsOmpRuntimeMaintenanceError({
+                  reason: "deactivate-blocked",
+                  deactivateBlockedReason: "has-previous-receipt",
+                  detail: "WS OMP has a previous receipt; use rollback instead of deactivate.",
+                }),
+              );
+            }
+            if (preStatus.deactivateBlockedReason === "not-installed") {
+              return Result.fail(
+                new WsOmpRuntimeMaintenanceError({
+                  reason: "deactivate-blocked",
+                  deactivateBlockedReason: "not-installed",
+                  detail: "WS OMP runtime is not installed.",
+                }),
+              );
+            }
+          }
+          if (input.operation === "rollback" && !preStatus.canRollback) {
+            return Result.fail(
+              new WsOmpRuntimeMaintenanceError({
+                reason: "rollback-unavailable",
+                detail: "No previous verified WS OMP receipt is available for rollback.",
+              }),
+            );
+          }
+
+          const maintained = yield* ompGatewaySignIn
+            .withRuntimeMaintenance({
+              operation: input.operation,
+              expectedRevision: input.expectedRevision,
+              sharedWithOmpInstance: usage.sharedWithOmpInstance,
+              run: installationGate.updateSharedRoot(
+                { rootKey: resolved.lockKey, instanceIds: usage.sharingInstanceIds },
+                Effect.gen(function* () {
+                  const cmdResult = yield* runMaintenanceCommand(command);
+                  if (cmdResult.timedOut || cmdResult.exitCode !== 0) {
+                    return yield* new WsOmpRuntimeMaintenanceError({
+                      reason: "command-failed",
+                      detail: failureMessage(cmdResult),
+                      output: commandOutput(cmdResult),
+                    });
+                  }
+                  return cmdResult;
+                }),
+              ),
+            })
+            .pipe(Effect.result);
+
+          if (Result.isFailure(maintained)) {
+            return Result.fail(mapOwnerError(maintained.failure));
+          }
+
+          if (usage.sharingInstanceIds.length > 0) {
+            const ompDriver = ProviderDriverKind.make("omp");
+            yield* Effect.forEach(
+              usage.sharingInstanceIds,
+              (instanceId) =>
+                providerRegistry.refreshAfterUpdate(ompDriver, instanceId).pipe(Effect.ignore),
+              { discard: true, concurrency: "unbounded" },
+            );
+          }
+
+          return Result.succeed({
+            status: maintained.success.status,
+            output: commandOutput(maintained.success.value),
+          } satisfies WsOmpRuntimeMaintenanceResult);
+        }),
+      })
+      .pipe(Effect.mapError(mapOwnerError));
+
+    if (Result.isFailure(lockedOutcome)) {
+      return yield* lockedOutcome.failure;
+    }
+    return lockedOutcome.success;
+  });
+
   return ProviderMaintenanceRunner.of({
     updateProvider,
+    maintainWsOmpRuntime,
   });
 });
 

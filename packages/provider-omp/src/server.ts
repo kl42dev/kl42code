@@ -1,2 +1,41 @@
 export { OmpDriver, type OmpDriverEnv } from "./server/driver.ts";
 export { OMP_PROVIDER, OmpAdapterV2Driver, type OmpAdapterV2DriverEnv } from "./server/adapter.ts";
+export {
+  OMP_GATEWAY_PROTOCOL,
+  parseManagedOAuthCallbackInput,
+  type OmpGatewayAccountSnapshot,
+  type OmpGatewayAuthFailureCode,
+  type OmpGatewayDrainReason,
+  type OmpGatewayExchangeErrorCode,
+  type OmpGatewayTerminalOutcome,
+  type WsOmpRuntimeStatus,
+} from "./server/gatewayProtocol.ts";
+export {
+  spawnManagedOmpGatewayProcess,
+  type OmpGatewayAuthAuthorizeInfo,
+  type OmpGatewayAuthFlowEvent,
+  type OmpGatewayAuthStartResult,
+  type OmpGatewayDrainResult,
+  type OmpGatewayExchangeError,
+  type OmpGatewayExchangeHeaders,
+  type OmpGatewayExchangeReply,
+  type OmpGatewayExchangeRequest,
+  type OmpGatewayExpectedProvenance,
+  type OmpGatewayProcess,
+  type OmpGatewayProcessError,
+  type OmpGatewayProcessSpawnOptions,
+  type OmpGatewayReadyInfo,
+  type OmpGatewaySseStreamItem,
+} from "./server/gatewayProcess.ts";
+export {
+  deriveWsOmpRuntimeStatus,
+  inspectWsOmpRuntimeRoot,
+  resolveWsOmpOwnerMaintenance,
+  wsOmpRuntimePaths,
+  type WsOmpActivationReceipt,
+  type WsOmpMaintenanceOperation,
+  type WsOmpOwnerMaintenanceCommand,
+  type WsOmpOwnerMaintenanceResolution,
+  type WsOmpRuntimeInspection,
+  type WsOmpRuntimePaths,
+} from "./server/wsMaintenance.ts";
