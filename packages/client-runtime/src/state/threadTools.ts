@@ -139,6 +139,138 @@ export function selectThreadToolkitPolicySummary(
   return isToolkitPolicySummary(candidate) ? candidate : undefined;
 }
 
+function sameToolkitPolicySummary(
+  left: ToolkitPolicySummary | undefined,
+  right: ToolkitPolicySummary | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined) return false;
+  return summarySignature(left) === summarySignature(right);
+}
+
+/**
+ * Stateless authoritative summary selection across detail and shell rows.
+ * When both rows carry a summary, prefers the higher revision. When detail is
+ * loaded without a summary, does not fall back to a stale shell summary; falls
+ * back to shell only while detail is absent.
+ */
+export function selectAuthoritativeToolkitPolicySummary(input: {
+  readonly projection:
+    | {
+        readonly thread:
+          | (Pick<ThreadStructure["thread"], "id"> & ThreadWithToolkitPolicySummary)
+          | ThreadWithToolkitPolicySummary;
+      }
+    | null
+    | undefined;
+  readonly shell:
+    | (Pick<EnvironmentThreadShell["source"], "id"> & ThreadWithToolkitPolicySummary)
+    | {
+        readonly source: Pick<EnvironmentThreadShell["source"], "id"> &
+          ThreadWithToolkitPolicySummary;
+      }
+    | ThreadWithToolkitPolicySummary
+    | null
+    | undefined;
+}): ToolkitPolicySummary | undefined {
+  const hasProjection = input.projection !== null && input.projection !== undefined;
+  const projectionSummary = selectThreadToolkitPolicySummary(input.projection?.thread);
+  const shellRecord =
+    input.shell !== null && input.shell !== undefined && "source" in input.shell
+      ? input.shell.source
+      : input.shell;
+  const shellSummary = selectThreadToolkitPolicySummary(shellRecord);
+  if (hasProjection) {
+    if (projectionSummary !== undefined && shellSummary !== undefined) {
+      return projectionSummary.revision >= shellSummary.revision ? projectionSummary : shellSummary;
+    }
+    return projectionSummary;
+  }
+  return shellSummary;
+}
+
+/**
+ * Tracks authoritative policy summary updates across independent detail and
+ * shell streams so removal on either stream invalidates immediately regardless
+ * of delivery order, without resurrecting a lagging stream's stale summary.
+ */
+function createAuthoritativeToolkitPolicySummaryTracker() {
+  let initialized = false;
+  let prevHasProjection = false;
+  let prevHasShell = false;
+  let prevDetail: ToolkitPolicySummary | undefined;
+  let prevShell: ToolkitPolicySummary | undefined;
+  let current: ToolkitPolicySummary | undefined;
+
+  return (input: {
+    readonly hasProjection: boolean;
+    readonly detail: ToolkitPolicySummary | undefined;
+    readonly hasShell: boolean;
+    readonly shell: ToolkitPolicySummary | undefined;
+  }): ToolkitPolicySummary | undefined => {
+    const { hasProjection, detail, hasShell, shell } = input;
+    if (!initialized) {
+      initialized = true;
+      prevHasProjection = hasProjection;
+      prevHasShell = hasShell;
+      prevDetail = detail;
+      prevShell = shell;
+      if (hasProjection) {
+        current =
+          detail !== undefined && shell !== undefined
+            ? detail.revision >= shell.revision
+              ? detail
+              : shell
+            : detail;
+      } else {
+        current = shell;
+      }
+      return current;
+    }
+
+    const detailSummaryChanged = !sameToolkitPolicySummary(detail, prevDetail);
+    const shellSummaryChanged = !sameToolkitPolicySummary(shell, prevShell);
+    const detailRemoved =
+      hasProjection &&
+      detail === undefined &&
+      ((prevHasProjection && prevDetail !== undefined) ||
+        (!prevHasProjection && prevShell !== undefined));
+    const shellRemoved = prevHasShell && prevShell !== undefined && hasShell && shell === undefined;
+
+    if (detailRemoved && shellRemoved) {
+      current = undefined;
+    } else if (detailRemoved && !shellSummaryChanged) {
+      current = undefined;
+    } else if (shellRemoved && !detailSummaryChanged) {
+      current = undefined;
+    } else if (detailSummaryChanged && !shellSummaryChanged) {
+      if (detail === undefined) {
+        current = hasProjection ? undefined : shell;
+      } else if (current === undefined || detail.revision >= current.revision) {
+        current = detail;
+      }
+    } else if (shellSummaryChanged && !detailSummaryChanged) {
+      if (shell === undefined) {
+        current = hasShell ? undefined : detail;
+      } else if (current === undefined || shell.revision >= current.revision) {
+        current = shell;
+      }
+    } else if (detailSummaryChanged && shellSummaryChanged) {
+      if (detail !== undefined && shell !== undefined) {
+        current = detail.revision >= shell.revision ? detail : shell;
+      } else {
+        current = detail ?? shell;
+      }
+    }
+
+    prevHasProjection = hasProjection;
+    prevHasShell = hasShell;
+    prevDetail = detail;
+    prevShell = shell;
+    return current;
+  };
+}
+
 export function selectLinkedThreadToolsState(input: {
   readonly expanded: boolean;
   readonly summary?: ToolkitPolicySummary | undefined;
@@ -708,12 +840,16 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
     const structureAtom = options.threadStructureAtom(ref);
     const shellAtom = options.threadShellAtom(ref);
     const receiptAtom = receiptGenerationAtom(key);
+    const summaryTrackerAtom = Atom.make(() =>
+      createAuthoritativeToolkitPolicySummaryTracker(),
+    ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tools:summary-tracker:${key}`));
     return Atom.make((get): ThreadToolsDirectContext => {
       const serverConfig = get(configAtom);
       const { grant, grantGeneration } = get(grantAtom);
       const projection = get(structureAtom);
       const shell = get(shellAtom);
       const policyReceiptGeneration = get(receiptAtom);
+      const selectSummary = get(summaryTrackerAtom);
       const capability: ThreadToolsDirectContext["capability"] =
         serverConfig === null
           ? "unknown"
@@ -726,9 +862,12 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
         grant,
         grantGeneration,
         attachmentSignature: deriveThreadToolsAttachmentSignature(projection, shell),
-        summary:
-          selectThreadToolkitPolicySummary(projection?.thread) ??
-          selectThreadToolkitPolicySummary(shell?.source),
+        summary: selectSummary({
+          hasProjection: projection !== null,
+          detail: selectThreadToolkitPolicySummary(projection?.thread),
+          hasShell: shell !== null,
+          shell: selectThreadToolkitPolicySummary(shell?.source),
+        }),
         settingsSignature: deriveThreadToolsSettingsSignature(
           serverConfig === null
             ? null
@@ -882,6 +1021,12 @@ export function createTeamHostThreadToolsAtoms<R, E>(
 
   const contextAtom = Atom.family((threadId: ThreadId) => {
     const threadAtom = options.threadAtom(threadId);
+    const summaryTrackerAtom = Atom.make(() =>
+      createAuthoritativeToolkitPolicySummaryTracker(),
+    ).pipe(
+      Atom.setIdleTTL(0),
+      Atom.withLabel(`thread-tools:team-host-summary-tracker:${options.workspaceKey}:${threadId}`),
+    );
     return Atom.make((get): ThreadToolsDirectContext => {
       const { grant, grantGeneration, transportConnected, connectionGeneration } =
         get(grantStateAtom);
@@ -889,6 +1034,7 @@ export function createTeamHostThreadToolsAtoms<R, E>(
       const shellSnapshot = AsyncResult.getOrElse(get(options.shellAtom), () => null);
       const shellThread =
         shellSnapshot?.threads.find((candidate) => candidate.id === threadId) ?? null;
+      const selectSummary = get(summaryTrackerAtom);
 
       let capability: ThreadToolsDirectContext["capability"] = "unknown";
       let effectiveGrant = grant;
@@ -924,9 +1070,12 @@ export function createTeamHostThreadToolsAtoms<R, E>(
         grantGeneration,
         transportConnected,
         attachmentSignature: deriveThreadToolsAttachmentSignature(projection, shellThread),
-        summary:
-          selectThreadToolkitPolicySummary(projection?.thread) ??
-          selectThreadToolkitPolicySummary(shellThread),
+        summary: selectSummary({
+          hasProjection: projection !== null,
+          detail: selectThreadToolkitPolicySummary(projection?.thread),
+          hasShell: shellThread !== null,
+          shell: selectThreadToolkitPolicySummary(shellThread),
+        }),
         settingsSignature: deriveThreadToolsSettingsSignature(
           serverConfig === null
             ? null

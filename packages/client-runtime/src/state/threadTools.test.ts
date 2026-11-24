@@ -37,6 +37,7 @@ import {
   describeThreadToolsError,
   presentLinkedThreadTools,
   presentThreadToolsSnapshot,
+  selectAuthoritativeToolkitPolicySummary,
   selectLinkedThreadToolsState,
   selectThreadToolkitPolicySummary,
   supportsThreadToolsRead,
@@ -62,6 +63,7 @@ import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import { requestThreadToolsRead } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
+import type { EnvironmentThreadShell, ThreadStructure } from "./models.ts";
 
 const ENV_A = EnvironmentId.make("tools-owner");
 const ENV_B = EnvironmentId.make("tools-other-host");
@@ -1183,6 +1185,239 @@ describe("threadTools state", () => {
         expect(registry.get(legacyAtom)).toEqual({ status: "unsupported" });
         expect(legacyCalls).toHaveLength(0);
         unmountLegacy();
+      }),
+  );
+
+  it.effect(
+    "invalidates immediately when either detail or shell removes a committed summary (including empty summaries) while keeping shell-only fallback",
+    () =>
+      Effect.gen(function* () {
+        const registry = yield* makeRegistry;
+        const supportedConfig = {
+          environment: { capabilities: { threadToolsReadVersion: 1 } },
+          settings: DEFAULT_SERVER_SETTINGS,
+        } as unknown as ServerConfig;
+        const allowedSession = AsyncResult.success({
+          authenticated: true,
+          sessionMethod: "bearer",
+          permissions: AuthStandardClientScopes,
+        } as unknown as AuthSessionState);
+        const makeEmptyRuntime = () =>
+          Atom.runtime(
+            Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
+              run: () => Effect.die("unexpected run"),
+              followStream: () => Stream.empty,
+            } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+          );
+
+        const committedSummary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 2,
+          off: ["browser"],
+          unknownOffCount: 0,
+          restrictedWork: "inactive",
+        };
+        const emptySummary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 2,
+          off: [],
+          unknownOffCount: 0,
+          restrictedWork: "inactive",
+        };
+        const makeDetail = (summary?: ToolkitPolicySummary) =>
+          ({
+            thread: {
+              id: THREAD_ID,
+              projectId: ProjectId.make("proj-1"),
+              activeProviderThreadId: null,
+              providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+              ...(summary === undefined ? {} : { toolkitPolicySummary: summary }),
+            },
+            providerThreads: [],
+            providerSessions: [],
+          }) as unknown as ThreadStructure;
+        const makeShell = (summary?: ToolkitPolicySummary) =>
+          ({
+            id: THREAD_ID,
+            projectId: ProjectId.make("proj-1"),
+            activeProviderThreadId: null,
+            providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+            source: {
+              id: THREAD_ID,
+              ...(summary === undefined ? {} : { toolkitPolicySummary: summary }),
+            },
+          }) as unknown as EnvironmentThreadShell;
+
+        // 1. Detail removes summary first while shell still carries old summary -> refetches immediately.
+        {
+          const detailAtom = Atom.make<ThreadStructure | null>(makeDetail(committedSummary));
+          const shellAtom = Atom.make<EnvironmentThreadShell | null>(makeShell(committedSummary));
+          let calls = 0;
+          let response: ThreadToolsSnapshot = revisionTwoSnapshot;
+          const tools = createEnvironmentThreadToolsAtoms(makeEmptyRuntime(), {
+            serverConfigAtom: () => Atom.make<ServerConfig | null>(supportedConfig),
+            sessionStateAtom: () => Atom.make(allowedSession),
+            threadStructureAtom: () => detailAtom,
+            threadShellAtom: () => shellAtom,
+            read: () => {
+              calls += 1;
+              return Effect.succeed(response);
+            },
+          });
+          const atom = tools.directAtom({
+            environmentId: ENV_A,
+            threadId: THREAD_ID,
+            expanded: true,
+          });
+          const unmount = registry.mount(atom);
+          expect(yield* awaitStatus(registry, atom, "ready")).toEqual(
+            Option.some({ status: "ready", snapshot: revisionTwoSnapshot }),
+          );
+          expect(calls).toBe(1);
+
+          response = ownerWarmSnapshot;
+          registry.set(detailAtom, makeDetail(undefined));
+          expect(yield* awaitStatus(registry, atom, "ready")).toEqual(
+            Option.some({ status: "ready", snapshot: ownerWarmSnapshot }),
+          );
+          expect(calls).toBe(2);
+
+          // Lagging shell catches up to undefined -> no redundant fetch.
+          registry.set(shellAtom, makeShell(undefined));
+          expect(registry.get(atom)).toEqual({ status: "ready", snapshot: ownerWarmSnapshot });
+          expect(calls).toBe(2);
+          unmount();
+        }
+
+        // 2. Shell removes summary first while detail still carries old summary -> refetches immediately.
+        {
+          const detailAtom = Atom.make<ThreadStructure | null>(makeDetail(committedSummary));
+          const shellAtom = Atom.make<EnvironmentThreadShell | null>(makeShell(committedSummary));
+          let calls = 0;
+          let response: ThreadToolsSnapshot = revisionTwoSnapshot;
+          const tools = createEnvironmentThreadToolsAtoms(makeEmptyRuntime(), {
+            serverConfigAtom: () => Atom.make<ServerConfig | null>(supportedConfig),
+            sessionStateAtom: () => Atom.make(allowedSession),
+            threadStructureAtom: () => detailAtom,
+            threadShellAtom: () => shellAtom,
+            read: () => {
+              calls += 1;
+              return Effect.succeed(response);
+            },
+          });
+          const atom = tools.directAtom({
+            environmentId: ENV_A,
+            threadId: THREAD_ID,
+            expanded: true,
+          });
+          const unmount = registry.mount(atom);
+          expect(yield* awaitStatus(registry, atom, "ready")).toEqual(
+            Option.some({ status: "ready", snapshot: revisionTwoSnapshot }),
+          );
+          expect(calls).toBe(1);
+
+          response = ownerWarmSnapshot;
+          registry.set(shellAtom, makeShell(undefined));
+          expect(yield* awaitStatus(registry, atom, "ready")).toEqual(
+            Option.some({ status: "ready", snapshot: ownerWarmSnapshot }),
+          );
+          expect(calls).toBe(2);
+
+          // Lagging detail catches up to undefined -> no redundant fetch.
+          registry.set(detailAtom, makeDetail(undefined));
+          expect(registry.get(atom)).toEqual({ status: "ready", snapshot: ownerWarmSnapshot });
+          expect(calls).toBe(2);
+          unmount();
+        }
+
+        // 3. Removal of an empty summary (off: []) on detail while shell still carries it -> refetches immediately.
+        {
+          const emptyRevTwoSnapshot: ThreadToolsSnapshot = {
+            ...revisionTwoSnapshot,
+            policy: { ...revisionTwoSnapshot.policy, off: [] },
+          };
+          const detailAtom = Atom.make<ThreadStructure | null>(makeDetail(emptySummary));
+          const shellAtom = Atom.make<EnvironmentThreadShell | null>(makeShell(emptySummary));
+          let calls = 0;
+          let response: ThreadToolsSnapshot = emptyRevTwoSnapshot;
+          const tools = createEnvironmentThreadToolsAtoms(makeEmptyRuntime(), {
+            serverConfigAtom: () => Atom.make<ServerConfig | null>(supportedConfig),
+            sessionStateAtom: () => Atom.make(allowedSession),
+            threadStructureAtom: () => detailAtom,
+            threadShellAtom: () => shellAtom,
+            read: () => {
+              calls += 1;
+              return Effect.succeed(response);
+            },
+          });
+          const atom = tools.directAtom({
+            environmentId: ENV_A,
+            threadId: THREAD_ID,
+            expanded: true,
+          });
+          const unmount = registry.mount(atom);
+          expect(yield* awaitStatus(registry, atom, "ready")).toEqual(
+            Option.some({ status: "ready", snapshot: emptyRevTwoSnapshot }),
+          );
+          expect(calls).toBe(1);
+
+          response = ownerWarmSnapshot;
+          registry.set(detailAtom, makeDetail(undefined));
+          expect(yield* awaitStatus(registry, atom, "ready")).toEqual(
+            Option.some({ status: "ready", snapshot: ownerWarmSnapshot }),
+          );
+          expect(calls).toBe(2);
+          unmount();
+        }
+
+        // 4. Shell-only fallback when detail is null still uses shell's summary and refetches on removal.
+        {
+          const shellAtom = Atom.make<EnvironmentThreadShell | null>(makeShell(committedSummary));
+          let calls = 0;
+          let response: ThreadToolsSnapshot = revisionTwoSnapshot;
+          const tools = createEnvironmentThreadToolsAtoms(makeEmptyRuntime(), {
+            serverConfigAtom: () => Atom.make<ServerConfig | null>(supportedConfig),
+            sessionStateAtom: () => Atom.make(allowedSession),
+            threadStructureAtom: () => Atom.make<ThreadStructure | null>(null),
+            threadShellAtom: () => shellAtom,
+            read: () => {
+              calls += 1;
+              return Effect.succeed(response);
+            },
+          });
+          const atom = tools.directAtom({
+            environmentId: ENV_A,
+            threadId: THREAD_ID,
+            expanded: true,
+          });
+          const unmount = registry.mount(atom);
+          expect(yield* awaitStatus(registry, atom, "ready")).toEqual(
+            Option.some({ status: "ready", snapshot: revisionTwoSnapshot }),
+          );
+          expect(calls).toBe(1);
+
+          response = ownerWarmSnapshot;
+          registry.set(shellAtom, makeShell(undefined));
+          expect(yield* awaitStatus(registry, atom, "ready")).toEqual(
+            Option.some({ status: "ready", snapshot: ownerWarmSnapshot }),
+          );
+          expect(calls).toBe(2);
+          unmount();
+        }
+
+        // Stateless helper matches authoritative precedence across detail and shell.
+        expect(
+          selectAuthoritativeToolkitPolicySummary({
+            projection: makeDetail(undefined),
+            shell: makeShell(committedSummary),
+          }),
+        ).toBeUndefined();
+        expect(
+          selectAuthoritativeToolkitPolicySummary({
+            projection: null,
+            shell: makeShell(committedSummary),
+          }),
+        ).toEqual(committedSummary);
       }),
   );
 });
