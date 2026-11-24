@@ -7296,7 +7296,7 @@ it.effect.each([
 );
 
 it.effect(
-  "keeps linked-environment reopen on baseline checks without a context policy and guards policy-bound sessions",
+  "keeps policy-less linked reopens on baseline checks and guards incoming and previously admitted context policy",
   () =>
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
@@ -7347,8 +7347,6 @@ it.effect(
         assert.equal(isIdleCalls, 0);
         assert.equal((yield* Ref.get(state)).closeCount, 1);
 
-        // Policy-bound session: linked-environment reopen still guards with contextPolicyReopen.isIdle.
-        yield* manager.close(providerSessionId);
         const revision = CommandId.make("policy-linked-env");
         const snapshot = {
           key: { source: "thread", revision },
@@ -7363,19 +7361,40 @@ it.effect(
             target: { mode: "threshold", atTokens: 40_000 },
           },
         } as const satisfies ContextPolicySnapshot;
+
+        yield* settings.updateSettings({ linkedEnvironmentsEnabled: false });
+        const firstAdmission = yield* manager.open({
+          ...open,
+          contextPolicyAdmission: true,
+          contextPolicy: {
+            ...snapshot,
+            basis: { modelSelection },
+            resolution: { status: "pending", reason: "unknownWindow" },
+          },
+        });
+        assert.deepEqual(
+          {
+            keptRuntime: firstAdmission === reopened,
+            isIdleCalls,
+            closeCount: (yield* Ref.get(state)).closeCount,
+          },
+          { keptRuntime: true, isIdleCalls: 1, closeCount: 1 },
+        );
+
+        yield* manager.close(providerSessionId);
         const withPolicy = yield* manager.open({
           ...open,
           contextPolicyAdmission: true,
           contextPolicy: snapshot,
         });
-        yield* settings.updateSettings({ linkedEnvironmentsEnabled: false });
+        yield* settings.updateSettings({ linkedEnvironmentsEnabled: true });
         const deferred = yield* manager.open({
           ...open,
           contextPolicyAdmission: true,
           contextPolicy: snapshot,
         });
         assert.strictEqual(deferred, withPolicy);
-        assert.equal(isIdleCalls, 1);
+        assert.equal(isIdleCalls, 2);
       }).pipe(
         Effect.provide(
           Layer.mergeAll(

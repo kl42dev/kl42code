@@ -2540,7 +2540,7 @@ export const layerWithOptions = (
       /** An exclusive runtime configures MCP at open, so it reopens once nothing would be lost. */
       const releaseForLinkedEnvironments = Effect.fn(
         "ProviderSessionManager.releaseForLinkedEnvironments",
-      )(function* (entry: LiveSessionEntry) {
+      )(function* (entry: LiveSessionEntry, incomingPolicy: ContextPolicySnapshot | undefined) {
         if (
           entry.supportsMultipleProviderThreads ||
           entry.runtime.canResumeAfterRestart === false ||
@@ -2557,6 +2557,7 @@ export const layerWithOptions = (
         yield* releaseForIdleReopen(
           entry,
           "Linked environments changed; reopening the provider session.",
+          { checkContextPolicyIdle: incomingPolicy !== undefined },
         );
       });
 
@@ -3512,7 +3513,7 @@ export const layerWithOptions = (
               const key = sessionKey(input.providerSessionId);
               const live = (yield* Ref.get(sessions)).get(key);
               if (live !== undefined && !(yield* releaseForContextPolicy(live, input))) {
-                yield* releaseForLinkedEnvironments(live);
+                yield* releaseForLinkedEnvironments(live, input.contextPolicy);
               }
               const existing = (yield* Ref.get(sessions)).get(key);
               if (existing !== undefined) {
