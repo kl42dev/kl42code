@@ -25,7 +25,11 @@ import type {
   GatewayUsage,
 } from "./exchange.ts";
 import { createGatewayImageValidator } from "./gatewayImage.ts";
-import { decodeGatewayToolArguments, gatewayRequestErrors } from "./gatewayRequestBody.ts";
+import {
+  decodeGatewayToolArguments,
+  gatewayRequestErrors,
+  MAX_GATEWAY_REQUEST_BYTES,
+} from "./gatewayRequestBody.ts";
 
 const ToolName = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,64}$/));
 const ItemId = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,256}$/));
@@ -326,16 +330,29 @@ export function decodeResponsesRequest(
   const tools: GatewayRequest["tools"][number][] = [];
   const namespaces: Map<string, { name: string; namespace: string }> = new Map();
   const names = new Set<string>();
+  let namespaceDescriptionBytes = 0;
   for (const declaration of data.tools ?? []) {
     const namespace = declaration.type === "namespace" ? declaration.name : undefined;
     if (namespace !== undefined && !imageCapabilities.toolResults)
       return Result.fail(unsupportedInput);
     const functions = declaration.type === "namespace" ? declaration.tools : [declaration];
-    for (const { name, description, parameters, strict } of functions) {
+    const guidance = declaration.type === "namespace" ? declaration.description : undefined;
+    if (guidance) {
+      namespaceDescriptionBytes += Buffer.byteLength(JSON.stringify(guidance)) * functions.length;
+      if (namespaceDescriptionBytes > MAX_GATEWAY_REQUEST_BYTES) {
+        return Result.fail({ code: "request-too-large" });
+      }
+    }
+    for (const { name, description: toolDescription, parameters, strict } of functions) {
       const alias = aliasToolName(namespace, name);
       if (!isToolName(alias) || names.has(alias)) return Result.fail(invalidInput);
       names.add(alias);
       if (namespace !== undefined) namespaces.set(alias, { name, namespace });
+      const description = guidance
+        ? toolDescription
+          ? `${guidance}\n\n${toolDescription}`
+          : guidance
+        : toolDescription;
       tools.push({
         name: alias,
         inputSchema: parameters,

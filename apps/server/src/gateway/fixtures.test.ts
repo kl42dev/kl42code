@@ -724,6 +724,67 @@ it.effect(
     }),
 );
 
+it("carries namespace guidance on every flattened tool in both upstream families", () => {
+  const requestBody = {
+    input: "Use a fixture tool.",
+    tools: [
+      {
+        type: "namespace",
+        name: "fixture",
+        description: "Shared server guidance.",
+        tools: [
+          { type: "function", name: "first", description: "Tool guidance.", parameters: {} },
+          { type: "function", name: "second", parameters: {} },
+        ],
+      },
+    ],
+  };
+  const expected = [
+    { name: "fixture__first", description: "Shared server guidance.\n\nTool guidance." },
+    { name: "fixture__second", description: "Shared server guidance." },
+  ];
+  const forMessages = Result.getOrThrow(
+    decodeResponsesRequest({ ...requestBody, model: kimi }, "kimi", images),
+  );
+  const forChat = Result.getOrThrow(
+    decodeResponsesRequest({ ...requestBody, model: flash }, "glm", images),
+  );
+  expect(
+    Result.getOrThrow(encodeUpstreamMessagesBody(kimi, forMessages.request)).tools,
+  ).toMatchObject(expected);
+  expect(
+    Result.getOrThrow(encodeUpstreamChatCompletionsBody(flash, forChat.request)).tools,
+  ).toMatchObject(expected.map((tool) => ({ type: "function", function: tool })));
+  expect(decodeResponsesRequest({ ...requestBody, model: kimi }, "kimi")).toEqual(
+    Result.fail({ code: "unsupported-input" }),
+  );
+});
+
+it("bounds repeated namespace guidance before encoding the tool catalog", () => {
+  expect(
+    decodeResponsesRequest(
+      {
+        model: kimi,
+        input: "Use a fixture tool.",
+        tools: [
+          {
+            type: "namespace",
+            name: "fixture",
+            description: "x".repeat(1024 * 1024),
+            tools: Array.from({ length: 5 }, (_, index) => ({
+              type: "function",
+              name: `tool_${index}`,
+              parameters: {},
+            })),
+          },
+        ],
+      },
+      "kimi",
+      images,
+    ),
+  ).toEqual(Result.fail({ code: "request-too-large" }));
+});
+
 it("rejects an interleaved Codex image while the parallel tools still owe a result", () => {
   const body = nativeResponses.nativeRequests.parallelDynamicTools.body;
   const between = body.input.findLastIndex((item) => item.type === "function_call_output");
