@@ -1408,7 +1408,7 @@ it.effect("reserves a protected chat steer without a live provider session", () 
     yield* orchestrator.dispatch(original);
     const parent = yield* runFor(original);
     const start = yield* claimStart(parent.id);
-    yield* useFixtureReceipt(parent, start, null, true);
+    const { finish } = yield* useFixtureReceipt(parent, start, null, true, "failed", "no_model");
     const steer = {
       ...message(stoppedThread, "reconnecting-steer"),
       dispatchMode: { type: "steer_active", targetRunId: parent.id },
@@ -1471,6 +1471,8 @@ it.effect("reserves a protected chat steer without a live provider session", () 
       after.messages.filter(({ id }) => id === steer.messageId).map(({ runId }) => runId),
       [state!.followUp.runId],
     );
+    assert.equal(yield* finish, "committed");
+    assert.include(yield* runFor(steer), { status: "queued", queueHeld: true });
   }).pipe(Effect.provide(layerQueue)),
 );
 

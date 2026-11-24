@@ -290,7 +290,7 @@ export const reserveProtectedSteer = Effect.fn("PiDurableDeliveryStore.reservePr
     if (
       source?.operation !== "start" ||
       source.threadId !== threadId ||
-      source.phase !== "admitted" ||
+      (source.phase !== "admitted" && source.phase !== "terminal") ||
       source.envelope?.currentRunOnly !== true ||
       source.envelope.input.identity.providerTurnId !== input.providerTurnId ||
       source.runId === reservation.followUp.runId ||
@@ -940,6 +940,27 @@ export const recordLinkedSteerStart = Effect.fn("PiDurableDeliveryStore.recordLi
     if (rows.length !== 1)
       return yield* new PiDurableDeliveryConflict({ effectId: handoff.steerEffectId });
     yield* recordHandoffFailure(proof.identity.runId, proof.identity.attemptId);
+  },
+);
+
+export const failedLinkedFollowUps = Effect.fn("PiDurableDeliveryStore.failedLinkedFollowUps")(
+  function* (effectId: string) {
+    const sql = yield* SqlClient.SqlClient;
+    return yield* sql<{ readonly threadId: ThreadId; readonly runId: RunId }>`
+    SELECT queued.thread_id AS threadId, queued.run_id AS runId
+    FROM orchestration_v2_pi_durable_deliveries AS source
+    JOIN orchestration_v2_pi_durable_deliveries AS steer
+      ON steer.thread_id = source.thread_id AND steer.run_id = source.run_id
+      AND steer.attempt_id = source.attempt_id AND steer.operation = 'steer'
+      AND steer.storage_id = source.storage_id AND steer.conversation_id = source.conversation_id
+    JOIN orchestration_v2_pi_durable_steer_handoffs AS link ON link.steer_effect_id = steer.effect_id
+    JOIN orchestration_v2_projection_runs AS queued ON queued.run_id = link.run_id
+      AND json_extract(queued.payload_json, '$.activeAttemptId') = link.attempt_id
+    WHERE source.effect_id = ${effectId} AND source.operation = 'start' AND source.phase = 'terminal'
+      AND json_extract(source.envelope_json, '$.currentRunOnly') = 1
+      AND link.predecessor_failed = 1 AND queued.status = 'queued'
+      AND json_extract(queued.payload_json, '$.queueHeld') IS NOT 1
+  `.pipe(NodeSqliteClient.readOnly);
   },
 );
 
@@ -1650,7 +1671,8 @@ export const checkUnsentProtectedSteer = Effect.fn(
       AND outbox.lease_owner = ${claim.workerId} AND outbox.attempt_count = ${claim.attemptCount}
       AND run.thread_id = ${delivery.threadId}
       AND json_extract(run.payload_json, '$.activeAttemptId') = ${delivery.attemptId}
-      AND (held = 1 OR run.status IN ('completed', 'failed', 'interrupted', 'cancelled'))
+      AND (held = 1 OR ${state.source.phase === "terminal" ? 1 : 0} = 1
+        OR run.status IN ('completed', 'failed', 'interrupted', 'cancelled'))
   `.pipe(NodeSqliteClient.readOnly);
   if (closed === undefined) return;
   const proof = {
@@ -1749,7 +1771,11 @@ export const checkProtectedSteerProof = Effect.fn(
   } else {
     return "conflict" as const;
   }
-  return { state, disposition };
+  const held =
+    disposition === "follow-up" &&
+    (yield* queueStopSequence(state.delivery.threadId, state.delivery.instanceId)) !==
+      state.stopSequence;
+  return { state, disposition, held };
 });
 
 export const recordProtectedSteerProof = Effect.fn(

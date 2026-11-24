@@ -159,6 +159,7 @@ export interface EventSinkV2Shape {
     work: (
       state: PiDurableDeliveryStore.PiDurableProtectedSteerState,
       disposition: NonNullable<PiDurableDeliveryStore.PiDurableProtectedSteerState["disposition"]>,
+      held: boolean,
     ) => Effect.Effect<PiDurableDeliveryStore.PiDurableUnitCommit["handoff"], E, R>,
   ) => Effect.Effect<"committed" | "duplicate" | "conflict", EventSinkV2Error | E, R>;
   readonly sealPiDurableUnsentProtectedSteer: <E, R>(
@@ -1676,6 +1677,33 @@ const layerBase: Layer.Layer<
             );
           }
           yield* PiDurableDeliveryStore.recordUnit(input).pipe(Effect.mapError(writerError));
+          if (input.terminal === true) {
+            const effectId = input.boundary.effectId;
+            const targets = yield* PiDurableDeliveryStore.failedLinkedFollowUps(effectId).pipe(
+              Effect.mapError(writerError),
+            );
+            for (const { threadId, runId } of targets) {
+              const run = yield* projectionStore
+                .getRun(threadId, runId)
+                .pipe(Effect.mapError(writerError));
+              if (run === undefined) continue;
+              yield* writeEffect({
+                events: [
+                  {
+                    id: EventId.make(`event:pi-durable-failure-hold:${effectId}:${runId}`),
+                    type: "run.updated",
+                    threadId,
+                    runId,
+                    occurredAt: yield* DateTime.now,
+                    providerInstanceId: run.providerInstanceId,
+                    payload: { ...run, queueHeld: true },
+                  },
+                ],
+                effects: [],
+              }).pipe(Effect.mapError(writerError));
+            }
+            if (targets.length > 0) yield* publishProtectedSteerProgress(effectId, false, true);
+          }
           return "committed" as const;
         }).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
       );
@@ -1729,10 +1757,16 @@ const layerBase: Layer.Layer<
               proof,
             ).pipe(Effect.mapError(protectedSteerWriterError));
             if (typeof checked === "string") return checked;
-            const { disposition, state } = checked;
-            const handoff = yield* work(state, disposition).pipe(
+            const { disposition, state, held } = checked;
+            const handoff = yield* work(state, disposition, held).pipe(
               Effect.provideService(InPiDurableUnit, true),
             );
+            if (held && handoff?.held !== true)
+              return yield* protectedSteerWriterError(
+                new PiDurableDeliveryStore.PiDurableDeliveryConflict({
+                  effectId: proof.identity.deliveryId,
+                }),
+              );
             if (proof.kind === "steer-seal")
               yield* recordProtectedSteerHandoff(state, proof, handoff);
             const settled = yield* PiDurableDeliveryStore.recordProtectedSteerProof({

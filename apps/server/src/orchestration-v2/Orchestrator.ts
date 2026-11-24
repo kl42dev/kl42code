@@ -2344,7 +2344,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return yield* threadDispatch.withLock(
       threadId,
       eventSink
-        .commitPiDurableProtectedSteer(owner, proof, (state, disposition) =>
+        .commitPiDurableProtectedSteer(owner, proof, (state, disposition, held) =>
           disposition === "queued"
             ? Effect.undefined
             : writeProtectedSteerDisposition(
@@ -2352,7 +2352,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 state,
                 disposition,
                 proof.kind === "steer-seal" ? proof : undefined,
-                false,
+                held,
               ),
         )
         .pipe(
