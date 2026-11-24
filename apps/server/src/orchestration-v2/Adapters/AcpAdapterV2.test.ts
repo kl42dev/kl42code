@@ -14648,202 +14648,88 @@ describe("ACP context policy negotiation and measurement", () => {
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
-  it.effect(
-    "keeps live commands scoped to each fork and forwards display usage with subsequent tool output",
-    () =>
-      Effect.gen(function* () {
-        const selfInvocation = yield* resolveSelfInvocation();
-        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          cwd: "/workspace",
+  it.effect("keeps manual compact, display and metadata after sixteen other native sessions", () =>
+    Effect.gen(function* () {
+      const probe = yield* openContextPolicyFixture({
+        onPrompt: ({ sessionId, sendUpdate, prompt }) =>
+          (prompt.some((block) => block.type === "text" && block.text.includes("probe-1"))
+            ? sendUpdate(sessionId, contextUsageUpdate(170_000))
+            : Effect.void
+          ).pipe(Effect.as({ stopReason: "end_turn" as const })),
+      });
+      const root = yield* probe.run(1, probe.providerThread);
+      let previous = root.finalThread;
+      for (let index = 1; index <= 16; index += 1) {
+        previous = yield* probe.session.forkThread!({
+          sourceProviderThread: previous,
+          targetThreadId: ThreadId.make(`thread-acp-fork-retention-${index}`),
+          modelSelection: probe.modelSelection,
         });
-        const now = yield* DateTime.now;
-
-        // Tool output can follow an ordinary display update.
-        const instanceId = ProviderInstanceId.make("acp-policy-bounded-hotpath");
-        const modelSelection: ModelSelection = { instanceId, model: "default" };
-        let fake!: FakeAcpRuntimeControls;
-        const adapter = yield* makeAcpAdapterV2({
-          instanceId,
-          selfInvocation,
-          flavor: {
-            driver: ACP_TEST_DRIVER,
-            capabilities: AcpProviderCapabilitiesV2,
-            compactViaAdvertisedCommand: true,
-            makeRuntime: () =>
-              Effect.sync(() => {
-                fake = makeInMemoryAcpRuntime({
-                  initialSessionId: "sess-hotpath",
-                  initialCommands: ["compact"],
-                  modelOptions: { currentValue: "default", values: [] },
-                  onPrompt: ({ sessionId, sendUpdate }) =>
-                    Effect.gen(function* () {
-                      const promptIndex = fake.prompts.length;
-                      yield* sendUpdate(sessionId, {
-                        sessionUpdate: "usage_update",
-                        used: 55_000,
-                        size: 200_000,
-                      });
-                      if (promptIndex === 1) {
-                        yield* sendUpdate(sessionId, {
-                          sessionUpdate: "tool_call_content_chunk",
-                          toolCallId: "tool-stream-1",
-                          content: {
-                            type: "content",
-                            content: { type: "text", text: "streamed tool output" },
-                          },
-                        } as unknown as EffectAcpSchema.SessionUpdate);
-                      } else {
-                        for (let i = 0; i < 10; i += 1) {
-                          yield* sendUpdate(sessionId, {
-                            sessionUpdate: "tool_call_update",
-                            toolCallId: "tool-stream-2",
-                            status: i === 9 ? "completed" : "in_progress",
-                            title: `step-${i}`,
-                          });
-                        }
-                      }
-                      return { stopReason: "end_turn" as const };
-                    }),
-                });
-                return fake.runtime;
-              }),
-          },
-        });
-        const threadId = ThreadId.make("thread-acp-policy-hotpath");
-        const session = yield* adapter.openSession({
-          continuationGeneration: "gen-hotpath-1",
-          threadId,
-          providerSessionId: ProviderSessionId.make("ps-acp-policy-hotpath"),
-          modelSelection,
-          runtimePolicy,
-        });
-        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
-        yield* session.events.pipe(
-          Stream.runForEach((event) => Queue.offer(events, event)),
-          Effect.forkScoped,
-        );
-        const initialThread = yield* session.ensureThread({
-          threadId,
-          modelSelection,
-          runtimePolicy,
-        });
-        yield* session.startTurn(
-          makeTurnInput({
-            threadId,
-            providerThread: initialThread,
-            instanceId,
-            runtimePolicy,
-            now,
-            ordinal: 1,
-            modelSelection,
-            messageText: "prompt-1",
-          }),
-        );
-        const turnEvents = yield* collectTurnEvents(events);
-        const finalThread = turnEvents
-          .filter(
-            (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
-              event.type === "provider_thread.updated",
-          )
-          .at(-1)!.providerThread;
-        assert.isUndefined(finalThread.contextUsage?.policyMeasurement);
-
-        yield* session.startTurn(
-          makeTurnInput({
-            threadId,
-            providerThread: finalThread,
-            instanceId,
-            runtimePolicy,
-            now,
-            ordinal: 2,
-            modelSelection,
-            messageText: "prompt-2",
-          }),
-        );
-        const turn2Events = yield* collectTurnEvents(events);
-        const turn2Final = turn2Events
-          .filter(
-            (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
-              event.type === "provider_thread.updated",
-          )
-          .at(-1)!.providerThread;
-        assert.isUndefined(turn2Final.contextUsage?.policyMeasurement);
-
-        // 2. Repeated distinct-ID forks on one runtime never inherit stale source commands or leak errors.
-        let latestFork = turn2Final;
-        for (let i = 0; i < 20; i += 1) {
-          latestFork = yield* session.forkThread!({
-            sourceProviderThread: latestFork,
-            targetThreadId: ThreadId.make(`thread-acp-fork-bound-${i}`),
-            modelSelection,
-          });
-          assert.equal(latestFork.contextPolicyNegotiation?.canCompact, false);
-          assert.equal(
-            latestFork.contextPolicyNegotiation?.attachment.nativeThreadId,
-            `sess-fork-${i + 1}`,
-          );
-        }
-        yield* fake.sendUpdate("sess-fork-20", {
+        assert.equal(previous.contextPolicyNegotiation?.canCompact, false);
+        const nativeId = `sess-fork-${index}`;
+        yield* probe.fake.sendUpdate(nativeId, {
           sessionUpdate: "available_commands_update",
           availableCommands: [{ name: "compact", description: "Compact" }],
         });
-        const forkAdvertised = yield* Queue.take(events);
-        assert.equal(forkAdvertised.type, "provider_thread.updated");
-        if (forkAdvertised.type === "provider_thread.updated") {
-          assert.equal(forkAdvertised.providerThread.contextPolicyNegotiation?.canCompact, true);
+        const advertisement = yield* Queue.take(probe.events);
+        if (advertisement.type !== "provider_thread.updated") {
+          assert.fail("Expected a change to the fork's live capabilities");
         }
+        assert.equal(advertisement.providerThread.contextPolicyNegotiation?.canCompact, true);
+        yield* probe.fake.sendUpdate(nativeId, contextUsageUpdate(index));
+        const display = yield* Queue.take(probe.events);
+        if (display.type !== "provider_thread.updated") assert.fail("Expected fork usage");
+        assert.equal(display.providerThread.contextUsage?.usedTokens, index);
+      }
 
-        // 3. Unsupported flavor skips policy work across repeated forks and command updates.
-        const unsupportedInstanceId = ProviderInstanceId.make("acp-policy-gated-forks");
-        const unsupportedSelection: ModelSelection = {
-          instanceId: unsupportedInstanceId,
-          model: "default",
-        };
-        let unsupportedFake!: FakeAcpRuntimeControls;
-        const unsupportedAdapter = yield* makeAcpAdapterV2({
-          instanceId: unsupportedInstanceId,
-          selfInvocation,
-          flavor: {
-            driver: ACP_TEST_DRIVER,
-            capabilities: AcpProviderCapabilitiesV2,
-            makeRuntime: () =>
-              Effect.sync(() => {
-                unsupportedFake = makeInMemoryAcpRuntime({
-                  initialSessionId: "sess-gated",
-                  initialCommands: ["compact"],
-                  modelOptions: { currentValue: "default", values: [] },
-                });
-                return unsupportedFake.runtime;
-              }),
-          },
-        });
-        const unsupportedSession = yield* unsupportedAdapter.openSession({
-          continuationGeneration: "gen-gated-1",
-          threadId: ThreadId.make("thread-acp-gated-forks"),
-          providerSessionId: ProviderSessionId.make("ps-acp-gated-forks"),
-          modelSelection: unsupportedSelection,
-          runtimePolicy,
-        });
-        let gatedThread = yield* unsupportedSession.ensureThread({
-          threadId: ThreadId.make("thread-acp-gated-forks"),
-          modelSelection: unsupportedSelection,
-          runtimePolicy,
-        });
-        assert.isUndefined(gatedThread.contextPolicyNegotiation);
-        for (let i = 0; i < 5; i += 1) {
-          gatedThread = yield* unsupportedSession.forkThread!({
-            sourceProviderThread: gatedThread,
-            targetThreadId: ThreadId.make(`thread-acp-gated-fork-${i}`),
-            modelSelection: unsupportedSelection,
-          });
-          assert.isUndefined(gatedThread.contextPolicyNegotiation);
-        }
-        yield* unsupportedFake.sendUpdate("sess-fork-5", {
-          sessionUpdate: "available_commands_update",
-          availableCommands: [{ name: "compact", description: "Compact" }],
-        });
-      }).pipe(Effect.provide(layerTest), Effect.scoped),
+      yield* probe.fake.sendUpdate("probe-root", {
+        sessionUpdate: "session_info_update",
+        title: "Root title",
+      });
+      yield* probe.fake.sendUpdate("sess-fork-16", {
+        sessionUpdate: "session_info_update",
+        title: "Last fork title",
+      });
+      const firstTitle = yield* Queue.take(probe.events);
+      if (firstTitle.type !== "provider_thread.updated") assert.fail("Expected a title update");
+      const rootTitle =
+        firstTitle.providerThread.nativeThreadRef?.nativeId === "probe-root"
+          ? firstTitle.providerThread
+          : undefined;
+      const lastTitle = rootTitle === undefined ? firstTitle : yield* Queue.take(probe.events);
+      if (lastTitle.type !== "provider_thread.updated") assert.fail("Expected last fork title");
+      assert.equal(lastTitle.providerThread.nativeMetadata?.title, "Last fork title");
+
+      const reloaded = yield* probe.run(2, probe.providerThread);
+      const opening = reloaded.batch.find((event) => event.type === "provider_thread.updated")!;
+      const compact = yield* probe.session.compactThread!(probe.turn(3, probe.providerThread)).pipe(
+        Effect.exit,
+        Effect.forkScoped,
+      );
+      yield* TestClock.adjust("2 seconds");
+      const compactResult = yield* Fiber.join(compact);
+      if (Exit.isSuccess(compactResult)) yield* collectTurnEvents(probe.events);
+      assert.deepEqual(
+        {
+          originalThreadTitle: rootTitle?.nativeMetadata?.title,
+          originalThreadDisplay: rootTitle?.contextUsage?.usedTokens,
+          displayOnReload: opening.providerThread.contextUsage?.usedTokens,
+          manualCompactStarted: Exit.isSuccess(compactResult),
+          promptSessions: probe.fake.prompts.map(({ sessionId }) => sessionId),
+        },
+        {
+          originalThreadTitle: "Root title",
+          originalThreadDisplay: 170_000,
+          displayOnReload: 170_000,
+          manualCompactStarted: true,
+          promptSessions: ["probe-root", "probe-root", "probe-root"],
+        },
+      );
+      assert.isTrue(
+        probe.fake.prompts
+          .at(-1)
+          ?.prompt.some((block) => block.type === "text" && block.text === "/compact"),
+      );
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 });

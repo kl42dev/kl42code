@@ -2491,30 +2491,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const advanceRuntimeCallbackGeneration = allocateRuntimeCallbackGeneration.pipe(
           Effect.tap((generation) => Ref.set(runtimeCallbackGeneration, generation)),
         );
-        let nativeDefaultModels = new Map<
-          string,
-          { readonly generation: number; readonly modelId: string }
-        >();
-        const MAX_ACP_SESSION_CACHE_ENTRIES = 16;
-        const putBoundedSessionEntry = <V extends { readonly generation: number }>(
-          current: ReadonlyMap<string, V>,
-          sessionId: string,
-          entry: V,
-        ): Map<string, V> => {
-          const updated = new Map<string, V>();
-          for (const [id, existing] of current) {
-            if (id !== sessionId && existing.generation === entry.generation) {
-              updated.set(id, existing);
-            }
-          }
-          updated.set(sessionId, entry);
-          while (updated.size > MAX_ACP_SESSION_CACHE_ENTRIES) {
-            const oldest = updated.keys().next().value;
-            if (oldest === undefined) break;
-            updated.delete(oldest);
-          }
-          return updated;
-        };
+        // Only session/new establishes a native default. Each runtime creates one such session.
+        let nativeDefaultModel:
+          | { readonly generation: number; readonly sessionId: string; readonly modelId: string }
+          | undefined;
         const readContextUsageForSession = Effect.fnUntraced(function* (sessionId: string) {
           const generation = yield* Ref.get(runtimeCallbackGeneration);
           const entry = (yield* Ref.get(contextUsageBySessionId)).get(sessionId);
@@ -2526,20 +2506,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         ) {
           const generation = yield* Ref.get(runtimeCallbackGeneration);
           yield* Ref.update(contextUsageBySessionId, (current) =>
-            putBoundedSessionEntry(current, sessionId, { generation, usage }),
+            new Map(current).set(sessionId, { generation, usage }),
           );
         });
         const deleteContextUsageForSession = Effect.fnUntraced(function* (sessionId: string) {
-          const generation = yield* Ref.get(runtimeCallbackGeneration);
           yield* Ref.update(contextUsageBySessionId, (current) => {
             if (!current.has(sessionId)) return current;
-            const updated = new Map<
-              string,
-              { readonly generation: number; readonly usage: ThreadTokenUsageSnapshot }
-            >();
-            for (const [id, entry] of current) {
-              if (id !== sessionId && entry.generation === generation) updated.set(id, entry);
-            }
+            const updated = new Map(current);
+            updated.delete(sessionId);
             return updated;
           });
         });
@@ -2564,17 +2538,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   contextUsage: stripAcpContextPolicyMeasurement(providerThread.contextUsage),
                 };
           yield* Ref.update(providerThreadByNativeSessionId, (current) =>
-            putBoundedSessionEntry(current, sessionId, {
+            new Map(current).set(sessionId, {
               generation,
               providerThread: cachedProviderThread,
             }),
           );
         });
-        const clearContextPolicyRuntimeState = Effect.gen(function* () {
+        const clearRuntimeSessionCaches = Effect.gen(function* () {
           yield* SubscriptionRef.set(advertisedCommandNames, new Map());
           yield* Ref.set(contextUsageBySessionId, new Map());
           yield* Ref.set(providerThreadByNativeSessionId, new Map());
-          nativeDefaultModels.clear();
+          nativeDefaultModel = undefined;
           yield* withdrawContextPolicyModel;
         });
         const contextPolicyAttachmentGenerationForTurn = (context: ActiveAcpTurn) => {
@@ -2602,10 +2576,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           });
           if (modelId === undefined) return;
           const generation = yield* Ref.get(runtimeCallbackGeneration);
-          nativeDefaultModels = putBoundedSessionEntry(nativeDefaultModels, setup.sessionId, {
-            generation,
-            modelId,
-          });
+          nativeDefaultModel = { generation, sessionId: setup.sessionId, modelId };
         });
         const readConfirmedContextPolicyBasis = Effect.fnUntraced(function* (sessionId: string) {
           const basis = yield* Ref.get(confirmedContextPolicyBasis);
@@ -2631,7 +2602,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (setup?.sessionId !== params.sessionId || params.modelSelection === undefined) return;
           const configOptions = yield* runtime.getConfigOptions;
           if (activation !== contextPolicyActivation) return;
-          const nativeDefault = nativeDefaultModels.get(params.sessionId);
+          const initialModelId =
+            nativeDefaultModel?.generation === generation &&
+            nativeDefaultModel.sessionId === params.sessionId
+              ? nativeDefaultModel.modelId
+              : undefined;
           const requestedModel =
             flavor.resolveModelId?.(params.modelSelection) ?? params.modelSelection.model;
           const resolved = resolveConfirmedAcpModelId({
@@ -2641,8 +2616,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             configOptions,
             models: setup.sessionSetupResult.models,
             hasRequestedOptions: (params.modelSelection.options?.length ?? 0) > 0,
-            initialModelId:
-              nativeDefault?.generation === generation ? nativeDefault.modelId : undefined,
+            initialModelId,
           });
           if (!resolved.confirmed) {
             yield* Ref.set(confirmedContextPolicyBasis, null);
@@ -6223,8 +6197,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 contextUsage: stripAcpContextPolicyMeasurement(
                   stateEvent._tag === "UsageUpdated"
                     ? stateEvent.usage
-                    : (knownProviderThread.contextUsage ??
-                        (yield* readContextUsageForSession(notification.sessionId)) ??
+                    : ((yield* readContextUsageForSession(notification.sessionId)) ??
+                        knownProviderThread.contextUsage ??
                         null),
                 ),
                 nativeMetadata:
@@ -7498,7 +7472,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 if (flavor.compactViaAdvertisedCommand === true) {
                   const generation = yield* Ref.get(runtimeCallbackGeneration);
                   yield* SubscriptionRef.update(advertisedCommandNames, (current) =>
-                    putBoundedSessionEntry(current, sessionId, {
+                    new Map(current).set(sessionId, {
                       generation,
                       names: new Set(
                         advertisedCommands.map((command) => command.name.trim().toLowerCase()),
@@ -8405,6 +8379,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             candidate: AcpSessionRuntime.AcpSessionRuntimeStartResult,
           ) {
             rememberTerminalEnvironment(candidate.sessionId, yield* readMcpContext(threadId));
+            yield* clearRuntimeSessionCaches;
             yield* Ref.set(runtimeRestartRequired, false);
             yield* Ref.set(activeSessionId, candidate.sessionId);
             sessionCosts.set(candidate.sessionId, null);
@@ -9507,7 +9482,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Ref.set(promptRuntimeInstructions, new Map());
           yield* Ref.set(compactionMarkers, new Map());
           yield* Ref.set(completedCompactionIds, new Set());
-          yield* clearContextPolicyRuntimeState;
+          yield* clearRuntimeSessionCaches;
           yield* Ref.set(snapshot, emptySnapshotState());
           return true;
         });
