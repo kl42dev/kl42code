@@ -123,6 +123,7 @@ import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { render } from "../../../test/render";
 import { isMacPlatform } from "../../lib/utils";
 import { selectThreadRightPanelState, useRightPanelStore } from "../../rightPanelStore";
+import { AppAtomRegistryProvider } from "../../rpc/atomRegistry";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { serverEnvironment } from "../../state/server";
 import { threadEnvironment } from "../../state/threads";
@@ -677,30 +678,34 @@ it("dispatches NativeChildWorkDialog Stop immediately without confirmation, stay
 
   // Closed dialog mounts no targeted Tasks subscription.
   await using screen = await render(
-    <ThreadTasksOverrideProvider value={override}>
-      <NativeChildWorkDialog
-        environmentId={localEnv}
-        threadId={localThread}
-        subagentId={subagentId}
-        provenGeneration={ompGen}
-        open={false}
-        trigger={null}
-      />
-    </ThreadTasksOverrideProvider>,
+    <AppAtomRegistryProvider>
+      <ThreadTasksOverrideProvider value={override}>
+        <NativeChildWorkDialog
+          environmentId={localEnv}
+          threadId={localThread}
+          subagentId={subagentId}
+          provenGeneration={ompGen}
+          open={false}
+          trigger={null}
+        />
+      </ThreadTasksOverrideProvider>
+    </AppAtomRegistryProvider>,
   );
   expect(getTargetedState).not.toHaveBeenCalled();
 
   // Open without generation proof mounts no targeted Tasks subscription and hides OMP disposal scope.
   await screen.rerender(
-    <ThreadTasksOverrideProvider value={override}>
-      <NativeChildWorkDialog
-        environmentId={localEnv}
-        threadId={localThread}
-        subagentId={subagentId}
-        open
-        trigger={null}
-      />
-    </ThreadTasksOverrideProvider>,
+    <AppAtomRegistryProvider>
+      <ThreadTasksOverrideProvider value={override}>
+        <NativeChildWorkDialog
+          environmentId={localEnv}
+          threadId={localThread}
+          subagentId={subagentId}
+          open
+          trigger={null}
+        />
+      </ThreadTasksOverrideProvider>
+    </AppAtomRegistryProvider>,
   );
   expect(getTargetedState).not.toHaveBeenCalled();
   expect(
@@ -709,16 +714,18 @@ it("dispatches NativeChildWorkDialog Stop immediately without confirmation, stay
 
   // Open with mismatched generation (A->B) hides exact Stop and OMP disposal note with no legacy fallback.
   await screen.rerender(
-    <ThreadTasksOverrideProvider value={override}>
-      <NativeChildWorkDialog
-        environmentId={localEnv}
-        threadId={localThread}
-        subagentId={subagentId}
-        provenGeneration={mismatchedGen}
-        open
-        trigger={null}
-      />
-    </ThreadTasksOverrideProvider>,
+    <AppAtomRegistryProvider>
+      <ThreadTasksOverrideProvider value={override}>
+        <NativeChildWorkDialog
+          environmentId={localEnv}
+          threadId={localThread}
+          subagentId={subagentId}
+          provenGeneration={mismatchedGen}
+          open
+          trigger={null}
+        />
+      </ThreadTasksOverrideProvider>
+    </AppAtomRegistryProvider>,
   );
   expect(page.getByRole("button", { name: "Stop subagent" }).query()).toBeNull();
   expect(
@@ -726,16 +733,18 @@ it("dispatches NativeChildWorkDialog Stop immediately without confirmation, stay
   ).toBeNull();
 
   await screen.rerender(
-    <ThreadTasksOverrideProvider value={override}>
-      <NativeChildWorkDialog
-        environmentId={localEnv}
-        threadId={localThread}
-        subagentId={subagentId}
-        provenGeneration={ompGen}
-        open
-        trigger={null}
-      />
-    </ThreadTasksOverrideProvider>,
+    <AppAtomRegistryProvider>
+      <ThreadTasksOverrideProvider value={override}>
+        <NativeChildWorkDialog
+          environmentId={localEnv}
+          threadId={localThread}
+          subagentId={subagentId}
+          provenGeneration={ompGen}
+          open
+          trigger={null}
+        />
+      </ThreadTasksOverrideProvider>
+    </AppAtomRegistryProvider>,
   );
 
   // Dialog is open, OMP nested-work scope note appears, and targeted Tasks mounted.
@@ -1439,16 +1448,18 @@ it("replays the same requestId after a lost reply, uses a new requestId after a 
   };
 
   await using screen = await render(
-    <ThreadTasksOverrideProvider value={override}>
-      <NativeChildWorkDialog
-        environmentId={localEnv}
-        threadId={localThread}
-        subagentId={subagentId}
-        provenGeneration={(103).toString(16).padStart(64, "0") as ThreadTaskGeneration}
-        open
-        trigger={null}
-      />
-    </ThreadTasksOverrideProvider>,
+    <AppAtomRegistryProvider>
+      <ThreadTasksOverrideProvider value={override}>
+        <NativeChildWorkDialog
+          environmentId={localEnv}
+          threadId={localThread}
+          subagentId={subagentId}
+          provenGeneration={(103).toString(16).padStart(64, "0") as ThreadTaskGeneration}
+          open
+          trigger={null}
+        />
+      </ThreadTasksOverrideProvider>
+    </AppAtomRegistryProvider>,
   );
 
   const stopButton = page.getByRole("button", { name: "Stop subagent" });

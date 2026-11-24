@@ -4,6 +4,7 @@ import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environ
 import {
   flattenThreadTaskRows,
   nativeChildInspectionTaskId,
+  resolveThreadTaskFeedbackReceipt,
   selectThreadTasks,
   type FlatThreadTaskRowItem,
   type ThreadTasksReadAccess,
@@ -18,6 +19,7 @@ import type {
   ThreadTaskKey,
   ThreadTaskRequestId,
   ThreadTaskRowSelectionV1,
+  ThreadTaskSelectionV1,
   ThreadTaskStopSummaryV1,
   ThreadTaskStopTargetV1,
   ThreadTasksRowV1,
@@ -31,13 +33,13 @@ import { isWorkspaceElementVisible } from "../../lib/workspaceFocus";
 import { rightPanelHostRef, useRightPanelStore } from "../../rightPanelStore";
 import { serverEnvironment } from "../../state/server";
 import {
-  reconcileAmbiguousThreadTaskReceipt,
   useDirectThreadTasks,
   useDispatchThreadTaskAction,
   useFetchThreadTaskStopPage,
   useIsThreadTaskActionPending,
   useLinkedThreadTasks,
   useResolveThreadTaskReceiptOutcome,
+  useThreadTaskActionFeedback,
   useThreadTaskActionPermission,
   useThreadTasksReadAccess,
 } from "../../state/threadTasks";
@@ -380,21 +382,17 @@ function RecentStopsDisclosure(props: {
   );
 }
 
-interface WindowedTaskRowItem extends FlatThreadTaskRowItem {
-  readonly reconciledReceipt: ThreadTaskStopSummaryV1 | null;
-}
-
-const taskRowItemKey = (item: WindowedTaskRowItem) => item.row.key;
+const taskRowItemKey = (item: FlatThreadTaskRowItem) => item.row.key;
 
 const TaskRowItem = memo(function TaskRowItemImpl(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly scopeKey: string;
+  readonly readable: boolean;
   readonly mode: "direct" | "linked" | "targeted";
   readonly row: ThreadTasksRowV1;
   readonly selection: ThreadTaskRowSelectionV1 | null;
   readonly sourceLabel: string | undefined;
-  readonly reconciledReceipt: ThreadTaskStopSummaryV1 | null;
   readonly canEditSchedules: boolean;
   readonly nested: boolean;
   readonly onInspectNativeChild: (taskId: NodeId) => void;
@@ -405,20 +403,33 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
   const gt = useGT();
   const resolve = useMessages();
   const navigate = useNavigate();
-  const { environmentId, threadId, scopeKey, row, selection, reconciledReceipt } = props;
+  const { environmentId, threadId, scopeKey, readable, row, selection } = props;
   const actionAllowed = useThreadTaskActionPermission(environmentId, selection);
-  const pending = useIsThreadTaskActionPending(environmentId, selection);
+  const pending = useIsThreadTaskActionPending(environmentId, threadId, selection);
+  const storeFeedback = useThreadTaskActionFeedback(
+    environmentId,
+    threadId,
+    props.mode !== "linked" && readable ? selection : null,
+  );
   const dispatchAction = useDispatchThreadTaskAction();
   const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
-  const [feedback, setFeedback] = useState<{
+  const [resolvedTargetOutcome, setResolvedTargetOutcome] = useState<{
     readonly scopeKey: string;
-    readonly error?: string | undefined;
-    readonly receipt?: ThreadTaskStopSummaryV1 | undefined;
-    readonly outcome?: ReturnType<typeof presentThreadTaskOutcome> | undefined;
+    readonly operationId: ThreadTaskRequestId;
+    readonly outcome: ReturnType<typeof presentThreadTaskOutcome>;
   } | null>(null);
-  const scopedFeedback = feedback?.scopeKey === scopeKey ? feedback : null;
-  const feedbackError = reconciledReceipt !== null ? null : (scopedFeedback?.error ?? null);
-  const feedbackReceipt = reconciledReceipt ?? scopedFeedback?.receipt ?? null;
+  const feedbackReceipt = storeFeedback?.kind === "receipt" ? storeFeedback.receipt : null;
+  const feedbackError =
+    storeFeedback?.kind === "ambiguous" || storeFeedback?.kind === "error"
+      ? (storeFeedback.errorMessage ?? gt("Could not stop task."))
+      : null;
+  const scopedTargetOutcome =
+    resolvedTargetOutcome !== null &&
+    resolvedTargetOutcome.scopeKey === scopeKey &&
+    feedbackReceipt !== null &&
+    resolvedTargetOutcome.operationId === feedbackReceipt.operationId
+      ? resolvedTargetOutcome.outcome
+      : null;
 
   const presentation = presentThreadTaskRow(row, resolve);
   const elapsed = taskRowElapsedAgent(row);
@@ -429,7 +440,7 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
   const requestNav = row.navigation?.kind === "request" ? row.navigation : null;
   const outcomeView = row.stop
     ? presentThreadTaskOutcome(row.stop.outcome, resolve, props.sourceLabel)
-    : (scopedFeedback?.outcome ?? null);
+    : scopedTargetOutcome;
   const readOnlyNote =
     row.control.kind === "readOnly"
       ? presentThreadTaskReadOnlyReason(row.control.reason, row, resolve)
@@ -442,40 +453,29 @@ const TaskRowItem = memo(function TaskRowItemImpl(props: {
     freshRequestId = false,
   ) => {
     const capturedScopeKey = scopeKey;
-    setFeedback(null);
+    setResolvedTargetOutcome(null);
     const result = await dispatchAction({
       environmentId,
       threadId,
       selection: capturedSelection,
       ...(freshRequestId ? { freshRequestId: true } : {}),
     });
-    if (result === null) return;
-    if (result.status === "error") {
-      setFeedback({
+    if (result.kind !== "receipt") return;
+    const resolvedOutcome = await resolveReceiptOutcome({
+      environmentId,
+      threadId,
+      receipt: result.receipt,
+      row,
+      selection: capturedSelection,
+      sourceLabel: props.sourceLabel,
+      resolve,
+    });
+    if (resolvedOutcome !== null) {
+      setResolvedTargetOutcome({
         scopeKey: capturedScopeKey,
-        error: result.errorMessage ?? gt("Could not stop task."),
+        operationId: result.receipt.operationId,
+        outcome: resolvedOutcome,
       });
-    } else if (result.receipt !== undefined) {
-      setFeedback({
-        scopeKey: capturedScopeKey,
-        receipt: result.receipt,
-      });
-      const resolvedOutcome = await resolveReceiptOutcome({
-        environmentId,
-        threadId,
-        receipt: result.receipt,
-        row,
-        selection: capturedSelection,
-        sourceLabel: props.sourceLabel,
-        resolve,
-      });
-      if (resolvedOutcome !== null) {
-        setFeedback({
-          scopeKey: capturedScopeKey,
-          receipt: result.receipt,
-          outcome: resolvedOutcome,
-        });
-      }
     }
   };
 
@@ -651,27 +651,35 @@ function AgentTasksSectionBody(props: {
   const scopeKey = `${props.environmentId}:${props.threadId}:${props.readAccess.accessKey ?? "none"}`;
   const [recentStopsOpenScope, setRecentStopsOpenScope] = useState<string | null>(null);
   const [inspectSubagentId, setInspectSubagentId] = useState<NodeId | null>(null);
-  const [stopAllFeedback, setStopAllFeedback] = useState<{
+  const [lastStopAll, setLastStopAll] = useState<{
     readonly scopeKey: string;
-    readonly error?: string | undefined;
-    readonly ambiguousRequestId?: string | undefined;
-    readonly receipt?: ThreadTaskStopSummaryV1 | undefined;
+    readonly selection: ThreadTaskSelectionV1;
   } | null>(null);
   const selected = selectThreadTasks(props.state);
   const stopAllSelection = selected.stopAllAction?.selection ?? null;
-  const scopedStopAllFeedback =
-    props.readAccess.readable && stopAllFeedback?.scopeKey === scopeKey ? stopAllFeedback : null;
-  const reconciledStopAllReceipt = reconcileAmbiguousThreadTaskReceipt(
-    props.state,
+  const lastStopAllSelection = lastStopAll?.scopeKey === scopeKey ? lastStopAll.selection : null;
+  const activeStopAllFeedbackSelection =
+    props.readAccess.readable && props.state.mode !== "linked"
+      ? (stopAllSelection ?? lastStopAllSelection)
+      : null;
+  const stopAllStoreFeedback = useThreadTaskActionFeedback(
     props.environmentId,
-    stopAllSelection,
-    scopedStopAllFeedback?.ambiguousRequestId,
+    props.threadId,
+    activeStopAllFeedbackSelection,
   );
+  const stopAllReceipt = resolveThreadTaskFeedbackReceipt(props.state, stopAllStoreFeedback);
   const stopAllError =
-    reconciledStopAllReceipt !== null ? null : (scopedStopAllFeedback?.error ?? null);
-  const stopAllReceipt = reconciledStopAllReceipt ?? scopedStopAllFeedback?.receipt ?? null;
+    stopAllReceipt !== null
+      ? null
+      : stopAllStoreFeedback?.kind === "ambiguous" || stopAllStoreFeedback?.kind === "error"
+        ? (stopAllStoreFeedback.errorMessage ?? gt("Could not stop active tasks."))
+        : null;
   const canStopAll = useThreadTaskActionPermission(props.environmentId, stopAllSelection);
-  const stopAllPending = useIsThreadTaskActionPending(props.environmentId, stopAllSelection);
+  const stopAllPending = useIsThreadTaskActionPending(
+    props.environmentId,
+    props.threadId,
+    stopAllSelection ?? lastStopAllSelection,
+  );
   const dispatchAction = useDispatchThreadTaskAction();
   const canEditSchedules = useAtomValue(
     serverEnvironment.upsertScheduledTask.permissionAtom(
@@ -755,43 +763,23 @@ function AgentTasksSectionBody(props: {
 
   const handleStopAll = async () => {
     if (stopAllSelection === null) return;
-    const capturedScopeKey = scopeKey;
-    setStopAllFeedback(null);
-    const result = await dispatchAction({
+    setLastStopAll({ scopeKey, selection: stopAllSelection });
+    await dispatchAction({
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection: stopAllSelection,
     });
-    if (result === null) return;
-    if (result.status === "error") {
-      setStopAllFeedback({
-        scopeKey: capturedScopeKey,
-        error: result.errorMessage ?? gt("Could not stop active tasks."),
-        ...(result.ambiguous ? { ambiguousRequestId: result.requestId } : {}),
-      });
-    } else if (result.receipt !== undefined) {
-      setStopAllFeedback({
-        scopeKey: capturedScopeKey,
-        receipt: result.receipt,
-      });
-    }
   };
 
-  const flatRows: ReadonlyArray<WindowedTaskRowItem> = flattenThreadTaskRows(
+  const flatRows: ReadonlyArray<FlatThreadTaskRowItem> = flattenThreadTaskRows(
     props.state,
     selected,
-  ).map((item) => ({
-    ...item,
-    reconciledReceipt: reconcileAmbiguousThreadTaskReceipt(
-      props.state,
-      props.environmentId,
-      item.selection,
-    ),
-  }));
+  );
   const rowInputs = {
     environmentId: props.environmentId,
     threadId: props.threadId,
     scopeKey,
+    readable: props.readAccess.readable,
     mode: props.state.mode,
     canEditSchedules,
     onOpenThread: props.onOpenThread,
@@ -968,7 +956,7 @@ function AgentTasksSectionBody(props: {
             }
           }}
         >
-          <LegendList<WindowedTaskRowItem>
+          <LegendList<FlatThreadTaskRowItem>
             data={flatRows}
             keyExtractor={taskRowItemKey}
             extraData={rowInputs}
@@ -983,11 +971,11 @@ function AgentTasksSectionBody(props: {
                 environmentId={props.environmentId}
                 threadId={props.threadId}
                 scopeKey={scopeKey}
+                readable={props.readAccess.readable}
                 mode={props.state.mode}
                 row={item.row}
                 selection={item.selection}
                 sourceLabel={item.sourceLabel}
-                reconciledReceipt={item.reconciledReceipt}
                 canEditSchedules={canEditSchedules}
                 nested={item.nested}
                 onInspectNativeChild={setInspectSubagentId}

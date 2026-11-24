@@ -112,7 +112,7 @@ export function SubagentStopButton(props: {
   const taskPendingKey =
     taskSelection === null
       ? null
-      : threadTaskSelectionPendingKey(props.environmentId, taskSelection);
+      : threadTaskSelectionPendingKey(props.environmentId, props.subagent.threadId, taskSelection);
   const taskPending = useThreadTaskActionPending(taskPendingKey);
   const applyTaskAction = useApplyThreadTaskAction();
 

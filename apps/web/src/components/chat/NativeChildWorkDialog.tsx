@@ -1,5 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
-import { resolveExactSubagentTaskAction } from "@t3tools/client-runtime/state/thread-tasks";
+import {
+  resolveExactSubagentTaskAction,
+  resolveThreadTaskFeedbackReceipt,
+} from "@t3tools/client-runtime/state/thread-tasks";
 import type {
   EnvironmentId,
   NodeId,
@@ -9,7 +12,6 @@ import type {
   ThreadId,
   ThreadTaskGeneration,
   ThreadTaskRowSelectionV1,
-  ThreadTaskStopSummaryV1,
   ThreadTasksRowV1,
 } from "@t3tools/contracts";
 import { T, useGT, useMessages } from "gt-react";
@@ -20,12 +22,12 @@ import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
 import { threadEnvironment } from "../../state/threads";
 import {
-  reconcileAmbiguousThreadTaskReceipt,
   useDispatchThreadTaskAction,
   useIsThreadTaskActionPending,
   useResolveThreadTaskReceiptOutcome,
   useSupportsThreadTaskActions,
   useTargetedThreadTasks,
+  useThreadTaskActionFeedback,
   useThreadTaskActionPermission,
 } from "../../state/threadTasks";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -323,8 +325,8 @@ function NativeChildSteering(props: {
 }
 
 /**
- * Legacy confirmation-free Stop control used only when the server does not advertise `threadTaskActionsV1`.
- * Keeps independent authorization and pending state from steering.
+ * Legacy confirmation-free Stop control used when exact Tasks actions or same-observation generation
+ * proof are absent. Keeps independent authorization and pending state from steering.
  */
 function LegacyNativeChildStopControl(props: {
   readonly environmentId: EnvironmentId;
@@ -395,29 +397,36 @@ function NativeChildStopControl(props: {
   const gt = useGT();
   const resolve = useMessages();
   const allowed = useThreadTaskActionPermission(props.environmentId, props.selection);
-  const pending = useIsThreadTaskActionPending(props.environmentId, props.selection);
+  const pending = useIsThreadTaskActionPending(
+    props.environmentId,
+    props.threadId,
+    props.selection,
+  );
+  const storeFeedback = useThreadTaskActionFeedback(
+    props.environmentId,
+    props.threadId,
+    props.selection,
+  );
   const dispatchAction = useDispatchThreadTaskAction();
   const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
-  const [error, setError] = useState<string | null>(null);
-  const [ambiguousRequestId, setAmbiguousRequestId] = useState<string | null>(null);
-  const [receipt, setReceipt] = useState<ThreadTaskStopSummaryV1 | null>(null);
   const [resolvedOutcome, setResolvedOutcome] = useState<ReturnType<
     typeof presentThreadTaskOutcome
   > | null>(null);
 
   const selection = props.selection;
-  const reconciledReceipt = reconcileAmbiguousThreadTaskReceipt(
-    props.tasksState,
-    props.environmentId,
-    selection,
-    ambiguousRequestId,
-  );
-  const effectiveReceipt = reconciledReceipt ?? receipt;
-  const effectiveError = reconciledReceipt !== null ? null : error;
+  const effectiveReceipt = resolveThreadTaskFeedbackReceipt(props.tasksState, storeFeedback);
+  const effectiveError =
+    effectiveReceipt !== null
+      ? null
+      : storeFeedback?.kind === "ambiguous" || storeFeedback?.kind === "error"
+        ? (storeFeedback.errorMessage ?? gt("Could not stop the subagent."))
+        : null;
   const canStop = selection !== null && allowed;
   const outcomeView = props.row?.stop
     ? presentThreadTaskOutcome(props.row.stop.outcome, resolve, props.sourceLabel)
-    : resolvedOutcome;
+    : effectiveError !== null
+      ? null
+      : resolvedOutcome;
 
   if (
     !canStop &&
@@ -430,35 +439,24 @@ function NativeChildStopControl(props: {
   }
 
   const handleStop = async (capturedSelection: ThreadTaskRowSelectionV1) => {
-    setError(null);
-    setReceipt(null);
     setResolvedOutcome(null);
     const result = await dispatchAction({
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection: capturedSelection,
     });
-    if (result === null) return;
-    if (result.status === "error") {
-      setAmbiguousRequestId(result.ambiguous ? (result.requestId ?? null) : null);
-      setError(result.errorMessage ?? gt("Could not stop the subagent."));
-      return;
-    }
-    setAmbiguousRequestId(null);
-    if (result.receipt !== undefined) {
-      setReceipt(result.receipt);
-      const outcome = await resolveReceiptOutcome({
-        environmentId: props.environmentId,
-        threadId: props.threadId,
-        receipt: result.receipt,
-        row: props.row,
-        selection: capturedSelection,
-        sourceLabel: props.sourceLabel,
-        resolve,
-      });
-      if (outcome !== null) {
-        setResolvedOutcome(outcome);
-      }
+    if (result.kind !== "receipt") return;
+    const outcome = await resolveReceiptOutcome({
+      environmentId: props.environmentId,
+      threadId: props.threadId,
+      receipt: result.receipt,
+      row: props.row,
+      selection: capturedSelection,
+      sourceLabel: props.sourceLabel,
+      resolve,
+    });
+    if (outcome !== null) {
+      setResolvedOutcome(outcome);
     }
     props.onStopped();
   };

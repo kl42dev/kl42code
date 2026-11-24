@@ -435,12 +435,14 @@ export type ThreadTaskActionFeedback =
       readonly kind: "ambiguous";
       readonly request: ThreadTaskCapturedRequest;
       readonly reason: string | null;
+      readonly errorMessage?: string | undefined;
     }
   | {
       readonly kind: "error";
       readonly reason: string | null;
       readonly retryable?: boolean;
       readonly selection?: ThreadTaskSelectionV1;
+      readonly errorMessage?: string | undefined;
     };
 
 /** @public Classification of an action RPC error into ambiguous transport loss vs definite server failure. */
@@ -472,7 +474,19 @@ export function classifyThreadTaskActionError(error: unknown): ThreadTaskActionE
       retryable: error.reason === "unavailable" || error.reason === "request_conflict",
     };
   }
+  if (isPeerLinkThreadReadError(error)) {
+    return { kind: "definite", reason: error.reason, retryable: false };
+  }
+  if (isConnectionBlockedError(error)) {
+    return { kind: "definite", reason: error.reason, retryable: false };
+  }
   return { kind: "ambiguous", reason: "unavailable" };
+}
+
+function formatThreadTaskActionErrorMessage(error: unknown): string | undefined {
+  const raw = error instanceof Error ? error.message : String(error);
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 /** @public Resolves safe retry recovery for a captured generation without retargeting a newer generation. */
@@ -528,30 +542,39 @@ export type ThreadTaskStopSummaryStatus =
   | "ended"
   | "confirmed";
 
-/** @public Key scoping pending state and local receipt feedback to one destination, row generation and action. */
+/** @public Key scoping pending state and local receipt feedback to one destination, thread, row generation and action. */
 export function threadTaskRowPendingKey(
   environmentId: EnvironmentId,
+  threadId: ThreadId,
   selection: Pick<ThreadTaskRowSelectionV1, "action" | "expectedGeneration">,
 ): string {
-  return `row:${environmentId}:${selection.expectedGeneration}:${selection.action}`;
+  return JSON.stringify([
+    "row",
+    environmentId,
+    threadId,
+    selection.expectedGeneration,
+    selection.action,
+  ]);
 }
 
-/** @public */
+/** @public Key scoping pending state and local receipt feedback for Stop all to one destination, thread, and action-set stamp. */
 export function threadTaskStopAllPendingKey(
   environmentId: EnvironmentId,
+  threadId: ThreadId,
   actionSetStamp: string,
 ): string {
-  return `all:${environmentId}:${actionSetStamp}`;
+  return JSON.stringify(["all", environmentId, threadId, actionSetStamp]);
 }
 
-/** @public */
+/** @public Key scoping pending state and local receipt feedback to one destination, thread, and exact selection. */
 export function threadTaskSelectionPendingKey(
   environmentId: EnvironmentId,
+  threadId: ThreadId,
   selection: ThreadTaskSelectionV1,
 ): string {
   return selection.kind === "all"
-    ? threadTaskStopAllPendingKey(environmentId, selection.actionSetStamp)
-    : threadTaskRowPendingKey(environmentId, selection);
+    ? threadTaskStopAllPendingKey(environmentId, threadId, selection.actionSetStamp)
+    : threadTaskRowPendingKey(environmentId, threadId, selection);
 }
 
 const NO_PENDING_ATOM = Atom.make(false).pipe(Atom.withLabel("thread-tasks:pending:none"));
@@ -638,8 +661,8 @@ export function createThreadTaskPendingStore() {
       options?: { readonly preserveAmbiguous?: boolean },
     ) => {
       const preserveAmbiguous = options?.preserveAmbiguous === true;
-      const rowPrefix = `row:${environmentId}:`;
-      const allPrefix = `all:${environmentId}:`;
+      const rowPrefix = `["row",${JSON.stringify(environmentId)},`;
+      const allPrefix = `["all",${JSON.stringify(environmentId)},`;
       const matches = (key: string) => key.startsWith(rowPrefix) || key.startsWith(allPrefix);
       const current = registry.get(pendingKeysAtom);
       if ([...current].some(matches)) {
@@ -691,11 +714,13 @@ export function createThreadTaskPendingStore() {
         readonly environmentId: EnvironmentId;
         readonly threadId: ThreadId;
         readonly selection: ThreadTaskSelectionV1;
+        readonly freshRequestId?: boolean;
       },
       createId: () => ThreadTaskRequestId,
     ): ThreadTaskRequestId => {
       const existing = registry.get(feedbackByKeyAtom).get(key);
       if (
+        target.freshRequestId !== true &&
         existing?.kind === "ambiguous" &&
         existing.request.environmentId === target.environmentId &&
         existing.request.threadId === target.threadId &&
@@ -754,8 +779,155 @@ export function threadTasksReadAuthorityKey(state: ThreadTasksState): string | n
 /** @public */
 export type ThreadTaskPendingStore = ReturnType<typeof createThreadTaskPendingStore>;
 
-/** @public Shared pending-stop store synchronizing panel and retained exact controls. */
+/** @public Shared pending-stop store synchronizing panel and retained exact controls per AtomRegistry. */
 export const sharedThreadTaskPendingStore = createThreadTaskPendingStore();
+
+/** @public Outcome of executing an exact Tasks action through the shared pending/feedback/replay store. */
+export type ExecuteThreadTaskActionOutcome =
+  | { readonly kind: "skipped" }
+  | {
+      readonly kind: "receipt";
+      readonly requestId: ThreadTaskRequestId;
+      readonly receipt: ThreadTaskStopSummaryV1;
+    }
+  | {
+      readonly kind: "ambiguous";
+      readonly request: ThreadTaskCapturedRequest;
+      readonly reason: string | null;
+      readonly errorMessage?: string | undefined;
+      readonly error?: unknown;
+    }
+  | {
+      readonly kind: "error";
+      readonly requestId: ThreadTaskRequestId;
+      readonly reason: string | null;
+      readonly retryable: boolean;
+      readonly errorMessage?: string | undefined;
+      readonly error: unknown;
+    };
+
+/**
+ * @public Executes one exact Tasks action with per-registry deduplication, lost-reply request-ID
+ * replay, and definite-failure fresh-ID retry against the original captured selection.
+ */
+export async function executeThreadTaskAction(input: {
+  readonly registry: AtomRegistry.AtomRegistry;
+  readonly pendingStore?: ThreadTaskPendingStore;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly selection: ThreadTaskSelectionV1;
+  readonly requestId?: ThreadTaskRequestId;
+  readonly freshRequestId?: boolean;
+  readonly createRequestId: () => ThreadTaskRequestId;
+  readonly run: (
+    payload: ApplyThreadTaskActionInputV1,
+  ) => Promise<
+    | { readonly _tag: "Success"; readonly value: ApplyThreadTaskActionResultV1 }
+    | { readonly _tag: "Interrupted" }
+    | { readonly _tag: "Failure"; readonly error: unknown }
+  >;
+}): Promise<ExecuteThreadTaskActionOutcome> {
+  const store = input.pendingStore ?? sharedThreadTaskPendingStore;
+  const key = threadTaskSelectionPendingKey(input.environmentId, input.threadId, input.selection);
+  if (input.registry.get(store.isPendingAtom(key))) {
+    return { kind: "skipped" };
+  }
+  const requestId =
+    input.requestId ??
+    store.resolveRequestId(
+      input.registry,
+      key,
+      {
+        environmentId: input.environmentId,
+        threadId: input.threadId,
+        selection: input.selection,
+        ...(input.freshRequestId === undefined ? {} : { freshRequestId: input.freshRequestId }),
+      },
+      input.createRequestId,
+    );
+  const request: ThreadTaskCapturedRequest = {
+    environmentId: input.environmentId,
+    threadId: input.threadId,
+    selection: input.selection,
+    requestId,
+  };
+  store.begin(input.registry, key);
+  const result = await input.run({
+    threadId: input.threadId,
+    requestId,
+    selection: input.selection,
+  });
+  if (result._tag === "Success") {
+    const receipt = result.value.receipt;
+    store.finish(input.registry, key, {
+      kind: "receipt",
+      receipt,
+      selection: input.selection,
+    });
+    return { kind: "receipt", requestId, receipt };
+  }
+  if (result._tag === "Interrupted") {
+    store.finish(input.registry, key, {
+      kind: "ambiguous",
+      request,
+      reason: "unavailable",
+    });
+    return { kind: "ambiguous", request, reason: "unavailable" };
+  }
+  const classified = classifyThreadTaskActionError(result.error);
+  const errorMessage = formatThreadTaskActionErrorMessage(result.error);
+  if (classified.kind === "ambiguous") {
+    store.finish(input.registry, key, {
+      kind: "ambiguous",
+      request,
+      reason: classified.reason,
+      ...(errorMessage === undefined ? {} : { errorMessage }),
+    });
+    return {
+      kind: "ambiguous",
+      request,
+      reason: classified.reason,
+      ...(errorMessage === undefined ? {} : { errorMessage }),
+      error: result.error,
+    };
+  }
+  store.finish(input.registry, key, {
+    kind: "error",
+    reason: classified.reason,
+    retryable: classified.retryable,
+    selection: input.selection,
+    ...(errorMessage === undefined ? {} : { errorMessage }),
+  });
+  return {
+    kind: "error",
+    requestId,
+    reason: classified.reason,
+    retryable: classified.retryable,
+    ...(errorMessage === undefined ? {} : { errorMessage }),
+    error: result.error,
+  };
+}
+
+const EMPTY_RECEIPTS_MAP: ReadonlyMap<ThreadTaskRequestId, ThreadTaskStopSummaryV1> = new Map();
+
+/**
+ * @public Resolves the authoritative receipt for a feedback entry from the live Tasks cut,
+ * upgrading receipts to newer revisions and reconciling ambiguous requests whose receipt arrived.
+ */
+export function resolveThreadTaskFeedbackReceipt(
+  state: ThreadTasksState,
+  feedback: ThreadTaskActionFeedback | null,
+): ThreadTaskStopSummaryV1 | null {
+  if (feedback === null) return null;
+  const receipts = state.cut?.receipts ?? EMPTY_RECEIPTS_MAP;
+  if (feedback.kind === "receipt") {
+    return resolveLatestThreadTaskReceipt(receipts, feedback.receipt);
+  }
+  if (feedback.kind === "ambiguous") {
+    return receipts.get(feedback.request.requestId) ?? null;
+  }
+  return null;
+}
 
 function allViewRows(
   view: Pick<ThreadTasksView, "rows" | "childrenByParent">,
@@ -1861,12 +2033,15 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
               });
               return;
             }
-            const classified = classifyThreadTaskActionError(Cause.squash(cause));
+            const error = Cause.squash(cause);
+            const classified = classifyThreadTaskActionError(error);
+            const errorMessage = formatThreadTaskActionErrorMessage(error);
             if (classified.kind === "ambiguous") {
               pendingStore.finish(registry, key, {
                 kind: "ambiguous",
                 request,
                 reason: classified.reason,
+                ...(errorMessage === undefined ? {} : { errorMessage }),
               });
             } else {
               pendingStore.finish(registry, key, {
@@ -1874,6 +2049,7 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
                 reason: classified.reason,
                 retryable: classified.retryable,
                 selection: request.selection,
+                ...(errorMessage === undefined ? {} : { errorMessage }),
               });
             }
           }),

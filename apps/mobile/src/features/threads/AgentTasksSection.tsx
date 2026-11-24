@@ -199,7 +199,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
   const stopAllPendingKey =
     stopAllAction === null
       ? null
-      : threadTaskSelectionPendingKey(props.environmentId, stopAllAction.selection);
+      : threadTaskSelectionPendingKey(props.environmentId, props.threadId, stopAllAction.selection);
   const [lastStopAll, setLastStopAll] = useState<{
     readonly authorityKey: string;
     readonly pendingKey: string;
@@ -257,7 +257,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     const selection = stopAllAction.selection;
     setLastStopAll({
       authorityKey: readAuthorityKey,
-      pendingKey: threadTaskSelectionPendingKey(props.environmentId, selection),
+      pendingKey: threadTaskSelectionPendingKey(props.environmentId, props.threadId, selection),
       selection,
     });
     await applyTaskAction({
@@ -278,7 +278,11 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       return;
     setLastStopAll({
       authorityKey: readAuthorityKey,
-      pendingKey: threadTaskSelectionPendingKey(props.environmentId, stopAllRetry.selection),
+      pendingKey: threadTaskSelectionPendingKey(
+        props.environmentId,
+        props.threadId,
+        stopAllRetry.selection,
+      ),
       selection: stopAllRetry.selection,
     });
     await applyTaskAction({
@@ -842,7 +846,9 @@ function TaskRow(props: {
     selection,
   );
   const pendingKey =
-    selection === null ? null : threadTaskSelectionPendingKey(props.environmentId, selection);
+    selection === null
+      ? null
+      : threadTaskSelectionPendingKey(props.environmentId, props.threadId, selection);
   const [lastSubmitted, setLastSubmitted] = useState<{
     readonly authorityKey: string;
     readonly pendingKey: string;
@@ -927,7 +933,11 @@ function TaskRow(props: {
       pending
     )
       return;
-    const submittedKey = threadTaskSelectionPendingKey(props.environmentId, selection);
+    const submittedKey = threadTaskSelectionPendingKey(
+      props.environmentId,
+      props.threadId,
+      selection,
+    );
     props.onRowFocus?.(row.key);
     setLastSubmitted({
       authorityKey: props.authorityKey,
@@ -960,7 +970,11 @@ function TaskRow(props: {
       pending
     )
       return;
-    const submittedKey = threadTaskSelectionPendingKey(props.environmentId, retryAction.selection);
+    const submittedKey = threadTaskSelectionPendingKey(
+      props.environmentId,
+      props.threadId,
+      retryAction.selection,
+    );
     props.onRowFocus?.(row.key);
     setLastSubmitted({
       authorityKey: props.authorityKey,

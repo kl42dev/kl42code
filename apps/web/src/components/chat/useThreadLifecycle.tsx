@@ -670,7 +670,11 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
     : null;
   const exactForceSelection = exactForce?.selection ?? null;
   const exactForcePermitted = useThreadTaskActionPermission(environmentId, exactForceSelection);
-  const exactForcePending = useIsThreadTaskActionPending(environmentId, exactForceSelection);
+  const exactForcePending = useIsThreadTaskActionPending(
+    environmentId,
+    activeThread?.id ?? null,
+    exactForceSelection,
+  );
   const dispatchTaskAction = useDispatchThreadTaskAction();
   const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
   const runExactForceStop = async () => {
@@ -681,8 +685,8 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       threadId: activeThread.id,
       selection: capturedSelection,
     });
-    if (result === null) return;
-    if (result.status === "error") {
+    if (result.kind === "skipped") return;
+    if (result.kind === "ambiguous" || result.kind === "error") {
       toastManager.add({
         type: "error",
         title: m(msg("Could not force stop the agent")),
@@ -690,7 +694,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       });
       return;
     }
-    if (result.receipt && receiptNeedsTargetDetail(result.receipt)) {
+    if (receiptNeedsTargetDetail(result.receipt)) {
       const summary = presentThreadTaskStopSummary(result.receipt, messages);
       const outcome = await resolveReceiptOutcome({
         environmentId,

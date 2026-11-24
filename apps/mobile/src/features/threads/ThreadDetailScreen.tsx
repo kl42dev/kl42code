@@ -652,7 +652,7 @@ function ThreadDetailBody(
   const forcePendingKey =
     forceSelection === null
       ? null
-      : threadTaskSelectionPendingKey(props.environmentId, forceSelection);
+      : threadTaskSelectionPendingKey(props.environmentId, props.selectedThread.id, forceSelection);
   const forceTaskPending = useThreadTaskActionPending(forcePendingKey);
   const applyTaskAction = useApplyThreadTaskAction();
 

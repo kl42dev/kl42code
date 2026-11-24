@@ -11,7 +11,6 @@ import {
 } from "@t3tools/client-runtime/state/thread-tasks-fixtures";
 import {
   EnvironmentId,
-  NodeId,
   ProviderDriverKind,
   RunId,
   ThreadId,
@@ -35,7 +34,6 @@ import {
   selectThreadTasksUnavailableReason,
   selectedTasksEmptyState,
   taskRowElapsedAgent,
-  threadTaskPendingKey,
 } from "./agentTasks.logic";
 
 const key = (value: number) => value.toString(16).padStart(64, "0");
@@ -120,16 +118,7 @@ describe("agentTasks.logic", () => {
     ).toEqual({ kind: "heading" });
   });
 
-  it("keys pending state by destination, generation, and action and formats fixture receipts", () => {
-    const selection = {
-      kind: "row" as const,
-      action: "stopNativeChild" as const,
-      locator: { kind: "subagent" as const, taskId: NodeId.make("omp-native-child") },
-      expectedGeneration: key(103),
-    };
-    expect(threadTaskPendingKey(EnvironmentId.make("env-a"), selection)).not.toBe(
-      threadTaskPendingKey(EnvironmentId.make("env-b"), selection),
-    );
+  it("formats fixture receipts and Stop all policy copy", () => {
     expect(
       presentThreadTaskOutcome(threadTaskStopReceiptFixtures.targets.targets[0]!.outcome, m).text,
     ).toContain("Task changed");

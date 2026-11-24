@@ -22,6 +22,7 @@ import {
   NodeId,
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2GetNativeChildWorkInput,
+  PeerLinkThreadReadError,
   ProviderDriverKind,
   RunId,
   SubscribeThreadTasksInputV1,
@@ -39,12 +40,15 @@ import {
 import { TEAM_HOST_PERMISSIONS, TeamHostEnrollmentId } from "@t3tools/contracts/teamHostAccess";
 import {
   BearerConnectionTarget,
+  ConnectionBlockedError,
+  ConnectionTransientError,
   type PreparedConnection,
   type TeamHostConnectionTarget,
   type TeamHostHttpAuthorization,
 } from "../connection/model.ts";
 import { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
+import { EnvironmentRpcUnavailableError } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import {
   canPageThreadTaskReceipts,
@@ -53,6 +57,7 @@ import {
   classifyThreadTaskStopSummary,
   createThreadTaskPendingStore,
   createThreadTasksEnvironmentAtoms,
+  executeThreadTaskAction,
   findThreadTaskRowForForceStop,
   findThreadTaskRowForSubagent,
   flattenThreadTaskRows,
@@ -65,6 +70,7 @@ import {
   resolveExactForceStopTaskAction,
   resolveExactSubagentTaskAction,
   resolveLatestThreadTaskReceipt,
+  resolveThreadTaskFeedbackReceipt,
   resolveThreadTaskRetryAction,
   selectThreadTaskAction,
   selectThreadTaskReceiptTargetOutcome,
@@ -887,48 +893,59 @@ describe("Thread Tasks cuts", () => {
     ).toEqual({ state: "ended" });
   });
 
-  it("scopes pending state and feedback to destination, row generation and action", () => {
+  it("scopes pending, feedback, and replay state per registry, destination, thread, generation, and action", async () => {
     const registry = AtomRegistry.make();
+    const otherRegistry = AtomRegistry.make();
     const store = createThreadTaskPendingStore();
-    const envA = EnvironmentId.make("env-a");
-    const envB = EnvironmentId.make("env-b");
+    const envA = EnvironmentId.make("env:a");
+    const envB = EnvironmentId.make("env:b");
+    const threadA = ThreadId.make("thread:a");
+    const threadB = ThreadId.make("thread:b");
     const gen1 = "a".repeat(64);
     const gen2 = "b".repeat(64);
-    const key1 = threadTaskSelectionPendingKey(envA, {
-      kind: "row",
-      locator: { kind: "subagent", taskId: NodeId.make("omp-native-child") },
-      action: "stopNativeChild",
+    const selection1 = {
+      kind: "row" as const,
+      locator: { kind: "subagent" as const, taskId: NodeId.make("omp-native-child") },
+      action: "stopNativeChild" as const,
       expectedGeneration: gen1,
-    });
+    };
+    const key1 = threadTaskSelectionPendingKey(envA, threadA, selection1);
     expect(key1).toBe(
-      threadTaskRowPendingKey(envA, {
+      threadTaskRowPendingKey(envA, threadA, {
         action: "stopNativeChild",
         expectedGeneration: gen1,
       }),
     );
-    const replacementKey = threadTaskRowPendingKey(envA, {
-      action: "stopNativeChild",
-      expectedGeneration: gen2,
-    });
-    const otherEnvKey = threadTaskRowPendingKey(envB, {
+    const otherThreadKey = threadTaskRowPendingKey(envA, threadB, {
       action: "stopNativeChild",
       expectedGeneration: gen1,
     });
-    const stopAllKey = threadTaskSelectionPendingKey(envA, {
+    const replacementKey = threadTaskRowPendingKey(envA, threadA, {
+      action: "stopNativeChild",
+      expectedGeneration: gen2,
+    });
+    const otherEnvKey = threadTaskRowPendingKey(envB, threadA, {
+      action: "stopNativeChild",
+      expectedGeneration: gen1,
+    });
+    const stopAllKey = threadTaskSelectionPendingKey(envA, threadA, {
       kind: "all",
       actionSetStamp: gen1,
     });
-    expect(stopAllKey).toBe(threadTaskStopAllPendingKey(envA, gen1));
+    expect(stopAllKey).toBe(threadTaskStopAllPendingKey(envA, threadA, gen1));
 
     try {
       store.begin(registry, key1);
       expect(registry.get(store.isPendingAtom(key1))).toBe(true);
+      expect(registry.get(store.isPendingAtom(otherThreadKey))).toBe(false);
       expect(registry.get(store.isPendingAtom(replacementKey))).toBe(false);
       expect(registry.get(store.isPendingAtom(otherEnvKey))).toBe(false);
       expect(registry.get(store.isPendingAtom(stopAllKey))).toBe(false);
+      // Independent client registries never leak pending or feedback state.
+      expect(otherRegistry.get(store.isPendingAtom(key1))).toBe(false);
 
       const receipt = {
-        operationId: "94b1a75a-b872-4f90-ad16-88773835ae6e",
+        operationId: ThreadTaskRequestId.make("94b1a75a-b872-4f90-ad16-88773835ae6e"),
         revision: 1,
         selectionKind: "row" as const,
         settled: true,
@@ -946,8 +963,180 @@ describe("Thread Tasks cuts", () => {
       store.finish(registry, key1, { kind: "receipt", receipt });
       expect(registry.get(store.isPendingAtom(key1))).toBe(false);
       expect(registry.get(store.feedbackAtom(key1))).toEqual({ kind: "receipt", receipt });
+      expect(registry.get(store.feedbackAtom(otherThreadKey))).toBeNull();
       expect(registry.get(store.feedbackAtom(replacementKey))).toBeNull();
+      expect(otherRegistry.get(store.feedbackAtom(key1))).toBeNull();
       expect(classifyThreadTaskStopSummary(receipt)).toBe("refused");
+
+      // clearEnvironment only clears matching environmentId even when IDs contain colons.
+      store.finish(registry, otherEnvKey, { kind: "receipt", receipt });
+      store.clearEnvironment(registry, envA);
+      expect(registry.get(store.feedbackAtom(key1))).toBeNull();
+      expect(registry.get(store.feedbackAtom(otherEnvKey))).toEqual({ kind: "receipt", receipt });
+
+      // Error classification distinguishes lost transport replies from definite server rejections.
+      expect(
+        classifyThreadTaskActionError(
+          new EnvironmentRpcUnavailableError({ environmentId: envA, message: "Lost socket" }),
+        ),
+      ).toEqual({ kind: "ambiguous", reason: "unavailable" });
+      expect(
+        classifyThreadTaskActionError(
+          new ConnectionTransientError({ reason: "network", detail: "Lost network" }),
+        ),
+      ).toEqual({ kind: "ambiguous", reason: "unavailable" });
+      expect(
+        classifyThreadTaskActionError(
+          new EnvironmentAuthorizationError({
+            message: "Denied",
+            requiredScope: AuthOrchestrationOperateScope,
+          }),
+        ),
+      ).toEqual({ kind: "definite", reason: "permission_denied", retryable: false });
+      expect(
+        classifyThreadTaskActionError(
+          new ConnectionBlockedError({ reason: "authentication", detail: "Auth required" }),
+        ),
+      ).toEqual({ kind: "definite", reason: "authentication", retryable: false });
+      expect(
+        classifyThreadTaskActionError(
+          new PeerLinkThreadReadError({
+            reason: "expired",
+            label: "Studio",
+            message: "Link expired",
+          }),
+        ),
+      ).toEqual({ kind: "definite", reason: "expired", retryable: false });
+
+      // executeThreadTaskAction deduplicates while pending, replays lost replies with the same
+      // requestId, reconciles receipts from a cut, and mints new IDs for definite or fresh retries.
+      let seq = 0;
+      const nextId = () =>
+        ThreadTaskRequestId.make(`00000000-0000-4000-8000-${String(++seq).padStart(12, "0")}`);
+      const sentIds: string[] = [];
+      let releaseFirst!: (value: { readonly _tag: "Failure"; readonly error: unknown }) => void;
+      const firstRun = executeThreadTaskAction({
+        registry,
+        pendingStore: store,
+        environmentId: envA,
+        threadId: threadA,
+        selection: selection1,
+        createRequestId: nextId,
+        run: (payload) => {
+          sentIds.push(payload.requestId);
+          return new Promise((resolve) => {
+            releaseFirst = resolve;
+          });
+        },
+      });
+      // Concurrent duplicate on same (registry, env, thread, selection) is skipped.
+      expect(
+        await executeThreadTaskAction({
+          registry,
+          pendingStore: store,
+          environmentId: envA,
+          threadId: threadA,
+          selection: selection1,
+          createRequestId: nextId,
+          run: async () => ({ _tag: "Failure", error: new Error("unreachable") }),
+        }),
+      ).toEqual({ kind: "skipped" });
+
+      releaseFirst({
+        _tag: "Failure",
+        error: new EnvironmentRpcUnavailableError({ environmentId: envA, message: "Lost reply" }),
+      });
+      const firstOutcome = await firstRun;
+      expect(firstOutcome.kind).toBe("ambiguous");
+      expect(sentIds).toHaveLength(1);
+
+      // Reconciles an ambiguous feedback entry immediately if the cut already holds its receipt.
+      const cutWithReceipt: ThreadTasksState = {
+        ...initialThreadTasksState,
+        mode: "direct",
+        sync: { kind: "ready" },
+        cut: {
+          epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
+          revision: 2,
+          ownerAvailability: "complete",
+          complete: true,
+          ordered: [],
+          childrenByParent: new Map(),
+          rows: new Map(),
+          sources: new Map(),
+          receipts: new Map([
+            [
+              sentIds[0]! as ThreadTaskRequestId,
+              { ...receipt, operationId: sentIds[0]! as ThreadTaskRequestId },
+            ],
+          ]),
+          stopAll: null,
+        },
+      };
+      expect(
+        resolveThreadTaskFeedbackReceipt(cutWithReceipt, registry.get(store.feedbackAtom(key1)))
+          ?.operationId,
+      ).toBe(sentIds[0]);
+
+      // Retrying while ambiguous replays the EXACT SAME requestId.
+      const replayOutcome = await executeThreadTaskAction({
+        registry,
+        pendingStore: store,
+        environmentId: envA,
+        threadId: threadA,
+        selection: selection1,
+        createRequestId: nextId,
+        run: async (payload) => {
+          sentIds.push(payload.requestId);
+          return {
+            _tag: "Failure",
+            error: new ThreadTasksError({ reason: "unavailable" }),
+          };
+        },
+      });
+      expect(replayOutcome.kind).toBe("error");
+      expect(sentIds[1]).toBe(sentIds[0]);
+
+      // Definite failure clears ambiguity -> next retry mints a BRAND-NEW requestId with original generation.
+      const definiteRetry = await executeThreadTaskAction({
+        registry,
+        pendingStore: store,
+        environmentId: envA,
+        threadId: threadA,
+        selection: selection1,
+        createRequestId: nextId,
+        run: async (payload) => {
+          sentIds.push(payload.requestId);
+          expect(payload.selection).toEqual(selection1);
+          return { _tag: "Interrupted" };
+        },
+      });
+      expect(definiteRetry.kind).toBe("ambiguous");
+      expect(sentIds[2]).not.toBe(sentIds[1]);
+
+      // Explicit freshRequestId bypasses ambiguous replay and mints a new ID.
+      const freshRetry = await executeThreadTaskAction({
+        registry,
+        pendingStore: store,
+        environmentId: envA,
+        threadId: threadA,
+        selection: selection1,
+        freshRequestId: true,
+        createRequestId: nextId,
+        run: async (payload) => {
+          sentIds.push(payload.requestId);
+          return {
+            _tag: "Success",
+            value: {
+              version: 1,
+              receipt: { ...receipt, operationId: payload.requestId },
+            },
+          };
+        },
+      });
+      expect(freshRetry.kind).toBe("receipt");
+      expect(sentIds[3]).not.toBe(sentIds[2]);
+
       expect(
         canonicalThreadTaskTargets([
           { kind: "subagent", taskId: NodeId.make("b") },
@@ -960,6 +1149,7 @@ describe("Thread Tasks cuts", () => {
       ]);
     } finally {
       registry.dispose();
+      otherRegistry.dispose();
     }
   });
 });
@@ -1621,10 +1811,14 @@ describe("Thread Tasks environment atoms", () => {
           },
         );
 
-        const feedbackKey = threadTaskSelectionPendingKey(local.owner.environmentId, {
-          kind: "all",
-          actionSetStamp: "1".repeat(64),
-        });
+        const feedbackKey = threadTaskSelectionPendingKey(
+          local.owner.environmentId,
+          local.owner.threadId,
+          {
+            kind: "all",
+            actionSetStamp: "1".repeat(64),
+          },
+        );
         pendingStore.finish(registry, feedbackKey, { kind: "error", reason: "unavailable" });
         expect(registry.get(pendingStore.feedbackAtom(feedbackKey))).toEqual({
           kind: "error",
@@ -1722,7 +1916,11 @@ describe("Thread Tasks environment atoms", () => {
           expectedGeneration: "a".repeat(64),
         };
         const requestIdA = ThreadTaskRequestId.make("11111111-1111-4111-8111-111111111111");
-        const keyA = threadTaskSelectionPendingKey(local.owner.environmentId, selectionA);
+        const keyA = threadTaskSelectionPendingKey(
+          local.owner.environmentId,
+          local.owner.threadId,
+          selectionA,
+        );
 
         // Lost transport response is classified ambiguous; definite errors distinguish retryable vs non-retryable.
         expect(
@@ -1885,7 +2083,11 @@ describe("Thread Tasks environment atoms", () => {
           locator: { kind: "run" as const, runId: RunId.make("run-queued-b") },
           expectedGeneration: "b".repeat(64),
         };
-        const keyB = threadTaskSelectionPendingKey(local.owner.environmentId, selectionB);
+        const keyB = threadTaskSelectionPendingKey(
+          local.owner.environmentId,
+          local.owner.threadId,
+          selectionB,
+        );
         pendingStore.finish(registry, keyB, {
           kind: "ambiguous",
           request: {

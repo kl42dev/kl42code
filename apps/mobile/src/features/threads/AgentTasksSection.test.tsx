@@ -666,7 +666,7 @@ describe("AgentTasksSection fixtures and interactions", () => {
     expect(queuedRowA?.control.kind).toBe("row");
     if (!queuedRowA || queuedRowA.control.kind !== "row") throw new Error("missing queued row");
     const selectionA = queuedRowA.control;
-    const keyA = `row:${owner.environmentId}:${selectionA.expectedGeneration}:${selectionA.action}`;
+    const keyA = threadTaskSelectionPendingKey(owner.environmentId, owner.threadId, selectionA);
     const requestIdA = "11111111-1111-4111-8111-111111111111";
 
     // Build a later cut where the same row has a newer generation B.
@@ -1359,7 +1359,11 @@ describe("AgentTasksSection fixtures and interactions", () => {
     // 1. Stop all announces its submitted outcome on iOS VoiceOver.
     const stopAllReceipt = threadTaskStopReceiptFixtures.history.receipts[0]!;
     mocks.applyTaskAction.mockImplementationOnce(async (input) => {
-      const pendingKey = threadTaskSelectionPendingKey(input.environmentId, input.selection);
+      const pendingKey = threadTaskSelectionPendingKey(
+        input.environmentId,
+        input.threadId,
+        input.selection,
+      );
       registry.set(
         feedbackByKeyAtom,
         new Map([[pendingKey, { kind: "receipt", receipt: stopAllReceipt }]]),

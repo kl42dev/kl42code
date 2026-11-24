@@ -358,6 +358,7 @@ function RemoteSubagentRow(props: {
   );
   const stopPending = useIsThreadTaskActionPending(
     props.parentRef.environmentId,
+    props.parentRef.threadId,
     useExactStop ? selection : null,
   );
   const dispatchTaskAction = useDispatchThreadTaskAction();
@@ -374,8 +375,8 @@ function RemoteSubagentRow(props: {
       threadId: props.parentRef.threadId,
       selection: capturedSelection,
     });
-    if (result === null) return;
-    if (result.status === "error") {
+    if (result.kind === "skipped") return;
+    if (result.kind === "ambiguous" || result.kind === "error") {
       toastManager.add({
         type: "error",
         title: gt("Could not stop subagent"),
@@ -383,7 +384,7 @@ function RemoteSubagentRow(props: {
       });
       return;
     }
-    if (result.receipt && receiptNeedsTargetDetail(result.receipt)) {
+    if (receiptNeedsTargetDetail(result.receipt)) {
       const summary = presentThreadTaskStopSummary(result.receipt, m);
       const outcome = await resolveReceiptOutcome({
         environmentId: props.parentRef.environmentId,
@@ -699,6 +700,7 @@ function ThreadRelationshipListRow(props: {
   );
   const exactStopPending = useIsThreadTaskActionPending(
     props.environmentId,
+    props.currentThreadId,
     useExactStop ? taskSelection : null,
   );
   const dispatchTaskAction = useDispatchThreadTaskAction();
@@ -749,8 +751,8 @@ function ThreadRelationshipListRow(props: {
       threadId: props.currentThreadId,
       selection: capturedSelection,
     });
-    if (result === null) return;
-    if (result.status === "error") {
+    if (result.kind === "skipped") return;
+    if (result.kind === "ambiguous" || result.kind === "error") {
       toastManager.add({
         type: "error",
         title: isWorkflow ? gt("Could not stop workflow") : gt("Could not stop subagent"),
@@ -758,7 +760,7 @@ function ThreadRelationshipListRow(props: {
       });
       return;
     }
-    if (result.receipt && receiptNeedsTargetDetail(result.receipt)) {
+    if (receiptNeedsTargetDetail(result.receipt)) {
       const summary = presentThreadTaskStopSummary(result.receipt, m);
       const outcome = await resolveReceiptOutcome({
         environmentId: props.environmentId,

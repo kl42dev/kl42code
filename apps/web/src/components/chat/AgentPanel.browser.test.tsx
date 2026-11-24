@@ -125,6 +125,7 @@ vi.mock(import("~/hooks/useThreadActionMenu"), () => ({
 import { render } from "../../../test/render";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import { selectActiveRightPanel, useRightPanelStore } from "../../rightPanelStore";
+import { AppAtomRegistryProvider } from "../../rpc/atomRegistry";
 import {
   clearPendingThreadTaskActionsForTests,
   ThreadTasksOverrideProvider,
@@ -497,19 +498,21 @@ it("drives direct fixtures, immediate Stop all and row actions, OMP inspector, s
   };
 
   await using screen = await render(
-    <ThreadTasksOverrideProvider value={override}>
-      <div style={{ height: 480, width: 360 }}>
-        <AgentPanel
-          threadRef={threadRef}
-          config={null}
-          projectPath={null}
-          environmentLabel="Local"
-          compactDisabled
-          compactTarget={null}
-          onCompact={() => undefined}
-        />
-      </div>
-    </ThreadTasksOverrideProvider>,
+    <AppAtomRegistryProvider>
+      <ThreadTasksOverrideProvider value={override}>
+        <div style={{ height: 480, width: 360 }}>
+          <AgentPanel
+            threadRef={threadRef}
+            config={null}
+            projectPath={null}
+            environmentLabel="Local"
+            compactDisabled
+            compactTarget={null}
+            onCompact={() => undefined}
+          />
+        </div>
+      </ThreadTasksOverrideProvider>
+    </AppAtomRegistryProvider>,
     { router: "/local-owner/thread" },
   );
 
@@ -917,31 +920,33 @@ it("resets Recent stops history, target details, and Stop all feedback on access
       readonly actionsSupported: boolean;
     },
   ) => (
-    <ThreadTasksOverrideProvider
-      value={{
-        getDirectState: () => tasksState,
-        getReadAccess: () => access,
-        isActionAllowed: () => access.actionsSupported,
-        dispatchAction: async () => ({
-          _tag: "Success",
-          value: {
-            version: 1,
-            receipt: threadTaskStopReceiptFixtures.history.receipts[0],
-          },
-        }),
-        fetchStopPage,
-      }}
-    >
-      <AgentPanel
-        threadRef={threadRef}
-        config={null}
-        projectPath={null}
-        environmentLabel="Local"
-        compactDisabled
-        compactTarget={null}
-        onCompact={() => undefined}
-      />
-    </ThreadTasksOverrideProvider>
+    <AppAtomRegistryProvider>
+      <ThreadTasksOverrideProvider
+        value={{
+          getDirectState: () => tasksState,
+          getReadAccess: () => access,
+          isActionAllowed: () => access.actionsSupported,
+          dispatchAction: async () => ({
+            _tag: "Success",
+            value: {
+              version: 1,
+              receipt: threadTaskStopReceiptFixtures.history.receipts[0],
+            },
+          }),
+          fetchStopPage,
+        }}
+      >
+        <AgentPanel
+          threadRef={threadRef}
+          config={null}
+          projectPath={null}
+          environmentLabel="Local"
+          compactDisabled
+          compactTarget={null}
+          onCompact={() => undefined}
+        />
+      </ThreadTasksOverrideProvider>
+    </AppAtomRegistryProvider>
   );
 
   await using screen = await render(

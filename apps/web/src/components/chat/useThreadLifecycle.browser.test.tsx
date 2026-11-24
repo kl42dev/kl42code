@@ -87,6 +87,7 @@ vi.mock(import("../../state/orchestration"), async (importOriginal) => {
 });
 
 import { render } from "../../../test/render";
+import { AppAtomRegistryProvider } from "../../rpc/atomRegistry";
 import {
   clearPendingThreadTaskActionsForTests,
   ThreadTasksOverrideProvider,
@@ -500,18 +501,20 @@ it("dispatches exact Force stop from the unresponsive run banner, surfaces stale
     tasksState: ThreadTasksState,
     forceStopProvenGeneration?: ThreadTaskGeneration | null,
   ) => (
-    <ToastProvider timeout={0}>
-      <ThreadTasksOverrideProvider value={makeOverride(tasksState)}>
-        <RestoreBranchHarness
-          thread={thread}
-          currentRouteThreadKeyRef={{ current: thread.routeThreadKey }}
-          refreshGitStatus={() => undefined}
-          focusComposer={() => undefined}
-          serverConfig={serverConfig}
-          {...(forceStopProvenGeneration === undefined ? {} : { forceStopProvenGeneration })}
-        />
-      </ThreadTasksOverrideProvider>
-    </ToastProvider>
+    <AppAtomRegistryProvider>
+      <ToastProvider timeout={0}>
+        <ThreadTasksOverrideProvider value={makeOverride(tasksState)}>
+          <RestoreBranchHarness
+            thread={thread}
+            currentRouteThreadKeyRef={{ current: thread.routeThreadKey }}
+            refreshGitStatus={() => undefined}
+            focusComposer={() => undefined}
+            serverConfig={serverConfig}
+            {...(forceStopProvenGeneration === undefined ? {} : { forceStopProvenGeneration })}
+          />
+        </ThreadTasksOverrideProvider>
+      </ToastProvider>
+    </AppAtomRegistryProvider>
   );
 
   // Without a same-observation generation proof, even an exact-capable server mounts no targeted Tasks stream and keeps legacy Force stop.

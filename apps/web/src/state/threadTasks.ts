@@ -7,22 +7,28 @@ import {
 import {
   canonicalThreadTaskTargets,
   createThreadTasksEnvironmentAtoms,
+  executeThreadTaskAction,
   initialThreadTasksState,
   receiptNeedsTargetDetail,
   selectThreadTaskReceiptTargetOutcome,
+  sharedThreadTaskPendingStore,
+  threadTaskSelectionPendingKey,
+  type ExecuteThreadTaskActionOutcome,
+  type ThreadTaskActionFeedback,
   type ThreadTasksReadAccess,
   type ThreadTasksState,
 } from "@t3tools/client-runtime/state/thread-tasks";
-import type {
-  ApplyThreadTaskActionResultV1,
-  EnvironmentId,
-  GetThreadTaskStopInputV1,
-  ThreadId,
-  ThreadTaskLocator,
-  ThreadTaskSelectionV1,
-  ThreadTaskStopPageV1,
-  ThreadTaskStopSummaryV1,
-  ThreadTasksRowV1,
+import {
+  ThreadTaskRequestId,
+  type ApplyThreadTaskActionResultV1,
+  type EnvironmentId,
+  type GetThreadTaskStopInputV1,
+  type ThreadId,
+  type ThreadTaskLocator,
+  type ThreadTaskSelectionV1,
+  type ThreadTaskStopPageV1,
+  type ThreadTaskStopSummaryV1,
+  type ThreadTasksRowV1,
 } from "@t3tools/contracts";
 import { Atom, type AtomRegistry } from "effect/reactivity";
 import { msg } from "gt-react";
@@ -35,12 +41,7 @@ import { randomUUID } from "../lib/utils";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { serverEnvironment } from "./server";
 import { useAtomCommand } from "./use-atom-command";
-import {
-  presentThreadTaskOutcome,
-  threadTaskPendingKey,
-  type ThreadTaskPendingKey,
-} from "../components/chat/agentTasks.logic";
-import { createThreadTaskDispatchTracker } from "./threadTasksStream";
+import { presentThreadTaskOutcome } from "../components/chat/agentTasks.logic";
 
 const threadTasksEnvironment = createThreadTasksEnvironmentAtoms(connectionAtomRuntime);
 
@@ -52,8 +53,6 @@ const FALSE_PERMISSION_ATOM = Atom.make(false).pipe(
   Atom.withLabel("web-thread-tasks:permission-false"),
 );
 
-const FALSE_PENDING_ATOM = Atom.make(false).pipe(Atom.withLabel("web-thread-tasks:pending-false"));
-
 const EMPTY_READ_ACCESS: ThreadTasksReadAccess = {
   readable: false,
   accessKey: null,
@@ -64,24 +63,7 @@ const EMPTY_READ_ACCESS_ATOM = Atom.make<ThreadTasksReadAccess>(EMPTY_READ_ACCES
   Atom.withLabel("web-thread-tasks:read-access-empty"),
 );
 
-/**
- * Per-key pending atoms so clicking Stop on one row/thread never wakes unrelated rows or threads.
- * Tracks owning registries so isolated test registries and the app registry both clear cleanly.
- */
-const activePendingRegistries = new Map<ThreadTaskPendingKey, AtomRegistry.AtomRegistry>();
-const dispatchTracker = createThreadTaskDispatchTracker(randomUUID);
-
-const pendingActionAtomByKey = Atom.family((key: ThreadTaskPendingKey) =>
-  Atom.make(false).pipe(Atom.withLabel(`web-thread-tasks:pending:${key}`)),
-);
-
-export interface ThreadTaskDispatchOutcome {
-  readonly status: "receipt" | "error";
-  readonly requestId?: string | undefined;
-  readonly ambiguous?: boolean | undefined;
-  readonly receipt?: ApplyThreadTaskActionResultV1["receipt"] | undefined;
-  readonly errorMessage?: string | undefined;
-}
+export type ThreadTaskDispatchOutcome = ExecuteThreadTaskActionOutcome;
 
 export interface ThreadTasksOverride {
   readonly transport?: ReturnType<typeof createThreadTasksEnvironmentAtoms>;
@@ -106,7 +88,7 @@ export interface ThreadTasksOverride {
   readonly dispatchAction?: (input: {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
-    readonly requestId: string;
+    readonly requestId: ThreadTaskRequestId;
     readonly selection: ThreadTaskSelectionV1;
   }) => Promise<
     | { readonly _tag: "Success"; readonly value: ApplyThreadTaskActionResultV1 }
@@ -125,56 +107,39 @@ const ThreadTasksContext = createContext<ThreadTasksOverride | null>(null);
 
 export const ThreadTasksOverrideProvider = ThreadTasksContext.Provider;
 
-function setPendingAction(
-  registry: AtomRegistry.AtomRegistry,
-  key: ThreadTaskPendingKey,
-  pending: boolean,
+export function clearPendingThreadTaskActionsForTests(
+  registry: AtomRegistry.AtomRegistry = appAtomRegistry,
 ) {
-  if (pending) {
-    activePendingRegistries.set(key, registry);
-  } else {
-    activePendingRegistries.delete(key);
-  }
-  const atom = pendingActionAtomByKey(key);
-  if (registry.get(atom) !== pending) {
-    registry.set(atom, pending);
-  }
+  sharedThreadTaskPendingStore.reset(registry);
 }
 
-export function clearPendingThreadTaskActionsForTests() {
-  for (const [key, registry] of activePendingRegistries) {
-    registry.set(pendingActionAtomByKey(key), false);
-  }
-  activePendingRegistries.clear();
-  dispatchTracker.clear();
-}
-
-export function reconcileAmbiguousThreadTaskReceipt(
-  state: ThreadTasksState,
-  environmentId: EnvironmentId,
-  selection: ThreadTaskSelectionV1 | null,
-  ambiguousRequestId?: string | null,
-): ThreadTaskStopSummaryV1 | null {
-  if (ambiguousRequestId) {
-    const byId = state.cut?.receipts.get(ambiguousRequestId) ?? null;
-    if (byId !== null) return byId;
-  }
-  if (selection === null) return null;
-  return dispatchTracker.peekReconciledReceipt(
-    threadTaskPendingKey(environmentId, selection),
-    state,
-  );
+function isThreadTaskActionFeedback(value: unknown): value is ThreadTaskActionFeedback {
+  return typeof value === "object" && value !== null && "kind" in value;
 }
 
 export function useIsThreadTaskActionPending(
   environmentId: EnvironmentId,
+  threadId: ThreadId | null,
   selection: ThreadTaskSelectionV1 | null,
 ): boolean {
-  const atom =
-    selection === null
-      ? FALSE_PENDING_ATOM
-      : pendingActionAtomByKey(threadTaskPendingKey(environmentId, selection));
-  return useAtomValue(atom) === true;
+  const key =
+    threadId === null || selection === null
+      ? null
+      : threadTaskSelectionPendingKey(environmentId, threadId, selection);
+  return useAtomValue(sharedThreadTaskPendingStore.isPendingAtom(key)) === true;
+}
+
+export function useThreadTaskActionFeedback(
+  environmentId: EnvironmentId,
+  threadId: ThreadId | null,
+  selection: ThreadTaskSelectionV1 | null,
+): ThreadTaskActionFeedback | null {
+  const key =
+    threadId === null || selection === null
+      ? null
+      : threadTaskSelectionPendingKey(environmentId, threadId, selection);
+  const value = useAtomValue(sharedThreadTaskPendingStore.feedbackAtom(key));
+  return isThreadTaskActionFeedback(value) ? value : null;
 }
 
 function isThreadTasksState(value: unknown): value is ThreadTasksState {
@@ -332,12 +297,6 @@ export function useThreadTaskActionPermission(
     : live === true;
 }
 
-function formatThreadTaskError(error: unknown): string | undefined {
-  const raw = error instanceof Error ? error.message : String(error);
-  const trimmed = raw.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
 export function useDispatchThreadTaskAction() {
   const override = useContext(ThreadTasksContext);
   const registry = useContext(RegistryContext) ?? appAtomRegistry;
@@ -350,79 +309,39 @@ export function useDispatchThreadTaskAction() {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
     readonly selection: ThreadTaskSelectionV1;
-    readonly requestId?: string;
+    readonly requestId?: ThreadTaskRequestId;
     readonly freshRequestId?: boolean;
-  }): Promise<ThreadTaskDispatchOutcome | null> => {
-    const pendingKey = threadTaskPendingKey(input.environmentId, input.selection);
-    if (activePendingRegistries.has(pendingKey)) {
-      return null;
-    }
-    const requestId = dispatchTracker.resolveRequestId({
-      pendingKey,
+  }): Promise<ThreadTaskDispatchOutcome> =>
+    executeThreadTaskAction({
+      registry,
       environmentId: input.environmentId,
       threadId: input.threadId,
       selection: input.selection,
-      ...(input.requestId === undefined ? {} : { explicitRequestId: input.requestId }),
+      ...(input.requestId === undefined ? {} : { requestId: input.requestId }),
       ...(input.freshRequestId === undefined ? {} : { freshRequestId: input.freshRequestId }),
-    });
-    setPendingAction(registry, pendingKey, true);
-    if (override?.dispatchAction !== undefined) {
-      const result = await override.dispatchAction({
-        environmentId: input.environmentId,
-        threadId: input.threadId,
-        requestId,
-        selection: input.selection,
-      });
-      setPendingAction(registry, pendingKey, false);
-      if (result._tag === "Success") {
-        dispatchTracker.recordSuccess(pendingKey);
-        return { status: "receipt", requestId, receipt: result.value.receipt };
-      }
-      const { ambiguous } = dispatchTracker.recordFailure({
-        pendingKey,
-        environmentId: input.environmentId,
-        threadId: input.threadId,
-        selection: input.selection,
-        requestId,
-        error: result.error,
-      });
-      return {
-        status: "error",
-        requestId,
-        ambiguous,
-        errorMessage: formatThreadTaskError(result.error),
-      };
-    }
-    const result = await runCommand({
-      environmentId: input.environmentId,
-      input: {
-        threadId: input.threadId,
-        requestId,
-        selection: input.selection,
+      createRequestId: () => ThreadTaskRequestId.make(randomUUID()),
+      run: async (payload) => {
+        if (override?.dispatchAction !== undefined) {
+          return override.dispatchAction({
+            environmentId: input.environmentId,
+            threadId: payload.threadId,
+            requestId: payload.requestId,
+            selection: payload.selection,
+          });
+        }
+        const result = await runCommand({
+          environmentId: input.environmentId,
+          input: payload,
+        });
+        if (result._tag === "Success") {
+          return { _tag: "Success", value: result.value };
+        }
+        if (isAtomCommandInterrupted(result)) {
+          return { _tag: "Interrupted" };
+        }
+        return { _tag: "Failure", error: squashAtomCommandFailure(result) };
       },
     });
-    setPendingAction(registry, pendingKey, false);
-    if (result._tag === "Success") {
-      dispatchTracker.recordSuccess(pendingKey);
-      return { status: "receipt", requestId, receipt: result.value.receipt };
-    }
-    if (isAtomCommandInterrupted(result)) return null;
-    const error = squashAtomCommandFailure(result);
-    const { ambiguous } = dispatchTracker.recordFailure({
-      pendingKey,
-      environmentId: input.environmentId,
-      threadId: input.threadId,
-      selection: input.selection,
-      requestId,
-      error,
-    });
-    return {
-      status: "error",
-      requestId,
-      ambiguous,
-      errorMessage: formatThreadTaskError(error),
-    };
-  };
 }
 
 export function useFetchThreadTaskStopPage() {

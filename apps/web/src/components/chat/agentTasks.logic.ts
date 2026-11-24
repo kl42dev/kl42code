@@ -1,14 +1,12 @@
 import type { MessageResolver } from "~/i18n/messages";
 import type { ThreadTasksView } from "@t3tools/client-runtime/state/thread-tasks";
 import type {
-  EnvironmentId,
   OrchestrationV2Subagent,
   ProviderDriverKind,
   RunId,
   ThreadTaskAction,
   ThreadTaskKey,
   ThreadTaskOutcomeV1,
-  ThreadTaskSelectionV1,
   ThreadTaskStopSummaryV1,
   ThreadTaskStopTargetV1,
   ThreadTasksAvailability,
@@ -29,8 +27,8 @@ const CLAUDE_COMPATIBLE_WORKFLOW_DRIVERS: ReadonlySet<string> = new Set(["claude
 const LEGACY_NATIVE_STOP_DRIVERS: ReadonlySet<string> = new Set(["claudeAgent", "omp", "omlx"]);
 
 /**
- * Legacy Lineage subagent Stop eligibility used only when `threadTaskActionsV1` is absent.
- * Once `threadTaskActionsV1` is advertised, callers must use `resolveLineageStopEligibility` only.
+ * Legacy Lineage subagent Stop eligibility used only when exact Tasks actions or same-observation
+ * generation proof are absent. Once both are present, callers must use `resolveExactSubagentTaskAction` only.
  */
 export function isLegacyLineageSubagentStopEligible(input: {
   readonly canOperate: boolean;
@@ -73,17 +71,6 @@ export function isLegacyLineageWorkflowStopEligible(input: {
     input.driver !== undefined &&
     CLAUDE_COMPATIBLE_WORKFLOW_DRIVERS.has(input.driver)
   );
-}
-
-export type ThreadTaskPendingKey = string;
-
-export function threadTaskPendingKey(
-  environmentId: EnvironmentId,
-  selection: ThreadTaskSelectionV1,
-): ThreadTaskPendingKey {
-  return selection.kind === "all"
-    ? `${environmentId}:all:${selection.actionSetStamp}`
-    : `${environmentId}:${selection.expectedGeneration}:${selection.action}`;
 }
 
 /**

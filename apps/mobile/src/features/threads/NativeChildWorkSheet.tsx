@@ -299,7 +299,7 @@ function NativeChildStopControl(props: {
   const currentPendingKey =
     props.taskSelection === null
       ? null
-      : threadTaskSelectionPendingKey(props.environmentId, props.taskSelection);
+      : threadTaskSelectionPendingKey(props.environmentId, props.threadId, props.taskSelection);
   const [lastSubmitted, setLastSubmitted] = useState<{
     readonly authorityKey: string;
     readonly pendingKey: string;
@@ -397,7 +397,7 @@ function NativeChildStopControl(props: {
       if (selection === null || props.authorityKey === null || taskPending) return;
       setLastSubmitted({
         authorityKey: props.authorityKey,
-        pendingKey: threadTaskSelectionPendingKey(props.environmentId, selection),
+        pendingKey: threadTaskSelectionPendingKey(props.environmentId, props.threadId, selection),
         selection,
       });
       const outcome = await applyTaskAction({
@@ -437,7 +437,11 @@ function NativeChildStopControl(props: {
       return;
     setLastSubmitted({
       authorityKey: props.authorityKey,
-      pendingKey: threadTaskSelectionPendingKey(props.environmentId, retryAction.selection),
+      pendingKey: threadTaskSelectionPendingKey(
+        props.environmentId,
+        props.threadId,
+        retryAction.selection,
+      ),
       selection: retryAction.selection,
     });
     const outcome = await applyTaskAction({
