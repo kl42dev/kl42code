@@ -59,12 +59,18 @@ const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
 });
 const now = DateTime.makeUnsafe("2026-01-01T00:00:00Z");
 
-function setup(sessionId: string): AcpSessionRuntime.AcpSessionRuntimeStartResult {
+function setup(
+  sessionId: string,
+  resumeOnly = false,
+): AcpSessionRuntime.AcpSessionRuntimeStartResult {
   return {
     sessionId,
     initializeResult: {
       protocolVersion: 2,
-      agentCapabilities: { loadSession: true, sessionCapabilities: { fork: {} } },
+      agentCapabilities: {
+        loadSession: !resumeOnly,
+        sessionCapabilities: { fork: {}, resume: {} },
+      },
     },
     sessionSetupResult: { sessionId },
     modelConfigId: undefined,
@@ -73,6 +79,7 @@ function setup(sessionId: string): AcpSessionRuntime.AcpSessionRuntimeStartResul
 
 const open = Effect.fnUntraced(function* (options?: {
   readonly initialPolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly resumeOnly?: boolean;
   readonly refusePrompt?: () => boolean;
   readonly onLoad?: (sessionId: string) => Effect.Effect<void, EffectAcpErrors.AcpError>;
   readonly onFork?: (elicit: Elicitation) => Effect.Effect<void, EffectAcpErrors.AcpError>;
@@ -121,13 +128,13 @@ const open = Effect.fnUntraced(function* (options?: {
     handleExtNotification: () => Effect.void,
     handleUnknownExtRequest: () => Effect.void,
     handleUnknownExtNotification: () => Effect.void,
-    initialize: () => Effect.succeed(setup("sess-a").initializeResult),
+    initialize: () => Effect.succeed(setup("sess-a", options?.resumeOnly).initializeResult),
     start: () =>
       Effect.sync(() => {
         if (starts++ > 0 && options?.startReplacementId !== undefined) {
           activeSid = options.startReplacementId;
         }
-        return setup(activeSid);
+        return setup(activeSid, options?.resumeOnly);
       }),
     getEvents: () => Stream.empty,
     drainEvents: Effect.void,
@@ -138,21 +145,21 @@ const open = Effect.fnUntraced(function* (options?: {
       (options?.onLoad?.(sid) ?? Effect.void).pipe(
         Effect.map(() => {
           activeSid = sid;
-          return setup(sid);
+          return setup(sid, options?.resumeOnly);
         }),
       ),
     resumeSession: (sid) =>
       (options?.onLoad?.(sid) ?? Effect.void).pipe(
         Effect.map(() => {
           activeSid = sid;
-          return setup(sid);
+          return setup(sid, options?.resumeOnly);
         }),
       ),
     forkSession: (sid) =>
       Effect.suspend(() => options?.onFork?.(elicit) ?? Effect.void).pipe(
         Effect.map(() => {
           activeSid = sid + "-fork";
-          return setup(activeSid);
+          return setup(activeSid, options?.resumeOnly);
         }),
       ),
     listSessions: () => Effect.succeed({ sessions: [] }),
@@ -929,17 +936,16 @@ it.effect(
         answers: Record<string, string | ReadonlyArray<string>>,
       ) =>
         Effect.gen(function* () {
-          const cardFiber = yield* fixture.runtime.events
-            .pipe(
-              Stream.filter(
-                (event) =>
-                  event.type === "turn_item.updated" &&
-                  event.turnItem.type === "user_input_request" &&
-                  event.turnItem.status === "waiting",
-              ),
-              Stream.runHead,
-            )
-            .pipe(Effect.forkScoped({ startImmediately: true }));
+          const cardFiber = yield* fixture.runtime.events.pipe(
+            Stream.filter(
+              (event) =>
+                event.type === "turn_item.updated" &&
+                event.turnItem.type === "user_input_request" &&
+                event.turnItem.status === "waiting",
+            ),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          );
           const reqFiber = yield* fixture
             .askMcpForm(key, schema)
             .pipe(Effect.forkScoped({ startImmediately: true }));
@@ -1015,5 +1021,77 @@ it.effect(
         { decision: "Approve" },
       );
       assert.deepEqual(emptyAlias.reply, { action: "cancel" });
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([false, true] as const)(
+  "cancels parked requests when a post-reply wake activation is interrupted or its offer is cleared (P2-1 bullet 2, resumeOnly=%s)",
+  (resumeOnly) =>
+    Effect.gen(function* () {
+      const afterReplyEntered = yield* Deferred.make<void>();
+      const afterReplyRelease = yield* Deferred.make<void>();
+      let waitAfterReply = false;
+      const fixture = yield* open({
+        resumeOnly,
+        onLoad: (sid) =>
+          Effect.sync(() => {
+            waitAfterReply = sid === "sess-a";
+          }),
+        onReadContext: () => {
+          if (!waitAfterReply) return Effect.void;
+          waitAfterReply = false;
+          return Deferred.succeed(afterReplyEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(afterReplyRelease)),
+          );
+        },
+      });
+      yield* fixture.update({
+        sessionId: "sess-a",
+        update: { sessionUpdate: "state_update", state: "running" },
+      });
+      const offer = fixture.offers[0]!;
+      assert.ok(Option.isSome(yield* offer.dispatchIfCurrent!(Effect.void)));
+      yield* fixture.runtime.resumeThread({
+        providerThread: fixture.otherThread,
+        modelSelection,
+        runtimePolicy,
+      });
+      const wake = yield* fixture.runtime
+        .startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread: fixture.thread,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: 2,
+            messageCreatedBy: "agent",
+            messageCreationSource: "provider",
+          }),
+        )
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(afterReplyEntered);
+      const parked = yield* fixture
+        .requestApproval("sess-a")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      assert.equal(parked.pollUnsafe(), undefined);
+
+      yield* Fiber.interrupt(wake);
+      yield* offer.clearIfCurrent!();
+      const poll = parked.pollUnsafe();
+      assert.ok(poll !== undefined && Exit.isSuccess(poll));
+      assert.deepEqual(poll.value.outcome, { outcome: "cancelled" });
+
+      // Also verify clearing an ordinary detached offer resolves its parked waiter with cancel.
+      const fixture2 = yield* open({ resumeOnly });
+      const detached = yield* fixture2
+        .requestApproval("sess-a")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      assert.equal(fixture2.offers.length, 1);
+      assert.equal(detached.pollUnsafe(), undefined);
+      yield* fixture2.offers[0]!.clearIfCurrent!();
+      const detachedReply = yield* Fiber.join(detached);
+      assert.deepEqual(detachedReply.outcome, { outcome: "cancelled" });
+      assert.equal(yield* fixture2.runtime.hasPendingBackgroundWork!, false);
     }).pipe(Effect.provide(layer)),
 );
