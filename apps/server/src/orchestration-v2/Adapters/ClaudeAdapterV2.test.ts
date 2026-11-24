@@ -5540,6 +5540,212 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           assert.equal(turnThresholds.at(-1), 90_000);
         }).pipe(Effect.provide(services)),
     );
+
+    it.effect.each([
+      {
+        name: "1M opus with canonical assistant model and [1m] modelUsage",
+        selected: {
+          ...CLAUDE_TEST_MODEL_SELECTION,
+          model: "claude-opus-4-6",
+          options: [{ id: "contextWindow", value: "1m" }],
+        },
+        apiModelId: "claude-opus-4-6[1m]",
+        assistantModel: "claude-opus-4-6",
+        usageKey: "claude-opus-4-6[1m]",
+        window: 1_000_000,
+        shareBps: 9_000,
+        launch: "933000",
+        at: 900_000,
+      },
+      {
+        name: "1M sonnet with dated assistant model and canonical modelUsage",
+        selected: {
+          ...CLAUDE_TEST_MODEL_SELECTION,
+          model: "claude-sonnet-4-6",
+          options: [{ id: "contextWindow", value: "1m" }],
+        },
+        apiModelId: "claude-sonnet-4-6[1m]",
+        assistantModel: "claude-sonnet-4-6-20260514",
+        usageKey: "claude-sonnet-4-6",
+        window: 1_000_000,
+        shareBps: 9_000,
+        launch: "933000",
+        at: 900_000,
+      },
+      {
+        name: "200K sonnet with dated assistant model and dated modelUsage",
+        selected: {
+          ...CLAUDE_TEST_MODEL_SELECTION,
+          model: "claude-sonnet-4-6",
+          options: [{ id: "contextWindow", value: "200k" }],
+        },
+        apiModelId: "claude-sonnet-4-6",
+        assistantModel: "claude-sonnet-4-6-20260514",
+        usageKey: "claude-sonnet-4-6-20260514",
+        window: 200_000,
+        shareBps: 5_000,
+        launch: "133000",
+        at: 100_000,
+      },
+    ])("learns the Claude context window for 1M and dated models ($name)", (row) =>
+      Effect.gen(function* () {
+        const modelQualification: ClaudeAdapterV2.ClaudeContextPolicyQualification = {
+          ...qualification,
+          models: new Map([
+            ...qualification.models,
+            [row.apiModelId, new Set([200_000, 1_000_000])],
+          ]),
+        };
+        const harness = yield* makeWakeHarnessWithOptions({
+          contextPolicyQualification: Effect.succeed(modelQualification),
+          readContextPolicy: () =>
+            Effect.succeed(enabled(row.apiModelId, Number(row.launch), row.at)),
+          freshQueueOnReopen: true,
+          close: Queue.shutdown,
+        });
+        const now = yield* DateTime.now;
+        const desired = policy(1, share(row.shareBps), { modelSelection: row.selected });
+        yield* harness.runtime.startTurn(turn(harness, now, 1, desired));
+        assert.isUndefined(launchWindow(harness.getOpenedOptions()));
+        yield* harness.offerAndWait(
+          claudeSdkFrame({
+            ...wakeTurnInit,
+            model: row.assistantModel,
+            claude_code_version: version,
+          }),
+        );
+        yield* harness.offerAndWait(
+          makeAssistantTextFrame({
+            uuid: "00000000-0000-4000-8000-000000001301",
+            text: "Observed model window.",
+            model: row.assistantModel,
+          }),
+        );
+        yield* result(harness, 1, {
+          [row.usageKey]: {
+            inputTokens: 75_000,
+            outputTokens: 1,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0,
+            contextWindow: row.window,
+            maxOutputTokens: 32_000,
+          },
+        });
+        assert.equal(binding(harness)?.basis.windowTokens, row.window);
+        assert.deepEqual(binding(harness)?.result, { status: "pending", reason: "safeSession" });
+
+        yield* harness.runtime.startTurn(turn(harness, now, 2, desired));
+        yield* result(harness, 2);
+        assert.lengthOf(harness.openedQueries, 2);
+        assert.equal(launchWindow(harness.getOpenedOptions()), row.launch);
+        assert.deepEqual(binding(harness)?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: row.at },
+        });
+      }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "keeps oMLX window observation exact and refuses [1m] usage keys for 200K Claude selections",
+      () =>
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const claude200k = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "claude-sonnet-4-6",
+            options: [{ id: "contextWindow", value: "200k" }],
+          };
+          const claudeHarness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(qualification),
+          });
+          yield* claudeHarness.runtime.startTurn(
+            turn(claudeHarness, now, 1, policy(1, share(5_000), { modelSelection: claude200k })),
+          );
+          yield* claudeHarness.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "claude-sonnet-4-6",
+              claude_code_version: version,
+            }),
+          );
+          yield* claudeHarness.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001302",
+              text: "200K turn.",
+              model: "claude-sonnet-4-6",
+            }),
+          );
+          yield* result(claudeHarness, 1, {
+            "claude-sonnet-4-6[1m]": {
+              inputTokens: 75_000,
+              outputTokens: 1,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+              webSearchRequests: 0,
+              costUSD: 0,
+              contextWindow: 1_000_000,
+              maxOutputTokens: 32_000,
+            },
+          });
+          assert.deepEqual(binding(claudeHarness)?.result, {
+            status: "pending",
+            reason: "unknownWindow",
+          });
+
+          const omlxSelected = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "fixture-omlx[1m]",
+            options: [],
+          };
+          const endpoint = "http://omlx.invalid:8000";
+          const omlxHarness = yield* makeWakeHarnessWithOptions({
+            driver: T3_INSTRUCTION_DRIVERS.omlx,
+            modelCatalog: Effect.succeed({ models: [] }),
+            pinTierModelsToSelected: true,
+            providerFlagSettings: { env: { ANTHROPIC_BASE_URL: endpoint } },
+            contextPolicyQualification: Effect.succeed({
+              ...qualification,
+              endpoint,
+              models: new Map([["fixture-omlx[1m]", new Set([200_000])]]),
+            }),
+          });
+          yield* omlxHarness.runtime.startTurn(
+            turn(omlxHarness, now, 1, policy(1, share(5_000), { modelSelection: omlxSelected })),
+          );
+          yield* omlxHarness.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "fixture-omlx",
+              claude_code_version: version,
+            }),
+          );
+          yield* omlxHarness.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001303",
+              text: "oMLX mismatched model.",
+              model: "fixture-omlx",
+            }),
+          );
+          yield* result(omlxHarness, 1, {
+            "fixture-omlx": {
+              inputTokens: 75_000,
+              outputTokens: 1,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+              webSearchRequests: 0,
+              costUSD: 0,
+              contextWindow: 200_000,
+              maxOutputTokens: 32_000,
+            },
+          });
+          assert.deepEqual(binding(omlxHarness)?.result, {
+            status: "pending",
+            reason: "unknownWindow",
+          });
+        }).pipe(Effect.provide(services)),
+    );
   });
 
   describe("Claude Library session inputs", () => {

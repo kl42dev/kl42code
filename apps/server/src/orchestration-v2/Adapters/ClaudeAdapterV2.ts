@@ -442,6 +442,51 @@ function hasManagedModelAutoCompactWindow(
   return false;
 }
 
+function matchesClaudeRootModel(reported: string, apiModelId: string): boolean {
+  if (reported === apiModelId) return true;
+  const base = apiModelId.replace(/\[1m\]$/i, "");
+  return reported === base || reported.replace(/-\d{8}$/, "") === base;
+}
+
+function claudeObservedModelWindow(input: {
+  readonly driver: ProviderDriverKind;
+  readonly apiModelId: string;
+  readonly rootModels: ReadonlySet<string>;
+  readonly modelUsage: unknown;
+}): number | undefined {
+  const windows = claudeReportedContextWindows(input.modelUsage);
+  if (input.driver !== T3_INSTRUCTION_DRIVERS.claudeAgent) {
+    return input.rootModels.has(input.apiModelId) ? windows.get(input.apiModelId) : undefined;
+  }
+  if (
+    input.rootModels.size === 0 ||
+    ![...input.rootModels].every((reported) => matchesClaudeRootModel(reported, input.apiModelId))
+  ) {
+    return undefined;
+  }
+  const exact = windows.get(input.apiModelId);
+  if (exact !== undefined) return exact;
+
+  // Match canonical or dated modelUsage keys tied to the root model without crossing [1m] boundaries.
+  const has1mSuffix = /\[1m\]$/i.test(input.apiModelId);
+  const base = input.apiModelId.replace(/\[1m\]$/i, "");
+  let matched: number | undefined;
+  for (const [key, windowTokens] of windows) {
+    const keyHas1mSuffix = /\[1m\]$/i.test(key);
+    if (keyHas1mSuffix && !has1mSuffix) continue;
+    const keyBase = keyHas1mSuffix ? key.replace(/\[1m\]$/i, "") : key;
+    if (
+      !input.rootModels.has(keyBase) &&
+      keyBase !== base &&
+      keyBase.replace(/-\d{8}$/, "") !== base
+    )
+      continue;
+    if (matched !== undefined && matched !== windowTokens) return undefined;
+    matched = windowTokens;
+  }
+  return matched;
+}
+
 function resolveClaudeContextPolicy(input: {
   readonly policy: ContextPolicySnapshot["policy"];
   readonly capability: ContextPolicySnapshot["capability"];
@@ -7265,12 +7310,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             result.session_id !== binding.attachment.nativeThreadId ||
             result.subtype !== "success" ||
             result.is_error ||
-            result.num_turns === 0 ||
-            !turn.rootModels.has(model)
+            result.num_turns === 0
           )
             return false;
           // The summary RPC's rawMaxTokens may be the configured compaction window.
-          const windowTokens = claudeReportedContextWindows(result.modelUsage).get(model);
+          const windowTokens = claudeObservedModelWindow({
+            driver: CLAUDE_PROVIDER,
+            apiModelId: model,
+            rootModels: turn.rootModels,
+            modelUsage: result.modelUsage,
+          });
           if (windowTokens === undefined || !Number.isSafeInteger(windowTokens)) return false;
           live.contextPolicyWindow = { model, tokens: windowTokens };
           if (windowTokens === binding.basis.windowTokens) return false;
