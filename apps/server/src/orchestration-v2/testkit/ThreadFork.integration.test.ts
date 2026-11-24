@@ -161,6 +161,7 @@ describe("orchestration V2 thread fork", () => {
             projectId,
           });
           const targetThreadId = ThreadId.make("thread-fork-native-target");
+          const sideChatId = ThreadId.make("thread-fork-native-side-chat");
 
           const commands = [
             {
@@ -225,6 +226,7 @@ describe("orchestration V2 thread fork", () => {
           return {
             sourceThreadId,
             targetThreadId,
+            sideChatId,
             commands,
           };
         }).pipe(Effect.provide(IdAllocator.layer), provideDeterministicTestRuntime);
@@ -236,14 +238,42 @@ describe("orchestration V2 thread fork", () => {
             commands: materialized.commands,
             steps: [
               { type: "dispatch", command: materialized.commands[0]!, await: true },
+              {
+                type: "dispatch",
+                await: true,
+                command: {
+                  type: "thread.context-policy.set",
+                  commandId: CommandId.make("source-context-policy"),
+                  threadId: materialized.sourceThreadId,
+                  contextPolicy: { mode: "providerDefaults" },
+                },
+              },
               { type: "advance_clock", duration: "1 millis" },
               { type: "dispatch", command: materialized.commands[1]!, await: true },
               { type: "await_thread_idle", threadId: materialized.sourceThreadId },
+              {
+                type: "dispatch",
+                await: true,
+                command: {
+                  type: "thread.fork",
+                  createdBy: "user",
+                  creationSource: "web",
+                  commandId: CommandId.make("context-side-chat"),
+                  sourceThreadId: materialized.sourceThreadId,
+                  targetThreadId: materialized.sideChatId,
+                  sourcePoint: { type: "latest_stable" },
+                  sideChat: true,
+                },
+              },
               { type: "dispatch", command: materialized.commands[2]!, await: true },
               { type: "dispatch", command: materialized.commands[3]!, await: true },
               { type: "await_thread_idle", threadId: materialized.targetThreadId },
             ],
-            projectionThreadIds: [materialized.sourceThreadId, materialized.targetThreadId],
+            projectionThreadIds: [
+              materialized.sourceThreadId,
+              materialized.targetThreadId,
+              materialized.sideChatId,
+            ],
             runtimePolicyOverride: { cwd },
           },
           ClaudeOrchestratorReplayHarness,
@@ -253,6 +283,19 @@ describe("orchestration V2 thread fork", () => {
         const targetProjection = result.projections.get(materialized.targetThreadId);
         assert.isDefined(sourceProjection);
         assert.isDefined(targetProjection);
+        assert.deepEqual(targetProjection.thread.contextPolicy, { mode: "providerDefaults" });
+        assert.isDefined(targetProjection.thread.contextPolicyRevision);
+        assert.notEqual(
+          targetProjection.thread.contextPolicyRevision,
+          sourceProjection.thread.contextPolicyRevision,
+        );
+        assert.deepInclude(targetProjection.runs[0]!.contextPolicy, {
+          key: { source: "thread", revision: targetProjection.thread.contextPolicyRevision },
+          resolution: { status: "ready", target: { mode: "defaults" } },
+        });
+        const sideChat = result.projections.get(materialized.sideChatId)!;
+        assert.notProperty(sideChat.thread, "contextPolicy");
+        assert.notProperty(sideChat.thread, "contextPolicyRevision");
         assertClaudeMainSessionCost(sourceProjection, transcript);
         assert.equal(
           targetProjection.providerThreads[0]?.nativeThreadRef?.nativeId,

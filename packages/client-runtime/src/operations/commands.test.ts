@@ -52,6 +52,7 @@ import {
   revertThreadCheckpoint,
   resumeThreadQueue,
   startThreadTurn,
+  visitThread,
 } from "./commands.ts";
 
 const layerTestRandom = Layer.succeed(
@@ -152,6 +153,23 @@ const makeSupervisor = Effect.fn("TestEnvironmentCommands.makeSupervisor")(funct
 });
 
 describe("V2 environment commands", () => {
+  it.effect("keeps visit dispatch on its existing unguarded client path", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [] });
+      const visit = {
+        commandId: CommandId.make("visit"),
+        threadId: v2ThreadId,
+        visitedAt: "2026-11-24T12:00:00Z",
+      };
+      expect(
+        yield* visitThread(visit).pipe(
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+        ),
+      ).toEqual({ sequence: 1 });
+      expect(commands).toEqual([{ type: "thread.visit", ...visit }]);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
   it.effect("distinguishes sending a selected queued message from resuming queue order", () =>
     Effect.gen(function* () {
       const commands: OrchestrationV2Command[] = [];

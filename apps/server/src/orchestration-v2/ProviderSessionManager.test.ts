@@ -4,6 +4,10 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import {
+  CommandId,
+  CheckpointId,
+  type ContextPolicyBinding,
+  type ContextPolicySnapshot,
   defaultInstanceIdForDriver,
   EnvironmentId,
   MessageId,
@@ -527,6 +531,10 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
       input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
     ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
     readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
+    readonly canResumeAfterRestart?: boolean;
+    readonly contextPolicyReopen?: (
+      input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
+    ) => ProviderAdapter.ProviderAdapterV2ContextPolicyReopen;
     readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
     readonly backgroundTasksEndWithProcess?: boolean;
     readonly hangSessionScopeClose?: boolean;
@@ -622,6 +630,12 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
             ? {}
             : { readInstructionOverrides: options.runtimeOverrides }),
           providerSessionId: input.providerSessionId,
+          ...(options.canResumeAfterRestart === undefined
+            ? {}
+            : { canResumeAfterRestart: options.canResumeAfterRestart }),
+          ...(options.contextPolicyReopen === undefined
+            ? {}
+            : { contextPolicyReopen: options.contextPolicyReopen(input) }),
           ...(options.normalizeThreadLoadModelSelection === undefined
             ? {}
             : { normalizeThreadLoadModelSelection: options.normalizeThreadLoadModelSelection }),
@@ -704,7 +718,13 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
             ),
           respondToRuntimeRequest: () => Effect.void,
           readThreadSnapshot: () => unimplemented("readThreadSnapshot unused in test"),
-          rollbackThread: () => unimplemented("rollbackThread unused in test"),
+          rollbackThread: ({ providerThread }) =>
+            Effect.succeed({
+              providerThread,
+              providerTurns: [],
+              messages: [],
+              runtimeRequests: [],
+            }),
           forkThread: () => unimplemented("forkThread unused in test"),
         } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
       }),
@@ -740,6 +760,8 @@ function layerTest(input: {
     readonly paused: Deferred.Deferred<void>;
   };
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
+  readonly canResumeAfterRestart?: boolean;
+  readonly contextPolicyReopen?: Parameters<typeof makeProviderAdapter>[1]["contextPolicyReopen"];
   readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
   readonly backgroundTasksEndWithProcess?: boolean;
   readonly hangSessionScopeClose?: boolean;
@@ -790,6 +812,12 @@ function layerTest(input: {
         : { extensionStatuses: input.extensionStatuses }),
       ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
       ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
+      ...(input.canResumeAfterRestart === undefined
+        ? {}
+        : { canResumeAfterRestart: input.canResumeAfterRestart }),
+      ...(input.contextPolicyReopen === undefined
+        ? {}
+        : { contextPolicyReopen: input.contextPolicyReopen }),
       ...(input.hasPendingBackgroundWork === undefined
         ? {}
         : { hasPendingBackgroundWork: input.hasPendingBackgroundWork }),
@@ -7031,6 +7059,236 @@ it.effect(
             idleTimeoutMs: 1000,
             capabilities: ExclusiveCapabilities,
             serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect.each([
+  "idle",
+  "busy",
+  "live-request",
+  "native-work",
+  "unconfirmed",
+  "wrong-conversation",
+  "cannot-resume",
+] as const)(
+  "reopens an owned runtime for a changed context policy only with a safe idle cut (%s)",
+  (stateKind) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const opened: ProviderAdapter.ProviderAdapterV2OpenSessionInput[] = [];
+      const launchKeyFor: ProviderAdapter.ProviderAdapterV2ContextPolicyReopen["launchKeyFor"] = ({
+        contextPolicy,
+      }) =>
+        contextPolicy?.resolution.status === "ready" &&
+        contextPolicy.resolution.target.mode !== "defaults"
+          ? JSON.stringify(contextPolicy.resolution.target)
+          : undefined;
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("context-reopen");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const open = {
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+          initialNativeThreadId: providerThread.nativeThreadRef!.nativeId!,
+        };
+        const initial = yield* manager.open(open);
+        yield* initial.resumeThread({ providerThread, threadId, modelSelection, runtimePolicy });
+        const revision = CommandId.make("policy-reopen");
+        const snapshot = {
+          key: { source: "thread", revision },
+          threadRevision: revision,
+          basis: { modelSelection, windowTokens: 200_000 },
+          policy: {
+            mode: "threshold",
+            at: { unit: "windowShare", basisPoints: 8000 },
+            backgroundAt: { unit: "windowShare", basisPoints: 6000 },
+          },
+          resolution: {
+            status: "ready",
+            target: {
+              mode: "threshold",
+              atTokens: 160_000,
+              backgroundAtTokens: 120_000,
+            },
+          },
+        } as const satisfies ContextPolicySnapshot;
+        assert.strictEqual(yield* manager.open({ ...open, contextPolicy: snapshot }), initial);
+        if (stateKind === "busy") {
+          const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+          yield* initial.startTurn({
+            appThread: yield* store.getThread(threadId),
+            threadId,
+            modelSelection,
+            runtimePolicy,
+            providerThread,
+            runId,
+            runOrdinal: 1,
+            providerTurnOrdinal: 1,
+            attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+            rootNodeId: idAllocator.derive.rootNode({ runId }),
+            message: {
+              messageId: MessageId.make("busy"),
+              text: "Busy",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+          });
+        }
+        if (stateKind === "live-request") {
+          const pending = yield* makePendingRuntimeRequestEvents({
+            idAllocator,
+            threadId,
+            providerSessionId,
+            providerThread,
+            now,
+          });
+          yield* eventSink.write({ events: pending.events });
+        }
+        const runtime = yield* manager.open({
+          ...open,
+          contextPolicyAdmission: true,
+          contextPolicy: snapshot,
+          ...(stateKind === "wrong-conversation"
+            ? { initialNativeThreadId: "other-native-id" }
+            : {}),
+        });
+        if (stateKind !== "idle") {
+          assert.strictEqual(runtime, initial);
+          assert.equal(opened.length, 1);
+          return;
+        }
+        assert.notStrictEqual(runtime, initial);
+        assert.equal((yield* Ref.get(state)).closeCount, 1);
+        assert.equal(opened.length, 2);
+        assert.deepEqual(opened[1]?.contextPolicy, snapshot);
+        assert.equal(opened[1]?.initialNativeThreadId, open.initialNativeThreadId);
+        yield* runtime.resumeThread({ providerThread, threadId, modelSelection, runtimePolicy });
+        const next = CommandId.make("same-launch-different-revision");
+        assert.strictEqual(
+          yield* manager.open({
+            ...open,
+            contextPolicyAdmission: true,
+            contextPolicy: {
+              ...snapshot,
+              key: { source: "thread", revision: next },
+              threadRevision: next,
+            },
+          }),
+          runtime,
+        );
+
+        const subscription = yield* runtime.subscribeEvents!;
+        const queue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+        const binding = {
+          key: snapshot.key,
+          threadRevision: revision,
+          basis: snapshot.basis,
+          attachment: {
+            providerThreadId: providerThread.id,
+            providerSessionId,
+            nativeThreadId: open.initialNativeThreadId,
+            generation: opened[0]!.continuationGeneration!,
+          },
+          result: { status: "applied", target: snapshot.resolution.target },
+        } as const satisfies ContextPolicyBinding;
+        for (const [generation, reportedRevision] of [
+          [opened[0]!.continuationGeneration!, next],
+          [opened[1]!.continuationGeneration!, revision],
+          [opened[1]!.continuationGeneration!, next],
+        ] as const) {
+          yield* Queue.offer(queue, {
+            type: "provider_thread.updated",
+            driver: CODEX_DRIVER,
+            providerThread: {
+              ...providerThread,
+              contextPolicyBinding: {
+                ...binding,
+                key: { source: "thread", revision: reportedRevision },
+                threadRevision: reportedRevision,
+                attachment: { ...binding.attachment, generation },
+              },
+            },
+          });
+        }
+        const updates = yield* subscription.events.pipe(Stream.take(3), Stream.runCollect);
+        assert.deepEqual(
+          Array.from(updates).map((event) =>
+            event.type === "provider_thread.updated"
+              ? event.providerThread.contextPolicyBinding?.attachment.generation
+              : event.type,
+          ),
+          [undefined, undefined, opened[1]!.continuationGeneration],
+        );
+        const observed = Array.from(updates)[2];
+        assert.isDefined(observed);
+        if (observed?.type !== "provider_thread.updated") return;
+        const rolledBack = yield* runtime.rollbackThread({
+          providerThread: observed.providerThread,
+          target: {
+            type: "thread_start",
+            appRunOrdinal: 0,
+            checkpointId: CheckpointId.make("before-context-measurement"),
+          },
+          providerThreadTurns: [],
+        });
+        assert.isUndefined(rolledBack.providerThread.contextPolicyBinding);
+
+        const reset = {
+          key: { source: "baseline" },
+          threadRevision: CommandId.make("policy-reset"),
+          basis: { modelSelection },
+          resolution: { status: "ready", target: { mode: "defaults" } },
+        } as const satisfies ContextPolicySnapshot;
+        yield* manager.open({ ...open, contextPolicyAdmission: true, contextPolicy: reset });
+        assert.equal((yield* Ref.get(state)).closeCount, 2);
+        assert.deepEqual(opened[2]?.contextPolicy, reset);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 1000,
+            capabilities: ExclusiveCapabilities,
+            beforeOpen: (input) =>
+              Effect.sync(() => {
+                opened.push(input);
+              }),
+            ...(stateKind === "cannot-resume" ? { canResumeAfterRestart: false } : {}),
+            contextPolicyReopen: (input) => ({
+              launchKey: launchKeyFor(input),
+              launchKeyFor,
+              isIdle:
+                stateKind === "unconfirmed"
+                  ? Effect.fail(
+                      new ProviderAdapter.ProviderAdapterProtocolError({
+                        driver: CODEX_DRIVER,
+                        detail: "Fixture did not confirm idle.",
+                      }),
+                    )
+                  : Effect.succeed(stateKind !== "native-work"),
+            }),
           }),
         ),
       );

@@ -221,7 +221,7 @@ describe("RPC scope middleware", () => {
   );
 });
 
-it.effect.each(["viewer", "trusted-operator"] as const)(
+it.effect.each(["viewer", "trusted-operator", "owner"] as const)(
   "checks the team %s profile before running a published method",
   (profile) =>
     Effect.gen(function* () {
@@ -259,10 +259,12 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
             group.toLayerHandler(WS_METHODS.threadContextFilesList, () =>
               Effect.die("Team access cannot list thread context files."),
             ),
-            RpcAuthorization.layer(TEAM_HOST_PERMISSIONS[profile], undefined, {
-              profile,
-              isActive: Effect.sync(() => active),
-            }),
+            profile === "owner"
+              ? RpcAuthorization.layer(AuthStandardClientScopes)
+              : RpcAuthorization.layer(TEAM_HOST_PERMISSIONS[profile], undefined, {
+                  profile,
+                  isActive: Effect.sync(() => active),
+                }),
           ),
         ),
       );
@@ -295,6 +297,14 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
         },
         { ...send, dispatchMode: { type: "start_immediately" } },
         { ...send, dispatchMode: { type: "steer_active", targetRunId: RunId.make("run") } },
+        { type: "thread.visit", threadId, commandId, visitedAt: "2026-11-24T12:00:00Z" },
+        {
+          type: "thread.context-policy.set",
+          threadId,
+          commandId,
+          contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+        },
+        { type: "thread.context-policy.set", threadId, commandId, contextPolicy: null },
         {
           type: "runtime-request.respond",
           threadId,
@@ -304,11 +314,10 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
         },
       ] as const;
       for (const command of process) {
-        expect(yield* client[dispatch](command).pipe(Effect.isSuccess)).toBe(
-          profile === "trusted-operator",
-        );
+        expect(yield* client[dispatch](command).pipe(Effect.isSuccess)).toBe(profile !== "viewer");
       }
-      expect(dispatches).toBe(profile === "trusted-operator" ? process.length : 0);
+      expect(dispatches).toBe(profile === "viewer" ? 0 : process.length);
+      if (profile === "owner") return;
       expect(
         yield* client[dispatch]({ type: "thread.guest-share.close", threadId, commandId }).pipe(
           Effect.isSuccess,

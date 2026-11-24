@@ -1,6 +1,7 @@
 import { applyThreadPullRequestLinkUpdate } from "../threadPullRequests.ts";
 import {
   applyOrchestrationV2ThreadVisit,
+  clearSessionContextPolicyEvidence,
   isQueuedProviderThreadPlaceholder,
 } from "@t3tools/contracts";
 import type {
@@ -390,12 +391,28 @@ export function applyOrchestrationV2ProjectionEvent(
       return {
         ...base,
         providerSessions: upsertEntity(base.providerSessions, event.payload),
+        ...(event.type === "provider-session.attached" ||
+        event.payload.status === "stopped" ||
+        event.payload.status === "error"
+          ? {
+              providerThreads: clearSessionContextPolicyEvidence(
+                base.providerThreads,
+                event.threadId,
+                event.payload.id,
+              ),
+            }
+          : {}),
       };
     case "provider-session.detached":
       return {
         ...base,
         providerSessions: base.providerSessions.filter(
           (session) => session.id !== event.payload.providerSessionId,
+        ),
+        providerThreads: clearSessionContextPolicyEvidence(
+          base.providerThreads,
+          event.threadId,
+          event.payload.providerSessionId,
         ),
       };
     case "provider-thread.updated":

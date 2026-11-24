@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { AcpRegistryUrlAuthAction } from "./acpRegistry.ts";
 import { ActivePromptManagedSkillKind } from "./activePrompts.ts";
+import { ContextPolicyCapability } from "./contextPolicy.ts";
 import {
   type EnvironmentMachineKind,
   ExecutionEnvironmentDescriptor,
@@ -343,6 +344,7 @@ export const ServerProviderCapabilities = Schema.Struct({
           scope: Schema.optionalKey(
             Schema.Literals(["environment", "instance", "session", "turn"]),
           ),
+          threadPolicy: Schema.optionalKey(ContextPolicyCapability),
         }),
       ),
     }),

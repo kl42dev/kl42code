@@ -14,6 +14,7 @@ import {
 import {
   latestProviderTurnForAttempt,
   OrchestrationV2CheckpointFileSummary,
+  OrchestrationV2Command,
   repositoryRewindCheckpoint,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ProviderThread,
@@ -27,6 +28,12 @@ import {
   OrchestrationV2TurnItemJson,
   withMessageSenderNote,
 } from "./orchestrationV2.ts";
+import {
+  ContextRescueOrder,
+  resolveContextPoint,
+  resolveContextPolicy,
+  type ContextPolicyCapability,
+} from "./contextPolicy.ts";
 
 const now = DateTime.makeUnsafe("2026-04-20T00:00:00.000Z");
 
@@ -47,6 +54,146 @@ const decodeOrchestrationV2ProviderCapabilities = Schema.decodeUnknownSync(
 );
 
 describe("orchestration V2 contracts", () => {
+  it("round-trips whole policy choices and reset through dispatch", () => {
+    const command = {
+      type: "thread.context-policy.set",
+      commandId: "change-policy",
+      threadId: "thread-1",
+    };
+    const codec = Schema.toCodecJson(OrchestrationV2Command);
+    for (const contextPolicy of [
+      null,
+      { mode: "off" },
+      { mode: "providerDefaults" },
+      { mode: "threshold", at: { unit: "tokens", value: 100_001 } },
+      {
+        mode: "threshold",
+        at: { unit: "windowShare", basisPoints: 6451 },
+        backgroundAt: { unit: "windowShare", basisPoints: 3199 },
+      },
+    ]) {
+      const input = { ...command, contextPolicy };
+      expect(Schema.encodeSync(codec)(Schema.decodeSync(codec)(input))).toEqual(input);
+    }
+    expect(() => Schema.decodeSync(codec)(command)).toThrow();
+  });
+
+  it("validates safe exact points before a thread policy can be saved", () => {
+    const decode = Schema.decodeUnknownSync(OrchestrationV2Command);
+    const token = (value: number) => ({ unit: "tokens", value });
+    const share = (basisPoints: number) => ({ unit: "windowShare", basisPoints });
+    for (const [at, backgroundAt] of [
+      [token(0)],
+      [token(1.5)],
+      [token(Number.MAX_SAFE_INTEGER + 1)],
+      [share(0)],
+      [share(10_000)],
+      [share(123.4)],
+      [token(100), share(99)],
+      [token(100), token(100)],
+      [share(100), share(101)],
+    ]) {
+      expect(() =>
+        decode({
+          type: "thread.context-policy.set",
+          commandId: "change-policy",
+          threadId: "thread-1",
+          contextPolicy: { mode: "threshold", at, ...(backgroundAt ? { backgroundAt } : {}) },
+        }),
+      ).toThrow();
+    }
+    expect(
+      resolveContextPoint({ unit: "windowShare", basisPoints: 9999 }, Number.MAX_SAFE_INTEGER),
+    ).toBe(9_006_298_534_815_516);
+    expect(resolveContextPoint({ unit: "windowShare", basisPoints: 1 }, 199)).toBe(0);
+  });
+
+  it("requires a permutation of the five rescue methods", () => {
+    const decode = Schema.decodeUnknownSync(ContextRescueOrder);
+    const order = ["promotion", "soft", "handoff", "shake", "snapcompact"];
+    expect(decode(order)).toEqual(order);
+    expect(() => decode(order.slice(1))).toThrow();
+    expect(() => decode([...order.slice(1), "soft"])).toThrow();
+  });
+
+  it("fits token and share thresholds only on a qualified window", () => {
+    const capability = {
+      mode: "native",
+      thresholds: 2,
+      canDisableRoutine: true,
+      scope: "request",
+      applies: "nextRequest",
+    } as const satisfies ContextPolicyCapability;
+    const policy = {
+      mode: "threshold",
+      at: { unit: "windowShare", basisPoints: 8001 },
+      backgroundAt: { unit: "windowShare", basisPoints: 8000 },
+    } as const;
+    const resolve = (windowTokens: number | undefined) =>
+      resolveContextPolicy({ policy, windowTokens, capability, sessionQualified: true });
+    expect(resolve(undefined)).toEqual({ status: "pending", reason: "unknownWindow" });
+    expect(resolve(1000)).toEqual({ status: "parked", reason: "collapsedPoints" });
+    expect(resolve(200_000)).toEqual({
+      status: "ready",
+      target: { mode: "threshold", atTokens: 160_020, backgroundAtTokens: 160_000 },
+    });
+    const fitWithReserve = (value: number, windowTokens: number | undefined) =>
+      resolveContextPolicy({
+        policy: { mode: "threshold", at: { unit: "tokens", value } },
+        windowTokens,
+        capability: {
+          ...capability,
+          thresholds: 1,
+          limits: { minTokens: 67_000, maxTokens: 967_000, windowReserveTokens: 33_000 },
+        },
+        sessionQualified: true,
+      });
+    expect(fitWithReserve(67_000, undefined)).toEqual({
+      status: "pending",
+      reason: "unknownWindow",
+    });
+    expect(fitWithReserve(166_999, 200_000)).toEqual({
+      status: "ready",
+      target: { mode: "threshold", atTokens: 166_999 },
+    });
+    expect(fitWithReserve(167_000, 200_000)).toEqual({ status: "parked", reason: "outOfRange" });
+    expect(fitWithReserve(67_000, 100_000)).toEqual({ status: "parked", reason: "outOfRange" });
+    expect(
+      resolveContextPolicy({
+        policy,
+        windowTokens: 200_000,
+        capability: { ...capability, thresholds: 1 },
+        sessionQualified: true,
+      }),
+    ).toEqual({ status: "ready", target: { mode: "threshold", atTokens: 160_020 } });
+  });
+
+  it("drops server-only legacy compaction fences on ordinary dispatch", () => {
+    const command = {
+      type: "message.dispatch",
+      createdBy: "user",
+      creationSource: "web",
+      commandId: "legacy-compact",
+      threadId: "thread-1",
+      messageId: "message-1",
+      text: "/compact",
+      attachments: [],
+      idleCompaction: "onReturn",
+      dispatchMode: { type: "start_immediately" },
+    };
+    const decode = Schema.decodeUnknownSync(OrchestrationV2RpcSchemas.dispatchCommand.input);
+    expect(
+      decode({
+        ...command,
+        legacyIdleCompactionFence: {
+          expectedEffectiveKey: { source: "baseline" },
+          sourceRunId: "old-run",
+          cacheDeadline: DateTime.formatIso(now),
+        },
+      }),
+    ).toEqual(command);
+  });
+
   it("decodes thread event types from a newer server as skippable items", () => {
     const decodeWireItems = Schema.decodeUnknownSync(
       Schema.toCodecJson(Schema.Array(OrchestrationV2RpcSchemas.subscribeThread.output)),

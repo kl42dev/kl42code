@@ -152,6 +152,14 @@ export function clientRpcRequiredScopes(
     return [AuthProvidersManageScope, AuthSettingsWriteScope];
   if (method === WS_METHODS.serverStopProviderHost)
     return [AuthProvidersManageScope, AuthOrchestrationOperateScope];
+  if (
+    method === ORCHESTRATION_V2_WS_METHODS.dispatchCommand &&
+    typeof input === "object" &&
+    input !== null &&
+    "type" in input &&
+    input.type === "thread.context-policy.set"
+  )
+    return [AuthOrchestrationOperateScope];
   if (method === WS_METHODS.peerLinksExportTransfer) return AuthStandardClientScopes;
   if (method === WS_METHODS.gitPreparePullRequestThread && input !== undefined) {
     const payload = decodePrepareThread(input);

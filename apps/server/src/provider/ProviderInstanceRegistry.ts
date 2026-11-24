@@ -211,21 +211,69 @@ const isEntryEnabled = Effect.fn("ProviderInstanceRegistry.isEntryEnabled")(func
   return Option.isSome(decoded) && resolveEntryEnabled(entry, decoded.value);
 });
 
+function assessedCapabilities(
+  snapshot: ServerProvider,
+  capabilities: ServerProviderCapabilities,
+  assess: AnyProviderDriver["assessNativeThreadContextPolicy"],
+): ServerProviderCapabilities {
+  const context = capabilities.context;
+  const autoCompaction = context?.autoCompaction;
+  const declaration = autoCompaction?.threadPolicy;
+  if (
+    autoCompaction === undefined ||
+    declaration === undefined ||
+    declaration.mode === "none" ||
+    assess === undefined
+  )
+    return capabilities;
+
+  const { threadPolicy: _, ...baseline } = autoCompaction;
+  const qualified =
+    snapshot.version === null || !snapshot.installed || !snapshot.enabled
+      ? undefined
+      : assess({ snapshot, declaration });
+  return {
+    ...capabilities,
+    context: {
+      ...context,
+      autoCompaction: {
+        ...baseline,
+        ...(qualified === undefined ? {} : { threadPolicy: qualified }),
+      },
+    },
+  };
+}
+
 function withStaticCapabilities(
   instance: ProviderInstance,
   capabilities: ServerProviderCapabilities | undefined,
+  assess: AnyProviderDriver["assessNativeThreadContextPolicy"],
 ): ProviderInstance {
   if (capabilities === undefined) return instance;
   const attach = <Snapshot extends ServerProvider>(snapshot: Snapshot): Snapshot => ({
     ...snapshot,
-    capabilities,
+    capabilities: assessedCapabilities(snapshot, capabilities, assess),
   });
   const { snapshot, snapshotForCwd } = instance;
+  const getSnapshot = snapshot.getSnapshot.pipe(Effect.map(attach));
   return {
     ...instance,
+    ...(capabilities.context?.autoCompaction?.threadPolicy === undefined ||
+    instance.orchestrationAdapter.threadContextPolicy !== undefined
+      ? {}
+      : {
+          orchestrationAdapter: {
+            ...instance.orchestrationAdapter,
+            threadContextPolicy: getSnapshot.pipe(
+              Effect.map(
+                (snapshot) => snapshot.capabilities?.context?.autoCompaction?.threadPolicy,
+              ),
+            ),
+          },
+        }),
     snapshot: {
       ...snapshot,
-      getSnapshot: snapshot.getSnapshot.pipe(Effect.map(attach)),
+      getSnapshot,
       refresh: snapshot.refresh.pipe(Effect.map(attach)),
       streamChanges: snapshot.streamChanges.pipe(Stream.map(attach)),
     },
@@ -326,7 +374,20 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
       ...(isPiDurableDriver(entry.driver)
         ? { managedHost: { ...emptyManagedHost(hostReason), phase: "unavailable" } }
         : {}),
-    });
+    }).pipe(
+      Effect.map((snapshot) =>
+        capabilities === undefined
+          ? snapshot
+          : {
+              ...snapshot,
+              capabilities: assessedCapabilities(
+                snapshot,
+                capabilities,
+                driver?.assessNativeThreadContextPolicy,
+              ),
+            },
+      ),
+    );
   const blocked = input.blockedReason(entry.driver);
   if (blocked !== undefined) {
     return {
@@ -437,7 +498,11 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
   return {
     kind: "live" as const,
     live: {
-      instance: withStaticCapabilities(instance, capabilities),
+      instance: withStaticCapabilities(
+        instance,
+        capabilities,
+        driver.assessNativeThreadContextPolicy,
+      ),
       scope: childScope,
       entry,
       secrets,

@@ -1,6 +1,10 @@
 import { PI_DURABLE_DRIVER } from "@t3tools/provider-pi-durable/server";
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
+import {
+  filterContextPolicyEvidence,
+  matchesContextPolicyAttachment,
+} from "./ContextPolicyAttachment.ts";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import {
@@ -52,7 +56,11 @@ import * as EventSink from "./EventSink.ts";
 import { holdStartingProviderHostRun } from "./holdStartingProviderHostRun.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
-import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
+import {
+  canForkBusySourceNatively,
+  isActiveRun,
+  isNativeMaintenanceCommand,
+} from "./CommandPolicy.ts";
 import { contextBoundaryOrdinal, isScheduledFreshRun } from "./contextBoundary.ts";
 import {
   DEFAULT_HANDOFF_TOKEN_CAP,
@@ -966,6 +974,20 @@ export const layer: Layer.Layer<
         return;
       }
       const resolvedRuntimePolicy = resolvedPolicy.success;
+      const contextPolicy =
+        run.contextPolicy !== undefined &&
+        modelSelectionsEqual(run.contextPolicy.basis.modelSelection, run.modelSelection)
+          ? { contextPolicy: run.contextPolicy }
+          : {};
+      const ordinaryAdmission =
+        continuation === undefined &&
+        !manualResume &&
+        run.restartContinuationOfRunId === undefined &&
+        attempt.reason !== "steering_restart" &&
+        run.automaticCompaction === undefined &&
+        message.idleCompaction === undefined &&
+        !isNativeMaintenanceCommand(message) &&
+        parseGoalCommand(message) === null;
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,
@@ -1045,6 +1067,8 @@ export const layer: Layer.Layer<
               providerSessionId,
               modelSelection: run.modelSelection,
               runtimePolicy: resolvedRuntimePolicy,
+              ...contextPolicy,
+              ...(ordinaryAdmission ? { contextPolicyAdmission: true } : {}),
               ...(existingSessionProjection === undefined
                 ? {}
                 : { resumeFromSession: existingSessionProjection }),
@@ -1521,6 +1545,7 @@ export const layer: Layer.Layer<
                 targetThreadId: projection.thread.id,
                 modelSelection: run.modelSelection,
                 runtimePolicy: resolvedRuntimePolicy,
+                ...contextPolicy,
                 ...(sourceProviderTurn === undefined
                   ? {}
                   : { providerTurnId: sourceProviderTurn.id }),
@@ -1582,6 +1607,7 @@ export const layer: Layer.Layer<
               title: projection.thread.title,
               modelSelection: run.modelSelection,
               runtimePolicy: resolvedRuntimePolicy,
+              ...contextPolicy,
               providerSessionId,
               existingProviderThread: nativeForkFailed
                 ? { ...providerThread, nativeThreadRef: null, forkedFrom: null }
@@ -1671,6 +1697,7 @@ export const layer: Layer.Layer<
               title: projection.thread.title,
               modelSelection: run.modelSelection,
               runtimePolicy: resolvedRuntimePolicy,
+              ...contextPolicy,
               providerSessionId,
               existingProviderThread: providerThread,
             }),
@@ -1780,6 +1807,7 @@ export const layer: Layer.Layer<
                 threadId: projection.thread.id,
                 modelSelection: run.modelSelection,
                 runtimePolicy: resolvedRuntimePolicy,
+                ...contextPolicy,
                 importedNativeSession,
               }),
         );
@@ -1850,6 +1878,7 @@ export const layer: Layer.Layer<
             title: projection.thread.title,
             modelSelection: run.modelSelection,
             runtimePolicy: resolvedRuntimePolicy,
+            ...contextPolicy,
             providerSessionId,
             // Clear the native ref to force a fresh session while preserving row identity.
             existingProviderThread: { ...providerThread, nativeThreadRef: null },
@@ -2009,7 +2038,7 @@ export const layer: Layer.Layer<
         continuationSession !== undefined
           ? { handoffs: [], attachments: [], supersededRetryRunIds: new Set<RunId>() }
           : (resumedRetryHandoff ?? (yield* prepareRetryHandoff(handoffContext)));
-      const runningProviderThread: OrchestrationV2ProviderThread = {
+      const loadedThread: OrchestrationV2ProviderThread = {
         ...loadedProviderThread,
         contextUsage: handoffUsage,
         id: providerThread.id,
@@ -2029,6 +2058,17 @@ export const layer: Layer.Layer<
         createdAt: providerThread.createdAt,
         updatedAt: now,
       };
+      const runningProviderThread = filterContextPolicyEvidence(
+        loadedThread,
+        (evidence) =>
+          !("quality" in evidence) &&
+          evidence.attachment.generation === session.contextPolicyGeneration &&
+          matchesContextPolicyAttachment(evidence.attachment, loadedThread) &&
+          modelSelectionsEqual(evidence.basis.modelSelection, run.modelSelection) &&
+          (evidence.basis.windowTokens === undefined ||
+            loadedProviderThread.contextUsage?.maxTokens === undefined ||
+            evidence.basis.windowTokens === loadedProviderThread.contextUsage.maxTokens),
+      );
       const runningRun: OrchestrationV2Run = {
         ...run,
         status: "running",
@@ -2380,6 +2420,7 @@ export const layer: Layer.Layer<
         },
         modelSelection: run.modelSelection,
         runtimePolicy: resolvedRuntimePolicy,
+        ...contextPolicy,
       });
     });
 

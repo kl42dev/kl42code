@@ -8,6 +8,7 @@ import {
   type ModelSelection,
   type NodeId,
   type OrchestrationV2AppThread,
+  type ContextPolicySnapshot,
   type OrchestrationV2CheckpointScope,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ExecutionNode,
@@ -675,6 +676,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly message: ProviderAdapter.ProviderAdapterV2TurnMessage;
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly contextPolicy?: ContextPolicySnapshot;
 }
 
 type RunBaselineInput = Pick<
@@ -2231,7 +2233,9 @@ export const layer: Layer.Layer<
             (input.nativeThreadHasTurns ?? input.providerTurnOrdinal > 1) ||
             input.providerThread.forkedFrom !== null,
         });
-        const turnInput = {
+        const nativeThreadId = input.providerThread.nativeThreadRef?.nativeId;
+        const generation = input.session.contextPolicyGeneration;
+        const turnInput: ProviderAdapter.ProviderAdapterV2TurnInput = {
           appThread: input.appThread,
           threadId: input.run.threadId,
           runId: input.run.id,
@@ -2254,6 +2258,17 @@ export const layer: Layer.Layer<
           message: input.message,
           modelSelection: input.modelSelection,
           runtimePolicy: input.runtimePolicy,
+          ...(input.contextPolicy === undefined ? {} : { contextPolicy: input.contextPolicy }),
+          ...(nativeThreadId == null || generation === undefined
+            ? {}
+            : {
+                contextPolicyAttachment: {
+                  providerSessionId: input.providerSessionId,
+                  providerThreadId: input.providerThread.id,
+                  nativeThreadId,
+                  generation,
+                },
+              }),
           ...(appContext.length === 0 ? {} : { appContext }),
           ...(activePromptsText === undefined ? {} : { activePrompts: activePromptsText }),
         };

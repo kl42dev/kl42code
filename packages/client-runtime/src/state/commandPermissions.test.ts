@@ -19,6 +19,7 @@ import {
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
   AuthSourceControlWriteScope,
+  CommandId,
   ThreadId,
   EnvironmentId,
   NodeId,
@@ -32,6 +33,7 @@ import {
   WS_METHODS,
   type AuthSessionState,
   type PeerLinkSummary,
+  type ThreadContextPolicy,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -100,6 +102,51 @@ const setup = Effect.gen(function* () {
 });
 
 describe("command permissions", () => {
+  it.effect.each([
+    { mode: "providerDefaults" },
+    null,
+  ] satisfies ReadonlyArray<ThreadContextPolicy | null>)(
+    "requires the destination operate grant for a policy edit with %j",
+    (contextPolicy) =>
+      Effect.gen(function* () {
+        const registry = yield* setup;
+        const dispatch = createCommandPermissions(
+          runtime,
+          ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+        );
+        const threadId = ThreadId.make("thread");
+        const commandId = CommandId.make("policy-edit");
+        const input = {
+          type: "thread.context-policy.set",
+          threadId,
+          commandId,
+          contextPolicy,
+        } as const;
+        const visit = {
+          type: "thread.visit",
+          threadId,
+          commandId,
+          visitedAt: "2026-11-24T12:00:00Z",
+        } as const;
+        registry.set(sessions(env), AsyncResult.success(grant(true)));
+        registry.set(
+          sessions(other),
+          AsyncResult.success({
+            ...grant(false),
+            scopes: [AuthOrchestrationReadScope],
+            permissions: [AuthOrchestrationReadScope],
+          }),
+        );
+        expect(registry.get(dispatch.permissionAtom(env, input))).toBe(true);
+        expect(registry.get(dispatch.permissionAtom(other, input))).toBe(false);
+        yield* dispatch.authorize(registry, env, input);
+        expect(yield* dispatch.authorize(registry, other, input).pipe(Effect.flip)).toMatchObject({
+          requiredPermission: AuthOrchestrationOperateScope,
+        });
+        yield* dispatch.authorize(registry, other, visit);
+      }),
+  );
+
   it.effect.each([
     WS_METHODS.serverRefreshProviders,
     WS_METHODS.serverReadProviderInventory,
@@ -714,6 +761,8 @@ it.effect("rejects protected unary and streamed RPCs outside a guarded command",
     let writes = 0;
     const session = {
       client: {
+        [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: () =>
+          Effect.sync(() => ({ sequence: ++writes })),
         [WS_METHODS.scheduledTasksDelete]: () =>
           Effect.sync(() => {
             writes++;
@@ -735,6 +784,13 @@ it.effect("rejects protected unary and streamed RPCs outside a guarded command",
       id: ScheduledTaskId.make("task"),
     }).pipe(Effect.provideService(EnvironmentSupervisor, supervisor), Effect.flip);
     expect(unary._tag).toBe("EnvironmentAuthorizationError");
+    const policyEdit = yield* requestGuarded(ORCHESTRATION_V2_WS_METHODS.dispatchCommand, {
+      type: "thread.context-policy.set",
+      commandId: CommandId.make("policy-without-guard"),
+      threadId: ThreadId.make("thread"),
+      contextPolicy: null,
+    }).pipe(Effect.provideService(EnvironmentSupervisor, supervisor), Effect.flip);
+    expect(policyEdit._tag).toBe("EnvironmentAuthorizationError");
     const streamed = yield* runStreamGuarded(WS_METHODS.gitRunStackedAction, {
       actionId: "test-action",
       cwd: "/repo",

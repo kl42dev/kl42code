@@ -43,6 +43,17 @@ import {
 } from "./baseSchemas.ts";
 import { AuthMcpClientAccess } from "./auth.ts";
 import { ChatAttachment } from "./chatAttachment.ts";
+import {
+  ContextPolicyAutomaticCompaction,
+  ContextPolicyBinding,
+  type ContextPolicyEffectiveKey,
+  ContextPolicyGate,
+  ContextPolicyMeasurement,
+  ContextPolicyNegotiation,
+  ContextPolicySnapshot,
+  ContextRescueOrder,
+  ThreadContextPolicy,
+} from "./contextPolicy.ts";
 import { ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
 import {
@@ -246,6 +257,7 @@ export const OrchestrationV2ProviderTurnTokenUsage = Schema.Struct({
   reasoningOutputTokens: Schema.optional(NonNegativeInt),
   promptCacheTtlMs: Schema.optional(PositiveInt),
   autoCompactThreshold: Schema.optional(PositiveInt),
+  policyMeasurement: Schema.optionalKey(ContextPolicyMeasurement),
   promptCacheExpiresAt: Schema.optional(Schema.String),
   updatedAt: Schema.String,
 });
@@ -547,6 +559,11 @@ export const OrchestrationV2AppThread = Schema.Struct({
   activePromptSkills: Schema.optional(StoredActivePromptSkills),
   /** A reset dropped an explicit override, so its conversation may still hold earlier prompts. */
   activePromptsReset: Schema.optional(Schema.Boolean),
+  contextPolicy: Schema.optionalKey(ThreadContextPolicy),
+  contextPolicyRevision: Schema.optionalKey(CommandId),
+  contextPolicyGate: Schema.optionalKey(ContextPolicyGate),
+  contextRescueOrder: Schema.optionalKey(ContextRescueOrder),
+  contextRescueOrderRevision: Schema.optionalKey(CommandId),
   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
@@ -837,6 +854,8 @@ export const OrchestrationV2Run = Schema.Struct({
   queueHeld: Schema.optional(Schema.Boolean),
   steerWhenReadyRunId: Schema.optional(RunId),
   providerContinuation: Schema.optional(ProviderContinuationBinding),
+  contextPolicy: Schema.optionalKey(ContextPolicySnapshot),
+  automaticCompaction: Schema.optionalKey(ContextPolicyAutomaticCompaction),
   requestedAt: Schema.DateTimeUtc,
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
   completedAt: Schema.NullOr(Schema.DateTimeUtc),
@@ -1300,6 +1319,8 @@ export const OrchestrationV2ProviderThread = Schema.Struct({
   contextUsage: Schema.optional(Schema.NullOr(ThreadTokenUsageSnapshot)).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  contextPolicyBinding: Schema.optionalKey(ContextPolicyBinding),
+  contextPolicyNegotiation: Schema.optionalKey(ContextPolicyNegotiation),
   nativeMetadata: Schema.optional(Schema.NullOr(OrchestrationV2ProviderThreadNativeMetadata)).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
@@ -1310,6 +1331,26 @@ export const OrchestrationV2ProviderThread = Schema.Struct({
   updatedAt: Schema.DateTimeUtc,
 });
 export type OrchestrationV2ProviderThread = typeof OrchestrationV2ProviderThread.Type;
+
+export function clearSessionContextPolicyEvidence(
+  threads: ReadonlyArray<OrchestrationV2ProviderThread>,
+  threadId: ThreadId,
+  sessionId: ProviderSessionId,
+): ReadonlyArray<OrchestrationV2ProviderThread> {
+  return threads.map((thread) => {
+    if (thread.providerSessionId !== sessionId || thread.appThreadId !== threadId) return thread;
+    const { contextPolicyBinding, contextPolicyNegotiation, contextUsage, ...rest } = thread;
+    if (
+      contextPolicyBinding === undefined &&
+      contextPolicyNegotiation === undefined &&
+      contextUsage?.policyMeasurement === undefined
+    )
+      return thread;
+    if (contextUsage == null) return { ...rest, contextUsage };
+    const { policyMeasurement: _measurement, ...usage } = contextUsage;
+    return { ...rest, contextUsage: usage };
+  });
+}
 
 export const OrchestrationV2HistoricalMessage = Schema.Struct({
   role: Schema.Literals(["user", "assistant"]),
@@ -3319,6 +3360,14 @@ export const OrchestrationV2DomainEventJson = Schema.Union([
 ]);
 export type OrchestrationV2DomainEventJson = typeof OrchestrationV2DomainEventJson.Type;
 
+export const ThreadContextPolicySetCommand = Schema.Struct({
+  type: Schema.Literal("thread.context-policy.set"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  contextPolicy: Schema.NullOr(ThreadContextPolicy),
+});
+export type ThreadContextPolicySetCommand = typeof ThreadContextPolicySetCommand.Type;
+
 export const OrchestrationV2Command = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("thread.stop"),
@@ -3611,6 +3660,7 @@ export const OrchestrationV2Command = Schema.Union([
       Schema.Array(ActivePromptSkillName).check(Schema.isMaxLength(MAX_ACTIVE_PROMPT_SKILLS)),
     ),
   }),
+  ThreadContextPolicySetCommand,
   Schema.Struct({
     type: Schema.Literal("thread.model-selection.set"),
     commandId: CommandId,
@@ -4127,7 +4177,20 @@ const OrchestrationV2InternalCommand = Schema.Union([
 ]);
 export type OrchestrationV2InternalCommand = typeof OrchestrationV2InternalCommand.Type;
 
-export type OrchestrationV2ServerCommand = OrchestrationV2Command | OrchestrationV2InternalCommand;
+export type LegacyIdleCompactionFence = {
+  readonly expectedEffectiveKey: ContextPolicyEffectiveKey;
+  readonly sourceRunId: RunId;
+  readonly cacheDeadline: IsoDateTime;
+};
+
+type ServerMessageDispatch = Extract<OrchestrationV2Command, { type: "message.dispatch" }> & {
+  readonly legacyIdleCompactionFence?: LegacyIdleCompactionFence;
+};
+
+export type OrchestrationV2ServerCommand =
+  | Exclude<OrchestrationV2Command, { type: "message.dispatch" }>
+  | ServerMessageDispatch
+  | OrchestrationV2InternalCommand;
 
 export const ORCHESTRATION_V2_WS_METHODS = {
   dispatchCommand: "orchestration.dispatchCommand",

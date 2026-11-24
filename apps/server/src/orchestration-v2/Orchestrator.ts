@@ -27,6 +27,7 @@ import {
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type ChatAttachment,
   CommandId,
+  type ContextPolicySnapshot,
   type GuestMessageId,
   isCompactionCommandMessage,
   isOrchestrationV2WorkActive,
@@ -67,6 +68,7 @@ import {
   type OrchestrationV2TurnItem,
   latestProviderTurnForAttempt,
   repositoryRewindCheckpoint,
+  resolveContextPolicy,
   parseGoalCommand,
   orchestrationV2RunWorkStartedAt,
   ProviderInstanceId,
@@ -80,6 +82,8 @@ import {
   RunId,
   RuntimeMode,
   ThreadLinkedPullRequest,
+  ThreadContextPolicy,
+  type ThreadContextPolicySetCommand,
   ThreadId,
   TurnItemId,
   TrimmedNonEmptyString,
@@ -87,6 +91,7 @@ import {
 } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
+import { matchesContextPolicyAttachment } from "./ContextPolicyAttachment.ts";
 import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
 import { modelSwitchSince } from "./modelSwitch.ts";
 import { contextBoundaryOrdinal, isScheduledFreshRun } from "./contextBoundary.ts";
@@ -102,6 +107,7 @@ import {
   pendingBackgroundTurnItems,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Context from "effect/Context";
+import * as Equal from "effect/Equal";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -241,6 +247,8 @@ import {
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
+
+const isThreadContextPolicy = Schema.is(ThreadContextPolicy);
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -704,6 +712,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.active.reorder":
     case "thread.tag.set":
     case "thread.active-prompts.set":
+    case "thread.context-policy.set":
     case "thread.visit":
     case "thread.mark-unread":
     case "thread.metadata.update":
@@ -1848,6 +1857,154 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
+
+  const readContextPolicyBasis = Effect.fn("Orchestrator.readContextPolicyBasis")(function* (
+    modelSelection: ModelSelection,
+    providerThread: OrchestrationV2ProviderThread | undefined,
+  ) {
+    const capability = yield* providerAdapters.get(modelSelection.instanceId).pipe(
+      Effect.flatMap((adapter) => adapter.threadContextPolicy ?? Effect.undefined),
+      Effect.orElseSucceed(() => undefined),
+    );
+    let sessionQualified = false;
+    let windowTokens: number | undefined;
+    if (providerThread?.providerInstanceId === modelSelection.instanceId) {
+      const { contextPolicyNegotiation: negotiation, contextPolicyBinding: binding } =
+        providerThread;
+      if (
+        negotiation !== undefined &&
+        matchesContextPolicyAttachment(negotiation.attachment, providerThread) &&
+        modelSelectionsEqual(negotiation.basis.modelSelection, modelSelection) &&
+        (yield* providerSessions.isLive(
+          negotiation.attachment.providerSessionId,
+          negotiation.attachment.generation,
+          providerThread.appThreadId ?? undefined,
+        ))
+      ) {
+        sessionQualified = negotiation.canCompact;
+        windowTokens = negotiation.basis.windowTokens;
+      }
+      for (const evidence of [binding, providerThread.contextUsage?.policyMeasurement]) {
+        if (windowTokens !== undefined) break;
+        if (
+          evidence?.basis.windowTokens !== undefined &&
+          matchesContextPolicyAttachment(evidence.attachment, providerThread) &&
+          modelSelectionsEqual(evidence.basis.modelSelection, modelSelection) &&
+          (yield* providerSessions.isLive(
+            evidence.attachment.providerSessionId,
+            evidence.attachment.generation,
+            providerThread.appThreadId ?? undefined,
+          ))
+        ) {
+          windowTokens = evidence.basis.windowTokens;
+        }
+      }
+    }
+    return { capability, sessionQualified, windowTokens };
+  });
+
+  const admitContextPolicy = Effect.fn("Orchestrator.admitContextPolicy")(function* (
+    thread: OrchestrationV2AppThread,
+    modelSelection: ModelSelection,
+    providerThread: OrchestrationV2ProviderThread | undefined,
+    message: Pick<OrchestrationV2ConversationMessage, "text" | "attachments" | "idleCompaction">,
+  ): Effect.fn.Return<ContextPolicySnapshot | undefined> {
+    if (
+      thread.contextPolicyRevision === undefined ||
+      message.idleCompaction !== undefined ||
+      isNativeMaintenanceCommand(message) ||
+      parseGoalCommand(message) !== null
+    )
+      return undefined;
+    const policy = thread.contextPolicy;
+    const facts =
+      policy === undefined || policy.mode === "providerDefaults"
+        ? { capability: undefined, sessionQualified: false, windowTokens: undefined }
+        : yield* readContextPolicyBasis(modelSelection, providerThread);
+    const { capability, windowTokens } = facts;
+    return {
+      key:
+        policy === undefined
+          ? { source: "baseline" }
+          : { source: "thread", revision: thread.contextPolicyRevision },
+      threadRevision: thread.contextPolicyRevision,
+      ...(policy === undefined ? {} : { policy }),
+      ...(capability === undefined ? {} : { capability }),
+      basis: { modelSelection, ...(windowTokens === undefined ? {} : { windowTokens }) },
+      resolution: resolveContextPolicy({ policy, ...facts }),
+    };
+  });
+
+  const dispatchContextPolicySet = Effect.fn("Orchestrator.dispatchContextPolicySet")(function* (
+    command: ThreadContextPolicySetCommand,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const { threadId, commandId, contextPolicy } = command;
+    const thread = yield* projectionStore.getThread(threadId).pipe(mapDispatchError(command));
+    if (thread.deletedAt !== null || thread.lineage.relationshipToParent === "subagent") {
+      return yield* new OrchestratorDispatchError({
+        commandId,
+        commandType: command.type,
+        cause: "Context policy is unavailable on this thread.",
+      });
+    }
+    if (contextPolicy !== null && !isThreadContextPolicy(contextPolicy)) {
+      return yield* new OrchestratorDispatchError({
+        commandId,
+        commandType: command.type,
+        cause: "Invalid context policy.",
+      });
+    }
+    if (Equal.equals(thread.contextPolicy ?? null, contextPolicy)) return;
+    if (contextPolicy !== null && contextPolicy.mode !== "providerDefaults") {
+      const activeProviderThreadId = thread.activeProviderThreadId;
+      const providerThread =
+        activeProviderThreadId === null
+          ? undefined
+          : (yield* projectionStore
+              .getThreadRecords(threadId, ["providerThreads"], {
+                providerThreadIds: [activeProviderThreadId],
+              })
+              .pipe(mapDispatchError(command))).providerThreads[0];
+      const basis = yield* readContextPolicyBasis(thread.modelSelection, providerThread);
+      const resolution = resolveContextPolicy({ policy: contextPolicy, ...basis, editing: true });
+      if (
+        resolution.status === "parked" ||
+        (resolution.status === "pending" && resolution.reason === "sessionCheck")
+      ) {
+        const reasons = {
+          unsupportedThreshold: "This provider does not support a thread context threshold.",
+          unsupportedOff: "This provider does not support turning routine compaction off.",
+          unsupportedBackground: "This provider does not support a background threshold.",
+          outOfRange: "The threshold is outside the supported range.",
+          collapsedPoints: "The thresholds resolve to the same context occupancy.",
+        } as const;
+        return yield* new OrchestratorDispatchError({
+          commandId,
+          commandType: command.type,
+          cause:
+            resolution.reason in reasons
+              ? reasons[resolution.reason as keyof typeof reasons]
+              : "This provider requires a verified live compaction route.",
+        });
+      }
+    }
+    const { contextPolicy: _policy, contextPolicyGate: _gate, ...rest } = thread;
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "thread.metadata-updated",
+      threadId,
+      providerInstanceId: thread.providerInstanceId,
+      occurredAt: yield* DateTime.now,
+      payload: {
+        ...rest,
+        ...(contextPolicy === null ? {} : { contextPolicy }),
+        contextPolicyRevision: commandId,
+      },
+    });
+  });
 
   const mapDelegatedCompletionError = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(
@@ -3312,8 +3469,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ))
           ? "explicit-queue"
           : "automatic-queue";
+      const contextPolicy =
+        queuedRun.providerContinuation === undefined
+          ? yield* admitContextPolicy(
+              projection.thread,
+              queuedRun.modelSelection,
+              freshContext ? undefined : activeProviderThread,
+              queuedMessage,
+            )
+          : undefined;
       const startingRun: OrchestrationV2Run = {
         ...queuedRun,
+        ...(contextPolicy === undefined ? {} : { contextPolicy }),
         providerThreadId: queuedProviderThread.id,
         ordinal,
         status: "starting",
@@ -7647,7 +7814,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   );
 
   const dispatchMessage = Effect.fn("Orchestrator.dispatchMessage")(function* (
-    incoming: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+    incoming: Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
     continuationRequest?: ProviderContinuationDispatch,
@@ -8479,6 +8646,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const activeProviderThread =
       continuation?.thread ??
       dispatchProviderThread(projection, { ...command, delegatedCompletion }, freshContext);
+    const admittedContextPolicy =
+      continuation !== undefined
+        ? Effect.undefined
+        : command.restartContinuationOfRunId !== undefined
+          ? Effect.succeed(
+              projection.runs.find((run) => run.id === command.restartContinuationOfRunId)
+                ?.contextPolicy,
+            )
+          : admitContextPolicy(
+              projection.thread,
+              modelSelection,
+              freshContext ? undefined : activeProviderThread,
+              command,
+            );
     const activeRun = projection.runs.find(isActiveRun);
     // Messages after failed or stopped worktree setup must wait for a worktree,
     // rather than start in the project checkout.
@@ -9170,6 +9351,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ),
                 mapDispatchError(command),
               );
+      const contextPolicy =
+        dispatchMode.type === "defer_start" ? undefined : yield* admittedContextPolicy;
       const run: OrchestrationV2Run = {
         id: runId,
         threadId: command.threadId,
@@ -9182,6 +9365,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         activeAttemptId: attemptId,
         status: dispatchMode.type === "defer_start" ? "preparing" : "starting",
         ...continuationFields,
+        ...(contextPolicy === undefined ? {} : { contextPolicy }),
         queuePosition: null,
         requestedAt: now,
         startedAt: null,
@@ -9983,6 +10167,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
+    const contextPolicy = yield* admittedContextPolicy;
     const run: OrchestrationV2Run = {
       id: runId,
       threadId: command.threadId,
@@ -9994,6 +10179,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       rootNodeId,
       activeAttemptId: attemptId,
       status: "starting",
+      ...(contextPolicy === undefined ? {} : { contextPolicy }),
       queuePosition: null,
       requestedAt: now,
       startedAt: null,
@@ -13242,6 +13428,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           updatedAt: now,
         },
       });
+      const message =
+        projection.thread.contextPolicyRevision === undefined
+          ? undefined
+          : (yield* loadProjectionForCommand(command, ["messages"], {
+              messageRunIds: [state.run.id],
+              messageRoles: ["user"],
+            })).messages.find((message) => message.id === state.run.userMessageId);
+      const contextPolicy =
+        message === undefined
+          ? undefined
+          : yield* admitContextPolicy(
+              projection.thread,
+              state.run.modelSelection,
+              state.providerThread,
+              message,
+            );
       yield* emitEvent({
         type: "run.updated",
         threadId: command.threadId,
@@ -13249,7 +13451,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nodeId: state.rootNode.id,
         providerInstanceId: state.run.providerInstanceId,
         occurredAt: now,
-        payload: { ...state.run, status: "starting" },
+        payload: {
+          ...state.run,
+          status: "starting",
+          ...(contextPolicy === undefined ? {} : { contextPolicy }),
+        },
       });
       yield* Ref.update(effects, (existing) => [
         ...existing,
@@ -16579,6 +16785,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         break;
       }
+      case "thread.context-policy.set":
+        yield* dispatchContextPolicySet(command, events);
+        break;
       case "thread.pull-request-watch.checks-reopen":
         yield* dispatchThreadMutation(command, events, effects);
         break;
@@ -16983,6 +17192,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command.type === "thread.runtime-mode.complete" ||
           command.type === "thread.runtime-mode.set" ||
           command.type === "thread.background-work.settle" ||
+          command.type === "thread.context-policy.set" ||
           // A stale visit changes no read state.
           command.type === "thread.visit" ||
           // A read can answer a watch again before a push's reopen lands; nothing is left to clear.
