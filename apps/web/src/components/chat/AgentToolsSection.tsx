@@ -635,13 +635,24 @@ function DirectToolsDisclosure(props: {
           {state.status === "stale" ? (
             <Alert variant="warning">
               <AlertDescription>
-                {gt("A newer tool policy revision exists on this thread.")}
+                {gt(
+                  "This sample may be behind the latest thread policy or tool connection. Refresh to update.",
+                )}
               </AlertDescription>
             </Alert>
           ) : null}
 
+          {presented !== null && state.status !== "ready" ? (
+            <p className="text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">
+              {gt("Earlier sample from {time} (connection #{generation}). Not live.", {
+                time: presented.sampledAtLabel,
+                generation: presented.attachmentGeneration,
+              })}
+            </p>
+          ) : null}
+
           {presented !== null ? (
-            <DirectToolsSnapshotView presented={presented} muted={isRefreshing} />
+            <DirectToolsSnapshotView presented={presented} muted={state.status !== "ready"} />
           ) : null}
         </div>
       ) : null}

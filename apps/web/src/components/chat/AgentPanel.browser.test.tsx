@@ -227,7 +227,8 @@ describe("AgentPanel read-only Tools section", () => {
     await refreshButton.click({ force: true });
     expect(mockState.refreshCalls).toBe(1);
     await expect.element(screen.getByRole("status")).toHaveTextContent("Refreshing tools…");
-    // Sampled view remains visible while refreshing.
+    // Sampled view remains visible while refreshing, explicitly labeled as an earlier sample with generation.
+    await expect.element(screen.getByText(/Earlier sample.*#4/)).toBeVisible();
     await expect.element(screen.getByText("Browser preview")).toBeVisible();
 
     // Finish refresh: Refresh clears aria-disabled, retains focus, and announces updated time.
@@ -329,14 +330,23 @@ describe("AgentPanel read-only Tools section", () => {
     await expect.element(screen.getByText("Device host is unavailable.")).toBeVisible();
     await expect.element(screen.getByText("Devices: Granted", { exact: true })).toBeVisible();
 
-    // 5. Stale state shows warning & Refresh.
+    // 5. Stale state shows warning with historical sample time & connection generation + Refresh.
     appAtomRegistry.set(mockState.directToolsAtom!, threadToolsReadFixtures.stale.state);
     await expect
       .element(screen.getByRole("status"))
       .toHaveTextContent("Showing an earlier sample. Refresh for the latest tools.");
+    await expect.element(screen.getByText(/Earlier sample.*#4/)).toBeVisible();
     await expect
       .element(screen.getByRole("button", { name: "Refresh", exact: true }))
       .toBeEnabled();
+
+    // 5b. Disconnected/error with previous snapshot also explicitly labels the retained sample as historical.
+    appAtomRegistry.set(mockState.directToolsAtom!, {
+      status: "error",
+      reason: "unavailable",
+      previous: ownerWarm,
+    });
+    await expect.element(screen.getByText(/Earlier sample.*#4/)).toBeVisible();
 
     // 6. Future descriptors show reader-local omission count.
     appAtomRegistry.set(mockState.directToolsAtom!, {

@@ -330,15 +330,16 @@ export function deriveThreadToolsAttachmentSignature(
   shell: AttachmentShellSlice | null,
 ): string {
   const activeThreadId =
-    projection?.thread.activeProviderThreadId ?? shell?.activeProviderThreadId ?? null;
+    projection !== null
+      ? projection.thread.activeProviderThreadId
+      : (shell?.activeProviderThreadId ?? null);
   const activeProviderThread =
     projection === null || activeThreadId === null
       ? undefined
       : projection.providerThreads.find((candidate) => candidate.id === activeThreadId);
   const instanceId =
     activeProviderThread?.providerInstanceId ??
-    projection?.thread.providerInstanceId ??
-    shell?.providerInstanceId ??
+    (projection !== null ? projection.thread.providerInstanceId : shell?.providerInstanceId) ??
     "none";
   const sessions = (projection?.providerSessions ?? [])
     .map(
@@ -439,6 +440,7 @@ interface DestinationSlot<E> {
   lastSummaryPresent: boolean;
   lastSummarySignature: string;
   reconciledRevision: number | undefined;
+  reconciledAttachmentGeneration: number | undefined;
   currentContext: ThreadToolsDirectContext | undefined;
   lastSnapshot: ThreadToolsSnapshot | undefined;
   state: ThreadToolsReadState;
@@ -460,6 +462,7 @@ function makeFreshSlot<E>(): DestinationSlot<E> {
     lastSummaryPresent: false,
     lastSummarySignature: "absent",
     reconciledRevision: undefined,
+    reconciledAttachmentGeneration: undefined,
     currentContext: undefined,
     lastSnapshot: undefined,
     state: COLLAPSED_STATE,
@@ -577,6 +580,23 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
         }
 
         const liveContext = slot.currentContext ?? context;
+        const expectedAttachmentGeneration = liveContext.attachmentGeneration;
+        if (
+          expectedAttachmentGeneration !== undefined &&
+          snapshot.attachmentGeneration !== expectedAttachmentGeneration
+        ) {
+          if (slot.reconciledAttachmentGeneration !== expectedAttachmentGeneration) {
+            slot.reconciledAttachmentGeneration = expectedAttachmentGeneration;
+            startFetch(registry, liveContext, slot.lastManualRefresh, true);
+            bumpVersion();
+            return;
+          }
+          slot.lastSnapshot = snapshot;
+          slot.state = { status: "stale", snapshot };
+          bumpVersion();
+          return;
+        }
+
         const committedRevision = liveContext.summary?.revision;
         if (committedRevision !== undefined && snapshot.policy.revision < committedRevision) {
           if (slot.reconciledRevision !== committedRevision) {
@@ -607,6 +627,7 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
         }
 
         slot.reconciledRevision = undefined;
+        slot.reconciledAttachmentGeneration = undefined;
         slot.lastSnapshot = snapshot;
         slot.state = { status: "ready", snapshot };
         bumpVersion();
@@ -631,6 +652,7 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
         slot.lastSummaryPresent = false;
         slot.lastSummarySignature = "absent";
         slot.reconciledRevision = undefined;
+        slot.reconciledAttachmentGeneration = undefined;
         slot.currentContext = undefined;
         slot.lastSnapshot = undefined;
         slot.state = COLLAPSED_STATE;
@@ -651,6 +673,7 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
         cancelActiveFiber(slot);
         slot.lastSnapshot = undefined;
         slot.reconciledRevision = undefined;
+        slot.reconciledAttachmentGeneration = undefined;
         slot.hasStartedFetch = false;
         slot.grantGeneration = context.grantGeneration;
       }
@@ -717,6 +740,14 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
         if (manualRefresh !== slot.lastManualRefresh || summaryChanged || grantChanged) {
           slot.reconciledRevision = undefined;
         }
+        if (
+          manualRefresh !== slot.lastManualRefresh ||
+          grantChanged ||
+          context.attachmentSignature !== slot.lastAttachmentSignature ||
+          context.attachmentGeneration !== slot.lastAttachmentGeneration
+        ) {
+          slot.reconciledAttachmentGeneration = undefined;
+        }
         startFetch(get.registry, context, manualRefresh, false);
       } else {
         slot.lastSummaryPresent = nextSummaryPresent;
@@ -773,6 +804,39 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
     readonly read?: ThreadToolsReadFn;
   },
 ) {
+  const transportConnectedAtom = Atom.family((environmentId: EnvironmentId) =>
+    runtime
+      .atom(
+        followStreamInEnvironment(
+          environmentId,
+          Stream.unwrap(
+            EnvironmentSupervisor.EnvironmentSupervisor.pipe(
+              Effect.map((supervisor) => {
+                const stateStream =
+                  supervisor.state !== undefined
+                    ? SubscriptionRef.changes(supervisor.state).pipe(
+                        Stream.map((state) => state.phase === "connected"),
+                      )
+                    : Stream.succeed(true);
+                const sessionStream =
+                  supervisor.session !== undefined
+                    ? SubscriptionRef.changes(supervisor.session).pipe(Stream.map(Option.isSome))
+                    : Stream.succeed(true);
+                return Stream.zipLatest(stateStream, sessionStream).pipe(
+                  Stream.map(([connected, hasSession]) =>
+                    connected && hasSession ? ("connected" as const) : ("disconnected" as const),
+                  ),
+                  Stream.changes,
+                );
+              }),
+            ),
+          ),
+        ),
+        { initialValue: "unknown" as "unknown" | "connected" | "disconnected" },
+      )
+      .pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tools:transport:${environmentId}`)),
+  );
+
   const preparedConnectionAtom = Atom.family((environmentId: EnvironmentId) =>
     runtime
       .atom(
@@ -837,6 +901,7 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
     const ref: ScopedThreadRef = { environmentId, threadId };
     const configAtom = options.serverConfigAtom(environmentId);
     const grantAtom = grantStateAtom(environmentId);
+    const transportAtom = transportConnectedAtom(environmentId);
     const structureAtom = options.threadStructureAtom(ref);
     const shellAtom = options.threadShellAtom(ref);
     const receiptAtom = receiptGenerationAtom(key);
@@ -846,6 +911,7 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
     return Atom.make((get): ThreadToolsDirectContext => {
       const serverConfig = get(configAtom);
       const { grant, grantGeneration } = get(grantAtom);
+      const transport = AsyncResult.getOrElse(get(transportAtom), () => "unknown" as const);
       const projection = get(structureAtom);
       const shell = get(shellAtom);
       const policyReceiptGeneration = get(receiptAtom);
@@ -861,6 +927,7 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
         capability,
         grant,
         grantGeneration,
+        transportConnected: transport !== "disconnected",
         attachmentSignature: deriveThreadToolsAttachmentSignature(projection, shell),
         summary: selectSummary({
           hasProjection: projection !== null,
@@ -1480,6 +1547,7 @@ export interface PresentedThreadToolsOwnerProvider {
 
 export interface PresentedThreadToolsSnapshot {
   readonly sampledAtLabel: string;
+  readonly attachmentGeneration: number;
   readonly policy: {
     readonly revision: number;
     readonly offGroups: ReadonlyArray<{ readonly id: ThreadToolsGroupId; readonly label: string }>;
@@ -1705,6 +1773,7 @@ export function presentThreadToolsSnapshot(
 
   return {
     sampledAtLabel: formatTimestamp(snapshot.sampledAt, locale),
+    attachmentGeneration: snapshot.attachmentGeneration,
     policy: {
       revision: snapshot.policy.revision,
       offGroups: snapshot.policy.off.map((id) => ({ id, label: resolve(GROUP_LABELS[id]) })),

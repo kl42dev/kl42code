@@ -1420,4 +1420,201 @@ describe("threadTools state", () => {
         ).toEqual(committedSummary);
       }),
   );
+
+  it.effect(
+    "invalidates on explicit detail detach despite stale shell, rejects stale attachmentGeneration replies, and leaves live ready on transport disconnect",
+    () =>
+      Effect.gen(function* () {
+        const registry = yield* makeRegistry;
+
+        // 1. Explicit detail detach (activeProviderThreadId: null) must not fall back to stale shell ID.
+        const nativeThreadId = ProviderThreadId.make("native-1");
+        const instanceId = ProviderInstanceId.make("claudeAgent");
+        const attachedProjection = {
+          thread: { activeProviderThreadId: nativeThreadId, providerInstanceId: instanceId },
+          providerThreads: [
+            {
+              id: nativeThreadId,
+              providerInstanceId: instanceId,
+              providerSessionId: ProviderSessionId.make("session-1"),
+            },
+          ],
+          providerSessions: [],
+        };
+        const staleShell = {
+          activeProviderThreadId: nativeThreadId,
+          providerInstanceId: instanceId,
+        };
+        const attachedSig = deriveThreadToolsAttachmentSignature(attachedProjection, staleShell);
+        const detachedSig = deriveThreadToolsAttachmentSignature(
+          {
+            ...attachedProjection,
+            thread: { ...attachedProjection.thread, activeProviderThreadId: null },
+          },
+          staleShell,
+        );
+        expect(detachedSig).not.toBe(attachedSig);
+
+        // 2. Known attachmentGeneration 5 must not accept a reply from generation 4 as live ready.
+        {
+          const contextAtom = Atom.make<ThreadToolsDirectContext>({
+            ...baseContext,
+            attachmentGeneration: 4,
+          });
+          let calls = 0;
+          const tools = createThreadToolsAtoms({
+            contextAtom: () => contextAtom,
+            read: () => {
+              calls += 1;
+              return Effect.succeed(ownerWarmSnapshot); // attachmentGeneration: 4
+            },
+          });
+          const atom = tools.directAtom({
+            environmentId: ENV_A,
+            threadId: THREAD_ID,
+            expanded: true,
+          });
+          const unmount = registry.mount(atom);
+          expect(yield* awaitStatus(registry, atom, "ready")).toEqual(
+            Option.some({ status: "ready", snapshot: ownerWarmSnapshot }),
+          );
+          expect(calls).toBe(1);
+
+          registry.set(contextAtom, {
+            ...baseContext,
+            attachmentSignature: "reloaded",
+            attachmentGeneration: 5,
+          });
+          // Reconciles once, then settles to stale rather than live ready with gen 4.
+          expect(yield* awaitStatus(registry, atom, "stale")).toEqual(
+            Option.some({ status: "stale", snapshot: ownerWarmSnapshot }),
+          );
+          expect(calls).toBe(3);
+          unmount();
+        }
+
+        // 3. Transport disconnect with SWR cached auth must leave live ready without sending RPCs,
+        // then refetch automatically when transport reconnects.
+        {
+          const stateRef = yield* SubscriptionRef.make<SupervisorConnectionState>({
+            ...AVAILABLE_CONNECTION_STATE,
+            phase: "connected",
+            generation: 1,
+          });
+          const wsSessionRef = yield* SubscriptionRef.make<Option.Option<RpcSession>>(
+            Option.some({} as unknown as RpcSession),
+          );
+          const preparedRef = yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(
+            Option.some({
+              target: { _tag: "BearerConnectionTarget" },
+            } as unknown as PreparedConnection),
+          );
+          const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+            target: {
+              _tag: "BearerConnectionTarget",
+              environmentId: ENV_A,
+              label: "Direct",
+            } as unknown as EnvironmentSupervisor.EnvironmentSupervisor["Service"]["target"],
+            state: stateRef,
+            session: wsSessionRef,
+            prepared: preparedRef,
+            connect: Effect.void,
+            disconnect: Effect.void,
+            retryNow: Effect.void,
+          });
+          const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (_id, effect) =>
+            Effect.provideService(effect, EnvironmentSupervisor.EnvironmentSupervisor, supervisor);
+          const followStream: EnvironmentRegistry.EnvironmentRegistry["Service"]["followStream"] = (
+            _id,
+            stream,
+          ) =>
+            Stream.provideService(stream, EnvironmentSupervisor.EnvironmentSupervisor, supervisor);
+          const registryService = {
+            run,
+            followStream,
+          } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"];
+          const runtime = Atom.runtime(
+            Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, registryService),
+          );
+          const sessionAtom = Atom.make<AsyncResult.AsyncResult<AuthSessionState, unknown>>(
+            AsyncResult.success({
+              authenticated: true,
+              sessionMethod: "bearer",
+              permissions: AuthStandardClientScopes,
+            } as unknown as AuthSessionState),
+          );
+          const supportedConfig = {
+            environment: { capabilities: { threadToolsReadVersion: 1 } },
+            settings: DEFAULT_SERVER_SETTINGS,
+          } as unknown as ServerConfig;
+          let calls = 0;
+          const updatedSnapshot: ThreadToolsSnapshot = {
+            ...ownerWarmSnapshot,
+            attachmentGeneration: 5,
+            sampledAt: ownerWarmSnapshot.sampledAt + 10_000,
+          };
+          const tools = createEnvironmentThreadToolsAtoms(runtime, {
+            serverConfigAtom: () => Atom.make<ServerConfig | null>(supportedConfig),
+            sessionStateAtom: () => sessionAtom,
+            threadStructureAtom: () => Atom.make(null),
+            threadShellAtom: () => Atom.make(null),
+            read: () => {
+              calls += 1;
+              return Effect.succeed(calls === 1 ? ownerWarmSnapshot : updatedSnapshot);
+            },
+          });
+          const atom = tools.directAtom({
+            environmentId: ENV_A,
+            threadId: THREAD_ID,
+            expanded: true,
+          });
+          const unmount = registry.mount(atom);
+          expect(yield* awaitStatus(registry, atom, "ready")).toEqual(
+            Option.some({ status: "ready", snapshot: ownerWarmSnapshot }),
+          );
+          expect(calls).toBe(1);
+
+          // Transport drops while SWR auth stays Success({ waiting: true }).
+          yield* SubscriptionRef.set(stateRef, {
+            ...AVAILABLE_CONNECTION_STATE,
+            phase: "backoff" as const,
+            generation: 1,
+          });
+          yield* SubscriptionRef.set(wsSessionRef, Option.none());
+          yield* SubscriptionRef.set(preparedRef, Option.none());
+          registry.set(
+            sessionAtom,
+            AsyncResult.success(
+              {
+                authenticated: true,
+                sessionMethod: "bearer",
+                permissions: AuthStandardClientScopes,
+              } as unknown as AuthSessionState,
+              { waiting: true },
+            ),
+          );
+          expect(yield* awaitStatus(registry, atom, "error")).toEqual(
+            Option.some({
+              status: "error",
+              reason: "unavailable",
+              previous: ownerWarmSnapshot,
+            }),
+          );
+          expect(calls).toBe(1);
+
+          // Transport reconnects -> refetches fresh evidence automatically.
+          yield* SubscriptionRef.set(wsSessionRef, Option.some({} as unknown as RpcSession));
+          yield* SubscriptionRef.set(stateRef, {
+            ...AVAILABLE_CONNECTION_STATE,
+            phase: "connected" as const,
+            generation: 2,
+          });
+          expect(yield* awaitStatus(registry, atom, "ready")).toEqual(
+            Option.some({ status: "ready", snapshot: updatedSnapshot }),
+          );
+          expect(calls).toBe(2);
+          unmount();
+        }
+      }),
+  );
 });
