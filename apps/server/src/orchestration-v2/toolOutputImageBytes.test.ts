@@ -697,18 +697,34 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     const doctypeSvg =
       '<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg><rect/></svg>';
     const commentSvg = "<!-- icon --><svg><rect/></svg>";
+    const svgDataUrl = `data:image/svg+xml,${svg}`;
+    const rectDataUrl = "data:image/svg+xml,<svg><rect/></svg>";
+    const doctypeDataUrl = `data:image/svg+xml;charset=utf-8,${doctypeSvg}`;
     const item = toolItem({
       bitmap: { type: "image", mimeType: "image/png", blob: [137, 80, 78, 71] },
       vector: { mimeType: "image/svg+xml", data: svg },
+      vectorDataUrl: { mimeType: "image/svg+xml", data: svgDataUrl },
       vectorWithoutMime: { type: "image", data: " \n" + svg },
+      vectorDataUrlWithoutMime: { type: "image", data: rectDataUrl },
+      vectorDataUrlWithParamsAndPreamble: { type: "image", data: doctypeDataUrl },
       quotedVectorWithoutMime: { type: "image", data: quotedSvg },
       doctypeVectorWithoutMime: { type: "image", data: doctypeSvg },
       commentVectorWithoutMime: { type: "image", data: commentSvg },
       markupExample: { type: "image", data: "<example><svg/></example>" },
       commentMarkupExample: { type: "image", data: "<!-- note --><example><svg/></example>" },
+      nonSvgRootDataUrl: { type: "image", data: "data:image/svg+xml,<example><svg/></example>" },
+      unclosedVectorDataUrl: { type: "image", data: "data:image/svg+xml,<svg><rect/>" },
+      trailingVectorDataUrl: {
+        type: "image",
+        data: "data:image/svg+xml,<svg><rect/></svg> trailing",
+      },
       doctypeInternalSubset: {
         type: "image",
         data: '<!DOCTYPE svg [<!ENTITY label "Hello">]><svg><text>&label;</text></svg>',
+      },
+      doctypeInternalSubsetDataUrl: {
+        type: "image",
+        data: 'data:image/svg+xml,<!DOCTYPE svg [<!ENTITY label "Hello">]><svg><text>&label;</text></svg>',
       },
       doctypeEmptyInternalSubset: {
         type: "image",
@@ -719,15 +735,28 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
       bitmap: { type: "image", mimeType: "image/png" },
       vector: { mimeType: "image/svg+xml", sizeBytes: svg.length },
+      vectorDataUrl: { mimeType: "image/svg+xml", sizeBytes: svgDataUrl.length },
       vectorWithoutMime: { type: "image", sizeBytes: svg.length + 2 },
+      vectorDataUrlWithoutMime: { type: "image", sizeBytes: rectDataUrl.length },
+      vectorDataUrlWithParamsAndPreamble: { type: "image", sizeBytes: doctypeDataUrl.length },
       quotedVectorWithoutMime: { type: "image", sizeBytes: quotedSvg.length },
       doctypeVectorWithoutMime: { type: "image", sizeBytes: doctypeSvg.length },
       commentVectorWithoutMime: { type: "image", sizeBytes: commentSvg.length },
       markupExample: { type: "image", data: "<example><svg/></example>" },
       commentMarkupExample: { type: "image", data: "<!-- note --><example><svg/></example>" },
+      nonSvgRootDataUrl: { type: "image", data: "data:image/svg+xml,<example><svg/></example>" },
+      unclosedVectorDataUrl: { type: "image", data: "data:image/svg+xml,<svg><rect/>" },
+      trailingVectorDataUrl: {
+        type: "image",
+        data: "data:image/svg+xml,<svg><rect/></svg> trailing",
+      },
       doctypeInternalSubset: {
         type: "image",
         data: '<!DOCTYPE svg [<!ENTITY label "Hello">]><svg><text>&label;</text></svg>',
+      },
+      doctypeInternalSubsetDataUrl: {
+        type: "image",
+        data: 'data:image/svg+xml,<!DOCTYPE svg [<!ENTITY label "Hello">]><svg><text>&label;</text></svg>',
       },
       doctypeEmptyInternalSubset: {
         type: "image",

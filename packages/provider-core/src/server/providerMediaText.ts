@@ -16,7 +16,10 @@ const TEXT_TOKEN = new RegExp(
     .source + IMAGE_URL_PARAMETERS,
   "gi",
 );
-const SVG_START = /[\t\r\n \ufeff]*(?=<(?:svg\b|\?xml\b|!--|!doctype\s+svg\b))/iy;
+const SVG_START = new RegExp(
+  `${/[\t\r\n \ufeff]*/.source}(?:${/data:image\/svg\+xml/.source}${IMAGE_URL_PARAMETERS}${/[\t\r\n \ufeff]*/.source})?${/(?=<(?:svg\b|\?xml\b|!--|!doctype\s+svg\b))/.source}`,
+  "iy",
+);
 const IMAGE_URL_START = /data:image\\?\//iy;
 const URL_BODY = /(?:[a-z0-9+/_=~&$#@*-]|%[0-9a-f]{2}|\.(?=[a-z0-9+/_=~&$#@*-]|%[0-9a-f]{2}))+/iy;
 

@@ -218,12 +218,7 @@ function scanImageBody(value: string, mime: string | undefined): ImageBodyScan {
     return { sizeBytes, extraBytes: sizeBytes - value.length };
   }
   const first = value.charCodeAt(0);
-  if (
-    mime === undefined &&
-    (first === 60 ||
-      ((first === 0xfeff || isBase64Space(first)) &&
-        value.slice(0, 256).trimStart().startsWith("<")))
-  ) {
+  if (first === 60 || first === 100 || first === 68 || first === 0xfeff || isBase64Space(first)) {
     const sizeBytes = rawProviderSvgSize(value);
     if (sizeBytes !== undefined) return { sizeBytes, extraBytes: sizeBytes - value.length };
   }
