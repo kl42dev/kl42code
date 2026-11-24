@@ -1477,7 +1477,7 @@ describe("Kiro permission policy", () => {
 
 describe("KiroAdapterV2 context policy", () => {
   it.effect(
-    "declares negotiated policy, qualifies usage with nativeHeadId, compacts via _kiro/session/compact, and refuses absent extension without prompting",
+    "keeps usage display-only, compacts via _kiro/session/compact, and refuses absent extension without prompting",
     () =>
       Effect.gen(function* () {
         const capabilities = KiroDriver.getStaticCapabilities?.(KiroDriver.defaultConfig());
@@ -1616,12 +1616,6 @@ describe("KiroAdapterV2 context policy", () => {
                         size: 200_000,
                       });
                     } else {
-                      // Late usage from the previous prompt arrives before Kiro's turn_start/output.
-                      yield* sendUpdate({
-                        sessionUpdate: "usage_update",
-                        used: 155_000,
-                        size: 200_000,
-                      });
                       yield* sendUpdate({
                         sessionUpdate: "session_info_update",
                         _meta: { kiro: { kind: "turn_start" } },
@@ -1629,6 +1623,12 @@ describe("KiroAdapterV2 context policy", () => {
                       yield* sendUpdate({
                         sessionUpdate: "agent_message_chunk",
                         content: { type: "text", text: "Second reply without fresh usage" },
+                      });
+                      // Late usage from the previous prompt arrives after the next prompt starts.
+                      yield* sendUpdate({
+                        sessionUpdate: "usage_update",
+                        used: 40_000,
+                        size: 200_000,
                       });
                     }
                     return { stopReason: "end_turn" } satisfies EffectAcpSchema.PromptResponse;
@@ -1706,9 +1706,8 @@ describe("KiroAdapterV2 context policy", () => {
           (event) => event.type === "provider_thread.updated",
         )?.providerThread;
         assert.equal(afterTurn1?.contextUsage?.usedTokens, 40_000);
-        assert.equal(afterTurn1?.contextUsage?.policyMeasurement?.quality, "exact");
-        assert.equal(afterTurn1?.contextUsage?.policyMeasurement?.basis.windowTokens, 200_000);
-        assert.equal(afterTurn1?.contextUsage?.policyMeasurement?.nativeHeadId, "kiro-msg-1");
+        assert.equal(afterTurn1?.contextUsage?.maxTokens, 200_000);
+        assert.isUndefined(afterTurn1?.contextUsage?.policyMeasurement);
 
         // Idle usage_update keeps display usage without policyMeasurement.
         yield* sessions[0]!.sendUpdate({
@@ -1723,7 +1722,7 @@ describe("KiroAdapterV2 context policy", () => {
           assert.isUndefined(idleEvent.providerThread.contextUsage?.policyMeasurement);
         }
 
-        // Turn 2: late previous-prompt usage arriving before Kiro's turn_start stays display-only.
+        // Turn 2: a repeat of the previous prompt's usage after turn_start is still display-only.
         yield* session1.startTurn({
           ...makeTurnInput({
             threadId: thread1,
@@ -1745,7 +1744,7 @@ describe("KiroAdapterV2 context policy", () => {
         const afterTurn2 = turn2Events.findLast(
           (event) => event.type === "provider_thread.updated",
         )?.providerThread;
-        assert.equal(afterTurn2?.contextUsage?.usedTokens, 155_000);
+        assert.equal(afterTurn2?.contextUsage?.usedTokens, 40_000);
         assert.isUndefined(afterTurn2?.contextUsage?.policyMeasurement);
 
         // Native compaction calls `_kiro/session/compact` (not `session/prompt`) and clears usage.

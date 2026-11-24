@@ -13,16 +13,11 @@ import {
 import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
 import type {
   ContextPolicyCapability,
-  ContextPolicyMeasurement,
   ContextPolicyNegotiation,
   ModelSelection,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderThreadNativeMetadata,
   ProviderSessionId,
-  ProviderThreadId,
-  ProviderTurnId,
-  RunAttemptId,
-  RunId,
   ThreadTokenUsageSnapshot,
   ToolLifecycleItemType,
 } from "@t3tools/contracts";
@@ -1775,63 +1770,6 @@ export function withAcpContextPolicyNegotiation(
 ): OrchestrationV2ProviderThread {
   const { contextPolicyNegotiation: _previous, ...rest } = providerThread;
   return negotiation === undefined ? rest : { ...rest, contextPolicyNegotiation: negotiation };
-}
-
-export function buildAcpContextPolicyMeasurement(input: {
-  readonly compactsContext: boolean;
-  readonly runId: RunId;
-  readonly attemptId: RunAttemptId;
-  readonly providerTurnId: ProviderTurnId;
-  readonly providerSessionId: ProviderSessionId;
-  readonly providerThreadId: ProviderThreadId;
-  readonly nativeThreadId: string;
-  readonly generation: string | undefined;
-  readonly modelSelection: ModelSelection;
-  readonly usage: ThreadTokenUsageSnapshot | null;
-  readonly followedByOutput: boolean;
-  readonly sampleOrdinal: number;
-  readonly nativeHeadId?: string;
-}): ContextPolicyMeasurement | undefined {
-  if (!input.compactsContext || input.usage === null) return undefined;
-  if (
-    input.generation === undefined ||
-    input.generation.trim().length === 0 ||
-    input.nativeThreadId.trim().length === 0 ||
-    !Number.isSafeInteger(input.usage.usedTokens) ||
-    input.usage.usedTokens < 0 ||
-    !Number.isSafeInteger(input.sampleOrdinal) ||
-    input.sampleOrdinal < 0
-  ) {
-    return undefined;
-  }
-  const windowTokens =
-    input.usage.maxTokens !== undefined &&
-    Number.isSafeInteger(input.usage.maxTokens) &&
-    input.usage.maxTokens >= 1
-      ? input.usage.maxTokens
-      : undefined;
-  const nativeHeadId = input.nativeHeadId?.trim();
-  return {
-    boundary: {
-      runId: input.runId,
-      attemptId: input.attemptId,
-      providerTurnId: input.providerTurnId,
-    },
-    attachment: {
-      providerSessionId: input.providerSessionId,
-      providerThreadId: input.providerThreadId,
-      nativeThreadId: input.nativeThreadId,
-      generation: input.generation,
-    },
-    basis: {
-      modelSelection: input.modelSelection,
-      ...(windowTokens === undefined ? {} : { windowTokens }),
-    },
-    quality: input.followedByOutput ? "lowerBound" : "exact",
-    source: "session",
-    ...(nativeHeadId ? { nativeHeadId } : {}),
-    sampleOrdinal: input.sampleOrdinal,
-  };
 }
 
 export function stripAcpContextPolicyMeasurement(

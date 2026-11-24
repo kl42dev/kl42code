@@ -4,9 +4,6 @@ import {
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
-  ProviderTurnId,
-  RunAttemptId,
-  RunId,
   resolveContextPolicy,
 } from "@t3tools/contracts";
 
@@ -15,7 +12,6 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 import {
   ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
   ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY,
-  buildAcpContextPolicyMeasurement,
   buildAcpContextPolicyNegotiation,
   decideToolCallUpdateEmission,
   applyAcpAgentTerminalUpdate,
@@ -31,7 +27,6 @@ import {
   sessionModelStateFromInitialize,
   sessionUpdateCountsAsLoadReplayActivity,
   sessionUpdateIsReplay,
-  stripAcpContextPolicyMeasurement,
   syntheticLoadSessionResponseFromInitialize,
   toolCallProgressLength,
   toolCallVisibleOutputChanged,
@@ -1936,90 +1931,6 @@ describe("ACP context policy helpers", () => {
       undefined,
     );
     expect(stripped).not.toHaveProperty("contextPolicyNegotiation");
-  });
-
-  it("builds exact or lowerBound measurements and strips stale measurement from display usage", () => {
-    const base = {
-      compactsContext: true,
-      runId: RunId.make("run-1"),
-      attemptId: RunAttemptId.make("attempt-1"),
-      providerTurnId: ProviderTurnId.make("pturn-1"),
-      providerSessionId,
-      providerThreadId,
-      nativeThreadId: "native-1",
-      generation: "gen-1",
-      modelSelection,
-      sampleOrdinal: 2,
-    } as const;
-
-    const exact = buildAcpContextPolicyMeasurement({
-      ...base,
-      usage: { usedTokens: 42_000, maxTokens: 200_000 },
-      followedByOutput: false,
-      nativeHeadId: "msg-9",
-    });
-    expect(exact).toEqual({
-      boundary: {
-        runId: base.runId,
-        attemptId: base.attemptId,
-        providerTurnId: base.providerTurnId,
-      },
-      attachment: {
-        providerSessionId,
-        providerThreadId,
-        nativeThreadId: "native-1",
-        generation: "gen-1",
-      },
-      basis: { modelSelection, windowTokens: 200_000 },
-      quality: "exact",
-      source: "session",
-      nativeHeadId: "msg-9",
-      sampleOrdinal: 2,
-    });
-
-    const lowerBoundUnknownWindow = buildAcpContextPolicyMeasurement({
-      ...base,
-      usage: { usedTokens: 42_000 },
-      followedByOutput: true,
-    });
-    expect(lowerBoundUnknownWindow).toMatchObject({
-      basis: { modelSelection },
-      quality: "lowerBound",
-      source: "session",
-      sampleOrdinal: 2,
-    });
-    expect(lowerBoundUnknownWindow?.basis).not.toHaveProperty("windowTokens");
-
-    expect(
-      buildAcpContextPolicyMeasurement({
-        ...base,
-        compactsContext: false,
-        usage: { usedTokens: 42_000, maxTokens: 200_000 },
-        followedByOutput: false,
-      }),
-    ).toBeUndefined();
-    expect(
-      buildAcpContextPolicyMeasurement({
-        ...base,
-        generation: undefined,
-        usage: { usedTokens: 42_000, maxTokens: 200_000 },
-        followedByOutput: false,
-      }),
-    ).toBeUndefined();
-    expect(
-      buildAcpContextPolicyMeasurement({
-        ...base,
-        usage: null,
-        followedByOutput: false,
-      }),
-    ).toBeUndefined();
-
-    const displayUsage = { usedTokens: 42_000, maxTokens: 200_000 };
-    expect(stripAcpContextPolicyMeasurement(displayUsage)).toBe(displayUsage);
-    expect(
-      stripAcpContextPolicyMeasurement({ ...displayUsage, policyMeasurement: exact! }),
-    ).toEqual(displayUsage);
-    expect(stripAcpContextPolicyMeasurement(null)).toBeNull();
   });
 
   it("confirms ACP session model basis only with live or applied model evidence", () => {

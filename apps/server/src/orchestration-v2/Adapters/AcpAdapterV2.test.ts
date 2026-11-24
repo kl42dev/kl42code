@@ -13579,7 +13579,7 @@ describe("ACP context policy negotiation and measurement", () => {
   );
 
   it.effect(
-    "qualifies matched root usage as exact or lowerBound and rejects running, copied, idle, child, failed, and unstructured compact usage",
+    "keeps ACP session usage display-only across ordinary, failed, and compacted turns while preserving the visible readings",
     () =>
       Effect.gen(function* () {
         const selfInvocation = yield* resolveSelfInvocation();
@@ -13629,7 +13629,7 @@ describe("ACP context policy negotiation and measurement", () => {
                           size: 200_000,
                         });
                       } else if (step === 2) {
-                        // Lower bound: usage_update followed by output with size 0 (unknown window).
+                        // Output follows a usage update with an unknown window.
                         yield* sendUpdate(sessionId, {
                           sessionUpdate: "usage_update",
                           used: 60_000,
@@ -13665,7 +13665,7 @@ describe("ACP context policy negotiation and measurement", () => {
                           size: 200_000,
                         });
                       } else if (step === 6) {
-                        // Mid-turn structured compaction invalidates prior usage; post-compaction usage qualifies.
+                        // Structured compaction clears the old reading before a fresh display update.
                         yield* sendUpdate(sessionId, {
                           sessionUpdate: "usage_update",
                           used: 180_000,
@@ -13746,50 +13746,24 @@ describe("ACP context policy negotiation and measurement", () => {
             );
             const finalThread = threadUpdates.at(-1)!.providerThread;
             providerThread = finalThread;
-            return { events, threadUpdates, finalThread, turn };
+            return { events, threadUpdates, finalThread };
           });
 
-        // Turn 1: running update has NO policyMeasurement; final update has exact measurement.
         const t1 = yield* runOne(1);
-        const midTurnUpdates = t1.threadUpdates.slice(0, -1);
         assert.isTrue(
-          midTurnUpdates.every(
+          t1.threadUpdates.every(
             (event) => event.providerThread.contextUsage?.policyMeasurement === undefined,
           ),
-          "running usage updates must not attach policyMeasurement",
         );
-        assert.deepEqual(t1.finalThread.contextUsage, {
-          usedTokens: 40_000,
-          maxTokens: 200_000,
-          policyMeasurement: {
-            boundary: {
-              runId: t1.turn.runId,
-              attemptId: t1.turn.attemptId,
-              providerTurnId: t1.events.find((e) => e.type === "provider_turn.updated")!
-                .providerTurn.id,
-            },
-            attachment: {
-              providerSessionId,
-              providerThreadId: providerThread.id,
-              nativeThreadId: "sess-usage",
-              generation: "gen-usage-1",
-            },
-            basis: { modelSelection: modelA, windowTokens: 200_000 },
-            quality: "exact",
-            source: "session",
-            sampleOrdinal: 1,
-          },
-        });
+        assert.deepEqual(t1.finalThread.contextUsage, { usedTokens: 40_000, maxTokens: 200_000 });
 
-        // Turn 2: output after usage_update yields lowerBound with unknown window (size: 0).
+        // Turn 2: the display has no window when the agent reports size 0.
         const t2 = yield* runOne(2, { model: modelB });
         assert.equal(
           t2.finalThread.contextPolicyNegotiation?.basis.modelSelection.model,
           "model-b",
         );
-        assert.equal(t2.finalThread.contextUsage?.policyMeasurement?.quality, "lowerBound");
-        assert.equal(t2.finalThread.contextUsage?.policyMeasurement?.basis.windowTokens, undefined);
-        assert.equal(t2.finalThread.contextUsage?.policyMeasurement?.sampleOrdinal, 2);
+        assert.deepEqual(t2.finalThread.contextUsage, { usedTokens: 60_000 });
 
         // Turn 3: no usage_update during turn -> display usage preserved without copied policyMeasurement.
         const t3 = yield* runOne(3, { model: modelB });
@@ -13847,10 +13821,10 @@ describe("ACP context policy negotiation and measurement", () => {
           assert.isUndefined(synthesized.turnItem.afterTokenCount);
         }
 
-        // Turn 6: structured compaction followed by post-compaction usage_update emits qualified drop.
+        // Turn 6: structured compaction followed by a fresh display reading.
         const t6 = yield* runOne(6, { compact: true });
         assert.equal(t6.finalThread.contextUsage?.usedTokens, 25_000);
-        assert.equal(t6.finalThread.contextUsage?.policyMeasurement?.quality, "exact");
+        assert.isUndefined(t6.finalThread.contextUsage?.policyMeasurement);
         const structuredItem = t6.events.find(
           (e) =>
             e.type === "turn_item.updated" &&
@@ -14046,7 +14020,7 @@ describe("ACP context policy negotiation and measurement", () => {
   );
 
   it.effect(
-    "requires a confirmed live session model for policy negotiation and measurements, invalidates on native model drift, and isolates fork and resume model bases",
+    "confirms the live model for negotiation, withdraws it on drift, and isolates fork and resume model bases",
     () =>
       Effect.gen(function* () {
         const selfInvocation = yield* resolveSelfInvocation();
@@ -14214,9 +14188,9 @@ describe("ACP context policy negotiation and measurement", () => {
             return finalThread;
           });
 
-        // Turn 1: confirmed model-a qualifies.
+        // Turn 1: the negotiation reflects the confirmed model.
         const t1 = yield* runWith(1, modelA);
-        assert.equal(t1.contextUsage?.policyMeasurement?.basis.modelSelection.model, "model-a");
+        assert.equal(t1.contextPolicyNegotiation?.basis.modelSelection.model, "model-a");
 
         // Native config_option_update switches live model to model-b -> invalidates confirmed model-a basis.
         yield* fake.setLiveModelOption("sess-confirmed", "model-b");
@@ -14239,7 +14213,7 @@ describe("ACP context policy negotiation and measurement", () => {
 
         // Turn 3 switches explicitly to model-b -> configureSession confirms model-b -> qualifies.
         const t3 = yield* runWith(3, modelB);
-        assert.equal(t3.contextUsage?.policyMeasurement?.basis.modelSelection.model, "model-b");
+        assert.equal(t3.contextPolicyNegotiation?.basis.modelSelection.model, "model-b");
 
         // Fork without forkInput.modelSelection or with mismatched forkInput.modelSelection (fork starts on model-a):
         const forkWithoutSelection = yield* session.forkThread!({
@@ -14380,7 +14354,7 @@ describe("ACP context policy negotiation and measurement", () => {
           "same-process A -> B -> A without fresh command list must retain A's advertised compact",
         );
 
-        // Turn 1 on Runtime #1 produces a qualified sample (170_000, sampleOrdinal: 1).
+        // Runtime #1 reports a display reading before the replacement.
         const now = yield* DateTime.now;
         yield* session.startTurn(
           makeTurnInput({
@@ -14402,7 +14376,7 @@ describe("ACP context policy negotiation and measurement", () => {
           )
           .at(-1)!.providerThread;
         assert.equal(turn1Final.contextUsage?.usedTokens, 170_000);
-        assert.equal(turn1Final.contextUsage?.policyMeasurement?.sampleOrdinal, 1);
+        assert.isUndefined(turn1Final.contextUsage?.policyMeasurement);
 
         // Force a replacement runtime reusing the exact same native session id "sess-reused".
         const replacement = yield* session.ensureThread({
@@ -14421,11 +14395,7 @@ describe("ACP context policy negotiation and measurement", () => {
         // Staged startup updates on Runtime #2 must NEVER republish Runtime #1's cached providerThread or sample.
         const queuedAfterReplace = yield* Queue.clear(eventQueue);
         assert.deepEqual(
-          queuedAfterReplace.map((event) =>
-            event.type === "provider_thread.updated"
-              ? event.providerThread.contextUsage?.policyMeasurement?.sampleOrdinal
-              : event.type,
-          ),
+          queuedAfterReplace,
           [],
           "replacement startup must not emit retired provider_thread events",
         );
@@ -14481,143 +14451,70 @@ describe("ACP context policy negotiation and measurement", () => {
   );
 
   it.effect(
-    "omits stale policy measurements from metadata updates, command updates, snapshot reads, and next-turn openings",
+    "omits stale policy measurements from metadata and command updates, snapshots, and turn openings",
     () =>
       Effect.gen(function* () {
-        const selfInvocation = yield* resolveSelfInvocation();
-        const instanceId = ProviderInstanceId.make("acp-policy-strip-stale");
-        const modelSelection: ModelSelection = { instanceId, model: "default" };
-        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          cwd: "/workspace",
-        });
-        const threadId = ThreadId.make("thread-acp-policy-strip-stale");
-        const providerSessionId = ProviderSessionId.make("ps-acp-policy-strip-stale");
-        let fake!: FakeAcpRuntimeControls;
-        const adapter = yield* makeAcpAdapterV2({
-          instanceId,
-          selfInvocation,
-          flavor: {
-            driver: ACP_TEST_DRIVER,
-            capabilities: AcpProviderCapabilitiesV2,
-            compactViaAdvertisedCommand: true,
-            makeRuntime: () =>
-              Effect.sync(() => {
-                fake = makeInMemoryAcpRuntime({
-                  initialSessionId: "sess-strip",
-                  initialCommands: ["compact"],
-                  modelOptions: { currentValue: "default", values: [] },
-                  onPrompt: ({ sessionId, sendUpdate }) =>
-                    fake.prompts.length === 1
-                      ? sendUpdate(sessionId, {
-                          sessionUpdate: "usage_update",
-                          used: 170_000,
-                          size: 200_000,
-                        }).pipe(Effect.as({ stopReason: "end_turn" as const }))
-                      : Effect.succeed({ stopReason: "end_turn" as const }),
-                });
-                return fake.runtime;
-              }),
+        const probe = yield* openContextPolicyFixture();
+        const firstTurn = probe.turn(1, probe.providerThread);
+        const result = yield* probe.run(1, probe.providerThread);
+        const running = result.batch.find((event) => event.type === "provider_turn.updated")!;
+        const negotiation = result.finalThread.contextPolicyNegotiation!;
+        const withStaleUsage: OrchestrationV2ProviderThread = {
+          ...result.finalThread,
+          contextUsage: {
+            usedTokens: 170_000,
+            maxTokens: 200_000,
+            policyMeasurement: {
+              boundary: {
+                runId: firstTurn.runId,
+                attemptId: firstTurn.attemptId,
+                providerTurnId: running.providerTurn.id,
+              },
+              attachment: negotiation.attachment,
+              basis: negotiation.basis,
+              quality: "exact",
+              sampleOrdinal: 1,
+              source: "session",
+            },
           },
+        };
+        yield* probe.session.resumeThread({
+          providerThread: withStaleUsage,
+          modelSelection: probe.modelSelection,
+          runtimePolicy: probe.runtimePolicy,
         });
-        const session = yield* adapter.openSession({
-          continuationGeneration: "gen-strip-1",
-          threadId,
-          providerSessionId,
-          modelSelection,
-          runtimePolicy,
-        });
-        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
-        yield* session.events.pipe(
-          Stream.runForEach((event) => Queue.offer(eventQueue, event)),
-          Effect.forkScoped,
-        );
-        const initialThread = yield* session.ensureThread({
-          threadId,
-          modelSelection,
-          runtimePolicy,
-        });
-        const now = yield* DateTime.now;
-        yield* session.startTurn(
-          makeTurnInput({
-            threadId,
-            providerThread: initialThread,
-            instanceId,
-            runtimePolicy,
-            now,
-            ordinal: 1,
-            modelSelection,
-            messageText: "prompt-1",
-          }),
-        );
-        const turn1Events = yield* collectTurnEvents(eventQueue);
-        const settled = turn1Events
-          .filter(
-            (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
-              event.type === "provider_thread.updated",
-          )
-          .at(-1)!.providerThread;
-        assert.equal(settled.contextUsage?.policyMeasurement?.sampleOrdinal, 1);
-
-        // 1. Idle session_info_update preserves display usage without re-emitting policyMeasurement.
-        yield* fake.sendUpdate("sess-strip", {
+        yield* probe.fake.sendUpdate("probe-root", {
           sessionUpdate: "session_info_update",
           title: "Updated title",
         });
-        const metadataEvent = yield* Queue.take(eventQueue);
-        assert.equal(metadataEvent.type, "provider_thread.updated");
-
-        // 2. Idle available_commands_update revoking compact omits stale policyMeasurement.
-        yield* fake.sendUpdate("sess-strip", {
+        const metadata = yield* Queue.take(probe.events);
+        assert.equal(metadata.type, "provider_thread.updated");
+        yield* probe.fake.sendUpdate("probe-root", {
           sessionUpdate: "available_commands_update",
           availableCommands: [{ name: "plan", description: "Plan" }],
         });
-        const commandsEvent = yield* Queue.take(eventQueue);
-        assert.equal(commandsEvent.type, "provider_thread.updated");
-
-        // 3. readThreadSnapshot given the measured thread omits stale policyMeasurement.
-        const snapshotResult = yield* session.readThreadSnapshot({ providerThread: settled });
-
-        // 4. Opening provider_thread.updated on turn 2 omits turn 1's policyMeasurement.
-        yield* session.startTurn(
-          makeTurnInput({
-            threadId,
-            providerThread: settled,
-            instanceId,
-            runtimePolicy,
-            now,
-            ordinal: 2,
-            modelSelection,
-            messageText: "prompt-2",
-          }),
-        );
-        const turn2Events = yield* collectTurnEvents(eventQueue);
-        const turn2Opening = turn2Events.find(
-          (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
-            event.type === "provider_thread.updated",
-        )!.providerThread;
-
+        const commands = yield* Queue.take(probe.events);
+        assert.equal(commands.type, "provider_thread.updated");
         if (
-          metadataEvent.type !== "provider_thread.updated" ||
-          commandsEvent.type !== "provider_thread.updated"
+          metadata.type !== "provider_thread.updated" ||
+          commands.type !== "provider_thread.updated"
         ) {
-          assert.fail("expected provider_thread.updated events");
+          assert.fail("Expected provider thread updates");
         }
-        assert.equal(commandsEvent.providerThread.contextPolicyNegotiation?.canCompact, false);
-        assert.equal(metadataEvent.providerThread.contextUsage?.usedTokens, 170_000);
-        assert.equal(commandsEvent.providerThread.contextUsage?.usedTokens, 170_000);
-        assert.equal(snapshotResult.providerThread.contextUsage?.usedTokens, 170_000);
-        assert.equal(turn2Opening.contextUsage?.usedTokens, 170_000);
-        assert.deepEqual(
-          [
-            metadataEvent.providerThread,
-            commandsEvent.providerThread,
-            snapshotResult.providerThread,
-            turn2Opening,
-          ].map((thread) => thread.contextUsage?.policyMeasurement?.sampleOrdinal),
-          [undefined, undefined, undefined, undefined],
-        );
+        assert.equal(commands.providerThread.contextPolicyNegotiation?.canCompact, false);
+        const snapshot = yield* probe.session.readThreadSnapshot({
+          providerThread: withStaleUsage,
+        });
+        const next = yield* probe.run(2, withStaleUsage);
+        const opening = next.batch.find((event) => event.type === "provider_thread.updated")!;
+        for (const thread of [
+          metadata.providerThread,
+          commands.providerThread,
+          snapshot.providerThread,
+          opening.providerThread,
+        ]) {
+          assert.deepEqual(thread.contextUsage, { usedTokens: 170_000, maxTokens: 200_000 });
+        }
       }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
@@ -14836,7 +14733,7 @@ describe("ACP context policy negotiation and measurement", () => {
   );
 
   it.effect(
-    "bounds per-session policy state across repeated forks, skips policy work on unsupported flavors, and marks post-usage tool output as lowerBound from parsed events",
+    "keeps live commands scoped to each fork and forwards display usage with subsequent tool output",
     () =>
       Effect.gen(function* () {
         const selfInvocation = yield* resolveSelfInvocation();
@@ -14847,7 +14744,7 @@ describe("ACP context policy negotiation and measurement", () => {
         });
         const now = yield* DateTime.now;
 
-        // 1. Post-usage tool_call_content_chunk and subsequent tool_call_updates mark lowerBound.
+        // Tool output can follow an ordinary display update.
         const instanceId = ProviderInstanceId.make("acp-policy-bounded-hotpath");
         const modelSelection: ModelSelection = { instanceId, model: "default" };
         let fake!: FakeAcpRuntimeControls;
@@ -14935,11 +14832,7 @@ describe("ACP context policy negotiation and measurement", () => {
               event.type === "provider_thread.updated",
           )
           .at(-1)!.providerThread;
-        assert.equal(
-          finalThread.contextUsage?.policyMeasurement?.quality,
-          "lowerBound",
-          "tool_call_content_chunk after usage_update must downgrade sample to lowerBound",
-        );
+        assert.isUndefined(finalThread.contextUsage?.policyMeasurement);
 
         yield* session.startTurn(
           makeTurnInput({
@@ -14960,7 +14853,7 @@ describe("ACP context policy negotiation and measurement", () => {
               event.type === "provider_thread.updated",
           )
           .at(-1)!.providerThread;
-        assert.equal(turn2Final.contextUsage?.policyMeasurement?.quality, "lowerBound");
+        assert.isUndefined(turn2Final.contextUsage?.policyMeasurement);
 
         // 2. Repeated distinct-ID forks on one runtime never inherit stale source commands or leak errors.
         let latestFork = turn2Final;

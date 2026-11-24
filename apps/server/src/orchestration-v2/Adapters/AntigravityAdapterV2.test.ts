@@ -2563,7 +2563,7 @@ describe("AntigravityAdapterV2 session system prompt", () => {
 
 describe("AntigravityAdapterV2 context policy", () => {
   it.effect(
-    "declares negotiated thread context policy, qualifies matched usage, and renegotiates advertised compact",
+    "declares negotiated thread context policy, displays usage, and renegotiates advertised compact",
     () =>
       Effect.gen(function* () {
         assert.deepEqual(
@@ -2756,12 +2756,7 @@ describe("AntigravityAdapterV2 context policy", () => {
         )?.providerThread;
         assert.equal(finalThread?.contextUsage?.usedTokens, 48_000);
         assert.equal(finalThread?.contextUsage?.maxTokens, 1_000_000);
-        assert.equal(finalThread?.contextUsage?.policyMeasurement?.quality, "exact");
-        assert.equal(finalThread?.contextUsage?.policyMeasurement?.basis.windowTokens, 1_000_000);
-        assert.equal(
-          finalThread?.contextUsage?.policyMeasurement?.attachment.generation,
-          "gen-ag-1",
-        );
+        assert.isUndefined(finalThread?.contextUsage?.policyMeasurement);
 
         // An idle usage_update preserves display usage but never attaches a policyMeasurement.
         yield* sendUpdate("ag-session-1", {

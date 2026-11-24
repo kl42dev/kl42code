@@ -2,7 +2,6 @@
 
 import {
   type ChatAttachment,
-  type ContextPolicyMeasurement,
   type ModelSelection,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
@@ -89,7 +88,6 @@ import {
   ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY,
   applyAcpAgentTerminalUpdate,
   acpContentBlockDisplayText,
-  buildAcpContextPolicyMeasurement,
   buildAcpContextPolicyNegotiation,
   embeddedTerminalIdsFromSessionUpdate,
   extractMcpToolCallIdentity,
@@ -1722,16 +1720,6 @@ interface ActiveAcpTurn {
       }
     | undefined;
   contextUsage: ThreadTokenUsageSnapshot | null;
-  turnUsageSample:
-    | {
-        readonly usage: ThreadTokenUsageSnapshot;
-        readonly measurement: ContextPolicyMeasurement;
-        readonly promptSequence: number;
-      }
-    | undefined;
-  dispatchedPromptSequence: number;
-  promptConfirmedSequence: number;
-  structuredCompactionCompleted: boolean;
   readonly costBaseline: ThreadTokenUsageSnapshot["cost"] | null;
   reportedSessionCost: ThreadTokenUsageSnapshot["cost"];
   nativeMetadata: OrchestrationV2ProviderThreadNativeMetadata | null;
@@ -2508,7 +2496,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           string,
           { readonly generation: number; readonly modelId: string }
         >();
-        let contextPolicySampleOrdinal = 0;
         const MAX_ACP_SESSION_CACHE_ENTRIES = 16;
         const putBoundedSessionEntry = <V extends { readonly generation: number }>(
           current: ReadonlyMap<string, V>,
@@ -2758,10 +2745,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           });
           if (nextLiveModelId === basis.confirmedModelId) return;
           yield* Ref.set(confirmedContextPolicyBasis, null);
-          const context = yield* Ref.get(activeTurn);
-          if (context !== null && context.nativeThreadId === sessionId && !context.finalized) {
-            context.turnUsageSample = undefined;
-          }
           yield* publishContextPolicyNegotiationIfChanged(sessionId);
         });
         const invalidateIdleContextUsage = Effect.fnUntraced(function* (sessionId: string) {
@@ -5131,8 +5114,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             };
             if (status === "completed") {
               context.contextUsage = null;
-              context.turnUsageSample = undefined;
-              context.structuredCompactionCompleted = true;
               yield* deleteContextUsageForSession(context.nativeThreadId);
               // A completion projected at turn end must not swallow the agent's later real one.
               yield* markSessionCompacted(
@@ -6235,50 +6216,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               }
               yield* setContextUsageForSession(notification.sessionId, stateEvent.usage);
               if (context?.nativeThreadId === notification.sessionId) {
+                // ACP reports occupancy for the session, without a native prompt identifier.
                 context.contextUsage = stateEvent.usage;
-                const promptCanQualifyUsage =
-                  negotiatesContextPolicy &&
-                  !context.finalized &&
-                  !context.promptSettled &&
-                  context.promptSequence > 0 &&
-                  context.dispatchedPromptSequence === context.promptSequence &&
-                  (flavor.cancelAfterPromptStarts === undefined ||
-                    context.promptConfirmedSequence === context.promptSequence) &&
-                  (!followsAgentWorkState || context.workAccepted) &&
-                  (yield* Ref.get(loadingSessionId)) !== notification.sessionId;
-                if (promptCanQualifyUsage) {
-                  const basis = yield* readConfirmedContextPolicyBasis(context.nativeThreadId);
-                  if (
-                    basis !== null &&
-                    modelSelectionsEqual(basis.modelSelection, context.input.modelSelection)
-                  ) {
-                    const measurement = buildAcpContextPolicyMeasurement({
-                      compactsContext: negotiatesContextPolicy,
-                      runId: context.input.runId,
-                      attemptId: context.input.attemptId,
-                      providerTurnId: context.providerTurnId,
-                      providerSessionId: input.providerSessionId,
-                      providerThreadId: context.input.providerThread.id,
-                      nativeThreadId: context.nativeThreadId,
-                      generation: contextPolicyAttachmentGenerationForTurn(context),
-                      modelSelection: basis.modelSelection,
-                      usage: stateEvent.usage,
-                      followedByOutput: false,
-                      sampleOrdinal: ++contextPolicySampleOrdinal,
-                      ...(context.nativePromptId === undefined
-                        ? {}
-                        : { nativeHeadId: context.nativePromptId }),
-                    });
-                    context.turnUsageSample =
-                      measurement === undefined
-                        ? undefined
-                        : {
-                            usage: stateEvent.usage,
-                            measurement,
-                            promptSequence: context.promptSequence,
-                          };
-                  }
-                }
               }
             } else {
               const metadata = yield* Ref.modify(nativeMetadataBySessionId, (current) => {
@@ -6595,15 +6534,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             )
               return;
           }
-          const markSampleFollowedByOutput = () => {
-            const sample = context.turnUsageSample;
-            if (sample?.measurement.quality === "exact") {
-              context.turnUsageSample = {
-                ...sample,
-                measurement: { ...sample.measurement, quality: "lowerBound" },
-              };
-            }
-          };
           switch (update.sessionUpdate) {
             case "state_update": {
               const toolCallId = `${context.nativeTurnId}:requires-action`;
@@ -6628,7 +6558,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             case "agent_message_chunk": {
               const text = acpContentBlockDisplayText(update.content);
               if (text !== undefined) {
-                if (text.length > 0) markSampleFollowedByOutput();
                 const startsNewAssistantSegment = context.assistant.current === null;
                 if (context.pendingInjectedReport.size > 0) {
                   const reportedTaskIds = [...context.pendingInjectedReport];
@@ -6648,7 +6577,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             case "agent_thought_chunk": {
               const text = acpContentBlockDisplayText(update.content);
               if (text !== undefined) {
-                if (text.length > 0) markSampleFollowedByOutput();
                 yield* appendText(context, "reasoning", text, update.messageId);
               }
               break;
@@ -6663,9 +6591,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   return display === undefined ? [] : [display];
                 })
                 .join("\n");
-              if (update.sessionUpdate !== "user_message" && text.length > 0) {
-                markSampleFollowedByOutput();
-              }
               yield* replaceText(
                 context,
                 update.sessionUpdate === "user_message"
@@ -6688,7 +6613,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       : update.content.newText
                     : undefined;
               if (text !== undefined) {
-                if (text.length > 0) markSampleFollowedByOutput();
                 const previous = context.tools.get(update.toolCallId) ?? {
                   toolCallId: update.toolCallId,
                   status: "inProgress" as const,
@@ -6801,12 +6725,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const parsed = parseSessionUpdateEvent(notification);
               for (const event of parsed.events) {
                 if (event._tag === "ToolCallUpdated") {
-                  if (!event.toolCall.toolCallId.startsWith("acp-compaction:")) {
-                    markSampleFollowedByOutput();
-                  }
                   yield* emitTool(context, event.toolCall, undefined, event.rawPayload);
                 } else if (event._tag === "PlanUpdated") {
-                  markSampleFollowedByOutput();
                   yield* emitPlan(context, event.payload, update.sessionUpdate !== "plan");
                 } else if (event._tag === "NoticeReceived") {
                   yield* emitNotice(context, event);
@@ -7547,15 +7467,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (promptStarts === undefined) return;
           const context = yield* Ref.get(activeTurn);
           if (context === null || context.nativeThreadId !== notification.sessionId) return;
-          if (!promptStarts(notification.update)) return;
-          if (
-            context.promptSequence > 0 &&
-            context.dispatchedPromptSequence === context.promptSequence
-          ) {
-            context.promptConfirmedSequence = context.promptSequence;
-          }
           if (!(yield* Deferred.isDone(context.promptDispatched))) return;
-          yield* Deferred.succeed(context.promptStarted, undefined);
+          if (promptStarts(notification.update)) {
+            yield* Deferred.succeed(context.promptStarted, undefined);
+          }
         });
         const projectAcpRuntimeSessionUpdateEffect =
           /* Provider events include streaming deltas; avoid a span for each update. */
@@ -9210,7 +9125,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             !context.tools.keys().some((id) => id.startsWith("acp-compaction:"))
           ) {
             context.contextUsage = null;
-            context.turnUsageSample = undefined;
             yield* deleteContextUsageForSession(context.nativeThreadId);
             const nativeItemId = `${context.nativeTurnId}:compaction`;
             yield* emitProviderEvent({
@@ -9249,22 +9163,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             providerTurn: turn,
           });
           const attachmentGeneration = contextPolicyAttachmentGenerationForTurn(context);
-          const displayContextUsage = stripAcpContextPolicyMeasurement(context.contextUsage);
-          const confirmedBasis = yield* readConfirmedContextPolicyBasis(context.nativeThreadId);
-          const basisConfirmed =
-            confirmedBasis !== null &&
-            modelSelectionsEqual(confirmedBasis.modelSelection, context.input.modelSelection);
-          const sample = context.turnUsageSample;
-          const finalContextUsage =
-            settledStatus === "completed" &&
-            threadDisposition !== "broken" &&
-            basisConfirmed &&
-            sample !== undefined &&
-            sample.usage === displayContextUsage &&
-            sample.promptSequence === context.promptSequence &&
-            (!isCompactionMessage(context.input.message) || context.structuredCompactionCompleted)
-              ? { ...sample.usage, policyMeasurement: sample.measurement }
-              : displayContextUsage;
           const updatedProviderThread = yield* applyContextPolicyNegotiation(
             {
               ...context.input.providerThread,
@@ -9273,7 +9171,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               lastRunOrdinal: context.input.runOrdinal,
               firstRunOrdinal:
                 context.input.providerThread.firstRunOrdinal ?? context.input.runOrdinal,
-              contextUsage: finalContextUsage,
+              contextUsage: stripAcpContextPolicyMeasurement(context.contextUsage),
               nativeMetadata: context.nativeMetadata,
               updatedAt: now,
             },
@@ -9649,7 +9547,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           context: ActiveAcpTurn,
           prompt: (
             superseded: () => boolean,
-            markDispatched: () => void,
           ) => Effect.Effect<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>,
           settle: {
             readonly generation: number;
@@ -9661,16 +9558,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           },
         ): Effect.Effect<void> => {
           const sequence = ++context.promptSequence;
-          context.turnUsageSample = undefined;
-          context.dispatchedPromptSequence = 0;
-          context.promptConfirmedSequence = 0;
           const superseded = () => context.promptSequence !== sequence;
-          const markDispatched = () => {
-            if (!superseded()) {
-              context.dispatchedPromptSequence = sequence;
-            }
-          };
-          return prompt(superseded, markDispatched).pipe(
+          return prompt(superseded).pipe(
             // Settle the wire before the completion callback's permit so a settled-soft
             // Stop sees the native return. Capture usage only before finalize: a late
             // response must not flip a settled turn.
@@ -10077,10 +9966,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               contextUsage: stripAcpContextPolicyMeasurement(
                 rememberedContextUsage ?? turnInput.providerThread.contextUsage ?? null,
               ),
-              turnUsageSample: undefined,
-              dispatchedPromptSequence: 0,
-              promptConfirmedSequence: 0,
-              structuredCompactionCompleted: false,
               costBaseline: sessionCosts.get(requestedSessionId),
               reportedSessionCost: undefined,
               nativeMetadata: initialNativeMetadata,
@@ -10289,18 +10174,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               : undefined;
             yield* followPrompt(
               context,
-              (superseded, markDispatched) =>
+              (superseded) =>
                 compactSession === undefined
                   ? sendPromptWhenIdle(
                       context,
-                      () => {
-                        markDispatched();
-                        return runtime.prompt({ prompt: promptParts!.prompt }, promptOptions);
-                      },
+                      () => runtime.prompt({ prompt: promptParts!.prompt }, promptOptions),
                       superseded,
                     )
                   : Deferred.succeed(context.promptDispatched, undefined).pipe(
-                      Effect.tap(() => Effect.sync(markDispatched)),
                       Effect.andThen(compactSession.compact(runtime, requestedSessionId)),
                       Effect.as({
                         stopReason: "end_turn",
@@ -10393,16 +10274,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   const releasedForSteer = context.foregroundIdle;
                   yield* followPrompt(
                     context,
-                    (superseded, markDispatched) =>
+                    (superseded) =>
                       sendPromptWhenIdle(
                         context,
-                        () => {
-                          markDispatched();
-                          return runtime.prompt(
+                        () =>
+                          runtime.prompt(
                             { prompt: [{ type: "text", text }, ...attachmentBlocks] },
                             { dispatched, released: releasedForSteer },
-                          );
-                        },
+                          ),
                         superseded,
                       ),
                     {

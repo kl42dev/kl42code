@@ -4311,7 +4311,7 @@ describe("AcpRegistryAdapterV2 context policy", () => {
             catalogCommands.value.slashCommands.some((command) => command.name === "compact"),
         );
 
-        // Session 1's matched root usage_update produces an exact policyMeasurement.
+        // Session 1's usage update is display data even when it advertises compact.
         const now = yield* DateTime.now;
         yield* session1.startTurn({
           ...makeTurnInput({
@@ -4338,8 +4338,8 @@ describe("AcpRegistryAdapterV2 context policy", () => {
         const afterTurn1 = turn1Events.findLast(
           (event) => event.type === "provider_thread.updated",
         )?.providerThread;
-        assert.equal(afterTurn1?.contextUsage?.policyMeasurement?.quality, "exact");
-        assert.equal(afterTurn1?.contextUsage?.policyMeasurement?.basis.windowTokens, 128_000);
+        assert.equal(afterTurn1?.contextUsage?.maxTokens, 128_000);
+        assert.isUndefined(afterTurn1?.contextUsage?.policyMeasurement);
 
         // Session 2 on the SAME instance did not advertise `compact`: the instance coordinator
         // catalog must NOT authorize compaction for Session 2.
