@@ -8,6 +8,7 @@ import { LibraryRevisionId } from "./library.ts";
 import { TeamHostEnrollmentStatus, TeamHostRelayProfile } from "./teamHostRelay.ts";
 import {
   WS_CONNECT_TEAM_PATHS,
+  WsConnectDisplayName,
   WsConnectInvitationPurpose,
   WsConnectLibraryDisposition,
   WsConnectRole,
@@ -165,11 +166,13 @@ const WsConnectAuditEntry = Schema.Struct({
   occurredAt: WsConnectAuditTimestamp,
   actorId: Schema.NullOr(WsConnectUserId),
   actorName: Schema.String,
+  actorDisplayName: Schema.optionalKey(WsConnectDisplayName),
   // Allow clients to render events from a newer relay without knowing its new actions or targets.
   action: auditAction,
   teamId: Schema.NullOr(WsConnectTeamId),
   targetType: auditTarget,
   targetId: Schema.String,
+  targetDisplayName: Schema.optionalKey(WsConnectDisplayName),
   details: WsConnectAuditDetails,
 });
 export type WsConnectAuditEntry = typeof WsConnectAuditEntry.Type;

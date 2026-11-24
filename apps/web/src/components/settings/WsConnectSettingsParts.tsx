@@ -1,4 +1,5 @@
 import {
+  formatWsConnectAccountLabel,
   scheduleWsConnectWait,
   wsConnectCursorReset,
   wsConnectIssueText,
@@ -6,6 +7,10 @@ import {
   type WsConnectSettingsIssue,
   type WsConnectSettingsResult,
 } from "@t3tools/client-runtime/relay";
+import {
+  WS_CONNECT_DISPLAY_NAME_MAX_LENGTH,
+  type WsConnectAccountIdentity,
+} from "@t3tools/contracts/wsConnectAuth";
 import { useGT, useMessages } from "gt-react";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 
@@ -170,9 +175,41 @@ export function WsConnectConfirmButton({
   );
 }
 
+export function WsConnectDisplayNameAction({
+  account,
+  disabled,
+  onSubmit,
+}: {
+  readonly account: WsConnectAccountIdentity;
+  readonly disabled: boolean;
+  readonly onSubmit: (value: string) => Promise<WsConnectSettingsResult<unknown>>;
+}) {
+  const gt = useGT();
+  const title = gt("Edit display name for {account}", {
+    account: formatWsConnectAccountLabel(account),
+  });
+  return (
+    <WsConnectTextAction
+      label={gt("Edit display name")}
+      ariaLabel={title}
+      title={title}
+      field={gt("Display name")}
+      submitLabel={gt("Save")}
+      description={gt("Leave blank to remove the display name.")}
+      initialValue={account.displayName ?? ""}
+      maxLength={WS_CONNECT_DISPLAY_NAME_MAX_LENGTH}
+      allowEmpty
+      disabled={disabled}
+      onSubmit={onSubmit}
+    />
+  );
+}
+
 export function WsConnectTextAction({
   label,
   ariaLabel,
+  submitLabel = label,
+  allowEmpty = false,
   title,
   field,
   initialValue = "",
@@ -183,6 +220,8 @@ export function WsConnectTextAction({
 }: {
   readonly label: string;
   readonly ariaLabel?: string;
+  readonly submitLabel?: string;
+  readonly allowEmpty?: boolean;
   readonly title: string;
   readonly field: string;
   readonly initialValue?: string;
@@ -200,37 +239,44 @@ export function WsConnectTextAction({
         {label}
       </DialogTrigger>
       {open ? (
-        <WsConnectTextForm
-          label={label}
-          title={title}
-          field={field}
-          initialValue={initialValue}
-          maxLength={maxLength}
-          description={description}
-          onSubmit={onSubmit}
-          onDone={() => setOpen(false)}
-        />
+        <DialogPopup showCloseButton={false}>
+          <DialogHeader>
+            <DialogTitle>{title}</DialogTitle>
+          </DialogHeader>
+          <WsConnectTextForm
+            label={submitLabel}
+            allowEmpty={allowEmpty}
+            field={field}
+            initialValue={initialValue}
+            maxLength={maxLength}
+            description={description}
+            onSubmit={onSubmit}
+            onDone={() => setOpen(false)}
+          />
+        </DialogPopup>
       ) : null}
     </Dialog>
   );
 }
 
-function WsConnectTextForm({
+export function WsConnectTextForm({
   label,
-  title,
+  allowEmpty = false,
   field,
-  initialValue,
+  initialValue = "",
   maxLength,
   description,
+  focusInput,
   onSubmit,
   onDone,
 }: {
   readonly label: string;
-  readonly title: string;
+  readonly allowEmpty?: boolean;
   readonly field: string;
-  readonly initialValue: string;
+  readonly initialValue?: string;
   readonly maxLength: number;
-  readonly description: string | undefined;
+  readonly description?: string | undefined;
+  readonly focusInput?: boolean;
   readonly onSubmit: (value: string) => Promise<WsConnectSettingsResult<unknown>>;
   readonly onDone: () => void;
 }) {
@@ -238,43 +284,39 @@ function WsConnectTextForm({
   const { busy, issue, run } = useWsConnectRequest();
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const value = String(new FormData(event.currentTarget).get("value") ?? "").trim();
-    const result = await run(() => onSubmit(value));
+    const value = String(new FormData(event.currentTarget).get("value") ?? "");
+    const result = await run(() => onSubmit(allowEmpty ? value : value.trim()));
     if (result.status === "ok") onDone();
   }
   return (
-    <DialogPopup showCloseButton={false}>
-      <DialogHeader>
-        <DialogTitle>{title}</DialogTitle>
-      </DialogHeader>
-      <form
-        method="post"
-        className="flex min-h-0 min-w-0 flex-col"
-        onSubmit={(event) => void submit(event)}
-      >
-        <DialogPanel>
-          <label className="block space-y-1 text-sm">
-            <span>{field}</span>
-            <Input
-              name="value"
-              required
-              maxLength={maxLength}
-              defaultValue={initialValue}
-              disabled={busy}
-              autoComplete="off"
-            />
-          </label>
-          {description ? <p className="text-sm text-muted-foreground">{description}</p> : null}
-          <WsConnectIssueMessage issue={issue} />
-        </DialogPanel>
-        <DialogFooter>
-          <DialogClose render={<Button size="sm" variant="outline" />}>{gt("Cancel")}</DialogClose>
-          <Button type="submit" size="sm" disabled={busy}>
-            {label}
-          </Button>
-        </DialogFooter>
-      </form>
-    </DialogPopup>
+    <form
+      method="post"
+      className="flex min-h-0 min-w-0 flex-col"
+      onSubmit={(event) => void submit(event)}
+    >
+      <DialogPanel>
+        <label className="block space-y-1 text-sm">
+          <span>{field}</span>
+          <Input
+            name="value"
+            required={!allowEmpty}
+            maxLength={maxLength}
+            defaultValue={initialValue}
+            disabled={busy}
+            autoComplete="off"
+            autoFocus={focusInput}
+          />
+        </label>
+        {description ? <p className="text-sm text-muted-foreground">{description}</p> : null}
+        <WsConnectIssueMessage issue={issue} />
+      </DialogPanel>
+      <DialogFooter>
+        <DialogClose render={<Button size="sm" variant="outline" />}>{gt("Cancel")}</DialogClose>
+        <Button type="submit" size="sm" disabled={busy}>
+          {label}
+        </Button>
+      </DialogFooter>
+    </form>
   );
 }
 

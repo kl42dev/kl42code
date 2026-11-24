@@ -18,6 +18,7 @@ import {
 import {
   WS_CONNECT_AUTH_PATHS,
   WS_CONNECT_TEAM_PATHS,
+  WsConnectAccountIdentityResponse,
   WsConnectAuthResponse,
   WsConnectClosedAccountResponse,
   WsConnectCompleteActivationRequest,
@@ -27,9 +28,11 @@ import {
   WsConnectListAdminTeamsResponse,
   WsConnectListInvitationsResponse,
   WsConnectListSessionsResponse,
+  WsConnectListTeamAccountsResponse,
   WsConnectPutTeamMemberRequest,
   WsConnectRedeemInvitationResponse,
   WsConnectRenameTeamRequest,
+  WsConnectSetDisplayNameRequest,
   WsConnectSetTeamArchiveRequest,
   WsConnectTeamMemberResponse,
   WsConnectTeamResponse,
@@ -149,6 +152,26 @@ export function createWsConnectSettingsClient(request: WsConnectRequest) {
         WsConnectUpdateUserRequest,
         WsConnectUserResponse,
       ),
+    setOwnDisplayName: (token: string, displayName: string) =>
+      write(
+        auth.displayName,
+        "PATCH",
+        200,
+        token,
+        { displayName },
+        WsConnectSetDisplayNameRequest,
+        WsConnectAccountIdentityResponse,
+      ),
+    setUserDisplayName: (token: string, userId: string, displayName: string) =>
+      write(
+        route(auth.userDisplayName, { userId }),
+        "PATCH",
+        200,
+        token,
+        { displayName },
+        WsConnectSetDisplayNameRequest,
+        WsConnectAccountIdentityResponse,
+      ),
     closeUser: (token: string, userId: string) =>
       request(
         route(auth.user, { userId }),
@@ -196,6 +219,8 @@ export function createWsConnectSettingsClient(request: WsConnectRequest) {
       ),
     listTeamMembers: (token: string, teamId: string) =>
       reads.listTeamMembers(credential(token), teamId),
+    listTeamAccounts: (token: string, teamId: string) =>
+      get(route(teams.accounts, { teamId }), token, WsConnectListTeamAccountsResponse),
     putTeamMember: (
       token: string,
       teamId: string,

@@ -1,6 +1,7 @@
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 
@@ -13,7 +14,10 @@ const teamPath = `${teamsPath}/:teamId` as const;
 export const WS_CONNECT_CAPABILITIES_PATH = "/v1/ws-connect/capabilities";
 export const WsConnectCapabilities = Schema.Struct({
   teamsV1: Schema.optionalKey(Schema.Boolean),
+  teamAccountsV1: Schema.optionalKey(Schema.Boolean),
+  teamMemberAddOnlyV1: Schema.optionalKey(Schema.Boolean),
   accountAdminV2: Schema.optionalKey(Schema.Boolean),
+  accountDisplayNameV1: Schema.optionalKey(Schema.Boolean),
   teamHostLinksV1: Schema.optionalKey(Schema.Boolean),
   auditV1: Schema.optionalKey(Schema.Boolean),
 });
@@ -34,12 +38,14 @@ export type DesktopWsConnectUrlSettings = typeof DesktopWsConnectUrlSettings.Typ
 export const WS_CONNECT_AUTH_PATHS = {
   login: "/v1/ws-connect/auth/login",
   session: "/v1/ws-connect/auth/session",
+  displayName: "/v1/ws-connect/auth/display-name",
   sessions: "/v1/ws-connect/auth/sessions",
   logout: "/v1/ws-connect/auth/logout",
   logoutAll: "/v1/ws-connect/auth/logout-all",
   password: "/v1/ws-connect/auth/password",
   users: usersPath,
   user: `${usersPath}/:userId`,
+  userDisplayName: `${usersPath}/:userId/display-name`,
   userPassword: `${usersPath}/:userId/password`,
   userStatus: `${usersPath}/:userId/status`,
   invitations: invitationsPath,
@@ -53,6 +59,7 @@ export const WS_CONNECT_TEAM_PATHS = {
   team: teamPath,
   members: `${teamPath}/members`,
   member: `${teamPath}/members/:userId`,
+  accounts: `${teamPath}/accounts`,
   adminTeams: adminTeamsPath,
   adminTeam: `${adminTeamsPath}/:teamId`,
 } as const;
@@ -61,6 +68,50 @@ export const WsConnectUsername = Schema.String.check(
   Schema.isPattern(/^[a-z0-9][a-z0-9_.-]{2,63}$/u),
 );
 export const WsConnectUserId = Schema.String.check(Schema.isUUID(4));
+export const WS_CONNECT_DISPLAY_NAME_MAX_LENGTH = 128;
+const displayNameControls = /[\p{Cc}\p{Cs}\p{Bidi_Control}\p{Zl}\p{Zp}]/u;
+const blankDisplayName =
+  /^[\p{White_Space}\p{Cf}\p{Default_Ignorable_Code_Point}\u2800\u{E0000}-\u{E007F}]*$/u;
+const forbiddenDisplayNameFormat =
+  /[\p{Cf}\p{Default_Ignorable_Code_Point}\u2800\u{E0000}-\u{E007F}]/u;
+
+// Responses can carry previously stored names from a relay that predates write normalization.
+export const WsConnectDisplayName = Schema.String.check(
+  Schema.isNonEmpty(),
+  Schema.makeFilter((name) => !displayNameControls.test(name), {
+    expected: "a single line without control characters",
+  }),
+  Schema.isMaxLength(WS_CONNECT_DISPLAY_NAME_MAX_LENGTH),
+  Schema.makeFilter((name) => name === name.trim(), { expected: "a trimmed display name" }),
+);
+
+const writableDisplayName = WsConnectDisplayName.check(
+  Schema.makeFilter(
+    // Join controls and variation selectors are needed for script shaping and emoji presentation.
+    (name) =>
+      !forbiddenDisplayNameFormat.test(name.replace(/[\u200c\u200d\p{Variation_Selector}]/gu, "")),
+    { expected: "a display name without invisible format or filler characters" },
+  ),
+);
+const displayNameInput = Schema.String.pipe(
+  Schema.decodeTo(
+    Schema.Union([Schema.Literal(""), writableDisplayName]),
+    SchemaTransformation.transform({
+      decode: (input: string) => {
+        const name = input.normalize("NFC");
+        if (displayNameControls.test(name)) return name;
+        if (blankDisplayName.test(name)) return "";
+        // Keep BOMs for validation. String.trim() would silently remove them from named input.
+        return name.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+      },
+      encode: (name: string) => name,
+    }),
+  ),
+);
+
+export const WsConnectSetDisplayNameRequest = Schema.Struct({ displayName: displayNameInput });
+export type WsConnectSetDisplayNameRequest = typeof WsConnectSetDisplayNameRequest.Type;
+
 export const WsConnectRole = Schema.Literals(["admin", "member"]);
 export type WsConnectRole = typeof WsConnectRole.Type;
 
@@ -127,9 +178,18 @@ export const WsConnectSessionStorageUpdate = Schema.Struct({
 });
 export type WsConnectSessionStorageUpdate = typeof WsConnectSessionStorageUpdate.Type;
 
-export const WsConnectAccount = Schema.Struct({
+export const WsConnectAccountIdentity = Schema.Struct({
   userId: WsConnectUserId,
   username: WsConnectUsername,
+  displayName: Schema.optionalKey(WsConnectDisplayName),
+});
+export type WsConnectAccountIdentity = typeof WsConnectAccountIdentity.Type;
+export const WsConnectAccountIdentityResponse = Schema.Struct({
+  account: WsConnectAccountIdentity,
+});
+
+export const WsConnectAccount = Schema.Struct({
+  ...WsConnectAccountIdentity.fields,
   role: WsConnectRole,
 });
 export type WsConnectAccount = typeof WsConnectAccount.Type;
@@ -223,8 +283,7 @@ export const WsConnectUpdateUserRequest = Schema.Struct({
 export type WsConnectUpdateUserRequest = typeof WsConnectUpdateUserRequest.Type;
 
 export const WsConnectClosedAccount = Schema.Struct({
-  userId: WsConnectUserId,
-  username: WsConnectUsername,
+  ...WsConnectAccountIdentity.fields,
   closedAt: utcTimestamp,
   libraryDisposition: WsConnectLibraryDisposition,
 });
@@ -238,13 +297,9 @@ export const WsConnectIssueInvitationRequest = Schema.Union([
 ]);
 export type WsConnectIssueInvitationRequest = typeof WsConnectIssueInvitationRequest.Type;
 
-const WsConnectPendingUser = Schema.Struct({
-  userId: WsConnectUserId,
-  username: WsConnectUsername,
-});
 const WsConnectInvitation = Schema.Struct({
   invitationId: WsConnectInvitationId,
-  ...WsConnectPendingUser.fields,
+  ...WsConnectAccountIdentity.fields,
   purpose: WsConnectInvitationPurpose,
   expiresAt: utcTimestamp,
   redeemedAt: Schema.NullOr(utcTimestamp),
@@ -253,7 +308,7 @@ const WsConnectInvitation = Schema.Struct({
 export type WsConnectInvitation = typeof WsConnectInvitation.Type;
 
 export const WsConnectListInvitationsResponse = Schema.Struct({
-  pendingUsers: Schema.Array(WsConnectPendingUser),
+  pendingUsers: Schema.Array(WsConnectAccountIdentity),
   invitations: Schema.Array(WsConnectInvitation),
 });
 export type WsConnectListInvitationsResponse = typeof WsConnectListInvitationsResponse.Type;
@@ -296,12 +351,17 @@ const WsConnectMyTeam = Schema.Struct({ ...WsConnectTeam.fields, role: WsConnect
 export type WsConnectMyTeam = typeof WsConnectMyTeam.Type;
 
 const WsConnectTeamMember = Schema.Struct({
-  userId: WsConnectUserId,
-  username: WsConnectUsername,
+  ...WsConnectAccountIdentity.fields,
   enabled: Schema.Boolean,
   role: WsConnectTeamRole,
 });
 export type WsConnectTeamMember = typeof WsConnectTeamMember.Type;
+
+const WsConnectTeamAccount = Schema.Struct({
+  ...WsConnectAccountIdentity.fields,
+  status: Schema.Literals(["enabled", "disabled", "closed"]),
+});
+export type WsConnectTeamAccount = typeof WsConnectTeamAccount.Type;
 
 export const WsConnectListMyTeamsResponse = Schema.Struct({ teams: Schema.Array(WsConnectMyTeam) });
 export type WsConnectListMyTeamsResponse = typeof WsConnectListMyTeamsResponse.Type;
@@ -315,6 +375,10 @@ export const WsConnectListTeamMembersResponse = Schema.Struct({
   members: Schema.Array(WsConnectTeamMember),
 });
 export type WsConnectListTeamMembersResponse = typeof WsConnectListTeamMembersResponse.Type;
+export const WsConnectListTeamAccountsResponse = Schema.Struct({
+  accounts: Schema.Array(WsConnectTeamAccount),
+});
+export type WsConnectListTeamAccountsResponse = typeof WsConnectListTeamAccountsResponse.Type;
 export const WsConnectTeamMemberResponse = Schema.Struct({ member: WsConnectTeamMember });
 export type WsConnectTeamMemberResponse = typeof WsConnectTeamMemberResponse.Type;
 
@@ -331,6 +395,7 @@ export const WsConnectPutTeamMemberRequest = Schema.Union([
   Schema.Struct({
     role: WsConnectTeamRole,
     recovery: Schema.optionalKey(Schema.Literal(false)),
+    addOnly: Schema.optionalKey(Schema.Literal(true)),
   }),
   Schema.Struct({
     role: Schema.Literal("admin"),
@@ -355,6 +420,7 @@ export const WsConnectErrorCode = Schema.Literals([
   "user_disabled",
   "team_not_found",
   "team_admin_required",
+  "already_team_member",
   "last_installation_admin",
   "last_team_admin",
   "rate_limited",

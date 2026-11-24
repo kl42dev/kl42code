@@ -12,9 +12,11 @@ export type {
   WsConnectSettingsSession,
 } from "./wsConnectSettings.ts";
 export {
+  formatWsConnectAccountLabel,
   wsConnectIssueText,
   wsConnectLibraryDispositionText,
   wsConnectAuditActionText,
+  wsConnectAuditActorName,
   wsConnectAuditTargetText,
   wsConnectAuditTargetName,
 } from "./wsConnectSettingsLabels.ts";
@@ -25,6 +27,7 @@ export {
   wsConnectTime,
 } from "./wsConnectReview.ts";
 export {
+  filterWsConnectTeamAccounts,
   isWsConnectAdminPromotionBlocked,
   isWsConnectEligibleAdmin,
   isWsConnectLastEligibleAdmin,

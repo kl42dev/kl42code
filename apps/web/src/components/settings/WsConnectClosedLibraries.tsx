@@ -1,5 +1,6 @@
 import { WsConnectTeamIdentity } from "./WsConnectTeamIdentity";
 import {
+  formatWsConnectAccountLabel,
   wsConnectLibraryDispositionText,
   wsConnectLibraryFilePreview,
   wsConnectLibraryLinkCount,
@@ -77,7 +78,8 @@ export function WsConnectClosedLibraries({
             >
               <div className="min-w-0 text-sm">
                 <p className="wrap-anywhere">
-                  {library.username} · {wsConnectLibraryDispositionText(library.disposition, m)}
+                  {formatWsConnectAccountLabel(library)} ·{" "}
+                  {wsConnectLibraryDispositionText(library.disposition, m)}
                 </p>
                 <p className="text-xs text-muted-foreground">
                   {gt("Account closed {time}", { time: wsConnectTime(library.closedAt) })}
@@ -89,7 +91,7 @@ export function WsConnectClosedLibraries({
                   variant="outline"
                   aria-expanded={selected?.userId === library.userId}
                   aria-label={gt("Review the Library of {username}", {
-                    username: library.username,
+                    username: formatWsConnectAccountLabel(library),
                   })}
                   onClick={() =>
                     setSelectedId(selected?.userId === library.userId ? null : library.userId)
@@ -113,7 +115,7 @@ export function WsConnectClosedLibraries({
           className="min-w-0 space-y-4 rounded-lg border border-border p-3"
         >
           <h4 className="wrap-anywhere text-sm font-medium">
-            {gt("{username}’s Library", { username: selected.username })}
+            {gt("{username}’s Library", { username: formatWsConnectAccountLabel(selected) })}
           </h4>
           {!noticeSeen ? (
             <p className="text-sm text-muted-foreground">

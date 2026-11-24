@@ -16,11 +16,11 @@ import {
   LibraryPortableRevision,
 } from "./libraryPortable.ts";
 import {
+  WsConnectAccountIdentity,
   WsConnectLibraryDisposition,
   WsConnectTeamId,
   WsConnectTeamName,
   WsConnectUserId,
-  WsConnectUsername,
 } from "./wsConnectAuth.ts";
 
 // The optional Connect WS registry: account-scoped package revisions and logical projects. The
@@ -105,10 +105,8 @@ export const ConnectRegistryRevisionSummary = Schema.Struct({
   /** Nonsecret provenance the publisher asserted; never verified by the registry. */
   sourceEnvironmentId: Schema.NullOr(StoredEnvironmentId),
   publishedAt: IsoDateTime,
-  /** Authenticated self-hosted publisher at publication time. Absent for historical revisions. */
-  publisher: Schema.optionalKey(
-    Schema.Struct({ userId: WsConnectUserId, username: WsConnectUsername }),
-  ),
+  /** The self-hosted publisher's ID and username are recorded at publication time. */
+  publisher: Schema.optionalKey(WsConnectAccountIdentity),
 });
 export type ConnectRegistryRevisionSummary = typeof ConnectRegistryRevisionSummary.Type;
 
@@ -471,8 +469,7 @@ export const WS_CONNECT_CLOSED_LIBRARY_PATHS = {
 } as const;
 
 export const WsConnectClosedLibrary = Schema.Struct({
-  userId: WsConnectUserId,
-  username: WsConnectUsername,
+  ...WsConnectAccountIdentity.fields,
   closedAt: IsoDateTime,
   disposition: WsConnectLibraryDisposition,
 });

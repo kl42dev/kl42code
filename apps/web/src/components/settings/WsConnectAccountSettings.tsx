@@ -1,5 +1,6 @@
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import {
+  formatWsConnectAccountLabel,
   teamHostDetachOutcomeAtom,
   type WsConnectAccountState,
   type WsConnectAddressSettings,
@@ -35,7 +36,7 @@ import { WsConnectActivation } from "./WsConnectActivation";
 import { WsConnectAudit } from "./WsConnectAudit";
 import { WsConnectClosedLibraries } from "./WsConnectClosedLibraries";
 import { WsConnectSessions } from "./WsConnectSessions";
-import { WsConnectIssueMessage } from "./WsConnectSettingsParts";
+import { WsConnectDisplayNameAction, WsConnectIssueMessage } from "./WsConnectSettingsParts";
 import { WsConnectTeams } from "./WsConnectTeams";
 
 export function WsConnectAccountSettings() {
@@ -233,14 +234,21 @@ function AccountPanel({
       {account ? (
         <div key={account.userId} className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-sm font-medium">
-              {account.username} ·{" "}
+            <p className="min-w-0 wrap-anywhere text-sm font-medium">
+              {formatWsConnectAccountLabel(account)} ·{" "}
               {account.role === "admin" ? gt("Installation administrator") : gt("Member")}
             </p>
             <Button size="sm" variant="outline" onClick={() => void controller.signOut()}>
               {gt("Sign out")}
             </Button>
           </div>
+          {capabilities?.accountDisplayNameV1 && settings ? (
+            <WsConnectDisplayNameAction
+              account={account}
+              disabled={busy}
+              onSubmit={settings.setOwnDisplayName}
+            />
+          ) : null}
           {state.notice === "accessChanged" ? (
             <p role="status" className="text-sm text-muted-foreground">
               {gt("Your access changed.")}
@@ -272,6 +280,8 @@ function AccountPanel({
               settings={settings}
               userId={account.userId}
               installationAdmin={isInstallationAdmin}
+              addMembersAvailable={capabilities.teamMemberAddOnlyV1 === true}
+              teamAccountsAvailable={capabilities.teamAccountsV1 === true}
               auditAvailable={capabilities.auditV1 === true}
             />
           ) : null}
@@ -280,7 +290,10 @@ function AccountPanel({
             <>
               {invitations && settings ? (
                 <div key={`accounts:${settings.key}`} className="space-y-4">
-                  <WsConnectAccounts settings={settings} />
+                  <WsConnectAccounts
+                    settings={settings}
+                    displayNamesAvailable={capabilities?.accountDisplayNameV1 === true}
+                  />
                   <WsConnectClosedLibraries
                     settings={settings}
                     teamsAvailable={capabilities?.teamsV1 === true}
@@ -369,7 +382,7 @@ function LegacyUsersPanel({
             <li key={user.userId} className="space-y-2 py-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <p className="break-all text-sm">
-                  {user.username} ·{" "}
+                  {formatWsConnectAccountLabel(user)} ·{" "}
                   {user.role === "admin" ? gt("Installation administrator") : gt("Member")} ·{" "}
                   {user.enabled ? gt("Enabled") : gt("Disabled")}
                 </p>
@@ -381,8 +394,10 @@ function LegacyUsersPanel({
                       disabled={busy}
                       aria-label={
                         user.enabled
-                          ? gt("Disable {username}", { username: user.username })
-                          : gt("Enable {username}", { username: user.username })
+                          ? gt("Disable {username}", {
+                              username: formatWsConnectAccountLabel(user),
+                            })
+                          : gt("Enable {username}", { username: formatWsConnectAccountLabel(user) })
                       }
                       onClick={() => void controller.setUserEnabled(user.userId, !user.enabled)}
                     >
@@ -393,7 +408,9 @@ function LegacyUsersPanel({
                       variant="outline"
                       disabled={busy}
                       aria-expanded={resetTarget === user.userId}
-                      aria-label={gt("Reset password for {username}", { username: user.username })}
+                      aria-label={gt("Reset password for {username}", {
+                        username: formatWsConnectAccountLabel(user),
+                      })}
                       onClick={() =>
                         setResetTarget(resetTarget === user.userId ? null : user.userId)
                       }

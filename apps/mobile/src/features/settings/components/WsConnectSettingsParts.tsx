@@ -1,4 +1,5 @@
 import {
+  formatWsConnectAccountLabel,
   scheduleWsConnectWait,
   wsConnectCursorReset,
   wsConnectIssueText,
@@ -6,6 +7,10 @@ import {
   type WsConnectSettingsIssue,
   type WsConnectSettingsResult,
 } from "@t3tools/client-runtime/relay";
+import {
+  WS_CONNECT_DISPLAY_NAME_MAX_LENGTH,
+  type WsConnectAccountIdentity,
+} from "@t3tools/contracts/wsConnectAuth";
 import { useGT, useMessages } from "gt-react-native";
 import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { KeyboardAvoidingView, Modal, Platform, View } from "react-native";
@@ -39,11 +44,13 @@ export function WsConnectSheet({
   onClose,
   children,
   coverContents = false,
+  footer,
 }: {
   readonly title: string;
   readonly onClose: () => void;
   readonly children: ReactNode;
   readonly coverContents?: boolean;
+  readonly footer?: ReactNode;
 }) {
   const gt = useGT();
   const insets = useSafeAreaInsets();
@@ -78,6 +85,14 @@ export function WsConnectSheet({
               children
             )}
           </ScreenScrollView>
+          {!coverContents && footer ? (
+            <View
+              className="border-t border-border-subtle px-5 pt-3"
+              style={{ paddingBottom: Math.max(insets.bottom, 12) }}
+            >
+              {footer}
+            </View>
+          ) : null}
         </View>
       </KeyboardAvoidingView>
     </Modal>
@@ -228,8 +243,41 @@ export function WsConnectConfirmButton({
   );
 }
 
+export function WsConnectDisplayNameAction({
+  account,
+  disabled,
+  onSubmit,
+}: {
+  readonly account: WsConnectAccountIdentity;
+  readonly disabled: boolean;
+  readonly onSubmit: (value: string) => Promise<WsConnectSettingsResult<unknown>>;
+}) {
+  const gt = useGT();
+  const title = gt("Edit display name for {account}", {
+    account: formatWsConnectAccountLabel(account),
+  });
+  return (
+    <WsConnectTextAction
+      label={gt("Edit display name")}
+      ariaLabel={title}
+      title={title}
+      field={gt("Display name")}
+      submitLabel={gt("Save")}
+      description={gt("Leave blank to remove the display name.")}
+      initialValue={account.displayName ?? ""}
+      maxLength={WS_CONNECT_DISPLAY_NAME_MAX_LENGTH}
+      allowEmpty
+      disabled={disabled}
+      onSubmit={onSubmit}
+    />
+  );
+}
+
 export function WsConnectTextAction({
   label,
+  ariaLabel,
+  submitLabel = label,
+  allowEmpty = false,
   title,
   field,
   initialValue = "",
@@ -239,6 +287,9 @@ export function WsConnectTextAction({
   onSubmit,
 }: {
   readonly label: string;
+  readonly ariaLabel?: string;
+  readonly submitLabel?: string;
+  readonly allowEmpty?: boolean;
   readonly title: string;
   readonly field: string;
   readonly initialValue?: string;
@@ -250,51 +301,60 @@ export function WsConnectTextAction({
   const [open, setOpen] = useState(false);
   return (
     <>
-      <Button size="compact" label={label} disabled={disabled} onPress={() => setOpen(true)} />
+      <Button
+        size="compact"
+        label={label}
+        accessibilityLabel={ariaLabel}
+        disabled={disabled}
+        onPress={() => setOpen(true)}
+      />
       {open ? (
-        <WsConnectTextForm
-          label={label}
-          title={title}
-          field={field}
-          initialValue={initialValue}
-          maxLength={maxLength}
-          description={description}
-          onSubmit={onSubmit}
-          onClose={() => setOpen(false)}
-        />
+        <WsConnectSheet title={title} onClose={() => setOpen(false)}>
+          <WsConnectTextForm
+            label={submitLabel}
+            allowEmpty={allowEmpty}
+            field={field}
+            initialValue={initialValue}
+            maxLength={maxLength}
+            description={description}
+            onSubmit={onSubmit}
+            onDone={() => setOpen(false)}
+          />
+        </WsConnectSheet>
       ) : null}
     </>
   );
 }
 
-function WsConnectTextForm({
+export function WsConnectTextForm({
   label,
-  title,
+  allowEmpty = false,
   field,
-  initialValue,
+  initialValue = "",
   maxLength,
   description,
   onSubmit,
-  onClose,
+  onDone,
 }: {
   readonly label: string;
-  readonly title: string;
+  readonly allowEmpty?: boolean;
   readonly field: string;
-  readonly initialValue: string;
+  readonly initialValue?: string;
   readonly maxLength: number;
-  readonly description: string | undefined;
+  readonly description?: string | undefined;
   readonly onSubmit: (value: string) => Promise<WsConnectSettingsResult<unknown>>;
-  readonly onClose: () => void;
+  readonly onDone: () => void;
 }) {
   const [value, setValue] = useState(initialValue);
   const { busy, issue, run } = useWsConnectRequest();
   async function submit() {
-    if (!value.trim()) return;
-    const result = await run(() => onSubmit(value.trim()));
-    if (result.status === "ok") onClose();
+    const submittedValue = allowEmpty ? value : value.trim();
+    if (!allowEmpty && !submittedValue) return;
+    const result = await run(() => onSubmit(submittedValue));
+    if (result.status === "ok") onDone();
   }
   return (
-    <WsConnectSheet title={title} onClose={onClose}>
+    <>
       <WsConnectField
         label={field}
         value={value}
@@ -311,11 +371,11 @@ function WsConnectTextForm({
       <Button
         tone="primary"
         label={label}
-        disabled={!value.trim()}
+        disabled={!allowEmpty && !value.trim()}
         loading={busy}
         onPress={() => void submit()}
       />
-    </WsConnectSheet>
+    </>
   );
 }
 

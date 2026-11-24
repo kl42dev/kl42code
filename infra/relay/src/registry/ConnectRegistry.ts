@@ -44,6 +44,7 @@ import {
   relayRegistryRevisionFiles,
   relayRegistryRevisions,
 } from "../persistence/schema.ts";
+import { wsConnectUsers } from "../persistence/wsConnectAuthSchema.ts";
 import { type AuditEvent, appendAuditEvent } from "../selfHosted/AuditRecord.ts";
 import { verifyPortableRevision } from "./portableRevision.ts";
 import { lockRegistryNamespaces, reserveRegistryRevisions } from "./RegistryStorage.ts";
@@ -77,13 +78,22 @@ const decodeSummary = Schema.decodeUnknownEffect(ConnectRegistryRevisionSummary)
 const decodeStoredSummary = ({
   publisherUserId,
   publisherUsername,
+  publisherDisplayName,
   ...summary
-}: Omit<typeof relayRegistryRevisions.$inferSelect, "userId">) =>
+}: Omit<typeof relayRegistryRevisions.$inferSelect, "userId"> & {
+  readonly publisherDisplayName: string | null;
+}) =>
   decodeSummary({
     ...summary,
     ...(publisherUserId === null || publisherUsername === null
       ? {}
-      : { publisher: { userId: publisherUserId, username: publisherUsername } }),
+      : {
+          publisher: {
+            userId: publisherUserId,
+            username: publisherUsername,
+            ...(publisherDisplayName === null ? {} : { displayName: publisherDisplayName }),
+          },
+        }),
   });
 const decodeProject = Schema.decodeUnknownEffect(ConnectRegistryProject);
 const decodePlacement = Schema.decodeUnknownEffect(ConnectRegistryPlacement);
@@ -283,12 +293,15 @@ const make = Effect.gen(function* () {
     publishedAt: relayRegistryRevisions.publishedAt,
     publisherUserId: relayRegistryRevisions.publisherUserId,
     publisherUsername: relayRegistryRevisions.publisherUsername,
+    publisherDisplayName: wsConnectUsers.displayName,
   };
+  const publisherMatch = eq(relayRegistryRevisions.publisherUserId, wsConnectUsers.userId);
 
   const findRevision = (userId: string, packageId: string, revisionId: string) =>
     db
       .select(revisionColumns)
       .from(relayRegistryRevisions)
+      .leftJoin(wsConnectUsers, publisherMatch)
       .where(
         and(
           eq(relayRegistryRevisions.userId, userId),
@@ -386,6 +399,7 @@ const make = Effect.gen(function* () {
     const rows = yield* db
       .select(revisionColumns)
       .from(relayRegistryRevisions)
+      .leftJoin(wsConnectUsers, publisherMatch)
       .where(
         and(
           eq(relayRegistryRevisions.userId, input.userId),
@@ -472,7 +486,13 @@ const make = Effect.gen(function* () {
             })),
           );
           const { userId: _userId, ...summary } = row;
-          return { revision: yield* decodeStoredSummary(summary), created: true };
+          return {
+            revision: yield* decodeStoredSummary({
+              ...summary,
+              publisherDisplayName: input.publisher?.displayName ?? null,
+            }),
+            created: true,
+          };
         }),
       ).pipe(persisted("publish"));
     },
@@ -492,6 +512,7 @@ const make = Effect.gen(function* () {
           content: relayRegistryRevisionFiles.content,
         })
         .from(relayRegistryRevisions)
+        .leftJoin(wsConnectUsers, publisherMatch)
         .leftJoin(
           relayRegistryRevisionFiles,
           and(

@@ -1,4 +1,5 @@
 import type {
+  WsConnectAccountIdentity,
   WsConnectAdminUser,
   WsConnectCapabilities,
   WsConnectListMyTeamsResponse,
@@ -23,6 +24,7 @@ const refusalCodes = {
   user_disabled: "accountDisabled",
   team_not_found: "teamUnavailable",
   team_admin_required: "teamAdminRequired",
+  already_team_member: "alreadyTeamMember",
   last_installation_admin: "lastInstallationAdmin",
   last_team_admin: "lastTeamAdmin",
   rate_limited: "rateLimited",
@@ -42,7 +44,6 @@ const refusalCodes = {
 export interface WsConnectSettingsIssue {
   readonly code:
     | (typeof refusalCodes)[keyof typeof refusalCodes]
-    | "alreadyTeamMember"
     | "invalidResponse"
     | "featureUnavailable";
   readonly retryAfterSeconds?: number;
@@ -109,6 +110,7 @@ export function createWsConnectSettingsSession(
   },
   invoke: Invoke,
   onUser: (user: WsConnectAdminUser) => void | Promise<void>,
+  onDisplayName: (account: WsConnectAccountIdentity) => void,
   onClose: (id: string) => void | Promise<void>,
   onSignOutEverywhere: () => Promise<void>,
 ) {
@@ -161,6 +163,20 @@ export function createWsConnectSettingsSession(
         (token) => client.updateUser(token, id, input),
         ({ user }) => onUser(user),
       ),
+    setOwnDisplayName: (displayName: string) =>
+      invoke(
+        "accountDisplayNameV1",
+        false,
+        (token) => client.setOwnDisplayName(token, displayName),
+        ({ account }) => onDisplayName(account),
+      ),
+    setUserDisplayName: (id: string, displayName: string) =>
+      invoke(
+        "accountDisplayNameV1",
+        true,
+        (token) => client.setUserDisplayName(token, id, displayName),
+        ({ account }) => onDisplayName(account),
+      ),
     closeUser: (id: string) =>
       admin(
         (token) => client.closeUser(token, id),
@@ -200,13 +216,15 @@ export function createWsConnectSettingsSession(
       ),
     listTeamMembers: (teamId: string) =>
       invoke("teamsV1", false, (token) => client.listTeamMembers(token, teamId)),
+    listTeamAccounts: (teamId: string) =>
+      invoke("teamAccountsV1", false, (token) => client.listTeamAccounts(token, teamId)),
     putTeamMember: (
       teamId: string,
       userId: string,
       input: Parameters<AuthClient["putTeamMember"]>[3],
     ) =>
       invoke(
-        "teamsV1",
+        "addOnly" in input && input.addOnly ? "teamMemberAddOnlyV1" : "teamsV1",
         "recovery" in input && input.recovery === true,
         (token) => client.putTeamMember(token, teamId, userId, input),
         teams.refreshAfterMutation,

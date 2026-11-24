@@ -492,9 +492,12 @@ describe("self-hosted HTTP routes", () => {
       const discovery = yield* send(WS_CONNECT_CAPABILITIES_PATH);
       expect(discovery.status).toBe(200);
       expect(discovery.headers.get("cache-control")).toBe("no-store");
-      expect(yield* Effect.promise(() => discovery.json())).toEqual({
+      expect.soft(yield* Effect.promise(() => discovery.json())).toEqual({
         teamsV1: true,
+        teamAccountsV1: true,
+        teamMemberAddOnlyV1: true,
         accountAdminV2: true,
+        accountDisplayNameV1: true,
         auditV1: true,
       });
       const auth = yield* LocalAuth.LocalAuth;
@@ -510,6 +513,27 @@ describe("self-hosted HTTP routes", () => {
       const memberSession = yield* activateTestUser(auth, admin.accessToken, {
         username: "team-member",
         password,
+      });
+      const { account: disabled, accessToken: disabledToken } = yield* activateTestUser(
+        auth,
+        admin.accessToken,
+        { username: "alpha-disabled", password },
+      );
+      yield* auth.setUserStatus(admin.accessToken, disabled.userId, false);
+      const { account: closed, accessToken: closedToken } = yield* activateTestUser(
+        auth,
+        admin.accessToken,
+        { username: "zeta-closed", password },
+      );
+      yield* auth.setDisplayName(
+        admin.accessToken,
+        { displayName: "Former Colleague" },
+        closed.userId,
+      );
+      yield* auth.closeUser(admin.accessToken, closed.userId);
+      yield* auth.issueInvitation(admin.accessToken, {
+        purpose: "activate",
+        username: "pending-account",
       });
       const teamAdmin = teamAdminSession.account;
       const member = { ...memberSession.account, enabled: true };
@@ -529,7 +553,7 @@ describe("self-hosted HTTP routes", () => {
         json({ name: "Research", initialAdminUserId: teamAdmin.userId }, actors.installationAdmin),
       );
       expect(created.status).toBe(201);
-      const read = (response: Response) => Effect.promise(() => response.json());
+      const read = (response: Response) => Effect.promise(() => response.json().catch(() => null));
       const decodeCapabilities = Schema.decodeUnknownEffect(WsConnectCapabilities);
       expect(yield* decodeCapabilities({})).toEqual({});
       expect(yield* decodeCapabilities({ teamsV1: true, futureFeature: true })).toEqual({
@@ -545,15 +569,27 @@ describe("self-hosted HTTP routes", () => {
         legacyDefault: false,
       };
       expect(team).toEqual(expectedTeam);
+      const otherTeam = yield* send(
+        adminTeams,
+        json({ name: "Support", initialAdminUserId: member.userId }, actors.installationAdmin),
+      );
+      expect(otherTeam.status).toBe(201);
+      expect(yield* read(yield* send(teams, { headers: actors.member }))).toEqual({
+        teams: expect.arrayContaining([
+          expect.objectContaining({ name: "Support", role: "admin" }),
+        ]),
+      });
       const teamPath = `${teams}/${team.id}`;
       const adminTeamPath = `${adminTeams}/${team.id}`;
       const membersPath = `${teamPath}/members`;
       const memberPath = `${membersPath}/${member.userId}`;
+      const accountsPath = `${teamPath}/accounts`;
       const hidesTeamFromNonMember = Effect.fnUntraced(function* (teamId: string) {
         const path = `${teams}/${teamId}`;
         const rosterEntry = `${path}/members/${member.userId}`;
         const requests = [
           ["GET", `${path}/members`, undefined],
+          ["GET", `${path}/accounts`, undefined],
           ["PATCH", path, { name: "Hidden" }],
           ["PUT", rosterEntry, { role: "member" }],
           ["DELETE", rosterEntry, undefined],
@@ -564,7 +600,10 @@ describe("self-hosted HTTP routes", () => {
             method,
           });
           expect
-            .soft([response.status, yield* read(response)], `${method} ${url}`)
+            .soft(
+              [response.status, yield* read(response)],
+              `${method} ${url} as another team's admin`,
+            )
             .toEqual([404, { code: "team_not_found" }]);
         }
       });
@@ -573,8 +612,52 @@ describe("self-hosted HTTP routes", () => {
 
       const putMember = (headers: Record<string, string>, role = "member", recovery = false) =>
         send(memberPath, { ...json({ role, recovery }, headers), method: "PUT" });
+      const addOnly = (role: "admin" | "member") =>
+        send(memberPath, { ...json({ role, addOnly: true }, actors.teamAdmin), method: "PUT" });
+      expect.soft((yield* addOnly("member")).status).toBe(200);
+      expect((yield* putMember(actors.teamAdmin, "admin")).status).toBe(200);
+      for (const role of ["member", "admin"] as const) {
+        const duplicate = yield* addOnly(role);
+        expect
+          .soft([duplicate.status, yield* read(duplicate)])
+          .toEqual([409, { code: "already_team_member" }]);
+      }
+      expect.soft(yield* read(yield* send(membersPath, { headers: actors.teamAdmin }))).toEqual({
+        members: expect.arrayContaining([{ ...member, role: "admin" }]),
+      });
       expect((yield* putMember(actors.teamAdmin)).status).toBe(200);
       expect((yield* putMember(actors.teamAdmin, "admin", true)).status).toBe(403);
+
+      for (const [headers, status, code] of [
+        [undefined, 401, "invalid_session"],
+        [{ authorization: `Bearer ${Redacted.value(disabledToken)}` }, 401, "invalid_session"],
+        [{ authorization: `Bearer ${Redacted.value(closedToken)}` }, 401, "invalid_session"],
+        [{ authorization: "Bearer header.payload.signature" }, 401, "invalid_session"],
+        [actors.installationAdmin, 403, "team_admin_required"],
+        [actors.member, 403, "team_admin_required"],
+      ] as const) {
+        const response = yield* send(accountsPath, headers ? { headers } : undefined);
+        expect.soft([response.status, yield* read(response)]).toEqual([status, { code }]);
+      }
+      const accountList = yield* send(accountsPath, { headers: actors.teamAdmin });
+      expect.soft(accountList.headers.get("cache-control")).toBe("no-store");
+      expect.soft([accountList.status, yield* read(accountList)]).toEqual([
+        200,
+        {
+          accounts: [
+            { userId: disabled.userId, username: disabled.username, status: "disabled" },
+            { userId: teamAdmin.userId, username: teamAdmin.username, status: "enabled" },
+            { userId: member.userId, username: member.username, status: "enabled" },
+            { userId: admin.account.userId, username: admin.account.username, status: "enabled" },
+            {
+              userId: closed.userId,
+              username: closed.username,
+              displayName: "Former Colleague",
+              status: "closed",
+            },
+          ],
+        },
+      ]);
 
       const list = (headers: Record<string, string>, path: string) => send(path, { headers });
       const rename = (headers: Record<string, string>) =>
@@ -610,6 +693,10 @@ describe("self-hosted HTTP routes", () => {
         expect.soft(results, operation).toEqual(status);
       }
       yield* hidesTeamFromNonMember(team.id);
+      const archived = yield* send(accountsPath, { headers: actors.teamAdmin });
+      expect
+        .soft([archived.status, yield* read(archived)])
+        .toEqual([404, { code: "team_not_found" }]);
 
       expect(yield* read(yield* list(actors.teamAdmin, teams))).toEqual({
         teams: [
@@ -642,6 +729,196 @@ describe("self-hosted HTTP routes", () => {
       expect((yield* send(`${teams}/invalid/members`, { headers: actors.teamAdmin })).status).toBe(
         400,
       );
+      const malformed = yield* send(`${teams}/invalid/accounts`, { headers: actors.teamAdmin });
+      expect([malformed.status, yield* read(malformed)]).toEqual([400, { code: "invalid_input" }]);
+    }).pipe(withDatabase),
+  );
+
+  it.live("sets and clears account display names without changing identity or access", () =>
+    Effect.gen(function* () {
+      const { send } = yield* makeFixture();
+      const auth = yield* LocalAuth.LocalAuth;
+      const admin = yield* auth.login({
+        ...credentials,
+        password: Redacted.make(credentials.password),
+      });
+      const username = "named-member";
+      const member = yield* activateTestUser(auth, admin.accessToken, {
+        username,
+        password: Redacted.make("test member passphrase"),
+      });
+      const adminHeaders = { authorization: `Bearer ${Redacted.value(admin.accessToken)}` };
+      const memberHeaders = { authorization: `Bearer ${Redacted.value(member.accessToken)}` };
+      const ownPath = "/v1/ws-connect/auth/display-name";
+      const adminPath = (userId: string) => `${WS_CONNECT_AUTH_PATHS.users}/${userId}/display-name`;
+      const setName = (path: string, displayName: unknown, headers?: Record<string, string>) =>
+        send(path, { ...json({ displayName }, headers), method: "PATCH" });
+      const read = (response: Response) => Effect.promise(() => response.json());
+      const identity = { userId: member.account.userId, username };
+      const name = "José";
+      const named = { ...identity, displayName: name };
+
+      const discovery = yield* send(WS_CONNECT_CAPABILITIES_PATH);
+      expect.soft(yield* read(discovery)).toMatchObject({ accountDisplayNameV1: true });
+      const own = yield* setName(ownPath, "  Jose\u0301 ", memberHeaders);
+      expect.soft([own.status, yield* read(own)]).toEqual([200, { account: named }]);
+      const session = yield* send(WS_CONNECT_AUTH_PATHS.session, { headers: memberHeaders });
+      expect.soft(yield* read(session)).toMatchObject({
+        account: { ...named, role: "member" },
+        expiresAt: member.expiresAt,
+      });
+      expect
+        .soft(yield* read(yield* send(WS_CONNECT_AUTH_PATHS.users, { headers: adminHeaders })))
+        .toMatchObject({
+          users: expect.arrayContaining([{ ...named, role: "member", enabled: true }]),
+        });
+
+      const team = yield* read(
+        yield* send(
+          WS_CONNECT_TEAM_PATHS.adminTeams,
+          json(
+            {
+              name: "Research",
+              initialAdminUserId: admin.account.userId,
+            },
+            adminHeaders,
+          ),
+        ),
+      ).pipe(Effect.flatMap(Schema.decodeUnknownEffect(WsConnectTeamResponse)));
+      const rosterPath = `${WS_CONNECT_TEAM_PATHS.teams}/${team.team.id}/members`;
+      const added = yield* send(`${rosterPath}/${identity.userId}`, {
+        ...json({ role: "member", addOnly: true }, adminHeaders),
+        method: "PUT",
+      });
+      expect
+        .soft(yield* read(added))
+        .toEqual({ member: { ...named, role: "member", enabled: true } });
+      expect.soft(yield* read(yield* send(rosterPath, { headers: adminHeaders }))).toMatchObject({
+        members: expect.arrayContaining([{ ...named, role: "member", enabled: true }]),
+      });
+
+      const promoted = yield* send(`${rosterPath}/${identity.userId}`, {
+        ...json({ role: "admin" }, adminHeaders),
+        method: "PUT",
+      });
+      expect(promoted.status).toBe(200);
+      const disabled = yield* activateTestUser(auth, admin.accessToken, {
+        username: "disabled-member",
+        password: Redacted.make("test member passphrase"),
+      });
+      yield* auth.setUserStatus(admin.accessToken, disabled.account.userId, false);
+      const pending = yield* auth.issueInvitation(admin.accessToken, {
+        username: "pending-name",
+        purpose: "activate",
+      });
+      const redeemed = yield* auth.issueInvitation(admin.accessToken, {
+        username: "ticket-name",
+        purpose: "activate",
+      });
+      const { ticket } = yield* auth.redeemInvitation(redeemed.code);
+      const bearer = (credential: Redacted.Redacted<string>) => ({
+        authorization: `Bearer ${Redacted.value(credential)}`,
+      });
+      for (const [path, displayName, headers, status, code] of [
+        [ownPath, name, undefined, 401, "invalid_session"],
+        [adminPath(identity.userId), name, undefined, 401, "invalid_session"],
+        [adminPath(admin.account.userId), name, memberHeaders, 403, "admin_required"],
+        [ownPath, name, bearer(disabled.accessToken), 401, "invalid_session"],
+        [ownPath, name, bearer(pending.code), 401, "invalid_session"],
+        [ownPath, name, bearer(ticket), 401, "invalid_session"],
+        [
+          ownPath,
+          name,
+          { authorization: "Bearer header.payload.signature" },
+          401,
+          "invalid_session",
+        ],
+        [
+          adminPath("00000000-0000-4000-a000-000000000000"),
+          name,
+          adminHeaders,
+          404,
+          "user_not_found",
+        ],
+        [ownPath, "x".repeat(129), memberHeaders, 400, "invalid_input"],
+        [ownPath, "Ada\u0085Lovelace", memberHeaders, 400, "invalid_input"],
+        [ownPath, "Ada\u202eLovelace", memberHeaders, 400, "invalid_input"],
+        [ownPath, "\tAda", memberHeaders, 400, "invalid_input"],
+        [ownPath, "Ada\ud800", memberHeaders, 400, "invalid_input"],
+        [ownPath, null, memberHeaders, 400, "invalid_input"],
+      ] as const) {
+        const refused = yield* setName(path, displayName, headers);
+        expect.soft([refused.status, yield* read(refused)], code).toEqual([status, { code }]);
+      }
+      const maxLength = "x".repeat(128);
+      const adminSet = yield* setName(adminPath(identity.userId), maxLength, adminHeaders);
+      expect
+        .soft([adminSet.status, yield* read(adminSet)])
+        .toEqual([200, { account: { ...identity, displayName: maxLength } }]);
+      const loggedIn = yield* readAuth(
+        yield* send(
+          WS_CONNECT_AUTH_PATHS.login,
+          json({ username, password: "test member passphrase" }),
+        ),
+      );
+      expect(loggedIn.account).toEqual({ ...member.account, displayName: maxLength });
+      const cleared = yield* setName(ownPath, " \u3164\u200b ", memberHeaders);
+      expect.soft([cleared.status, yield* read(cleared)]).toEqual([200, { account: identity }]);
+      expect
+        .soft(yield* read(yield* send(WS_CONNECT_AUTH_PATHS.session, { headers: memberHeaders })))
+        .toEqual({ account: member.account, expiresAt: member.expiresAt });
+
+      const invitationsPath = WS_CONNECT_AUTH_PATHS.invitations;
+      const namedPending = {
+        userId: pending.invitation.userId,
+        username: pending.invitation.username,
+        displayName: name,
+      };
+      const namedWhilePending = yield* setName(adminPath(namedPending.userId), name, adminHeaders);
+      expect
+        .soft([namedWhilePending.status, yield* read(namedWhilePending)])
+        .toEqual([200, { account: namedPending }]);
+      expect.soft(yield* read(yield* send(invitationsPath, { headers: adminHeaders }))).toEqual({
+        pendingUsers: [
+          namedPending,
+          { userId: redeemed.invitation.userId, username: redeemed.invitation.username },
+        ],
+        invitations: [
+          { ...pending.invitation, displayName: name },
+          {
+            ...redeemed.invitation,
+            redeemedAt: expect.any(String),
+            ticketExpiresAt: expect.any(String),
+          },
+        ],
+      });
+
+      yield* setName(adminPath(identity.userId), name, adminHeaders);
+      const userPath = `${WS_CONNECT_AUTH_PATHS.users}/${identity.userId}`;
+      const closed = yield* send(userPath, { method: "DELETE", headers: adminHeaders });
+      expect
+        .soft(yield* read(closed))
+        .toMatchObject({ account: { ...named, libraryDisposition: "kept" } });
+      expect
+        .soft(
+          yield* read(
+            yield* send("/v1/ws-connect/admin/closed-libraries", { headers: adminHeaders }),
+          ),
+        )
+        .toMatchObject({ libraries: [{ ...named, disposition: "kept" }] });
+      const renamedClosed = yield* setName(adminPath(identity.userId), "", adminHeaders);
+      expect
+        .soft([renamedClosed.status, yield* read(renamedClosed)])
+        .toEqual([200, { account: identity }]);
+      expect(
+        (yield* send(ownPath, { ...json({ displayName: name }, memberHeaders), method: "PATCH" }))
+          .status,
+      ).toBe(401);
+      const stillClosed = yield* send(userPath, {
+        ...json({ username: "other-name" }, adminHeaders),
+        method: "PATCH",
+      });
+      expect(stillClosed.status).toBe(404);
     }).pipe(withDatabase),
   );
 
@@ -880,6 +1157,12 @@ describe("self-hosted HTTP routes", () => {
       if (!team) return yield* Effect.die("Expected the original team");
       const roster = `${WS_CONNECT_TEAM_PATHS.teams}/${team.id}`;
       const routes = [
+        ["PATCH", WS_CONNECT_AUTH_PATHS.displayName, null],
+        [
+          "PATCH",
+          WS_CONNECT_AUTH_PATHS.userDisplayName.replace(":userId", user.userId),
+          "admin_required",
+        ],
         ["PATCH", WS_CONNECT_AUTH_PATHS.user.replace(":userId", user.userId), "admin_required"],
         ["POST", WS_CONNECT_AUTH_PATHS.invitations, "admin_required"],
         ["POST", WS_CONNECT_AUTH_PATHS.users, "admin_required"],
@@ -935,7 +1218,9 @@ describe("self-hosted HTTP routes", () => {
         const authCode =
           forbidden === "registry_space_forbidden" ? "auth_invalid" : "invalid_session";
         yield* check(method, path, "A".repeat(43), 401, authCode);
-        yield* check(method, path, Redacted.value(member.accessToken), 403, forbidden);
+        if (forbidden !== null) {
+          yield* check(method, path, Redacted.value(member.accessToken), 403, forbidden);
+        }
       }
 
       yield* check(
@@ -1018,6 +1303,12 @@ describe("self-hosted HTTP routes", () => {
         ["POST", WS_CONNECT_TEAM_PATHS.adminTeams, admin.accessToken],
         ["POST", paths.invitations, admin.accessToken],
         ["PATCH", paths.user.replace(":userId", admin.account.userId), admin.accessToken],
+        ["PATCH", paths.displayName, admin.accessToken],
+        [
+          "PATCH",
+          paths.userDisplayName.replace(":userId", admin.account.userId),
+          admin.accessToken,
+        ],
         ["POST", paths.completeActivation, Redacted.value(ticket)],
       ] as const;
       for (const [method, path, credential] of routes) {

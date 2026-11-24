@@ -101,8 +101,10 @@ A code is shown once to the administrator and expires in 48 hours. In **Sessions
 where you are signed in and sign out everywhere, including on the current device.
 
 Under **Teams**, installation administrators can create, archive and restore teams. Team
-administrators can rename their team and manage its roster. To add someone, ask them for the
-account ID shown with their WS Connect sessions.
+administrators can rename their team and manage its roster. To add someone, open **Add member**,
+search by display name or username, select the account and confirm. If **Add member** asks for an
+account ID, use the ID shown with the person's WS Connect sessions. **Appoint team administrator**
+also uses that ID.
 
 Closing an account reserves its username and keeps its Private Library. In **Closed Libraries**,
 an installation administrator can inspect it, preview transfer to a team they administer, or

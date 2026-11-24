@@ -4,6 +4,7 @@ import * as NodeCrypto from "node:crypto";
 import {
   WsConnectAccessToken,
   type WsConnectAccount,
+  type WsConnectAccountIdentity,
   type WsConnectActiveSession,
   type WsConnectAdminUser,
   type WsConnectAuthResponse,
@@ -19,6 +20,7 @@ import {
   type WsConnectRedeemInvitationResponse,
   WsConnectRole,
   type WsConnectSessionResponse,
+  WsConnectSetDisplayNameRequest,
   WsConnectUpdateUserRequest,
   WsConnectUserId,
   WsConnectUsername,
@@ -87,6 +89,11 @@ export class LocalAuth extends Context.Service<
     readonly resetAdminPassword: (input: PasswordLogin) => Effect.Effect<void, Failure>;
     readonly login: (input: DeviceLogin) => Effect.Effect<SessionGrant, Failure>;
     readonly session: (token: Secret) => Effect.Effect<WsConnectSessionResponse, Failure>;
+    readonly setDisplayName: (
+      token: Secret,
+      input: WsConnectSetDisplayNameRequest,
+      subjectId?: string,
+    ) => Effect.Effect<WsConnectAccountIdentity, Failure>;
     readonly listSessions: (
       token: Secret,
     ) => Effect.Effect<ReadonlyArray<WsConnectActiveSession>, Failure>;
@@ -155,9 +162,11 @@ const isDeviceLabel = Schema.is(WsConnectDeviceLabel);
 const isUserId = Schema.is(WsConnectUserId);
 const isInvitationId = Schema.is(WsConnectInvitationId);
 const isUserUpdate = Schema.is(WsConnectUpdateUserRequest);
+const decodeDisplayNameUpdate = Schema.decodeUnknownOption(WsConnectSetDisplayNameRequest);
 
-const { userId, username, role, enabled } = wsConnectUsers;
-const accountColumns = { userId, username, role };
+const { userId, username, displayName, role, enabled } = wsConnectUsers;
+const identityColumns = { userId, username, displayName };
+const accountColumns = { ...identityColumns, role };
 const userColumns = { ...accountColumns, enabled };
 const invitationColumns = {
   invitationId: invitations.invitationId,
@@ -169,12 +178,25 @@ const invitationColumns = {
 };
 const timeOfStatement = sql`statement_timestamp()`;
 
-const accountView = ({ userId, username, role }: WsConnectAccount): WsConnectAccount => ({
+type AccountIdentityRow = Pick<LockedAccount, keyof typeof identityColumns>;
+export const accountIdentityView = ({
   userId,
   username,
-  role,
+  displayName,
+}: AccountIdentityRow): WsConnectAccountIdentity => ({
+  userId,
+  username,
+  ...(displayName === null ? {} : { displayName }),
 });
-const userView = (account: WsConnectAdminUser): WsConnectAdminUser => ({
+const accountView = (
+  account: AccountIdentityRow & Pick<LockedAccount, "role">,
+): WsConnectAccount => ({
+  ...accountIdentityView(account),
+  role: account.role,
+});
+const userView = (
+  account: Parameters<typeof accountView>[0] & Pick<LockedAccount, "enabled">,
+): WsConnectAdminUser => ({
   ...accountView(account),
   enabled: account.enabled,
 });
@@ -196,10 +218,10 @@ const invitationView = (
     ticketExpiresAt,
     ...values
   }: Pick<typeof invitations.$inferSelect, keyof typeof invitationColumns>,
-  username: string,
+  account: AccountIdentityRow,
 ): WsConnectInvitation => ({
   ...values,
-  username,
+  ...accountIdentityView(account),
   expiresAt: expiresAt.toISOString(),
   redeemedAt: redeemedAt?.toISOString() ?? null,
   ticketExpiresAt: ticketExpiresAt?.toISOString() ?? null,
@@ -450,7 +472,7 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
   });
 
   const issueSession = Effect.fn("wsConnect.auth.issueSession")(function* (
-    account: WsConnectAccount,
+    account: Parameters<typeof accountView>[0],
     deviceLabel?: string,
   ) {
     const token = randomCredential();
@@ -515,7 +537,7 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
             after: { username: account.username, role: account.role, enabled: true },
           },
         });
-        return account;
+        return accountView(account);
       }),
     );
   }, persisted("bootstrapAdmin"));
@@ -707,11 +729,12 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
     return yield* withAccountSession(token, { lock: "share" }, ({ actor }) =>
       Effect.gen(function* () {
         yield* requireInstallationAdmin(actor);
-        return yield* db
+        const rows = yield* db
           .select(userColumns)
           .from(wsConnectUsers)
           .where(eq(wsConnectUsers.state, "active"))
           .orderBy(asc(username));
+        return rows.map(userView);
       }),
     );
   }, persisted("listUsers"));
@@ -722,8 +745,7 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
         yield* requireInstallationAdmin(actor);
         const rows = yield* db
           .select({
-            userId,
-            username,
+            ...identityColumns,
             state: wsConnectUsers.state,
             invitation: invitationColumns,
           })
@@ -732,11 +754,11 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
           .where(or(eq(wsConnectUsers.state, "pending"), isNotNull(invitations.invitationId)))
           .orderBy(asc(username));
         return {
-          pendingUsers: rows.flatMap(({ userId, username, state }) =>
-            state === "pending" ? [{ userId, username }] : [],
+          pendingUsers: rows.flatMap((row) =>
+            row.state === "pending" ? [accountIdentityView(row)] : [],
           ),
-          invitations: rows.flatMap(({ username, invitation }) =>
-            invitation ? [invitationView(invitation, username)] : [],
+          invitations: rows.flatMap((row) =>
+            row.invitation ? [invitationView(row.invitation, row)] : [],
           ),
         };
       }),
@@ -753,9 +775,8 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
       ({ actor, subject }) =>
         Effect.gen(function* () {
           yield* requireInstallationAdmin(actor);
-          let account:
-            | Pick<LockedAccount, "userId" | "username" | "role" | "enabled" | "state">
-            | undefined = subject;
+          let account: Pick<LockedAccount, keyof typeof userColumns | "state"> | undefined =
+            subject;
           if ("username" in input) {
             if (!isUsername(input.username)) {
               return yield* new LocalAuthError({ code: "invalid_input" });
@@ -820,7 +841,7 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
               invitationsRevoked,
             },
           });
-          return { invitation: invitationView(row, account.username), code: Redacted.make(code) };
+          return { invitation: invitationView(row, account), code: Redacted.make(code) };
         }),
     );
   }, persisted("issueInvitation"));
@@ -1149,6 +1170,30 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
     (token: Secret, id: string, role: WsConnectRole) => updateUser(token, id, { role }),
   );
 
+  const setDisplayName = Effect.fn("wsConnect.auth.setDisplayName")(function* (
+    token: Secret,
+    input: WsConnectSetDisplayNameRequest,
+    subjectId?: string,
+  ) {
+    const decoded = decodeDisplayNameUpdate(input);
+    if (Option.isNone(decoded)) return yield* new LocalAuthError({ code: "invalid_input" });
+    const displayName = decoded.value.displayName || null;
+    return yield* withAccountSession(
+      token,
+      { lock: "update", ...(subjectId === undefined ? {} : { subjectId }) },
+      ({ actor, subject }) =>
+        Effect.gen(function* () {
+          if (subjectId !== undefined) yield* requireInstallationAdmin(actor);
+          const account = subjectId === undefined ? actor : subject;
+          if (!account) return yield* new LocalAuthError({ code: "user_not_found" });
+          if (displayName !== account.displayName) {
+            yield* db.update(wsConnectUsers).set({ displayName }).where(eq(userId, account.userId));
+          }
+          return accountIdentityView({ ...account, displayName });
+        }),
+    );
+  }, persisted("setDisplayName"));
+
   const closeUser = Effect.fn("wsConnect.auth.closeUser")(function* (token: Secret, id: string) {
     return yield* withAccountSession(
       token,
@@ -1157,11 +1202,11 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
         Effect.gen(function* () {
           yield* requireInstallationAdmin(actor);
           if (!subject) return yield* new LocalAuthError({ code: "user_not_found" });
-          const { userId: ownerId, username } = subject;
+          const identity = accountIdentityView(subject);
+          const { userId: ownerId, username } = identity;
           if (subject.closedAt && subject.libraryDisposition) {
             return {
-              userId: ownerId,
-              username,
+              ...identity,
               closedAt: subject.closedAt.toISOString(),
               libraryDisposition: subject.libraryDisposition,
             };
@@ -1211,8 +1256,7 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
             },
           });
           return {
-            userId: ownerId,
-            username,
+            ...identity,
             closedAt: closed.closedAt.toISOString(),
             libraryDisposition: "kept" as const,
           };
@@ -1241,6 +1285,7 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
     resetAdminPassword,
     login,
     session,
+    setDisplayName,
     listSessions,
     withAccountSession,
     logout,

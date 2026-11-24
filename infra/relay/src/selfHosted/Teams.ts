@@ -4,9 +4,10 @@ import {
   type WsConnectMyTeam,
   type WsConnectPutTeamMemberRequest,
   type WsConnectTeam,
+  type WsConnectTeamAccount,
   type WsConnectTeamMember,
 } from "@t3tools/contracts/wsConnectAuth";
-import { and, asc, eq, isNull, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -65,6 +66,10 @@ export class Teams extends Context.Service<
       token: Bearer,
       teamId: string,
     ) => Effect.Effect<ReadonlyArray<WsConnectTeamMember>, Failure>;
+    readonly listAccounts: (
+      token: Bearer,
+      teamId: string,
+    ) => Effect.Effect<ReadonlyArray<WsConnectTeamAccount>, Failure>;
     readonly putMember: (
       token: Bearer,
       teamId: string,
@@ -295,10 +300,11 @@ const make = Effect.gen(function* () {
     return yield* auth.withAccountSession(token, { lock: "share" }, ({ actor }) =>
       Effect.gen(function* () {
         yield* requireTeamAdmin(teamId, actor, "share");
-        return yield* db
+        const rows = yield* db
           .select({
             userId: users.userId,
             username: users.username,
+            displayName: users.displayName,
             enabled: users.enabled,
             role: members.role,
           })
@@ -306,9 +312,40 @@ const make = Effect.gen(function* () {
           .innerJoin(users, eq(members.userId, users.userId))
           .where(and(eq(members.teamId, teamId), eq(users.state, "active")))
           .orderBy(asc(users.username));
+        return rows.map((row) => ({
+          ...LocalAuth.accountIdentityView(row),
+          enabled: row.enabled,
+          role: row.role,
+        }));
       }),
     );
   }, persisted("listTeamMembers"));
+
+  const listAccounts = Effect.fn("wsConnect.teams.listAccounts")(function* (
+    token: Bearer,
+    teamId: string,
+  ) {
+    return yield* auth.withAccountSession(token, { lock: "share" }, ({ actor }) =>
+      Effect.gen(function* () {
+        yield* requireTeamAdmin(teamId, actor, "share");
+        const rows = yield* db
+          .select({
+            userId: users.userId,
+            username: users.username,
+            displayName: users.displayName,
+            state: users.state,
+            enabled: users.enabled,
+          })
+          .from(users)
+          .where(inArray(users.state, ["active", "closed"]))
+          .orderBy(asc(users.username), asc(users.userId));
+        return rows.map((row): WsConnectTeamAccount => ({
+          ...LocalAuth.accountIdentityView(row),
+          status: row.state === "closed" ? "closed" : row.enabled ? "enabled" : "disabled",
+        }));
+      }),
+    );
+  }, persisted("listTeamAccounts"));
 
   const putMember = Effect.fn("wsConnect.teams.putMember")(function* (
     token: Bearer,
@@ -328,6 +365,9 @@ const make = Effect.gen(function* () {
           if (subject?.state !== "active")
             return yield* new LocalAuthError({ code: "user_not_found" });
           const current = yield* membership(team.id, subject.userId);
+          if (current && !input.recovery && input.addOnly) {
+            return yield* new LocalAuthError({ code: "already_team_member" });
+          }
           const addsOrPromotes = !current || (input.role === "admin" && current.role !== "admin");
           if (!subject.enabled && (addsOrPromotes || input.recovery)) {
             return yield* new LocalAuthError({ code: "user_disabled" });
@@ -356,8 +396,7 @@ const make = Effect.gen(function* () {
             });
           }
           return {
-            userId: subject.userId,
-            username: subject.username,
+            ...LocalAuth.accountIdentityView(subject),
             enabled: subject.enabled,
             role: input.role,
           };
@@ -416,6 +455,7 @@ const make = Effect.gen(function* () {
     authorizeWrite,
     rename,
     listMembers,
+    listAccounts,
     putMember,
     removeMember,
   });

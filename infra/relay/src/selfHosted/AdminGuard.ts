@@ -19,6 +19,7 @@ export const lockInstallation = Effect.fn("wsConnect.adminGuard.lockInstallation
 const accountColumns = {
   userId: users.userId,
   username: users.username,
+  displayName: users.displayName,
   role: users.role,
   enabled: users.enabled,
   state: users.state,

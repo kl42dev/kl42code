@@ -38,6 +38,7 @@ const reactTests = [
   "src/features/settings/components/BranchNamingSettings.test.tsx",
   "src/features/settings/components/ConnectRegistryParts.test.tsx",
   "src/features/settings/components/WsConnectAccounts.test.tsx",
+  "src/features/settings/components/WsConnectTeams.test.tsx",
   "src/features/settings/components/SettingsDragHandle.test.tsx",
   "src/features/settings/components/TeamHostAdminPanel.test.tsx",
   "src/features/threads/ThreadMarkdownImage.test.tsx",

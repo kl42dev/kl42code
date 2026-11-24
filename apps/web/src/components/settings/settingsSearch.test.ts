@@ -286,6 +286,9 @@ describe("searchSettings", () => {
     ] as const) {
       expect(searchSettings(query, items)[0], query).toMatchObject({ id, to });
     }
+    expect(searchSettings("display name", items)).toContainEqual(
+      expect.objectContaining({ id: "ws-connect-account", to: "/settings/ws-connect" }),
+    );
     expect(
       searchSettings("library", items)
         .map((item) => item.to)

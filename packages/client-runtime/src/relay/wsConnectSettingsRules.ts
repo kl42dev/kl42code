@@ -1,4 +1,8 @@
-import type { WsConnectAdminUser, WsConnectTeamMember } from "@t3tools/contracts/wsConnectAuth";
+import type {
+  WsConnectAdminUser,
+  WsConnectTeamAccount,
+  WsConnectTeamMember,
+} from "@t3tools/contracts/wsConnectAuth";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 
@@ -23,6 +27,28 @@ export function prependWsConnectTeamMember(
   added: WsConnectTeamMember,
 ) {
   return [added, ...members.filter(({ userId }) => userId !== added.userId)];
+}
+
+export function filterWsConnectTeamAccounts(
+  accounts: readonly WsConnectTeamAccount[],
+  roster: readonly Pick<WsConnectTeamMember, "userId">[],
+  query: string,
+) {
+  const needle = query.trim().toLowerCase();
+  const members = new Set(roster.map(({ userId }) => userId));
+  return accounts
+    .filter(
+      ({ username, displayName }) =>
+        username.toLowerCase().includes(needle) || displayName?.toLowerCase().includes(needle),
+    )
+    .map((account) => ({
+      account,
+      reason: members.has(account.userId)
+        ? ("alreadyTeamMember" as const)
+        : account.status === "enabled"
+          ? null
+          : account.status,
+    }));
 }
 
 export function isWsConnectTeamAccessLost(result: WsConnectSettingsResult<unknown>) {
