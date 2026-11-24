@@ -33,6 +33,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
@@ -51,6 +52,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import { PROVIDER_STOP_REASON_SIGNAL } from "@t3tools/provider-core/server/subagentProjection";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
 import {
   knownProviderFailureMessage,
@@ -724,6 +726,7 @@ export const layer: Layer.Layer<
     const finalizationObserver = yield* RunFinalizationService.RunFinalizationObserver;
     const turnAnalytics = yield* ProviderUsageAnalytics.ProviderTurnAnalytics;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+    const projectionStore = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
 
     const writeFinalRunEvents = Effect.fn("RunExecutionService.writeFinalRunEvents")(
       function* (input: {
@@ -1946,6 +1949,7 @@ export const layer: Layer.Layer<
             reservedHeldTurnItemIds.add(event.turnItem.id);
           }
           if (event.type === "provider_thread.updated") {
+            const nextPending = event.pendingBackgroundWork;
             if (event.providerThread.id === input.providerThread.id && storedEventCount > 0) {
               yield* Ref.set(latestProviderThread, event.providerThread);
               rootSnapshotPendingWork =
@@ -1957,6 +1961,27 @@ export const layer: Layer.Layer<
               } else if (event.pendingBackgroundWork === false) {
                 childSnapshotPendingWork.delete(event.providerThread.id);
               }
+            }
+            if (nextPending !== undefined && Option.isSome(projectionStore)) {
+              const now = yield* DateTime.now;
+              yield* Effect.suspend(() =>
+                projectionStore.value.setProviderLiveness({
+                  threadId: input.run.threadId,
+                  ownerKey: `provider_thread:${event.providerThread.id}`,
+                  source: "provider_thread",
+                  providerThreadId: event.providerThread.id,
+                  providerTurnId: null,
+                  runId: input.run.id,
+                  providerSessionId: input.providerSessionId,
+                  pending: nextPending,
+                  updatedAt: now,
+                }),
+              ).pipe(
+                Effect.andThen(
+                  Effect.suspend(() => eventSink.notifyTasksInvalidated([input.run.threadId])),
+                ),
+                Effect.catchCause(() => Effect.void),
+              );
             }
           }
           if (
@@ -1973,10 +1998,32 @@ export const layer: Layer.Layer<
             yield* finalizeRootRun(event);
           }
           if (event.type === "background_work.updated") {
+            const wasPending = pendingBackgroundProviderTurns.has(event.providerTurnId);
             if (event.pending) {
               pendingBackgroundProviderTurns.add(event.providerTurnId);
             } else {
               pendingBackgroundProviderTurns.delete(event.providerTurnId);
+            }
+            if (wasPending !== event.pending && Option.isSome(projectionStore)) {
+              const now = yield* DateTime.now;
+              yield* Effect.suspend(() =>
+                projectionStore.value.setProviderLiveness({
+                  threadId: input.run.threadId,
+                  ownerKey: `provider_turn:${event.providerTurnId}`,
+                  source: "provider_turn",
+                  providerThreadId: input.providerThread.id,
+                  providerTurnId: event.providerTurnId,
+                  runId: input.run.id,
+                  providerSessionId: input.providerSessionId,
+                  pending: event.pending,
+                  updatedAt: now,
+                }),
+              ).pipe(
+                Effect.andThen(
+                  Effect.suspend(() => eventSink.notifyTasksInvalidated([input.run.threadId])),
+                ),
+                Effect.catchCause(() => Effect.void),
+              );
             }
           }
           yield* trackChildLifecycle(event, deliveredEvent !== null);
@@ -2020,6 +2067,19 @@ export const layer: Layer.Layer<
                   });
                 }
                 yield* finalizeRootRun(terminal);
+                if (Option.isSome(projectionStore)) {
+                  yield* Effect.suspend(() =>
+                    projectionStore.value.clearProviderLiveness({
+                      threadId: input.run.threadId,
+                      runId: input.run.id,
+                    }),
+                  ).pipe(
+                    Effect.andThen(
+                      Effect.suspend(() => eventSink.notifyTasksInvalidated([input.run.threadId])),
+                    ),
+                    Effect.catchCause(() => Effect.void),
+                  );
+                }
               }),
             ),
             // Server shutdown interrupts the subscription and leaves the run to

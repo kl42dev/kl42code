@@ -190,6 +190,7 @@ const layerRunExecutionServiceProvided = RunExecutionService.layer.pipe(
       layerEventSink,
       IdAllocator.layer,
       layerProviderEventIngestorProvided,
+      ProjectionStore.layer,
       TurnItemPositionStore.layer,
       ThreadCommandExecutor.layer,
     ),

@@ -264,6 +264,9 @@ export interface EventSinkV2Shape {
   readonly readByCommandId: (input: {
     readonly commandId: CommandId;
   }) => Stream.Stream<OrchestrationV2StoredEvent, EventSinkV2Error>;
+  /** Post-commit semantic Tasks invalidations (excluding text/reasoning/usage/visit/progress churn). */
+  readonly tasksInvalidations: Stream.Stream<ThreadId>;
+  readonly notifyTasksInvalidated: (threadIds: ReadonlyArray<ThreadId>) => Effect.Effect<void>;
 }
 
 export class EventSinkV2 extends Context.Service<EventSinkV2, EventSinkV2Shape>()(
@@ -293,6 +296,163 @@ const layerBase: Layer.Layer<
     const projectStore = yield* ProjectStore.ProjectStoreV2;
     const turnItemPositions = yield* TurnItemPositionStore.TurnItemPositionStoreV2;
     const liveEvents = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
+    const tasksInvalidationPubSub = yield* PubSub.unbounded<ThreadId>();
+    // Compact semantic fingerprints prevent non-Tasks churn (progress text, usage, timestamps) from dirtying readers.
+    const tasksSemanticKeys = new Map<string, string>();
+    const MAX_TASKS_SEMANTIC_KEYS = 4096;
+    const recordSemanticKeyChanged = (recordKey: string, fingerprint: string): boolean => {
+      const previous = tasksSemanticKeys.get(recordKey);
+      if (previous === fingerprint) return false;
+      if (tasksSemanticKeys.size >= MAX_TASKS_SEMANTIC_KEYS && !tasksSemanticKeys.has(recordKey)) {
+        const oldest = tasksSemanticKeys.keys().next().value;
+        if (oldest !== undefined) tasksSemanticKeys.delete(oldest);
+      }
+      tasksSemanticKeys.set(recordKey, fingerprint);
+      return true;
+    };
+    const isTasksRelevantEvent = (event: OrchestrationV2DomainEvent): boolean => {
+      switch (event.type) {
+        case "run.created":
+        case "run.updated": {
+          const p = event.payload;
+          const fp = JSON.stringify([
+            p.status,
+            p.queuePosition ?? null,
+            p.queueHeld ?? false,
+            p.activeAttemptId,
+            p.providerThreadId,
+            p.delegatedTaskId ?? null,
+            p.delegatedCompletion?.disposition ?? null,
+            p.delegatedCompletion?.nextGeneration ?? null,
+            p.delegatedCompletion?.delivery?.messageId ?? null,
+          ]);
+          return recordSemanticKeyChanged(`run:${event.threadId}:${p.id}`, fp);
+        }
+        case "run-attempt.updated": {
+          const p = event.payload;
+          const fp = JSON.stringify([
+            p.status,
+            p.reason,
+            p.providerThreadId,
+            p.providerTurnId,
+            p.nativeThreadId ?? null,
+          ]);
+          return recordSemanticKeyChanged(`attempt:${event.threadId}:${p.id}`, fp);
+        }
+        case "turn-item.updated": {
+          const p = event.payload;
+          if (
+            p.type === "assistant_message" ||
+            p.type === "reasoning" ||
+            p.type === "user_message" ||
+            p.type === "error" ||
+            p.type === "notification" ||
+            p.type === "run_interrupt_result"
+          ) {
+            return false;
+          }
+          if (p.type === "run_interrupt_request") {
+            const fp = JSON.stringify([p.status, p.unresponsiveAt ?? null]);
+            return recordSemanticKeyChanged(`item:${event.threadId}:${p.id}`, fp);
+          }
+          const fp = JSON.stringify([
+            p.type,
+            p.status,
+            p.title ?? null,
+            p.runId,
+            p.providerThreadId,
+            p.providerTurnId,
+            p.nativeItemRef?.nativeId ?? null,
+            "subagentId" in p ? (p.subagentId ?? null) : null,
+            "monitor" in p ? (p.monitor ?? false) : false,
+          ]);
+          return recordSemanticKeyChanged(`item:${event.threadId}:${p.id}`, fp);
+        }
+        case "runtime-request.updated": {
+          const p = event.payload;
+          const fp = JSON.stringify([p.status, p.kind, p.nodeId, p.providerTurnId]);
+          return recordSemanticKeyChanged(`request:${event.threadId}:${p.id}`, fp);
+        }
+        case "provider-thread.updated": {
+          const p = event.payload;
+          const roster = (p.pendingBackgroundTasks ?? []).map((task) => [
+            task.taskId,
+            task.kind,
+            task.awaited ?? false,
+            task.itemId ?? null,
+            task.nativeItemId ?? null,
+            task.description ?? null,
+          ]);
+          const fp = JSON.stringify([p.status, p.providerSessionId, p.ownerNodeId, roster]);
+          return recordSemanticKeyChanged(`pt:${event.threadId}:${p.id}`, fp);
+        }
+        case "provider-session.attached":
+        case "provider-session.updated":
+        case "provider-session.detached":
+          return true;
+        case "provider-turn.updated": {
+          const p = event.payload;
+          const fp = JSON.stringify([
+            p.status,
+            p.runAttemptId,
+            p.providerThreadId,
+            p.nativeTurnRef?.nativeId ?? null,
+          ]);
+          return recordSemanticKeyChanged(`pturn:${event.threadId}:${p.id}`, fp);
+        }
+        case "subagent.updated": {
+          const p = event.payload;
+          const activePhase = p.workflow?.phases.at(-1)?.title ?? null;
+          const fp = JSON.stringify([
+            p.status,
+            p.title ?? null,
+            p.origin,
+            p.runId,
+            p.providerThreadId,
+            p.childThreadId,
+            p.nativeTaskRef?.nativeId ?? null,
+            p.workflow?.name ?? null,
+            activePhase,
+            p.remoteChild?.environmentId ?? null,
+            p.remoteChild?.threadId ?? null,
+            p.remoteChild?.runId ?? null,
+            p.remoteChild?.stoppedThere ?? null,
+            p.remoteChild?.stopCount ?? null,
+            p.completionDelivery?.state ?? null,
+            p.completionDelivery?.observedByRunId ?? null,
+          ]);
+          return recordSemanticKeyChanged(`sub:${event.threadId}:${p.id}`, fp);
+        }
+        case "message.updated":
+          return event.payload.role === "user";
+        case "thread.pull-request-synced":
+        case "thread.pull-request-link-updated":
+        case "thread.deleted":
+        case "thread.archived":
+        case "thread.unarchived":
+        case "thread.provider-switched":
+          return true;
+        default:
+          return false;
+      }
+    };
+    const notifyTasksInvalidated = Effect.fnUntraced(function* (
+      threadIds: ReadonlyArray<ThreadId>,
+    ) {
+      if (threadIds.length === 0) return;
+      const expanded = new Set<ThreadId>(threadIds);
+      for (const threadId of threadIds) {
+        const parents = yield* Effect.suspend(() =>
+          projectionStore.getParentThreadIdsForChild(threadId),
+        ).pipe(Effect.catchCause(() => Effect.succeed([] as ReadonlyArray<ThreadId>)));
+        for (const parentId of parents) expanded.add(parentId);
+      }
+      yield* Effect.forEach(
+        expanded,
+        (threadId) => PubSub.publish(tasksInvalidationPubSub, threadId),
+        { discard: true },
+      );
+    });
     const liveEventsByType = new Map<
       OrchestrationV2DomainEvent["type"],
       PubSub.PubSub<OrchestrationV2StoredEvent>
@@ -319,12 +479,27 @@ const layerBase: Layer.Layer<
       events: ReadonlyArray<OrchestrationV2StoredEvent>,
       outcomes: ReadonlyArray<RunOutcome>,
     ) =>
-      runOutcomes
-        .record(outcomes)
-        .pipe(
-          Effect.andThen(eventStore.publishCommitted(events)),
-          Effect.andThen(publishLiveEvents(events)),
-        );
+      runOutcomes.record(outcomes).pipe(
+        Effect.andThen(eventStore.publishCommitted(events)),
+        Effect.andThen(publishLiveEvents(events)),
+        Effect.andThen(
+          Effect.suspend(() => {
+            const affected: ThreadId[] = [];
+            for (const stored of events) {
+              if (isTasksRelevantEvent(stored.event)) {
+                affected.push(stored.event.threadId);
+                if (
+                  stored.event.type === "provider-thread.updated" &&
+                  stored.event.payload.appThreadId !== null
+                ) {
+                  affected.push(stored.event.payload.appThreadId);
+                }
+              }
+            }
+            return notifyTasksInvalidated(affected);
+          }),
+        ),
+      );
 
     // Serialize commit and publish; reordered publication makes clients drop earlier sequences.
     const publishLane = yield* Semaphore.make(1);
@@ -1366,6 +1541,8 @@ const layerBase: Layer.Layer<
               }),
           ),
         ),
+      tasksInvalidations: Stream.fromPubSub(tasksInvalidationPubSub),
+      notifyTasksInvalidated,
     } satisfies EventSinkV2Shape);
   }),
 );
