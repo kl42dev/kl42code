@@ -17,7 +17,7 @@ const TEXT_TOKEN = new RegExp(
   "gi",
 );
 const PAGE_TEXT_TOKEN = new RegExp(TEXT_TOKEN.source + /|<svg(?=[\s/>])/.source, "gi");
-const PAGE_MARKUP = /\s*<(?:!doctype\s+html|html|head|body|svg)\b/iy;
+const PAGE_MARKUP = /\s*<(?:!doctype\s+(?:html|svg)|html|head|body|svg)\b/iy;
 const PAGE_PREAMBLE = /\s*(<!--|<\?xml\b)/iy;
 
 function isPageMarkup(value: string): boolean {
@@ -35,7 +35,8 @@ function isPageMarkup(value: string): boolean {
   return PAGE_MARKUP.test(value);
 }
 const RAW_SVG_HEADER = /^data:image\\?\/svg\+xml[;,]/i;
-const SVG_START = /(?:[\t\r\n \ufeff]|\\(?:[nrt]|u000[9ad]))*(?=<(?:svg\b|\?xml\b))/iy;
+const SVG_START =
+  /(?:[\t\r\n \ufeff]|\\(?:[nrt]|u000[9ad]))*(?=<(?:svg\b|\?xml\b|!--|!doctype\s+svg\b))/iy;
 const NEXT_RAW_SVG_URL = new RegExp(
   /data:image\\?\/svg\+xml/.source + IMAGE_URL_PARAMETERS + SVG_START.source,
   "gi",

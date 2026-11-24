@@ -440,6 +440,26 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       "img=[image omitted] done",
     ],
     [
+      "unencoded SVG data URL with DOCTYPE svg preamble",
+      'data:image/svg+xml,<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg><rect/></svg>',
+      "[image omitted]",
+    ],
+    [
+      "unencoded SVG data URL with XML declaration and DOCTYPE svg preamble",
+      'data:image/svg+xml,<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg><rect/></svg>',
+      "[image omitted]",
+    ],
+    [
+      "unencoded SVG data URL with leading comment",
+      "data:image/svg+xml,<!-- icon --><svg><rect/></svg>",
+      "[image omitted]",
+    ],
+    [
+      "leading comment before non-SVG XML in data URL",
+      "data:image/svg+xml,<!-- note --><catalog><svg/></catalog>",
+      "data:image/svg+xml,<!-- note --><catalog><svg/></catalog>",
+    ],
+    [
       "truncated unencoded SVG data URL",
       'err: data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg">\n<rect',
       'err: data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg">\n<rect',
@@ -618,6 +638,10 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
   it.each([
     ["<html><SVG><RECT/></SVG></html>", "<html>[image omitted]</html>"],
     ['<?xml version="1.0"?><svg/>', '<?xml version="1.0"?>[image omitted]'],
+    [
+      '<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg><rect/></svg>',
+      '<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">[image omitted]',
+    ],
     ["<!-- cached -->\n<!doctype html><svg/>", "<!-- cached -->\n<!doctype html>[image omitted]"],
     [
       "<html><p>Use <svg when drawing.</p><svg><rect/></svg><p>Keep</p></html>",
@@ -673,18 +697,27 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
 
   it("drops typed byte arrays and raw SVG bodies with their media metadata intact", () => {
     const svg = "<svg xmlns='http://www.w3.org/2000/svg'/>";
+    const doctypeSvg =
+      '<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg><rect/></svg>';
+    const commentSvg = "<!-- icon --><svg><rect/></svg>";
     const item = toolItem({
       bitmap: { type: "image", mimeType: "image/png", blob: [137, 80, 78, 71] },
       vector: { mimeType: "image/svg+xml", data: svg },
       vectorWithoutMime: { type: "image", data: " \n" + svg },
+      doctypeVectorWithoutMime: { type: "image", data: doctypeSvg },
+      commentVectorWithoutMime: { type: "image", data: commentSvg },
       markupExample: { type: "image", data: "<example><svg/></example>" },
+      commentMarkupExample: { type: "image", data: "<!-- note --><example><svg/></example>" },
     });
 
     expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
       bitmap: { type: "image", mimeType: "image/png" },
       vector: { mimeType: "image/svg+xml", sizeBytes: svg.length },
       vectorWithoutMime: { type: "image", sizeBytes: svg.length + 2 },
+      doctypeVectorWithoutMime: { type: "image", sizeBytes: doctypeSvg.length },
+      commentVectorWithoutMime: { type: "image", sizeBytes: commentSvg.length },
       markupExample: { type: "image", data: "<example><svg/></example>" },
+      commentMarkupExample: { type: "image", data: "<!-- note --><example><svg/></example>" },
     });
   });
 

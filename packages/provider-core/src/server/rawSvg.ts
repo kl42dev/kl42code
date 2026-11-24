@@ -1,4 +1,5 @@
 const XML_SPACE = /(?:[\t\r\n \ufeff]|\\(?:[nrt]|u000[9ad]))*/iy;
+const DOCTYPE_SVG = /<!doctype\s+svg(?=[\t\r\n >])/iy;
 const TAG_NAME = /<(\\?\/)?([a-z_][\w:.-]*)(?=[\t\r\n /\\>])/iy;
 const MAX_OPEN_TAGS = 512;
 
@@ -98,6 +99,15 @@ export function rawSvgEnd(
       if (end === undefined) return undefined;
       index = end;
       continue;
+    }
+    if (tags.length === 0) {
+      DOCTYPE_SVG.lastIndex = index;
+      if (DOCTYPE_SVG.test(value)) {
+        const end = tagEnd(value, DOCTYPE_SVG.lastIndex, limit, quote);
+        if (end === undefined) return undefined;
+        index = end;
+        continue;
+      }
     }
     TAG_NAME.lastIndex = index;
     const tag = TAG_NAME.exec(value);
