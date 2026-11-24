@@ -1,11 +1,13 @@
 import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  CheckpointId,
   NodeId,
   OrchestrationV2UserInputQuestion,
   ProviderInstanceId,
   ProviderDriverKind,
   ProviderSessionId,
+  ProviderTurnId,
   RunAttemptId,
   RunId,
   ThreadId,
@@ -66,6 +68,14 @@ const modelSelection = (model: string): ModelSelection => ({
   model,
 });
 
+const confirmation = (id: string) => ({
+  type: "extension_ui_request",
+  method: "confirm",
+  id,
+  title: "Continue?",
+  message: "Repeat",
+});
+
 const makeFakeOmp = Effect.gen(function* () {
   const stdout = yield* Queue.unbounded<Uint8Array, Cause.Done>();
   const requests = yield* Queue.unbounded<OmpRpcRecord>();
@@ -89,6 +99,19 @@ const makeFakeOmp = Effect.gen(function* () {
   let sessionClaimed = false;
   let model: unknown;
   let modelAfterSwitch: unknown;
+  let entries: unknown = { entries: [], leafId: null };
+  let nextIdentity:
+    | {
+        command: string;
+        id: string;
+        file: string;
+        announce: boolean;
+      }
+    | undefined;
+  let vetoCommand: string | undefined;
+  let confirmationCommand: { command: string; id: string } | undefined;
+  let waitingForConfirmation: string | undefined;
+  const heldResponses: OmpRpcRecord[] = [];
   const launchArgs: string[][] = [];
   const spawner = ChildProcessSpawner.make((command) =>
     Effect.gen(function* () {
@@ -112,7 +135,37 @@ const makeFakeOmp = Effect.gen(function* () {
             for (const line of lines.filter(Boolean)) {
               const record = decodeJsonLine(line) as OmpRpcRecord;
               yield* Queue.offer(requests, record);
-              if (record["type"] === "extension_ui_response") continue;
+              if (record["type"] === "extension_ui_response") {
+                if (
+                  waitingForConfirmation !== undefined &&
+                  record["id"] === waitingForConfirmation
+                ) {
+                  waitingForConfirmation = undefined;
+                  yield* Effect.forEach(heldResponses.splice(0), emit, { discard: true });
+                }
+                continue;
+              }
+              if (nextIdentity !== undefined && record["type"] === nextIdentity.command) {
+                const { id, file, announce } = nextIdentity;
+                nextIdentity = undefined;
+                nativeSessionId = id;
+                sessionFile = file;
+                sessionClaimed = false;
+                if (announce)
+                  yield* emit({
+                    type: "session_identity_changed",
+                    sessionId: id,
+                    sessionFile: file,
+                  });
+              }
+              if (
+                confirmationCommand !== undefined &&
+                record["type"] === confirmationCommand.command
+              ) {
+                waitingForConfirmation = confirmationCommand.id;
+                confirmationCommand = undefined;
+                yield* emit(confirmation(waitingForConfirmation));
+              }
               if (record["type"] === "set_session_name" && relocateOnTitle) {
                 sessionFile = `${sessionFile}.sibling`;
                 sessionClaimed = true;
@@ -133,7 +186,7 @@ const makeFakeOmp = Effect.gen(function* () {
                 record["type"] === "open_plan_review"
                   ? { opened: planModeEnabled && pendingPlanReview !== null }
                   : record["type"] === "get_session_lease"
-                    ? { held: sessionClaimed ? ["fixture-session"] : [], unknown: [] }
+                    ? { held: sessionClaimed ? [nativeSessionId] : [], unknown: [] }
                     : record["type"] === "cancel_subagent"
                       ? { cancelled: false }
                       : record["type"] === "resolve_plan_review"
@@ -154,14 +207,18 @@ const makeFakeOmp = Effect.gen(function* () {
                                 queuedMessageCount: 0,
                               }
                             : record["type"] === "get_entries"
-                              ? { entries: [], leafId: null }
+                              ? entries
                               : record["type"] === "get_available_models"
                                 ? { models: [] }
                                 : record["type"] === "set_model"
                                   ? model
                                   : record["type"] === "prompt"
                                     ? promptAdmission
-                                    : {};
+                                    : record["type"] === "get_session_stats"
+                                      ? { sessionFile, sessionId: nativeSessionId }
+                                      : record["type"] === vetoCommand
+                                        ? { cancelled: true }
+                                        : {};
               const success = record["type"] !== "set_ask_dialog" || askDialogSupported;
               const response = {
                 type: "response",
@@ -170,7 +227,9 @@ const makeFakeOmp = Effect.gen(function* () {
                 success,
                 ...(success ? { data } : { error: "Unknown command: set_ask_dialog" }),
               };
-              if (slowSessionStart && record["type"] !== "set_ask_dialog") {
+              if (waitingForConfirmation !== undefined) {
+                heldResponses.push(response);
+              } else if (slowSessionStart && record["type"] !== "set_ask_dialog") {
                 startupResponses.push(response);
               } else {
                 yield* emit(response);
@@ -186,11 +245,11 @@ const makeFakeOmp = Effect.gen(function* () {
       });
     }),
   );
-  const takeRequest = (type: string) =>
+  const takeRequest = (...types: string[]) =>
     Effect.gen(function* () {
       while (true) {
         const request = yield* Queue.take(requests);
-        if (request["type"] === type) return request;
+        if (types.includes(String(request["type"]))) return request;
       }
     });
   return {
@@ -222,6 +281,18 @@ const makeFakeOmp = Effect.gen(function* () {
     setNativeSession: (id: string, path: string) => {
       nativeSessionId = id;
       sessionFile = path;
+    },
+    changeIdentityOn: (command: string, id: string, file: string, announce: boolean) => {
+      nextIdentity = { command, id, file, announce };
+    },
+    setEntries: (value: unknown) => {
+      entries = value;
+    },
+    veto: (command: string) => {
+      vetoCommand = command;
+    },
+    confirmDuring: (command: string, id: string) => {
+      confirmationCommand = { command, id };
     },
     setModel: (value: unknown) => {
       model = value;
@@ -308,7 +379,16 @@ const openRuntime = Effect.fnUntraced(function* (
     if (event.type !== "runtime_request.updated") throw new Error("Missing UI request");
     return event.runtimeRequest;
   });
-  return { runtime, takeEvent, takeUiRequest };
+  const takeUiOutcome = (nativeId: string, ...otherRequests: string[]) =>
+    Effect.raceFirst(
+      takeUiRequest(nativeId).pipe(
+        Effect.map((request) => ({ type: "new approval" as const, request })),
+      ),
+      fake
+        .takeRequest("extension_ui_response", ...otherRequests)
+        .pipe(Effect.map((response) => ({ type: "provider response" as const, response }))),
+    );
+  return { runtime, takeEvent, takeUiRequest, takeUiOutcome };
 });
 
 const smallForm = (
@@ -359,6 +439,7 @@ const startTurn = Effect.fnUntraced(function* (
   threadId = THREAD_ID,
   continuation = false,
   interactionMode: ProviderAdapter.ProviderAdapterV2RuntimePolicy["interactionMode"] = "default",
+  runtimeMode = runtimePolicy.runtimeMode,
 ) {
   const appThread = yield* makeAppThread(model, threadId);
   const runId = RunId.make(`run:${threadId}:${runOrdinal}`);
@@ -382,11 +463,348 @@ const startTurn = Effect.fnUntraced(function* (
     runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
       ...runtimePolicy,
       interactionMode,
+      runtimeMode,
     }),
   });
 });
 
 describe("OmpAdapterV2", () => {
+  it.effect.each([
+    { boundary: "same native session", reuse: true },
+    { boundary: "same-file resume", reuse: true },
+    { boundary: "different confirmation text", reuse: false },
+    { boundary: "dialog without a session approval option", reuse: false },
+    { boundary: "native identity notification", reuse: false },
+    { boundary: "unannounced native file change", reuse: false },
+    { boundary: "unannounced native ID change", reuse: false },
+    { boundary: "unverifiable native identity", reuse: false },
+    { boundary: "explicit switch", reuse: false },
+    { boundary: "new session", reuse: false },
+    { boundary: "fork", reuse: false },
+    { boundary: "rollback with a native fork", reuse: false },
+    { boundary: "announced rollback", reuse: false },
+    { boundary: "rollback through new_session", reuse: false },
+    { boundary: "rollback without a native fork", reuse: false },
+    { boundary: "vetoed rollback", reuse: true },
+    { boundary: "late answer after a rollback", reuse: false },
+    { boundary: "child confirmation after a rollback", reuse: false },
+    { boundary: "resume into another session", reuse: false },
+    { boundary: "same native file in another T3 thread", reuse: false },
+    { boundary: "runtime mode downgrade at resume", reuse: false },
+    { boundary: "runtime mode downgrade at turn start", reuse: false },
+    { boundary: "runtime mode relaxation after a downgrade", reuse: false },
+    { boundary: "confirmation during an explicit switch", reuse: false },
+    { boundary: "confirmation during a serialized model change", reuse: true },
+  ] as const)("scopes session approvals across $boundary", ({ boundary, reuse }) =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const files = yield* FileSystem.FileSystem;
+      const directory = yield* files.makeTempDirectoryScoped();
+      const sourceId = "fixture-session";
+      const targetId = "target-session";
+      const targetThreadId = ThreadId.make("omp-target-thread");
+      yield* files.writeFileString(
+        `${directory}/source.jsonl`,
+        `{"type":"session","id":"${sourceId}"}\n`,
+      );
+      yield* files.writeFileString(
+        `${directory}/target.jsonl`,
+        `{"type":"session","id":"${targetId}"}\n`,
+      );
+      const sourceFile = yield* files.realPath(`${directory}/source.jsonl`);
+      const targetFile = yield* files.realPath(`${directory}/target.jsonl`);
+      fake.setNativeSession(sourceId, sourceFile);
+      fake.claimSessionOnTitle();
+      fake.setCapabilities({ childApprovals: 1 });
+
+      let source = fake;
+      if (boundary === "fork") {
+        const forkFake = yield* makeFakeOmp;
+        forkFake.setNativeSession(targetId, targetFile);
+        let launchedSource = false;
+        source = {
+          ...fake,
+          spawner: ChildProcessSpawner.make((command) => {
+            if (launchedSource) return forkFake.spawner.spawn(command);
+            launchedSource = true;
+            return fake.spawner.spawn(command);
+          }),
+        };
+      }
+      const { runtime, takeUiRequest, takeUiOutcome } = yield* openRuntime(source);
+      const threadInput = {
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      };
+      const providerThread = yield* runtime.ensureThread(threadInput);
+      const childConfirmation = (id: string, rootSessionId: string) => ({
+        ...confirmation(id),
+        rootSessionId,
+        subagent: { agentId: "child", sessionId: "child-session" },
+      });
+      yield* fake.emit(
+        boundary === "child confirmation after a rollback"
+          ? childConfirmation("first", sourceId)
+          : confirmation("first"),
+      );
+      const original = yield* takeUiRequest("first");
+      const grant = Effect.gen(function* () {
+        yield* runtime.respondToRuntimeRequest({
+          requestId: original.id,
+          decision: "acceptForSession",
+        });
+        assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+          type: "extension_ui_response",
+          id: "first",
+          confirmed: true,
+        });
+      });
+      if (boundary !== "late answer after a rollback") yield* grant;
+
+      const targetThread = {
+        ...providerThread,
+        nativeThreadRef: { ...providerThread.nativeThreadRef!, nativeId: targetFile },
+      };
+      const supervised = { ...runtimePolicy, runtimeMode: "approval-required" } as const;
+      const rollbackTarget = {
+        type: "thread_start",
+        checkpointId: CheckpointId.make("approval-scope"),
+        appRunOrdinal: 0,
+      } as const;
+      switch (boundary) {
+        case "same-file resume":
+          yield* runtime.resumeThread({ providerThread });
+          break;
+        case "native identity notification":
+          fake.setNativeSession(targetId, targetFile);
+          yield* fake.emit({
+            type: "session_identity_changed",
+            sessionId: targetId,
+            sessionFile: targetFile,
+          });
+          break;
+        case "unannounced native file change":
+          fake.setNativeSession(sourceId, targetFile);
+          break;
+        case "unannounced native ID change":
+          fake.setNativeSession(targetId, sourceFile);
+          break;
+        case "unverifiable native identity":
+          fake.setNativeSession("", sourceFile);
+          break;
+        case "explicit switch":
+          fake.changeIdentityOn("switch_session", targetId, targetFile, true);
+          assert.equal(
+            (yield* runtime.ensureThread({
+              ...threadInput,
+              existingProviderThread: targetThread,
+            })).nativeThreadRef?.nativeId,
+            targetFile,
+          );
+          break;
+        case "new session":
+          fake.changeIdentityOn("new_session", targetId, targetFile, true);
+          assert.equal(
+            (yield* runtime.ensureThread({
+              ...threadInput,
+              threadId: targetThreadId,
+            })).nativeThreadRef?.nativeId,
+            targetFile,
+          );
+          break;
+        case "fork":
+          fake.changeIdentityOn("switch_session", targetId, targetFile, true);
+          assert.equal(
+            (yield* runtime.forkThread({
+              sourceProviderThread: providerThread,
+              targetThreadId,
+            })).nativeThreadRef?.nativeId,
+            targetFile,
+          );
+          break;
+        case "rollback with a native fork":
+        case "rollback through new_session":
+        case "announced rollback":
+        case "late answer after a rollback":
+        case "child confirmation after a rollback":
+        case "vetoed rollback": {
+          const command = boundary === "rollback through new_session" ? "new_session" : "fork";
+          if (boundary === "vetoed rollback") fake.veto(command);
+          else
+            fake.changeIdentityOn(command, targetId, targetFile, boundary === "announced rollback");
+          fake.setEntries({
+            entries: [
+              { id: "kept", type: "message", parentId: null },
+              { id: "discarded", type: "message", parentId: command === "fork" ? "kept" : null },
+            ],
+            leafId: "discarded",
+          });
+          const rollback = runtime.rollbackThread({
+            providerThread,
+            target: rollbackTarget,
+            providerThreadTurns: [
+              {
+                id: ProviderTurnId.make("discarded"),
+                providerThreadId: providerThread.id,
+                nodeId: NodeId.make("discarded"),
+                runAttemptId: null,
+                nativeTurnRef: {
+                  driver: providerThread.driver,
+                  strength: "strong",
+                  nativeId: "discarded",
+                },
+                ordinal: 1,
+                status: "completed",
+                startedAt: null,
+                completedAt: null,
+              },
+            ],
+          });
+          if (boundary === "vetoed rollback") {
+            assert.equal(
+              (yield* rollback.pipe(Effect.flip))._tag,
+              "ProviderAdapterRollbackThreadError",
+            );
+          } else {
+            const snapshot = yield* rollback;
+            assert.equal(snapshot.providerThread.nativeThreadRef?.nativeId, targetFile);
+            if (boundary === "late answer after a rollback") yield* grant;
+          }
+          break;
+        }
+        case "rollback without a native fork": {
+          const snapshot = yield* runtime.rollbackThread({
+            providerThread,
+            target: rollbackTarget,
+            providerThreadTurns: [],
+          });
+          assert.equal(snapshot.providerThread.nativeThreadRef?.nativeId, sourceFile);
+          break;
+        }
+        case "resume into another session":
+          fake.changeIdentityOn("switch_session", targetId, targetFile, true);
+          assert.equal(
+            (yield* runtime.resumeThread({ providerThread: targetThread })).nativeThreadRef
+              ?.nativeId,
+            targetFile,
+          );
+          break;
+        case "same native file in another T3 thread": {
+          const resumed = yield* runtime.resumeThread({
+            providerThread: { ...providerThread, appThreadId: targetThreadId },
+          });
+          assert.equal(resumed.appThreadId, targetThreadId);
+          assert.equal(resumed.nativeThreadRef?.nativeId, sourceFile);
+          break;
+        }
+        case "runtime mode downgrade at resume":
+        case "runtime mode relaxation after a downgrade":
+          yield* runtime.resumeThread({ providerThread, runtimePolicy: supervised });
+          if (boundary === "runtime mode relaxation after a downgrade")
+            yield* runtime.resumeThread({ providerThread, runtimePolicy });
+          break;
+        case "runtime mode downgrade at turn start":
+          yield* startTurn(
+            runtime,
+            providerThread,
+            "default",
+            [],
+            "Hello omp",
+            undefined,
+            1,
+            THREAD_ID,
+            false,
+            "default",
+            supervised.runtimeMode,
+          );
+          break;
+        case "confirmation during an explicit switch":
+        case "confirmation during a serialized model change": {
+          const switching = boundary === "confirmation during an explicit switch";
+          const command = switching ? "switch_session" : "set_model";
+          if (switching) fake.changeIdentityOn(command, targetId, targetFile, true);
+          fake.confirmDuring(command, "hook");
+          const operation = yield* (
+            switching
+              ? runtime.resumeThread({ providerThread: targetThread }).pipe(Effect.asVoid)
+              : startTurn(runtime, providerThread, "openai/selected")
+          ).pipe(Effect.forkScoped);
+          yield* fake.takeRequest(command);
+          const hook = yield* takeUiOutcome("hook", "get_state", "get_session_stats");
+          assert.equal(
+            hook.type,
+            "new approval",
+            hook.type === "provider response" ? JSON.stringify(hook.response) : undefined,
+          );
+          if (hook.type !== "new approval") return;
+          yield* runtime.respondToRuntimeRequest({
+            requestId: hook.request.id,
+            decision: "acceptForSession",
+          });
+          assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+            type: "extension_ui_response",
+            id: "hook",
+            confirmed: true,
+          });
+          yield* Fiber.join(operation);
+          break;
+        }
+      }
+
+      const repeat = confirmation("repeat");
+      yield* fake.emit(
+        boundary === "different confirmation text"
+          ? { ...repeat, message: "Different" }
+          : boundary === "dialog without a session approval option"
+            ? { ...repeat, method: "select", options: ["Continue", "Cancel"] }
+            : boundary === "child confirmation after a rollback"
+              ? childConfirmation("repeat", targetId)
+              : repeat,
+      );
+      const outcome = yield* takeUiOutcome("repeat");
+      assert.equal(
+        outcome.type,
+        reuse ? "provider response" : "new approval",
+        outcome.type === "provider response" ? JSON.stringify(outcome.response) : undefined,
+      );
+      if (outcome.type === "provider response") {
+        assert.deepEqual(outcome.response, {
+          type: "extension_ui_response",
+          id: "repeat",
+          confirmed: true,
+        });
+      } else if (boundary === "dialog without a session approval option") {
+        assert.equal(outcome.request.kind, "user_input");
+      }
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each([
+    { decision: "accept", confirmed: true },
+    { decision: "decline", confirmed: false },
+  ] as const)("does not reuse an Omp approval answered with $decision", ({ decision, confirmed }) =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const { runtime, takeUiRequest, takeUiOutcome } = yield* openRuntime(fake);
+      yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* fake.emit(confirmation("first"));
+      const original = yield* takeUiRequest("first");
+      yield* runtime.respondToRuntimeRequest({ requestId: original.id, decision });
+      assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+        type: "extension_ui_response",
+        id: "first",
+        confirmed,
+      });
+      yield* fake.emit(confirmation("repeat"));
+      assert.equal((yield* takeUiOutcome("repeat")).type, "new approval");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect(
     "pins Library plugin roots per process through resume and keeps reopen and parallel selections independent",
     () =>
@@ -1191,41 +1609,42 @@ describe("OmpAdapterV2", () => {
     Effect.gen(function* () {
       const fake = yield* makeFakeOmp;
       fake.setCapabilities({ childApprovals: 1 });
-      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const { runtime, takeEvent, takeUiOutcome } = yield* openRuntime(fake);
       yield* runtime.ensureThread({
         threadId: THREAD_ID,
         modelSelection: modelSelection("default"),
         runtimePolicy,
       });
       const allocator = yield* IdAllocator.IdAllocatorV2;
-      for (const [id, child] of [
-        ["root", undefined],
-        ["child-a", "a"],
-        ["child-b", "b"],
+      for (const [id, child, childSession, reuse] of [
+        ["root", undefined, undefined, false],
+        ["child-a", "a", "session-a", false],
+        ["child-a-repeat", "a", "session-a", true],
+        ["child-a-new-session", "a", "session-b", false],
+        ["child-b", "b", "session-a", false],
       ] as const) {
         yield* fake.emit({
-          type: "extension_ui_request",
-          id,
-          method: "confirm",
-          title: "Allow bash?",
-          message: "same",
+          ...confirmation(id),
           ...(child === undefined
             ? {}
             : {
                 rootSessionId: "fixture-session",
-                subagent: { agentId: child, sessionId: `session-${child}` },
+                subagent: { agentId: child, sessionId: childSession },
               }),
         });
-        if (child !== undefined) {
-          const childNode = yield* takeEvent((e) => e.type === "node.updated");
-          assert.isTrue(childNode.type === "node.updated" && childNode.node.kind === "subagent");
+        const outcome = yield* takeUiOutcome(id);
+        assert.equal(outcome.type, reuse ? "provider response" : "new approval");
+        if (outcome.type === "provider response") {
+          assert.deepEqual(outcome.response, {
+            type: "extension_ui_response",
+            id,
+            confirmed: true,
+          });
+          continue;
         }
-        const pending = yield* takeEvent(
-          (e) => e.type === "runtime_request.updated" && e.runtimeRequest.status === "pending",
-        );
-        if (pending.type !== "runtime_request.updated") throw new Error("Missing approval");
+        const pending = outcome.request;
         const node = yield* takeEvent(
-          (e) => e.type === "node.updated" && e.node.id === pending.runtimeRequest.nodeId,
+          (e) => e.type === "node.updated" && e.node.id === pending.nodeId,
         );
         if (child !== undefined)
           assert.isTrue(
@@ -1237,7 +1656,7 @@ describe("OmpAdapterV2", () => {
                 }),
           );
         yield* runtime.respondToRuntimeRequest({
-          requestId: pending.runtimeRequest.id,
+          requestId: pending.id,
           decision: "acceptForSession",
         });
         const response = yield* fake.takeRequest("extension_ui_response");
@@ -1245,7 +1664,7 @@ describe("OmpAdapterV2", () => {
         yield* takeEvent(
           (e) =>
             e.type === "node.updated" &&
-            e.node.id === pending.runtimeRequest.nodeId &&
+            e.node.id === pending.nodeId &&
             e.node.status === "completed",
         );
       }
