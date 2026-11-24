@@ -9,7 +9,6 @@ import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import { type ClaudeSettings, TextGenerationError } from "@t3tools/contracts";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
@@ -119,11 +118,7 @@ export const generateClaudeRescueSummary = Effect.fnUntraced(
   }): Effect.fn.Return<
     RescueSummaryReply,
     never,
-    | FileSystem.FileSystem
-    | HostProcess.Platform
-    | Path.Path
-    | ChildProcessSpawner.ChildProcessSpawner
-    | Scope.Scope
+    FileSystem.FileSystem | Path.Path | ChildProcessSpawner.ChildProcessSpawner | Scope.Scope
   > {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;

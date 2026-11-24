@@ -314,7 +314,11 @@ it("Promotion chooses the smallest same-instance option that fits a complete 800
   ).toBeUndefined();
 });
 
-function runRealAdapterHistory<Transcript extends ProviderReplayTranscript, Error>(input: {
+function runRealAdapterHistory<
+  Transcript extends ProviderReplayTranscript,
+  Error,
+  MaterializeError = never,
+>(input: {
   readonly fixtureName: string;
   readonly driver: string;
   readonly harness: OrchestratorV2ProviderReplayHarness<Transcript, Error>;
@@ -323,7 +327,7 @@ function runRealAdapterHistory<Transcript extends ProviderReplayTranscript, Erro
   readonly materializeWorkspace?: (
     transcript: ProviderReplayTranscript,
     workspace: string,
-  ) => Effect.Effect<ProviderReplayTranscript>;
+  ) => Effect.Effect<ProviderReplayTranscript, MaterializeError>;
   readonly knownCredentials?: ReadonlyArray<string>;
 }) {
   return Effect.gen(function* () {
@@ -394,38 +398,50 @@ describe("real-adapter rescue history ingestion", () => {
   effectIt.effect.each([
     {
       label: "Claude Code multi-turn (weak terminal ref)",
-      fixtureName: "multi_turn",
-      driver: "claudeAgent",
-      harness: ClaudeOrchestratorReplayHarness,
+      run: () =>
+        runRealAdapterHistory({
+          fixtureName: "multi_turn",
+          driver: "claudeAgent",
+          harness: ClaudeOrchestratorReplayHarness,
+        }),
       expectedRoles: ["user", "assistant", "user", "assistant"],
       expectedUserTexts: [MULTI_TURN_FIRST_PROMPT, MULTI_TURN_SECOND_PROMPT],
       expectedAssistantSnippets: ["first fixture turn complete", "second fixture turn complete"],
     },
     {
       label: "Codex multi-turn (strong ref)",
-      fixtureName: "multi_turn",
-      driver: "codex",
-      harness: CodexOrchestratorReplayHarness,
-      materializeWorkspace: (transcript: ProviderReplayTranscript, workspace: string) =>
-        Effect.succeed(materializeReplayTranscriptWorkspace(transcript, workspace)),
+      run: () =>
+        runRealAdapterHistory({
+          fixtureName: "multi_turn",
+          driver: "codex",
+          harness: CodexOrchestratorReplayHarness,
+          materializeWorkspace: (transcript, workspace) =>
+            Effect.succeed(materializeReplayTranscriptWorkspace(transcript, workspace)),
+        }),
       expectedRoles: ["user", "assistant", "user", "assistant"],
       expectedUserTexts: [MULTI_TURN_FIRST_PROMPT, MULTI_TURN_SECOND_PROMPT],
       expectedAssistantSnippets: ["first fixture turn complete", "second fixture turn complete"],
     },
     {
       label: "OpenCode v1 simple (weak ref, excludes reasoning)",
-      fixtureName: "simple",
-      driver: "opencode",
-      harness: OpenCodeOrchestratorReplayHarness,
+      run: () =>
+        runRealAdapterHistory({
+          fixtureName: "simple",
+          driver: "opencode",
+          harness: OpenCodeOrchestratorReplayHarness,
+        }),
       expectedRoles: ["user", "assistant"],
       expectedUserTexts: [SIMPLE_PROMPT],
       expectedAssistantSnippets: ["fixture simple ok"],
     },
     {
       label: "OpenCode v2 subagent (weak ref, excludes child/tools)",
-      fixtureName: "opencode2_subagent",
-      driver: "opencode",
-      harness: OpenCode2OrchestratorReplayHarness,
+      run: () =>
+        runRealAdapterHistory({
+          fixtureName: "opencode2_subagent",
+          driver: "opencode",
+          harness: OpenCode2OrchestratorReplayHarness,
+        }),
       expectedRoles: ["user", "assistant", "assistant"],
       expectedUserTexts: [OPENCODE2_SUBAGENT_PROMPT],
       expectedAssistantSnippets: ["delegate that to the explore subagent", "hello.txt"],
@@ -437,44 +453,56 @@ describe("real-adapter rescue history ingestion", () => {
     },
     {
       label: "ACP Registry multi-turn (weak ref)",
-      fixtureName: "multi_turn",
-      driver: "acpRegistry",
-      harness: AcpRegistryOrchestratorReplayHarness,
+      run: () =>
+        runRealAdapterHistory({
+          fixtureName: "multi_turn",
+          driver: "acpRegistry",
+          harness: AcpRegistryOrchestratorReplayHarness,
+        }),
       expectedRoles: ["user", "assistant", "user", "assistant"],
       expectedUserTexts: [MULTI_TURN_FIRST_PROMPT, MULTI_TURN_SECOND_PROMPT],
       expectedAssistantSnippets: ["first fixture turn complete", "second fixture turn complete"],
     },
     {
       label: "Cursor multi-turn",
-      fixtureName: "multi_turn",
-      driver: "cursor",
-      harness: CursorOrchestratorReplayHarness,
+      run: () =>
+        runRealAdapterHistory({
+          fixtureName: "multi_turn",
+          driver: "cursor",
+          harness: CursorOrchestratorReplayHarness,
+        }),
       expectedRoles: ["user", "assistant", "user", "assistant"],
       expectedUserTexts: [MULTI_TURN_FIRST_PROMPT, MULTI_TURN_SECOND_PROMPT],
       expectedAssistantSnippets: ["first fixture turn complete", "second fixture turn complete"],
     },
     {
       label: "Pi multi-turn",
-      fixtureName: "multi_turn",
-      driver: "pi",
-      harness: PiOrchestratorReplayHarness,
+      run: () =>
+        runRealAdapterHistory({
+          fixtureName: "multi_turn",
+          driver: "pi",
+          harness: PiOrchestratorReplayHarness,
+        }),
       expectedRoles: ["user", "assistant", "user", "assistant"],
       expectedUserTexts: [MULTI_TURN_FIRST_PROMPT, MULTI_TURN_SECOND_PROMPT],
       expectedAssistantSnippets: ["first fixture turn complete", "second fixture turn complete"],
     },
     {
       label: "Muse multi-turn",
-      fixtureName: "multi_turn",
-      driver: "muse",
-      harness: MuseOrchestratorReplayHarness,
-      materializeWorkspace: materializeMuseReplayWorkspace,
+      run: () =>
+        runRealAdapterHistory({
+          fixtureName: "multi_turn",
+          driver: "muse",
+          harness: MuseOrchestratorReplayHarness,
+          materializeWorkspace: materializeMuseReplayWorkspace,
+        }),
       expectedRoles: ["user", "assistant", "user", "assistant"],
       expectedUserTexts: [MULTI_TURN_FIRST_PROMPT, MULTI_TURN_SECOND_PROMPT],
       expectedAssistantSnippets: ["first fixture turn complete", "second fixture turn complete"],
     },
   ])("reads accepted root user and assistant turns from $label", (testCase) =>
     Effect.gen(function* () {
-      const { history } = yield* runRealAdapterHistory(testCase);
+      const { history } = yield* testCase.run();
       expect(history?.map((message) => message.role)).toEqual(testCase.expectedRoles);
       expect(
         history?.filter((message) => message.role === "user").map((message) => message.text),
@@ -493,21 +521,38 @@ describe("real-adapter rescue history ingestion", () => {
   );
 
   effectIt.effect.each([
-    { label: "Claude", driver: "claudeAgent", harness: ClaudeOrchestratorReplayHarness },
+    {
+      label: "Claude",
+      run: () =>
+        runRealAdapterHistory({
+          fixtureName: "subagent",
+          driver: "claudeAgent",
+          harness: ClaudeOrchestratorReplayHarness,
+        }),
+    },
     {
       label: "Codex",
-      driver: "codex",
-      harness: CodexOrchestratorReplayHarness,
-      materializeWorkspace: (transcript: ProviderReplayTranscript, workspace: string) =>
-        Effect.succeed(materializeReplayTranscriptWorkspace(transcript, workspace)),
+      run: () =>
+        runRealAdapterHistory({
+          fixtureName: "subagent",
+          driver: "codex",
+          harness: CodexOrchestratorReplayHarness,
+          materializeWorkspace: (transcript, workspace) =>
+            Effect.succeed(materializeReplayTranscriptWorkspace(transcript, workspace)),
+        }),
     },
-    { label: "Kiro ACP", driver: "kiro", harness: KiroOrchestratorReplayHarness },
+    {
+      label: "Kiro ACP",
+      run: () =>
+        runRealAdapterHistory({
+          fixtureName: "subagent",
+          driver: "kiro",
+          harness: KiroOrchestratorReplayHarness,
+        }),
+    },
   ])("excludes subagent children and tool calls on real $label subagent runs", (testCase) =>
     Effect.gen(function* () {
-      const { projection, history } = yield* runRealAdapterHistory({
-        fixtureName: "subagent",
-        ...testCase,
-      });
+      const { projection, history } = yield* testCase.run();
       expect(projection.subagents.length).toBeGreaterThan(0);
       expect(history?.filter((message) => message.role === "user").map((m) => m.text)).toEqual([
         SUBAGENT_PROMPT,
@@ -719,8 +764,6 @@ describe("real-adapter rescue history ingestion", () => {
                 text: "Keep UTC. Authorization: Bearer synthetic-only-token",
                 attachments: [],
                 modelSelection: ompSelection,
-                runtimeMode: "full-access",
-                interactionMode: "default",
                 dispatchMode: { type: "start_immediately" },
                 createdBy: "user",
                 creationSource: "web",
@@ -737,8 +780,6 @@ describe("real-adapter rescue history ingestion", () => {
                 text: "Finish CSV export.",
                 attachments: [],
                 modelSelection: ompSelection,
-                runtimeMode: "full-access",
-                interactionMode: "default",
                 dispatchMode: { type: "start_immediately" },
                 createdBy: "user",
                 creationSource: "web",
@@ -761,7 +802,8 @@ describe("real-adapter rescue history ingestion", () => {
         const pt = projection.providerThreads.find(
           (candidate) => candidate.id === projection.thread.activeProviderThreadId,
         )!;
-        const nativeId = pt.nativeThreadRef!.nativeId;
+        const nativeId = pt.nativeThreadRef?.nativeId;
+        if (nativeId == null) throw new Error("Expected OMP nativeThreadId.");
         const full = yield* readRescueHistory({
           threadId: ompThreadId,
           providerThreadId: pt.id,
@@ -1172,7 +1214,11 @@ describe("bounded rescue planning on long and oversized conversations", () => {
       }
       yield* sink.write({ events });
       return yield* methods.plan({
-        source: { thread: longThread, providerThread: longProviderThread },
+        source: {
+          thread: longThread,
+          providerThread: longProviderThread,
+          providerSession: undefined,
+        },
         proof: {
           idle: true,
           routeKey: "fixture",

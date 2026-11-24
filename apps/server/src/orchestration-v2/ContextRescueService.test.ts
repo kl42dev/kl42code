@@ -1580,7 +1580,7 @@ const deliverPreparedSeed = Effect.fn("test.deliverPreparedSeed")(function* (inp
   const providerThread = (yield* projections.getThreadSnapshot(
     input.threadId,
   )).projection.providerThreads.find((candidate) => candidate.id === thread.activeProviderThreadId);
-  if (providerThread?.nativeThreadRef?.nativeId === undefined) {
+  if (providerThread?.nativeThreadRef?.nativeId == null) {
     throw new Error("Expected committed fresh replacement binding.");
   }
   const nativeThreadId = providerThread.nativeThreadRef.nativeId;

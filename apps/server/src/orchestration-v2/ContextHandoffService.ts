@@ -17,6 +17,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 
 import {
   DEFAULT_HANDOFF_TOKEN_CAP,
@@ -76,7 +77,7 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
     readonly nativeThreadId: string;
     readonly boundaryOrdinal: number;
     readonly knownCredentials: ReadonlyArray<string>;
-  }): Effect.fn.Return<RescueHistoryWindow | undefined, unknown, SqlClient.SqlClient> {
+  }): Effect.fn.Return<RescueHistoryWindow | undefined, SqlError.SqlError, SqlClient.SqlClient> {
     const sql = yield* SqlClient.SqlClient;
     const rows = yield* sql<{
       readonly id: string;
