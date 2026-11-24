@@ -267,7 +267,11 @@ type ToolsObservation =
 
 interface ToolsAttachmentIncarnation {
   readonly incarnation: number;
-  readonly loadedKey?: string;
+  readonly loaded?: {
+    readonly key: string;
+    readonly providerThreadId: ProviderThreadId;
+    readonly cwd: string | null | undefined;
+  };
   readonly catalogMayBeShared?: boolean;
 }
 
@@ -2049,17 +2053,22 @@ export const layerWithOptions = (
       /** Pass the setting read before a native load; cache hits keep the earlier record. */
       const markProviderThreadLoaded = (input: {
         readonly providerSessionId: ProviderSessionId;
+        readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
         readonly threadId: ThreadId;
         readonly providerThreadKey: string;
+        readonly providerThreadId: ProviderThreadId;
+        readonly cwd: string | null | undefined;
         readonly linkedEnvironments: boolean | null | undefined;
       }) =>
         Ref.update(sessions, (current) => {
           const key = sessionKey(input.providerSessionId);
           const entry = current.get(key);
-          if (entry === undefined) {
+          if (entry?.runtime !== input.runtime || !entry.attachedThreadIds.has(input.threadId)) {
             return current;
           }
           const loadedProviderThreadKeyByThread = new Map(entry.loadedProviderThreadKeyByThread);
+          const loadChanged =
+            loadedProviderThreadKeyByThread.get(input.threadId) !== input.providerThreadKey;
           loadedProviderThreadKeyByThread.set(input.threadId, input.providerThreadKey);
           const linkedEnvironmentsByThread = new Map(entry.linkedEnvironmentsByThread);
           if (
@@ -2069,17 +2078,27 @@ export const layerWithOptions = (
             linkedEnvironmentsByThread.set(input.threadId, input.linkedEnvironments);
           }
           const previousTools = entry.toolsIncarnations.get(input.threadId);
+          if (loadChanged && previousTools?.loaded !== undefined) {
+            const factsKey = toolFactsKey(entry.continuationGeneration, input.threadId);
+            const observation = threadToolFacts.get(factsKey);
+            if (observation?.kind === "live" && observation.sample.providerThreadId !== undefined)
+              threadToolFacts.delete(factsKey);
+          }
           const toolsIncarnations =
-            previousTools === undefined || previousTools.loadedKey === input.providerThreadKey
+            previousTools === undefined || !loadChanged
               ? entry.toolsIncarnations
               : new Map(entry.toolsIncarnations).set(input.threadId, {
                   incarnation:
-                    previousTools.loadedKey === undefined
+                    previousTools.loaded === undefined
                       ? previousTools.incarnation
                       : ++toolsIncarnation,
-                  loadedKey: input.providerThreadKey,
+                  loaded: {
+                    key: input.providerThreadKey,
+                    providerThreadId: input.providerThreadId,
+                    cwd: input.cwd,
+                  },
                   // The bearer can survive a native replacement, so its old lists cannot prove the new catalog.
-                  catalogMayBeShared: previousTools.loadedKey !== undefined,
+                  catalogMayBeShared: previousTools.loaded !== undefined,
                 });
           const updated = new Map(current);
           updated.set(key, {
@@ -2712,7 +2731,10 @@ export const layerWithOptions = (
               Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
                 markProviderThreadLoaded({
                   providerSessionId,
+                  runtime,
                   threadId: input.threadId,
+                  providerThreadId: providerThread.id,
+                  cwd: input.runtimePolicy.cwd,
                   providerThreadKey: providerThreadLoadKey({
                     runtime,
                     providerThread,
@@ -2766,7 +2788,10 @@ export const layerWithOptions = (
               Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
                 markProviderThreadLoaded({
                   providerSessionId,
+                  runtime,
                   threadId,
+                  providerThreadId: providerThread.id,
+                  cwd: input.runtimePolicy?.cwd,
                   providerThreadKey: providerThreadLoadKey({
                     runtime,
                     providerThread,
@@ -2789,7 +2814,10 @@ export const layerWithOptions = (
               Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
                 markProviderThreadLoaded({
                   providerSessionId,
+                  runtime,
                   threadId: input.targetThreadId,
+                  providerThreadId: providerThread.id,
+                  cwd: input.runtimePolicy?.cwd,
                   providerThreadKey: providerThreadLoadKey({
                     runtime,
                     providerThread,
@@ -3476,17 +3504,24 @@ export const layerWithOptions = (
           const config = yield* mcpSessions.read(threadId, instanceId);
           const current = (yield* Ref.get(sessions)).get(key);
           if (current?.toolsIncarnations.get(threadId) !== attachment) return undefined;
-          const ownConfig =
-            config?.providerSessionId === current.mcpCredentialIdByThread.get(threadId)
-              ? config
-              : undefined;
           const observationKey = toolFactsKey(entry.continuationGeneration, threadId);
           const observation = threadToolFacts.get(observationKey);
           const sample = observation?.kind === "live" ? observation.sample : undefined;
-          const matched =
-            cwd !== null &&
-            sample?.cwd === cwd &&
-            (sample.providerThreadId === undefined || sample.providerThreadId === providerThreadId);
+          const loaded = attachment.loaded;
+          const attachmentMatches =
+            (loaded === undefined ||
+              (loaded.key === current.loadedProviderThreadKeyByThread.get(threadId) &&
+                loaded.providerThreadId === providerThreadId &&
+                (loaded.cwd == null || loaded.cwd === cwd))) &&
+            (sample?.cwd == null || sample.cwd === cwd) &&
+            (sample?.providerThreadId === undefined ||
+              sample.providerThreadId === providerThreadId);
+          const ownConfig =
+            attachmentMatches &&
+            config?.providerSessionId === current.mcpCredentialIdByThread.get(threadId)
+              ? config
+              : undefined;
+          const matched = attachmentMatches && cwd !== null && sample?.cwd === cwd;
           if (matched && observation !== undefined) rememberToolFacts(observationKey, observation);
           return {
             incarnation: attachment.incarnation,

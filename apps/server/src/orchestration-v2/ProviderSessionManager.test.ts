@@ -2510,6 +2510,8 @@ it.effect(
       const facts = {
         mcp: { coverage: "observed", servers: [{ ordinal: 1, state: "ready", name: "Trusted" }] },
       } as const;
+      const liveObservation = { threadId, providerThreadId: native, cwd: policy.cwd, facts };
+      let observeLive: ProviderAdapter.ProviderAdapterV2OpenSessionInput["observeThreadTools"];
       let observeConfigured: ProviderAdapter.ProviderAdapterV2OpenSessionInput["observeConfiguredThreadTools"];
       yield* Effect.gen(function* () {
         const eventSink = yield* EventSink.EventSinkV2;
@@ -2518,13 +2520,18 @@ it.effect(
         const providerSessionId = idAllocator.derive.providerSession({
           providerInstanceId: modelSelection.instanceId,
         });
+        const now = yield* DateTime.now;
         yield* eventSink.write({
-          events: [
-            yield* makeThreadCreatedEvent({ idAllocator, threadId, now: yield* DateTime.now }),
-          ],
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
         });
         const open = { threadId, providerSessionId, modelSelection, runtimePolicy: policy };
-        yield* manager.open(open);
+        const runtime = yield* manager.open(open);
+        const providerThread = {
+          ...makeProviderThread({ idAllocator, threadId, providerSessionId, now }),
+          id: native,
+        };
+        const load = { threadId, providerThread, modelSelection, runtimePolicy: policy };
+        yield* runtime.resumeThread(load);
         const input = {
           providerSessionId,
           threadId,
@@ -2534,18 +2541,16 @@ it.effect(
         };
         const first = yield* manager.peekThreadToolsAttachment(input);
         assert.deepEqual(first?.facts, facts);
-        assert.isUndefined(
-          (yield* manager.peekThreadToolsAttachment({
-            ...input,
-            cwd: "/a-different-checkout",
-          }))?.facts,
-        );
-        assert.isUndefined(
-          (yield* manager.peekThreadToolsAttachment({
-            ...input,
-            providerThreadId: ProviderThreadId.make("other-native-thread"),
-          }))?.facts,
-        );
+        assert.isDefined(first?.evidenceCredentialId);
+        for (const changed of [
+          { cwd: "/a-different-checkout" },
+          { providerThreadId: ProviderThreadId.make("other-native-thread") },
+        ]) {
+          const mismatch = yield* manager.peekThreadToolsAttachment({ ...input, ...changed });
+          assert.isUndefined(mismatch?.facts);
+          assert.isUndefined(mismatch?.capabilities);
+          assert.isUndefined(mismatch?.evidenceCredentialId);
+        }
         assert.isUndefined(
           yield* manager.peekThreadToolsAttachment({
             ...input,
@@ -2565,6 +2570,19 @@ it.effect(
         const evicted = yield* manager.peekThreadToolsAttachment(input);
         assert.equal(evicted?.incarnation, first?.incarnation);
         assert.isUndefined(evicted?.facts);
+        assert.isDefined(observeLive);
+        observeLive!(liveObservation);
+        yield* manager.forgetLoadedProviderThread({ ...load, providerSessionId });
+        const forgotten = yield* manager.peekThreadToolsAttachment(input);
+        assert.isUndefined(forgotten?.evidenceCredentialId);
+        assert.isUndefined(forgotten?.facts);
+        yield* runtime.resumeThread(load);
+        const reloaded = yield* manager.peekThreadToolsAttachment(input);
+        assert.notEqual(reloaded?.incarnation, first?.incarnation);
+        assert.isUndefined(reloaded?.evidenceCredentialId);
+        assert.isUndefined(reloaded?.facts);
+        observeLive!(liveObservation);
+        assert.deepEqual((yield* manager.peekThreadToolsAttachment(input))?.facts, facts);
         yield* manager.close(providerSessionId);
         assert.isUndefined(yield* manager.peekThreadToolsAttachment(input));
         yield* manager.open(open);
@@ -2577,13 +2595,9 @@ it.effect(
             idleTimeoutMs: 1_000,
             beforeOpen: (input) =>
               Effect.sync(() => {
+                observeLive = input.observeThreadTools;
                 observeConfigured = input.observeConfiguredThreadTools;
-                input.observeThreadTools?.({
-                  threadId,
-                  providerThreadId: native,
-                  cwd: policy.cwd,
-                  facts,
-                });
+                observeLive?.(liveObservation);
               }),
           }),
         ),

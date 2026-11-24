@@ -281,7 +281,7 @@ const make = Effect.gen(function* () {
               driver,
               live?.facts,
               provider?.configured,
-              live !== undefined && (driver === "pi" || driver === "omp")
+              live?.facts !== undefined && (driver === "pi" || driver === "omp")
                 ? thread.extensionActivityCount
                 : null,
             )
