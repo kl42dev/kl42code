@@ -103,6 +103,7 @@ const open = Effect.fnUntraced(function* (options?: {
   ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
   readonly onCommit?: () => void;
   readonly onOffer?: (offer: ProviderContinuationRequest) => Effect.Effect<void>;
+  readonly onPrompt?: () => Effect.Effect<void>;
   readonly startReplacementId?: string;
   readonly wakesOnDetachedPermission?: boolean;
 }) {
@@ -184,7 +185,10 @@ const open = Effect.fnUntraced(function* (options?: {
     setProvider: () => Effect.succeed({}),
     disableProvider: () => Effect.succeed({}),
     logout: Effect.succeed({}),
-    prompt: () => Effect.succeed({ stopReason: "end_turn" as const }),
+    prompt: () =>
+      Effect.suspend(() => options?.onPrompt?.() ?? Effect.void).pipe(
+        Effect.as({ stopReason: "end_turn" as const }),
+      ),
     cancel: Effect.void,
     setMode: () =>
       Effect.suspend(() => options?.onSetMode?.(activeSid, permission, elicit) ?? Effect.void).pipe(
@@ -1669,4 +1673,110 @@ it.effect(
       assert.deepEqual((yield* Fiber.join(nextRequest)).outcome, { outcome: "cancelled" });
     }).pipe(Effect.provide(Layer.merge(server, layer)));
   },
+);
+
+it.effect(
+  "cancels an approval whose offer was cleared before an overtaking user turn attaches while keeping the fast path for valid offers (R7 P2-2)",
+  () =>
+    Effect.gen(function* () {
+      const waitForTerminal = (runtime: Effect.Success<ReturnType<typeof open>>["runtime"]) =>
+        runtime.events.pipe(
+          Stream.filter((event) => event.type === "turn.terminal"),
+          Stream.runHead,
+        );
+
+      // Case 1: offer is cleared before an overtaking user turn starts on the same root.
+      const offerEntered = yield* Deferred.make<void>();
+      const offerReleased = yield* Deferred.make<void>();
+      let holdUserPrompt = false;
+      const clearedFixture = yield* open({
+        wakesOnDetachedPermission: true,
+        onPrompt: () => (holdUserPrompt ? Effect.never : Effect.void),
+        onOffer: () =>
+          Deferred.succeed(offerEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(offerReleased)),
+          ),
+      });
+      yield* clearedFixture.runtime.startTurn(clearedFixture.turnInput(clearedFixture.thread, 1));
+      assert.ok(Option.isSome(yield* waitForTerminal(clearedFixture.runtime)));
+      const parkedCleared = yield* clearedFixture
+        .requestApproval("sess-a")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(offerEntered);
+      assert.equal(clearedFixture.offers.length, 1);
+      yield* clearedFixture.offers[0]!.clearIfCurrent!();
+
+      holdUserPrompt = true;
+      yield* clearedFixture.runtime.startTurn(clearedFixture.turnInput(clearedFixture.thread, 2));
+      yield* Deferred.succeed(offerReleased, undefined);
+      const observedCleared = yield* Effect.raceFirst(
+        Fiber.join(parkedCleared).pipe(Effect.map((reply) => ({ reply: reply.outcome }))),
+        clearedFixture.runtime.events.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "approval_request" &&
+              event.turnItem.status === "waiting",
+          ),
+          Stream.runHead,
+          Effect.map((event) => {
+            const update = Option.getOrThrow(event);
+            return update.type === "turn_item.updated"
+              ? { card: { threadId: update.turnItem.threadId, runId: update.turnItem.runId } }
+              : { card: update };
+          }),
+        ),
+      );
+      assert.deepEqual(observedCleared, { reply: { outcome: "cancelled" } });
+
+      // Case 2: a turn attaches while the original offer is still valid -> fast path still attaches.
+      const validOfferEntered = yield* Deferred.make<void>();
+      const validOfferReleased = yield* Deferred.make<void>();
+      let holdValidPrompt = false;
+      const validFixture = yield* open({
+        wakesOnDetachedPermission: true,
+        onPrompt: () => (holdValidPrompt ? Effect.never : Effect.void),
+        onOffer: () =>
+          Deferred.succeed(validOfferEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(validOfferReleased)),
+          ),
+      });
+      yield* validFixture.runtime.startTurn(validFixture.turnInput(validFixture.thread, 1));
+      assert.ok(Option.isSome(yield* waitForTerminal(validFixture.runtime)));
+      const parkedValid = yield* validFixture
+        .requestApproval("sess-a")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(validOfferEntered);
+      assert.equal(validFixture.offers.length, 1);
+
+      holdValidPrompt = true;
+      yield* validFixture.runtime.startTurn(validFixture.turnInput(validFixture.thread, 2));
+      yield* Deferred.succeed(validOfferReleased, undefined);
+      const observedValid = yield* Effect.raceFirst(
+        Fiber.join(parkedValid).pipe(Effect.map((reply) => ({ reply: reply.outcome }))),
+        validFixture.runtime.events.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+          ),
+          Stream.runHead,
+          Effect.map((event) => ({ card: Option.getOrThrow(event) })),
+        ),
+      );
+      assert.ok("card" in observedValid, "valid offer must still attach to the newly active turn");
+      if ("card" in observedValid && observedValid.card.type === "runtime_request.updated") {
+        const response = yield* validFixture.runtime
+          .respondToRuntimeRequest({
+            requestId: observedValid.card.runtimeRequest.id,
+            decision: "decline",
+          })
+          .pipe(Effect.forkScoped({ startImmediately: true }));
+        assert.deepEqual((yield* Fiber.join(parkedValid)).outcome, {
+          outcome: "selected",
+          optionId: "reject-once",
+        });
+        yield* validFixture.acknowledge("route-permission");
+        yield* Fiber.join(response);
+      }
+    }).pipe(Effect.provide(layer)),
 );

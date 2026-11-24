@@ -5382,7 +5382,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           return true;
         });
 
-        const offerContinuationRun = Effect.fnUntraced(function* (sessionId: string) {
+        const offerContinuationRun = Effect.fnUntraced(function* (
+          sessionId: string,
+          onOfferSignal?: (signal: Deferred.Deferred<boolean>) => void,
+        ) {
           if (continuationRequests === undefined) {
             return false;
           }
@@ -5404,6 +5407,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 continuationGeneration,
                 (value) => value + 1,
               );
+              onOfferSignal?.(turnAttached);
               const reports = yield* Ref.modify(wakeReports, ({ reports }) => [
                 reports,
                 { reports, offered: new Set(reports.keys()) },
@@ -5821,6 +5825,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         : false;
                     }),
                   );
+                const offerWithSignal = Effect.fnUntraced(function* (rootSessionId: string) {
+                  let signal = turnAttached;
+                  const offered = yield* offerContinuationRun(rootSessionId, (current) => {
+                    signal = current;
+                  });
+                  const done = yield* Deferred.poll(signal);
+                  return { offered, cancelled: Option.isSome(done) && !(yield* done.value) };
+                });
                 if (sessionId !== undefined) {
                   const route = yield* resolveSessionRoute(sessionId);
                   if (route._tag === "ActiveTurn") return null;
@@ -5832,7 +5844,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     return false;
                   }
                   if (route.rootSessionId !== (yield* Ref.get(loadingSessionId))) {
-                    yield* offerContinuationRun(route.rootSessionId);
+                    if ((yield* offerWithSignal(route.rootSessionId)).cancelled) return false;
                     if ((yield* resolveSessionRoute(sessionId))._tag === "ActiveTurn") return null;
                   }
                   return yield* takeTurnAttachedFor(route.rootSessionId);
@@ -5840,11 +5852,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 if ((yield* Ref.get(activeTurn)) !== null) return null;
                 if ((yield* Ref.get(nativeLoadInFlightSessionId)) !== null) return false;
                 const currentSessionId = yield* Ref.get(activeSessionId);
-                if (currentSessionId !== null && (yield* offerContinuationRun(currentSessionId))) {
-                  if ((yield* Ref.get(activeTurn)) !== null) return null;
-                  return yield* takeTurnAttachedFor(currentSessionId);
-                }
-                return turnAttached;
+                if (currentSessionId === null) return turnAttached;
+                const offer = yield* offerWithSignal(currentSessionId);
+                if (!offer.offered) return turnAttached;
+                if (offer.cancelled) return false;
+                if ((yield* Ref.get(activeTurn)) !== null) return null;
+                return yield* takeTurnAttachedFor(currentSessionId);
               }),
             );
             if (Option.isNone(waiting)) return yield* Effect.never;
