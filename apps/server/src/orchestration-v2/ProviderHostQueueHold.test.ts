@@ -1553,7 +1553,7 @@ it.effect("reclaims a fenced never-sent steer after the checked original termina
   }).pipe(Effect.provide(layerQueue)),
 );
 
-it.effect.each(["placed", "withdrawn", "linked"] as const)(
+it.effect.each(["placed", "withdrawn", "linked", "stopping"] as const)(
   "settles only the proved delegated offer on protected %s",
   (disposition) =>
     Effect.gen(function* () {
@@ -1565,7 +1565,32 @@ it.effect.each(["placed", "withdrawn", "linked"] as const)(
       yield* orchestrator.dispatch(original);
       const parent = yield* runFor(original);
       const start = yield* claimStart(parent.id);
-      const { finish } = yield* useFixtureReceipt(parent, start, null, true);
+      const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const session =
+        disposition === "stopping"
+          ? yield* sessions.open({
+              threadId: stoppedThread,
+              providerSessionId: ProviderSessionId.make("session:stopping-delegated"),
+              modelSelection: parent.modelSelection,
+              runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+            })
+          : undefined;
+      const { finish } = yield* useFixtureReceipt(
+        parent,
+        start,
+        session?.providerSessionId ?? null,
+        true,
+      );
+      if (disposition === "stopping") {
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("stop-before-delegated-wake"),
+          threadId: stoppedThread,
+          runId: parent.id,
+          holdQueue: true,
+        });
+        assert.equal((yield* runFor(original)).status, "running");
+      }
       const root = yield* runFor(original);
       const now = yield* DateTime.now;
       const taskId = NodeId.make("delegated-claimed");
@@ -1631,6 +1656,16 @@ it.effect.each(["placed", "withdrawn", "linked"] as const)(
         dispatchMode: { type: "queue_after_active" },
         delegatedCompletion: { parentRunId: root.id, generation: 1, taskIds: [taskId] },
       });
+      if (disposition === "stopping") {
+        assert.include(yield* runFor(wake), { status: "queued", queueHeld: true });
+        const projection = yield* orchestrator.getThreadProjection(stoppedThread);
+        assert.equal(
+          projection.subagents.find(({ id }) => id === taskId)?.completionDelivery?.state,
+          "claimed",
+        );
+        assert.isEmpty(yield* outbox.listByCommandId(wake.commandId));
+        return;
+      }
       const claim = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
       const reserved = (yield* sink.getPiDurableProtectedSteer(claim.id))!;
       const owner = reserved.source.owner!;

@@ -9010,6 +9010,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // goal run, they are never seen. Never interrupt/restart a turn for one.
     const noticeKind = command.notification?.source.kind;
     const commandNotice = noticeKind === "command" && command.creationSource === "server";
+    let protectedWakeStopped = false;
     if (
       !freshContext &&
       // Steering refuses a command, so a notice that reads like one stays queued.
@@ -9041,7 +9042,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .getPiDurableAdmittedStart(command.threadId, active.id, active.activeAttemptId)
           .pipe(mapDispatchError(command)))?.envelope?.currentRunOnly === true;
       if (protectedWake && active !== undefined) {
-        dispatchMode = { type: "steer_active", targetRunId: active.id };
+        protectedWakeStopped = yield* stopReachedRun(command, command.threadId, active.id);
+        dispatchMode = protectedWakeStopped
+          ? { type: "queue_after_active" }
+          : { type: "steer_active", targetRunId: active.id };
       } else if (
         active !== undefined &&
         activeTurn !== undefined &&
@@ -9496,6 +9500,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(steerWhenReadyRunId === undefined ? {} : { steerWhenReadyRunId }),
         // A restart cancels its run; nobody knows whether the provider read the steer, so a person decides.
         ...(worktreeMissingRun !== undefined ||
+        protectedWakeStopped ||
         (localSteer !== undefined &&
           (protectedSteerStopped || localSteer.run.status === "failed")) ||
         steerFollowUpSource?.status === "cancelled" ||
