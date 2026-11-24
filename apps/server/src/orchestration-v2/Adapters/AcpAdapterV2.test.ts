@@ -4922,6 +4922,11 @@ describe("AcpAdapterV2", () => {
           },
         ],
       });
+      assert.deepEqual(webItem("antigravity-web-search-xmlns", "completed"), {
+        title: "Web search: SVG size",
+        patterns: ["SVG size"],
+        results: [{ url: "https://docs.example.invalid/result" }],
+      });
       assert.deepEqual(webItem("antigravity-run-search-web", "completed"), {
         title: "Web search: top story on Hacker News today",
         patterns: ["top story on Hacker News today"],

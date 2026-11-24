@@ -1534,8 +1534,12 @@ function acpBackendWebSearch(
   if (urls.size === 0) {
     const text = textFromUnknown(rawOutput);
     const citations = text === undefined ? undefined : scanProviderMediaText(text, budget);
-    for (const match of citations?.matchAll(/https?:\/\/[^\s<>"]+/gu) ?? []) {
-      urls.add(trimCitationUrl(match[0]));
+    if (citations !== undefined) {
+      for (const match of citations.matchAll(/https?:\/\/[^\s<>"]+/gu)) {
+        const prefix = citations.slice(Math.max(0, match.index - 96), match.index);
+        if (XMLNS_ATTRIBUTE_PREFIX.test(prefix)) continue;
+        urls.add(trimCitationUrl(match[0]));
+      }
     }
   }
   return {
@@ -1543,6 +1547,8 @@ function acpBackendWebSearch(
     results: [...urls].map((url) => ({ url })),
   };
 }
+
+const XMLNS_ATTRIBUTE_PREFIX = /(?:^|[\s<])xmlns(?::[a-z_][\w.-]{0,63})?\s*=\s*\\?["']\s*$/iu;
 
 // Prose citations end in punctuation or a closing bracket that is not part of the URL.
 function trimCitationUrl(raw: string): string {

@@ -1487,6 +1487,16 @@ const program = Effect.gen(function* () {
           },
           {
             sessionUpdate: "tool_call_update",
+            toolCallId: "antigravity-web-search-xmlns",
+            title: "Web search",
+            kind: "search",
+            status: "completed",
+            rawInput: { query: "SVG size" },
+            rawOutput:
+              "data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink='http://www.w3.org/1999/xlink'><rect/></svg>\nSee https://docs.example.invalid/result",
+          },
+          {
+            sessionUpdate: "tool_call_update",
             toolCallId: "antigravity-run-search-web",
             title: "Running search_web",
             kind: "search",
