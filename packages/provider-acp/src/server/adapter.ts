@@ -84,8 +84,12 @@ import {
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import {
+  ACP_NEGOTIATED_THREAD_CONTEXT_POLICY,
+  ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY,
   applyAcpAgentTerminalUpdate,
   acpContentBlockDisplayText,
+  buildAcpContextPolicyMeasurement,
+  buildAcpContextPolicyNegotiation,
   embeddedTerminalIdsFromSessionUpdate,
   extractMcpToolCallIdentity,
   findModelConfigOption,
@@ -93,13 +97,16 @@ import {
   parsePermissionRequest,
   parseSessionUpdateEvent,
   sessionUpdateIsReplay,
+  stripAcpContextPolicyMeasurement,
   toolCallVisibleOutputChanged,
+  withAcpContextPolicyNegotiation,
   withTrackedPermissionToolCall,
   type AcpPlanUpdate,
   type AcpAgentTerminalState,
   type AcpSessionModeState,
   type AcpToolCallState,
 } from "./runtimeModel.ts";
+export { ACP_NEGOTIATED_THREAD_CONTEXT_POLICY, ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY };
 import {
   acpClientExecuteDisposition,
   acpMcpToolApprovalElicitationDisposition,
@@ -1712,6 +1719,14 @@ interface ActiveAcpTurn {
       }
     | undefined;
   contextUsage: ThreadTokenUsageSnapshot | null;
+  turnUsageSample:
+    | {
+        readonly usage: ThreadTokenUsageSnapshot;
+        readonly sampleOrdinal: number;
+        followedByOutput: boolean;
+      }
+    | undefined;
+  structuredCompactionCompleted: boolean;
   readonly costBaseline: ThreadTokenUsageSnapshot["cost"] | null;
   reportedSessionCost: ThreadTokenUsageSnapshot["cost"];
   nativeMetadata: OrchestrationV2ProviderThreadNativeMetadata | null;
@@ -2397,6 +2412,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           nativeChildren.clear();
           sessionWorkResetPending = false;
         };
+        let pruneSessionPolicyCommands: (sessionId: string) => Effect.Effect<void> = () =>
+          Effect.void;
         const setActiveSessionSetup = Effect.fnUntraced(function* (
           setup: AcpSessionRuntime.AcpSessionRuntimeStartResult,
           deferWorkReset = false,
@@ -2415,6 +2432,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (deferWorkReset) sessionWorkResetPending = true;
           else resetSessionWork();
           yield* Ref.set(activeSessionSetup, setup);
+          yield* pruneSessionPolicyCommands(setup.sessionId);
         });
         const activeSelection = yield* Ref.make<ModelSelection | null>(null);
         const activeInteractionMode = yield* Ref.make<ProviderInteractionMode | null>(null);
@@ -2447,7 +2465,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           );
         });
         const advertisedCommandNames = yield* SubscriptionRef.make(
-          new Map<string, ReadonlySet<string>>(),
+          new Map<string, { readonly generation: number; readonly names: ReadonlySet<string> }>(),
         );
         const compactsContext =
           flavor.supportsCompaction === true ||
@@ -2464,6 +2482,143 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const advanceRuntimeCallbackGeneration = allocateRuntimeCallbackGeneration.pipe(
           Effect.tap((generation) => Ref.set(runtimeCallbackGeneration, generation)),
         );
+        const contextPolicySelectionBySessionId = new Map<string, ModelSelection>();
+        let contextPolicySampleOrdinal = 0;
+        pruneSessionPolicyCommands = Effect.fnUntraced(function* (sessionId: string) {
+          const generation = yield* Ref.get(runtimeCallbackGeneration);
+          yield* SubscriptionRef.update(advertisedCommandNames, (current) => {
+            const retained = current.get(sessionId);
+            if (
+              current.size === 0 ||
+              (current.size === 1 && retained !== undefined && retained.generation === generation)
+            ) {
+              return current;
+            }
+            const next = new Map<
+              string,
+              { readonly generation: number; readonly names: ReadonlySet<string> }
+            >();
+            if (retained !== undefined && retained.generation === generation) {
+              next.set(sessionId, retained);
+            }
+            return next;
+          });
+        });
+        const clearContextPolicyRuntimeState = Effect.gen(function* () {
+          yield* SubscriptionRef.set(advertisedCommandNames, new Map());
+          yield* Ref.set(contextUsageBySessionId, new Map());
+        });
+        const currentAdvertisedCommandsForSession = Effect.fnUntraced(function* (
+          sessionId: string,
+        ) {
+          const generation = yield* Ref.get(runtimeCallbackGeneration);
+          const entry = (yield* SubscriptionRef.get(advertisedCommandNames)).get(sessionId);
+          return entry !== undefined && entry.generation === generation ? entry.names : undefined;
+        });
+        const applyContextPolicyNegotiation = Effect.fnUntraced(function* (
+          providerThread: OrchestrationV2ProviderThread,
+          modelSelection: ModelSelection,
+          generationOverride?: string,
+        ) {
+          const nativeId = providerThread.nativeThreadRef?.nativeId ?? null;
+          const setup = yield* Ref.get(activeSessionSetup);
+          const sessionAdvertisedCommands =
+            nativeId === null ? undefined : yield* currentAdvertisedCommandsForSession(nativeId);
+          const negotiation = buildAcpContextPolicyNegotiation({
+            compactsContext,
+            ...(flavor.compactSession === undefined
+              ? {}
+              : {
+                  compactSessionSupported:
+                    setup !== null && flavor.compactSession.supported(setup.initializeResult),
+                }),
+            ...(flavor.compactViaAdvertisedCommand === undefined
+              ? {}
+              : { compactViaAdvertisedCommand: flavor.compactViaAdvertisedCommand }),
+            ...(sessionAdvertisedCommands === undefined
+              ? {}
+              : { advertisedCommandNames: sessionAdvertisedCommands }),
+            providerSessionId: input.providerSessionId,
+            providerThread,
+            activeSessionId: yield* Ref.get(activeSessionId),
+            generation: generationOverride ?? input.continuationGeneration,
+            modelSelection,
+          });
+          return withAcpContextPolicyNegotiation(providerThread, negotiation);
+        });
+        const publishContextPolicyNegotiationIfChanged = Effect.fnUntraced(function* (
+          sessionId: string,
+        ) {
+          if (!compactsContext || flavor.compactViaAdvertisedCommand !== true) return;
+          if ((yield* Ref.get(activeSessionId)) !== sessionId) return;
+          const knownProviderThread = (yield* Ref.get(providerThreadByNativeSessionId)).get(
+            sessionId,
+          );
+          if (knownProviderThread === undefined) return;
+          const context = yield* Ref.get(activeTurn);
+          const modelSelection =
+            context?.nativeThreadId === sessionId
+              ? context.input.modelSelection
+              : (contextPolicySelectionBySessionId.get(sessionId) ??
+                (yield* Ref.get(activeSelection)) ??
+                input.modelSelection);
+          const updated = yield* applyContextPolicyNegotiation(
+            knownProviderThread,
+            modelSelection,
+            context?.nativeThreadId === sessionId
+              ? context.input.contextPolicyAttachment?.generation
+              : undefined,
+          );
+          if (
+            Equal.equals(
+              knownProviderThread.contextPolicyNegotiation,
+              updated.contextPolicyNegotiation,
+            )
+          ) {
+            return;
+          }
+          const providerThread: OrchestrationV2ProviderThread = {
+            ...updated,
+            updatedAt: yield* DateTime.now,
+          };
+          yield* Ref.update(providerThreadByNativeSessionId, (current) =>
+            new Map(current).set(sessionId, providerThread),
+          );
+          yield* emitProviderEvent({
+            type: "provider_thread.updated",
+            driver,
+            providerThread,
+            ...(context === null ? { sessionScoped: true } : {}),
+          });
+        });
+        const invalidateIdleContextUsage = Effect.fnUntraced(function* (sessionId: string) {
+          yield* Ref.update(contextUsageBySessionId, (current) => {
+            if (!current.has(sessionId)) return current;
+            const updated = new Map(current);
+            updated.delete(sessionId);
+            return updated;
+          });
+          const knownProviderThread = (yield* Ref.get(providerThreadByNativeSessionId)).get(
+            sessionId,
+          );
+          if (knownProviderThread === undefined || knownProviderThread.contextUsage === null) {
+            return;
+          }
+          const providerThread: OrchestrationV2ProviderThread = {
+            ...knownProviderThread,
+            contextUsage: null,
+            updatedAt: yield* DateTime.now,
+          };
+          yield* Ref.update(providerThreadByNativeSessionId, (current) =>
+            new Map(current).set(sessionId, providerThread),
+          );
+          yield* emitProviderEvent({
+            type: "provider_thread.updated",
+            driver,
+            providerThread,
+            sessionScoped: true,
+          });
+        });
         const runtimeCallbackPermit = yield* Semaphore.make(1);
         const runtimeTransitionPermit = yield* Semaphore.make(1);
         const nativeResponseAcknowledgements = yield* Ref.make(
@@ -4814,6 +4969,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             };
             if (status === "completed") {
               context.contextUsage = null;
+              context.turnUsageSample = undefined;
+              context.structuredCompactionCompleted = true;
               yield* Ref.update(contextUsageBySessionId, (current) => {
                 const updated = new Map(current);
                 updated.delete(context.nativeThreadId);
@@ -5923,6 +6080,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               );
               if (context?.nativeThreadId === notification.sessionId) {
                 context.contextUsage = stateEvent.usage;
+                if (
+                  !context.finalized &&
+                  (yield* Ref.get(loadingSessionId)) !== notification.sessionId
+                ) {
+                  contextPolicySampleOrdinal += 1;
+                  context.turnUsageSample = {
+                    usage: stateEvent.usage,
+                    sampleOrdinal: contextPolicySampleOrdinal,
+                    followedByOutput: false,
+                  };
+                }
               }
             } else {
               const metadata = yield* Ref.modify(nativeMetadataBySessionId, (current) => {
@@ -5944,9 +6112,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const providerThread: OrchestrationV2ProviderThread = {
                 ...knownProviderThread,
                 contextUsage:
-                  (yield* Ref.get(contextUsageBySessionId)).get(notification.sessionId) ??
-                  knownProviderThread.contextUsage ??
-                  null,
+                  stateEvent._tag === "UsageUpdated"
+                    ? stateEvent.usage
+                    : (knownProviderThread.contextUsage ??
+                      (yield* Ref.get(contextUsageBySessionId)).get(notification.sessionId) ??
+                      null),
                 nativeMetadata:
                   (yield* Ref.get(nativeMetadataBySessionId)).get(notification.sessionId) ??
                   knownProviderThread.nativeMetadata ??
@@ -5965,6 +6135,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               });
             }
             return;
+          }
+          if (
+            context !== null &&
+            !context.finalized &&
+            context.nativeThreadId === notification.sessionId &&
+            context.turnUsageSample !== undefined &&
+            acpRootSessionUpdateIngestsOutput(notification)
+          ) {
+            context.turnUsageSample.followedByOutput = true;
           }
           if (yield* followNativeChild(notification, context)) return;
           if (
@@ -7216,14 +7395,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               if (notification.update.sessionUpdate === "available_commands_update") {
                 const sessionId = rawNotification.sessionId;
                 const advertisedCommands = notification.update.availableCommands;
+                const generation = yield* Ref.get(runtimeCallbackGeneration);
                 yield* SubscriptionRef.update(advertisedCommandNames, (current) => {
                   const updated = new Map(current);
-                  updated.set(
-                    sessionId,
-                    new Set(advertisedCommands.map((command) => command.name.trim().toLowerCase())),
-                  );
+                  updated.set(sessionId, {
+                    generation,
+                    names: new Set(
+                      advertisedCommands.map((command) => command.name.trim().toLowerCase()),
+                    ),
+                  });
                   return updated;
                 });
+                yield* publishContextPolicyNegotiationIfChanged(sessionId);
                 yield* flavor.onAvailableCommandsUpdate?.(advertisedCommands) ?? Effect.void;
               }
               if (
@@ -7245,6 +7428,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 normalized.update.status === "completed"
               ) {
                 yield* markSessionCompacted(normalized.sessionId, normalized.update.compactionId);
+                if ((yield* Ref.get(activeTurn)) === null) {
+                  yield* invalidateIdleContextUsage(normalized.sessionId);
+                }
               }
               yield* handleSessionUpdate(normalized);
             },
@@ -8777,6 +8963,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             !context.tools.keys().some((id) => id.startsWith("acp-compaction:"))
           ) {
             context.contextUsage = null;
+            context.turnUsageSample = undefined;
             yield* Ref.update(contextUsageBySessionId, (current) => {
               const updated = new Map(current);
               updated.delete(context.nativeThreadId);
@@ -8818,17 +9005,57 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             threadId: context.input.threadId,
             providerTurn: turn,
           });
-          const updatedProviderThread: OrchestrationV2ProviderThread = {
-            ...context.input.providerThread,
-            providerSessionId: input.providerSessionId,
-            status: threadDisposition === "broken" ? "error" : "active",
-            lastRunOrdinal: context.input.runOrdinal,
-            firstRunOrdinal:
-              context.input.providerThread.firstRunOrdinal ?? context.input.runOrdinal,
-            contextUsage: context.contextUsage,
-            nativeMetadata: context.nativeMetadata,
-            updatedAt: now,
-          };
+          const attachmentGeneration =
+            context.input.contextPolicyAttachment?.providerSessionId === input.providerSessionId &&
+            context.input.contextPolicyAttachment.providerThreadId ===
+              context.input.providerThread.id &&
+            context.input.contextPolicyAttachment.nativeThreadId === context.nativeThreadId
+              ? context.input.contextPolicyAttachment.generation
+              : input.continuationGeneration;
+          const displayContextUsage = stripAcpContextPolicyMeasurement(context.contextUsage);
+          const policyMeasurement =
+            settledStatus === "completed" &&
+            threadDisposition !== "broken" &&
+            displayContextUsage !== null &&
+            context.turnUsageSample !== undefined &&
+            (!isCompactionMessage(context.input.message) || context.structuredCompactionCompleted)
+              ? buildAcpContextPolicyMeasurement({
+                  compactsContext,
+                  runId: context.input.runId,
+                  attemptId: context.input.attemptId,
+                  providerTurnId: context.providerTurnId,
+                  providerSessionId: input.providerSessionId,
+                  providerThreadId: context.input.providerThread.id,
+                  nativeThreadId: context.nativeThreadId,
+                  generation: attachmentGeneration,
+                  modelSelection: context.input.modelSelection,
+                  usage: displayContextUsage,
+                  followedByOutput: context.turnUsageSample.followedByOutput,
+                  sampleOrdinal: context.turnUsageSample.sampleOrdinal,
+                  ...(context.nativePromptId === undefined
+                    ? {}
+                    : { nativeHeadId: context.nativePromptId }),
+                })
+              : undefined;
+          const finalContextUsage =
+            displayContextUsage === null || policyMeasurement === undefined
+              ? displayContextUsage
+              : { ...displayContextUsage, policyMeasurement };
+          const updatedProviderThread = yield* applyContextPolicyNegotiation(
+            {
+              ...context.input.providerThread,
+              providerSessionId: input.providerSessionId,
+              status: threadDisposition === "broken" ? "error" : "active",
+              lastRunOrdinal: context.input.runOrdinal,
+              firstRunOrdinal:
+                context.input.providerThread.firstRunOrdinal ?? context.input.runOrdinal,
+              contextUsage: finalContextUsage,
+              nativeMetadata: context.nativeMetadata,
+              updatedAt: now,
+            },
+            context.input.modelSelection,
+            attachmentGeneration,
+          );
           yield* Ref.update(providerThreadByNativeSessionId, (current) =>
             new Map(current).set(context.nativeThreadId, updatedProviderThread),
           );
@@ -9191,6 +9418,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Ref.set(promptRuntimeInstructions, new Map());
           yield* Ref.set(compactionMarkers, new Map());
           yield* Ref.set(completedCompactionIds, new Set());
+          yield* clearContextPolicyRuntimeState;
           yield* Ref.set(snapshot, emptySnapshotState());
           return true;
         });
@@ -9516,10 +9744,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
             // Checked after activation: a loaded session advertises its own commands.
             const compactionSetup = yield* Ref.get(activeSessionSetup);
+            const currentRuntimeGeneration = yield* Ref.get(runtimeCallbackGeneration);
             const sessionCommandNames =
               flavor.compactViaAdvertisedCommand === true && isCompactionMessage(turnInput.message)
                 ? yield* SubscriptionRef.changes(advertisedCommandNames).pipe(
-                    Stream.map((names) => names.get(requestedSessionId)),
+                    Stream.map((entries) => {
+                      const entry = entries.get(requestedSessionId);
+                      return entry !== undefined && entry.generation === currentRuntimeGeneration
+                        ? entry.names
+                        : undefined;
+                    }),
                     Stream.filter((names) => names !== undefined),
                     Stream.runHead,
                     Effect.timeoutOption(ACP_LOADED_COMMANDS_WAIT),
@@ -9612,7 +9846,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               user: { current: null, nextSegment: 0, closedNamedSegments: new Map() },
               assistant: { current: null, nextSegment: 0, closedNamedSegments: new Map() },
               reasoning: { current: null, nextSegment: 0, closedNamedSegments: new Map() },
-              contextUsage: rememberedContextUsage ?? turnInput.providerThread.contextUsage ?? null,
+              contextUsage: stripAcpContextPolicyMeasurement(
+                rememberedContextUsage ?? turnInput.providerThread.contextUsage ?? null,
+              ),
+              turnUsageSample: undefined,
+              structuredCompactionCompleted: false,
               costBaseline: sessionCosts.get(requestedSessionId),
               reportedSessionCost: undefined,
               nativeMetadata: initialNativeMetadata,
@@ -9680,14 +9918,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               threadId: turnInput.threadId,
               providerTurn: runningTurn,
             });
-            const activeProviderThread: OrchestrationV2ProviderThread = {
-              ...turnInput.providerThread,
-              providerSessionId: input.providerSessionId,
-              status: "active",
-              contextUsage: context.contextUsage,
-              nativeMetadata: context.nativeMetadata,
-              updatedAt: startedAt,
-            };
+            contextPolicySelectionBySessionId.set(requestedSessionId, turnInput.modelSelection);
+            const activeProviderThread = yield* applyContextPolicyNegotiation(
+              {
+                ...turnInput.providerThread,
+                providerSessionId: input.providerSessionId,
+                status: "active",
+                contextUsage: context.contextUsage,
+                nativeMetadata: context.nativeMetadata,
+                updatedAt: startedAt,
+              },
+              turnInput.modelSelection,
+              turnInput.contextPolicyAttachment?.generation,
+            );
             yield* Ref.update(providerThreadByNativeSessionId, (current) =>
               new Map(current).set(requestedSessionId, activeProviderThread),
             );
@@ -10124,10 +10367,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     ...(itemIdentityVersion === undefined ? {} : { itemIdentityVersion }),
                     now,
                   });
-                  const providerThread =
+                  contextPolicySelectionBySessionId.set(sessionId, threadInput.modelSelection);
+                  const providerThread = yield* applyContextPolicyNegotiation(
                     threadInput.forceNewNativeThread && threadInput.existingProviderThread
                       ? { ...created, id: threadInput.existingProviderThread.id }
-                      : created;
+                      : created,
+                    threadInput.modelSelection,
+                  );
                   yield* Ref.update(providerThreadByNativeSessionId, (current) =>
                     new Map(current).set(sessionId, providerThread),
                   );
@@ -10188,12 +10434,27 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     yield* Ref.set(activeInteractionMode, nextRuntimePolicy.interactionMode);
                   }
                   const now = yield* DateTime.now;
-                  return {
-                    ...threadInput.providerThread,
-                    providerSessionId: input.providerSessionId,
-                    status: "idle" as const,
-                    updatedAt: now,
-                  };
+                  const resumeSelection =
+                    threadInput.modelSelection ??
+                    (yield* Ref.get(activeSelection)) ??
+                    input.modelSelection;
+                  contextPolicySelectionBySessionId.set(sessionId, resumeSelection);
+                  const resumed = yield* applyContextPolicyNegotiation(
+                    {
+                      ...threadInput.providerThread,
+                      providerSessionId: input.providerSessionId,
+                      contextUsage: stripAcpContextPolicyMeasurement(
+                        threadInput.providerThread.contextUsage ?? null,
+                      ),
+                      status: "idle" as const,
+                      updatedAt: now,
+                    },
+                    resumeSelection,
+                  );
+                  yield* Ref.update(providerThreadByNativeSessionId, (current) =>
+                    new Map(current).set(sessionId, resumed),
+                  );
+                  return resumed;
                 }),
               );
             },
@@ -10732,13 +10993,21 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       : [message];
                   });
                   const now = yield* DateTime.now;
-                  return {
-                    providerThread: {
+                  const snapshotSelection =
+                    contextPolicySelectionBySessionId.get(sessionId) ??
+                    (yield* Ref.get(activeSelection)) ??
+                    input.modelSelection;
+                  const snapshotProviderThread = yield* applyContextPolicyNegotiation(
+                    {
                       ...snapshotInput.providerThread,
                       providerSessionId: input.providerSessionId,
                       status: "idle" as const,
                       updatedAt: now,
                     },
+                    snapshotSelection,
+                  );
+                  return {
+                    providerThread: snapshotProviderThread,
                     providerTurns: [...(yield* Ref.get(providerTurns)).values()],
                     messages,
                     reasoningMessageIds: [...state.reasoningIds],
@@ -10782,15 +11051,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       commitReplacementSession(rollbackInput.providerThread.appThreadId, candidate),
                   ).pipe(Effect.retry({ times: 1 }));
                   const now = yield* DateTime.now;
-                  return {
-                    providerThread: {
-                      ...rollbackInput.providerThread,
+                  const rollbackSelection =
+                    (yield* Ref.get(activeSelection)) ?? input.modelSelection;
+                  contextPolicySelectionBySessionId.set(replacement.sessionId, rollbackSelection);
+                  const {
+                    contextPolicyBinding: _binding,
+                    contextPolicyNegotiation: _negotiation,
+                    ...rollbackBase
+                  } = rollbackInput.providerThread;
+                  const rolledBackThread = yield* applyContextPolicyNegotiation(
+                    {
+                      ...rollbackBase,
                       nativeThreadRef: {
                         driver,
                         nativeId: replacement.sessionId,
                         strength: "strong" as const,
                       },
                       nativeConversationHeadRef: null,
+                      contextUsage: null,
                       nativeMetadata: {
                         ...rollbackInput.providerThread.nativeMetadata,
                         itemIdentityVersion: 2 as const,
@@ -10798,6 +11076,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       status: "idle" as const,
                       updatedAt: now,
                     },
+                    rollbackSelection,
+                  );
+                  yield* Ref.update(providerThreadByNativeSessionId, (current) =>
+                    new Map(current).set(replacement.sessionId, rolledBackThread),
+                  );
+                  return {
+                    providerThread: rolledBackThread,
                     providerTurns: [],
                     messages: [],
                     runtimeRequests: [],
@@ -10863,25 +11148,30 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   yield* Ref.set(activeInteractionMode, null);
                   itemIdentityVersion = 2;
                   const now = yield* DateTime.now;
-                  const providerThread = makeProviderThread({
-                    driver,
-                    providerInstanceId: options.instanceId,
-                    idAllocator,
-                    appThreadId: forkInput.targetThreadId,
-                    providerSessionId: input.providerSessionId,
-                    nativeThreadId: forked.sessionId,
-                    itemIdentityVersion: 2,
-                    ...(forkInput.ownerNodeId === undefined
-                      ? {}
-                      : { ownerNodeId: forkInput.ownerNodeId }),
-                    forkedFrom: {
-                      providerThreadId: forkInput.sourceProviderThread.id,
-                      ...(forkInput.providerTurnId === undefined
+                  const forkSelection = (yield* Ref.get(activeSelection)) ?? input.modelSelection;
+                  contextPolicySelectionBySessionId.set(forked.sessionId, forkSelection);
+                  const providerThread = yield* applyContextPolicyNegotiation(
+                    makeProviderThread({
+                      driver,
+                      providerInstanceId: options.instanceId,
+                      idAllocator,
+                      appThreadId: forkInput.targetThreadId,
+                      providerSessionId: input.providerSessionId,
+                      nativeThreadId: forked.sessionId,
+                      itemIdentityVersion: 2,
+                      ...(forkInput.ownerNodeId === undefined
                         ? {}
-                        : { providerTurnId: forkInput.providerTurnId }),
-                    },
-                    now,
-                  });
+                        : { ownerNodeId: forkInput.ownerNodeId }),
+                      forkedFrom: {
+                        providerThreadId: forkInput.sourceProviderThread.id,
+                        ...(forkInput.providerTurnId === undefined
+                          ? {}
+                          : { providerTurnId: forkInput.providerTurnId }),
+                      },
+                      now,
+                    }),
+                    forkSelection,
+                  );
                   yield* Ref.update(providerThreadByNativeSessionId, (current) =>
                     new Map(current).set(forked.sessionId, providerThread),
                   );

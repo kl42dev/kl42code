@@ -12966,3 +12966,662 @@ describe("acpPostSettleContinuationOfferEvidence", () => {
     );
   });
 });
+
+describe("ACP context policy negotiation and measurement", () => {
+  interface FakeAcpRuntimeControls {
+    readonly runtime: AcpSessionRuntime.AcpSessionRuntime["Service"];
+    readonly sendUpdate: (
+      sessionId: string,
+      update: EffectAcpSchema.SessionUpdate,
+    ) => Effect.Effect<void>;
+    readonly prompts: Array<{
+      readonly sessionId: string;
+      readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>;
+    }>;
+  }
+
+  const makeInMemoryAcpRuntime = (options: {
+    readonly initialSessionId?: string;
+    readonly initialCommands?: ReadonlyArray<string>;
+    readonly loadedSessionCommands?: Readonly<Record<string, ReadonlyArray<string> | undefined>>;
+    readonly initializeResult?: Partial<EffectAcpSchema.InitializeResponse>;
+    readonly onPrompt?: (input: {
+      readonly sessionId: string;
+      readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>;
+      readonly sendUpdate: (
+        sessionId: string,
+        update: EffectAcpSchema.SessionUpdate,
+      ) => Effect.Effect<void>;
+    }) => Effect.Effect<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>;
+    readonly onRequest?: (
+      method: string,
+      params: unknown,
+    ) => Effect.Effect<unknown, EffectAcpErrors.AcpError>;
+  }): FakeAcpRuntimeControls => {
+    let sessionUpdateHandler:
+      | Parameters<AcpSessionRuntime.AcpSessionRuntime["Service"]["handleSessionUpdate"]>[0]
+      | undefined;
+    let activeSessionId = options.initialSessionId ?? "sess-1";
+    let forkCounter = 0;
+    const prompts: Array<{
+      readonly sessionId: string;
+      readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>;
+    }> = [];
+    const initializeResult: EffectAcpSchema.InitializeResponse = {
+      protocolVersion: 1,
+      agentCapabilities: {
+        loadSession: true,
+        sessionCapabilities: { fork: {} },
+      },
+      authMethods: [],
+      ...options.initializeResult,
+    };
+    const sendUpdate = (sessionId: string, update: EffectAcpSchema.SessionUpdate) =>
+      sessionUpdateHandler === undefined
+        ? Effect.void
+        : sessionUpdateHandler({ sessionId, update }).pipe(Effect.ignore);
+    const advertise = (sessionId: string, commands: ReadonlyArray<string> | undefined) =>
+      commands === undefined
+        ? Effect.void
+        : sendUpdate(sessionId, {
+            sessionUpdate: "available_commands_update",
+            availableCommands: commands.map((name) => ({ name, description: name })),
+          });
+    const runtime = {
+      handleRequestPermission: () => Effect.void,
+      handleElicitation: () => Effect.void,
+      handleMcpConnect: () => Effect.void,
+      handleMcpMessage: () => Effect.void,
+      handleMcpDisconnect: () => Effect.void,
+      handleMcpNotification: () => Effect.void,
+      handleReadTextFile: () => Effect.void,
+      handleWriteTextFile: () => Effect.void,
+      handleCreateTerminal: () => Effect.void,
+      handleTerminalOutput: () => Effect.void,
+      handleTerminalWaitForExit: () => Effect.void,
+      handleTerminalKill: () => Effect.void,
+      handleTerminalRelease: () => Effect.void,
+      handleSessionUpdate: (
+        handler: (notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>,
+      ) =>
+        Effect.sync(() => {
+          sessionUpdateHandler = handler;
+        }),
+      handleElicitationComplete: () => Effect.void,
+      handleUnknownExtRequest: () => Effect.void,
+      handleUnknownExtNotification: () => Effect.void,
+      handleExtRequest: () => Effect.void,
+      handleExtNotification: () => Effect.void,
+      initialize: () => Effect.succeed(initializeResult),
+      start: () =>
+        advertise(activeSessionId, options.initialCommands).pipe(
+          Effect.as({
+            initializeResult,
+            sessionId: activeSessionId,
+            sessionSetupResult: { sessionId: activeSessionId },
+          }),
+        ),
+      getEvents: () => Stream.empty,
+      drainEvents: Effect.void,
+      getModeState: Effect.undefined,
+      getConfigOptions: Effect.succeed([]),
+      configOptionChanges: Stream.empty,
+      loadSession: (sessionId: string) =>
+        Effect.sync(() => {
+          activeSessionId = sessionId;
+        }).pipe(
+          Effect.andThen(advertise(sessionId, options.loadedSessionCommands?.[sessionId])),
+          Effect.as({
+            initializeResult,
+            sessionId,
+            sessionSetupResult: { sessionId },
+          }),
+        ),
+      resumeSession: (sessionId: string) =>
+        Effect.sync(() => {
+          activeSessionId = sessionId;
+        }).pipe(
+          Effect.as({
+            initializeResult,
+            sessionId,
+            sessionSetupResult: { sessionId },
+          }),
+        ),
+      forkSession: () =>
+        Effect.sync(() => {
+          forkCounter += 1;
+          activeSessionId = `sess-fork-${forkCounter}`;
+          return activeSessionId;
+        }).pipe(
+          Effect.map((sessionId) => ({
+            initializeResult,
+            sessionId,
+            sessionSetupResult: { sessionId },
+          })),
+        ),
+      listSessions: () => Effect.succeed({ sessions: [] }),
+      closeSession: () => Effect.succeed({}),
+      deleteSession: () => Effect.succeed({}),
+      listProviders: Effect.succeed({ providers: [] }),
+      setProvider: () => Effect.succeed({}),
+      disableProvider: () => Effect.succeed({}),
+      logout: Effect.succeed({}),
+      prompt: (
+        payload: { readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock> },
+        promptOptions?: { readonly dispatched?: Deferred.Deferred<void> },
+      ) =>
+        Effect.gen(function* () {
+          prompts.push({ sessionId: activeSessionId, prompt: payload.prompt });
+          if (promptOptions?.dispatched !== undefined) {
+            yield* Deferred.succeed(promptOptions.dispatched, undefined);
+          }
+          if (options.onPrompt !== undefined) {
+            return yield* options.onPrompt({
+              sessionId: activeSessionId,
+              prompt: payload.prompt,
+              sendUpdate,
+            });
+          }
+          return { stopReason: "end_turn" } satisfies EffectAcpSchema.PromptResponse;
+        }),
+      cancel: Effect.void,
+      setMode: () => Effect.succeed({}),
+      setSessionModel: () => Effect.succeed({}),
+      setConfigOption: () => Effect.succeed({ configOptions: [] }),
+      setModel: () => Effect.succeed({ configOptions: [] }),
+      request: (method: string, params: unknown) =>
+        options.onRequest !== undefined ? options.onRequest(method, params) : Effect.succeed({}),
+    } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
+    return { runtime, sendUpdate, prompts };
+  };
+
+  const collectTurnEvents = (
+    events: Queue.Queue<ProviderAdapter.ProviderAdapterV2Event>,
+  ): Effect.Effect<ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>> =>
+    Effect.gen(function* () {
+      const collected: Array<ProviderAdapter.ProviderAdapterV2Event> = [];
+      while (true) {
+        const event = yield* Queue.take(events);
+        collected.push(event);
+        if (event.type === "turn.terminal") return collected;
+      }
+    });
+
+  it.effect(
+    "negotiates per session on one instance, renegotiates on command/session/fork/restart changes, and refuses absent compact",
+    () =>
+      Effect.gen(function* () {
+        const selfInvocation = yield* resolveSelfInvocation();
+        const instanceId = ProviderInstanceId.make("acp-policy-neg");
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: "/workspace",
+        });
+        const modelSelection: ModelSelection = { instanceId, model: "default" };
+        const createdRuntimes: Array<FakeAcpRuntimeControls> = [];
+        let runtimeStarts = 0;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            compactViaAdvertisedCommand: true,
+            restartRuntimeAfterPromptError: () => true,
+            makeRuntime: () =>
+              Effect.sync(() => {
+                runtimeStarts += 1;
+                const fake = makeInMemoryAcpRuntime({
+                  initialSessionId: runtimeStarts === 1 ? "sess-a" : "sess-restarted",
+                  // Session A advertises compact on runtime 1; restarted runtime omits it.
+                  initialCommands: runtimeStarts === 1 ? ["compact", "plan"] : ["plan"],
+                  loadedSessionCommands: {
+                    "sess-b": ["plan"],
+                    "sess-a": ["plan"],
+                    "sess-restarted": ["plan"],
+                  },
+                  onPrompt: ({ prompt }) =>
+                    prompt.some((b) => b.type === "text" && b.text.includes("trigger-restart"))
+                      ? Effect.fail(
+                          new EffectAcpErrors.AcpRequestError({
+                            code: -32000,
+                            errorMessage: "session lost",
+                          }),
+                        )
+                      : Effect.succeed({ stopReason: "end_turn" }),
+                });
+                createdRuntimes.push(fake);
+                return fake.runtime;
+              }),
+          },
+        });
+
+        const threadId = ThreadId.make("thread-acp-policy-neg");
+        const providerSessionId = ProviderSessionId.make("ps-acp-policy-neg");
+        const session = yield* adapter.openSession({
+          continuationGeneration: "gen-neg-1",
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(eventQueue, event)),
+          Effect.forkScoped,
+        );
+
+        const threadA = yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+        assert.deepEqual(threadA.contextPolicyNegotiation, {
+          attachment: {
+            providerSessionId,
+            providerThreadId: threadA.id,
+            nativeThreadId: "sess-a",
+            generation: "gen-neg-1",
+          },
+          basis: { modelSelection },
+          canCompact: true,
+        });
+
+        // Mid-session command revocation while idle updates negotiation via sessionScoped event.
+        yield* createdRuntimes[0]!.sendUpdate("sess-a", {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "plan", description: "plan" }],
+        });
+        const revokedEvent = yield* Queue.take(eventQueue);
+        assert.equal(revokedEvent.type, "provider_thread.updated");
+        if (revokedEvent.type === "provider_thread.updated") {
+          assert.isTrue(revokedEvent.sessionScoped);
+          assert.equal(revokedEvent.providerThread.contextPolicyNegotiation?.canCompact, false);
+        }
+
+        // Re-advertising compact flips negotiation back to true.
+        yield* createdRuntimes[0]!.sendUpdate("sess-a", {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "compact", description: "compact" }],
+        });
+        const restoredEvent = yield* Queue.take(eventQueue);
+        assert.equal(restoredEvent.type, "provider_thread.updated");
+        if (restoredEvent.type === "provider_thread.updated") {
+          assert.equal(restoredEvent.providerThread.contextPolicyNegotiation?.canCompact, true);
+        }
+
+        // Different session on the same instance without `compact` negotiates canCompact: false.
+        const threadB = yield* session.resumeThread({
+          providerThread: {
+            ...threadA,
+            nativeThreadRef: {
+              driver: ACP_TEST_DRIVER,
+              nativeId: "sess-b",
+              strength: "strong",
+            },
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal(threadB.contextPolicyNegotiation?.attachment.nativeThreadId, "sess-b");
+        assert.equal(threadB.contextPolicyNegotiation?.canCompact, false);
+
+        // Reloading sess-a after it stopped advertising compact must not keep prior canCompact: true.
+        const reloadedA = yield* session.resumeThread({
+          providerThread: threadA,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal(reloadedA.contextPolicyNegotiation?.canCompact, false);
+
+        // Fork starts with canCompact: false even if source had compact.
+        yield* createdRuntimes[0]!.sendUpdate("sess-a", {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "compact", description: "compact" }],
+        });
+        yield* Queue.take(eventQueue);
+        const forked = yield* session.forkThread!({
+          sourceProviderThread: reloadedA,
+          targetThreadId: ThreadId.make("thread-acp-policy-fork"),
+        });
+        assert.equal(forked.contextPolicyNegotiation?.attachment.nativeThreadId, "sess-fork-1");
+        assert.equal(forked.contextPolicyNegotiation?.canCompact, false);
+
+        // Advertise compact on the fork, then trigger a runtime restart whose new runtime omits it.
+        yield* createdRuntimes[0]!.sendUpdate("sess-fork-1", {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "compact", description: "compact" }],
+        });
+        yield* Queue.take(eventQueue);
+        const now = yield* DateTime.now;
+        yield* session.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread: forked,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: 1,
+            messageText: "trigger-restart",
+          }),
+        );
+        yield* collectTurnEvents(eventQueue);
+
+        const compactAttempt = yield* Effect.exit(
+          session.compactThread!(
+            makeTurnInput({
+              threadId,
+              providerThread: {
+                ...forked,
+                nativeThreadRef: {
+                  driver: ACP_TEST_DRIVER,
+                  nativeId: "sess-restarted",
+                  strength: "strong",
+                },
+              },
+              instanceId,
+              runtimePolicy,
+              now,
+              ordinal: 2,
+              messageText: "/compact",
+            }),
+          ),
+        );
+        assert.isTrue(Exit.isFailure(compactAttempt));
+        const cause = Exit.isFailure(compactAttempt)
+          ? Cause.squash(compactAttempt.cause)
+          : undefined;
+        assert.instanceOf(cause, ProviderAdapter.ProviderAdapterTurnStartError);
+        assert.instanceOf(
+          (cause as ProviderAdapter.ProviderAdapterTurnStartError).cause,
+          ProviderAdapter.ProviderCompactionUnsupportedError,
+        );
+        assert.lengthOf(createdRuntimes[1]!.prompts, 0);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "qualifies matched root usage as exact or lowerBound and rejects running, copied, idle, child, failed, and unstructured compact usage",
+    () =>
+      Effect.gen(function* () {
+        const selfInvocation = yield* resolveSelfInvocation();
+        const instanceId = ProviderInstanceId.make("acp-policy-usage");
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: "/workspace",
+        });
+        const modelA: ModelSelection = { instanceId, model: "model-a" };
+        const modelB: ModelSelection = { instanceId, model: "model-b" };
+        let fake!: FakeAcpRuntimeControls;
+        let step = 0;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            compactViaAdvertisedCommand: true,
+            makeRuntime: () =>
+              Effect.sync(() => {
+                fake = makeInMemoryAcpRuntime({
+                  initialSessionId: "sess-usage",
+                  initialCommands: ["compact"],
+                  onPrompt: ({ sessionId, sendUpdate }) =>
+                    Effect.gen(function* () {
+                      step += 1;
+                      if (step === 1) {
+                        // Exact: child usage ignored, root output then final usage_update.
+                        yield* sendUpdate("child-session-1", {
+                          sessionUpdate: "usage_update",
+                          used: 999_999,
+                          size: 1_000_000,
+                        });
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "agent_message_chunk",
+                          content: { type: "text", text: "Hello" },
+                        });
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "usage_update",
+                          used: 40_000,
+                          size: 200_000,
+                        });
+                      } else if (step === 2) {
+                        // Lower bound: usage_update followed by output with size 0 (unknown window).
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "usage_update",
+                          used: 60_000,
+                          size: 0,
+                        });
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "agent_message_chunk",
+                          content: { type: "text", text: "More output after usage" },
+                        });
+                      } else if (step === 3) {
+                        // Missing usage on turn 3: must not copy turn 2's policyMeasurement.
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "agent_message_chunk",
+                          content: { type: "text", text: "No usage this turn" },
+                        });
+                      } else if (step === 4) {
+                        // Failed turn with usage_update: must not emit policyMeasurement.
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "usage_update",
+                          used: 90_000,
+                          size: 200_000,
+                        });
+                        return { stopReason: "error" } as EffectAcpSchema.PromptResponse;
+                      } else if (step === 5) {
+                        // Unstructured /compact reply with ordinary text + usage: synthesized completion has no measurement.
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "agent_message_chunk",
+                          content: { type: "text", text: "Pretending to compact as chat" },
+                        });
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "usage_update",
+                          used: 95_000,
+                          size: 200_000,
+                        });
+                      } else if (step === 6) {
+                        // Mid-turn structured compaction invalidates prior usage; post-compaction usage qualifies.
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "usage_update",
+                          used: 180_000,
+                          size: 200_000,
+                        });
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "compaction_update",
+                          compactionId: "cmp-1",
+                          status: "completed",
+                          summary: [{ type: "text", text: "Compacted" }],
+                        });
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "usage_update",
+                          used: 25_000,
+                          size: 200_000,
+                        });
+                      } else if (step === 7) {
+                        // Structured compaction without post-compaction usage leaves contextUsage null and no measurement.
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "usage_update",
+                          used: 190_000,
+                          size: 200_000,
+                        });
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "compaction_update",
+                          compactionId: "cmp-2",
+                          status: "completed",
+                        });
+                      }
+                      return { stopReason: "end_turn" } as EffectAcpSchema.PromptResponse;
+                    }),
+                });
+                return fake.runtime;
+              }),
+          },
+        });
+
+        const threadId = ThreadId.make("thread-acp-policy-usage");
+        const providerSessionId = ProviderSessionId.make("ps-acp-policy-usage");
+        const session = yield* adapter.openSession({
+          continuationGeneration: "gen-usage-1",
+          threadId,
+          providerSessionId,
+          modelSelection: modelA,
+          runtimePolicy,
+        });
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(eventQueue, event)),
+          Effect.forkScoped,
+        );
+        let providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection: modelA,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const runOne = (
+          ordinal: number,
+          opts: { readonly compact?: boolean; readonly model?: ModelSelection } = {},
+        ) =>
+          Effect.gen(function* () {
+            const turn = makeTurnInput({
+              threadId,
+              providerThread,
+              instanceId,
+              runtimePolicy,
+              now,
+              ordinal,
+              modelSelection: opts.model ?? modelA,
+              messageText: opts.compact ? "/compact" : `prompt-${ordinal}`,
+            });
+            yield* opts.compact ? session.compactThread!(turn) : session.startTurn(turn);
+            const events = yield* collectTurnEvents(eventQueue);
+            const threadUpdates = events.filter(
+              (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
+                event.type === "provider_thread.updated",
+            );
+            const finalThread = threadUpdates.at(-1)!.providerThread;
+            providerThread = finalThread;
+            return { events, threadUpdates, finalThread, turn };
+          });
+
+        // Turn 1: running update has NO policyMeasurement; final update has exact measurement.
+        const t1 = yield* runOne(1);
+        const midTurnUpdates = t1.threadUpdates.slice(0, -1);
+        assert.isTrue(
+          midTurnUpdates.every(
+            (event) => event.providerThread.contextUsage?.policyMeasurement === undefined,
+          ),
+          "running usage updates must not attach policyMeasurement",
+        );
+        assert.deepEqual(t1.finalThread.contextUsage, {
+          usedTokens: 40_000,
+          maxTokens: 200_000,
+          policyMeasurement: {
+            boundary: {
+              runId: t1.turn.runId,
+              attemptId: t1.turn.attemptId,
+              providerTurnId: t1.events.find((e) => e.type === "provider_turn.updated")!
+                .providerTurn.id,
+            },
+            attachment: {
+              providerSessionId,
+              providerThreadId: providerThread.id,
+              nativeThreadId: "sess-usage",
+              generation: "gen-usage-1",
+            },
+            basis: { modelSelection: modelA, windowTokens: 200_000 },
+            quality: "exact",
+            source: "session",
+            sampleOrdinal: 1,
+          },
+        });
+
+        // Turn 2: output after usage_update yields lowerBound with unknown window (size: 0).
+        const t2 = yield* runOne(2, { model: modelB });
+        assert.equal(
+          t2.finalThread.contextPolicyNegotiation?.basis.modelSelection.model,
+          "model-b",
+        );
+        assert.equal(t2.finalThread.contextUsage?.policyMeasurement?.quality, "lowerBound");
+        assert.equal(t2.finalThread.contextUsage?.policyMeasurement?.basis.windowTokens, undefined);
+        assert.equal(t2.finalThread.contextUsage?.policyMeasurement?.sampleOrdinal, 2);
+
+        // Turn 3: no usage_update during turn -> display usage preserved without copied policyMeasurement.
+        const t3 = yield* runOne(3, { model: modelB });
+        assert.equal(t3.finalThread.contextUsage?.usedTokens, 60_000);
+        assert.isUndefined(t3.finalThread.contextUsage?.policyMeasurement);
+
+        // Idle / post-settlement usage_update has no causal prompt link -> display only, no measurement.
+        yield* fake.sendUpdate("sess-usage", {
+          sessionUpdate: "usage_update",
+          used: 77_000,
+          size: 200_000,
+        });
+        const idleUsage = yield* Queue.take(eventQueue);
+        assert.equal(idleUsage.type, "provider_thread.updated");
+        if (idleUsage.type === "provider_thread.updated") {
+          assert.isTrue(idleUsage.sessionScoped);
+          assert.equal(idleUsage.providerThread.contextUsage?.usedTokens, 77_000);
+          assert.isUndefined(idleUsage.providerThread.contextUsage?.policyMeasurement);
+          providerThread = idleUsage.providerThread;
+        }
+
+        // Idle compaction_update invalidates cached contextUsage (clears it to null).
+        yield* fake.sendUpdate("sess-usage", {
+          sessionUpdate: "compaction_update",
+          compactionId: "cmp-idle-invalidate",
+          status: "completed",
+        });
+        const idleCompacted = yield* Queue.take(eventQueue);
+        assert.equal(idleCompacted.type, "provider_thread.updated");
+        if (idleCompacted.type === "provider_thread.updated") {
+          assert.isTrue(idleCompacted.sessionScoped);
+          assert.isNull(idleCompacted.providerThread.contextUsage);
+          providerThread = idleCompacted.providerThread;
+        }
+
+        // Turn 4: failed turn never emits policyMeasurement.
+        const t4 = yield* runOne(4);
+        assert.equal(t4.finalThread.contextUsage?.usedTokens, 90_000);
+        assert.isUndefined(t4.finalThread.contextUsage?.policyMeasurement);
+
+        // Turn 5: unstructured /compact (ordinary text reply -> synthesized "Context compacted")
+        // clears contextUsage and emits no counts and no policyMeasurement.
+        const t5 = yield* runOne(5, { compact: true });
+        assert.isNull(t5.finalThread.contextUsage);
+        const synthesized = t5.events.find(
+          (e) => e.type === "turn_item.updated" && e.turnItem.type === "compaction",
+        );
+        assert.isDefined(synthesized);
+        if (
+          synthesized?.type === "turn_item.updated" &&
+          synthesized.turnItem.type === "compaction"
+        ) {
+          assert.equal(synthesized.turnItem.title, "Context compacted");
+          assert.isUndefined(synthesized.turnItem.beforeTokenCount);
+          assert.isUndefined(synthesized.turnItem.afterTokenCount);
+        }
+
+        // Turn 6: structured compaction followed by post-compaction usage_update emits qualified drop.
+        const t6 = yield* runOne(6, { compact: true });
+        assert.equal(t6.finalThread.contextUsage?.usedTokens, 25_000);
+        assert.equal(t6.finalThread.contextUsage?.policyMeasurement?.quality, "exact");
+        const structuredItem = t6.events.find(
+          (e) =>
+            e.type === "turn_item.updated" &&
+            e.turnItem.type === "compaction" &&
+            e.turnItem.status === "completed",
+        );
+        if (
+          structuredItem?.type === "turn_item.updated" &&
+          structuredItem.turnItem.type === "compaction"
+        ) {
+          assert.equal(structuredItem.turnItem.beforeTokenCount, 180_000);
+        }
+
+        // Turn 7: structured compaction with no post-compaction usage clears contextUsage & measurement.
+        const t7 = yield* runOne(7);
+        assert.isNull(t7.finalThread.contextUsage);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+});
