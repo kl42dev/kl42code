@@ -88,6 +88,7 @@ describe("V2 preview upgrade", () => {
         [112, "TaskFolders"],
         [113, "ThreadUsageTotals"],
         [114, "AuthTeamHostLinks"],
+        [115, "ProviderHostQueueHolds"],
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);
@@ -219,6 +220,7 @@ describe("V2 preview upgrade", () => {
         [112, "TaskFolders"],
         [113, "ThreadUsageTotals"],
         [114, "AuthTeamHostLinks"],
+        [115, "ProviderHostQueueHolds"],
       ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
