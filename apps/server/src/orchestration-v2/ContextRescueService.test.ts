@@ -1813,6 +1813,18 @@ effectIt.effect(
 
       // 1. run.interrupt while claimed -> discarded + cancellation signal + thread not wedged.
       const c1 = yield* claimSeed("stop-like-interrupt-claimed");
+      yield* orchestrator.dispatch({
+        ...prompt,
+        commandId: CommandId.make("queue-before-interrupt"),
+        messageId: MessageId.make("queued-before-interrupt"),
+        threadId: c1.threadId,
+        dispatchMode: { type: "queue_after_active" },
+      });
+      const queuedRuns = () =>
+        projections.getThreadRecords(c1.threadId, ["runs"], {
+          runStatuses: ["queued"],
+        });
+      expect((yield* queuedRuns()).runs.map((run) => run.queueHeld === true)).toEqual([false]);
       const cancel1 = outbox.awaitCancellation(contextRescueCancellationId(c1.receiptId));
       yield* orchestrator.dispatch({
         type: "run.interrupt",
@@ -1826,6 +1838,7 @@ effectIt.effect(
         queueHeld: true,
       });
       yield* cancel1;
+      expect((yield* queuedRuns()).runs.map((run) => run.queueHeld === true)).toEqual([true]);
       expect((yield* store.getCurrent(c1.threadId))?.record.seed).toBeUndefined();
       // Subsequent preflight is not wedged at "busy".
       const afterC1 = yield* service.preflight({ threadId: c1.threadId, route: "fresh" }, human);

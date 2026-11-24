@@ -1,6 +1,7 @@
 import {
   CommandId,
   ContextRescueError,
+  EventId,
   type MessageId,
   type OrchestrationV2Run,
   OrchestrationV2DomainEvent,
@@ -42,6 +43,7 @@ import * as ContextRescueStore from "./ContextRescueStore.ts";
 import {
   contextRescueCancellationId,
   contextRescueMarker,
+  contextRescueToken,
   rescuePromptMatches,
   type ContextRescueRecord,
   type ContextRescueVersionedRecord,
@@ -1069,12 +1071,33 @@ const layerBase: Layer.Layer<
             : input.commandType === "queue.resume"
               ? yield* rescueStore.resume(input.threadId)
               : undefined;
-          const { storedEvents, outcomes } = yield* appendProjectedEvents(
-            rescue === undefined
-              ? normalized
-              : [...normalized, contextRescueMarker(rescue, input.acceptedAt)],
+          let { storedEvents, outcomes } = yield* appendProjectedEvents(
+            normalized,
             input.commandId,
           );
+          if (rescue !== undefined) {
+            const rescueEvents = [contextRescueMarker(rescue, input.acceptedAt)];
+            if (stopsRescue) {
+              const { runs } = yield* projectionStore.getThreadRecords(input.threadId, ["runs"], {
+                runStatuses: ["queued"],
+              });
+              for (const run of runs) {
+                if (run.queueHeld === true) continue;
+                rescueEvents.push({
+                  id: EventId.make(contextRescueToken()),
+                  type: "run.updated",
+                  threadId: input.threadId,
+                  runId: run.id,
+                  providerInstanceId: run.providerInstanceId,
+                  occurredAt: input.acceptedAt,
+                  payload: { ...run, queueHeld: true },
+                });
+              }
+            }
+            const projected = yield* appendProjectedEvents(rescueEvents, input.commandId);
+            storedEvents = [...storedEvents, ...projected.storedEvents];
+            outcomes = [...outcomes, ...projected.outcomes];
+          }
           if (composerMessageId !== undefined) {
             const committedMessage = storedEvents.find(
               ({ event }) =>
