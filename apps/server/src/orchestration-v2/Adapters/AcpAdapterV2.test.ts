@@ -14287,4 +14287,144 @@ describe("ACP context policy negotiation and measurement", () => {
         assert.deepEqual(yield* Queue.clear(eventQueue), []);
       }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
+
+  it.effect(
+    "omits stale policy measurements from metadata updates, command updates, snapshot reads, and next-turn openings",
+    () =>
+      Effect.gen(function* () {
+        const selfInvocation = yield* resolveSelfInvocation();
+        const instanceId = ProviderInstanceId.make("acp-policy-strip-stale");
+        const modelSelection: ModelSelection = { instanceId, model: "default" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: "/workspace",
+        });
+        const threadId = ThreadId.make("thread-acp-policy-strip-stale");
+        const providerSessionId = ProviderSessionId.make("ps-acp-policy-strip-stale");
+        let fake!: FakeAcpRuntimeControls;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            compactViaAdvertisedCommand: true,
+            makeRuntime: () =>
+              Effect.sync(() => {
+                fake = makeInMemoryAcpRuntime({
+                  initialSessionId: "sess-strip",
+                  initialCommands: ["compact"],
+                  onPrompt: ({ sessionId, sendUpdate }) =>
+                    fake.prompts.length === 1
+                      ? sendUpdate(sessionId, {
+                          sessionUpdate: "usage_update",
+                          used: 170_000,
+                          size: 200_000,
+                        }).pipe(Effect.as({ stopReason: "end_turn" as const }))
+                      : Effect.succeed({ stopReason: "end_turn" as const }),
+                });
+                return fake.runtime;
+              }),
+          },
+        });
+        const session = yield* adapter.openSession({
+          continuationGeneration: "gen-strip-1",
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(eventQueue, event)),
+          Effect.forkScoped,
+        );
+        const initialThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        yield* session.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread: initialThread,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: 1,
+            modelSelection,
+            messageText: "prompt-1",
+          }),
+        );
+        const turn1Events = yield* collectTurnEvents(eventQueue);
+        const settled = turn1Events
+          .filter(
+            (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
+              event.type === "provider_thread.updated",
+          )
+          .at(-1)!.providerThread;
+        assert.equal(settled.contextUsage?.policyMeasurement?.sampleOrdinal, 1);
+
+        // 1. Idle session_info_update preserves display usage without re-emitting policyMeasurement.
+        yield* fake.sendUpdate("sess-strip", {
+          sessionUpdate: "session_info_update",
+          title: "Updated title",
+        });
+        const metadataEvent = yield* Queue.take(eventQueue);
+        assert.equal(metadataEvent.type, "provider_thread.updated");
+
+        // 2. Idle available_commands_update revoking compact omits stale policyMeasurement.
+        yield* fake.sendUpdate("sess-strip", {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "plan", description: "Plan" }],
+        });
+        const commandsEvent = yield* Queue.take(eventQueue);
+        assert.equal(commandsEvent.type, "provider_thread.updated");
+
+        // 3. readThreadSnapshot given the measured thread omits stale policyMeasurement.
+        const snapshotResult = yield* session.readThreadSnapshot({ providerThread: settled });
+
+        // 4. Opening provider_thread.updated on turn 2 omits turn 1's policyMeasurement.
+        yield* session.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread: settled,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: 2,
+            modelSelection,
+            messageText: "prompt-2",
+          }),
+        );
+        const turn2Events = yield* collectTurnEvents(eventQueue);
+        const turn2Opening = turn2Events.find(
+          (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
+            event.type === "provider_thread.updated",
+        )!.providerThread;
+
+        if (
+          metadataEvent.type !== "provider_thread.updated" ||
+          commandsEvent.type !== "provider_thread.updated"
+        ) {
+          assert.fail("expected provider_thread.updated events");
+        }
+        assert.equal(commandsEvent.providerThread.contextPolicyNegotiation?.canCompact, false);
+        assert.equal(metadataEvent.providerThread.contextUsage?.usedTokens, 170_000);
+        assert.equal(commandsEvent.providerThread.contextUsage?.usedTokens, 170_000);
+        assert.equal(snapshotResult.providerThread.contextUsage?.usedTokens, 170_000);
+        assert.equal(turn2Opening.contextUsage?.usedTokens, 170_000);
+        assert.deepEqual(
+          [
+            metadataEvent.providerThread,
+            commandsEvent.providerThread,
+            snapshotResult.providerThread,
+            turn2Opening,
+          ].map((thread) => thread.contextUsage?.policyMeasurement?.sampleOrdinal),
+          [undefined, undefined, undefined, undefined],
+        );
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
 });

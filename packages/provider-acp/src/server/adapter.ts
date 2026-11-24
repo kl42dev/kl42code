@@ -2546,6 +2546,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           providerThread: OrchestrationV2ProviderThread,
         ) {
           const generation = yield* Ref.get(runtimeCallbackGeneration);
+          // Cached threads back metadata, command, and snapshot reads, never fresh boundary evidence.
+          const cachedProviderThread: OrchestrationV2ProviderThread =
+            providerThread.contextUsage?.policyMeasurement === undefined
+              ? providerThread
+              : {
+                  ...providerThread,
+                  contextUsage: stripAcpContextPolicyMeasurement(providerThread.contextUsage),
+                };
           yield* Ref.update(providerThreadByNativeSessionId, (current) => {
             const updated = new Map<
               string,
@@ -2557,7 +2565,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             for (const [id, entry] of current) {
               if (entry.generation === generation) updated.set(id, entry);
             }
-            updated.set(sessionId, { generation, providerThread });
+            updated.set(sessionId, { generation, providerThread: cachedProviderThread });
             return updated;
           });
         });
@@ -2688,6 +2696,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
           const providerThread: OrchestrationV2ProviderThread = {
             ...updated,
+            contextUsage: stripAcpContextPolicyMeasurement(updated.contextUsage ?? null),
             updatedAt: yield* DateTime.now,
           };
           yield* setProviderThreadForSession(sessionId, providerThread);
@@ -6247,12 +6256,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const now = yield* DateTime.now;
               const providerThread: OrchestrationV2ProviderThread = {
                 ...knownProviderThread,
-                contextUsage:
+                contextUsage: stripAcpContextPolicyMeasurement(
                   stateEvent._tag === "UsageUpdated"
                     ? stateEvent.usage
                     : (knownProviderThread.contextUsage ??
-                      (yield* readContextUsageForSession(notification.sessionId)) ??
-                      null),
+                        (yield* readContextUsageForSession(notification.sessionId)) ??
+                        null),
+                ),
                 nativeMetadata:
                   (yield* Ref.get(nativeMetadataBySessionId)).get(notification.sessionId) ??
                   knownProviderThread.nativeMetadata ??
@@ -11207,6 +11217,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   const snapshotProviderThread = yield* applyContextPolicyNegotiation({
                     ...snapshotInput.providerThread,
                     providerSessionId: input.providerSessionId,
+                    contextUsage: stripAcpContextPolicyMeasurement(
+                      snapshotInput.providerThread.contextUsage ?? null,
+                    ),
                     status: "idle" as const,
                     updatedAt: now,
                   });
