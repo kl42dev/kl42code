@@ -44,7 +44,7 @@ import {
 
 const MAX_TARGETED_LOCATORS = 16;
 
-export const threadTaskActionCommand = createThreadTaskActionCommand(connectionAtomRuntime);
+const threadTaskActionCommand = createThreadTaskActionCommand(connectionAtomRuntime);
 
 const threadTaskStopCommand = createEnvironmentRpcCommand(connectionAtomRuntime, {
   label: "environment-data:orchestration-v2:thread-task-stop",

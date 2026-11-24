@@ -56,7 +56,7 @@ export function threadTaskPendingKey(
     : `${environmentId}:${selection.expectedGeneration}:${selection.action}`;
 }
 
-export function findTaskRowBySubagentId(
+function findTaskRowBySubagentId(
   state: ThreadTasksState,
   subagentId: NodeId,
 ): ThreadTasksRowV1 | null {
@@ -77,10 +77,7 @@ export function findTaskRowBySubagentId(
   return null;
 }
 
-export function findForceStopRowByRunId(
-  state: ThreadTasksState,
-  runId: RunId,
-): ThreadTasksRowV1 | null {
+function findForceStopRowByRunId(state: ThreadTasksState, runId: RunId): ThreadTasksRowV1 | null {
   const cut = state.cut;
   if (cut === null) return null;
   for (const row of cut.rows.values()) {
