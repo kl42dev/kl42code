@@ -161,8 +161,11 @@ const recoveryBlockers = {
   "quota-or-rate-limit": msg("The model service reported a quota or rate limit."),
   "context-overflow": msg("The context was too large for the model."),
   "restart-limit": msg("The agent reached its restart limit."),
+  "no-model": msg("No model available."),
+  "permission-error": msg("Permission required or denied."),
   "usage-limit": msg("The provider reached its usage limit."),
   "nothing-to-answer": msg("The preceding turn had no input the agent could answer."),
+  "worktree-missing": msg("Worktree setup required."),
   "worktree-recreate-failure": msg("The worktree could not be restored."),
   "runtime-mode-above-ceiling": msg(
     "The requested runtime mode exceeds this environment's policy.",

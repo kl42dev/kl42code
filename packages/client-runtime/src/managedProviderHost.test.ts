@@ -17,6 +17,7 @@ import {
   isManagedHostStopPending,
   managedHostPresentation,
   managedHostRecoveryTarget,
+  managedRecoveryPresentation,
   settleManagedHostStop,
   showsPiDurableInstance,
 } from "./managedProviderHost.ts";
@@ -162,4 +163,15 @@ it("only offers recovery retry for the advertised attempt outside a Stop hold", 
   expect(managedHostRecoveryTarget(host)).toEqual(target);
   expect(managedHostRecoveryTarget({ ...host, recovery: { state: "recovering" } })).toBeUndefined();
   expect(managedHostRecoveryTarget({ ...host, queueHeld: true })).toBeUndefined();
+});
+
+it.each([
+  ["no-model", "No model available."],
+  ["permission-error", "Permission required or denied."],
+  ["worktree-missing", "Worktree setup required."],
+] as const)("presents failure-hold blocker %s", (blocker, expectedReason) => {
+  expect(managedRecoveryPresentation({ state: "blocked", blocker })).toEqual({
+    status: "Recovery required",
+    reason: expectedReason,
+  });
 });

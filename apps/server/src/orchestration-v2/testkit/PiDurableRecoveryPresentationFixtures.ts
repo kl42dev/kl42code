@@ -78,6 +78,32 @@ export function piDurablePresentationFixtures(retryTarget: ProviderHostRecoveryT
       },
       run: { state: "blocked", blocker: "incompatible-server" },
     },
+    noModel: {
+      host: {
+        ...unknownHost,
+        reason: "model-unavailable",
+        recovery: { state: "blocked", blocker: "no-model" },
+        retryTarget,
+      },
+      run: { state: "blocked", blocker: "no-model", retryable: true },
+    },
+    permissionError: {
+      host: {
+        ...unknownHost,
+        reason: "policy-denied",
+        recovery: { state: "blocked", blocker: "permission-error" },
+        retryTarget,
+      },
+      run: { state: "blocked", blocker: "permission-error", retryable: true },
+    },
+    worktreeMissing: {
+      host: {
+        ...unknownHost,
+        recovery: { state: "blocked", blocker: "worktree-missing" },
+        retryTarget,
+      },
+      run: { state: "blocked", blocker: "worktree-missing", retryable: true },
+    },
   } as const satisfies Record<
     string,
     { readonly host: ManagedProviderHost; readonly run: ManagedProviderRunRecovery | undefined }

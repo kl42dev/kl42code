@@ -3,7 +3,7 @@ import * as Struct from "effect/Struct";
 import { describe, expect, it } from "vite-plus/test";
 
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
-import { ManagedProviderHost } from "./managedProviderHost.ts";
+import { ManagedProviderHost, ManagedProviderRunRecovery } from "./managedProviderHost.ts";
 import {
   applyServerProviderDeltas,
   OtlpEndpointCheckInput,
@@ -103,6 +103,19 @@ describe("ServerProvider", () => {
         managedHost: { ...legacyHost, recovery: { state: "blocked", blocker: "future-blocker" } },
       }).managedHost?.recovery?.state,
     ).toBe("blocked");
+    const decodeRunRecovery = Schema.decodeUnknownSync(ManagedProviderRunRecovery);
+    expect(decodeRunRecovery({ state: "blocked" })).toEqual({ state: "blocked" });
+    for (const blocker of ["no-model", "permission-error", "worktree-missing"] as const) {
+      const payload = { ...legacyHost, recovery: { state: "blocked", blocker } };
+      expect(
+        decodeServerProvider({ ...recovering, managedHost: payload }).managedHost?.recovery,
+      ).toEqual({ state: "blocked", blocker });
+      expect(decodeRunRecovery({ state: "blocked", blocker })).toEqual({
+        state: "blocked",
+        blocker,
+      });
+      expect(legacyDecoder(payload)).toEqual(legacyHost);
+    }
   });
 
   it("keeps gateway readiness optional and readable by a pre-gateway client", () => {
