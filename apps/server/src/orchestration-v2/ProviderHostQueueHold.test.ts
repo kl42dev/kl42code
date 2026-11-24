@@ -997,5 +997,37 @@ it.effect.each([
         queueHeld: true,
         queuePosition: queued.queuePosition,
       });
+      yield* orchestrator.dispatch({
+        type: "queued-run.edit",
+        commandId: CommandId.make("edit-protected-follow-up"),
+        threadId: stoppedThread,
+        runId: queued.id,
+        text: "Revised successor text.",
+      });
+      const original = { ...steer, commandId: CommandId.make("retry-original-protected-steer") };
+      yield* orchestrator.dispatch(original);
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      assert.deepEqual(yield* outbox.listByCommandId(original.commandId), []);
+      assert.isTrue((yield* orchestrator.dispatch(original)).replayed);
+      assert.isTrue(
+        Option.isSome(
+          yield* Effect.flip(
+            orchestrator.dispatch({
+              ...original,
+              commandId: CommandId.make("conflicting-protected-steer"),
+              text: "Different original input.",
+            }),
+          ).pipe(Effect.option),
+        ),
+      );
+      const projection = yield* orchestrator.getThreadProjection(stoppedThread);
+      assert.deepEqual(
+        projection.runs.filter((run) => run.userMessageId === steer.messageId).map(({ id }) => id),
+        [queued.id],
+      );
+      assert.equal(
+        projection.messages.find(({ id }) => id === steer.messageId)?.text,
+        "Revised successor text.",
+      );
     }).pipe(Effect.provide(Layer.merge(layerQueue, SqlitePersistence.layerMemory))),
 );
