@@ -99,6 +99,7 @@ import {
   acpClientExecuteDisposition,
   acpMcpToolApprovalElicitationDisposition,
   acpPermissionDisposition,
+  type AcpClientPolicyGrants,
   type AcpPermissionDisposition,
   makeAcpClientPolicyGrants,
   unknownRecord,
