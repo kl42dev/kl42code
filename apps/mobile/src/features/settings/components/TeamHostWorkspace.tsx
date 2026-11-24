@@ -1,12 +1,27 @@
-import { useAtomValue } from "@effect/atom-react";
-import type { TeamHostWorkspaceView } from "@t3tools/client-runtime/relay/team-host-settings";
-import type { OrchestrationV2ThreadProjection, ThreadId } from "@t3tools/contracts";
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import {
+  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
+  type TeamHostWorkspaceView,
+  type ToolkitPolicySummaryObservation,
+} from "@t3tools/client-runtime/relay/team-host-settings";
+import type {
+  OrchestrationV2ShellSnapshot,
+  OrchestrationV2ThreadProjection,
+  ThreadId,
+} from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
 import { useGT } from "gt-react-native";
-import { useState } from "react";
+import { useContext, useState } from "react";
 import { View } from "react-native";
 
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
+import { AgentToolsSection } from "../../threads/AgentToolsSection";
+import { resolveThreadToolsTarget } from "../../threads/agentTools.logic";
+
+const EMPTY_TEAM_HOST_TOOLS_SUMMARY_ATOM = Atom.make<ToolkitPolicySummaryObservation>(
+  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
+).pipe(Atom.withLabel("team-host-tools-summary:empty"));
 
 export function TeamHostWorkspace({
   workspace,
@@ -54,7 +69,12 @@ export function TeamHostWorkspace({
       {threadId ? (
         <>
           <Button size="compact" onPress={() => setThreadId(null)} label={gt("Back to threads")} />
-          <ThreadConversation key={threadId} threadId={threadId} workspace={workspace} />
+          <ThreadConversation
+            key={threadId}
+            threadId={threadId}
+            workspace={workspace}
+            shell={shell}
+          />
         </>
       ) : !connected ? null : shell ? (
         shell.threads.length > 0 ? (
@@ -86,14 +106,42 @@ export function TeamHostWorkspace({
 function ThreadConversation({
   workspace,
   threadId,
+  shell,
 }: {
   readonly workspace: TeamHostWorkspaceView;
   readonly threadId: ThreadId;
+  readonly shell: OrchestrationV2ShellSnapshot | null;
 }) {
   const gt = useGT();
+  const registry = useContext(RegistryContext);
   const result = useAtomValue(workspace.thread(threadId));
   const connected = workspace.phase === "connected";
   const projection = connected && result._tag === "Success" ? result.value : null;
+  const lookupShellThread = (id: ThreadId) =>
+    shell?.threads.find((candidate) => candidate.id === id) ??
+    shell?.archivedThreads.find((candidate) => candidate.id === id);
+  const shellThread = lookupShellThread(threadId) ?? null;
+  const toolsTarget = resolveThreadToolsTarget({
+    threadId,
+    thread: projection?.thread ?? shellThread,
+    lookupThread: lookupShellThread,
+  });
+  const attributionUnavailable = toolsTarget.kind === "attribution_unavailable";
+  const targetThreadId = toolsTarget.kind === "direct" ? toolsTarget.threadId : threadId;
+  const toolsKey = `${workspace.key}:${threadId}:${attributionUnavailable ? "unknown" : targetThreadId}`;
+  const [expandedToolsKey, setExpandedToolsKey] = useState<string | null>(null);
+  const toolsExpanded = expandedToolsKey === toolsKey;
+  const toolsAtom = workspace.tools(
+    targetThreadId,
+    connected && !attributionUnavailable && toolsExpanded,
+  );
+  const toolsState = useAtomValue(toolsAtom);
+  const toolsSummaryAtom =
+    !connected || attributionUnavailable
+      ? EMPTY_TEAM_HOST_TOOLS_SUMMARY_ATOM
+      : workspace.toolsSummary(targetThreadId);
+  const collapsedToolsSummary = useAtomValue(toolsSummaryAtom).summary;
+
   return (
     <View className="gap-3">
       {projection ? (
@@ -126,6 +174,21 @@ function ThreadConversation({
             ? gt("Could not load the thread. Reopen it to try again.")
             : gt("Loading thread…")}
         </Text>
+      ) : null}
+      {connected ? (
+        <AgentToolsSection
+          key={toolsKey}
+          state={toolsState}
+          expanded={toolsExpanded}
+          onToggleExpanded={() =>
+            setExpandedToolsKey((current) => (current === toolsKey ? null : toolsKey))
+          }
+          onRefresh={attributionUnavailable ? undefined : () => registry.refresh(toolsAtom)}
+          collapsedSummary={collapsedToolsSummary}
+          environmentLabel={workspace.label}
+          isNativeChild={toolsTarget.isNativeChild}
+          attributionUnavailable={attributionUnavailable}
+        />
       ) : null}
       {workspace.send ? (
         <Reply

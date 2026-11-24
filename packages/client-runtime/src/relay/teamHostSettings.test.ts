@@ -1,49 +1,67 @@
 import {
-  DEFAULT_SERVER_SETTINGS,
+  AuthOrchestrationReadScope,
   EnvironmentId,
+  EventId,
+  MessageId,
   ORCHESTRATION_V2_WS_METHODS,
   THREAD_TOOLS_READ_METHOD,
   type OrchestrationV2Command,
   type OrchestrationV2ShellStreamItem,
-  type ServerConfig,
+  type OrchestrationV2ThreadStreamItem,
   type ThreadToolsReadInput,
   type ThreadToolsSnapshot,
+  type ToolkitPolicySummary,
 } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
+import { FetchHttpClient } from "effect/http";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { RpcClientError } from "effect/rpc";
 import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 
+import { Connectivity } from "../connection/connectivity.ts";
+import { ConnectionDriver } from "../connection/driver.ts";
 import {
   AVAILABLE_CONNECTION_STATE,
+  ConnectionTransientError,
   type PreparedConnection,
   type TeamHostConnectionTarget,
+  type TeamHostHttpAuthorization,
 } from "../connection/model.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import {
+  layer as teamHostConnectionsLayer,
   TeamHostConnections,
   type TeamHostConnection,
   type TeamHostConnectionState,
   type TeamHostTarget,
 } from "../connection/teamHostConnections.ts";
+import { TeamHostPlatform } from "../connection/teamHostPlatform.ts";
+import { TeamHostProtocol } from "../connection/teamHostProtocol.ts";
+import { ConnectionWakeups } from "../connection/wakeups.ts";
+import { ClientPresentation } from "../platform/capabilities.ts";
 import { EnvironmentCacheStore } from "../platform/persistence.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import {
+  v2Now,
   v2Project,
   v2Projection,
   v2ShellSnapshot,
   v2ThreadId,
+  v2ThreadShell,
 } from "../state/orchestrationV2TestFixtures.ts";
 import { threadToolsReadFixtures } from "../state/threadToolsFixtures.ts";
+import { ManagedRelayDpopSigner } from "./managedRelay.ts";
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
 import { createTeamHostSettings } from "./teamHostSettings.ts";
-import { teamHostShell } from "./teamHostWorkspace.ts";
+import { teamHostShell, type TeamHostThreadToolsReader } from "./teamHostWorkspace.ts";
 
 const target: TeamHostTarget = {
   teamId: "example-team",
@@ -73,12 +91,6 @@ const firstConnection: TeamHostConnectionState = {
 
 const makeLiveHost = Effect.fn("TestTeamHostSettings.makeLiveHost")(function* (
   shell: ReadonlyArray<OrchestrationV2ShellStreamItem> = [],
-  options?: {
-    readonly serverConfig?: ServerConfig;
-    readonly readThreadTools?: (
-      input: ThreadToolsReadInput,
-    ) => Effect.Effect<ThreadToolsSnapshot, RpcClientError.RpcClientError>;
-  },
 ) {
   const dispatch = vi.fn(
     (_generation: number, _command: OrchestrationV2Command) =>
@@ -87,11 +99,6 @@ const makeLiveHost = Effect.fn("TestTeamHostSettings.makeLiveHost")(function* (
         RpcClientError.RpcClientError
       >,
   );
-  const readToolsCalls: Array<{
-    readonly generation: number;
-    readonly input: ThreadToolsReadInput;
-  }> = [];
-  let initialConfigCalls = 0;
   const origin = target.origins[0]!;
   const route: TeamHostConnectionTarget = {
     _tag: "TeamHostConnectionTarget",
@@ -146,21 +153,8 @@ const makeLiveHost = Effect.fn("TestTeamHostSettings.makeLiveHost")(function* (
             [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
               dispatch(state.connection.generation, command),
             [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: () => Stream.fromIterable(shell),
-            ...(options?.readThreadTools
-              ? {
-                  [THREAD_TOOLS_READ_METHOD]: (input: ThreadToolsReadInput) => {
-                    readToolsCalls.push({ generation: state.connection.generation, input });
-                    return options.readThreadTools!(input);
-                  },
-                }
-              : {}),
           } as unknown as RpcSession["client"],
-          initialConfig: options?.serverConfig
-            ? Effect.sync(() => {
-                initialConfigCalls += 1;
-                return options.serverConfig!;
-              })
-            : Effect.die("Unexpected initial config"),
+          initialConfig: Effect.die("Unexpected initial config"),
           subscribeServerConfig: () => Stream.never,
           ready: Effect.void,
           probe: Effect.void,
@@ -173,19 +167,12 @@ const makeLiveHost = Effect.fn("TestTeamHostSettings.makeLiveHost")(function* (
   yield* setLive(firstConnection);
   return {
     dispatch,
-    readToolsCalls,
-    getInitialConfigCalls: () => initialConfigCalls,
     supervisor,
     setLive,
   };
 });
 
-const setup = Effect.fn("TestTeamHostSettings.setup")(function* (options?: {
-  readonly serverConfig?: ServerConfig;
-  readonly readThreadTools?: (
-    input: ThreadToolsReadInput,
-  ) => Effect.Effect<ThreadToolsSnapshot, RpcClientError.RpcClientError>;
-}) {
+const setup = Effect.fn("TestTeamHostSettings.setup")(function* () {
   const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (registry) =>
     Effect.sync(() => registry.dispose()),
   );
@@ -196,7 +183,7 @@ const setup = Effect.fn("TestTeamHostSettings.setup")(function* (options?: {
     onUnauthorized: () => undefined,
   } satisfies ManagedRelaySession;
   registry.set(managedRelaySessionAtom, session);
-  const live = yield* makeLiveHost([], options);
+  const live = yield* makeLiveHost();
   const environment = yield* Layer.build(
     Layer.merge(
       Layer.succeed(EnvironmentSupervisor, live.supervisor),
@@ -538,131 +525,1027 @@ describe("team host settings", () => {
       }),
   );
 
+  const setupRealTeamHostTools = Effect.fn("TestTeamHostSettings.setupRealTeamHostTools")(
+    function* (options?: {
+      readonly readThreadTools?: TeamHostThreadToolsReader;
+      readonly rpcReadThreadTools?: (
+        input: ThreadToolsReadInput,
+      ) => Effect.Effect<ThreadToolsSnapshot>;
+    }) {
+      const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (registry) =>
+        Effect.sync(() => registry.dispose()),
+      );
+      const relaySession = {
+        kind: "ws-connect",
+        accountId: "member",
+        readAccessToken: () => Effect.succeed("fixture-token"),
+        onUnauthorized: () => undefined,
+      } satisfies ManagedRelaySession;
+      registry.set(managedRelaySessionAtom, relaySession);
+
+      const account = {
+        accountId: "member",
+        generation: {},
+        readAccessToken: () => Effect.succeed("fixture-token"),
+      };
+      const environmentId = EnvironmentId.make("fixture-host");
+      const origin = "https://host.example.test";
+      const grant = {
+        environmentId,
+        enrollmentId: "fixture-enrollment",
+        grantId: "fixture-grant",
+        grantVersion: 1,
+        origins: [origin],
+        profile: "viewer" as const,
+        permissions: [AuthOrchestrationReadScope] as const,
+      };
+      interface QueuedLease {
+        readonly permissions: ReadonlyArray<
+          typeof AuthOrchestrationReadScope | "orchestration:operate"
+        >;
+        readonly capabilities: Record<string, unknown>;
+        readonly expiresAtEpochMs: number;
+        readonly shellItems?: Queue.Queue<OrchestrationV2ShellStreamItem>;
+        readonly threadItems?: Queue.Queue<OrchestrationV2ThreadStreamItem>;
+        readonly leaseEnded: Deferred.Deferred<never, ConnectionTransientError>;
+        readonly opened: Deferred.Deferred<{
+          readonly session: RpcSession;
+          readonly prepared: PreparedConnection;
+          readonly authorization: TeamHostHttpAuthorization;
+        }>;
+      }
+      const nextLeases = yield* Queue.unbounded<QueuedLease>();
+      const queueLease = Effect.fn("TestTeamHostSettings.queueLease")(function* (config: {
+        readonly permissions: ReadonlyArray<
+          typeof AuthOrchestrationReadScope | "orchestration:operate"
+        >;
+        readonly capabilities?: Record<string, unknown>;
+        readonly expiresAtEpochMs?: number;
+        readonly shellItems?: Queue.Queue<OrchestrationV2ShellStreamItem>;
+        readonly threadItems?: Queue.Queue<OrchestrationV2ThreadStreamItem>;
+      }) {
+        const leaseEnded = yield* Deferred.make<never, ConnectionTransientError>();
+        const opened = yield* Deferred.make<{
+          readonly session: RpcSession;
+          readonly prepared: PreparedConnection;
+          readonly authorization: TeamHostHttpAuthorization;
+        }>();
+        yield* Queue.offer(nextLeases, {
+          permissions: config.permissions,
+          capabilities: config.capabilities ?? { threadToolsReadVersion: 1 },
+          expiresAtEpochMs: config.expiresAtEpochMs ?? 60_000,
+          ...(config.shellItems === undefined ? {} : { shellItems: config.shellItems }),
+          ...(config.threadItems === undefined ? {} : { threadItems: config.threadItems }),
+          leaseEnded,
+          opened,
+        });
+        return {
+          leaseEnded,
+          opened,
+          expire: () =>
+            Deferred.fail(
+              leaseEnded,
+              new ConnectionTransientError({
+                reason: "session-pending",
+                detail: "Fixture lease ended.",
+              }),
+            ),
+        };
+      });
+
+      const deps = Layer.mergeAll(
+        FetchHttpClient.layer,
+        Layer.succeed(TeamHostPlatform, {
+          currentOrigin: () => "https://relay.example.test",
+          originChanges: Stream.never,
+          currentSession: () => account,
+          sessionChanges: Stream.never,
+          fetch: () => {
+            throw new Error("Unexpected network request");
+          },
+        }),
+        Layer.succeed(TeamHostProtocol, {
+          list: () => Effect.succeed({ teamId: "fixture-team", hosts: [grant] }),
+          descriptor: () => Effect.die("Unexpected descriptor"),
+          issue: () => Effect.die("Unexpected issue"),
+          exchange: () => Effect.die("Unexpected exchange"),
+        }),
+        Layer.succeed(Connectivity, {
+          status: Effect.succeed("online" as const),
+          changes: Stream.never,
+        }),
+        Layer.succeed(ConnectionWakeups, { changes: Stream.never }),
+        Layer.succeed(ClientPresentation, {
+          metadata: {
+            label: "Test Device",
+            surface: "mobile",
+          },
+        }),
+        Layer.mock(ManagedRelayDpopSigner)({}),
+        Layer.mock(ConnectionDriver)({
+          connect: ({ target: routeTarget }) =>
+            Effect.gen(function* () {
+              const queued = yield* Queue.take(nextLeases);
+              const authorization: TeamHostHttpAuthorization = {
+                _tag: "TeamHost",
+                permissions: queued.permissions,
+                expiresAtEpochMs: queued.expiresAtEpochMs,
+                valid: Effect.suspend(() =>
+                  Deferred.isDoneUnsafe(queued.leaseEnded)
+                    ? Effect.fail(
+                        new ConnectionTransientError({
+                          reason: "session-pending",
+                          detail: "Fixture lease ended.",
+                        }),
+                      )
+                    : Effect.void,
+                ),
+                ended: Deferred.await(queued.leaseEnded),
+                release: Effect.void,
+                deny: () => Effect.void,
+                request: () => Effect.die("Unexpected HTTP request"),
+              };
+              const prepared: PreparedConnection = {
+                target: routeTarget,
+                environmentId,
+                label: "Fixture Host",
+                httpBaseUrl: origin,
+                socketUrl: "wss://host.example.test",
+                httpAuthorization: authorization,
+              };
+              const session: RpcSession = {
+                client: {
+                  [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: () =>
+                    queued.shellItems === undefined
+                      ? Stream.never
+                      : Stream.fromQueue(queued.shellItems),
+                  [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: () =>
+                    queued.threadItems === undefined
+                      ? Stream.never
+                      : Stream.fromQueue(queued.threadItems),
+                  ...(options?.rpcReadThreadTools === undefined
+                    ? {}
+                    : { [THREAD_TOOLS_READ_METHOD]: options.rpcReadThreadTools }),
+                } as unknown as RpcSession["client"],
+                initialConfig: Effect.succeed({
+                  environment: { capabilities: queued.capabilities },
+                } as never),
+                subscribeServerConfig: () => Stream.never,
+                ready: Effect.void,
+                probe: Effect.void,
+                inboundFrames: Effect.succeed(0),
+                closed: Deferred.await(queued.leaseEnded),
+              };
+              yield* Deferred.succeed(queued.opened, { session, prepared, authorization });
+              return { prepared, session, refusedRouteIds: [] };
+            }),
+        }),
+      );
+
+      const teamHostServiceLayer = Layer.provide(teamHostConnectionsLayer, deps);
+      const runtime = Atom.runtime(
+        Layer.merge(
+          Layer.succeed(
+            SecureRandom.SecureRandom,
+            SecureRandom.make((size) => new Uint8Array(size)),
+          ),
+          teamHostServiceLayer,
+        ),
+      );
+      const settings = createTeamHostSettings(
+        runtime,
+        "mobile",
+        options?.readThreadTools === undefined
+          ? undefined
+          : { readThreadTools: options.readThreadTools },
+      );
+      yield* AtomRegistry.mount(registry, settings.view);
+      type View = NonNullable<Atom.Type<typeof settings.view>>;
+      const when = (predicate: (view: View) => boolean) =>
+        AtomRegistry.toStream(registry, settings.view).pipe(
+          Stream.filter((view): view is View => view !== null && predicate(view)),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+      return { registry, settings, queueLease, when };
+    },
+  );
+
   it.effect(
-    "reads thread tools lazily for viewer and trusted-operator profiles, gates legacy servers, and drops live state on disconnect or close",
+    "clears settled Team Host tools samples on expiry, same-profile renewal, profile replacement, and disconnect with real follow",
     () =>
       Effect.gen(function* () {
-        const snapshot: ThreadToolsSnapshot = {
-          ...threadToolsReadFixtures.scopedDirect.state.snapshot,
-          threadId: v2ThreadId,
+        const readCalls: Array<{
+          readonly threadId: string;
+          readonly session: unknown;
+          readonly prepared: unknown;
+          readonly authorization: unknown;
+        }> = [];
+        let nextSnapshot: ThreadToolsSnapshot = {
+          ...threadToolsReadFixtures.teamViewer.state.snapshot,
+          sampledAt: 1_700_000_001_000,
         };
-        const serverConfig = {
-          environment: {
-            capabilities: { threadToolsReadVersion: 1 },
-          },
-          settings: DEFAULT_SERVER_SETTINGS,
-        } as unknown as ServerConfig;
-        const {
-          registry,
-          settings,
-          setConnection,
-          closed,
-          when,
-          waitForDirectory,
-          readToolsCalls,
-          getInitialConfigCalls,
-        } = yield* setup({
-          serverConfig,
-          readThreadTools: () => Effect.succeed(snapshot),
+        const readThreadTools: TeamHostThreadToolsReader = ({
+          threadId,
+          session,
+          prepared,
+          authorization,
+        }) =>
+          Effect.sync(() => {
+            readCalls.push({
+              threadId,
+              session,
+              prepared,
+              authorization,
+            });
+            return { status: "ready", snapshot: nextSnapshot };
+          });
+
+        const { registry, settings, queueLease, when } = yield* setupRealTeamHostTools({
+          readThreadTools,
         });
-        const listed = (yield* waitForDirectory()).rows[0]!;
-        yield* Effect.promise(() => settings.connect(registry, listed.target));
-        const viewerRow = (yield* when((view) => view.rows[0]?.activeProfile === "viewer"))
+        const lease1 = yield* queueLease({
+          permissions: viewerAccess.permissions,
+          expiresAtEpochMs: 10_000,
+        });
+        const listed = (yield* when((view) => view.status === "ready" && view.rows.length === 1))
           .rows[0]!;
-        const viewerWorkspace = settings.workspace(registry, viewerRow)!;
+        yield* Effect.promise(() => settings.connect(registry, listed.target));
+        const row1 = (yield* when(
+          (view) => view.rows[0]?.phase === "connected" && view.rows[0]?.activeProfile === "viewer",
+        )).rows[0]!;
+        const handle = row1.handle!;
+        const opened1 = yield* Deferred.await(lease1.opened);
+        const workspace1 = settings.workspace(registry, row1)!;
 
-        // Collapsed tools must cause zero initialConfig reads and zero RPCs.
-        const collapsedAtom = viewerWorkspace.tools(v2ThreadId, false);
-        yield* AtomRegistry.mount(registry, collapsedAtom);
-        expect(registry.get(collapsedAtom)).toEqual({ status: "collapsed" });
-        expect(getInitialConfigCalls()).toBe(0);
-        expect(readToolsCalls).toHaveLength(0);
+        // Collapsed view issues zero reads.
+        expect(registry.get(workspace1.tools(v2ThreadId, false))).toEqual({ status: "collapsed" });
+        expect(readCalls).toEqual([]);
 
-        // Expanding on viewer reads once through handle.run with Team Host authorization.
-        const viewerExpandedAtom = viewerWorkspace.tools(v2ThreadId, true);
-        const unmountViewer = registry.mount(viewerExpandedAtom);
-        const viewerReady = yield* AtomRegistry.toStream(registry, viewerExpandedAtom).pipe(
+        // Expanding runs exactly one read pinned to the captured session and prepared authorization.
+        const toolsAtom1 = workspace1.tools(v2ThreadId, true);
+        yield* AtomRegistry.mount(registry, toolsAtom1);
+        const ready1 = yield* AtomRegistry.toStream(registry, toolsAtom1).pipe(
           Stream.filter((state) => state.status === "ready"),
           Stream.runHead,
           Effect.map(Option.getOrThrow),
         );
-        expect(viewerReady.status).toBe("ready");
-        if (viewerReady.status === "ready") {
-          expect(viewerReady.snapshot.provider).toEqual({ visibility: "restricted" });
-        }
-        expect(readToolsCalls).toEqual([{ generation: 1, input: { threadId: v2ThreadId } }]);
-
-        // Dropping transport leaves live ready state immediately without firing a wire call.
-        yield* setConnection({
-          ...firstConnection,
-          access: null,
-          connection: { ...firstConnection.connection, phase: "connecting" },
+        expect(ready1.status === "ready" ? ready1.snapshot.sampledAt : null).toBe(
+          1_700_000_001_000,
+        );
+        expect(readCalls).toHaveLength(1);
+        expect(readCalls[0]).toEqual({
+          threadId: v2ThreadId,
+          session: opened1.session,
+          prepared: opened1.prepared,
+          authorization: opened1.authorization,
         });
-        const disconnectedState = yield* AtomRegistry.toStream(registry, viewerExpandedAtom).pipe(
+
+        // Lease expiry clears the mounted sample immediately and blocks old-lease work.
+        yield* lease1.expire();
+        yield* when((view) => view.rows[0]?.state?.access === null);
+        const afterExpiry = yield* AtomRegistry.toStream(registry, toolsAtom1).pipe(
           Stream.filter((state) => state.status !== "ready"),
           Stream.runHead,
           Effect.map(Option.getOrThrow),
         );
-        expect(disconnectedState.status).toBe("error");
-        expect(readToolsCalls).toHaveLength(1);
-        unmountViewer();
+        expect(afterExpiry).toEqual({ status: "loading" });
+        expect(yield* Effect.isSuccess(handle.run(Effect.void))).toBe(false);
+        expect(readCalls).toHaveLength(1);
 
-        // Upgrading to trusted-operator gets a fresh workspace & tools slot and reads once.
-        yield* setConnection({
-          ...firstConnection,
-          access: operatorAccess,
-          connection: { ...firstConnection.connection, generation: 2 },
+        // Same-profile renewal keeps workspace.key for the open thread, but issues a fresh tools atom and fresh read.
+        nextSnapshot = {
+          ...threadToolsReadFixtures.teamViewer.state.snapshot,
+          sampledAt: 1_700_000_002_000,
+        };
+        const lease2 = yield* queueLease({
+          permissions: viewerAccess.permissions,
+          expiresAtEpochMs: 20_000,
         });
-        const operatorRow = (yield* when(
-          (view) => view.rows[0]?.activeProfile === "trusted-operator",
+        yield* handle.retry;
+        const row2 = (yield* when(
+          (view) =>
+            view.rows[0]?.phase === "connected" &&
+            view.rows[0]?.state?.connection.generation === 2 &&
+            view.rows[0]?.activeProfile === "viewer",
         )).rows[0]!;
-        const operatorWorkspace = settings.workspace(registry, operatorRow)!;
-        const operatorExpandedAtom = operatorWorkspace.tools(v2ThreadId, true);
-        const unmountOperator = registry.mount(operatorExpandedAtom);
-        const operatorReady = yield* AtomRegistry.toStream(registry, operatorExpandedAtom).pipe(
+        const opened2 = yield* Deferred.await(lease2.opened);
+        const workspace2 = settings.workspace(registry, row2)!;
+        expect(workspace2.key).toBe(workspace1.key);
+        const toolsAtom2 = workspace2.tools(v2ThreadId, true);
+        expect(toolsAtom2).not.toBe(toolsAtom1);
+        // The old lease's atom must remain cleared and never serve Lease 1's sample.
+        expect(registry.get(toolsAtom1)).toEqual({ status: "loading" });
+        yield* AtomRegistry.mount(registry, toolsAtom2);
+        const ready2 = yield* AtomRegistry.toStream(registry, toolsAtom2).pipe(
           Stream.filter((state) => state.status === "ready"),
           Stream.runHead,
           Effect.map(Option.getOrThrow),
         );
-        expect(operatorReady.status).toBe("ready");
-        expect(readToolsCalls).toHaveLength(2);
-        expect(readToolsCalls[1]).toEqual({ generation: 2, input: { threadId: v2ThreadId } });
+        expect(ready2.status === "ready" ? ready2.snapshot.sampledAt : null).toBe(
+          1_700_000_002_000,
+        );
+        expect(readCalls).toHaveLength(2);
+        expect(readCalls[1]).toEqual({
+          threadId: v2ThreadId,
+          session: opened2.session,
+          prepared: opened2.prepared,
+          authorization: opened2.authorization,
+        });
 
-        // Closing the Team Host handle drops cached tools data immediately.
-        yield* setConnection(closed);
-        const closedState = yield* AtomRegistry.toStream(registry, operatorExpandedAtom).pipe(
-          Stream.filter((state) => state.status === "forbidden"),
+        // Profile replacement clears Lease 2's settled atom and binds Lease 3 to its own atom and session.
+        nextSnapshot = {
+          ...threadToolsReadFixtures.teamOperator.state.snapshot,
+          sampledAt: 1_700_000_003_000,
+        };
+        const lease3 = yield* queueLease({
+          permissions: operatorAccess.permissions,
+          expiresAtEpochMs: 30_000,
+        });
+        yield* lease2.expire();
+        yield* when((view) => view.rows[0]?.state?.access === null);
+        const clearedAfterLease2 = yield* AtomRegistry.toStream(registry, toolsAtom2).pipe(
+          Stream.filter((state) => state.status !== "ready"),
           Stream.runHead,
           Effect.map(Option.getOrThrow),
         );
-        expect(closedState).toEqual({ status: "forbidden" });
-        unmountOperator();
+        expect(clearedAfterLease2).toEqual({ status: "loading" });
+        yield* handle.retry;
+        const row3 = (yield* when(
+          (view) =>
+            view.rows[0]?.phase === "connected" &&
+            view.rows[0]?.activeProfile === "trusted-operator",
+        )).rows[0]!;
+        const opened3 = yield* Deferred.await(lease3.opened);
+        const workspace3 = settings.workspace(registry, row3)!;
+        expect(workspace3.key).not.toBe(workspace2.key);
+        const toolsAtom3 = workspace3.tools(v2ThreadId, true);
+        expect(toolsAtom3).not.toBe(toolsAtom2);
+        expect(registry.get(toolsAtom2)).toEqual({ status: "loading" });
+        yield* AtomRegistry.mount(registry, toolsAtom3);
+        const ready3 = yield* AtomRegistry.toStream(registry, toolsAtom3).pipe(
+          Stream.filter((state) => state.status === "ready"),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        expect(ready3.status === "ready" ? ready3.snapshot.sampledAt : null).toBe(
+          1_700_000_003_000,
+        );
+        expect(readCalls).toHaveLength(3);
+        expect(readCalls[2]).toEqual({
+          threadId: v2ThreadId,
+          session: opened3.session,
+          prepared: opened3.prepared,
+          authorization: opened3.authorization,
+        });
+
+        // Disconnect clears the mounted atom and leaves no retained snapshot.
+        yield* handle.disconnect;
+        const afterDisconnect = yield* AtomRegistry.toStream(registry, toolsAtom3).pipe(
+          Stream.filter((state) => state.status === "error"),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        expect(afterDisconnect).toEqual({ status: "error", reason: "unavailable" });
+        expect(readCalls).toHaveLength(3);
+
+        // Older host without threadToolsReadVersion: 1 reports unsupported without invoking readThreadTools.
+        const legacySetup = yield* setupRealTeamHostTools({ readThreadTools });
+        yield* legacySetup.queueLease({
+          permissions: viewerAccess.permissions,
+          capabilities: {},
+        });
+        const legacyListed = (yield* legacySetup.when(
+          (view) => view.status === "ready" && view.rows.length === 1,
+        )).rows[0]!;
+        yield* Effect.promise(() =>
+          legacySetup.settings.connect(legacySetup.registry, legacyListed.target),
+        );
+        const legacyRow = (yield* legacySetup.when((view) => view.rows[0]?.phase === "connected"))
+          .rows[0]!;
+        const legacyToolsAtom = legacySetup.settings
+          .workspace(legacySetup.registry, legacyRow)!
+          .tools(v2ThreadId, true);
+        yield* AtomRegistry.mount(legacySetup.registry, legacyToolsAtom);
+        const legacyState = yield* AtomRegistry.toStream(
+          legacySetup.registry,
+          legacyToolsAtom,
+        ).pipe(
+          Stream.filter((state) => state.status === "unsupported"),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        expect(legacyState).toEqual({ status: "unsupported" });
+        expect(readCalls).toHaveLength(3);
+
+        // Default production reader invokes orchestration.readThreadTools on the Team Host session.
+        const rpcInputs: Array<ThreadToolsReadInput> = [];
+        const rpcSnapshot: ThreadToolsSnapshot = {
+          ...threadToolsReadFixtures.teamViewer.state.snapshot,
+          threadId: v2ThreadId,
+        };
+        const defaultRpcSetup = yield* setupRealTeamHostTools({
+          rpcReadThreadTools: (input) =>
+            Effect.sync(() => {
+              rpcInputs.push(input);
+              return rpcSnapshot;
+            }),
+        });
+        yield* defaultRpcSetup.queueLease({ permissions: viewerAccess.permissions });
+        const rpcListed = (yield* defaultRpcSetup.when(
+          (view) => view.status === "ready" && view.rows.length === 1,
+        )).rows[0]!;
+        yield* Effect.promise(() =>
+          defaultRpcSetup.settings.connect(defaultRpcSetup.registry, rpcListed.target),
+        );
+        const rpcRow = (yield* defaultRpcSetup.when((view) => view.rows[0]?.phase === "connected"))
+          .rows[0]!;
+        const rpcToolsAtom = defaultRpcSetup.settings
+          .workspace(defaultRpcSetup.registry, rpcRow)!
+          .tools(v2ThreadId, true);
+        yield* AtomRegistry.mount(defaultRpcSetup.registry, rpcToolsAtom);
+        const rpcReady = yield* AtomRegistry.toStream(defaultRpcSetup.registry, rpcToolsAtom).pipe(
+          Stream.filter((state) => state.status === "ready"),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        expect(rpcReady).toEqual({ status: "ready", snapshot: rpcSnapshot });
+        expect(rpcInputs).toEqual([{ threadId: v2ThreadId }]);
       }),
   );
 
-  it.effect("gates legacy team host servers without threadToolsReadVersion", () =>
-    Effect.gen(function* () {
-      const legacyConfig = {
-        environment: { capabilities: {} },
-        settings: DEFAULT_SERVER_SETTINGS,
-      } as unknown as ServerConfig;
-      const { registry, settings, when, waitForDirectory, readToolsCalls } = yield* setup({
-        serverConfig: legacyConfig,
-        readThreadTools: () => Effect.die("Unexpected readThreadTools on legacy team host"),
-      });
-      const listed = (yield* waitForDirectory()).rows[0]!;
-      yield* Effect.promise(() => settings.connect(registry, listed.target));
-      const viewerRow = (yield* when((view) => view.rows[0]?.activeProfile === "viewer")).rows[0]!;
-      const workspace = settings.workspace(registry, viewerRow)!;
-      const expandedAtom = workspace.tools(v2ThreadId, true);
-      yield* AtomRegistry.mount(registry, expandedAtom);
-      const state = yield* AtomRegistry.toStream(registry, expandedAtom).pipe(
-        Stream.filter((entry) => entry.status === "unsupported"),
-        Stream.runHead,
-        Effect.map(Option.getOrThrow),
-      );
-      expect(state).toEqual({ status: "unsupported" });
-      expect(readToolsCalls).toHaveLength(0);
-    }),
+  it.effect(
+    "drops deferred Team Host tools reads across expiry, same-profile renewal, profile replacement, and disconnect with real follow",
+    () =>
+      Effect.gen(function* () {
+        interface InFlightRead {
+          readonly threadId: string;
+          readonly session: unknown;
+          readonly prepared: unknown;
+          readonly authorization: unknown;
+          readonly finish: Deferred.Deferred<{
+            readonly status: "ready";
+            readonly snapshot: ThreadToolsSnapshot;
+          }>;
+        }
+        const started = yield* Queue.unbounded<InFlightRead>();
+        const readThreadTools: TeamHostThreadToolsReader = ({
+          threadId,
+          session,
+          prepared,
+          authorization,
+        }) =>
+          Effect.gen(function* () {
+            const finish = yield* Deferred.make<{
+              readonly status: "ready";
+              readonly snapshot: ThreadToolsSnapshot;
+            }>();
+            yield* Queue.offer(started, {
+              threadId,
+              session,
+              prepared,
+              authorization,
+              finish,
+            });
+            return yield* Deferred.await(finish);
+          });
+
+        const { registry, settings, queueLease, when } = yield* setupRealTeamHostTools({
+          readThreadTools,
+        });
+        const lease1 = yield* queueLease({
+          permissions: viewerAccess.permissions,
+          expiresAtEpochMs: 10_000,
+        });
+        const listed = (yield* when((view) => view.status === "ready" && view.rows.length === 1))
+          .rows[0]!;
+        yield* Effect.promise(() => settings.connect(registry, listed.target));
+        const row1 = (yield* when(
+          (view) => view.rows[0]?.phase === "connected" && view.rows[0]?.activeProfile === "viewer",
+        )).rows[0]!;
+        const handle = row1.handle!;
+        const opened1 = yield* Deferred.await(lease1.opened);
+        const toolsAtom1 = settings.workspace(registry, row1)!.tools(v2ThreadId, true);
+        yield* AtomRegistry.mount(registry, toolsAtom1);
+        const inFlight1 = yield* Queue.take(started);
+        expect(inFlight1.session).toBe(opened1.session);
+        expect(inFlight1.prepared).toBe(opened1.prepared);
+        expect(inFlight1.authorization).toBe(opened1.authorization);
+        expect(registry.get(toolsAtom1)).toEqual({ status: "loading" });
+
+        // Expire Lease 1 before its deferred read settles, then resolve the deferred read late.
+        yield* lease1.expire();
+        yield* when((view) => view.rows[0]?.state?.access === null);
+        yield* Deferred.succeed(inFlight1.finish, {
+          status: "ready",
+          snapshot: {
+            ...threadToolsReadFixtures.teamViewer.state.snapshot,
+            sampledAt: 1_700_000_011_000,
+          },
+        });
+        expect(yield* Effect.isSuccess(handle.run(Effect.void))).toBe(false);
+        expect(registry.get(toolsAtom1)).toEqual({ status: "loading" });
+
+        // Same-profile renewal: start a deferred read on Lease 2, then expire and renew same profile to Lease 3.
+        const lease2 = yield* queueLease({
+          permissions: viewerAccess.permissions,
+          expiresAtEpochMs: 20_000,
+        });
+        yield* handle.retry;
+        const row2 = (yield* when(
+          (view) =>
+            view.rows[0]?.phase === "connected" &&
+            view.rows[0]?.state?.connection.generation === 2 &&
+            view.rows[0]?.activeProfile === "viewer",
+        )).rows[0]!;
+        const opened2 = yield* Deferred.await(lease2.opened);
+        const toolsAtom2 = settings.workspace(registry, row2)!.tools(v2ThreadId, true);
+        expect(toolsAtom2).not.toBe(toolsAtom1);
+        yield* AtomRegistry.mount(registry, toolsAtom2);
+        const inFlight2 = yield* Queue.take(started);
+        expect(inFlight2.session).toBe(opened2.session);
+        expect(inFlight2.prepared).toBe(opened2.prepared);
+        expect(inFlight2.authorization).toBe(opened2.authorization);
+
+        const lease3 = yield* queueLease({
+          permissions: viewerAccess.permissions,
+          expiresAtEpochMs: 30_000,
+        });
+        yield* lease2.expire();
+        yield* when((view) => view.rows[0]?.state?.access === null);
+        yield* handle.retry;
+        const row3 = (yield* when(
+          (view) =>
+            view.rows[0]?.phase === "connected" &&
+            view.rows[0]?.state?.connection.generation === 3 &&
+            view.rows[0]?.activeProfile === "viewer",
+        )).rows[0]!;
+        const opened3 = yield* Deferred.await(lease3.opened);
+        // Late completion from Lease 2 must never leak into toolsAtom2 or Lease 3.
+        yield* Deferred.succeed(inFlight2.finish, {
+          status: "ready",
+          snapshot: {
+            ...threadToolsReadFixtures.teamViewer.state.snapshot,
+            sampledAt: 1_700_000_012_000,
+          },
+        });
+        expect(yield* Effect.isSuccess(handle.run(Effect.void))).toBe(true);
+        expect(registry.get(toolsAtom2)).toEqual({ status: "loading" });
+
+        // Start a deferred read on Lease 3 (viewer), then replace profile with Lease 4 (trusted-operator).
+        const toolsAtom3 = settings.workspace(registry, row3)!.tools(v2ThreadId, true);
+        expect(toolsAtom3).not.toBe(toolsAtom2);
+        yield* AtomRegistry.mount(registry, toolsAtom3);
+        const inFlight3 = yield* Queue.take(started);
+        expect(inFlight3.session).toBe(opened3.session);
+        expect(inFlight3.prepared).toBe(opened3.prepared);
+        expect(inFlight3.authorization).toBe(opened3.authorization);
+
+        const lease4 = yield* queueLease({
+          permissions: operatorAccess.permissions,
+          expiresAtEpochMs: 40_000,
+        });
+        yield* lease3.expire();
+        yield* when((view) => view.rows[0]?.state?.access === null);
+        yield* handle.retry;
+        const row4 = (yield* when(
+          (view) =>
+            view.rows[0]?.phase === "connected" &&
+            view.rows[0]?.activeProfile === "trusted-operator",
+        )).rows[0]!;
+        const opened4 = yield* Deferred.await(lease4.opened);
+        // Late completion from Lease 3 (viewer) must never leak.
+        yield* Deferred.succeed(inFlight3.finish, {
+          status: "ready",
+          snapshot: {
+            ...threadToolsReadFixtures.teamViewer.state.snapshot,
+            sampledAt: 1_700_000_013_000,
+          },
+        });
+        expect(yield* Effect.isSuccess(handle.run(Effect.void))).toBe(true);
+        expect(registry.get(toolsAtom3)).toEqual({ status: "loading" });
+
+        // Lease 4's own deferred read settles cleanly when resolved on the active lease, and clears on disconnect.
+        const toolsAtom4 = settings.workspace(registry, row4)!.tools(v2ThreadId, true);
+        expect(toolsAtom4).not.toBe(toolsAtom3);
+        yield* AtomRegistry.mount(registry, toolsAtom4);
+        const inFlight4 = yield* Queue.take(started);
+        expect(inFlight4.session).toBe(opened4.session);
+        expect(inFlight4.prepared).toBe(opened4.prepared);
+        expect(inFlight4.authorization).toBe(opened4.authorization);
+        yield* Deferred.succeed(inFlight4.finish, {
+          status: "ready",
+          snapshot: {
+            ...threadToolsReadFixtures.teamOperator.state.snapshot,
+            sampledAt: 1_700_000_014_000,
+          },
+        });
+        const ready4 = yield* AtomRegistry.toStream(registry, toolsAtom4).pipe(
+          Stream.filter((state) => state.status === "ready"),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        expect(ready4.status === "ready" ? ready4.snapshot.sampledAt : null).toBe(
+          1_700_000_014_000,
+        );
+
+        yield* handle.disconnect;
+        const disconnectedState = yield* AtomRegistry.toStream(registry, toolsAtom4).pipe(
+          Stream.filter((state) => state.status === "error"),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        expect(disconnectedState).toEqual({ status: "error", reason: "unavailable" });
+      }),
+  );
+
+  it.effect(
+    "uses one Team Host policy-summary observer across badge and expanded read, invalidating on removal in either order while leaving legacy omission untouched",
+    () =>
+      Effect.gen(function* () {
+        const browserOff: ToolkitPolicySummary = {
+          version: 1,
+          revision: 2,
+          off: ["browser"],
+          unknownOffCount: 0,
+          restrictedWork: "active",
+        };
+        const emptySummary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 1,
+          off: [],
+          unknownOffCount: 0,
+          restrictedWork: "inactive",
+        };
+        const threadWithSummary = (summary: ToolkitPolicySummary | undefined) =>
+          ({
+            ...v2Projection.thread,
+            ...(summary === undefined ? {} : { toolkitPolicySummary: summary }),
+          }) as typeof v2Projection.thread;
+        const shellThreadWithSummary = (summary: ToolkitPolicySummary | undefined) =>
+          ({
+            ...v2ThreadShell,
+            ...(summary === undefined ? {} : { toolkitPolicySummary: summary }),
+          }) as typeof v2ThreadShell;
+        const snapshotFor = (sampledAt: number): ThreadToolsSnapshot => ({
+          ...threadToolsReadFixtures.teamViewer.state.snapshot,
+          sampledAt,
+        });
+
+        const runRemovalOrderCase = Effect.fn("TestTeamHostSettings.runRemovalOrderCase")(
+          function* (input: {
+            readonly initialSummary: ToolkitPolicySummary;
+            readonly order: "shell-first" | "detail-first";
+          }) {
+            const shellItems = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
+            const threadItems = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+            let readCount = 0;
+            let pendingRead: Deferred.Deferred<{
+              readonly status: "ready";
+              readonly snapshot: ThreadToolsSnapshot;
+            }> | null = null;
+            const startedReads = yield* Queue.unbounded<number>();
+            const readThreadTools: TeamHostThreadToolsReader = () =>
+              Effect.gen(function* () {
+                const call = ++readCount;
+                yield* Queue.offer(startedReads, call);
+                if (pendingRead !== null) {
+                  const gate = pendingRead;
+                  pendingRead = null;
+                  return yield* Deferred.await(gate);
+                }
+                return { status: "ready", snapshot: snapshotFor(1_700_000_000_000 + call * 1_000) };
+              });
+
+            const { registry, settings, queueLease, when } = yield* setupRealTeamHostTools({
+              readThreadTools,
+            });
+            yield* queueLease({
+              permissions: viewerAccess.permissions,
+              shellItems,
+              threadItems,
+            });
+            const listed = (yield* when(
+              (view) => view.status === "ready" && view.rows.length === 1,
+            )).rows[0]!;
+            yield* Effect.promise(() => settings.connect(registry, listed.target));
+            const row = (yield* when((view) => view.rows[0]?.phase === "connected")).rows[0]!;
+            const workspace = settings.workspace(registry, row)!;
+
+            // Publish initial summary in both streams at sequence 10.
+            yield* Queue.offer(shellItems, {
+              kind: "snapshot",
+              snapshot: {
+                ...v2ShellSnapshot,
+                snapshotSequence: 10,
+                threads: [shellThreadWithSummary(input.initialSummary)],
+              },
+            });
+            yield* Queue.offer(threadItems, {
+              kind: "snapshot",
+              snapshotSequence: 10,
+              projection: {
+                ...v2Projection,
+                thread: threadWithSummary(input.initialSummary),
+              },
+            });
+            yield* AtomRegistry.mount(registry, workspace.shell);
+            yield* AtomRegistry.mount(registry, workspace.thread(v2ThreadId));
+
+            const summaryAtom = workspace.toolsSummary(v2ThreadId);
+            expect(summaryAtom).toBeDefined();
+            yield* AtomRegistry.mount(registry, summaryAtom);
+            const initialObs = yield* AtomRegistry.toStream(registry, summaryAtom).pipe(
+              Stream.filter((obs) => obs.present),
+              Stream.runHead,
+              Effect.map(Option.getOrThrow),
+            );
+            expect(initialObs.summary).toEqual(input.initialSummary);
+            expect(initialObs.removalCount).toBe(0);
+
+            // Settle expanded Tools read for the initial summary.
+            const toolsAtom = workspace.tools(v2ThreadId, true);
+            yield* AtomRegistry.mount(registry, toolsAtom);
+            const firstReady = yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+              Stream.filter((state) => state.status === "ready"),
+              Stream.runHead,
+              Effect.map(Option.getOrThrow),
+            );
+            expect(yield* Queue.take(startedReads)).toBe(1);
+            expect(firstReady.status === "ready" ? firstReady.snapshot.sampledAt : null).toBe(
+              1_700_000_001_000,
+            );
+
+            // Unrelated streaming message event at seq 11 with same summary must not invalidate.
+            yield* Queue.offer(threadItems, {
+              kind: "event",
+              sequence: 11,
+              event: {
+                id: EventId.make("evt-msg-11"),
+                type: "message.updated",
+                threadId: v2ThreadId,
+                occurredAt: v2Now,
+                payload: {
+                  id: MessageId.make("stream-msg-1"),
+                  threadId: v2ThreadId,
+                  runId: null,
+                  nodeId: null,
+                  role: "assistant",
+                  text: "Streaming update",
+                  streaming: true,
+                  createdBy: "agent",
+                  creationSource: "server",
+                  createdAt: v2Now,
+                  updatedAt: v2Now,
+                  attachments: [],
+                },
+              },
+            });
+            yield* AtomRegistry.toStream(registry, workspace.thread(v2ThreadId)).pipe(
+              Stream.filter(
+                (result) => result._tag === "Success" && (result.value?.messages.length ?? 0) === 1,
+              ),
+              Stream.runHead,
+            );
+            expect(readCount).toBe(1);
+
+            // Publish removal on the first stream at sequence 20 while the other stream stays at seq 10/11.
+            if (input.order === "shell-first") {
+              yield* Queue.offer(shellItems, {
+                kind: "thread.updated",
+                sequence: 20,
+                location: "active",
+                thread: shellThreadWithSummary(undefined),
+              });
+            } else {
+              yield* Queue.offer(threadItems, {
+                kind: "event",
+                sequence: 20,
+                event: {
+                  id: EventId.make("evt-meta-20"),
+                  type: "thread.metadata-updated",
+                  threadId: v2ThreadId,
+                  occurredAt: v2Now,
+                  payload: threadWithSummary(undefined),
+                },
+              });
+            }
+
+            // Observer clears badge immediately, increments removalCount, and invalidates the settled sample.
+            const removedObs = yield* AtomRegistry.toStream(registry, summaryAtom).pipe(
+              Stream.filter((obs) => !obs.present && obs.removalCount === 1),
+              Stream.runHead,
+              Effect.map(Option.getOrThrow),
+            );
+            expect(removedObs.summary).toBeUndefined();
+            expect(removedObs.hasObservedSummary).toBe(true);
+            expect(yield* Queue.take(startedReads)).toBe(2);
+            const refreshedFromSettled = yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+              Stream.filter(
+                (state) =>
+                  state.status === "ready" && state.snapshot.sampledAt === 1_700_000_002_000,
+              ),
+              Stream.runHead,
+              Effect.map(Option.getOrThrow),
+            );
+            expect(
+              refreshedFromSettled.status === "ready"
+                ? refreshedFromSettled.snapshot.sampledAt
+                : null,
+            ).toBe(1_700_000_002_000);
+
+            // Second stream catches up at sequence 20: no duplicate removal or extra read.
+            if (input.order === "shell-first") {
+              yield* Queue.offer(threadItems, {
+                kind: "event",
+                sequence: 20,
+                event: {
+                  id: EventId.make("evt-meta-20-catchup"),
+                  type: "thread.metadata-updated",
+                  threadId: v2ThreadId,
+                  occurredAt: v2Now,
+                  payload: threadWithSummary(undefined),
+                },
+              });
+            } else {
+              yield* Queue.offer(shellItems, {
+                kind: "thread.updated",
+                sequence: 20,
+                location: "active",
+                thread: shellThreadWithSummary(undefined),
+              });
+            }
+            yield* Effect.isSuccess(row.handle!.run(Effect.void));
+            expect(registry.get(summaryAtom).removalCount).toBe(1);
+            expect(readCount).toBe(2);
+
+            // Re-publish a summary at seq 25 with a deferred read, then remove it at seq 30:
+            // late completion of the pre-removal read (sampledAt 999) must be rejected.
+            const reappliedSummary: ToolkitPolicySummary = {
+              ...input.initialSummary,
+              revision: input.initialSummary.revision + 1,
+            };
+            const obsoleteGate = yield* Deferred.make<{
+              readonly status: "ready";
+              readonly snapshot: ThreadToolsSnapshot;
+            }>();
+            pendingRead = obsoleteGate;
+            yield* Queue.offer(shellItems, {
+              kind: "thread.updated",
+              sequence: 25,
+              location: "active",
+              thread: shellThreadWithSummary(reappliedSummary),
+            });
+            yield* Queue.offer(threadItems, {
+              kind: "event",
+              sequence: 25,
+              event: {
+                id: EventId.make("evt-meta-25"),
+                type: "thread.metadata-updated",
+                threadId: v2ThreadId,
+                occurredAt: v2Now,
+                payload: threadWithSummary(reappliedSummary),
+              },
+            });
+            expect(yield* Queue.take(startedReads)).toBe(3);
+
+            if (input.order === "shell-first") {
+              yield* Queue.offer(shellItems, {
+                kind: "thread.updated",
+                sequence: 30,
+                location: "active",
+                thread: shellThreadWithSummary(undefined),
+              });
+            } else {
+              yield* Queue.offer(threadItems, {
+                kind: "event",
+                sequence: 30,
+                event: {
+                  id: EventId.make("evt-meta-30"),
+                  type: "thread.metadata-updated",
+                  threadId: v2ThreadId,
+                  occurredAt: v2Now,
+                  payload: threadWithSummary(undefined),
+                },
+              });
+            }
+            yield* AtomRegistry.toStream(registry, summaryAtom).pipe(
+              Stream.filter((obs) => !obs.present && obs.removalCount === 2),
+              Stream.runHead,
+            );
+            yield* Deferred.succeed(obsoleteGate, {
+              status: "ready" as const,
+              snapshot: snapshotFor(999),
+            });
+            expect(yield* Queue.take(startedReads)).toBe(4);
+            const refreshedAfterDeferredRemoval = yield* AtomRegistry.toStream(
+              registry,
+              toolsAtom,
+            ).pipe(
+              Stream.filter(
+                (state) =>
+                  state.status === "ready" && state.snapshot.sampledAt === 1_700_000_004_000,
+              ),
+              Stream.runHead,
+              Effect.map(Option.getOrThrow),
+            );
+            expect(
+              refreshedAfterDeferredRemoval.status === "ready"
+                ? refreshedAfterDeferredRemoval.snapshot.sampledAt
+                : null,
+            ).toBe(1_700_000_004_000);
+            expect(readCount).toBe(4);
+          },
+        );
+
+        yield* runRemovalOrderCase({ initialSummary: browserOff, order: "shell-first" });
+        yield* runRemovalOrderCase({ initialSummary: browserOff, order: "detail-first" });
+        yield* runRemovalOrderCase({ initialSummary: emptySummary, order: "shell-first" });
+        yield* runRemovalOrderCase({ initialSummary: emptySummary, order: "detail-first" });
+
+        // Legacy destination where neither stream ever supplies toolkitPolicySummary:
+        // badge stays empty, not mistaken for removal, and settled sample is not invalidated.
+        const legacyShell = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
+        const legacyThread = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+        let legacyReads = 0;
+        const legacy = yield* setupRealTeamHostTools({
+          readThreadTools: () =>
+            Effect.sync(() => ({
+              status: "ready",
+              snapshot: snapshotFor(1_700_000_100_000 + ++legacyReads * 1_000),
+            })),
+        });
+        yield* legacy.queueLease({
+          permissions: viewerAccess.permissions,
+          shellItems: legacyShell,
+          threadItems: legacyThread,
+        });
+        const legacyListed = (yield* legacy.when(
+          (view) => view.status === "ready" && view.rows.length === 1,
+        )).rows[0]!;
+        yield* Effect.promise(() => legacy.settings.connect(legacy.registry, legacyListed.target));
+        const legacyRow = (yield* legacy.when((view) => view.rows[0]?.phase === "connected"))
+          .rows[0]!;
+        const legacyWorkspace = legacy.settings.workspace(legacy.registry, legacyRow)!;
+        yield* Queue.offer(legacyShell, {
+          kind: "snapshot",
+          snapshot: { ...v2ShellSnapshot, snapshotSequence: 5, threads: [v2ThreadShell] },
+        });
+        yield* Queue.offer(legacyThread, {
+          kind: "snapshot",
+          snapshotSequence: 5,
+          projection: v2Projection,
+        });
+        yield* AtomRegistry.mount(legacy.registry, legacyWorkspace.shell);
+        yield* AtomRegistry.mount(legacy.registry, legacyWorkspace.thread(v2ThreadId));
+        const legacySummaryAtom = legacyWorkspace.toolsSummary(v2ThreadId);
+        yield* AtomRegistry.mount(legacy.registry, legacySummaryAtom);
+        const legacyToolsAtom = legacyWorkspace.tools(v2ThreadId, true);
+        yield* AtomRegistry.mount(legacy.registry, legacyToolsAtom);
+        yield* AtomRegistry.toStream(legacy.registry, legacyToolsAtom).pipe(
+          Stream.filter((state) => state.status === "ready"),
+          Stream.runHead,
+        );
+        expect(legacyReads).toBe(1);
+        expect(legacy.registry.get(legacySummaryAtom)).toMatchObject({
+          summary: undefined,
+          present: false,
+          hasObservedSummary: false,
+          removalCount: 0,
+        });
+
+        // Subsequent shell and detail updates still omitting the field never trigger removal or re-read.
+        yield* Queue.offer(legacyShell, {
+          kind: "thread.updated",
+          sequence: 10,
+          location: "active",
+          thread: { ...v2ThreadShell, title: "Updated legacy title" },
+        });
+        yield* Queue.offer(legacyThread, {
+          kind: "event",
+          sequence: 12,
+          event: {
+            id: EventId.make("evt-legacy-12"),
+            type: "thread.metadata-updated",
+            threadId: v2ThreadId,
+            occurredAt: v2Now,
+            payload: { ...v2Projection.thread, title: "Updated legacy title" },
+          },
+        });
+        yield* AtomRegistry.toStream(legacy.registry, legacyWorkspace.thread(v2ThreadId)).pipe(
+          Stream.filter(
+            (result) =>
+              result._tag === "Success" && result.value?.thread.title === "Updated legacy title",
+          ),
+          Stream.runHead,
+        );
+        expect(legacy.registry.get(legacySummaryAtom)).toMatchObject({
+          summary: undefined,
+          present: false,
+          hasObservedSummary: false,
+          removalCount: 0,
+        });
+        expect(legacyReads).toBe(1);
+      }),
   );
 });

@@ -120,7 +120,10 @@ import {
   useWorkspacePaneState,
 } from "../layout/AdaptiveWorkspaceLayout";
 import { ThreadFileNavigatorPane } from "../files/thread-file-navigator-pane";
-import { InspectorSheetContext } from "../layout/workspace-inspector-sheet";
+import {
+  InspectorSheetContext,
+  InspectorSheetOpenContext,
+} from "../layout/workspace-inspector-sheet";
 import type { InspectorContent } from "../layout/inspector-panes";
 import {
   threadDetailErrorIsCurrent,
@@ -130,6 +133,7 @@ import {
 } from "./thread-route-hydration";
 import { ThreadHeader } from "./ThreadHeader";
 import { AgentInspector } from "./AgentInspector";
+import { isAgentInspectorReadActive } from "./agentTools.logic";
 import { resumeThread } from "./resume-thread";
 import {
   useAndroidWorkspaceBack,
@@ -1235,7 +1239,7 @@ const ThreadWorkspaceInspector = memo(function ThreadWorkspaceInspector({
       />
     ) : null;
   const renderAgent = () => (
-    <AgentInspector
+    <AgentInspectorWhileVisible
       key={scopedThreadKey(environmentId, threadId)}
       threadRef={scopeThreadRef(environmentId, threadId)}
       projectPath={projectPath}
@@ -1288,4 +1292,19 @@ export function FullscreenThreadRouteScreen(
 function ThreadInspectorPreviewWhileVisible(props: Parameters<typeof ThreadInspectorPreview>[0]) {
   const { panes } = useWorkspacePaneState();
   return panes.auxiliaryPaneVisible ? <ThreadInspectorPreview {...props} /> : null;
+}
+
+/** Keeps direct Tools reads scoped to the one active inspector surface across sheet and column layouts. */
+function AgentInspectorWhileVisible(props: Parameters<typeof AgentInspector>[0]) {
+  const { panes, fileInspector } = useWorkspacePaneState();
+  const inSheet = use(InspectorSheetContext) !== null;
+  const sheetOpen = use(InspectorSheetOpenContext);
+  const active = isAgentInspectorReadActive({
+    inSheet,
+    sheetOpen,
+    columnSupported: fileInspector.supported,
+    auxiliaryPaneVisible: panes.auxiliaryPaneVisible,
+  });
+  if (!inSheet && !active) return null;
+  return <AgentInspector {...props} active={active} />;
 }

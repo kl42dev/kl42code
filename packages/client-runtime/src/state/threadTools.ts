@@ -1,17 +1,14 @@
 import {
   AuthOrchestrationReadScope,
   EnvironmentAuthorizationError,
-  EnvironmentId,
   ThreadToolsReadCapabilities,
   ThreadToolsReadError,
   ToolkitPolicySummary,
-  WS_METHODS,
   isProviderNativeSubagentThread,
   type AuthSessionState,
+  type EnvironmentId,
   type ExecutionEnvironmentCapabilities,
   type OrchestrationV2AppThread,
-  type OrchestrationV2ShellSnapshot,
-  type OrchestrationV2ThreadProjection,
   type ProjectId,
   type ScopedThreadRef,
   type ServerConfig,
@@ -31,24 +28,10 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import type { RpcClientError } from "effect/rpc";
 
-import {
-  ConnectionBlockedError,
-  type ConnectionAttemptError,
-  type PreparedConnection,
-} from "../connection/model.ts";
+import { ConnectionBlockedError, type PreparedConnection } from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
-import type {
-  TeamHostConnection,
-  TeamHostConnectionState,
-} from "../connection/teamHostConnections.ts";
-import {
-  getInitialServerConfig,
-  isAuthorizationFailure,
-  isRpcClientError,
-  requestThreadToolsRead,
-  subscribe,
-} from "../rpc/client.ts";
+import { isAuthorizationFailure, isRpcClientError, requestThreadToolsRead } from "../rpc/client.ts";
 import type { EnvironmentThreadShell, ThreadStructure } from "./models.ts";
 import {
   environmentSessionGenerationAtom,
@@ -56,10 +39,6 @@ import {
   provideAtomRuntime,
   provideSessionRpcPermissionGuard,
 } from "./runtime.ts";
-import {
-  applyServerConfigProjection,
-  type ServerConfigProjection,
-} from "./serverConfigProjection.ts";
 import { sessionDeniesScope } from "./session.ts";
 import type {
   ThreadToolsOwnerAttribution,
@@ -1167,221 +1146,5 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
         (count) => count + 1,
       );
     },
-  };
-}
-
-const teamHostServerConfigStream = subscribe(WS_METHODS.subscribeServerConfig, {}).pipe(
-  Stream.scan(
-    (): Option.Option<ServerConfigProjection> => Option.none(),
-    (projection, event) => applyServerConfigProjection(projection, event),
-  ),
-  Stream.map(Option.getOrNull),
-  Stream.changes,
-);
-
-export function createTeamHostThreadToolsAtoms<R, E>(
-  runtime: Atom.AtomRuntime<R, E>,
-  options: {
-    readonly workspaceKey: number;
-    readonly handle: TeamHostConnection;
-    readonly connectionStateAtom: Atom.Atom<TeamHostConnectionState | null>;
-    readonly shellAtom: Atom.Atom<
-      AsyncResult.AsyncResult<OrchestrationV2ShellSnapshot | null, unknown>
-    >;
-    readonly threadAtom: (
-      threadId: ThreadId,
-    ) => Atom.Atom<AsyncResult.AsyncResult<OrchestrationV2ThreadProjection | null, unknown>>;
-    readonly read?: ThreadToolsReadFn<ThreadToolsReadFailure | ConnectionAttemptError | E>;
-  },
-) {
-  const destinationId = EnvironmentId.make(`team-host:${options.workspaceKey}`);
-
-  const initialConfigByGenerationAtom = Atom.family((generation: number) =>
-    runtime
-      .atom(options.handle.run(getInitialServerConfig()))
-      .pipe(
-        Atom.setIdleTTL(0),
-        Atom.withLabel(`thread-tools:team-host-config:${options.workspaceKey}:${generation}`),
-      ),
-  );
-
-  const liveServerConfigAtom = runtime
-    .atom(options.handle.follow(teamHostServerConfigStream))
-    .pipe(
-      Atom.setIdleTTL(0),
-      Atom.withLabel(`thread-tools:team-host-config-stream:${options.workspaceKey}`),
-    );
-
-  let grantGeneration = 0;
-  let lastGrantFingerprint: string | null = null;
-  const grantStateAtom = Atom.make((get) => {
-    const state = get(options.connectionStateAtom);
-    if (state === null) {
-      return {
-        grant: "unknown" as const,
-        grantGeneration,
-        transportConnected: true,
-        connectionGeneration: null as number | null,
-      };
-    }
-    if (state.closed) {
-      const fingerprint = "closed";
-      if (fingerprint !== lastGrantFingerprint) {
-        lastGrantFingerprint = fingerprint;
-        grantGeneration += 1;
-      }
-      return {
-        grant: "forbidden" as const,
-        grantGeneration,
-        transportConnected: false,
-        connectionGeneration: null as number | null,
-      };
-    }
-    const lastFailure = state.connection.lastFailure;
-    const permissionDenied =
-      lastFailure?.reason === "permission" || lastFailure?.reason === "authentication";
-    if (state.access === null) {
-      if (permissionDenied) {
-        const fingerprint = "denied";
-        if (fingerprint !== lastGrantFingerprint) {
-          lastGrantFingerprint = fingerprint;
-          grantGeneration += 1;
-        }
-        return {
-          grant: "forbidden" as const,
-          grantGeneration,
-          transportConnected: false,
-          connectionGeneration: null as number | null,
-        };
-      }
-      return {
-        grant: "allowed" as const,
-        grantGeneration,
-        transportConnected: false,
-        connectionGeneration: null as number | null,
-      };
-    }
-    const permissions = state.access.permissions;
-    const hasRead = permissions.includes(AuthOrchestrationReadScope);
-    const fingerprint = `${state.connection.generation}:${state.access.profile}:${state.access.expiresAtEpochMs}:${[...permissions].sort().join(",")}`;
-    if (fingerprint !== lastGrantFingerprint) {
-      lastGrantFingerprint = fingerprint;
-      grantGeneration += 1;
-    }
-    return {
-      grant: (hasRead ? "allowed" : "forbidden") as ThreadToolsDirectContext["grant"],
-      grantGeneration,
-      transportConnected: state.connection.phase === "connected",
-      connectionGeneration: state.connection.generation,
-    };
-  }).pipe(
-    Atom.setIdleTTL(0),
-    Atom.withLabel(`thread-tools:team-host-grant:${options.workspaceKey}`),
-  );
-
-  const contextAtom = Atom.family((threadId: ThreadId) => {
-    const summaryTrackerAtom = Atom.make(() =>
-      createAuthoritativeToolkitPolicySummaryTracker(),
-    ).pipe(
-      Atom.setIdleTTL(0),
-      Atom.withLabel(`thread-tools:team-host-summary-tracker:${options.workspaceKey}:${threadId}`),
-    );
-    return Atom.make((get): ThreadToolsDirectContext => {
-      const { grant, grantGeneration, transportConnected, connectionGeneration } =
-        get(grantStateAtom);
-      const shellSnapshot = AsyncResult.getOrElse(get(options.shellAtom), () => null);
-      const lookupRow = (id: ThreadId) => {
-        const proj = AsyncResult.getOrElse(get(options.threadAtom(id)), () => null);
-        const shellRow = shellSnapshot?.threads.find((candidate) => candidate.id === id) ?? null;
-        return proj?.thread ?? shellRow ?? null;
-      };
-      const target = resolveThreadToolsTarget(threadId, lookupRow);
-      const targetThreadId = target.kind === "owning_thread" ? target.targetThreadId : threadId;
-      const projection =
-        target.kind === "unattributable"
-          ? null
-          : AsyncResult.getOrElse(get(options.threadAtom(targetThreadId)), () => null);
-      const shellThread =
-        target.kind === "unattributable"
-          ? null
-          : (shellSnapshot?.threads.find((candidate) => candidate.id === targetThreadId) ?? null);
-      const selectSummary = get(summaryTrackerAtom);
-
-      let capability: ThreadToolsDirectContext["capability"] = "unknown";
-      let effectiveGrant = grant;
-      let serverConfig: ServerConfig | null = null;
-
-      if (
-        target.kind !== "unattributable" &&
-        grant === "allowed" &&
-        transportConnected &&
-        connectionGeneration !== null
-      ) {
-        const streamConfig = AsyncResult.getOrElse(get(liveServerConfigAtom), () => null)?.config;
-        if (streamConfig !== undefined) {
-          serverConfig = streamConfig;
-        } else {
-          const initialResult = get(initialConfigByGenerationAtom(connectionGeneration));
-          if (initialResult._tag === "Success") {
-            serverConfig = initialResult.value;
-          } else if (initialResult._tag === "Failure") {
-            if (isAuthErrorCause(initialResult.cause)) {
-              effectiveGrant = "forbidden";
-            } else {
-              capability = "unavailable";
-            }
-          }
-        }
-        if (serverConfig !== null) {
-          capability = supportsThreadToolsRead(serverConfig.environment.capabilities)
-            ? "supported"
-            : "unsupported";
-        }
-      }
-
-      const projectId = projection?.thread.projectId ?? shellThread?.projectId ?? null;
-      return {
-        capability,
-        grant: effectiveGrant,
-        grantGeneration,
-        transportConnected,
-        target,
-        attachmentSignature: deriveThreadToolsAttachmentSignature(projection, shellThread),
-        summary: selectSummary({
-          hasProjection: projection !== null,
-          detail: selectThreadToolkitPolicySummary(projection?.thread),
-          hasShell: shellThread !== null,
-          shell: selectThreadToolkitPolicySummary(shellThread),
-        }),
-        settingsSignature: deriveThreadToolsSettingsSignature(
-          serverConfig === null
-            ? null
-            : {
-                capabilities: serverConfig.environment.capabilities,
-                settings: serverConfig.settings,
-              },
-          projectId,
-        ),
-      };
-    }).pipe(
-      Atom.setIdleTTL(0),
-      Atom.withLabel(`thread-tools:team-host-context:${options.workspaceKey}:${threadId}`),
-    );
-  });
-
-  const defaultRead: ThreadToolsReadFn<ThreadToolsReadFailure | ConnectionAttemptError | E> = (
-    { input },
-    registry,
-  ) =>
-    options.handle.run(requestThreadToolsRead(input)).pipe(provideAtomRuntime(registry, runtime));
-
-  const atoms = createThreadToolsAtoms({
-    contextAtom: (_envId, threadId) => contextAtom(threadId),
-    read: options.read ?? defaultRead,
-  });
-
-  return {
-    toolsAtom: (threadId: ThreadId, expanded: boolean): Atom.Atom<ThreadToolsReadState> =>
-      atoms.directAtom({ environmentId: destinationId, threadId, expanded }),
   };
 }

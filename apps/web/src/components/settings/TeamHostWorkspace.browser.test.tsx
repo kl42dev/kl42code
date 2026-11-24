@@ -1,4 +1,7 @@
-import type { TeamHostWorkspaceView } from "@t3tools/client-runtime/relay/team-host-settings";
+import {
+  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
+  type TeamHostWorkspaceView,
+} from "@t3tools/client-runtime/relay/team-host-settings";
 import type { ThreadToolsReadState } from "@t3tools/client-runtime/state/thread-tools";
 import { threadToolsReadFixtures } from "@t3tools/client-runtime/state/thread-tools-fixtures";
 import type {
@@ -57,6 +60,7 @@ function makeWorkspace(options: { readonly profile: "viewer" | "trusted-operator
     thread: () =>
       Atom.make(AsyncResult.success<OrchestrationV2ThreadProjection | null>(threadProjection)),
     tools: (_id: ThreadId, expanded: boolean) => (expanded ? expandedAtom : collapsedAtom),
+    toolsSummary: () => Atom.make(EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION),
     send: options.profile === "trusted-operator" ? vi.fn(async () => "sent" as const) : null,
   };
 
