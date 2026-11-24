@@ -1,26 +1,11 @@
 const XML_SPACE = /(?:[\t\r\n \ufeff]|\\(?:[nrt]|u000[9ad]))*/iy;
 const TAG_NAME = /<(\\?\/)?([a-z_][\w:.-]*)(?=[\t\r\n /\\>])/iy;
 const MAX_OPEN_TAGS = 512;
-export function svgUrlQuotes(value: string): (end: number) => string | undefined {
-  let index = 0;
-  let quote: string | undefined;
-  return (end) => {
-    for (; index < end; index += 1) {
-      const char = value[index];
-      if (quote !== undefined && char === "\\") {
-        index += 1;
-      } else if (char === quote || (quote !== "`" && (char === "\n" || char === "\r"))) {
-        quote = undefined;
-      } else if (quote === undefined && (char === '"' || char === "'" || char === "`")) {
-        quote = char;
-      }
-    }
-    return quote;
-  };
-}
 
 function crossesSourceBoundary(value: string, index: number, quote: string | undefined): boolean {
-  return value[index] === quote || (quote === "`" && value.startsWith("${", index));
+  return (
+    value[index] === quote || ((quote === "`" || quote === "") && value.startsWith("${", index))
+  );
 }
 
 function sectionEnd(
@@ -33,9 +18,12 @@ function sectionEnd(
   for (let index = start; index < limit; index += 1) {
     const char = value[index];
     if (crossesSourceBoundary(value, index, quote)) return undefined;
-    if (char === "\\" && quote !== undefined) {
+    if (char === "\\" && quote !== undefined && quote !== "") {
       const next = value[index + 1];
-      if (next === quote || next === "\\" || (quote === "`" && next === "$")) index += 1;
+      if (next === quote || next === "\\" || (quote === "`" && next === "$")) {
+        index += 1;
+        continue;
+      }
     }
     if (index + token.length <= limit && value.startsWith(token, index)) {
       return index + token.length;
@@ -54,10 +42,10 @@ function tagEnd(
   for (let index = start; index < limit; index += 1) {
     const char = value[index];
     if (crossesSourceBoundary(value, index, quote) || char === "<") return undefined;
-    if (char === "\\" && quote !== undefined) {
+    if (char === "\\" && quote !== undefined && quote !== "") {
       const next = value[index + 1];
       if (next === quote || next === "\\" || (quote === "`" && next === "$")) {
-        if (next === quote) {
+        if (next === quote && (quote === '"' || quote === "'")) {
           if (attributeQuote === quote) attributeQuote = undefined;
           else if (attributeQuote === undefined) attributeQuote = quote;
         }
@@ -67,6 +55,7 @@ function tagEnd(
     }
     if (attributeQuote !== undefined) {
       if (char === attributeQuote) attributeQuote = undefined;
+      else if ((quote === "" || quote === ")") && (char === '"' || char === "'")) return undefined;
     } else if (char === '"' || char === "'") {
       attributeQuote = char;
     } else if (char === ">") {

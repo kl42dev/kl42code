@@ -490,6 +490,51 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       "const icon = `data:image/svg+xml,<svg><text>${label}</text></svg>`;",
     ],
     [
+      "multi-line template interpolation",
+      "const icon = `\n  data:image/svg+xml,<svg>\n    <text>${label}</text>\n  </svg>\n`;",
+      "const icon = `\n  data:image/svg+xml,<svg>\n    <text>${label}</text>\n  </svg>\n`;",
+    ],
+    [
+      "HTML apostrophe before quoted raw SVG data URL",
+      "<p>Don't miss <img src=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'><rect width='10'/></svg>\"></p>",
+      '<p>Don\'t miss <img src="[image omitted]"></p>',
+    ],
+    [
+      "prose apostrophe before unquoted raw SVG data URL",
+      "Here's the icon: data:image/svg+xml,<svg fill='red'><rect/></svg>",
+      "Here's the icon: [image omitted]",
+    ],
+    [
+      "stray backtick before unquoted raw SVG data URL",
+      "Note: press `\ndata:image/svg+xml,<svg><text>Use `cmd`</text></svg>",
+      "Note: press `\n[image omitted]",
+    ],
+    [
+      "regex quote before concatenated raw SVG data URL",
+      'var r=/"/,b="data:image/svg+xml,<svg fill=\'"+x+"\'/>",c=1+2;',
+      'var r=/"/,b="data:image/svg+xml,<svg fill=\'"+x+"\'/>",c=1+2;',
+    ],
+    [
+      "block-comment apostrophe before single-quoted concatenation",
+      "/* Don't break */ const icon = 'data:image/svg+xml,<svg fill=\"' + color + '\"/>';",
+      "/* Don't break */ const icon = 'data:image/svg+xml,<svg fill=\"' + color + '\"/>';",
+    ],
+    [
+      "earlier stray backtick before concatenated raw SVG data URL",
+      '// Press ` to toggle\nconst icon = "data:image/svg+xml,<svg fill=\'" + color + "\'/>";',
+      '// Press ` to toggle\nconst icon = "data:image/svg+xml,<svg fill=\'" + color + "\'/>";',
+    ],
+    [
+      "CSS url() raw SVG data URL",
+      'background: url(data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>);',
+      "background: url([image omitted]);",
+    ],
+    [
+      "truncated raw SVG data URL inside parentheses before closing paren",
+      "fn(data:image/svg+xml,<svg>) + other(</svg>)",
+      "fn(data:image/svg+xml,<svg>) + other(</svg>)",
+    ],
+    [
       "concatenation after a long string prefix",
       'const icon = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx data:image/svg+xml,<svg fill=\'" + color + "\'/>";',
       'const icon = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx data:image/svg+xml,<svg fill=\'" + color + "\'/>";',

@@ -2,7 +2,7 @@
 import * as NodeCrypto from "node:crypto";
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
 
-import { rawSvgEnd, svgUrlQuotes } from "./rawSvg.ts";
+import { rawSvgEnd } from "./rawSvg.ts";
 
 const MAX_TEXT_BYTES = 16 * 1024 * 1024;
 const IMAGE_OMITTED = "[image omitted]";
@@ -57,7 +57,13 @@ function extraUtf8Bytes(codePoint: number): number {
   return 2;
 }
 
-function rawSvgUrlEnd(value: string, start: number, quote: string | undefined): number | undefined {
+function rawSvgUrlDelimiter(value: string, urlStart: number): string {
+  const before = urlStart > 0 ? value[urlStart - 1] : undefined;
+  if (before === '"' || before === "'" || before === "`") return before;
+  return before === "(" ? ")" : "";
+}
+
+function rawSvgUrlEnd(value: string, start: number, quote: string): number | undefined {
   // A newer raw URL can start after a truncated one. Keep the lookaheads disjoint.
   NEXT_RAW_SVG_URL.lastIndex = start;
   const limit = NEXT_RAW_SVG_URL.exec(value)?.index ?? value.length;
@@ -86,7 +92,6 @@ export function scanProviderMediaText(
   let copiedUntil = 0;
   let pageMarkup: boolean | undefined;
   let nestedSvgEnds: Map<number, number | undefined> | undefined;
-  let quoteAt: ReturnType<typeof svgUrlQuotes> | undefined;
   for (let match = token.exec(value); match !== null; match = token.exec(value)) {
     if (match[0].charCodeAt(0) > 0x7f) {
       budget.remainingBytes -= extraUtf8Bytes(match[0].codePointAt(0)!);
@@ -110,8 +115,7 @@ export function scanProviderMediaText(
         if (RAW_SVG_HEADER.test(match[0])) {
           SVG_START.lastIndex = bodyStart;
           if (SVG_START.test(value)) {
-            quoteAt ??= svgUrlQuotes(value);
-            end = rawSvgUrlEnd(value, SVG_START.lastIndex, quoteAt(match.index));
+            end = rawSvgUrlEnd(value, SVG_START.lastIndex, rawSvgUrlDelimiter(value, match.index));
           }
         }
         if (end === undefined) {
