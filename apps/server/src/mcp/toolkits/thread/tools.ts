@@ -167,6 +167,10 @@ const ThreadContextPolicyEffectiveStatus = Schema.Union([
   Schema.Struct({ status: Schema.Literal("defaults") }),
   ContextPolicyBinding.fields.result,
 ]);
+const ThreadConfigureAckEffectiveStatus = Schema.Union([
+  ThreadContextPolicyEffectiveStatus,
+  Schema.Struct({ status: Schema.Literal("unavailable") }),
+]);
 const ThreadContextPolicyState = Schema.Struct({
   effectiveSource: Schema.Literals(["thread", "project", "baseline"]),
   effectivePolicy: Schema.NullOr(ThreadContextPolicy),
@@ -204,8 +208,8 @@ export const ThreadConfigureContextPolicyResult = Schema.Struct({
     threadId: ThreadId,
     contextPolicy: Schema.NullOr(ThreadContextPolicy),
     revision: Schema.NullOr(CommandId),
-    effectiveSource: Schema.Literals(["thread", "project", "baseline"]),
-    effectiveStatus: ThreadContextPolicyEffectiveStatus,
+    effectiveSource: Schema.Literals(["thread", "project", "baseline", "unavailable"]),
+    effectiveStatus: ThreadConfigureAckEffectiveStatus,
   }),
 });
 const ThreadConfigureTool = Tool.make("t3_thread_configure", {

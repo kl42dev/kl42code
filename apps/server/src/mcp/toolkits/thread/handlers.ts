@@ -19,6 +19,7 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as Option from "effect/Option";
 import { modelSelectionCommandType, modelSelectionsEqual } from "@t3tools/shared/model";
 import { topOfPinnedRunOrderKey } from "@t3tools/shared/pinOrderKey";
 import { withoutIncompleteProjectContextDefaults } from "@t3tools/shared/projectSettings";
@@ -339,6 +340,14 @@ const buildThreadContextPolicyState = (input: {
   };
 };
 
+// Reads cached project context defaults without materializing unrelated provider secrets.
+const readProjectContextPolicies = Effect.fn("mcp.readProjectContextPolicies")(function* () {
+  const service = yield* ServerSettings.ServerSettingsService;
+  return yield* Effect.scoped(
+    service.subscribeProjectContextPolicies.pipe(Effect.flatMap((observed) => observed.current)),
+  );
+});
+
 const readThreadContextPolicyState = Effect.fn("mcp.readThreadContextPolicyState")(
   function* (input: {
     readonly thread: OrchestrationV2AppThread;
@@ -346,10 +355,7 @@ const readThreadContextPolicyState = Effect.fn("mcp.readThreadContextPolicyState
     readonly providerSessions?: ReadonlyArray<OrchestrationV2ProviderSession> | undefined;
     readonly providerTurns?: ReadonlyArray<OrchestrationV2ProviderTurn> | undefined;
   }) {
-    const settings = yield* ServerSettings.ServerSettingsService.pipe(
-      Effect.flatMap((service) => service.getSettings),
-      Effect.mapError(unavailable),
-    );
+    const settings = yield* readProjectContextPolicies().pipe(Effect.mapError(unavailable));
     const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
     const capability = yield* providerAdapters.get(input.thread.modelSelection.instanceId).pipe(
       Effect.flatMap((adapter) => adapter.threadContextPolicy ?? Effect.undefined),
@@ -538,53 +544,55 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
               contextPolicy: input.contextPolicy,
             })
             .pipe(Effect.mapError(dispatchFailure));
-          let nextProjection = projection;
           let nextThread: OrchestrationV2AppThread | undefined;
           for (const stored of result.storedEvents ?? []) {
             if (
               stored.event.type === "thread.metadata-updated" &&
-              stored.event.threadId === thread.id
+              stored.event.threadId === thread.id &&
+              Equal.equals(stored.event.payload.contextPolicy ?? null, input.contextPolicy)
             ) {
               nextThread = stored.event.payload;
               break;
             }
           }
-          if (nextThread === undefined) {
-            if (Equal.equals(thread.contextPolicy ?? null, input.contextPolicy)) {
-              nextThread = thread;
-            } else {
-              const refreshed = yield* readThread(
-                thread.id,
-                ["providerThreads", "providerSessions", "providerTurns"],
-                { latestProviderTurnUsageOnly: true },
-              );
-              nextProjection = refreshed.projection;
-              if (
-                Equal.equals(refreshed.projection.thread.contextPolicy ?? null, input.contextPolicy)
-              ) {
-                nextThread = refreshed.projection.thread;
-              } else {
-                const { contextPolicy: _old, contextPolicyGate: _gate, ...rest } = thread;
-                nextThread = {
-                  ...rest,
-                  ...(input.contextPolicy === null ? {} : { contextPolicy: input.contextPolicy }),
-                  contextPolicyRevision: commandId,
-                };
-              }
-            }
+          if (
+            nextThread === undefined &&
+            result.unchangedThread !== undefined &&
+            result.unchangedThread.id === thread.id &&
+            Equal.equals(result.unchangedThread.contextPolicy ?? null, input.contextPolicy)
+          ) {
+            nextThread = result.unchangedThread;
           }
-          const state = yield* readThreadContextPolicyState({
-            ...nextProjection,
-            thread: nextThread,
-          });
+          if (
+            nextThread === undefined ||
+            (nextThread.contextPolicy !== undefined &&
+              nextThread.contextPolicyRevision === undefined)
+          ) {
+            return yield* new OrchestratorMcpFailure({
+              code: "orchestration_error",
+              message: `Thread "${thread.id}" accepted the context policy command (sequence ${result.sequence}), but its committed revision could not be verified, so the outcome is unconfirmed. Call \`t3_thread_configure\` without write arguments to read the thread's current policy.`,
+            });
+          }
+          const state = yield* Effect.option(
+            readThreadContextPolicyState({
+              ...projection,
+              thread: nextThread,
+            }),
+          );
           return {
             sequence: result.sequence,
             contextPolicyAck: {
               threadId: nextThread.id,
               contextPolicy: nextThread.contextPolicy ?? null,
               revision: nextThread.contextPolicyRevision ?? null,
-              effectiveSource: state.effectiveSource,
-              effectiveStatus: state.effectiveStatus,
+              effectiveSource: Option.isSome(state)
+                ? state.value.effectiveSource
+                : nextThread.contextPolicy !== undefined
+                  ? ("thread" as const)
+                  : ("unavailable" as const),
+              effectiveStatus: Option.isSome(state)
+                ? state.value.effectiveStatus
+                : ({ status: "unavailable" } as const),
             },
           };
         }

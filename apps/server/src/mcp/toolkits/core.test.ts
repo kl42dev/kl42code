@@ -22,6 +22,7 @@ import {
   RunId,
   ScheduledTaskError,
   ScheduledTask,
+  ServerSettingsError,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
@@ -36,9 +37,12 @@ import * as DateTime from "effect/DateTime";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import { McpAttachmentInput } from "./attachment/input.ts";
 import { McpSchema, McpServer } from "effect/ai";
 import { FetchHttpClient } from "effect/http";
@@ -60,6 +64,7 @@ import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../../config.ts";
+import * as ManagedPolicy from "../../policy/ManagedPolicy.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadLaunchService from "../../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../../vcs/GitVcsDriver.ts";
@@ -2674,5 +2679,468 @@ it.effect(
       );
       expect(afterFenced.structuredContent).toMatchObject({ contextPolicy: tokensPolicy });
     }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "t3_thread_configure derives no-op policy acks under lock, flags unverified sequence-only replies, keeps committed receipts when status fails, and skips unrelated secrets",
+  () => {
+    const nativeId = ProviderInstanceId.make("native-noop-race");
+    const cap: ContextPolicyCapability = {
+      mode: "native",
+      thresholds: 1,
+      canDisableRoutine: true,
+      scope: "session",
+      applies: "nextSession",
+    };
+    const selection = { instanceId: nativeId, model: "model-a" };
+    const threshold = { mode: "threshold", at: { unit: "tokens", value: 120_000 } } as const;
+    const projectId = ProjectId.make("project:cp-p2-1");
+    const raceThreadId = ThreadId.make("thread:cp-p2-1-race");
+    const unverifiedThreadId = ThreadId.make("thread:cp-p2-1-unverified");
+    const postCommitThreadId = ThreadId.make("thread:cp-p2-1-post-commit");
+    const secretThreadId = ThreadId.make("thread:cp-p2-1-secret");
+    const writableScope = clientScope("auto");
+
+    return Effect.gen(function* () {
+      // 1. Ordered no-op interleaving: user B writes 120k (rev user-b) at seq 2, MCP's 120k
+      //    write commits a 0-event no-op at seq 2 under lock, then user C saves providerDefaults
+      //    at seq 3 before the handler finishes. Ack must carry seq 2 + user-b, never mcp:*.
+      yield* Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const orchestrator = yield* OrchestratorV2;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("p2-1-race-create"),
+          createdBy: "user",
+          creationSource: "web",
+          threadId: raceThreadId,
+          projectId,
+          title: "No-op race",
+          modelSelection: selection,
+          runtimeMode: "auto",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        const reply = yield* server
+          .callTool({
+            name: "t3_thread_configure",
+            arguments: { threadId: raceThreadId, contextPolicy: threshold },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, writableScope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+        expect(reply.isError).toBe(false);
+        expect(reply.structuredContent).toMatchObject({
+          sequence: 2,
+          contextPolicyAck: {
+            threadId: raceThreadId,
+            contextPolicy: threshold,
+            revision: "p2-1-user-b",
+            effectiveSource: "thread",
+          },
+        });
+      }).pipe(
+        Effect.provide(
+          (() => {
+            const database = SqlitePersistence.layerMemory;
+            const adapters = ProviderAdapterRegistry.layerFromAdapters([
+              makeContextPolicyAdapter(nativeId, cap),
+            ]);
+            const orchestration = ProviderReplayHarness.layerWithRegistry(
+              { name: "mcp-cp-p2-1-race" },
+              adapters,
+              { databaseLayer: database, runEffectWorker: false },
+            ).pipe(Layer.provideMerge(ServerSettings.layerTest()));
+            const baseMgmt = ThreadManagement.layer.pipe(
+              Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+              Layer.provideMerge(orchestration),
+            );
+            const raceMgmt = Layer.effect(
+              ThreadManagement.ThreadManagementService,
+              Effect.gen(function* () {
+                const inner = yield* ThreadManagement.ThreadManagementService;
+                const orchestrator = yield* OrchestratorV2;
+                return ThreadManagement.ThreadManagementService.of({
+                  ...inner,
+                  dispatch: (command) =>
+                    Effect.gen(function* () {
+                      if (command.type !== "thread.context-policy.set") {
+                        return yield* inner.dispatch(command);
+                      }
+                      yield* orchestrator
+                        .dispatch({
+                          type: "thread.context-policy.set",
+                          commandId: CommandId.make("p2-1-user-b"),
+                          threadId: raceThreadId,
+                          contextPolicy: threshold,
+                        })
+                        .pipe(Effect.provideService(DispatchModeLimit, undefined), Effect.orDie);
+                      const receipt = yield* inner.dispatch(command);
+                      yield* orchestrator
+                        .dispatch({
+                          type: "thread.context-policy.set",
+                          commandId: CommandId.make("p2-1-user-c"),
+                          threadId: raceThreadId,
+                          contextPolicy: { mode: "providerDefaults" },
+                        })
+                        .pipe(Effect.provideService(DispatchModeLimit, undefined), Effect.orDie);
+                      return receipt;
+                    }),
+                });
+              }),
+            ).pipe(Layer.provideMerge(baseMgmt));
+            return McpHttpServer.layerThreadToolkit.pipe(
+              Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+              Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+              Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+              Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+              Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+              Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+              Layer.provide(NodeCrypto.layer),
+              Layer.provideMerge(adapters),
+              Layer.provideMerge(raceMgmt),
+            );
+          })(),
+        ),
+      );
+
+      // 2. A dispatch service returning only { sequence, storedEvents: [] } (no event and no
+      //    authoritative lock snapshot) returns an unconfirmed error telling the agent to read.
+      yield* Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const orchestrator = yield* OrchestratorV2;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("p2-1-unverified-create"),
+          createdBy: "user",
+          creationSource: "web",
+          threadId: unverifiedThreadId,
+          projectId,
+          title: "Sequence-only service",
+          modelSelection: selection,
+          runtimeMode: "auto",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        for (const requested of [null, threshold] as const) {
+          const reply = yield* server
+            .callTool({
+              name: "t3_thread_configure",
+              arguments: { threadId: unverifiedThreadId, contextPolicy: requested },
+            })
+            .pipe(
+              Effect.provideService(McpInvocationContext.McpInvocationContext, writableScope),
+              Effect.provideService(McpSchema.McpServerClient, client),
+            );
+          const failure = declaredFailure(reply);
+          expect(failure).toMatchObject({ code: "orchestration_error" });
+          expect(failure.message).toMatch(/unconfirmed|could not be verified/i);
+          expect(failure.message).toContain("t3_thread_configure");
+        }
+      }).pipe(
+        Effect.provide(
+          (() => {
+            const database = SqlitePersistence.layerMemory;
+            const adapters = ProviderAdapterRegistry.layerFromAdapters([
+              makeContextPolicyAdapter(nativeId, cap),
+            ]);
+            const orchestration = ProviderReplayHarness.layerWithRegistry(
+              { name: "mcp-cp-p2-1-unverified" },
+              adapters,
+              { databaseLayer: database, runEffectWorker: false },
+            ).pipe(Layer.provideMerge(ServerSettings.layerTest()));
+            const baseMgmt = ThreadManagement.layer.pipe(
+              Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+              Layer.provideMerge(orchestration),
+            );
+            const sequenceOnlyMgmt = Layer.effect(
+              ThreadManagement.ThreadManagementService,
+              Effect.gen(function* () {
+                const inner = yield* ThreadManagement.ThreadManagementService;
+                return ThreadManagement.ThreadManagementService.of({
+                  ...inner,
+                  dispatch: (command) =>
+                    command.type === "thread.context-policy.set"
+                      ? Effect.succeed({ sequence: 9, storedEvents: [] })
+                      : inner.dispatch(command),
+                });
+              }),
+            ).pipe(Layer.provideMerge(baseMgmt));
+            return McpHttpServer.layerThreadToolkit.pipe(
+              Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+              Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+              Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+              Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+              Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+              Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+              Layer.provide(NodeCrypto.layer),
+              Layer.provideMerge(adapters),
+              Layer.provideMerge(sequenceOnlyMgmt),
+            );
+          })(),
+        ),
+      );
+
+      // 3. Post-commit status lookup failure still returns the saved receipt with status unavailable.
+      yield* Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const orchestrator = yield* OrchestratorV2;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("p2-1-post-commit-create"),
+          createdBy: "user",
+          creationSource: "web",
+          threadId: postCommitThreadId,
+          projectId,
+          title: "Post-commit status failure",
+          modelSelection: selection,
+          runtimeMode: "auto",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        const bypassReply = yield* server
+          .callTool({
+            name: "t3_thread_configure",
+            arguments: {
+              threadId: postCommitThreadId,
+              contextPolicy: { mode: "providerDefaults" },
+            },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, writableScope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+        expect(bypassReply.isError).toBe(false);
+        expect(bypassReply.structuredContent).toMatchObject({
+          contextPolicyAck: {
+            threadId: postCommitThreadId,
+            contextPolicy: { mode: "providerDefaults" },
+            effectiveSource: "thread",
+            effectiveStatus: { status: "unavailable" },
+          },
+        });
+        expect(
+          (bypassReply.structuredContent as { contextPolicyAck: { revision: unknown } })
+            .contextPolicyAck.revision,
+        ).toEqual(expect.any(String));
+
+        const resetReply = yield* server
+          .callTool({
+            name: "t3_thread_configure",
+            arguments: { threadId: postCommitThreadId, contextPolicy: null },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, writableScope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+        expect(resetReply.isError).toBe(false);
+        expect(resetReply.structuredContent).toMatchObject({
+          contextPolicyAck: {
+            threadId: postCommitThreadId,
+            contextPolicy: null,
+            effectiveSource: "unavailable",
+            effectiveStatus: { status: "unavailable" },
+          },
+        });
+        expect(
+          (resetReply.structuredContent as { contextPolicyAck: { revision: unknown } })
+            .contextPolicyAck.revision,
+        ).toEqual(expect.any(String));
+      }).pipe(
+        Effect.provide(
+          (() => {
+            const database = SqlitePersistence.layerMemory;
+            const adapters = ProviderAdapterRegistry.layerFromAdapters([
+              makeContextPolicyAdapter(nativeId, cap),
+            ]);
+            const settingsFailure = new ServerSettingsError({
+              settingsPath: "/broken/settings.json",
+              operation: "read-file",
+            });
+            const failingSettings = Layer.effect(
+              ServerSettings.ServerSettingsService,
+              Effect.gen(function* () {
+                const base = yield* ServerSettings.ServerSettingsService;
+                return {
+                  ...base,
+                  getSettings: Effect.fail(settingsFailure),
+                  subscribeProjectContextPolicies: Effect.succeed({
+                    current: Effect.fail(settingsFailure),
+                    changes: Stream.empty,
+                  }),
+                };
+              }),
+            ).pipe(Layer.provide(ServerSettings.layerTest()));
+            const orchestration = ProviderReplayHarness.layerWithRegistry(
+              { name: "mcp-cp-p2-1-post-commit" },
+              adapters,
+              { databaseLayer: database, runEffectWorker: false },
+            );
+            const threadMgmt = ThreadManagement.layer.pipe(
+              Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+              Layer.provideMerge(orchestration),
+            );
+            return McpHttpServer.layerThreadToolkit.pipe(
+              Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+              Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+              Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+              Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+              Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+              Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+              Layer.provide(NodeCrypto.layer),
+              Layer.provideMerge(adapters),
+              Layer.provideMerge(threadMgmt),
+              Layer.provideMerge(failingSettings),
+            );
+          })(),
+        ),
+      );
+
+      // 4. Real ServerSettings.layer with a redacted unrelated provider secret and a failing
+      //    ServerSecretStore: getSettings fails, while t3_thread_configure read & write succeed
+      //    without calling secretStore.get.
+      const secretReads = yield* Ref.make(0);
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const config = yield* ServerConfig.ServerConfig;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const server = yield* McpServer.McpServer;
+        const orchestrator = yield* OrchestratorV2;
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({
+            providerInstances: {
+              codex: {
+                driver: "codex",
+                config: {},
+                environment: [
+                  {
+                    name: "UNRELATED_API_KEY",
+                    value: "",
+                    sensitive: true,
+                    valueRedacted: true,
+                  },
+                ],
+              },
+            },
+            projectSettingsOverrides: {
+              [projectId]: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 95_000 } },
+                contextPolicyRevision: "proj-rev-secret-test",
+              },
+            },
+          }),
+        );
+        const materializedExit = yield* Effect.exit(settings.getSettings);
+        expect(materializedExit._tag).toBe("Failure");
+        expect(yield* Ref.get(secretReads)).toBeGreaterThan(0);
+
+        yield* Ref.set(secretReads, 0);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("p2-1-secret-create"),
+          createdBy: "user",
+          creationSource: "web",
+          threadId: secretThreadId,
+          projectId,
+          title: "No secret materialization",
+          modelSelection: selection,
+          runtimeMode: "auto",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        const readReply = yield* server
+          .callTool({ name: "t3_thread_configure", arguments: { threadId: secretThreadId } })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, writableScope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+        expect(readReply.isError).toBe(false);
+        expect(readReply.structuredContent).toMatchObject({
+          contextPolicy: null,
+          contextPolicyState: {
+            effectiveSource: "project",
+            projectPolicy: { mode: "threshold", at: { unit: "tokens", value: 95_000 } },
+            projectRevision: "proj-rev-secret-test",
+          },
+        });
+        const writeReply = yield* server
+          .callTool({
+            name: "t3_thread_configure",
+            arguments: { threadId: secretThreadId, contextPolicy: threshold },
+          })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, writableScope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+        expect(writeReply.isError).toBe(false);
+        expect(writeReply.structuredContent).toMatchObject({
+          contextPolicyAck: {
+            threadId: secretThreadId,
+            contextPolicy: threshold,
+            effectiveSource: "thread",
+          },
+        });
+        expect(yield* Ref.get(secretReads)).toBe(0);
+      }).pipe(
+        Effect.provide(
+          (() => {
+            const database = SqlitePersistence.layerMemory;
+            const adapters = ProviderAdapterRegistry.layerFromAdapters([
+              makeContextPolicyAdapter(nativeId, cap),
+            ]);
+            const serverConfig = ServerConfig.layerTest(process.cwd(), {
+              prefix: "t3-mcp-cp-secrets-",
+            }).pipe(Layer.provideMerge(NodeServices.layer));
+            const failingSecretStore = Layer.mock(ServerSecretStore.ServerSecretStore)({
+              get: (name) =>
+                Ref.update(secretReads, (count) => count + 1).pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      new ServerSecretStore.SecretStoreReadError({
+                        resource: name,
+                        cause: new Error("secret store unavailable"),
+                      }),
+                    ),
+                  ),
+                ),
+            });
+            const realSettings = ServerSettings.layer.pipe(
+              Layer.provide(failingSecretStore),
+              Layer.provide(ManagedPolicy.layerTest()),
+              Layer.provideMerge(database),
+              Layer.provideMerge(serverConfig),
+            );
+            const orchestration = ProviderReplayHarness.layerWithRegistry(
+              { name: "mcp-cp-p2-1-secrets" },
+              adapters,
+              { databaseLayer: database, runEffectWorker: false },
+            );
+            const threadMgmt = ThreadManagement.layer.pipe(
+              Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+              Layer.provideMerge(orchestration),
+            );
+            return McpHttpServer.layerThreadToolkit.pipe(
+              Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+              Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+              Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+              Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+              Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+              Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+              Layer.provide(NodeCrypto.layer),
+              Layer.provideMerge(adapters),
+              Layer.provideMerge(threadMgmt),
+              Layer.provideMerge(realSettings),
+            );
+          })(),
+        ),
+      );
+    });
   },
 );
