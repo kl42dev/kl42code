@@ -488,5 +488,46 @@ describe("SubagentStopButton", () => {
       environmentId: EnvironmentId.make("env-local"),
       input: { threadId: ThreadId.make("thread"), subagentId: NodeId.make("omlx-wf") },
     });
+
+    // Compatible older Claude workflow projection with providerThreadId, missing runId, and weak ref.
+    mocks.stopWorkflowLegacy.mockClear();
+    mocks.canStopWorkflowLegacy = false;
+    const legacyClaudeWorkflow = makeSubagent({
+      id: NodeId.make("claude-wf-legacy"),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      providerThreadId: "provider-thread-1",
+      runId: null,
+      nativeTaskRef: {
+        driver: ProviderDriverKind.make("claudeAgent"),
+        strength: "weak",
+        nativeId: "wf-legacy-1",
+      },
+      workflow: { name: "Legacy review", phases: [], agents: [] },
+    });
+    act(() =>
+      root.render(
+        <SubagentStopButton
+          environmentId={EnvironmentId.make("env-local")}
+          subagent={legacyClaudeWorkflow}
+        />,
+      ),
+    );
+    expect(container.querySelector("button")).toBeNull();
+
+    mocks.canStopWorkflowLegacy = true;
+    act(() =>
+      root.render(
+        <SubagentStopButton
+          environmentId={EnvironmentId.make("env-local")}
+          subagent={legacyClaudeWorkflow}
+        />,
+      ),
+    );
+    await act(async () => container.querySelector("button")!.click());
+    expect(mocks.confirm).not.toHaveBeenCalled();
+    expect(mocks.stopWorkflowLegacy).toHaveBeenCalledExactlyOnceWith({
+      environmentId: EnvironmentId.make("env-local"),
+      input: { threadId: ThreadId.make("thread"), subagentId: NodeId.make("claude-wf-legacy") },
+    });
   });
 });
