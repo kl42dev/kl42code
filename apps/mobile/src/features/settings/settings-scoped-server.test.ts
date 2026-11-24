@@ -4,6 +4,7 @@ import {
   type ProjectId,
   type ServerSettings,
 } from "@t3tools/contracts";
+import { applyServerSettingsPatch } from "@t3tools/shared/serverSettings";
 import { describe, expect, it } from "vite-plus/test";
 
 import type { SettingsTarget } from "./settings-environment-filter";
@@ -141,10 +142,16 @@ describe("mobile project settings scope", () => {
   });
 
   it("resets only the selected page's override and rejects environment-wide writes", () => {
+    const contextDefaults = {
+      contextPolicy: { mode: "off" },
+      contextPolicyRevision: "first-policy",
+      contextRescueOrder: ["promotion", "shake", "handoff", "snapcompact", "soft"],
+      contextRescueOrderRevision: "first-order",
+    } as const;
     const settings: ServerSettings = {
       ...DEFAULT_SERVER_SETTINGS,
       projectSettingsOverrides: {
-        [firstProject]: { defaultAutoPull: true, responseStreamingMode: "turn" },
+        [firstProject]: { ...contextDefaults, responseStreamingMode: "turn" },
       },
     };
     const targets = resolveMobileSettingsTargets(
@@ -152,12 +159,16 @@ describe("mobile project settings scope", () => {
       [{ environmentId: firstId, id: firstProject }],
     );
 
-    expect(planMobileScopedSettingsClear(targets, ["responseStreamingMode"])).toEqual([
+    const writes = planMobileScopedSettingsClear(targets, ["responseStreamingMode"]);
+    expect(writes).toEqual([
       {
         environmentId: firstId,
-        patch: { projectSettingsOverrides: { [firstProject]: { defaultAutoPull: true } } },
+        patch: { projectSettingsOverrides: { [firstProject]: contextDefaults } },
       },
     ]);
+    expect(
+      applyServerSettingsPatch(settings, writes[0]!.patch).projectSettingsOverrides[firstProject],
+    ).toEqual(contextDefaults);
     expect(
       planMobileScopedSettingsPatch(targets, true, { enableProviderUpdateChecks: false }),
     ).toEqual([]);
