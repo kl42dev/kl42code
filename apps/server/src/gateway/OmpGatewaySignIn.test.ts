@@ -1,4 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Scripted child tests use node:crypto for fixture digests and node:net for loopback rendezvous sockets.
+// @effect-diagnostics nodeBuiltinImport:off -- Scripted child tests use node:crypto for fixture digests, node:child_process for owner-crash recovery proof, and node:net for loopback rendezvous sockets.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeNet from "node:net";
 
@@ -8,6 +9,7 @@ import { expect, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@t3tools/contracts";
 import {
   OMP_GATEWAY_PROTOCOL,
+  makePosixProcessInspector,
   wsOmpRuntimePaths,
   type WsOmpActivationReceipt,
 } from "@t3tools/provider-omp/server";
@@ -1045,6 +1047,142 @@ it.live(
             }),
           );
           expect(ex4.childGeneration).toBe(4);
+        }).pipe(Effect.provide(harness));
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "recovers an orphaned child across owner restart by exact recorded start identity before replacement or local cleanup",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { baseDir, scriptPath } = yield* writeScriptedChild();
+        yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+
+        // Spawn an independent detached orphan process (simulating a child left behind after abrupt owner SIGKILL),
+        // record its real OS start identity via a separate dead owner PID, and prove a restarted owner terminates
+        // that exact orphan before launching a replacement child.
+        const orphanScript = path.join(baseDir, "orphan-child.mjs");
+        yield* fs.writeFileString(
+          orphanScript,
+          String.raw`
+import * as net from "node:net";
+const sock = net.createConnection({ host: "127.0.0.1", port: Number(process.env.OBS_PORT) }, () => {
+  sock.write("ready:" + process.pid + "\n");
+});
+sock.on("error", () => {});
+setInterval(() => {}, 60_000);
+`,
+        );
+
+        const obsReady = yield* Deferred.make<number>();
+        const obsClosed = yield* Deferred.make<void>();
+        const sockets: Array<NodeNet.Socket> = [];
+        const server = yield* Effect.acquireRelease(
+          Effect.promise(
+            () =>
+              new Promise<NodeNet.Server>((resolve, reject) => {
+                const listener = NodeNet.createServer((socket) => {
+                  sockets.push(socket);
+                  socket.on("error", () => {});
+                  let data = "";
+                  socket.on("data", (chunk) => {
+                    data += chunk.toString("utf8");
+                    if (data.includes("\n")) {
+                      const pid = Number(data.trim().replace("ready:", ""));
+                      Deferred.doneUnsafe(obsReady, Exit.succeed(pid));
+                    }
+                  });
+                  socket.on("close", () => {
+                    Deferred.doneUnsafe(obsClosed, Exit.void);
+                  });
+                });
+                listener.once("error", reject);
+                listener.listen(0, "127.0.0.1", () => {
+                  listener.off("error", reject);
+                  resolve(listener);
+                });
+              }),
+          ),
+          (listener) =>
+            Effect.promise(
+              () =>
+                new Promise<void>((resolve) => {
+                  for (const s of sockets) s.destroy();
+                  listener.close(() => resolve());
+                }),
+            ),
+        );
+        const addr = server.address();
+        if (addr === null || typeof addr === "string") {
+          throw new Error("Missing observer port");
+        }
+
+        // Start a real short-lived dead owner to capture a real dead owner PID, and spawn a detached orphan child.
+        const deadOwner = NodeChildProcess.spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+        const deadOwnerPid = deadOwner.pid ?? 2;
+        const orphan = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            NodeChildProcess.spawn(process.execPath, [orphanScript], {
+              detached: true,
+              stdio: "ignore",
+              env: { ...process.env, OBS_PORT: String(addr.port) },
+            }),
+          ),
+          (proc) =>
+            Effect.sync(() => {
+              if (proc.pid !== undefined && proc.exitCode === null) {
+                try {
+                  process.kill(-proc.pid, "SIGKILL");
+                } catch {}
+              }
+            }),
+        );
+        const orphanPid = yield* Deferred.await(obsReady);
+        expect(orphanPid).toBe(orphan.pid);
+
+        // Observe the real OS startIdentity of the orphan using the shared inspector and write managed-child.pid.json.
+        const harness = makeHarness({ baseDir, scriptPath });
+        yield* Effect.gen(function* () {
+          const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+          const profileDir = yield* owner.profileDirFor("preset-1");
+          yield* fs.makeDirectory(profileDir, { recursive: true, mode: 0o700 });
+          const inspector = yield* makePosixProcessInspector();
+          const observed = yield* inspector.observe(orphanPid);
+          expect(observed).toBeDefined();
+          const recordPath = path.join(profileDir, OMP_GATEWAY_PROTOCOL.childPidRecordFileName);
+          yield* fs.writeFileString(
+            recordPath,
+            JSON.stringify({
+              version: 1,
+              profileId: "preset-1",
+              childGeneration: 1,
+              pid: orphanPid,
+              pgid: observed!.pgid,
+              startIdentity: observed!.startIdentity,
+              ownerPid: deadOwnerPid,
+              ownerStartIdentity: "dead-owner-start",
+              hostname: inspector.hostname,
+            }),
+          );
+
+          // Opening an exchange on the restarted owner MUST confirm/terminate the exact orphan before replacing it.
+          const reply = yield* Effect.scoped(
+            owner.openExchange("preset-1", {
+              exchangeId: "ex-after-orphan-recovery",
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: false,
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+            }),
+          );
+          expect(reply.childGeneration).toBe(1);
+          yield* Deferred.await(obsClosed);
+          const observedAfter = yield* inspector.observe(orphanPid);
+          expect(observedAfter).toBeUndefined();
         }).pipe(Effect.provide(harness));
       }),
     ).pipe(Effect.provide(NodeServices.layer)),

@@ -20,6 +20,10 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import {
+  recordManagedGatewayChild,
+  type ManagedGatewayProcessInspector,
+} from "./gatewayProcessIdentity.ts";
+import {
   OMP_GATEWAY_PROTOCOL,
   buildManagedOmpGatewayArgs,
   decodeGatewayChildFrame,
@@ -249,6 +253,7 @@ export interface OmpGatewayProcessSpawnOptions {
   readonly startupTimeoutMs?: number;
   readonly controlTimeoutMs?: number;
   readonly deadlineFactory?: OmpGatewayDeadlineFactory;
+  readonly processInspector?: ManagedGatewayProcessInspector;
 }
 
 export type OmpGatewayAuthStartResult =
@@ -472,19 +477,6 @@ const withDeadline = <A, E, R, E2, R2>(
     ),
   );
 
-const terminateGatewayProcess = Effect.fn("OmpGatewayProcess.terminateProcess")(function* (
-  kill: (signal: NodeJS.Signals) => boolean,
-  hasExited: () => boolean,
-  awaitExit: Effect.Effect<void>,
-  graceWait: Effect.Effect<void>,
-) {
-  if (hasExited()) return;
-  if (!kill("SIGTERM")) return;
-  yield* Effect.raceFirst(awaitExit, graceWait);
-  if (hasExited()) return;
-  kill("SIGKILL");
-});
-
 function mapStartupErrorCode(
   code: Extract<OmpGatewayChildFrame, { type: "startup_error" }>["code"],
 ): OmpGatewayProcessError["reason"] {
@@ -564,6 +556,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
 
   let childExited = false;
   let draining = false;
+  let cleanDrainAckReceived = false;
   let readyReceived = false;
   let stderrBytes = 0;
 
@@ -600,15 +593,63 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
   const awaitDeadline = (kind: OmpGatewayDeadlineKind, ms: number): Effect.Effect<void> =>
     options.deadlineFactory?.(kind, ms) ?? Effect.sleep(Duration.millis(ms));
 
-  const terminateProcess =
-    platform === "win32"
-      ? terminateWindowsTree
-      : terminateGatewayProcess(
-          killProcessGroup,
-          hasExited,
-          Deferred.await(exitDeferred).pipe(Effect.ignore),
-          awaitDeadline("terminate-grace", TERMINATION_GRACE_MS),
-        );
+  const isChildRunning = child.isRunning.pipe(Effect.orElseSucceed(() => false));
+
+  const terminateAndReap = Effect.gen(function* () {
+    if (platform === "win32") {
+      yield* terminateWindowsTree;
+      return;
+    }
+    if (!(yield* isChildRunning)) return;
+    // child.kill without forceKillAfter sends SIGTERM and awaits Node's real exitSignal event.
+    const exitedInGrace = yield* Effect.raceFirst(
+      child.kill({ killSignal: "SIGTERM" }).pipe(Effect.ignore, Effect.as(true)),
+      awaitDeadline("terminate-grace", TERMINATION_GRACE_MS).pipe(Effect.as(false)),
+    );
+    if (!exitedInGrace && (yield* isChildRunning)) {
+      killProcessGroup("SIGKILL");
+      yield* child.kill({ killSignal: "SIGKILL" }).pipe(Effect.ignore);
+    }
+  });
+
+  // Record exact child OS identity (pid + pgid + startIdentity) crash-safely BEFORE sending hello.
+  let removePidRecord: Effect.Effect<void> = Effect.void;
+  if (platform === "linux" || platform === "darwin" || options.processInspector !== undefined) {
+    const recorded = yield* recordManagedGatewayChild({
+      profileDir: options.profileDir,
+      profileId: options.profileId,
+      childGeneration: options.childGeneration,
+      pid: Number(child.pid),
+      ...(options.processInspector === undefined ? {} : { inspector: options.processInspector }),
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.result,
+    );
+    if (Result.isFailure(recorded)) {
+      if (yield* isChildRunning) {
+        yield* terminateAndReap.pipe(Effect.ignore, Effect.uninterruptible);
+        return yield* new OmpGatewayProcessError({
+          reason: "spawn-failed",
+          cause: recorded.failure,
+        });
+      }
+    } else {
+      removePidRecord = recorded.success.removeIfMatching;
+    }
+  }
+
+  const terminateProcess = terminateAndReap.pipe(
+    Effect.ensuring(
+      Effect.gen(function* () {
+        if (!(yield* isChildRunning)) {
+          childExited = true;
+          yield* removePidRecord;
+        }
+      }).pipe(Effect.ignore),
+    ),
+  );
 
   yield* Scope.addFinalizer(scope, terminateProcess.pipe(Effect.ignore, Effect.uninterruptible));
 
@@ -954,15 +995,30 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
     }
   });
 
+  // Distinguish stdin pipe failure from real OS exit: NodeChildProcessSpawner fails exitCode
+  // immediately on stdin EPIPE even while the child process is still running.
   yield* child.exitCode.pipe(
     Effect.matchEffect({
-      onFailure: (cause) =>
-        Deferred.fail(exitDeferred, new OmpGatewayProcessError({ reason: "child-exited", cause })),
-      onSuccess: (code) =>
-        Effect.suspend(() => {
-          childExited = true;
-          return Deferred.succeed(exitDeferred, Number(code));
-        }),
+      onFailure: Effect.fnUntraced(function* (cause) {
+        if (yield* isChildRunning) {
+          yield* breakChannel(
+            new OmpGatewayProcessError({ reason: "channel-closed", cause }),
+            false,
+          );
+          yield* terminateAndReap.pipe(Effect.ignore);
+        }
+        childExited = true;
+        yield* removePidRecord;
+        yield* Deferred.fail(
+          exitDeferred,
+          new OmpGatewayProcessError({ reason: "child-exited", cause }),
+        );
+      }),
+      onSuccess: Effect.fnUntraced(function* (code) {
+        childExited = true;
+        yield* removePidRecord;
+        yield* Deferred.succeed(exitDeferred, Number(code));
+      }),
     }),
     Effect.forkIn(scope),
   );
@@ -1012,7 +1068,10 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       onFailure: (cause) =>
         breakChannel(new OmpGatewayProcessError({ reason: "channel-closed", cause }), true),
       onSuccess: () =>
-        breakChannel(new OmpGatewayProcessError({ reason: "channel-closed" }), false),
+        breakChannel(
+          new OmpGatewayProcessError({ reason: "channel-closed" }),
+          !cleanDrainAckReceived,
+        ),
     }),
     Effect.forkIn(scope),
   );
@@ -1031,7 +1090,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
   yield* Stream.fromQueue(outgoing).pipe(
     Stream.run(child.stdin),
     Effect.catchCause((cause) =>
-      breakChannel(new OmpGatewayProcessError({ reason: "channel-closed", cause }), false),
+      breakChannel(new OmpGatewayProcessError({ reason: "channel-closed", cause }), true),
     ),
     Effect.forkIn(scope),
   );
@@ -1555,6 +1614,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
     if (reply.type !== "drain.ack" || !reply.storeClosed || !reply.leaseReleased) {
       return yield* new OmpGatewayProcessError({ reason: "drain-failed" });
     }
+    cleanDrainAckReceived = reply.refreshPersisted && reply.storeClosed && reply.leaseReleased;
     // End stdin cleanly so the child exits normally after flushing drain.ack.
     yield* Queue.end(outgoing);
     const exitCode = yield* withDeadline(

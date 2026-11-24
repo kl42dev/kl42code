@@ -22,6 +22,7 @@ import {
   type OmpGatewayAuthFlowEvent,
   type OmpGatewaySseStreamItem,
 } from "./gatewayProcess.ts";
+import { ensureManagedGatewayChildGone } from "./gatewayProcessIdentity.ts";
 import { OMP_GATEWAY_PROTOCOL } from "./gatewayProtocol.ts";
 
 const testLayer = NodeServices.layer;
@@ -1262,6 +1263,334 @@ it.live(
             expect(err).toMatchObject({ reason: "protocol-violation" });
           }),
         );
+      }),
+    ).pipe(Effect.provide(testLayer)),
+);
+
+const LIFETIME_CHILD_SOURCE = String.raw`
+import * as fs from "node:fs";
+import * as net from "node:net";
+
+const mode = process.env.LIFETIME_MODE ?? "stdout-eof-linger";
+const port = Number(process.env.RENDEZVOUS_PORT ?? "0");
+const sock = net.createConnection({ host: "127.0.0.1", port }, () => {
+  sock.write("pid:" + process.pid + "\n");
+});
+sock.on("error", () => {});
+
+if (mode === "epipe-ignore-sigterm") {
+  process.on("SIGTERM", () => {
+    sock.write("got-sigterm\n");
+  });
+}
+
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  while (buf.includes("\n")) {
+    const idx = buf.indexOf("\n");
+    const line = buf.slice(0, idx);
+    buf = buf.slice(idx + 1);
+    const frame = JSON.parse(line);
+    if (frame.type === "hello") {
+      process.stdout.write(JSON.stringify({
+        type: "ready",
+        protocolVersion: 1,
+        profileFormatVersion: 1,
+        capability: "managed-responses-gateway-v1",
+        childGeneration: frame.childGeneration,
+        profileId: frame.profileId,
+        runtimeVersion: "19.1.0-ws.900012.1",
+        ompCommit: "1".repeat(40),
+        t3Commit: "2".repeat(40),
+        allowedModels: ["anthropic/claude-opus-5-5"],
+        account: {
+          credentialGeneration: 0,
+          state: "signed-out",
+          accountLabel: null,
+          lineageTag: null,
+          authorizedAt: null,
+          estimatedExpiresAt: null,
+          invalidatedReason: null,
+          refresherActive: false,
+        },
+      }) + "\n");
+      if (mode === "epipe-ignore-sigterm") {
+        // Pause stdin and close OS fd 0 so the parent's next write triggers EPIPE while this process stays alive.
+        process.stdin.pause();
+        process.stdin.destroy();
+        try {
+          fs.closeSync(0);
+        } catch {}
+        sock.write("stdin-closed\n");
+      }
+    } else if (frame.type === "status.get") {
+      if (mode === "stdout-eof-linger") {
+        // Close stdout cleanly without exiting so parent must fail closed and terminate the lingering child.
+        process.stdout.end();
+      }
+    }
+  }
+});
+if (mode === "ignore-parent-eof") {
+  // Deliberately stay alive on parent stdin EOF to verify crash-safe PID+startIdentity recovery.
+  process.stdin.on("end", () => {
+    sock.write("stdin-eof\n");
+  });
+}
+`;
+
+it.live(
+  "fails closed on one-sided pipe EOF or broken stdin, distinguishes pipe failure from OS exit, and recovers crashed-owner children by exact start identity",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-gw-life-" });
+        const scriptPath = path.join(dir, "lifetime-child.mjs");
+        yield* fs.writeFileString(scriptPath, LIFETIME_CHILD_SOURCE);
+
+        const openLineObserver = () =>
+          Effect.gen(function* () {
+            const lines = yield* Queue.unbounded<string>();
+            const closed = yield* Deferred.make<void>();
+            return yield* Effect.acquireRelease(
+              Effect.promise(
+                () =>
+                  new Promise<{
+                    readonly server: NodeNet.Server;
+                    readonly port: number;
+                    readonly lines: Queue.Queue<string>;
+                    readonly closed: Deferred.Deferred<void>;
+                    readonly sockets: Array<NodeNet.Socket>;
+                  }>((resolve, reject) => {
+                    const sockets: Array<NodeNet.Socket> = [];
+                    const server = NodeNet.createServer((socket) => {
+                      sockets.push(socket);
+                      socket.on("error", () => {});
+                      let data = "";
+                      socket.on("data", (chunk) => {
+                        data += chunk.toString("utf8");
+                        while (data.includes("\n")) {
+                          const nl = data.indexOf("\n");
+                          const line = data.slice(0, nl).trim();
+                          data = data.slice(nl + 1);
+                          if (line) Queue.offerUnsafe(lines, line);
+                        }
+                      });
+                      socket.on("close", () => {
+                        Deferred.doneUnsafe(closed, Exit.void);
+                      });
+                    });
+                    server.once("error", reject);
+                    server.listen(0, "127.0.0.1", () => {
+                      server.off("error", reject);
+                      const addr = server.address();
+                      if (addr === null || typeof addr === "string") {
+                        reject(new Error("Missing observer address"));
+                        return;
+                      }
+                      resolve({ server, port: addr.port, lines, closed, sockets });
+                    });
+                  }),
+              ),
+              (obs) =>
+                Effect.promise(
+                  () =>
+                    new Promise<void>((resolve) => {
+                      for (const s of obs.sockets) s.destroy();
+                      obs.server.close(() => resolve());
+                    }),
+                ),
+            );
+          });
+
+        const isPidAlive = (pid: number): boolean => {
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch {
+            return false;
+          }
+        };
+
+        // 1. Clean one-sided stdout EOF MUST terminate the lingering child and remove its PID record.
+        const profileEof = path.join(dir, "profile-eof");
+        const obsEof = yield* openLineObserver();
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const child = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: "life-eof",
+              profileDir: profileEof,
+              childGeneration: 1,
+              hostEnv: process.env,
+              extraEnv: {
+                LIFETIME_MODE: "stdout-eof-linger",
+                RENDEZVOUS_PORT: String(obsEof.port),
+              },
+            });
+            const pidLine = yield* Queue.take(obsEof.lines);
+            const childPid = Number(pidLine.replace("pid:", ""));
+            expect(childPid).toBeGreaterThan(1);
+            // PID identity record MUST exist on disk before ready completes.
+            const recordPath = path.join(profileEof, OMP_GATEWAY_PROTOCOL.childPidRecordFileName);
+            expect(yield* fs.exists(recordPath)).toBe(true);
+
+            const statusErr = yield* child.getStatus().pipe(Effect.flip);
+            expect(statusErr).toMatchObject({ reason: "channel-closed" });
+            // Wait for confirmed OS exit; child must NOT linger after stdout EOF.
+            yield* child.exited.pipe(Effect.ignore);
+            yield* Deferred.await(obsEof.closed);
+            expect(isPidAlive(childPid)).toBe(false);
+            expect(yield* fs.exists(recordPath)).toBe(false);
+          }),
+        );
+
+        // 2. Broken stdin (EPIPE) is NOT an OS exit: exited stays pending while SIGTERM is ignored until SIGKILL reaps it.
+        const profileEpipe = path.join(dir, "profile-epipe");
+        const obsEpipe = yield* openLineObserver();
+        const graceDeadline = yield* Deferred.make<void>();
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const child = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: "life-epipe",
+              profileDir: profileEpipe,
+              childGeneration: 2,
+              hostEnv: process.env,
+              extraEnv: {
+                LIFETIME_MODE: "epipe-ignore-sigterm",
+                RENDEZVOUS_PORT: String(obsEpipe.port),
+              },
+              deadlineFactory: (kind) =>
+                kind === "terminate-grace" ? Deferred.await(graceDeadline) : undefined,
+            });
+            const pidLine = yield* Queue.take(obsEpipe.lines);
+            const childPid = Number(pidLine.replace("pid:", ""));
+            expect(yield* Queue.take(obsEpipe.lines)).toBe("stdin-closed");
+            const exitFiber = yield* child.exited.pipe(Effect.exit, Effect.forkScoped);
+
+            // Trigger write on broken stdin fd 0 -> EPIPE while child stays alive ignoring SIGTERM.
+            const statusErr = yield* child.getStatus().pipe(Effect.flip);
+            expect(statusErr).toMatchObject({ reason: "channel-closed" });
+            // Child receives SIGTERM and reports it while staying alive (ignoring SIGTERM).
+            expect(yield* Queue.take(obsEpipe.lines)).toBe("got-sigterm");
+            expect(isPidAlive(childPid)).toBe(true);
+            // Because OS process has NOT exited yet, child.exited MUST still be pending!
+            expect(exitFiber.pollUnsafe()).toBeUndefined();
+
+            // Release termination grace -> SIGKILL -> OS exit confirmed.
+            yield* Deferred.succeed(graceDeadline, undefined);
+            yield* Fiber.join(exitFiber);
+            yield* Deferred.await(obsEpipe.closed);
+            expect(isPidAlive(childPid)).toBe(false);
+          }),
+        );
+
+        // 3. Recycled PID safety & live-owner protection in ensureManagedGatewayChildGone.
+        const profileRecycled = path.join(dir, "profile-recycled");
+        yield* fs.makeDirectory(profileRecycled, { recursive: true, mode: 0o700 });
+        const recycledRecordPath = path.join(
+          profileRecycled,
+          OMP_GATEWAY_PROTOCOL.childPidRecordFileName,
+        );
+        yield* fs.writeFileString(
+          recycledRecordPath,
+          JSON.stringify({
+            version: 1,
+            profileId: "recycled",
+            childGeneration: 1,
+            pid: 99999,
+            pgid: 99999,
+            startIdentity: "darwin:OLD-START-TIME",
+            ownerPid: 88888,
+            ownerStartIdentity: "darwin:DEAD-OWNER",
+            hostname: "test-host",
+          }),
+        );
+        const signaled: Array<number> = [];
+        const recycledResult = yield* ensureManagedGatewayChildGone({
+          profileDir: profileRecycled,
+          inspector: {
+            hostname: "test-host",
+            currentOwnerPid: 77777,
+            observe: (pid) =>
+              Effect.succeed(
+                pid === 99999
+                  ? {
+                      pid: 99999,
+                      pgid: 99999,
+                      startIdentity: "darwin:DIFFERENT-RECYCLED-PROCESS",
+                      zombie: false,
+                    }
+                  : undefined,
+              ),
+            signalGroup: (pgid) => {
+              signaled.push(pgid);
+              return true;
+            },
+            signalProcess: (pid) => {
+              signaled.push(pid);
+              return true;
+            },
+          },
+        });
+        expect(recycledResult.status).toBe("already-gone");
+        expect(signaled).toEqual([]);
+        expect(yield* fs.exists(recycledRecordPath)).toBe(false);
+
+        // Live other owner refuses to touch child.
+        yield* fs.writeFileString(
+          recycledRecordPath,
+          JSON.stringify({
+            version: 1,
+            profileId: "other-owner",
+            childGeneration: 1,
+            pid: 99999,
+            pgid: 99999,
+            startIdentity: "darwin:CHILD-1",
+            ownerPid: 88888,
+            ownerStartIdentity: "darwin:LIVE-OWNER",
+            hostname: "test-host",
+          }),
+        );
+        const liveOwnerErr = yield* ensureManagedGatewayChildGone({
+          profileDir: profileRecycled,
+          inspector: {
+            hostname: "test-host",
+            currentOwnerPid: 77777,
+            observe: (pid) =>
+              Effect.succeed(
+                pid === 88888
+                  ? { pid: 88888, pgid: 88888, startIdentity: "darwin:LIVE-OWNER", zombie: false }
+                  : pid === 99999
+                    ? { pid: 99999, pgid: 99999, startIdentity: "darwin:CHILD-1", zombie: false }
+                    : undefined,
+              ),
+            signalGroup: (pgid) => {
+              signaled.push(pgid);
+              return true;
+            },
+            signalProcess: (pid) => {
+              signaled.push(pid);
+              return true;
+            },
+          },
+        }).pipe(Effect.flip);
+        expect(liveOwnerErr.reason).toBe("owner-alive");
+        expect(signaled).toEqual([]);
+
+        // Corrupt PID record fails closed without signaling.
+        yield* fs.writeFileString(recycledRecordPath, "{corrupt");
+        const corruptErr = yield* ensureManagedGatewayChildGone({
+          profileDir: profileRecycled,
+        }).pipe(Effect.flip);
+        expect(corruptErr.reason).toBe("corrupt-record");
       }),
     ).pipe(Effect.provide(testLayer)),
 );

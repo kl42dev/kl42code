@@ -8,11 +8,14 @@ import type { ProviderAuthController } from "@t3tools/provider-core/server/auth"
 import {
   OMP_GATEWAY_PROTOCOL,
   deriveWsOmpRuntimeStatus,
+  ensureAllManagedGatewayChildrenGone,
+  ensureManagedGatewayChildGone,
   inspectWsOmpRuntimeRoot,
   parseManagedOAuthCallbackInput,
   resolveWsOmpOwnerMaintenance,
   spawnManagedOmpGatewayProcess,
   wsOmpRuntimePaths,
+  type ManagedGatewayProcessInspector,
   type OmpGatewayAccountSnapshot,
   type OmpGatewayAuthAuthorizeInfo,
   type OmpGatewayAuthFailureCode,
@@ -208,6 +211,7 @@ export interface OmpGatewaySignInOptions {
   readonly startupTimeoutMs?: number;
   readonly authTimeoutMs?: number;
   readonly deadlineFactory?: OmpGatewayDeadlineFactory;
+  readonly processInspector?: ManagedGatewayProcessInspector;
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -761,6 +765,26 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     }
 
     const generation = existingOrSpawn.generation;
+    // Confirm any previously recorded child for this profile has exited before spawning a replacement.
+    yield* ensureManagedGatewayChildGone({
+      profileDir,
+      ...(options.processInspector === undefined ? {} : { inspector: options.processInspector }),
+      ...(options.deadlineFactory === undefined
+        ? {}
+        : { deadlineFactory: options.deadlineFactory }),
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.mapError(
+        (cause) =>
+          new OmpGatewaySignInError({
+            reason: cause.reason === "owner-alive" ? "profile-conflict" : "child-failed",
+            detail: cause.message,
+            cause,
+          }),
+      ),
+    );
     const childScope = yield* Scope.make();
     const launchSpec: OmpGatewayLaunchSpec = options.resolveLaunchSpec
       ? options.resolveLaunchSpec(inspection, profileDir)
@@ -791,6 +815,9 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
           ...(options.deadlineFactory === undefined
             ? {}
             : { deadlineFactory: options.deadlineFactory }),
+          ...(options.processInspector === undefined
+            ? {}
+            : { processInspector: options.processInspector }),
         }).pipe(
           Scope.provide(childScope),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -1327,6 +1354,27 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
         if (flow !== null && flow.profileId === presetId) {
           yield* releaseSignInPort(flow);
         }
+        yield* ensureManagedGatewayChildGone({
+          profileDir,
+          ...(options.processInspector === undefined
+            ? {}
+            : { inspector: options.processInspector }),
+          ...(options.deadlineFactory === undefined
+            ? {}
+            : { deadlineFactory: options.deadlineFactory }),
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.mapError(
+            (cause) =>
+              new OmpGatewaySignInError({
+                reason: "cleanup-failed",
+                detail: cause.message,
+                cause,
+              }),
+          ),
+        );
         yield* deleteLocalProfileAuthFiles(profileDir);
         const nextGeneration = lastKnownCredentialGeneration + 1;
         const signedOut: OmpGatewayAccountSnapshot = {
@@ -1363,6 +1411,27 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
         if (flow !== null && flow.profileId === presetId) {
           yield* releaseSignInPort(flow);
         }
+        yield* ensureManagedGatewayChildGone({
+          profileDir,
+          ...(options.processInspector === undefined
+            ? {}
+            : { inspector: options.processInspector }),
+          ...(options.deadlineFactory === undefined
+            ? {}
+            : { deadlineFactory: options.deadlineFactory }),
+        }).pipe(
+          Effect.provideService(FileSystem.FileSystem, fs),
+          Effect.provideService(Path.Path, path),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.mapError(
+            (cause) =>
+              new OmpGatewaySignInError({
+                reason: "cleanup-failed",
+                detail: cause.message,
+                cause,
+              }),
+          ),
+        );
         yield* fs
           .remove(profileDir, { recursive: true, force: true })
           .pipe(
@@ -1446,7 +1515,27 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
       }
     }
 
-    const runExit = yield* input.run.pipe(Effect.exit);
+    const runExit = yield* ensureAllManagedGatewayChildrenGone({
+      stateDir: config.stateDir,
+      ...(options.processInspector === undefined ? {} : { inspector: options.processInspector }),
+      ...(options.deadlineFactory === undefined
+        ? {}
+        : { deadlineFactory: options.deadlineFactory }),
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.mapError(
+        (cause) =>
+          new OmpGatewaySignInError({
+            reason: "child-failed",
+            detail: cause.message,
+            cause,
+          }),
+      ),
+      Effect.andThen(input.run),
+      Effect.exit,
+    );
     const updatedStatus = yield* stateLock
       .withPermit(
         Effect.gen(function* () {

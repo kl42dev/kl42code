@@ -30,6 +30,12 @@ export {
   type OmpGatewaySseStreamItem,
 } from "./server/gatewayProcess.ts";
 export {
+  ensureAllManagedGatewayChildrenGone,
+  ensureManagedGatewayChildGone,
+  makePosixProcessInspector,
+  type ManagedGatewayProcessInspector,
+} from "./server/gatewayProcessIdentity.ts";
+export {
   deriveWsOmpRuntimeStatus,
   inspectWsOmpRuntimeRoot,
   resolveWsOmpOwnerMaintenance,
