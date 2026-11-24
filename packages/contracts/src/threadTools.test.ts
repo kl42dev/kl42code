@@ -163,6 +163,59 @@ describe("thread Tools read contract", () => {
     expect(() => decodeSnapshot({ ...wire, policy: { ...wire.policy, edit: "admin" } })).toThrow();
   });
 
+  it("keeps callGate and hiddenReason to the approved v5/v9 codes and rejects route_unsupported", () => {
+    const validCallGates = [
+      "toolkit_off",
+      "outside_client",
+      "delegated_child",
+      "links_off",
+      "no_forge",
+      "missing_browser",
+      "missing_devices",
+      "missing_background_wait",
+      "policy_unavailable",
+      "action_blocked",
+      "conditional",
+      "unknown",
+    ] as const;
+    const validHiddenReasons = [
+      ...validCallGates,
+      "not_attached",
+      "regular_client_search",
+    ] as const;
+
+    for (const callGate of validCallGates) {
+      const decoded = decodeSnapshot({
+        ...wire,
+        groups: [{ ...wire.groups[0], tools: [{ ...browserStatus, callGate }] }],
+      });
+      expect(decoded.groups[0]?.tools[0]?.callGate).toBe(callGate);
+    }
+    for (const hiddenReason of validHiddenReasons) {
+      const decoded = decodeSnapshot({
+        ...wire,
+        groups: [{ ...wire.groups[0], tools: [{ ...browserStatus, hiddenReason }] }],
+      });
+      expect(decoded.groups[0]?.tools[0]?.hiddenReason).toBe(hiddenReason);
+    }
+    expect(() =>
+      decodeSnapshot({
+        ...wire,
+        groups: [
+          { ...wire.groups[0], tools: [{ ...browserStatus, callGate: "route_unsupported" }] },
+        ],
+      }),
+    ).toThrow();
+    expect(() =>
+      decodeSnapshot({
+        ...wire,
+        groups: [
+          { ...wire.groups[0], tools: [{ ...browserStatus, hiddenReason: "route_unsupported" }] },
+        ],
+      }),
+    ).toThrow();
+  });
+
   it("preserves the difference between an empty observation and missing evidence", () => {
     const provider = {
       ...ownerProvider,

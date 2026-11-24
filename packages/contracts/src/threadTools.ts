@@ -221,7 +221,6 @@ const CallGate = Schema.Literals([
   "missing_background_wait",
   "policy_unavailable",
   "action_blocked",
-  "route_unsupported",
   "conditional",
   "unknown",
 ]);
