@@ -64,7 +64,9 @@ export type EnvironmentSubscriptionRpcTag =
   | typeof WS_METHODS.providerInstallSubscribe
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribeShell
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribeThread
+  | typeof ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks
   | typeof WS_METHODS.peerLinksSubscribeThread
+  | typeof WS_METHODS.peerLinksSubscribeThreadTasks
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput
   | typeof ORCHESTRATION_V2_WS_METHODS.subscribePromptSuggestion
   | typeof ORCHESTRATION_V2_WS_METHODS.searchThreadStream
@@ -234,7 +236,7 @@ const authorizeRequest = Effect.fn("EnvironmentRpc.authorize")(function* (
         message: `This connection requires ${missing}.`,
       });
     }
-    return;
+    if (method !== ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction) return;
   }
   if (required.length === 0) return;
   const guard = yield* RpcPermissionGuard;

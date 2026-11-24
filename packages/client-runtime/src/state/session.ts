@@ -58,7 +58,7 @@ const MAX_SESSION_STATE_TIMEOUT_MS = 60_000;
 const SESSION_STATE_RETRY_BASE_MS = 2_000;
 const SESSION_STATE_RETRY_MAX_MS = 60_000;
 
-const isSessionRejectionError = Schema.is(
+const isSessionPolicyError = Schema.is(
   Schema.Union([
     EnvironmentAuthInvalidError,
     EnvironmentScopeRequiredError,
@@ -83,17 +83,19 @@ export function sessionDeniesScope(
   scope: AuthEnvironmentScope,
 ): boolean {
   if (result._tag === "Success") return !sessionGrantsScope(result.value, scope);
-  return result._tag === "Failure" && isSessionRejection(result.cause);
+  return (
+    result._tag === "Failure" &&
+    isSessionRejection(Option.getOrNull(Cause.findErrorOption(result.cause)))
+  );
 }
 
-function isSessionRejection(cause: Cause.Cause<unknown>): boolean {
-  const error = Option.getOrNull(Cause.findErrorOption(cause));
+function isSessionRejection(error: unknown): boolean {
   if (isUndeclaredStatusError(error)) {
     return error.status === 401 || error.status === 403;
   }
   // A twice-rejected relay credential arrives wrapping the `authenticated: false` response.
   if (isAuthFetchError(error)) return isSessionResponse(error.cause);
-  return isSessionRejectionError(error);
+  return isSessionPolicyError(error);
 }
 
 export const fetchEnvironmentSessionState = Effect.fn(
@@ -210,7 +212,7 @@ function makeEnvironmentSessionAtoms<R, E>(
     ),
   );
 
-  const sessionStateAtom = Atom.family((environmentId: EnvironmentId) => {
+  const socketSessionStateAtom = Atom.family((environmentId: EnvironmentId) => {
     let consecutiveFailures = 0;
     let backoffConnection: RpcSession | null = null;
     return runtime
@@ -224,8 +226,9 @@ function makeEnvironmentSessionAtoms<R, E>(
         if (prepared === null || Option.isNone(connection)) {
           return Effect.never;
         }
-        if (connection.value !== backoffConnection) {
-          backoffConnection = connection.value;
+        const socket = connection.value;
+        if (socket !== backoffConnection) {
+          backoffConnection = socket;
           consecutiveFailures = 0;
         }
         return Effect.gen(function* () {
@@ -235,11 +238,12 @@ function makeEnvironmentSessionAtoms<R, E>(
           );
           const client = yield* Effect.serviceOption(HttpClient.HttpClient);
           if (Option.isNone(client)) return yield* new SessionHttpClientUnavailable();
-          return yield* fetchEnvironmentSessionState({
+          const session = yield* fetchEnvironmentSessionState({
             prepared,
             signer,
             remoteAuthorization,
           }).pipe(Effect.provideService(HttpClient.HttpClient, client.value));
+          return { socket, session };
         }).pipe(
           Effect.tap(() =>
             Effect.sync(() => {
@@ -257,14 +261,29 @@ function makeEnvironmentSessionAtoms<R, E>(
               Effect.forkScoped,
             );
           }),
+          // A rejection supersedes the grant so a later network failure cannot revive it.
+          Effect.catchIf(isSessionRejection, (rejection) => Effect.succeed({ socket, rejection })),
         );
       })
       .pipe(
         Atom.swr({ staleTime: 30_000, revalidateOnMount: true }),
         Atom.setIdleTTL(5 * 60_000),
-        Atom.withLabel(`environment-session-state:${environmentId}`),
+        Atom.withLabel(`environment-socket-session-state:${environmentId}`),
       );
   });
+
+  const sessionStateAtom = Atom.family((environmentId: EnvironmentId) =>
+    socketSessionStateAtom(environmentId).pipe(
+      Atom.map(
+        AsyncResult.flatMap((checked, cached) =>
+          "rejection" in checked
+            ? AsyncResult.fail(checked.rejection, { waiting: cached.waiting })
+            : AsyncResult.success(checked.session, cached),
+        ),
+      ),
+      Atom.withLabel(`environment-session-state:${environmentId}`),
+    ),
+  );
 
   const sessionStateValueAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make(
@@ -280,6 +299,7 @@ function makeEnvironmentSessionAtoms<R, E>(
     preparedConnectionValueAtom,
     sessionStateAtom,
     sessionStateValueAtom,
+    socketSessionStateAtom,
     transportSessionAtom,
   };
 }

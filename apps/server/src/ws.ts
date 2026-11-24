@@ -69,6 +69,7 @@ import {
   OrchestrationV2SearchThreadError,
   OrchestrationGetTurnDiffError,
   ORCHESTRATION_V2_WS_METHODS,
+  ThreadTasksError,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   CLIENT_CAPABILITIES_QUERY_PARAM,
   SETTINGS_SECRET_REFERENCES_CAPABILITY,
@@ -267,7 +268,11 @@ import * as DefectReporter from "./observability/DefectReporter.ts";
 import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
-import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
+import {
+  requiredScopeForDeviceList,
+  rpcAuthorizationError,
+  unsupportedThreadTaskAction,
+} from "./auth/RpcAuthorization.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
@@ -2471,6 +2476,11 @@ export const layerWsRpc = (
               Effect.andThen(subscribeOrchestrationV2Thread(input, teamHost !== undefined)),
             ),
           ),
+        [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: () =>
+          Stream.fail(new ThreadTasksError({ reason: "unavailable" })),
+        [ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]: () => unsupportedThreadTaskAction,
+        [ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]: () =>
+          Effect.fail(new ThreadTasksError({ reason: "unavailable" })),
         [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: (input) =>
           Stream.unwrap(
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
@@ -2882,6 +2892,8 @@ export const layerWsRpc = (
         [WS_METHODS.peerLinksUnlink]: ({ environmentId }) =>
           peerLinks.unlink(environmentId).pipe(Effect.map((removed) => ({ removed }))),
         [WS_METHODS.peerLinksSubscribeThread]: (input) => peerThreadRelay.subscribe(input),
+        [WS_METHODS.peerLinksSubscribeThreadTasks]: () =>
+          Stream.fail(new ThreadTasksError({ reason: "unavailable" })),
         [WS_METHODS.peerLinksThreadHistoryPage]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(peerThreadRelay.historyPage(input)),

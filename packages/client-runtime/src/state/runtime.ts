@@ -8,6 +8,7 @@ export { runStreamInEnvironment, followStreamInEnvironment } from "./environment
 import {
   type ClientGuardedRpcTag,
   EnvironmentId,
+  ORCHESTRATION_V2_WS_METHODS,
   type EnvironmentId as EnvironmentIdType,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
@@ -1190,4 +1191,14 @@ export function createEnvironmentRpcCommand<
     requiredScopes: permissions.requiredScopes,
     permissionAtom: permissions.permissionAtom,
   };
+}
+
+/** @public Shared command for the panel and retained exact Tasks controls. */
+export function createThreadTaskActionCommand<R, E>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, E>,
+) {
+  return createEnvironmentRpcCommand(runtime, {
+    label: "threadTasks.applyAction",
+    tag: ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction,
+  });
 }
