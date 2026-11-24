@@ -43,6 +43,7 @@ import { CLAUDE_PROVIDER } from "./Adapters/ClaudeAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { OrchestrationEffectRequestV2 } from "./EffectOutbox.ts";
+import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -2869,5 +2870,328 @@ it.effect(
         state: "ended",
         terminalStatus: "promoted",
       });
+    }).pipe(Effect.provide(makeTasksStopLayer())),
+);
+
+it.effect.each(["ordinary", "trusted-operator"] as const)(
+  "Tasks Stop all hold (%s) survives natural foreground completion while automatic holds still release, and releases on Resume, user send, or explicit start",
+  (audience) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const taskStop = yield* ThreadTaskStopService;
+
+      const admitRunToRunning = (threadId: ThreadId, runIndex: number) =>
+        Effect.gen(function* () {
+          const { runs, attempts } = yield* orchestrator.getThreadProjection(threadId);
+          const run = runs[runIndex]!;
+          const attempt = attempts.find((entry) => entry.id === run.activeAttemptId)!;
+          while (true) {
+            const claimed = yield* outbox.claimNext({ workerId: `admit:${threadId}` });
+            if (Option.isNone(claimed)) break;
+            if (
+              claimed.value.request.type === "provider-turn.start" &&
+              claimed.value.request.runId === run.id
+            ) {
+              break;
+            }
+          }
+          const now = yield* DateTime.now;
+          const res = yield* eventSink.writeIfRunCurrent({
+            threadId,
+            runId: run.id,
+            activeAttemptId: attempt.id,
+            expectedStatus: "starting",
+            events: [
+              {
+                id: EventId.make(`run-running:${threadId}:${run.id}`),
+                type: "run.updated",
+                threadId,
+                runId: run.id,
+                occurredAt: now,
+                payload: { ...run, status: "running", startedAt: now },
+              },
+              {
+                id: EventId.make(`attempt-running:${threadId}:${attempt.id}`),
+                type: "run-attempt.updated",
+                threadId,
+                runId: run.id,
+                occurredAt: now,
+                payload: { ...attempt, status: "running", startedAt: now },
+              },
+            ],
+          });
+          assert.isTrue(res.committed);
+          return { run, attempt };
+        });
+
+      const completeRunningRun = (threadId: ThreadId, runIndex: number) =>
+        Effect.gen(function* () {
+          const { runs, attempts } = yield* orchestrator.getThreadProjection(threadId);
+          const run = runs[runIndex]!;
+          const attempt = attempts.find((entry) => entry.id === run.activeAttemptId)!;
+          const now = yield* DateTime.now;
+          const res = yield* eventSink.writeIfRunCurrent({
+            threadId,
+            runId: run.id,
+            activeAttemptId: attempt.id,
+            expectedStatus: "running",
+            events: [
+              {
+                id: EventId.make(`attempt-completed:${threadId}:${attempt.id}`),
+                type: "run-attempt.updated",
+                threadId,
+                runId: run.id,
+                occurredAt: now,
+                payload: { ...attempt, status: "completed", completedAt: now },
+              },
+              {
+                id: EventId.make(`run-completed:${threadId}:${run.id}`),
+                type: "run.updated",
+                threadId,
+                runId: run.id,
+                occurredAt: now,
+                payload: { ...run, status: "completed", completedAt: now },
+              },
+            ],
+          });
+          assert.isTrue(res.committed);
+        });
+
+      const threadId = ThreadId.make(`thread:tasks-hold-provenance:${audience}`);
+      const owner = { environmentId: tasksEnvId, threadId };
+      const authority: ThreadTasksAuthority = {
+        audience,
+        sessionId: AuthSessionId.make(`sess:hold:${audience}`),
+        principal: `op:${audience}`,
+        scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+      };
+
+      yield* createWatchingThread(threadId, 88);
+      yield* send(threadId, "foreground", "start_immediately");
+      yield* admitRunToRunning(threadId, 0);
+
+      // Queue one scheduled run that receives a baseline automatic hold (via queueHeld: true, no reason),
+      // and a second scheduled run that starts unheld and is held by Tasks Stop all.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`sched-auto:${audience}`),
+        threadId,
+        messageId: MessageId.make(`sched-auto:${audience}`),
+        text: "Auto-held scheduled check",
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+        scheduledTaskId: ScheduledTaskId.make("sched:auto"),
+        dispatchMode: { type: "queue_after_active" },
+      });
+      // Establish a baseline automatic hold via existing legacy thread.stop? No, foreground is running;
+      // simulate automatic recovery hold on sched-auto (absent queueHoldReason = automatic hold).
+      const beforeAutoHold = yield* orchestrator.getThreadProjection(threadId);
+      const autoHeldRun = beforeAutoHold.runs[1]!;
+      yield* eventSink.writeIfRunCurrent({
+        threadId,
+        runId: autoHeldRun.id,
+        activeAttemptId: autoHeldRun.activeAttemptId!,
+        expectedStatus: "queued",
+        events: [
+          {
+            id: EventId.make(`auto-hold:${audience}`),
+            type: "run.updated",
+            threadId,
+            runId: autoHeldRun.id,
+            occurredAt: yield* DateTime.now,
+            payload: { ...autoHeldRun, queueHeld: true },
+          },
+        ],
+      });
+
+      // Second scheduled run arrives unheld, then Tasks Stop all holds it.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`sched-tasks:${audience}`),
+        threadId,
+        messageId: MessageId.make(`sched-tasks:${audience}`),
+        text: "Tasks-held scheduled check",
+        attachments: [],
+        createdBy: "user",
+        creationSource: "web",
+        scheduledTaskId: ScheduledTaskId.make("sched:tasks"),
+        dispatchMode: { type: "queue_after_active" },
+      });
+      // Unhold sched-tasks (which inherited queueHeld from autoHeldRun) so Stop all actively holds it.
+      const beforeUnhold = yield* orchestrator.getThreadProjection(threadId);
+      const tasksHeldRun = beforeUnhold.runs[2]!;
+      yield* eventSink.writeIfRunCurrent({
+        threadId,
+        runId: tasksHeldRun.id,
+        activeAttemptId: tasksHeldRun.activeAttemptId!,
+        expectedStatus: "queued",
+        events: [
+          {
+            id: EventId.make(`unhold-tasks:${audience}`),
+            type: "run.updated",
+            threadId,
+            runId: tasksHeldRun.id,
+            occurredAt: yield* DateTime.now,
+            payload: { ...tasksHeldRun, queueHeld: false },
+          },
+        ],
+      });
+
+      const work = yield* buildTasksFixtureWork(threadId);
+      const plan = planThreadTasksStopAll({ owner, audience, work });
+      if (plan.kind !== "ready") return assert.fail("expected ready Stop all plan");
+      const applied = yield* taskStop.apply({
+        owner,
+        authority,
+        request: {
+          threadId,
+          requestId: tasksUuid(audience === "ordinary" ? 301 : 302),
+          selection: { kind: "all", actionSetStamp: plan.stopAll.actionSetStamp },
+        },
+      });
+      assert.isTrue(applied.receipt.settled);
+      assert.isAtLeast(applied.receipt.totals.confirmed, 1);
+
+      const afterStopAll = yield* orchestrator.getThreadProjection(threadId);
+      const heldByTasks = afterStopAll.runs.find((r) => r.id === tasksHeldRun.id);
+      assert.isTrue(heldByTasks?.queueHeld);
+      assert.strictEqual(heldByTasks?.queueHoldReason, "tasks_stop");
+
+      // Natural foreground completion runs releaseUnattendedHolds + startNextQueuedRun.
+      // Baseline automatic hold (autoHeldRun) MUST release and start;
+      // Tasks Stop all hold (tasksHeldRun) MUST stay queued and held!
+      const afterSeq = yield* eventSink.latestSequence();
+      yield* completeRunningRun(threadId, 0);
+      const autoStarted = yield* eventSink
+        .stream({ afterSequence: afterSeq, eventType: "run.updated" })
+        .pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "run.updated" &&
+              event.payload.id === autoHeldRun.id &&
+              event.payload.status === "starting",
+          ),
+          Stream.runHead,
+        );
+      assert.isTrue(Option.isSome(autoStarted));
+
+      const afterAutoRelease = yield* orchestrator.getThreadProjection(threadId);
+      const tasksAfterNatural = afterAutoRelease.runs.find((r) => r.id === tasksHeldRun.id);
+      assert.strictEqual(tasksAfterNatural?.status, "queued");
+      assert.isTrue(tasksAfterNatural?.queueHeld);
+      assert.strictEqual(tasksAfterNatural?.queueHoldReason, "tasks_stop");
+
+      // While autoHeldRun is running, an agent send queues behind the held queue without releasing tasksHeldRun.
+      yield* admitRunToRunning(threadId, 1);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`agent-msg:${audience}`),
+        threadId,
+        messageId: MessageId.make(`agent-msg:${audience}`),
+        text: "Agent follow-up",
+        attachments: [],
+        createdBy: "agent",
+        creationSource: "mcp",
+        dispatchMode: { type: "queue_after_active" },
+      });
+      const afterAgentMsg = yield* orchestrator.getThreadProjection(threadId);
+      const agentRun = afterAgentMsg.runs[3]!;
+      const tasksAfterAgent = afterAgentMsg.runs.find((r) => r.id === tasksHeldRun.id);
+      assert.strictEqual(tasksAfterAgent?.status, "queued");
+      assert.isTrue(tasksAfterAgent?.queueHeld);
+      assert.strictEqual(tasksAfterAgent?.queueHoldReason, "tasks_stop");
+
+      // Completing autoHeldRun releases the automatically-held agent message, while tasksHeldRun stays held!
+      const afterAutoSeq = yield* eventSink.latestSequence();
+      yield* completeRunningRun(threadId, 1);
+      const agentStarted = yield* eventSink
+        .stream({ afterSequence: afterAutoSeq, eventType: "run.updated" })
+        .pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "run.updated" &&
+              event.payload.id === agentRun.id &&
+              event.payload.status === "starting",
+          ),
+          Stream.runHead,
+        );
+      assert.isTrue(Option.isSome(agentStarted));
+      yield* admitRunToRunning(threadId, 3);
+      yield* completeRunningRun(threadId, 3);
+      const beforeResume = yield* orchestrator.getThreadProjection(threadId);
+      const tasksBeforeResume = beforeResume.runs.find((r) => r.id === tasksHeldRun.id);
+      assert.strictEqual(tasksBeforeResume?.status, "queued");
+      assert.isTrue(tasksBeforeResume?.queueHeld);
+      assert.strictEqual(tasksBeforeResume?.queueHoldReason, "tasks_stop");
+
+      // 1. queue.resume releases the tasks_stop hold and clears queueHoldReason.
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make(`resume-tasks:${audience}`),
+        threadId,
+      });
+      const afterResume = yield* orchestrator.getThreadProjection(threadId);
+      const tasksAfterResume = afterResume.runs.find((r) => r.id === tasksHeldRun.id);
+      assert.strictEqual(tasksAfterResume?.status, "starting");
+      assert.isFalse(tasksAfterResume?.queueHeld === true);
+      assert.isUndefined(tasksAfterResume?.queueHoldReason);
+
+      // 2. Ordinary user client send releases a tasks_stop hold, while explicit queued-run.start
+      // releases only the explicitly started entry among multiple tasks_stop holds.
+      const threadId2 = ThreadId.make(`thread:tasks-hold-explicit-start:${audience}`);
+      yield* createWatchingThread(threadId2, 89);
+      yield* send(threadId2, "fg2", "start_immediately");
+      yield* admitRunToRunning(threadId2, 0);
+      yield* send(threadId2, "queued-a", "queue_after_active");
+      yield* send(threadId2, "queued-b", "queue_after_active");
+      const work2 = yield* buildTasksFixtureWork(threadId2);
+      const plan2 = planThreadTasksStopAll({
+        owner: { environmentId: tasksEnvId, threadId: threadId2 },
+        audience,
+        work: work2,
+      });
+      if (plan2.kind !== "ready") return assert.fail("expected ready plan2");
+      yield* taskStop.apply({
+        owner: { environmentId: tasksEnvId, threadId: threadId2 },
+        authority,
+        request: {
+          threadId: threadId2,
+          requestId: tasksUuid(audience === "ordinary" ? 303 : 304),
+          selection: { kind: "all", actionSetStamp: plan2.stopAll.actionSetStamp },
+        },
+      });
+      yield* completeRunningRun(threadId2, 0);
+      const beforeExplicitStart = yield* orchestrator.getThreadProjection(threadId2);
+      const runA = beforeExplicitStart.runs[1]!;
+      const runB = beforeExplicitStart.runs[2]!;
+      assert.strictEqual(runA.queueHoldReason, "tasks_stop");
+      assert.strictEqual(runB.queueHoldReason, "tasks_stop");
+
+      // Explicit queued-run.start of runA releases and starts runA, while runB stays tasks_stop-held!
+      yield* orchestrator.dispatch({
+        type: "queued-run.start",
+        commandId: CommandId.make(`explicit-start:${audience}`),
+        threadId: threadId2,
+        runId: runA.id,
+      });
+      const afterExplicitStart = yield* orchestrator.getThreadProjection(threadId2);
+      const runAAfter = afterExplicitStart.runs.find((r) => r.id === runA.id);
+      const runBAfter = afterExplicitStart.runs.find((r) => r.id === runB.id);
+      assert.strictEqual(runAAfter?.status, "starting");
+      assert.isFalse(runAAfter?.queueHeld === true);
+      assert.isUndefined(runAAfter?.queueHoldReason);
+      assert.strictEqual(runBAfter?.status, "queued");
+      assert.isTrue(runBAfter?.queueHeld);
+      assert.strictEqual(runBAfter?.queueHoldReason, "tasks_stop");
+
+      // Ordinary user client send releases remaining runB hold and clears queueHoldReason.
+      yield* send(threadId2, "human-release", "queue_after_active");
+      const afterUserSend = yield* orchestrator.getThreadProjection(threadId2);
+      const runBAfterUserSend = afterUserSend.runs.find((r) => r.id === runB.id);
+      assert.isFalse(runBAfterUserSend?.queueHeld === true);
+      assert.isUndefined(runBAfterUserSend?.queueHoldReason);
     }).pipe(Effect.provide(makeTasksStopLayer())),
 );

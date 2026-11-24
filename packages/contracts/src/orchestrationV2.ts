@@ -822,6 +822,13 @@ const ProviderContinuationBinding = Schema.Struct({
   nativeThreadId: TrimmedNonEmptyString,
 });
 
+/**
+ * @public Closed set of queue hold reasons; absent means today's automatic hold.
+ * Later packages (context policy, tool switches) can add their own reasons here.
+ */
+export const OrchestrationV2QueueHoldReason = Schema.Literals(["automatic", "tasks_stop"]);
+export type OrchestrationV2QueueHoldReason = typeof OrchestrationV2QueueHoldReason.Type;
+
 export const OrchestrationV2Run = Schema.Struct({
   id: RunId,
   threadId: ThreadId,
@@ -835,6 +842,7 @@ export const OrchestrationV2Run = Schema.Struct({
   status: OrchestrationV2RunStatus,
   queuePosition: Schema.optional(Schema.NullOr(PositiveInt)),
   queueHeld: Schema.optional(Schema.Boolean),
+  queueHoldReason: Schema.optional(OrchestrationV2QueueHoldReason),
   steerWhenReadyRunId: Schema.optional(RunId),
   providerContinuation: Schema.optional(ProviderContinuationBinding),
   requestedAt: Schema.DateTimeUtc,

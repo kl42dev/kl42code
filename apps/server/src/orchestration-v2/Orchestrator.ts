@@ -3370,8 +3370,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ))
           ? "explicit-queue"
           : "automatic-queue";
+      const { queueHoldReason: _clearedHoldReason, ...queuedRunBase } = queuedRun;
       const startingRun: OrchestrationV2Run = {
-        ...queuedRun,
+        ...queuedRunBase,
         providerThreadId: queuedProviderThread.id,
         ordinal,
         status: "starting",
@@ -3742,8 +3743,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
+  const isAutomaticQueueHold = (run: OrchestrationV2Run): boolean =>
+    run.queueHeld === true && (run.queueHoldReason ?? "automatic") === "automatic";
+
+  const withQueueHoldCleared = (run: OrchestrationV2Run): OrchestrationV2Run => {
+    const { queueHoldReason: _queueHoldReason, ...rest } = run;
+    return { ...rest, queueHeld: false };
+  };
+
   // A hold waits for a person to review what they queued. Nobody reviews messages from agents,
-  // the server or scheduled tasks, so a later completed run releases those unless it was stopped.
+  // the server or scheduled tasks, so a later completed run releases automatic holds unless it was
+  // stopped. Holds made by a Tasks stop wait for explicit Resume, user send, or start of that entry.
   const releaseUnattendedHolds = Effect.fn("Orchestrator.releaseUnattendedHolds")(function* (
     threadId: ThreadId,
     completedRunId: RunId,
@@ -3774,7 +3784,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .map((message) => message.id),
     );
     const now = yield* DateTime.now;
-    const released = held.filter((run) => unattended.has(run.userMessageId));
+    const released = held.filter(
+      (run) => isAutomaticQueueHold(run) && unattended.has(run.userMessageId),
+    );
     if (released.length === 0) return;
     yield* writeSystemEvents(
       released.map((run) => ({
@@ -3783,7 +3795,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runId: run.id,
         providerInstanceId: run.providerInstanceId,
         occurredAt: now,
-        payload: { ...run, queueHeld: false },
+        payload: withQueueHoldCleared(run),
       })),
     );
   });
@@ -8543,7 +8555,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runId: held.id,
         providerInstanceId: held.providerInstanceId,
         occurredAt: releasedAt,
-        payload: { ...held, queueHeld: false },
+        payload: withQueueHoldCleared(held),
       });
     }
     if (shouldQueue) {
@@ -13399,14 +13411,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // from a later run (a stop, say) is not this failure's to release.
     const failureOwnsQueue = latestExecutedRun(projection.runs)?.id === state.run.id;
     for (const run of projection.runs) {
-      if (!failureOwnsQueue || run.status !== "queued" || run.queueHeld !== true) continue;
+      if (!failureOwnsQueue || run.status !== "queued" || !isAutomaticQueueHold(run)) continue;
       yield* emitEvent({
         type: "run.updated",
         threadId: command.threadId,
         runId: run.id,
         providerInstanceId: run.providerInstanceId,
         occurredAt: now,
-        payload: { ...run, queueHeld: false },
+        payload: withQueueHoldCleared(run),
       });
     }
   });
@@ -16698,7 +16710,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         const now = yield* DateTime.now;
         const queued = projection.runs.filter((run) => run.status === "queued");
-        for (const run of queued) {
+        const runsToRelease =
+          selectedRunId === undefined
+            ? queued
+            : queued.filter((run) => run.id === selectedRunId || isAutomaticQueueHold(run));
+        for (const run of runsToRelease) {
           yield* emit(
             events,
             command,
@@ -16708,10 +16724,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             runId: run.id,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...run, queueHeld: false },
+            payload: withQueueHoldCleared(run),
           });
         }
-        if (queued.length === 0) {
+        if (runsToRelease.length === 0) {
           yield* emit(
             events,
             command,
@@ -18166,14 +18182,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               }
 
               if (target.disposition === "hold") {
-                if (run.queueHeld !== true) {
+                if (run.queueHeld !== true || run.queueHoldReason !== "tasks_stop") {
                   yield* emitEvent({
                     type: "run.updated",
                     threadId: input.threadId,
                     runId: run.id,
                     providerInstanceId: run.providerInstanceId,
                     occurredAt: now,
-                    payload: { ...run, queueHeld: true },
+                    payload: { ...run, queueHeld: true, queueHoldReason: "tasks_stop" },
                   });
                   yield* syncProjectionFromPending();
                 }
