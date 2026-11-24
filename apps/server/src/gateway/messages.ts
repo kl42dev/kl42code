@@ -167,6 +167,7 @@ function validateAdvisoryCacheControl(value: unknown): Result.Result<void, Gatew
 
 function parseSystemInput(
   raw: unknown,
+  imagesEnabled: boolean,
 ): Result.Result<readonly { readonly type: "text"; readonly text: string }[], GatewayFailure> {
   if (raw === undefined) return Result.succeed([]);
   if (typeof raw === "string") {
@@ -176,7 +177,14 @@ function parseSystemInput(
   const parts: { readonly type: "text"; readonly text: string }[] = [];
   for (const block of raw) {
     if (!isPlainObject(block)) return Result.fail({ code: "invalid-input" });
-    if (block.type !== "text") return Result.fail({ code: "unsupported-input" });
+    if (block.type !== "text") {
+      return Result.fail({
+        code:
+          block.type === "image" && imagesEnabled
+            ? "unsupported-image-placement"
+            : "unsupported-input",
+      });
+    }
     if (!hasOnlyAllowedKeys(block, ALLOWED_TEXT_BLOCK_KEYS)) {
       return Result.fail({ code: "unsupported-input" });
     }
@@ -335,6 +343,7 @@ export function parseMessagesRequest(
   }
   const route = routeResult.success;
   const imageCapabilities = gatewayImageCapabilities(route, imageSupport);
+  const imagesEnabled = imageCapabilities.attachments || imageCapabilities.toolResults;
   const images = createGatewayImageValidator();
 
   function parseImage(
@@ -345,14 +354,17 @@ export function parseMessagesRequest(
       return Result.fail({ code: "unsupported-input" } as const);
     }
     const { source } = block;
-    if (
-      !isPlainObject(source) ||
-      !hasOnlyAllowedKeys(source, ALLOWED_IMAGE_SOURCE_KEYS) ||
-      source.type !== "base64" ||
-      typeof source.media_type !== "string" ||
-      typeof source.data !== "string"
-    ) {
-      return Result.fail({ code: "unsupported-image-placement" } as const);
+    if (!isPlainObject(source) || typeof source.type !== "string") {
+      return Result.fail({ code: "invalid-input" });
+    }
+    if (source.type !== "base64") {
+      return Result.fail({ code: "unsupported-image-placement" });
+    }
+    if (typeof source.media_type !== "string" || typeof source.data !== "string") {
+      return Result.fail({ code: "invalid-input" });
+    }
+    if (!hasOnlyAllowedKeys(source, ALLOWED_IMAGE_SOURCE_KEYS)) {
+      return Result.fail({ code: "unsupported-input" });
     }
     const cacheCheck = validateAdvisoryCacheControl(block.cache_control);
     if (Result.isFailure(cacheCheck)) return Result.fail(cacheCheck.failure);
@@ -410,7 +422,7 @@ export function parseMessagesRequest(
     stopSequences = body.stop_sequences;
   }
 
-  const systemResult = parseSystemInput(body.system);
+  const systemResult = parseSystemInput(body.system, imagesEnabled);
   if (Result.isFailure(systemResult)) return Result.fail(systemResult.failure);
 
   const toolsResult = parseTools(body.tools);
@@ -444,7 +456,7 @@ export function parseMessagesRequest(
       if (pendingToolCallIds.size > 0 || rawMessage.content === undefined) {
         return Result.fail({ code: "invalid-input" });
       }
-      const content = parseSystemInput(rawMessage.content);
+      const content = parseSystemInput(rawMessage.content, imagesEnabled);
       if (Result.isFailure(content)) return Result.fail(content.failure);
       if (content.success.length > 0) {
         input.push({ role: "system", content: content.success, inConversation: true });
@@ -573,7 +585,12 @@ export function parseMessagesRequest(
               argumentsJson: encodeJsonValue(block.input),
             });
           } else {
-            return Result.fail({ code: "unsupported-input" });
+            return Result.fail({
+              code:
+                block.type === "image" && imagesEnabled
+                  ? "unsupported-image-placement"
+                  : "unsupported-input",
+            });
           }
         }
       } else {
