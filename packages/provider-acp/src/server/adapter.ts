@@ -5836,6 +5836,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   return yield* takeTurnAttachedFor(route.rootSessionId);
                 }
                 if ((yield* Ref.get(activeTurn)) !== null) return null;
+                if ((yield* Ref.get(nativeLoadInFlightSessionId)) !== null) return false;
                 const currentSessionId = yield* Ref.get(activeSessionId);
                 if (currentSessionId !== null && (yield* offerContinuationRun(currentSessionId))) {
                   if ((yield* Ref.get(activeTurn)) !== null) return null;

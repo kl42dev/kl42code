@@ -87,6 +87,7 @@ const open = Effect.fnUntraced(function* (options?: {
   readonly onSetMode?: (
     sessionId: string,
     permission: Permission,
+    elicit: Elicitation,
   ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
   readonly onCommit?: () => void;
   readonly onOffer?: (offer: ProviderContinuationRequest) => Effect.Effect<void>;
@@ -174,7 +175,7 @@ const open = Effect.fnUntraced(function* (options?: {
     prompt: () => Effect.succeed({ stopReason: "end_turn" as const }),
     cancel: Effect.void,
     setMode: () =>
-      Effect.suspend(() => options?.onSetMode?.(activeSid, permission) ?? Effect.void).pipe(
+      Effect.suspend(() => options?.onSetMode?.(activeSid, permission, elicit) ?? Effect.void).pipe(
         Effect.as({}),
       ),
     setSessionModel: () => Effect.succeed({}),
@@ -1458,5 +1459,76 @@ it.effect(
       );
       if ("reply" in observed) yield* fixture.acknowledge("r6-p3-2-restart-only");
       assert.deepEqual(observed, { reply: { action: "accept", content: {} } });
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "cancels a request-scoped form arriving during blocking native configuration on same-root resume (R7 P1-1)",
+  () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const answered = yield* Deferred.make<EffectAcpSchema.CreateElicitationResponse>();
+      let armed = false;
+      const fixture = yield* open({
+        wakesOnDetachedPermission: true,
+        onSetMode: (_sessionId, _permission, form) =>
+          !armed
+            ? Effect.void
+            : Deferred.succeed(entered, undefined).pipe(
+                Effect.andThen(
+                  form(
+                    {
+                      mode: "form",
+                      requestId: "r7-p1-1-config",
+                      message: "Choose a display label",
+                      requestedSchema: {
+                        type: "object",
+                        properties: { label: { type: "string" } },
+                      },
+                    },
+                    { requestId: "r7-p1-1-config-form", method: "elicitation/create" },
+                  ),
+                ),
+                Effect.tap((reply) => Deferred.succeed(answered, reply)),
+                Effect.asVoid,
+              ),
+      });
+      yield* fixture.runtime.startTurn(fixture.turnInput(fixture.thread, 1));
+      assert.ok(
+        Option.isSome(
+          yield* fixture.runtime.events.pipe(
+            Stream.filter((event) => event.type === "turn.terminal"),
+            Stream.runHead,
+          ),
+        ),
+      );
+      const onTermination = fixture.runtimeInputs[0]?.onTermination;
+      assert.ok(onTermination !== undefined);
+      yield* onTermination(
+        new EffectAcpErrors.AcpTransportError({
+          detail: "Fixture connection ended",
+          cause: undefined,
+        }),
+      );
+
+      armed = true;
+      const resume = yield* fixture.runtime
+        .resumeThread({
+          providerThread: fixture.thread,
+          modelSelection,
+          runtimePolicy,
+        })
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(entered);
+      const replyOption = yield* Deferred.poll(answered);
+      assert.ok(
+        Option.isSome(replyOption),
+        "request-scoped form during blocking native configuration must cancel instead of waiting",
+      );
+      if (Option.isSome(replyOption)) {
+        assert.deepEqual(yield* replyOption.value, { action: "cancel" });
+      }
+      assert.equal(fixture.offers.length, 0);
+      yield* Fiber.join(resume);
     }).pipe(Effect.provide(layer)),
 );
