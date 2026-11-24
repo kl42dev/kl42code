@@ -12719,6 +12719,13 @@ describe("AcpAdapterV2", () => {
           yield* Deferred.succeed(releasePrompt, undefined);
           yield* updateHandler!({
             sessionId: "sess-1",
+            update: {
+              sessionUpdate: "user_message_chunk",
+              content: { type: "text", text: "settled" },
+            },
+          });
+          yield* updateHandler!({
+            sessionId: "sess-1",
             update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" },
           });
           yield* runtime.events.pipe(
