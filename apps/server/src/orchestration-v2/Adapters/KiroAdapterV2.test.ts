@@ -1558,7 +1558,16 @@ describe("KiroAdapterV2 context policy", () => {
                 getEvents: () => Stream.empty,
                 drainEvents: Effect.void,
                 getModeState: Effect.undefined,
-                getConfigOptions: Effect.succeed([]),
+                getConfigOptions: Effect.succeed([
+                  {
+                    type: "select",
+                    id: "model",
+                    name: "Model",
+                    category: "model",
+                    currentValue: "auto",
+                    options: [{ value: "auto", name: "Auto" }],
+                  },
+                ]),
                 configOptionChanges: Stream.empty,
                 loadSession: (targetId: string) =>
                   Effect.succeed({

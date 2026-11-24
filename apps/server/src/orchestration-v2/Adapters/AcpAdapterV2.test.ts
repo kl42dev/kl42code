@@ -13220,7 +13220,7 @@ describe("ACP context policy negotiation and measurement", () => {
     const fake = makeInMemoryAcpRuntime({
       initialSessionId: "probe-root",
       initialCommands: options.advertised === false ? ["plan"] : ["compact"],
-      ...(options.modelOptions === undefined ? {} : { modelOptions: options.modelOptions }),
+      modelOptions: options.modelOptions ?? { currentValue: "default", values: [] },
       ...(options.onPrompt === undefined ? {} : { onPrompt: options.onPrompt }),
     });
     const adapter = yield* makeAcpAdapterV2({
@@ -13331,6 +13331,62 @@ describe("ACP context policy negotiation and measurement", () => {
   );
 
   it.effect(
+    "retains the native default across model drift before selecting the default alias",
+    () =>
+      Effect.gen(function* () {
+        const probe = yield* openContextPolicyFixture({
+          model: "model-b",
+          modelOptions: { currentValue: "model-a", values: ["model-a", "model-b", "model-c"] },
+          onPrompt: ({ sessionId, sendUpdate }) =>
+            sendUpdate(sessionId, contextUsageUpdate(170_000)).pipe(
+              Effect.as({ stopReason: "end_turn" as const }),
+            ),
+        });
+        assert.equal(
+          probe.providerThread.contextPolicyNegotiation?.basis.modelSelection.model,
+          "model-b",
+        );
+        yield* probe.fake.setLiveModelOption("probe-root", "model-c");
+        const withdrawn = yield* Queue.take(probe.events);
+        assert.equal(withdrawn.type, "provider_thread.updated");
+        if (withdrawn.type === "provider_thread.updated") {
+          assert.isUndefined(withdrawn.providerThread.contextPolicyNegotiation);
+        }
+        const result = yield* probe.run(1, probe.providerThread, "default");
+        const live = yield* probe.fake.runtime.getConfigOptions;
+        assert.equal(live[0]?.currentValue, "model-c");
+        assert.equal(result.finalThread.contextUsage?.usedTokens, 170_000);
+        assert.isUndefined(result.finalThread.contextPolicyNegotiation);
+        assert.isUndefined(result.finalThread.contextUsage?.policyMeasurement);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("withdraws model confirmation across A to B to A snapshot loads", () =>
+    Effect.gen(function* () {
+      const probe = yield* openContextPolicyFixture({
+        model: "model-a",
+        modelOptions: { currentValue: "model-a", values: ["model-a", "model-b"] },
+      });
+      assert.equal(
+        probe.providerThread.contextPolicyNegotiation?.basis.modelSelection.model,
+        "model-a",
+      );
+      const other = {
+        ...probe.providerThread,
+        nativeThreadRef: { ...probe.providerThread.nativeThreadRef!, nativeId: "probe-other" },
+      };
+      yield* probe.session.readThreadSnapshot({ providerThread: other });
+      yield* probe.fake.setLiveModelOption("probe-other", "model-b");
+      const reloaded = yield* probe.session.readThreadSnapshot({
+        providerThread: probe.providerThread,
+      });
+      const live = yield* probe.fake.runtime.getConfigOptions;
+      assert.equal(live[0]?.currentValue, "model-b");
+      assert.isUndefined(reloaded.providerThread.contextPolicyNegotiation);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
     "negotiates per session on one instance, renegotiates on command/session/fork/restart changes, and refuses absent compact",
     () =>
       Effect.gen(function* () {
@@ -13359,6 +13415,7 @@ describe("ACP context policy negotiation and measurement", () => {
                   initialSessionId: runtimeStarts === 1 ? "sess-a" : "sess-restarted",
                   // Session A advertises compact on runtime 1; restarted runtime omits it.
                   initialCommands: runtimeStarts === 1 ? ["compact", "plan"] : ["plan"],
+                  modelOptions: { currentValue: "default", values: [] },
                   loadedSessionCommands: {
                     "sess-b": ["plan"],
                     "sess-a": ["plan"],
@@ -13872,6 +13929,7 @@ describe("ACP context policy negotiation and measurement", () => {
                 fake = makeInMemoryAcpRuntime({
                   initialSessionId: "sess-causality",
                   initialCommands: ["compact"],
+                  modelOptions: { currentValue: "default", values: [] },
                   onPrompt: ({ sessionId, sendUpdate }) => {
                     const count = fake.prompts.length;
                     if (count === 3) {
@@ -14257,6 +14315,7 @@ describe("ACP context policy negotiation and measurement", () => {
                   // Replacement runtimes deliberately reuse the exact same native session id.
                   initialSessionId: "sess-reused",
                   initialCommands: index === 0 ? ["compact"] : ["plan"],
+                  modelOptions: { currentValue: "default", values: [] },
                   loadedSessionCommands: {
                     "sess-other": ["plan"],
                     // Reloading sess-reused within the SAME runtime sends no new command list.
@@ -14448,6 +14507,7 @@ describe("ACP context policy negotiation and measurement", () => {
                 fake = makeInMemoryAcpRuntime({
                   initialSessionId: "sess-strip",
                   initialCommands: ["compact"],
+                  modelOptions: { currentValue: "default", values: [] },
                   onPrompt: ({ sessionId, sendUpdate }) =>
                     fake.prompts.length === 1
                       ? sendUpdate(sessionId, {
@@ -14683,6 +14743,7 @@ describe("ACP context policy negotiation and measurement", () => {
                 supportedFake = makeInMemoryAcpRuntime({
                   initialSessionId: "sess-supported-idle",
                   initialCommands: ["compact"],
+                  modelOptions: { currentValue: "default", values: [] },
                   onPrompt: ({ sessionId, sendUpdate }) =>
                     sendUpdate(sessionId, {
                       sessionUpdate: "usage_update",
@@ -14802,6 +14863,7 @@ describe("ACP context policy negotiation and measurement", () => {
                 fake = makeInMemoryAcpRuntime({
                   initialSessionId: "sess-hotpath",
                   initialCommands: ["compact"],
+                  modelOptions: { currentValue: "default", values: [] },
                   onPrompt: ({ sessionId, sendUpdate }) =>
                     Effect.gen(function* () {
                       const promptIndex = fake.prompts.length;
@@ -14942,6 +15004,7 @@ describe("ACP context policy negotiation and measurement", () => {
                 unsupportedFake = makeInMemoryAcpRuntime({
                   initialSessionId: "sess-gated",
                   initialCommands: ["compact"],
+                  modelOptions: { currentValue: "default", values: [] },
                 });
                 return unsupportedFake.runtime;
               }),

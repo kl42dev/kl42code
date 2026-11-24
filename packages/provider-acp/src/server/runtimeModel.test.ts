@@ -22,7 +22,6 @@ import {
   acpContentBlockDisplayText,
   embeddedTerminalIdsFromSessionUpdate,
   extractMcpToolCallIdentity,
-  isAcpDefaultModelAlias,
   liveAcpSessionModelId,
   mergeToolCallState,
   parsePermissionRequest,
@@ -2035,10 +2034,6 @@ describe("ACP context policy helpers", () => {
         { value: "model-b", name: "Model B" },
       ],
     });
-    expect(isAcpDefaultModelAlias("default")).toBe(true);
-    expect(isAcpDefaultModelAlias("auto")).toBe(true);
-    expect(isAcpDefaultModelAlias("  ")).toBe(true);
-    expect(isAcpDefaultModelAlias("model-a")).toBe(false);
     expect(liveAcpSessionModelId({ configOptions: [modelOption("model-a")], models: null })).toBe(
       "model-a",
     );
@@ -2056,8 +2051,6 @@ describe("ACP context policy helpers", () => {
         appliedModel: undefined,
         configOptions: [],
         models: null,
-        configured: true,
-        hasCustomModelApplier: false,
         hasRequestedOptions: false,
       }),
     ).toEqual({ confirmed: false });
@@ -2069,8 +2062,6 @@ describe("ACP context policy helpers", () => {
         appliedModel: "model-b",
         configOptions: [modelOption("model-b")],
         models: null,
-        configured: true,
-        hasCustomModelApplier: false,
         hasRequestedOptions: false,
       }),
     ).toEqual({ confirmed: true, confirmedModelId: "model-b" });
@@ -2082,8 +2073,6 @@ describe("ACP context policy helpers", () => {
         appliedModel: "model-b",
         configOptions: [modelOption("model-a")],
         models: null,
-        configured: true,
-        hasCustomModelApplier: false,
         hasRequestedOptions: false,
       }),
     ).toEqual({ confirmed: false });
@@ -2094,8 +2083,6 @@ describe("ACP context policy helpers", () => {
         requestedModel: "model-a",
         configOptions: [modelOption("model-a")],
         models: null,
-        configured: false,
-        hasCustomModelApplier: false,
         hasRequestedOptions: false,
       }),
     ).toEqual({ confirmed: true, confirmedModelId: "model-a" });
@@ -2104,8 +2091,6 @@ describe("ACP context policy helpers", () => {
         requestedModel: "model-b",
         configOptions: [modelOption("model-a")],
         models: null,
-        configured: false,
-        hasCustomModelApplier: false,
         hasRequestedOptions: false,
       }),
     ).toEqual({ confirmed: false });
@@ -2117,8 +2102,18 @@ describe("ACP context policy helpers", () => {
         appliedModel: undefined,
         configOptions: [modelOption("model-b")],
         models: null,
-        configured: true,
-        hasCustomModelApplier: false,
+        hasRequestedOptions: false,
+        initialModelId: "model-a",
+      }),
+    ).toEqual({ confirmed: false });
+
+    expect(
+      resolveConfirmedAcpModelId({
+        requestedModel: "default",
+        appliedModel: "model-b",
+        previousLiveModelId: "model-b",
+        configOptions: [modelOption("model-b")],
+        models: null,
         hasRequestedOptions: false,
         initialModelId: "model-a",
       }),

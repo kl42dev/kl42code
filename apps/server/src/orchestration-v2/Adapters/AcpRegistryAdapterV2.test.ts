@@ -4055,6 +4055,7 @@ describe("AcpRegistryAdapterV2", () => {
 describe("AcpRegistryAdapterV2 context policy", () => {
   const makeInMemoryAcpRuntime = (options: {
     readonly sessionId: string;
+    readonly model?: string;
     readonly initialCommands?: ReadonlyArray<string>;
     readonly onPrompt?: (context: {
       readonly sendUpdate: (update: EffectAcpSchema.SessionUpdate) => Effect.Effect<void>;
@@ -4116,7 +4117,16 @@ describe("AcpRegistryAdapterV2 context policy", () => {
       getEvents: () => Stream.empty,
       drainEvents: Effect.void,
       getModeState: Effect.undefined,
-      getConfigOptions: Effect.succeed([]),
+      getConfigOptions: Effect.succeed([
+        {
+          type: "select",
+          id: "model",
+          name: "Model",
+          category: "model",
+          currentValue: options.model ?? "default",
+          options: [{ value: options.model ?? "default", name: options.model ?? "Default" }],
+        },
+      ]),
       configOptionChanges: Stream.empty,
       loadSession: (sessionId: string) =>
         Effect.succeed({
@@ -4374,6 +4384,7 @@ describe("AcpRegistryAdapterV2 context policy", () => {
         const replaySelection = { instanceId: replayInstanceId, model: "showcase" } as const;
         const replayRuntime = makeInMemoryAcpRuntime({
           sessionId: "dev-replay-sess-1",
+          model: "showcase",
           initialCommands: ["compact"],
           onPrompt: ({ sendUpdate }) =>
             sendUpdate({
