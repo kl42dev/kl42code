@@ -9,6 +9,7 @@ import {
   codexThreadToolFacts,
   codexConfigInventory,
   readCapabilityMetadata,
+  trustedThreadToolsMcp,
 } from "./capabilityInventory.ts";
 
 describe("redacted capability metadata", () => {
@@ -61,6 +62,37 @@ describe("redacted capability metadata", () => {
       { ordinal: 2, state: "configured", source: "unknown", name: "@scope/name" },
       { ordinal: 3, state: "configured", source: "unknown" },
     ]);
+    expect(trustedThreadToolsMcp(undefined, "managed", 1_000)).toEqual({
+      coverage: "unknown",
+      servers: [],
+    });
+    expect(trustedThreadToolsMcp({}, "managed", 1_000)).toEqual({
+      coverage: "configured",
+      observedAt: 1_000,
+      servers: [],
+    });
+    expect(
+      trustedThreadToolsMcp(
+        { "@scope/docs": {}, "Workspace MCP": {}, "/private/mcp": {} },
+        "managed",
+        1_000,
+      ),
+    ).toEqual({
+      coverage: "configured",
+      observedAt: 1_000,
+      servers: [
+        { ordinal: 1, state: "configured", source: "managed", name: "@scope/docs" },
+        { ordinal: 2, state: "configured", source: "managed", name: "Workspace MCP" },
+        { ordinal: 3, state: "configured", source: "managed" },
+      ],
+    });
+    const truncatedMcp = trustedThreadToolsMcp(
+      Object.fromEntries(Array.from({ length: 33 }, (_, index) => [`server-${index}`, {}])),
+      "managed",
+      1_000,
+    );
+    expect(truncatedMcp.truncated).toBe(true);
+    expect(truncatedMcp.servers).toHaveLength(32);
   });
 
   it("distinguishes authoritative empty config from absent or unsupported inventory", () => {

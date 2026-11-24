@@ -4027,6 +4027,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly routeModelCatalog?: ClaudeAdapterV2.ClaudeAdapterV2Options["routeModelCatalog"];
     readonly pinTierModelsToSelected?: boolean;
     readonly providerFlagSettings?: ClaudeAdapterV2.ClaudeProviderFlagSettings;
+    readonly driver?: ClaudeAdapterV2.ClaudeAdapterV2Options["driver"];
+    readonly observeThreadTools?: ProviderAdapter.ProviderAdapterV2OpenSessionInput["observeThreadTools"];
+    readonly observeConfiguredThreadTools?: ProviderAdapter.ProviderAdapterV2OpenSessionInput["observeConfiguredThreadTools"];
   }) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -4099,6 +4102,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ...(options?.providerFlagSettings
           ? { providerFlagSettings: options.providerFlagSettings }
           : {}),
+        ...(options?.driver ? { driver: options.driver } : {}),
         continuationRequests: {
           offer: (request) =>
             Effect.sync(() => {
@@ -4232,6 +4236,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ...CLAUDE_TEST_RUNTIME_POLICY,
           ...(options?.library === undefined ? {} : { library: options.library }),
         },
+        ...(options?.observeThreadTools === undefined
+          ? {}
+          : { observeThreadTools: options.observeThreadTools }),
+        ...(options?.observeConfiguredThreadTools === undefined
+          ? {}
+          : { observeConfiguredThreadTools: options.observeConfiguredThreadTools }),
         promptSuggestions: Effect.succeed(options?.promptSuggestions === true),
       });
       const providerThread = yield* runtime.ensureThread({
@@ -4869,6 +4879,110 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ),
       ),
     ),
+  );
+
+  it.effect(
+    "keeps valid display names, unnamed invalid labels, and 32-row bounds in Claude managed MCP inventory",
+    () =>
+      Effect.gen(function* () {
+        const makeServer = (name: string) => ({
+          name,
+          command: "/usr/bin/env",
+          args: ["true"],
+          cwd: "/workspace",
+          env: {},
+        });
+        const runInit = (serverNames: ReadonlyArray<string>) =>
+          Effect.gen(function* () {
+            const liveSamples: Array<ProviderAdapter.ProviderThreadToolsObservation> = [];
+            const configuredSamples: Array<{
+              readonly cwd: string;
+              readonly facts: ProviderAdapter.ProviderThreadToolsFacts;
+            }> = [];
+            const harness = yield* makeWakeHarnessWithOptions({
+              library: {
+                harness: "claudeAgent",
+                plugins: [],
+                mcpServers: serverNames.map(makeServer),
+              },
+              observeThreadTools: (sample) => {
+                liveSamples.push(sample);
+              },
+              observeConfiguredThreadTools: (sample) => {
+                configuredSamples.push(sample);
+                return () => sample.facts;
+              },
+            });
+            yield* harness.runtime.startTurn(
+              makeClaudeTestTurnInput({
+                threadId: harness.threadId,
+                providerThread: harness.providerThread,
+                now: DateTime.makeUnsafe(0),
+                attemptId: RunAttemptId.make("claude-managed-mcp-1"),
+                text: "Check tools",
+                attachments: [],
+                providerTurnOrdinal: 1,
+              }),
+            );
+            // Omit message.mcp_servers to also verify the configured fallback on live init.
+            const initFrame = claudeSdkFrame({
+              type: "system",
+              subtype: "init",
+              session_id: WAKE_NATIVE_SESSION,
+              uuid: "00000000-0000-4000-8000-000000000790",
+            });
+            delete (initFrame as unknown as Record<string, unknown>).mcp_servers;
+            yield* harness.offerAndWait(initFrame);
+            const peeked = yield* harness.adapter.peekThreadToolsConfigured!(
+              "/workspace",
+              harness.threadId,
+            );
+            return {
+              live: liveSamples.at(-1)?.facts,
+              configured: configuredSamples.at(-1)?.facts,
+              peeked,
+            };
+          });
+
+        const three = yield* runInit(["@scope/docs", "Workspace MCP", "/private/mcp"]);
+        const expectedThree = [
+          { ordinal: 1, state: "configured", source: "managed", name: "@scope/docs" },
+          { ordinal: 2, state: "configured", source: "managed", name: "Workspace MCP" },
+          { ordinal: 3, state: "configured", source: "managed" },
+        ] as const;
+        assert.equal(three.configured?.mcp?.coverage, "configured");
+        assert.deepEqual(three.configured?.mcp?.servers, expectedThree);
+        assert.deepEqual(three.peeked?.mcp?.servers, expectedThree);
+        assert.equal(three.live?.mcp?.coverage, "configured");
+        assert.deepEqual(three.live?.mcp?.servers, expectedThree);
+
+        const many = yield* runInit([
+          "@scope/docs",
+          "Workspace MCP",
+          "/private/mcp",
+          "https://mcp.example/sse",
+          ...Array.from({ length: 30 }, (_, index) => `server-${index}`),
+        ]);
+        assert.equal(many.configured?.mcp?.coverage, "configured");
+        assert.equal(many.configured?.mcp?.truncated, true);
+        assert.equal(many.configured?.mcp?.servers.length, 32);
+        assert.deepEqual(many.configured?.mcp?.servers.slice(0, 4), [
+          { ordinal: 1, state: "configured", source: "managed", name: "@scope/docs" },
+          { ordinal: 2, state: "configured", source: "managed", name: "Workspace MCP" },
+          { ordinal: 3, state: "configured", source: "managed" },
+          { ordinal: 4, state: "configured", source: "managed" },
+        ]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            ClaudeTestNodeServicesLayer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
   );
 
   it.effect("resumes the session a /clear selected after the Claude process is replaced", () =>

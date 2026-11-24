@@ -15,9 +15,9 @@ import {
   capabilityName,
   readCapabilityMetadata,
   unknownCapabilityInventory,
-  configuredCapabilityEntries,
   configuredThreadToolFacts,
   threadToolsName,
+  trustedThreadToolsMcp,
 } from "@t3tools/provider-core/server/capabilityInventory";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import {
@@ -14165,21 +14165,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       observeInit = DateTime.now.pipe(
                         Effect.map((now) => {
                           const observedAt = DateTime.toEpochMillis(now);
-                          const trusted: ProviderCapabilityInventory = {
-                            ...unknownCapabilityInventory(),
-                            ...(configured === undefined
-                              ? {}
-                              : {
-                                  mcp: {
-                                    coverage: "partial" as const,
-                                    authority: "claude-sdk" as const,
-                                    checkedAt: DateTime.formatIso(now),
-                                    entries: configuredCapabilityEntries(configured, "session"),
-                                  },
-                                }),
-                            ...(trustedPlugins === undefined ? {} : { plugins: trustedPlugins }),
+                          const configuredFacts = {
+                            mcp: trustedThreadToolsMcp(configured, "managed", observedAt),
+                            extensions: configuredThreadToolFacts({
+                              ...unknownCapabilityInventory(),
+                              ...(trustedPlugins === undefined ? {} : { plugins: trustedPlugins }),
+                            }).extensions,
                           };
-                          const configuredFacts = configuredThreadToolFacts(trusted);
                           if (observationCwd !== null) {
                             const read = input.observeConfiguredThreadTools?.({
                               cwd: observationCwd,

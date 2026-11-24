@@ -161,6 +161,30 @@ function trustedRows<A>(
   return { rows };
 }
 
+export function trustedThreadToolsMcp(
+  value: unknown,
+  source: NonNullable<OwnerTools["mcp"]["servers"][number]["source"]>,
+  observedAt?: number,
+): OwnerTools["mcp"] {
+  if (value === undefined || value !== metadataRecord(value)) {
+    return { coverage: "unknown", servers: [] };
+  }
+  const mcp = trustedRows(value, (name, _entry, ordinal) => ({
+    ordinal,
+    state: "configured" as const,
+    source,
+    ...threadToolsName(name),
+  }));
+  return {
+    coverage: "configured",
+    ...(observedAt !== undefined && Number.isSafeInteger(observedAt) && observedAt >= 0
+      ? { observedAt }
+      : {}),
+    ...(mcp.truncated === undefined ? {} : { truncated: mcp.truncated }),
+    servers: mcp.rows,
+  };
+}
+
 export function codexThreadToolFacts(
   config: unknown,
   checkedAt: string,
