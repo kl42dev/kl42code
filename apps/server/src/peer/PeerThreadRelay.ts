@@ -8,6 +8,7 @@ import {
   PEER_LINK_THREAD_ITEM_ROUTE,
   PEER_LINK_THREAD_STREAM_ROUTE,
   PEER_LINK_THREAD_TASKS_READ_V1_ROUTE,
+  type PeerLink,
   type PeerLinkError,
   type PeerLinkThreadHistoryInput,
   type PeerLinkThreadInput,
@@ -23,6 +24,7 @@ import {
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -160,6 +162,7 @@ const make = Effect.gen(function* () {
     requiredCapability: "linkThreadStream" | "linkThreadTasksReadV1",
   ): Effect.fn.Return<
     {
+      readonly link: PeerLink;
       readonly label: string;
       readonly url: string;
       readonly token: string;
@@ -200,6 +203,7 @@ const make = Effect.gen(function* () {
       return yield* fromStatus(404, undefined, label);
     }
     return {
+      link: resolved.link,
       label,
       url: resolved.url,
       token: resolved.token,
@@ -207,15 +211,64 @@ const make = Effect.gen(function* () {
     };
   });
 
+  const checkIntermediaryGrant = Effect.fnUntraced(function* (
+    environmentId: EnvironmentId,
+    openedLink: PeerLink,
+  ): Effect.fn.Return<Option.Option<PeerLinkThreadReadError>> {
+    if (!(yield* links.enabled)) {
+      return Option.some(
+        new PeerLinkThreadReadError({
+          reason: "disabled",
+          label: openedLink.label,
+          message: PeerLinks.LINKED_ENVIRONMENTS_OFF,
+        }),
+      );
+    }
+    const current = yield* links.get(environmentId).pipe(Effect.orElseSucceed(() => Option.none()));
+    if (Option.isNone(current)) {
+      return Option.some(
+        new PeerLinkThreadReadError({
+          reason: "unknown_link",
+          label: openedLink.label,
+          message: "This environment is no longer linked to the one this thread is on.",
+        }),
+      );
+    }
+    if (
+      DateTime.toEpochMillis(current.value.linkedAt) !== DateTime.toEpochMillis(openedLink.linkedAt)
+    ) {
+      return Option.some(unreachable(openedLink.label, "Peer link replaced"));
+    }
+    return Option.none();
+  });
+
+  const watchIntermediaryGrant = (
+    environmentId: EnvironmentId,
+    openedLink: PeerLink,
+  ): Effect.Effect<PeerLinkThreadReadError> =>
+    Stream.merge(Stream.succeed(undefined), links.changes ?? Stream.empty).pipe(
+      Stream.mapEffect(() => checkIntermediaryGrant(environmentId, openedLink)),
+      Stream.filterMap((opt) => (Option.isSome(opt) ? Result.succeed(opt.value) : Result.failVoid)),
+      Stream.runHead,
+      Effect.flatMap(
+        Option.match({
+          onNone: () => Effect.never,
+          onSome: Effect.succeed,
+        }),
+      ),
+    );
+
   const executeLinkedRequest = Effect.fnUntraced(function* (
     environmentId: EnvironmentId,
     peer: {
+      readonly link: PeerLink;
       readonly label: string;
       readonly timeout: Duration.Duration;
     },
     request: HttpClientRequest.HttpClientRequest,
   ): Effect.fn.Return<
     {
+      readonly link: PeerLink;
       readonly label: string;
       readonly response: HttpClientResponse.HttpClientResponse;
       readonly timeout: Duration.Duration;
@@ -256,7 +309,7 @@ const make = Effect.gen(function* () {
       DateTime.make,
     );
     if (Option.isSome(renewed)) yield* links.recordExpiry(environmentId, renewed.value);
-    return { label: peer.label, response, timeout: peer.timeout };
+    return { link: peer.link, label: peer.label, response, timeout: peer.timeout };
   });
 
   /**
@@ -270,6 +323,7 @@ const make = Effect.gen(function* () {
     requiredCapability: "linkThreadStream" | "linkThreadTasksReadV1" = "linkThreadStream",
   ): Effect.fn.Return<
     {
+      readonly link: PeerLink;
       readonly label: string;
       readonly response: HttpClientResponse.HttpClientResponse;
       /** How long the peer may take over the rest of an answer that is not a stream. */
@@ -291,6 +345,7 @@ const make = Effect.gen(function* () {
     requestBody: PeerThreadChildStatusInputV1,
   ): Effect.fn.Return<
     {
+      readonly link: PeerLink;
       readonly label: string;
       readonly response: HttpClientResponse.HttpClientResponse;
       readonly timeout: Duration.Duration;
@@ -359,53 +414,87 @@ const make = Effect.gen(function* () {
       ),
     ).pipe(Stream.withSpan("PeerThreadRelay.subscribe"));
 
-  const subscribeTasks: PeerThreadRelay["Service"]["subscribeTasks"] = (input) =>
-    Stream.unwrap(
-      open(input, PEER_LINK_THREAD_TASKS_READ_V1_ROUTE, {}, "linkThreadTasksReadV1").pipe(
-        Effect.map(({ label, response }) =>
-          response.stream.pipe(
-            Stream.timeoutOrElse({
-              duration: SILENT_STREAM_TIMEOUT,
-              orElse: () => Stream.fail(unreachable(label)),
-            }),
-            Stream.decodeText,
-            Stream.pipeThroughChannel(Sse.decode()),
-            Stream.filterMap((event) => {
-              const frame = decodeTasksFrame(event.data);
-              return Option.isSome(frame) ? Result.succeed(frame.value) : Result.failVoid;
-            }),
-            Stream.mapError((error) =>
-              error._tag === "PeerLinkThreadReadError" ? error : unreachable(label, error),
+  const withIntermediaryGrantWatch = Effect.fnUntraced(function* <A>(
+    environmentId: EnvironmentId,
+    opened: {
+      readonly link: PeerLink;
+      readonly label: string;
+    },
+    inner: Stream.Stream<A, PeerLinkThreadReadError>,
+  ): Effect.fn.Return<Stream.Stream<A, PeerLinkThreadReadError>, never, Scope.Scope> {
+    const grantLost = yield* Deferred.make<PeerLinkThreadReadError>();
+    yield* Effect.forkScoped(
+      watchIntermediaryGrant(environmentId, opened.link).pipe(
+        Effect.flatMap((err) => Deferred.succeed(grantLost, err)),
+        Effect.asVoid,
+      ),
+      { startImmediately: true },
+    );
+    return inner.pipe(
+      Stream.interruptWhen(Deferred.await(grantLost).pipe(Effect.asVoid)),
+      Stream.concat(
+        Stream.unwrap(
+          Deferred.isDone(grantLost).pipe(
+            Effect.flatMap((done) =>
+              done
+                ? Deferred.await(grantLost).pipe(Effect.map((err) => Stream.fail(err)))
+                : Effect.succeed(Stream.fail(unreachable(opened.label))),
             ),
-            // The peer closed the stream: the client hears it and reconnects with a fresh epoch.
-            Stream.concat(Stream.fail(unreachable(label))),
           ),
         ),
       ),
+    );
+  });
+
+  const subscribeTasks: PeerThreadRelay["Service"]["subscribeTasks"] = (input) =>
+    Stream.unwrap(
+      Effect.gen(function* () {
+        const opened = yield* open(
+          input,
+          PEER_LINK_THREAD_TASKS_READ_V1_ROUTE,
+          {},
+          "linkThreadTasksReadV1",
+        );
+        const sse = opened.response.stream.pipe(
+          Stream.timeoutOrElse({
+            duration: SILENT_STREAM_TIMEOUT,
+            orElse: () => Stream.fail(unreachable(opened.label)),
+          }),
+          Stream.decodeText,
+          Stream.pipeThroughChannel(Sse.decode()),
+          Stream.filterMap((event) => {
+            const frame = decodeTasksFrame(event.data);
+            return Option.isSome(frame) ? Result.succeed(frame.value) : Result.failVoid;
+          }),
+          Stream.mapError((error) =>
+            error._tag === "PeerLinkThreadReadError" ? error : unreachable(opened.label, error),
+          ),
+        );
+        return yield* withIntermediaryGrantWatch(input.environmentId, opened, sse);
+      }),
     ).pipe(Stream.withSpan("PeerThreadRelay.subscribeTasks"));
 
   const subscribeChildStatuses: PeerThreadRelay["Service"]["subscribeChildStatuses"] = (input) =>
     Stream.unwrap(
-      openChildStatus(input.environmentId, input.request).pipe(
-        Effect.map(({ label, response }) =>
-          response.stream.pipe(
-            Stream.timeoutOrElse({
-              duration: SILENT_STREAM_TIMEOUT,
-              orElse: () => Stream.fail(unreachable(label)),
-            }),
-            Stream.decodeText,
-            Stream.pipeThroughChannel(Sse.decode()),
-            Stream.filterMap((event) => {
-              const frame = decodeChildStatusFrame(event.data);
-              return Option.isSome(frame) ? Result.succeed(frame.value) : Result.failVoid;
-            }),
-            Stream.mapError((error) =>
-              error._tag === "PeerLinkThreadReadError" ? error : unreachable(label, error),
-            ),
-            Stream.concat(Stream.fail(unreachable(label))),
+      Effect.gen(function* () {
+        const opened = yield* openChildStatus(input.environmentId, input.request);
+        const sse = opened.response.stream.pipe(
+          Stream.timeoutOrElse({
+            duration: SILENT_STREAM_TIMEOUT,
+            orElse: () => Stream.fail(unreachable(opened.label)),
+          }),
+          Stream.decodeText,
+          Stream.pipeThroughChannel(Sse.decode()),
+          Stream.filterMap((event) => {
+            const frame = decodeChildStatusFrame(event.data);
+            return Option.isSome(frame) ? Result.succeed(frame.value) : Result.failVoid;
+          }),
+          Stream.mapError((error) =>
+            error._tag === "PeerLinkThreadReadError" ? error : unreachable(opened.label, error),
           ),
-        ),
-      ),
+        );
+        return yield* withIntermediaryGrantWatch(input.environmentId, opened, sse);
+      }),
     ).pipe(Stream.withSpan("PeerThreadRelay.subscribeChildStatuses"));
 
   return PeerThreadRelay.of({
@@ -448,9 +537,18 @@ function mapPeerErrorToAvailability(
   }
 }
 
+const REMOTE_CHILD_RETRY_BASE_MS = 1_000;
+const REMOTE_CHILD_RETRY_MAX_MS = 30_000;
+
+const remoteChildRetryDelay = (retries: number): Duration.Duration =>
+  Duration.millis(
+    Math.min(REMOTE_CHILD_RETRY_BASE_MS * 2 ** Math.min(retries, 6), REMOTE_CHILD_RETRY_MAX_MS),
+  );
+
 /**
  * Wires `ThreadTasksRemoteChildObserver` to `PeerThreadRelay.subscribeChildStatuses`, assembling
- * per-epoch `reset -> rows -> ready` cuts into batch observations for `ThreadTasksService`.
+ * per-epoch `reset -> rows -> ready` cuts into batch observations and recovering across transient
+ * outages, link changes, and settings toggles under the open parent scope.
  */
 export const layerThreadTasksRemoteChildObserver = Layer.effect(
   ThreadTasksRemoteChildObserver,
@@ -460,70 +558,112 @@ export const layerThreadTasksRemoteChildObserver = Layer.effect(
 
     return {
       observeBatch: ({ peerEnvironmentId, parentEnvironmentId, parentThreadId, childThreadIds }) =>
-        Stream.unwrap(
-          Effect.gen(function* () {
-            const linkRecord = yield* links
+        Stream.suspend(() => {
+          const snapshotLinkState = Effect.gen(function* () {
+            const on = yield* links.enabled;
+            const rec = yield* links
               .get(peerEnvironmentId)
               .pipe(Effect.orElseSucceed(() => Option.none()));
-            const initialLabel = Option.getOrUndefined(linkRecord)?.label;
+            return `${on}:${Option.isSome(rec) ? DateTime.toEpochMillis(rec.value.linkedAt) : "none"}`;
+          });
 
-            let currentEpoch: string | undefined;
-            let currentRevision = -1;
-            let expectedTotal = 0;
-            let buffer = new Map<ThreadId, PeerThreadChildStatusV1>();
+          const waitForLinkStateChange = (baseline: string) =>
+            Stream.merge(Stream.succeed(undefined), links.changes ?? Stream.empty).pipe(
+              Stream.mapEffect(() => snapshotLinkState),
+              Stream.filter((current) => current !== baseline),
+              Stream.runHead,
+              Effect.asVoid,
+            );
 
-            return relay
-              .subscribeChildStatuses({
-                environmentId: peerEnvironmentId,
-                request: {
-                  version: 1,
-                  parentEnvironmentId,
-                  parentThreadId,
-                  childThreadIds,
-                },
-              })
-              .pipe(
-                Stream.map((frame): ReadonlyArray<RemotePeerChildBatchObservation> => {
-                  if (frame.kind === "reset") {
-                    currentEpoch = frame.epoch;
-                    currentRevision = frame.revision;
-                    expectedTotal = frame.totalCount;
-                    buffer = new Map();
-                    return [];
-                  }
-                  if (frame.epoch !== currentEpoch || frame.revision !== currentRevision) {
-                    return [];
-                  }
-                  if (frame.kind === "rows") {
-                    for (const child of frame.children) {
-                      buffer.set(child.threadId, child);
-                    }
-                    return [];
-                  }
-                  // ready frame commits the batch cut
-                  const complete =
-                    frame.totalCount === expectedTotal && buffer.size === frame.totalCount;
-                  const observation: RemotePeerChildBatchObservation = {
-                    availability: complete ? "complete" : "incomplete",
-                    ...(initialLabel === undefined ? {} : { label: initialLabel }),
-                    statuses: new Map(buffer),
-                  };
-                  return [observation];
-                }),
-                Stream.flattenIterable,
-                Stream.catch((error: PeerLinkThreadReadError) =>
-                  Stream.succeed<RemotePeerChildBatchObservation>({
-                    availability: mapPeerErrorToAvailability(error.reason),
-                    ...(error.label !== null
-                      ? { label: error.label }
-                      : initialLabel !== undefined
-                        ? { label: initialLabel }
-                        : {}),
-                  }),
-                ),
-              );
-          }),
-        ),
+          const runAttempt = (retries: number): Stream.Stream<RemotePeerChildBatchObservation> =>
+            Stream.unwrap(
+              Effect.gen(function* () {
+                const linkRecord = yield* links
+                  .get(peerEnvironmentId)
+                  .pipe(Effect.orElseSucceed(() => Option.none()));
+                const initialLabel = Option.getOrUndefined(linkRecord)?.label;
+
+                let currentEpoch: string | undefined;
+                let currentRevision = -1;
+                let expectedTotal = 0;
+                let buffer = new Map<ThreadId, PeerThreadChildStatusV1>();
+                let nextRetries = retries;
+
+                return relay
+                  .subscribeChildStatuses({
+                    environmentId: peerEnvironmentId,
+                    request: {
+                      version: 1,
+                      parentEnvironmentId,
+                      parentThreadId,
+                      childThreadIds,
+                    },
+                  })
+                  .pipe(
+                    Stream.map((frame): ReadonlyArray<RemotePeerChildBatchObservation> => {
+                      if (frame.kind === "reset") {
+                        currentEpoch = frame.epoch;
+                        currentRevision = frame.revision;
+                        expectedTotal = frame.totalCount;
+                        buffer = new Map();
+                        return [];
+                      }
+                      if (frame.epoch !== currentEpoch || frame.revision !== currentRevision) {
+                        return [];
+                      }
+                      if (frame.kind === "rows") {
+                        for (const child of frame.children) {
+                          buffer.set(child.threadId, child);
+                        }
+                        return [];
+                      }
+                      // ready frame commits the batch cut
+                      const complete =
+                        frame.totalCount === expectedTotal && buffer.size === frame.totalCount;
+                      if (complete) {
+                        nextRetries = 0;
+                      }
+                      const observation: RemotePeerChildBatchObservation = {
+                        availability: complete ? "complete" : "incomplete",
+                        ...(initialLabel === undefined ? {} : { label: initialLabel }),
+                        statuses: new Map(buffer),
+                      };
+                      return [observation];
+                    }),
+                    Stream.flattenIterable,
+                    Stream.catch((error: PeerLinkThreadReadError) => {
+                      const unavailableObs: RemotePeerChildBatchObservation = {
+                        availability: mapPeerErrorToAvailability(error.reason),
+                        ...(error.label !== null
+                          ? { label: error.label }
+                          : initialLabel !== undefined
+                            ? { label: initialLabel }
+                            : {}),
+                      };
+                      const waitNext = Effect.gen(function* () {
+                        const baseline = yield* snapshotLinkState;
+                        if (error.reason === "unreachable") {
+                          yield* Effect.raceFirst(
+                            Effect.sleep(remoteChildRetryDelay(nextRetries)),
+                            waitForLinkStateChange(baseline),
+                          );
+                          return nextRetries + 1;
+                        }
+                        yield* waitForLinkStateChange(baseline);
+                        return 0;
+                      });
+                      return Stream.make(unavailableObs).pipe(
+                        Stream.concat(
+                          Stream.unwrap(waitNext.pipe(Effect.map((r) => runAttempt(r)))),
+                        ),
+                      );
+                    }),
+                  );
+              }),
+            );
+
+          return runAttempt(0);
+        }),
     };
   }),
 );

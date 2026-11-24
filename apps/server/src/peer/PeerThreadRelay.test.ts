@@ -4,7 +4,7 @@ import {
   EventId,
   type OrchestrationV2StoredEvent,
   OrchestrationV2ThreadStreamItem,
-  type PeerLinkThreadReadError,
+  PeerLinkThreadReadError,
   PEER_LINK_THREAD_CHILD_STATUS_V1_ROUTE,
   PEER_LINK_THREAD_HISTORY_ROUTE,
   PEER_LINK_THREAD_ITEM_ROUTE,
@@ -722,6 +722,161 @@ it.effect(
         expect(unsupportedObs._tag === "Some" ? unsupportedObs.value.availability : null).toBe(
           "unsupported",
         );
+      }),
+    ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
+);
+
+it.effect(
+  "cancels open Tasks relays on intermediary link loss and recovers child observers across offline, unlink, and re-link",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const b = yield* serveBox;
+        const a = yield* makeLaptop;
+        const parentThreadId = ThreadId.make("thread:parent-recover");
+        const childId = ThreadId.make("thread:child-recover");
+        yield* Ref.set(
+          b.childStatusesRef,
+          new Map<ThreadId, PeerThreadChildStatusV1>([
+            [childId, { threadId: childId, status: "active", activity: ["foreground"] }],
+          ]),
+        );
+
+        // 1. Open Tasks relay, then disable Linked environments on intermediary -> stream cancels and closes origin.
+        yield* linkTo(a.links, b, "read-only");
+        const tasksFrames = yield* Queue.unbounded<ThreadTasksFrameV1>();
+        const tasksExit = yield* Deferred.make<unknown>();
+        const tasksFiber = yield* a.relay.subscribeTasks(input).pipe(
+          Stream.runForEach((frame) => Queue.offer(tasksFrames, frame)),
+          Effect.catch((err) => Deferred.succeed(tasksExit, err).pipe(Effect.asVoid)),
+          Effect.forkScoped,
+        );
+        expect((yield* Queue.take(tasksFrames)).kind).toBe("reset");
+        expect((yield* Queue.take(tasksFrames)).kind).toBe("rows");
+        expect((yield* Queue.take(tasksFrames)).kind).toBe("ready");
+
+        yield* a.settings.updateSettings({ linkedEnvironmentsEnabled: false });
+        const disabledErr = yield* Deferred.await(tasksExit);
+        expect(disabledErr).toMatchObject({ reason: "disabled" });
+        yield* Deferred.await(b.tasksClosed);
+        yield* Fiber.interrupt(tasksFiber);
+
+        // 2. Child observer starts while Linked environments is off -> emits offline -> re-enable recovers ->
+        //    unlink cancels to offline -> re-link recovers on the SAME mounted observer & fixed child batch.
+        const observerLayer = PeerThreadRelay.layerThreadTasksRemoteChildObserver.pipe(
+          Layer.provide(
+            Layer.merge(
+              Layer.succeed(PeerThreadRelay.PeerThreadRelay, a.relay),
+              Layer.succeed(PeerLinks.PeerLinks, a.links),
+            ),
+          ),
+        );
+        const observerCtx = yield* Layer.build(observerLayer);
+        const observer = Context.get(
+          observerCtx,
+          ThreadTasksService.ThreadTasksRemoteChildObserver,
+        );
+
+        const observations =
+          yield* Queue.unbounded<ThreadTasksService.RemotePeerChildBatchObservation>();
+        const watchFiber = yield* observer
+          .observeBatch({
+            peerEnvironmentId: box.environmentId,
+            parentEnvironmentId: laptop.environmentId,
+            parentThreadId,
+            childThreadIds: [childId],
+          })
+          .pipe(
+            Stream.runForEach((obs) => Queue.offer(observations, obs)),
+            Effect.forkScoped,
+          );
+
+        const firstOffline = yield* Queue.take(observations);
+        expect(firstOffline.availability).toBe("offline");
+
+        // Re-enable Linked environments -> same observer must automatically connect and emit complete.
+        yield* a.settings.updateSettings({ linkedEnvironmentsEnabled: true });
+        const recovered = yield* Queue.take(observations);
+        expect(recovered.availability).toBe("complete");
+        expect(recovered.statuses?.get(childId)).toEqual({
+          threadId: childId,
+          status: "active",
+          activity: ["foreground"],
+        });
+
+        // Unlink peer on intermediary -> open child-status relay must cancel to offline.
+        yield* a.links.unlink(box.environmentId);
+        const afterUnlink = yield* Queue.take(observations);
+        expect(afterUnlink.availability).toBe("offline");
+
+        // Re-link peer -> same observer must recover again with a fresh epoch.
+        yield* linkTo(a.links, b, "read-only");
+        const recoveredAgain = yield* Queue.take(observations);
+        expect(recoveredAgain.availability).toBe("complete");
+        expect(recoveredAgain.statuses?.get(childId)).toEqual({
+          threadId: childId,
+          status: "active",
+          activity: ["foreground"],
+        });
+
+        // 3. Transient unreachable failure recovers with TestClock backoff on the same mounted
+        //    observer, and unmounting closes the recovered connection cleanly.
+        let transientAttempts = 0;
+        const recoveredClosed = yield* Deferred.make<void>();
+        const flakyRelay = PeerThreadRelay.PeerThreadRelay.of({
+          ...a.relay,
+          subscribeChildStatuses: (req) => {
+            transientAttempts += 1;
+            if (transientAttempts === 1) {
+              return Stream.fail(
+                new PeerLinkThreadReadError({
+                  reason: "unreachable",
+                  label: "Box",
+                  message: "temporarily unreachable",
+                }),
+              );
+            }
+            return a.relay
+              .subscribeChildStatuses(req)
+              .pipe(Stream.ensuring(Deferred.succeed(recoveredClosed, undefined)));
+          },
+        });
+        const flakyCtx = yield* Layer.build(
+          PeerThreadRelay.layerThreadTasksRemoteChildObserver.pipe(
+            Layer.provide(
+              Layer.merge(
+                Layer.succeed(PeerThreadRelay.PeerThreadRelay, flakyRelay),
+                Layer.succeed(PeerLinks.PeerLinks, a.links),
+              ),
+            ),
+          ),
+        );
+        const flakyObserver = Context.get(
+          flakyCtx,
+          ThreadTasksService.ThreadTasksRemoteChildObserver,
+        );
+        const flakyObs =
+          yield* Queue.unbounded<ThreadTasksService.RemotePeerChildBatchObservation>();
+        const flakyFiber = yield* flakyObserver
+          .observeBatch({
+            peerEnvironmentId: box.environmentId,
+            parentEnvironmentId: laptop.environmentId,
+            parentThreadId,
+            childThreadIds: [childId],
+          })
+          .pipe(
+            Stream.runForEach((obs) => Queue.offer(flakyObs, obs)),
+            Effect.forkScoped,
+          );
+        expect((yield* Queue.take(flakyObs)).availability).toBe("offline");
+        yield* TestClock.adjust("1 second");
+        const recoveredAfterBackoff = yield* Queue.take(flakyObs);
+        expect(recoveredAfterBackoff.availability).toBe("complete");
+        expect(transientAttempts).toBe(2);
+        yield* Fiber.interrupt(flakyFiber);
+        yield* Deferred.await(recoveredClosed);
+
+        yield* Fiber.interrupt(watchFiber);
       }),
     ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, FetchHttpClient.layer))),
 );

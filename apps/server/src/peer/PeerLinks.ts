@@ -28,10 +28,12 @@ import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
+import * as PubSub from "effect/PubSub";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpClient from "effect/http/HttpClient";
@@ -106,6 +108,8 @@ export class PeerLinks extends Context.Service<
   {
     /** Whether the Linked environments beta (Settings → Labs) is on here. */
     readonly enabled: Effect.Effect<boolean>;
+    /** Fires when a peer link is created/replaced/unlinked or Linked environments toggles. */
+    readonly changes: Stream.Stream<void>;
     readonly link: (input: PeerLinkCreateInput) => Effect.Effect<PeerLink, PeerLinkError>;
     /**
      * Links like `link`, except that a machine whose link has not expired is
@@ -270,6 +274,11 @@ const make = Effect.gen(function* () {
   const enabled = serverSettings.getSettings.pipe(
     Effect.map((settings) => settings.linkedEnvironmentsEnabled),
     Effect.orElseSucceed(() => false),
+  );
+  const linkChangesPubSub = yield* PubSub.unbounded<void>();
+  const changes: Stream.Stream<void> = Stream.merge(
+    Stream.fromPubSub(linkChangesPubSub),
+    serverSettings.streamChanges.pipe(Stream.map(() => undefined)),
   );
 
   /** A fresh name for one link's token; the row records it. */
@@ -647,6 +656,7 @@ const make = Effect.gen(function* () {
     if (Option.isSome(previous) && previous.value.secret_name !== secretName) {
       yield* secrets.remove(previous.value.secret_name).pipe(Effect.ignore);
     }
+    yield* PubSub.publish(linkChangesPubSub, undefined);
     return { link: linked, alreadyLinked: false };
   });
 
@@ -719,6 +729,9 @@ const make = Effect.gen(function* () {
       `.pipe(Effect.catch(failStorage));
       for (const row of deleted) {
         yield* secrets.remove(row.secret_name).pipe(Effect.catch(failStorage));
+      }
+      if (deleted.length > 0) {
+        yield* PubSub.publish(linkChangesPubSub, undefined);
       }
       return deleted.length > 0;
     },
@@ -820,6 +833,7 @@ const make = Effect.gen(function* () {
 
   return PeerLinks.of({
     enabled,
+    changes,
     exportTransfer,
     link,
     linkUnlessLinked,
