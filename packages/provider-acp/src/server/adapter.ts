@@ -5810,6 +5810,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               generation,
               Effect.gen(function* () {
                 if (yield* Ref.get(stoppedRunQuarantine)) return false;
+                const takeTurnAttachedFor = (rootSessionId: string) =>
+                  continuationPermit.withPermit(
+                    Effect.gen(function* () {
+                      return !(yield* Ref.get(continuationClosed)) &&
+                        (yield* Ref.get(continuationRequestedSessionId)) === rootSessionId
+                        ? turnAttached
+                        : false;
+                    }),
+                  );
                 if (sessionId !== undefined) {
                   const route = yield* resolveSessionRoute(sessionId);
                   if (route._tag === "ActiveTurn") return null;
@@ -5820,25 +5829,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   ) {
                     return false;
                   }
-                  if (route.rootSessionId === (yield* Ref.get(loadingSessionId))) {
-                    return !(yield* Ref.get(continuationClosed)) &&
-                      (yield* Ref.get(continuationRequestedSessionId)) === route.rootSessionId
-                      ? turnAttached
-                      : false;
+                  if (route.rootSessionId !== (yield* Ref.get(loadingSessionId))) {
+                    yield* offerContinuationRun(route.rootSessionId);
+                    if ((yield* resolveSessionRoute(sessionId))._tag === "ActiveTurn") return null;
                   }
-                  const offered = yield* offerContinuationRun(route.rootSessionId);
-                  if (
-                    !offered &&
-                    ((yield* Ref.get(continuationClosed)) ||
-                      (yield* Ref.get(continuationRequestedSessionId)) !== route.rootSessionId)
-                  ) {
-                    return false;
-                  }
-                  return turnAttached;
+                  return yield* takeTurnAttachedFor(route.rootSessionId);
                 }
                 if ((yield* Ref.get(activeTurn)) !== null) return null;
                 const currentSessionId = yield* Ref.get(activeSessionId);
-                if (currentSessionId !== null) yield* offerContinuationRun(currentSessionId);
+                if (currentSessionId !== null && (yield* offerContinuationRun(currentSessionId))) {
+                  if ((yield* Ref.get(activeTurn)) !== null) return null;
+                  return yield* takeTurnAttachedFor(currentSessionId);
+                }
                 return turnAttached;
               }),
             );

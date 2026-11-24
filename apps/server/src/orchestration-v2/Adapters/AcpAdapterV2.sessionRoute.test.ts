@@ -89,6 +89,7 @@ const open = Effect.fnUntraced(function* (options?: {
     permission: Permission,
   ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
   readonly onCommit?: () => void;
+  readonly onOffer?: (offer: ProviderContinuationRequest) => Effect.Effect<void>;
   readonly startReplacementId?: string;
   readonly wakesOnDetachedPermission?: boolean;
 }) {
@@ -189,7 +190,7 @@ const open = Effect.fnUntraced(function* (options?: {
       offer: (offer) =>
         Effect.sync(() => {
           offers.push(offer);
-        }),
+        }).pipe(Effect.andThen(Effect.suspend(() => options?.onOffer?.(offer) ?? Effect.void))),
     },
     flavor: {
       driver: ProviderDriverKind.make("acp-test"),
@@ -1383,5 +1384,34 @@ it.effect(
       const loadsBeforeSnapshot = loads.length;
       yield* fixture.runtime.readThreadSnapshot({ providerThread: fixture.thread });
       assert.equal(loads.length, loadsBeforeSnapshot);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "cancels request when the worker clears the offer before admission takes turnAttached (R6 P2-2 bullet 2)",
+  () =>
+    Effect.gen(function* () {
+      const offerEntered = yield* Deferred.make<void>();
+      const offerRelease = yield* Deferred.make<void>();
+      const fixture = yield* open({
+        onOffer: () =>
+          Deferred.succeed(offerEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(offerRelease)),
+          ),
+      });
+      const request = yield* fixture
+        .requestApproval("sess-a")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(offerEntered);
+      assert.equal(fixture.offers.length, 1);
+      yield* fixture.offers[0]!.clearIfCurrent!();
+      yield* Deferred.succeed(offerRelease, undefined);
+
+      assert.deepEqual((yield* fixture.requestApproval("unmatched")).outcome, {
+        outcome: "cancelled",
+      });
+      const result = request.pollUnsafe();
+      assert.ok(result !== undefined && Exit.isSuccess(result));
+      assert.deepEqual(result.value.outcome, { outcome: "cancelled" });
     }).pipe(Effect.provide(layer)),
 );
