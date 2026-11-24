@@ -289,6 +289,24 @@ function codexDesiredNativeBinding(
   return codexContextPolicyLimit(plan) ?? "defaults";
 }
 
+function codexBindingMatchesNativeState(
+  binding: ContextPolicyBinding,
+  nativeBinding: CodexNativeContextPolicyValue,
+): boolean {
+  if (nativeBinding === "unknown") return false;
+  if (binding.result.status === "applied") {
+    return binding.result.target.mode === "threshold"
+      ? nativeBinding === binding.result.target.atTokens
+      : nativeBinding === "defaults";
+  }
+  if (binding.previousApplied !== undefined) {
+    return binding.previousApplied.target.mode === "threshold"
+      ? nativeBinding === binding.previousApplied.target.atTokens
+      : nativeBinding === "defaults";
+  }
+  return true;
+}
+
 type CodexFileChangeKinds = Readonly<
   Record<string, CodexSchema.V2ItemStartedNotification__PatchChangeKind>
 >;
@@ -2678,7 +2696,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           plan: CodexContextPolicyPlan | undefined,
           options?: {
             readonly failure?: "bindingFailed";
-            readonly invalidatedBasis?: boolean;
+            readonly preserveBinding?: boolean;
           },
         ): OrchestrationV2ProviderThread => {
           const nativeThreadId = thread.nativeThreadRef?.nativeId;
@@ -2739,12 +2757,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 : {}),
             };
           } else if (
-            options?.failure === undefined &&
-            options?.invalidatedBasis !== true &&
+            options?.preserveBinding === true &&
+            options.failure === undefined &&
             state?.loaded === true &&
-            state.nativeBinding !== "unknown" &&
             thread.contextPolicyBinding !== undefined &&
             Equal.equals(thread.contextPolicyBinding.attachment, attachment) &&
+            codexBindingMatchesNativeState(thread.contextPolicyBinding, state.nativeBinding) &&
             (state.window === undefined ||
               Equal.equals(thread.contextPolicyBinding.basis, state.window) ||
               (thread.contextPolicyBinding.result.status === "applied" &&
@@ -2864,7 +2882,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           plan: CodexContextPolicyPlan | undefined,
           options?: {
             readonly failure?: "bindingFailed";
-            readonly invalidatedBasis?: boolean;
+            readonly preserveBinding?: boolean;
           },
         ) {
           const next = withContextPolicyEvidence(thread, plan, options);
@@ -2942,7 +2960,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const providerThread = yield* publishContextPolicyEvidence(
               rootProviderThreads.get(nativeThreadId) ?? context.providerThread,
               planCodexContextPolicy(contextPolicy, modelSelection, window),
-              changedModel ? { invalidatedBasis: true } : undefined,
+              { preserveBinding: !changedModel },
             );
             rootProviderThreads.set(nativeThreadId, providerThread);
           },
@@ -9003,7 +9021,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const unloadedOnResume =
                 nativeContextPolicyVerified &&
                 plan !== undefined &&
-                state?.loaded !== true &&
                 (yield* readNativePolicyStatus(nativeThreadId)) === "notLoaded";
               const atTokens = unloadedOnResume ? desiredLimit : undefined;
               const appliedBinding: CodexNativeContextPolicyValue = unloadedOnResume
@@ -9035,6 +9052,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 // Stay registered: a lost or undecodable response may still have resumed the thread.
                 Effect.onError(() =>
                   Effect.suspend(() => {
+                    if (state !== undefined) {
+                      state.loaded = false;
+                      state.nativeBinding = "unknown";
+                      delete state.applied;
+                    }
                     if (previousRoot !== undefined) {
                       rootProviderThreads.set(nativeThreadId, previousRoot);
                     }
@@ -9047,6 +9069,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 rememberThreadServiceTier(nativeThreadId, response.serviceTier);
               }
               if (nativeContextPolicyVerified && response.thread.id !== nativeThreadId) {
+                if (state !== undefined) {
+                  state.loaded = false;
+                  state.nativeBinding = "unknown";
+                  delete state.applied;
+                }
                 yield* releaseGoalUpdates(nativeThreadId);
                 return yield* toProtocolError("Codex resumed a different native thread.");
               }
@@ -9064,15 +9091,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 nativeConversationHeadRef: threadInput.providerThread.nativeConversationHeadRef,
                 updatedAt: codexTimestamp(response.thread.updatedAt),
               } satisfies OrchestrationV2ProviderThread;
-              const resumed =
-                state?.loaded === true
-                  ? withContextPolicyEvidence(resumedThread, plan)
-                  : yield* recordContextPolicyLoad(
-                      resumedThread,
-                      plan,
-                      appliedBinding,
-                      response,
-                    ).pipe(Effect.onError(() => releaseGoalUpdates(nativeThreadId)));
+              const resumed = yield* recordContextPolicyLoad(
+                resumedThread,
+                plan,
+                appliedBinding,
+                response,
+              ).pipe(Effect.onError(() => releaseGoalUpdates(nativeThreadId)));
               rootProviderThreads.set(nativeThreadId, resumed);
               yield* releaseGoalUpdates(nativeThreadId);
               return rootProviderThreads.get(nativeThreadId) ?? resumed;

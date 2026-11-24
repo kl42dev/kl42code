@@ -2000,6 +2000,9 @@ describe("CodexAdapterV2 native thread context policy", () => {
       nativeId,
       nativeConfig,
       nativeLimit,
+      evictSilently: (thread: OrchestrationV2ProviderThread) => {
+        nativeThreads.delete(nativeId(thread));
+      },
       requests,
       send,
       compact,
@@ -2797,6 +2800,102 @@ describe("CodexAdapterV2 native thread context policy", () => {
           threadRevision: defaultsPolicy.threadRevision!,
           basis: defaultsPolicy.basis,
           target: { mode: "defaults" },
+        });
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "does not trust a cached loaded flag on maintenance or policy resume after silent eviction or while loaded",
+    () =>
+      Effect.gen(function* () {
+        // Case A: maintenance resume without a policy snapshot after silent eviction must not republish cached applied threshold.
+        const maintenanceFixture = yield* openFixture();
+        const policy = admitted("silent-eviction", threshold(30_000), 200_000);
+        const thread = yield* maintenanceFixture.openThread(policy);
+        assert.equal(maintenanceFixture.nativeLimit(thread), 30_000);
+        maintenanceFixture.evictSilently(thread);
+
+        const maintenanceResumed = yield* maintenanceFixture.runtime.resumeThread({
+          providerThread: thread,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
+        assert.equal(maintenanceFixture.nativeLimit(maintenanceResumed), 99_000);
+        assert.isUndefined(maintenanceResumed.contextPolicyBinding);
+
+        const reloadedAfterMaintenance = yield* maintenanceFixture.send(maintenanceResumed, policy);
+        assert.equal(maintenanceFixture.nativeLimit(maintenanceResumed), 30_000);
+        assert.deepEqual(reloadedAfterMaintenance.at(-1)?.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 30_000 },
+        });
+
+        // Case B: concurrent policy-bearing resume after silent eviction confirms the override and deduplicates the held MCP retry.
+        const raceFixture = yield* openFixture();
+        const racePolicy = admitted("silent-race", threshold(30_000), 200_000);
+        const raceThread = yield* raceFixture.openThread(racePolicy);
+        raceFixture.evictSilently(raceThread);
+
+        const delayedNotFound = yield* raceFixture.holdResourceNotFound;
+        const reading = yield* raceFixture.runtime
+          .mcpApps!.readResource({
+            providerThread: raceThread,
+            server: "example",
+            uri: "fixture:resource",
+          })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* delayedNotFound.requested;
+
+        const raceResumed = yield* raceFixture.runtime.resumeThread({
+          providerThread: raceThread,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          contextPolicy: racePolicy,
+        });
+        assert.equal(raceFixture.nativeLimit(raceResumed), 30_000);
+        assert.deepEqual(raceResumed.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 30_000 },
+        });
+
+        yield* delayedNotFound.complete;
+        yield* Fiber.join(reading);
+        assert.equal(raceFixture.nativeLimit(raceResumed), 30_000);
+        assert.lengthOf(
+          raceFixture.requests.filter(({ method }) => method === "thread/resume"),
+          1,
+        );
+        yield* raceFixture.send(raceResumed, racePolicy);
+        assert.equal(raceFixture.nativeLimit(raceResumed), 30_000);
+
+        // Case C: policy-bearing resume while the native thread is still loaded leaves binding unknown until the next safe send reloads it.
+        const loadedFixture = yield* openFixture();
+        const loadedPolicy = admitted("still-loaded", threshold(30_000), 200_000);
+        const loadedThread = yield* loadedFixture.openThread(loadedPolicy);
+        const loadedResumed = yield* loadedFixture.runtime.resumeThread({
+          providerThread: loadedThread,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          contextPolicy: loadedPolicy,
+        });
+        assert.deepEqual(loadedResumed.contextPolicyBinding?.result, {
+          status: "pending",
+          reason: "safeSession",
+        });
+        assert.isUndefined(loadedResumed.contextPolicyBinding?.previousApplied);
+
+        const unsubscribesBefore = loadedFixture.requests.filter(
+          ({ method }) => method === "thread/unsubscribe",
+        ).length;
+        const confirmed = yield* loadedFixture.send(loadedResumed, loadedPolicy);
+        assert.isAbove(
+          loadedFixture.requests.filter(({ method }) => method === "thread/unsubscribe").length,
+          unsubscribesBefore,
+        );
+        assert.equal(loadedFixture.nativeLimit(loadedResumed), 30_000);
+        assert.deepEqual(confirmed.at(-1)?.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 30_000 },
         });
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
