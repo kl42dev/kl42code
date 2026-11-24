@@ -127,6 +127,8 @@ const GrokProviderCapabilitiesV2 = {
 export const grokStaticCapabilities = makeAcpStaticProviderCapabilities(
   GrokProviderCapabilitiesV2,
   {
+    // Keep autoCompaction.threadPolicy omitted until an isolated Grok binary confirms `/compact`
+    // compacts session context rather than replying as ordinary chat.
     context: { manualCompaction: true },
     skills: {
       builtInRecognition: "source.type: bundled",

@@ -2467,10 +2467,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const advertisedCommandNames = yield* SubscriptionRef.make(
           new Map<string, { readonly generation: number; readonly names: ReadonlySet<string> }>(),
         );
-        const compactsContext =
-          flavor.supportsCompaction === true ||
-          flavor.compactSession !== undefined ||
-          flavor.compactViaAdvertisedCommand === true;
+        const negotiatesContextPolicy =
+          flavor.compactSession !== undefined || flavor.compactViaAdvertisedCommand === true;
+        const compactsContext = flavor.supportsCompaction === true || negotiatesContextPolicy;
         const runtimeRestartRequired = yield* Ref.make(false);
         const runtimeTeardownState = yield* Ref.make<AcpRuntimeTeardownState>({ _tag: "Idle" });
         const runtimeCallbackGeneration = yield* Ref.make(0);
@@ -2525,7 +2524,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const sessionAdvertisedCommands =
             nativeId === null ? undefined : yield* currentAdvertisedCommandsForSession(nativeId);
           const negotiation = buildAcpContextPolicyNegotiation({
-            compactsContext,
+            compactsContext: negotiatesContextPolicy,
             ...(flavor.compactSession === undefined
               ? {}
               : {
@@ -9020,7 +9019,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             context.turnUsageSample !== undefined &&
             (!isCompactionMessage(context.input.message) || context.structuredCompactionCompleted)
               ? buildAcpContextPolicyMeasurement({
-                  compactsContext,
+                  compactsContext: negotiatesContextPolicy,
                   runId: context.input.runId,
                   attemptId: context.input.attemptId,
                   providerTurnId: context.providerTurnId,

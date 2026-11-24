@@ -13,7 +13,10 @@ import {
   type RuntimeMode,
   ThreadId,
 } from "@t3tools/contracts";
-import { ACP_PROTOCOL } from "@t3tools/provider-acp/server/adapter";
+import {
+  ACP_PROTOCOL,
+  ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY,
+} from "@t3tools/provider-acp/server/adapter";
 import { FxDriver } from "@t3tools/provider-fx/server";
 import { FxSettings } from "@t3tools/provider-fx/settings";
 import { FX_DRIVER_KIND, makeFxAdapterV2 } from "@t3tools/provider-fx/testing";
@@ -219,9 +222,11 @@ const openFxSession = Effect.fn("openFxSession")(function* (input: {
     cwd: replayDir,
   });
   const observed = yield* Effect.gen(function* () {
+    const providerSessionId = ProviderSessionId.make(`provider-session-fx-${input.scenario}`);
     const session = yield* adapter.openSession({
       threadId,
-      providerSessionId: ProviderSessionId.make(`provider-session-fx-${input.scenario}`),
+      providerSessionId,
+      continuationGeneration: `gen-fx-${input.scenario}`,
       modelSelection,
       runtimePolicy,
       ...(input.loadSessionId === undefined ? {} : { initialNativeThreadId: input.loadSessionId }),
@@ -270,6 +275,12 @@ const openFxSession = Effect.fn("openFxSession")(function* (input: {
       },
       modelSelection: turnSelection,
       runtimePolicy,
+      contextPolicyAttachment: {
+        providerSessionId,
+        providerThreadId: providerThread.id,
+        nativeThreadId: providerThread.nativeThreadRef?.nativeId ?? SESSION_ID,
+        generation: `gen-fx-${input.scenario}`,
+      },
       ...(input.activePrompts === undefined ? {} : { activePrompts: input.activePrompts }),
     });
     const events = yield* session.events.pipe(
@@ -277,6 +288,7 @@ const openFxSession = Effect.fn("openFxSession")(function* (input: {
       Stream.runCollect,
     );
     return {
+      providerThread,
       events,
       manualCompaction: session.compactThread !== undefined,
       listsMcpTools: session.mcpApps?.listTools !== undefined,
@@ -347,12 +359,22 @@ describe("FxAdapterV2", () => {
           ],
         });
         assert.isDefined(observed);
-        const { events, manualCompaction, listsMcpTools } = observed!;
+        const { providerThread, events, manualCompaction, listsMcpTools } = observed!;
         const completed = events.findLast((event) => event.type === "provider_turn.updated");
         assert.equal(completed?.providerTurn.status, "completed");
         const usage = completed?.providerTurn.turnTokenUsage;
         expect.soft(capabilities?.usage?.tokens).toEqual(observedTurnTokenFields(usage));
         expect.soft(capabilities?.context?.manualCompaction).toBe(manualCompaction);
+        expect
+          .soft(capabilities?.context?.autoCompaction?.threadPolicy)
+          .toEqual(ACP_UNSUPPORTED_THREAD_CONTEXT_POLICY);
+        expect.soft(providerThread.contextPolicyNegotiation).toBeUndefined();
+        for (const event of events) {
+          if (event.type === "provider_thread.updated") {
+            expect.soft(event.providerThread.contextPolicyNegotiation).toBeUndefined();
+            expect.soft(event.providerThread.contextUsage?.policyMeasurement).toBeUndefined();
+          }
+        }
         expect.soft(capabilities?.tools?.introspection).toBe(listsMcpTools ? "mcp" : "none");
         reportsOccupancy.push(
           events.some(
