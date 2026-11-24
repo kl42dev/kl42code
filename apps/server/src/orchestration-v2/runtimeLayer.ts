@@ -391,7 +391,7 @@ const layerThreadTaskStopWorkerProvided = ThreadTaskStopService.layerWorker.pipe
 const layerThreadTaskStopServiceBase = ThreadTaskStopService.layer.pipe(
   Layer.provide(Layer.merge(layerOrchestratorProvided, ThreadTaskStopStore.layer)),
 );
-const layerThreadTaskStopServiceProvided = ThreadTaskStopService.layer.pipe(
+const layerThreadTaskStopServiceProvided = Layer.fresh(ThreadTaskStopService.layer).pipe(
   Layer.provide(
     Layer.mergeAll(
       layerOrchestratorProvided,
