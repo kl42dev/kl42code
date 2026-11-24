@@ -1660,14 +1660,16 @@ export const layerWsRpc = (
       const rescueAccess: ContextRescueService.ContextRescueAccess = {
         principal: { kind: "human", key: currentSessionId },
         authorize: (_threadId, operation) => {
-          const scope =
+          const requiredScopes =
             operation === "operate"
-              ? AuthOrchestrationOperateScope
+              ? [AuthOrchestrationOperateScope]
               : operation === "content"
-                ? AuthFilesystemReadScope
-                : AuthOrchestrationReadScope;
-          if (!currentSession.scopes.includes(scope)) return Effect.succeed(false);
+                ? [AuthOrchestrationReadScope, AuthFilesystemReadScope]
+                : [AuthOrchestrationReadScope];
+          if (requiredScopes.some((scope) => !currentSession.scopes.includes(scope)))
+            return Effect.succeed(false);
           if (teamHost === undefined) return Effect.succeed(true);
+          if (operation === "content") return Effect.succeed(false);
           if (operation !== "read" && teamHost.profile !== "trusted-operator")
             return Effect.succeed(false);
           return sessions

@@ -1,4 +1,7 @@
 import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthSessionId,
   CommandId,
   ContextRescueMethod,
   ContextTransferId,
@@ -33,13 +36,21 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import {
+  TeamHostApprovalId,
+  TeamHostEnrollmentId,
+  TeamHostTeamId,
+} from "@t3tools/contracts/teamHostAccess";
 
+import * as AuthSessions from "../persistence/AuthSessions.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as ContextRescueClientAuthority from "./ContextRescueClientAuthority.ts";
 import { AuthenticatedComposerCommand } from "./ContextRescueComposer.ts";
 import * as ContextRescue from "./ContextRescueService.ts";
 import { contextRescueCancellationId, contextRescueJsonDigest } from "./ContextRescueRecord.ts";
@@ -2099,5 +2110,96 @@ effectIt.effect(
         }),
       ),
     );
+  },
+);
+
+effectIt.effect(
+  "ContextRescueClientAuthority matches SessionStore Team Host enrollment and link rules",
+  () => {
+    const database = Sqlite.layerMemory;
+    const layer = Layer.mergeAll(
+      database,
+      AuthSessions.layer.pipe(Layer.provide(database)),
+      ContextRescueClientAuthority.layer.pipe(Layer.provide(database)),
+    );
+    return Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sessions = yield* AuthSessions.AuthSessionRepository;
+      const authority = yield* ContextRescue.ContextRescueAuthority;
+      const now = yield* DateTime.now;
+      const future = DateTime.add(now, { hours: 1 });
+      const enrollmentId = TeamHostEnrollmentId.make("enroll-1");
+      const teamId = TeamHostTeamId.make("team-1");
+      const approvalId = TeamHostApprovalId.make("approval-1");
+      const threadId = ThreadId.make("auth-thread");
+
+      yield* sql`
+        INSERT INTO auth_team_host_enrollments (enrollment_id, enrollment_json, challenge_digest)
+        VALUES (${enrollmentId}, '{}', 'digest-1')
+      `;
+      yield* sql`
+        INSERT INTO auth_team_host_links (
+          enrollment_id, team_id, team_name, approval_id, profile, permissions_json,
+          challenge_jti, challenge_digest, approved_at
+        )
+        VALUES (
+          ${enrollmentId},
+          ${teamId},
+          'Team One',
+          ${approvalId},
+          'trusted-operator',
+          '["orchestration:read","orchestration:operate"]',
+          'jti-1',
+          'link-digest-1',
+          ${DateTime.formatIso(now)}
+        )
+      `;
+
+      const client = {
+        label: null,
+        ipAddress: null,
+        userAgent: null,
+        deviceType: "desktop" as const,
+        os: null,
+        browser: null,
+      };
+      const createSession = (
+        id: string,
+        overrides: Partial<AuthSessions.CreateAuthSessionInput> = {},
+      ) =>
+        sessions.create({
+          sessionId: AuthSessionId.make(id),
+          subject: "user-1",
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+          method: "dpop-access-token",
+          client,
+          issuedAt: now,
+          expiresAt: future,
+          teamEnrollmentId: enrollmentId,
+          ...overrides,
+        });
+
+      yield* createSession("unlinked-team");
+      yield* createSession("partial-team", { teamId });
+      yield* createSession("linked-team", { teamId, teamApprovalId: approvalId });
+      yield* createSession("viewer-team", { scopes: [AuthOrchestrationReadScope] });
+
+      const verify = (key: string) =>
+        authority.verify({
+          principal: { kind: "human", key },
+          threadId,
+          acceptedAuthority: undefined,
+          stage: "issue",
+        });
+
+      // Active Team Host enrollment without teamId/teamApprovalId must verify (mirrors SessionStore).
+      expect(yield* verify("unlinked-team")).toBe(true);
+      // Mismatched teamId/teamApprovalId must fail.
+      expect(yield* verify("partial-team")).toBe(false);
+      // Active linked Team Host session verifies.
+      expect(yield* verify("linked-team")).toBe(true);
+      // Viewer team session fails.
+      expect(yield* verify("viewer-team")).toBe(false);
+    }).pipe(Effect.provide(layer));
   },
 );
