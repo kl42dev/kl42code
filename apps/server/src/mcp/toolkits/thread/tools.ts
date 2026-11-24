@@ -1,13 +1,20 @@
 import {
   ActivePromptSkillName,
+  CommandId,
+  ContextPolicy,
+  ContextPolicyBinding,
+  ContextPolicyCapability,
   MAX_ACTIVE_PROMPT_SKILLS,
   OrchestratorMcpEnvironmentTarget,
+  PositiveInt,
+  ProviderInstanceId,
   ScheduledTaskId,
   ScheduledTask,
   OrchestrationSearchThreadsInput,
   OrchestrationThreadSearchMatch,
   OrchestrationV2ThreadForkSourcePoint,
   OrchestrationV2ContextTransfer,
+  ThreadContextPolicy,
   TrimmedNonEmptyString,
   ModelSelection,
   RuntimeMode,
@@ -28,6 +35,8 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Schema from "effect/Schema";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
 
+import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ServerSettings from "../../../serverSettings.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTaskService from "../../../scheduledTasks/ScheduledTaskService.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
@@ -154,12 +163,40 @@ const PendingRequestTool = Tool.make("t3_pending_request", {
   .annotate(Tool.Destructive, true)
   .annotate(Tool.OpenWorld, true);
 
+const ThreadContextPolicyEffectiveStatus = Schema.Union([
+  Schema.Struct({ status: Schema.Literal("defaults") }),
+  ContextPolicyBinding.fields.result,
+]);
+const ThreadContextPolicyState = Schema.Struct({
+  effectiveSource: Schema.Literals(["thread", "project", "baseline"]),
+  effectivePolicy: Schema.NullOr(ThreadContextPolicy),
+  projectPolicy: Schema.NullOr(ContextPolicy),
+  threadRevision: Schema.NullOr(CommandId),
+  projectRevision: Schema.optionalKey(TrimmedNonEmptyString),
+  resolvedTokens: Schema.optionalKey(
+    Schema.Struct({
+      atTokens: Schema.NullOr(NonNegativeInt),
+      backgroundAtTokens: Schema.optionalKey(Schema.NullOr(NonNegativeInt)),
+    }),
+  ),
+  backgroundPointInactive: Schema.optionalKey(Schema.Literal(true)),
+  windowTokens: Schema.NullOr(PositiveInt),
+  capability: Schema.NullOr(ContextPolicyCapability),
+  editable: Schema.Boolean,
+  effectiveStatus: ThreadContextPolicyEffectiveStatus,
+  previousApplied: ContextPolicyBinding.fields.previousApplied,
+  observedAutoCompactThreshold: Schema.NullOr(PositiveInt),
+  activeProviderInstanceId: Schema.optionalKey(ProviderInstanceId),
+  activeModelSelection: Schema.optionalKey(ModelSelection),
+});
 const threadConfiguration = Schema.Struct({
   threadId: ThreadId,
   modelSelection: ModelSelection,
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
   activePromptSkills: Schema.optional(Schema.Array(Schema.String)),
+  contextPolicy: Schema.optional(Schema.NullOr(ThreadContextPolicy)),
+  contextPolicyState: Schema.optional(ThreadContextPolicyState),
 });
 const ThreadConfigureTool = Tool.make("t3_thread_configure", {
   ...commandTool,
@@ -176,6 +213,11 @@ const ThreadConfigureTool = Tool.make("t3_thread_configure", {
     ),
   }),
   success: Schema.Union([threadConfiguration, OrchestrationV2DispatchCommandResult]),
+  dependencies: [
+    ...commandTool.dependencies,
+    ServerSettings.ServerSettingsService,
+    ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+  ],
 }).annotate(Tool.Destructive, true);
 
 const ThreadTransferTool = Tool.make("t3_thread_transfer", {

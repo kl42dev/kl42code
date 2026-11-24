@@ -8,21 +8,28 @@ import {
   ChatImageAttachment,
   CommandId,
   EnvironmentId,
+  EventId,
   NodeId,
   OrchestratorMcpThreadReadResult,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
   RunId,
   ScheduledTaskError,
   ScheduledTask,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
+  type ContextPolicyCapability,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { pinOrderKeyBetween } from "@t3tools/shared/pinOrderKey";
 import * as DateTime from "effect/DateTime";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -40,7 +47,14 @@ import {
   OrchestratorDispatchError,
   OrchestratorProjectionError,
   OrchestratorProviderSelectionBusyError,
+  OrchestratorV2,
 } from "../../orchestration-v2/Orchestrator.ts";
+import { CodexProviderCapabilitiesV2 } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
+import * as EventSink from "../../orchestration-v2/EventSink.ts";
+import { makeSubagentChildThread } from "@t3tools/provider-core/server/subagentProjection";
+import * as ProviderReplayHarness from "../../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../../config.ts";
@@ -92,6 +106,8 @@ const layerThreadToolkit = McpHttpServer.layerThreadToolkit.pipe(
   Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
   Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
   Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+  Layer.provide(ServerSettings.layerTest()),
+  Layer.provide(ProviderAdapterRegistry.layerFromAdapters([])),
 );
 
 const threadId = ThreadId.make("mcp-core-thread");
@@ -950,6 +966,8 @@ it.effect("search names the calling thread, so an agent can tell its own match a
         Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
         Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(ProviderAdapterRegistry.layerFromAdapters([])),
       ),
     ),
   ),
@@ -1186,6 +1204,8 @@ it.effect.each([
         Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
         Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(ProviderAdapterRegistry.layerFromAdapters([])),
         Layer.provide(
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({
             list: () => Effect.succeed({ tasks }),
@@ -1225,6 +1245,8 @@ it.effect("run_scheduled_task_now reports why a started run failed to dispatch",
         Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
         Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
         Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(ProviderAdapterRegistry.layerFromAdapters([])),
         Layer.provide(
           Layer.mock(ScheduledTaskService.ScheduledTaskService)({
             list: () =>
@@ -1694,6 +1716,450 @@ it.effect(
           Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
           Layer.provide(Layer.mock(RemoteDelegation.RemoteDelegation)({})),
         ),
+      ),
+    );
+  },
+);
+
+const decodeThreadConfigureResult = Schema.decodeUnknownEffect(
+  ThreadToolkit.tools.t3_thread_configure.successSchema,
+);
+
+const makeContextPolicyAdapter = (
+  instanceId: ProviderInstanceId,
+  capability: ContextPolicyCapability | undefined,
+): ProviderAdapter.ProviderAdapterV2["Service"] =>
+  ({
+    instanceId,
+    driver: ProviderDriverKind.make("codex"),
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+    openSession: () => Effect.die("No provider process needed for context-policy MCP tests"),
+    ...(capability === undefined ? {} : { threadContextPolicy: Effect.succeed(capability) }),
+  }) as ProviderAdapter.ProviderAdapterV2["Service"];
+
+const layerRealContextPolicyConfigure = (
+  adapters: ReadonlyArray<ProviderAdapter.ProviderAdapterV2["Service"]>,
+) => {
+  const database = SqlitePersistence.layerMemory;
+  const adapterRegistry = ProviderAdapterRegistry.layerFromAdapters(adapters);
+  const settings = ServerSettings.layerTest();
+  const orchestration = ProviderReplayHarness.layerWithRegistry(
+    { name: "mcp-context-policy" },
+    adapterRegistry,
+    { databaseLayer: database, runEffectWorker: false },
+  ).pipe(Layer.provideMerge(settings));
+  const threadManagement = ThreadManagement.layer.pipe(
+    Layer.provide(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+    Layer.provideMerge(orchestration),
+  );
+  return McpHttpServer.layerThreadToolkit.pipe(
+    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
+    Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+    Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+    Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
+    Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+    Layer.provide(NodeCrypto.layer),
+    Layer.provideMerge(adapterRegistry),
+    Layer.provideMerge(threadManagement),
+  );
+};
+
+it.effect(
+  "t3_thread_configure reads thread policy, project default, resolved amount, capability, status and legacy replies",
+  () => {
+    const nativeId = ProviderInstanceId.make("native-one");
+    const twoMarkerId = ProviderInstanceId.make("native-two");
+    const nativeCap: ContextPolicyCapability = {
+      mode: "native",
+      thresholds: 1,
+      canDisableRoutine: true,
+      scope: "session",
+      applies: "nextSession",
+      limits: { minTokens: 10_000, maxTokens: 500_000, windowReserveTokens: 10_000 },
+    };
+    const twoMarkerCap: ContextPolicyCapability = {
+      mode: "native",
+      thresholds: 2,
+      canDisableRoutine: true,
+      scope: "request",
+      applies: "nextRequest",
+      limits: { minTokens: 10_000, maxTokens: 500_000 },
+    };
+    const projectId = ProjectId.make("project:context-policy-read");
+    const targetId = ThreadId.make("thread:context-policy-read");
+    const subagentId = ThreadId.make("thread:context-policy-subagent");
+    const selection = { instanceId: nativeId, model: "model-a" };
+    const providerThreadId = ProviderThreadId.make("pt:read");
+    const providerSessionId = ProviderSessionId.make("ps:read");
+    const generation = "gen-read-1";
+    const nativeThreadId = "native-read-1";
+
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const orchestrator = yield* OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const now = yield* DateTime.now;
+      const read = (id: ThreadId) =>
+        server
+          .callTool({ name: "t3_thread_configure", arguments: { threadId: id } })
+          .pipe(
+            Effect.provideService(
+              McpInvocationContext.McpInvocationContext,
+              clientScope("read-only"),
+            ),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("cp-read-create"),
+        createdBy: "user",
+        creationSource: "web",
+        threadId: targetId,
+        projectId,
+        title: "Policy read",
+        modelSelection: selection,
+        runtimeMode: "auto",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+      });
+
+      // Baseline default with an observed provider threshold, distinct from Off and overrides.
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("cp-read-attach"),
+            type: "provider-session.attached",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: nativeId,
+            occurredAt: now,
+            payload: {
+              id: providerSessionId,
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: nativeId,
+              status: "ready",
+              cwd: "/repo",
+              model: selection.model,
+              capabilities: CodexProviderCapabilitiesV2,
+              createdAt: now,
+              updatedAt: now,
+              lastError: null,
+            },
+          },
+          {
+            id: EventId.make("cp-read-pt"),
+            type: "provider-thread.updated",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: nativeId,
+            occurredAt: now,
+            payload: {
+              id: providerThreadId,
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: nativeId,
+              providerSessionId,
+              appThreadId: targetId,
+              ownerNodeId: null,
+              nativeThreadRef: {
+                driver: ProviderDriverKind.make("codex"),
+                nativeId: nativeThreadId,
+                strength: "strong",
+              },
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              contextUsage: {
+                usedTokens: 40_000,
+                maxTokens: 200_000,
+                autoCompactThreshold: 167_000,
+              },
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+
+      const baseline = yield* read(targetId);
+      expect(baseline.isError).toBe(false);
+      expect(baseline.structuredContent).toMatchObject({
+        threadId: targetId,
+        contextPolicy: null,
+        contextPolicyState: {
+          effectiveSource: "baseline",
+          effectivePolicy: null,
+          projectPolicy: null,
+          threadRevision: null,
+          windowTokens: null,
+          capability: nativeCap,
+          editable: true,
+          effectiveStatus: { status: "defaults" },
+          observedAutoCompactThreshold: 167_000,
+        },
+      });
+
+      // Project default share resolves once qualified window evidence arrives; unknown window stays pending.
+      const projectPolicy = {
+        mode: "threshold",
+        at: { unit: "windowShare", basisPoints: 7_500 },
+      } as const;
+      const savedSettings = yield* settings.updateSettings({
+        projectContextDefaults: { [projectId]: { contextPolicy: projectPolicy } },
+      });
+      const projectRevision =
+        savedSettings.projectSettingsOverrides[projectId]!.contextPolicyRevision!;
+
+      const inheritedPendingWindow = yield* read(targetId);
+      expect(inheritedPendingWindow.structuredContent).toMatchObject({
+        contextPolicy: null,
+        contextPolicyState: {
+          effectiveSource: "project",
+          effectivePolicy: projectPolicy,
+          projectPolicy,
+          projectRevision,
+          resolvedTokens: { atTokens: null },
+          windowTokens: null,
+          effectiveStatus: { status: "pending", reason: "unknownWindow" },
+        },
+      });
+
+      // Qualified binding confirms the inherited project threshold on the live attachment.
+      const attachment = { providerSessionId, providerThreadId, nativeThreadId, generation };
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("cp-read-binding"),
+            type: "provider-thread.updated",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: nativeId,
+            occurredAt: now,
+            payload: {
+              id: providerThreadId,
+              driver: ProviderDriverKind.make("codex"),
+              providerInstanceId: nativeId,
+              providerSessionId,
+              appThreadId: targetId,
+              ownerNodeId: null,
+              nativeThreadRef: {
+                driver: ProviderDriverKind.make("codex"),
+                nativeId: nativeThreadId,
+                strength: "strong",
+              },
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              contextUsage: {
+                usedTokens: 40_000,
+                maxTokens: 200_000,
+                autoCompactThreshold: 150_000,
+                policyMeasurement: {
+                  boundary: {
+                    runId: RunId.make("run:cp-1"),
+                    attemptId: RunAttemptId.make("att:cp-1"),
+                    providerTurnId: ProviderTurnId.make("pturn:cp-1"),
+                  },
+                  attachment,
+                  basis: { modelSelection: selection, windowTokens: 200_000 },
+                  quality: "exact",
+                  source: "modelStep",
+                  sampleOrdinal: 1,
+                },
+              },
+              contextPolicyBinding: {
+                key: { source: "project", projectId, revision: projectRevision },
+                basis: { modelSelection: selection, windowTokens: 200_000 },
+                attachment,
+                result: {
+                  status: "applied",
+                  target: { mode: "threshold", atTokens: 150_000 },
+                },
+              },
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+        ],
+      });
+
+      const appliedInherited = yield* read(targetId);
+      expect(appliedInherited.structuredContent).toMatchObject({
+        contextPolicy: null,
+        contextPolicyState: {
+          effectiveSource: "project",
+          effectivePolicy: projectPolicy,
+          projectPolicy,
+          resolvedTokens: { atTokens: 150_000 },
+          windowTokens: 200_000,
+          effectiveStatus: { status: "applied", target: { mode: "threshold", atTokens: 150_000 } },
+          observedAutoCompactThreshold: 150_000,
+        },
+      });
+
+      // Explicit providerDefaults bypass while the previous native binding is still live reports pending + previousApplied.
+      const bypassCmd = CommandId.make("cp-read-bypass");
+      yield* orchestrator.dispatch({
+        type: "thread.context-policy.set",
+        commandId: bypassCmd,
+        threadId: targetId,
+        contextPolicy: { mode: "providerDefaults" },
+      });
+      const bypassPending = yield* read(targetId);
+      expect(bypassPending.structuredContent).toMatchObject({
+        contextPolicy: { mode: "providerDefaults" },
+        contextPolicyState: {
+          effectiveSource: "thread",
+          effectivePolicy: { mode: "providerDefaults" },
+          projectPolicy,
+          threadRevision: bypassCmd,
+          effectiveStatus: { status: "pending", reason: "safeSession" },
+          previousApplied: {
+            key: { source: "project", projectId, revision: projectRevision },
+            target: { mode: "threshold", atTokens: 150_000 },
+          },
+        },
+      });
+
+      // Detaching the live session discards stale binding/window evidence; bypass now resolves to defaults.
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("cp-read-detach"),
+            type: "provider-session.detached",
+            threadId: targetId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: nativeId,
+            occurredAt: now,
+            payload: { providerSessionId, detachedAt: now },
+          },
+        ],
+      });
+      const afterDetach = yield* read(targetId);
+      expect(afterDetach.structuredContent).toMatchObject({
+        contextPolicy: { mode: "providerDefaults" },
+        contextPolicyState: {
+          effectiveSource: "thread",
+          effectivePolicy: { mode: "providerDefaults" },
+          projectPolicy,
+          windowTokens: null,
+          effectiveStatus: { status: "defaults" },
+        },
+      });
+      expect(
+        (afterDetach.structuredContent as { contextPolicyState?: Record<string, unknown> })
+          .contextPolicyState,
+      ).not.toHaveProperty("previousApplied");
+
+      // Carried 2-marker threshold on a 1-marker provider marks backgroundPointInactive,
+      // and a pending provider handoff reports activeProviderInstanceId for the still-active thread.
+      yield* orchestrator.dispatch({
+        type: "provider.switch",
+        commandId: CommandId.make("cp-read-switch-two"),
+        threadId: targetId,
+        modelSelection: { instanceId: twoMarkerId, model: "model-b" },
+      });
+      yield* orchestrator.dispatch({
+        type: "thread.context-policy.set",
+        commandId: CommandId.make("cp-read-two-markers"),
+        threadId: targetId,
+        contextPolicy: {
+          mode: "threshold",
+          at: { unit: "tokens", value: 120_000 },
+          backgroundAt: { unit: "tokens", value: 80_000 },
+        },
+      });
+      const pendingHandoff = yield* read(targetId);
+      expect(pendingHandoff.structuredContent).toMatchObject({
+        contextPolicyState: {
+          effectiveSource: "thread",
+          capability: twoMarkerCap,
+          activeProviderInstanceId: nativeId,
+        },
+      });
+      yield* orchestrator.dispatch({
+        type: "provider.switch",
+        commandId: CommandId.make("cp-read-switch-back"),
+        threadId: targetId,
+        modelSelection: selection,
+      });
+      const carriedTwoMarker = yield* read(targetId);
+      expect(carriedTwoMarker.structuredContent).toMatchObject({
+        contextPolicy: {
+          mode: "threshold",
+          at: { unit: "tokens", value: 120_000 },
+          backgroundAt: { unit: "tokens", value: 80_000 },
+        },
+        contextPolicyState: {
+          effectiveSource: "thread",
+          resolvedTokens: { atTokens: 120_000, backgroundAtTokens: 80_000 },
+          backgroundPointInactive: true,
+        },
+      });
+
+      // Subagent projections expose editable: false.
+      const parentProjection = yield* ThreadManagement.ThreadManagementService.pipe(
+        Effect.flatMap((threads) => threads.getThreadProjection(targetId)),
+      );
+      const subagentThread = makeSubagentChildThread({
+        parentThread: parentProjection.thread,
+        childThreadId: subagentId,
+        parentNodeId: NodeId.make("node:cp-read-subagent"),
+        activeProviderThreadId: null,
+        providerInstanceId: nativeId,
+        modelSelection: selection,
+        title: "Subagent",
+        now,
+        createdBy: "agent",
+        creationSource: "provider",
+      });
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("cp-read-subagent-created"),
+            type: "thread.created",
+            threadId: subagentId,
+            providerInstanceId: nativeId,
+            occurredAt: now,
+            payload: subagentThread,
+          },
+        ],
+      });
+      const subagentRead = yield* read(subagentId);
+      expect(subagentRead.structuredContent).toMatchObject({
+        threadId: subagentId,
+        contextPolicyState: { editable: false },
+      });
+
+      // Legacy peer read response without contextPolicy fields still decodes cleanly.
+      const legacy = yield* decodeThreadConfigureResult({
+        threadId: targetId,
+        modelSelection: selection,
+        runtimeMode: "auto",
+        interactionMode: "default",
+      });
+      expect(legacy).toEqual({
+        threadId: targetId,
+        modelSelection: selection,
+        runtimeMode: "auto",
+        interactionMode: "default",
+      });
+    }).pipe(
+      Effect.provide(
+        layerRealContextPolicyConfigure([
+          makeContextPolicyAdapter(nativeId, nativeCap),
+          makeContextPolicyAdapter(twoMarkerId, twoMarkerCap),
+        ]),
       ),
     );
   },
