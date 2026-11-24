@@ -28,6 +28,7 @@ import {
   assertNotLinked,
   assertSameLink,
   callerLinkOrigin,
+  fencingLinkOrigin,
 } from "./linkOrigin.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import { resolveInteractionMode, resolveRuntimeMode } from "./delegatedTaskModes.ts";
@@ -201,9 +202,12 @@ export const writesWithCapability = <P, A, E, R>(handle: (params: P) => Effect.E
     () => writingCaller,
   );
 
-export const writesThreads = <P, A, E, R>(
+export const writesThreads = <P, A, E, R, ENotFound = OrchestratorMcpFailure>(
   threads: (params: P) => ReadonlyArray<ThreadId | undefined>,
   handle: (params: P) => Effect.Effect<A, E, R>,
+  options?: {
+    readonly notFound?: (threadId: ThreadId) => ENotFound;
+  },
 ) =>
   declare(
     (params: P) =>
@@ -217,6 +221,16 @@ export const writesThreads = <P, A, E, R>(
           if (target !== null && target.deletedAt === null) {
             yield* assertTargetWithinLimits(caller.limits, target);
             yield* assertSameLink(caller, target);
+          } else if (fencingLinkOrigin(caller) !== undefined) {
+            // Dispatch rechecks modes, not linkOrigin; fail closed so a concurrent create cannot escape the fence.
+            return yield* Effect.fail<ENotFound | OrchestratorMcpFailure>(
+              options?.notFound !== undefined
+                ? options.notFound(threadId)
+                : new OrchestratorMcpFailure({
+                    code: "thread_not_found",
+                    message: `Thread ${threadId} was not found.`,
+                  }),
+            );
           }
         }
         // Modes can rise after this check; the orchestrator rechecks under lock and records refusal before handlers wrap errors.
