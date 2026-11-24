@@ -1,0 +1,974 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Scripted child process tests use a local rendezvous socket and process.execPath.
+import * as NodeNet from "node:net";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
+import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
+
+import fixture from "./fixtures/gateway-protocol.json" with { type: "json" };
+import {
+  OmpGatewayExchangeError,
+  OmpGatewayProcessError,
+  buildManagedOmpGatewayEnv,
+  spawnManagedOmpGatewayProcess,
+  type OmpGatewayAuthFlowEvent,
+  type OmpGatewaySseStreamItem,
+} from "./gatewayProcess.ts";
+import { OMP_GATEWAY_PROTOCOL } from "./gatewayProtocol.ts";
+
+const testLayer = NodeServices.layer;
+
+const SCRIPTED_CHILD_SOURCE = String.raw`
+import * as net from "node:net";
+
+const mode = process.env.SCRIPTED_MODE ?? "normal";
+const rendezvousPort = process.env.RENDEZVOUS_PORT ? Number(process.env.RENDEZVOUS_PORT) : 0;
+let childGeneration = 1;
+let profileId = "profile-1";
+let credentialGeneration = 2;
+let accountState = "signed-in";
+let activeFlowId = null;
+const sseExchanges = new Map();
+const canceledExchanges = [];
+
+function writeFrame(frame) {
+  process.stdout.write(JSON.stringify(frame) + "\n");
+}
+
+function accountSnapshot(overrides = {}) {
+  return {
+    credentialGeneration,
+    state: accountState,
+    accountLabel: accountState === "signed-in" ? "fixture@example.invalid (Fixture Org)" : null,
+    lineageTag: accountState === "signed-in" ? "lineage-fixture-a" : null,
+    authorizedAt: accountState === "signed-in" ? "2026-11-01T00:00:00.000Z" : null,
+    estimatedExpiresAt: accountState === "signed-in" ? "2026-12-01T00:00:00.000Z" : null,
+    invalidatedReason: null,
+    refresherActive: accountState === "signed-in",
+    ...overrides,
+  };
+}
+
+function connectRendezvous(tag, onRelease) {
+  if (!rendezvousPort) {
+    onRelease();
+    return;
+  }
+  const socket = net.createConnection({ host: "127.0.0.1", port: rendezvousPort }, () => {
+    socket.write(tag + "\n");
+  });
+  let buf = "";
+  socket.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    if (buf.includes("go\n")) {
+      socket.end();
+      onRelease();
+    }
+  });
+}
+
+function pumpSse(ex) {
+  while (!ex.done && ex.nextSeq < ex.total && ex.credits > 0) {
+    const seq = ex.nextSeq++;
+    ex.credits -= 1;
+    writeFrame({
+      type: "exchange.sse",
+      childGeneration,
+      exchangeId: ex.exchangeId,
+      seq,
+      event: "response.output_text.delta",
+      data: { delta: "chunk-" + seq, seq },
+    });
+    if (mode === "ignore-credits" && seq === 1) {
+      // Emit extra frames without credits to verify parent breaks the channel.
+      for (let i = 0; i < 4; i++) {
+        writeFrame({
+          type: "exchange.sse",
+          childGeneration,
+          exchangeId: ex.exchangeId,
+          seq: ex.nextSeq++,
+          event: "response.output_text.delta",
+          data: { delta: "overflow-" + i },
+        });
+      }
+      ex.done = true;
+      return;
+    }
+  }
+  if (!ex.done && ex.nextSeq >= ex.total) {
+    ex.done = true;
+    sseExchanges.delete(ex.exchangeId);
+    writeFrame({
+      type: "exchange.end",
+      childGeneration,
+      exchangeId: ex.exchangeId,
+      attestedModel: "anthropic/claude-opus-5-5",
+      terminal: {
+        status: "completed",
+        stopReason: "end-turn",
+        usage: { inputTokens: 12, outputTokens: ex.total, cachedInputTokens: 4 },
+      },
+    });
+  }
+}
+
+let buffer = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  while (buffer.includes("\n")) {
+    const idx = buffer.indexOf("\n");
+    const line = buffer.slice(0, idx).replace(/\r$/, "");
+    buffer = buffer.slice(idx + 1);
+    if (!line) continue;
+    const frame = JSON.parse(line);
+    handleFrame(frame);
+  }
+});
+process.stdin.on("end", () => {
+  process.exit(0);
+});
+
+function handleFrame(frame) {
+  if (frame.type === "hello") {
+    childGeneration = frame.childGeneration;
+    profileId = frame.profileId;
+    if (mode === "startup-lease-held") {
+      writeFrame({ type: "startup_error", childGeneration, code: "profile-lease-held" });
+      process.exit(0);
+    }
+    if (mode === "wrong-provenance") {
+      writeFrame({
+        type: "ready",
+        protocolVersion: 1,
+        profileFormatVersion: 1,
+        capability: "managed-responses-gateway-v1",
+        childGeneration,
+        profileId,
+        runtimeVersion: "19.1.0-ws.900099.9",
+        ompCommit: "9".repeat(40),
+        t3Commit: "8".repeat(40),
+        allowedModels: ["anthropic/claude-opus-5-5"],
+        account: accountSnapshot(),
+      });
+      return;
+    }
+    if (mode === "malformed-line") {
+      process.stdout.write("{not-json\n");
+      return;
+    }
+    writeFrame({
+      type: "ready",
+      protocolVersion: 1,
+      profileFormatVersion: 1,
+      capability: "managed-responses-gateway-v1",
+      childGeneration,
+      profileId,
+      runtimeVersion: "19.1.0-ws.900012.1",
+      ompCommit: "1".repeat(40),
+      t3Commit: "2".repeat(40),
+      allowedModels: ["anthropic/claude-opus-5-5"],
+      account: accountSnapshot(),
+    });
+    return;
+  }
+
+  if (frame.type === "status.get") {
+    if (mode === "wrong-generation") {
+      writeFrame({
+        type: "status.result",
+        childGeneration: childGeneration + 99,
+        requestId: frame.requestId,
+        account: accountSnapshot(),
+      });
+      return;
+    }
+    writeFrame({
+      type: "status.result",
+      childGeneration,
+      requestId: frame.requestId,
+      account: accountSnapshot(),
+    });
+    return;
+  }
+
+  if (frame.type === "auth.start") {
+    if (mode === "auth-port-in-use") {
+      writeFrame({
+        type: "auth.failed",
+        childGeneration,
+        flowId: frame.flowId,
+        code: "port-in-use",
+        listenerClosed: true,
+      });
+      return;
+    }
+    activeFlowId = frame.flowId;
+    const listenerBound = mode === "bad-manual-listener" ? true : frame.mode === "local-callback";
+    const authorizationUrl =
+      mode === "bad-auth-url"
+        ? "https://claude.ai/oauth/authorize?state=s1&redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&code_challenge=c1&code_challenge_method=S256&code_verifier=leaked"
+        : "https://claude.ai/oauth/authorize?response_type=code&client_id=synthetic-client&redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&code_challenge=synthetic-challenge-0123456789&code_challenge_method=S256&state=synthetic-state-01";
+    writeFrame({
+      type: "auth.authorize",
+      childGeneration,
+      requestId: frame.requestId,
+      flowId: frame.flowId,
+      authorizationUrl,
+      redirectUri: "http://localhost:54545/callback",
+      listenerBound,
+      expiresAt: "2026-11-24T17:05:00.000Z",
+    });
+    return;
+  }
+
+  if (frame.type === "auth.manual_input") {
+    const ok = activeFlowId === frame.flowId;
+    writeFrame({
+      type: "auth.manual_input_result",
+      childGeneration,
+      requestId: frame.requestId,
+      flowId: frame.flowId,
+      accepted: ok,
+      ...(ok ? {} : { reason: "flow-not-found" }),
+    });
+    if (ok) {
+      writeFrame({ type: "auth.callback_closed", childGeneration, flowId: frame.flowId, port: 54545 });
+      writeFrame({ type: "auth.verifying", childGeneration, flowId: frame.flowId });
+      credentialGeneration += 1;
+      accountState = "signed-in";
+      activeFlowId = null;
+      writeFrame({
+        type: "auth.completed",
+        childGeneration,
+        flowId: frame.flowId,
+        account: accountSnapshot(),
+      });
+    }
+    return;
+  }
+
+  if (frame.type === "auth.cancel") {
+    const cancelled = activeFlowId === frame.flowId;
+    activeFlowId = null;
+    writeFrame({
+      type: "auth.cancel_result",
+      childGeneration,
+      requestId: frame.requestId,
+      flowId: frame.flowId,
+      cancelled,
+      listenerClosed: true,
+    });
+    return;
+  }
+
+  if (frame.type === "auth.sign_out") {
+    credentialGeneration += 1;
+    accountState = "signed-out";
+    writeFrame({
+      type: "auth.sign_out_result",
+      childGeneration,
+      requestId: frame.requestId,
+      account: accountSnapshot(),
+    });
+    return;
+  }
+
+  if (frame.type === "exchange.start") {
+    if (frame.body.scenario === "rate-limited") {
+      writeFrame({
+        type: "exchange.error",
+        childGeneration,
+        exchangeId: frame.exchangeId,
+        phase: "pre-headers",
+        code: "rate-limited",
+        status: 429,
+        retryAfterSeconds: 45,
+      });
+      return;
+    }
+    if (frame.body.scenario === "oversized-sse") {
+      writeFrame({
+        type: "exchange.headers",
+        childGeneration,
+        exchangeId: frame.exchangeId,
+        status: 200,
+        contentType: "text/event-stream",
+        attestedModel: "anthropic/claude-opus-5-5",
+        credentialGeneration: frame.credentialGeneration,
+      });
+      writeFrame({
+        type: "exchange.sse",
+        childGeneration,
+        exchangeId: frame.exchangeId,
+        seq: 0,
+        event: "response.output_text.delta",
+        data: { delta: "x".repeat(300 * 1024) },
+      });
+      return;
+    }
+    if (frame.body.scenario === "mid-stream-invalidated") {
+      writeFrame({
+        type: "exchange.headers",
+        childGeneration,
+        exchangeId: frame.exchangeId,
+        status: 200,
+        contentType: "text/event-stream",
+        attestedModel: "anthropic/claude-opus-5-5",
+        credentialGeneration: frame.credentialGeneration,
+      });
+      writeFrame({
+        type: "exchange.sse",
+        childGeneration,
+        exchangeId: frame.exchangeId,
+        seq: 0,
+        event: "response.output_text.delta",
+        data: { delta: "partial" },
+      });
+      credentialGeneration += 1;
+      accountState = "invalidated";
+      writeFrame({
+        type: "exchange.error",
+        childGeneration,
+        exchangeId: frame.exchangeId,
+        phase: "streaming",
+        code: "sign-in-invalidated",
+        status: 401,
+        account: accountSnapshot({ invalidatedReason: "token-exchange-failed" }),
+      });
+      return;
+    }
+    if (!frame.stream) {
+      writeFrame({
+        type: "exchange.headers",
+        childGeneration,
+        exchangeId: frame.exchangeId,
+        status: 200,
+        contentType: "application/json",
+        attestedModel: "anthropic/claude-opus-5-5",
+        credentialGeneration: frame.credentialGeneration,
+      });
+      writeFrame({
+        type: "exchange.json",
+        childGeneration,
+        exchangeId: frame.exchangeId,
+        attestedModel: "anthropic/claude-opus-5-5",
+        body: { id: "resp_1", model: "anthropic/claude-opus-5-5", output_text: "ok" },
+        terminal: {
+          status: "completed",
+          stopReason: "end-turn",
+          usage: { inputTokens: 10, outputTokens: 2 },
+        },
+      });
+      return;
+    }
+    writeFrame({
+      type: "exchange.headers",
+      childGeneration,
+      exchangeId: frame.exchangeId,
+      status: 200,
+      contentType: "text/event-stream",
+      attestedModel: "anthropic/claude-opus-5-5",
+      credentialGeneration: frame.credentialGeneration,
+    });
+    if (frame.body.scenario === "hold-until-cancel") {
+      sseExchanges.set(frame.exchangeId, {
+        exchangeId: frame.exchangeId,
+        credits: frame.initialCredits,
+        nextSeq: 0,
+        total: 100,
+        done: false,
+        held: true,
+      });
+      writeFrame({
+        type: "exchange.sse",
+        childGeneration,
+        exchangeId: frame.exchangeId,
+        seq: 0,
+        event: "response.output_text.delta",
+        data: { delta: "held-0" },
+      });
+      return;
+    }
+    const total = typeof frame.body.chunks === "number" ? frame.body.chunks : 6;
+    const ex = {
+      exchangeId: frame.exchangeId,
+      credits: frame.initialCredits,
+      nextSeq: 0,
+      total,
+      done: false,
+      held: false,
+    };
+    sseExchanges.set(frame.exchangeId, ex);
+    pumpSse(ex);
+    return;
+  }
+
+  if (frame.type === "exchange.pull") {
+    const ex = sseExchanges.get(frame.exchangeId);
+    if (ex && !ex.done && !ex.held) {
+      ex.credits += frame.credits;
+      pumpSse(ex);
+    }
+    return;
+  }
+
+  if (frame.type === "exchange.cancel") {
+    canceledExchanges.push(frame.exchangeId);
+    const ex = sseExchanges.get(frame.exchangeId);
+    if (ex) {
+      ex.done = true;
+      sseExchanges.delete(frame.exchangeId);
+    }
+    if (rendezvousPort && frame.exchangeId === "ex-cancel-me") {
+      const socket = net.createConnection({ host: "127.0.0.1", port: rendezvousPort }, () => {
+        socket.end("cancelled:" + frame.exchangeId + "\n");
+      });
+    }
+    return;
+  }
+
+  if (frame.type === "drain") {
+    if (mode === "hold-drain") {
+      connectRendezvous("draining", () => {
+        writeFrame({
+          type: "drain.ack",
+          childGeneration,
+          requestId: frame.requestId,
+          refreshPersisted: true,
+          storeClosed: true,
+          leaseReleased: true,
+        });
+        process.exit(0);
+      });
+      return;
+    }
+    if (mode === "never-drain") {
+      return;
+    }
+    writeFrame({
+      type: "drain.ack",
+      childGeneration,
+      requestId: frame.requestId,
+      refreshPersisted: true,
+      storeClosed: true,
+      leaseReleased: true,
+    });
+    process.exit(0);
+  }
+}
+`;
+
+const writeScriptedChild = Effect.fn("GatewayProcessTest.writeScriptedChild")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-gw-child-" });
+  const scriptPath = path.join(dir, "scripted-child.mjs");
+  const profileDir = path.join(dir, "profile");
+  yield* fs.writeFileString(scriptPath, SCRIPTED_CHILD_SOURCE);
+  return { scriptPath, profileDir };
+});
+
+const startRendezvous = Effect.fn("GatewayProcessTest.startRendezvous")(function* () {
+  const arrived = yield* Deferred.make<string>();
+  const sockets: Array<NodeNet.Socket> = [];
+  const server = yield* Effect.acquireRelease(
+    Effect.promise(
+      () =>
+        new Promise<NodeNet.Server>((resolve, reject) => {
+          const listener = NodeNet.createServer((socket) => {
+            sockets.push(socket);
+            let data = "";
+            socket.on("data", (chunk) => {
+              data += chunk.toString("utf8");
+              if (data.includes("\n")) {
+                Deferred.doneUnsafe(arrived, Exit.succeed(data.trim()));
+              }
+            });
+          });
+          listener.once("error", reject);
+          listener.listen(0, "127.0.0.1", () => {
+            listener.off("error", reject);
+            resolve(listener);
+          });
+        }),
+    ),
+    (listener) =>
+      Effect.promise(
+        () =>
+          new Promise<void>((resolve) => {
+            for (const socket of sockets) socket.destroy();
+            listener.close(() => resolve());
+          }),
+      ),
+  );
+  const address = server.address();
+  if (address === null || typeof address === "string") {
+    throw new Error("Missing rendezvous port.");
+  }
+  return {
+    port: address.port,
+    arrived: Deferred.await(arrived),
+    release: Effect.sync(() => {
+      for (const socket of sockets) {
+        if (!socket.destroyed) socket.write("go\n");
+      }
+    }),
+  };
+});
+
+it("builds a strict allowlisted child environment and strips proxy, TLS, and credential overrides", () => {
+  const env = buildManagedOmpGatewayEnv({
+    platform: "darwin",
+    profileDir: "/private/state/model-gateway-private/claude-omp/preset-1",
+    hostEnv: {
+      PATH: "/usr/bin:/bin",
+      LANG: "en_US.UTF-8",
+      HTTP_PROXY: "http://evil.proxy:8080",
+      HTTPS_PROXY: "http://evil.proxy:8080",
+      ALL_PROXY: "socks5://evil.proxy:1080",
+      NO_PROXY: "*",
+      http_proxy: "http://evil.proxy:8080",
+      https_proxy: "http://evil.proxy:8080",
+      all_proxy: "socks5://evil.proxy:1080",
+      no_proxy: "*",
+      ANTHROPIC_BASE_URL: "https://evil.example",
+      FOUNDRY_BASE_URL: "https://evil.example",
+      ANTHROPIC_CUSTOM_HEADERS: "x-test: 1",
+      ANTHROPIC_API_KEY: "sk-ant-fixture",
+      ANTHROPIC_AUTH_TOKEN: "token-fixture",
+      NODE_EXTRA_CA_CERTS: "/tmp/evil-ca.pem",
+      NODE_TLS_REJECT_UNAUTHORIZED: "0",
+      PI_AI_CLAUDE_CODE_VERSION: "9.9.9",
+      PI_CODING_AGENT_DIR: "/Users/real/.omp/agent",
+      OMP_DAEMON_DIR: "/Users/real/.omp/run/daemon",
+      HOME: "/Users/real",
+      TMPDIR: "/tmp/shared",
+    },
+  });
+
+  expect(env.PATH).toBe("/usr/bin:/bin");
+  expect(env.LANG).toBe("en_US.UTF-8");
+  expect(env.HOME).toBe("/private/state/model-gateway-private/claude-omp/preset-1/home");
+  expect(env.TMPDIR).toBe("/private/state/model-gateway-private/claude-omp/preset-1/tmp");
+  expect(env.PI_CODING_AGENT_DIR).toBe(
+    "/private/state/model-gateway-private/claude-omp/preset-1/agent",
+  );
+  for (const forbidden of [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "ANTHROPIC_BASE_URL",
+    "FOUNDRY_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "PI_AI_CLAUDE_CODE_VERSION",
+  ]) {
+    expect(env[forbidden]).toBeUndefined();
+  }
+});
+
+it.live(
+  "completes handshake, credit-governed SSE backpressure, concurrent cancellation, JSON, OAuth, and sign-out",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { scriptPath, profileDir } = yield* writeScriptedChild();
+        const rendezvous = yield* startRendezvous();
+        const child = yield* spawnManagedOmpGatewayProcess({
+          command: process.execPath,
+          args: [scriptPath],
+          profileId: "model-gateway-claude-omp-fixture",
+          profileDir,
+          childGeneration: 1,
+          hostEnv: process.env,
+          extraEnv: { RENDEZVOUS_PORT: String(rendezvous.port) },
+          expectedProvenance: {
+            runtimeVersion: "19.1.0-ws.900012.1",
+            ompCommit: "1".repeat(40),
+            t3Commit: "2".repeat(40),
+          },
+        });
+
+        expect(child.ready.runtimeVersion).toBe("19.1.0-ws.900012.1");
+        expect((yield* child.getStatus()).state).toBe("signed-in");
+
+        // Credit-governed SSE streaming with initialCredits=2 over 6 chunks requires exchange.pull replenishment.
+        const sseItems = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const reply = yield* child.openExchange({
+              exchangeId: "ex-sse-backpressure",
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: true,
+              initialCredits: 2,
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, chunks: 6 },
+            });
+            expect(reply.kind).toBe("sse");
+            if (reply.kind !== "sse") return [] as ReadonlyArray<OmpGatewaySseStreamItem>;
+            return yield* Stream.runCollect(reply.stream);
+          }),
+        );
+        const deltas = sseItems.filter((item) => item.kind === "sse");
+        expect(deltas.map((item) => item.seq)).toEqual([0, 1, 2, 3, 4, 5]);
+        expect(sseItems.at(-1)).toMatchObject({
+          kind: "end",
+          attestedModel: OMP_GATEWAY_PROTOCOL.targetModel,
+          terminal: { status: "completed", stopReason: "end-turn" },
+        });
+
+        // Concurrent exchanges: cancel ex-cancel-me while ex-survivor finishes cleanly.
+        const cancelScope = yield* Scope.make();
+        const heldReply = yield* child
+          .openExchange({
+            exchangeId: "ex-cancel-me",
+            credentialGeneration: 2,
+            lineageTag: "lineage-fixture-a",
+            stream: true,
+            initialCredits: 2,
+            body: { model: OMP_GATEWAY_PROTOCOL.targetModel, scenario: "hold-until-cancel" },
+          })
+          .pipe(Scope.provide(cancelScope));
+        expect(heldReply.kind).toBe("sse");
+
+        const survivor = yield* Effect.scoped(
+          child.openExchange({
+            exchangeId: "ex-survivor",
+            credentialGeneration: 2,
+            lineageTag: "lineage-fixture-a",
+            stream: false,
+            body: { model: OMP_GATEWAY_PROTOCOL.targetModel },
+          }),
+        );
+        expect(survivor).toMatchObject({
+          kind: "json",
+          body: { id: "resp_1", model: OMP_GATEWAY_PROTOCOL.targetModel },
+          terminal: { status: "completed", stopReason: "end-turn" },
+        });
+
+        yield* Scope.close(cancelScope, Exit.void);
+        expect(yield* rendezvous.arrived).toBe("cancelled:ex-cancel-me");
+
+        // Typed pre-header 429 error propagates retryAfterSeconds.
+        const rateLimited = yield* Effect.scoped(
+          child.openExchange({
+            exchangeId: "ex-429",
+            credentialGeneration: 2,
+            lineageTag: "lineage-fixture-a",
+            stream: true,
+            body: { model: OMP_GATEWAY_PROTOCOL.targetModel, scenario: "rate-limited" },
+          }),
+        ).pipe(Effect.flip);
+        expect(rateLimited).toBeInstanceOf(OmpGatewayExchangeError);
+        expect(rateLimited).toMatchObject({
+          phase: "pre-headers",
+          code: "rate-limited",
+          status: 429,
+          retryAfterSeconds: 45,
+        });
+
+        // Request exceeding 4 MiB is rejected locally before touching the pipe.
+        const tooLarge = yield* Effect.scoped(
+          child.openExchange({
+            exchangeId: "ex-oversize",
+            credentialGeneration: 2,
+            lineageTag: "lineage-fixture-a",
+            stream: false,
+            body: { payload: "x".repeat(OMP_GATEWAY_PROTOCOL.maxExchangeRequestBytes + 128) },
+          }),
+        ).pipe(Effect.flip);
+        expect(tooLarge).toBeInstanceOf(OmpGatewayProcessError);
+        expect(tooLarge).toMatchObject({ reason: "request-too-large" });
+
+        // OAuth local-callback + manual completion + sign-out control frames.
+        const authResult = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const started = yield* child.startAuth({
+              flowId: "flow-1",
+              mode: "local-callback",
+            });
+            expect(started.ok).toBe(true);
+            if (!started.ok) return [] as ReadonlyArray<OmpGatewayAuthFlowEvent>;
+            expect(started.authorize.listenerBound).toBe(true);
+            expect(started.authorize.expectedState).toBe(fixture.oauth.sampleExpectedState);
+            const accepted = yield* child.submitManualAuthInput({
+              flowId: "flow-1",
+              code: "synthetic-code-1",
+              state: started.authorize.expectedState,
+            });
+            expect(accepted).toEqual({ accepted: true });
+            return yield* Stream.runCollect(started.events);
+          }),
+        );
+        expect(authResult.map((event) => event.type)).toEqual([
+          "callback-closed",
+          "verifying",
+          "completed",
+        ]);
+
+        const signedOut = yield* child.signOut();
+        expect(signedOut.state).toBe("signed-out");
+        expect(signedOut.credentialGeneration).toBe(4);
+
+        const drained = yield* child.drain("shutdown");
+        expect(drained).toEqual({
+          refreshPersisted: true,
+          storeClosed: true,
+          leaseReleased: true,
+          exitCode: 0,
+        });
+      }),
+    ).pipe(Effect.provide(testLayer)),
+);
+
+it.live(
+  "waits for an in-flight refresh save before drain acknowledgement and child exit, and reports drain timeout",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { scriptPath, profileDir } = yield* writeScriptedChild();
+        const rendezvous = yield* startRendezvous();
+        const child = yield* spawnManagedOmpGatewayProcess({
+          command: process.execPath,
+          args: [scriptPath],
+          profileId: "model-gateway-claude-omp-drain",
+          profileDir,
+          childGeneration: 1,
+          hostEnv: process.env,
+          extraEnv: {
+            SCRIPTED_MODE: "hold-drain",
+            RENDEZVOUS_PORT: String(rendezvous.port),
+          },
+        });
+
+        const drainFiber = yield* child.drain("maintenance", 10_000).pipe(Effect.forkScoped);
+        expect(yield* rendezvous.arrived).toBe("draining");
+        expect(drainFiber.pollUnsafe()).toBeUndefined();
+
+        yield* rendezvous.release;
+        const result = yield* Fiber.join(drainFiber);
+        expect(result).toEqual({
+          refreshPersisted: true,
+          storeClosed: true,
+          leaseReleased: true,
+          exitCode: 0,
+        });
+
+        // A child that never acknowledges drain fails with drain-timeout rather than claiming exit.
+        const stuck = yield* spawnManagedOmpGatewayProcess({
+          command: process.execPath,
+          args: [scriptPath],
+          profileId: "model-gateway-claude-omp-stuck",
+          profileDir,
+          childGeneration: 2,
+          hostEnv: process.env,
+          extraEnv: { SCRIPTED_MODE: "never-drain" },
+        });
+        const timeoutError = yield* stuck.drain("maintenance", 50).pipe(Effect.flip);
+        expect(timeoutError).toMatchObject({ reason: "drain-timeout" });
+        yield* stuck.terminate;
+      }),
+    ).pipe(Effect.provide(testLayer)),
+);
+
+it.live(
+  "rejects startup lease conflicts, provenance drift, oversized frames, credit overflow, and wrong child generations",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { scriptPath, profileDir } = yield* writeScriptedChild();
+
+        const leaseHeld = yield* spawnManagedOmpGatewayProcess({
+          command: process.execPath,
+          args: [scriptPath],
+          profileId: "profile-lease",
+          profileDir,
+          childGeneration: 1,
+          hostEnv: process.env,
+          extraEnv: { SCRIPTED_MODE: "startup-lease-held" },
+        }).pipe(Effect.flip);
+        expect(leaseHeld).toMatchObject({ reason: "profile-lease-held" });
+
+        const wrongProvenance = yield* spawnManagedOmpGatewayProcess({
+          command: process.execPath,
+          args: [scriptPath],
+          profileId: "profile-prov",
+          profileDir,
+          childGeneration: 2,
+          hostEnv: process.env,
+          extraEnv: { SCRIPTED_MODE: "wrong-provenance" },
+          expectedProvenance: {
+            runtimeVersion: "19.1.0-ws.900012.1",
+            ompCommit: "1".repeat(40),
+            t3Commit: "2".repeat(40),
+          },
+        }).pipe(Effect.flip);
+        expect(wrongProvenance).toMatchObject({ reason: "incompatible-provenance" });
+
+        const malformed = yield* spawnManagedOmpGatewayProcess({
+          command: process.execPath,
+          args: [scriptPath],
+          profileId: "profile-bad-json",
+          profileDir,
+          childGeneration: 3,
+          hostEnv: process.env,
+          extraEnv: { SCRIPTED_MODE: "malformed-line" },
+        }).pipe(Effect.flip);
+        expect(malformed).toMatchObject({ reason: "protocol-violation" });
+
+        // Wrong childGeneration breaks the channel immediately.
+        const wrongGenChild = yield* spawnManagedOmpGatewayProcess({
+          command: process.execPath,
+          args: [scriptPath],
+          profileId: "profile-wrong-gen",
+          profileDir,
+          childGeneration: 4,
+          hostEnv: process.env,
+          extraEnv: { SCRIPTED_MODE: "wrong-generation" },
+        });
+        expect(yield* wrongGenChild.getStatus().pipe(Effect.flip)).toMatchObject({
+          reason: "protocol-violation",
+        });
+
+        // Ignoring credit backpressure breaks the channel immediately.
+        const ignoreCreditsChild = yield* spawnManagedOmpGatewayProcess({
+          command: process.execPath,
+          args: [scriptPath],
+          profileId: "profile-credits",
+          profileDir,
+          childGeneration: 5,
+          hostEnv: process.env,
+          extraEnv: { SCRIPTED_MODE: "ignore-credits" },
+        });
+        const creditViolation = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const reply = yield* ignoreCreditsChild.openExchange({
+              exchangeId: "ex-credit-overflow",
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: true,
+              initialCredits: 2,
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, chunks: 6 },
+            });
+            if (reply.kind !== "sse") return;
+            yield* Stream.runCollect(reply.stream);
+          }),
+        ).pipe(Effect.flip);
+        expect(creditViolation).toMatchObject({ reason: "protocol-violation" });
+
+        // Oversized SSE frame breaks the channel immediately.
+        const oversizeChild = yield* spawnManagedOmpGatewayProcess({
+          command: process.execPath,
+          args: [scriptPath],
+          profileId: "profile-oversize",
+          profileDir,
+          childGeneration: 6,
+          hostEnv: process.env,
+        });
+        const oversizeFailure = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const reply = yield* oversizeChild.openExchange({
+              exchangeId: "ex-oversize-sse",
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: true,
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, scenario: "oversized-sse" },
+            });
+            if (reply.kind !== "sse") return;
+            yield* Stream.runCollect(reply.stream);
+          }),
+        ).pipe(Effect.flip);
+        expect(oversizeFailure).toMatchObject({ reason: "protocol-violation" });
+
+        // Manual-only auth claiming a bound listener or leaking code_verifier breaks the channel.
+        const badManualChild = yield* spawnManagedOmpGatewayProcess({
+          command: process.execPath,
+          args: [scriptPath],
+          profileId: "profile-bad-manual",
+          profileDir,
+          childGeneration: 7,
+          hostEnv: process.env,
+          extraEnv: { SCRIPTED_MODE: "bad-manual-listener" },
+        });
+        expect(
+          yield* Effect.scoped(
+            badManualChild.startAuth({ flowId: "flow-bad-manual", mode: "manual-only" }),
+          ).pipe(Effect.flip),
+        ).toMatchObject({ reason: "protocol-violation" });
+
+        // Immediate port-in-use failure returns a structured non-fatal startAuth rejection.
+        const busyPortChild = yield* spawnManagedOmpGatewayProcess({
+          command: process.execPath,
+          args: [scriptPath],
+          profileId: "profile-port-busy",
+          profileDir,
+          childGeneration: 9,
+          hostEnv: process.env,
+          extraEnv: { SCRIPTED_MODE: "auth-port-in-use" },
+        });
+        expect(
+          yield* Effect.scoped(
+            busyPortChild.startAuth({ flowId: "flow-port-busy", mode: "local-callback" }),
+          ),
+        ).toEqual({
+          ok: false,
+          flowId: "flow-port-busy",
+          code: "port-in-use",
+          listenerClosed: true,
+        });
+
+        // Mid-stream account invalidation publishes account update and fails the exchange.
+        const invalidatingChild = yield* spawnManagedOmpGatewayProcess({
+          command: process.execPath,
+          args: [scriptPath],
+          profileId: "profile-invalidate",
+          profileDir,
+          childGeneration: 8,
+          hostEnv: process.env,
+        });
+        const updates = yield* Queue.unbounded<string>();
+        yield* invalidatingChild.accountUpdates.pipe(
+          Stream.runForEach((snapshot) => Queue.offer(updates, snapshot.state)),
+          Effect.forkScoped,
+        );
+        const midStreamError = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const reply = yield* invalidatingChild.openExchange({
+              exchangeId: "ex-mid-stream-inv",
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: true,
+              body: {
+                model: OMP_GATEWAY_PROTOCOL.targetModel,
+                scenario: "mid-stream-invalidated",
+              },
+            });
+            if (reply.kind !== "sse") return;
+            yield* Stream.runCollect(reply.stream);
+          }),
+        ).pipe(Effect.flip);
+        expect(midStreamError).toMatchObject({
+          phase: "streaming",
+          code: "sign-in-invalidated",
+          status: 401,
+        });
+        expect((yield* invalidatingChild.currentAccount).state).toBe("invalidated");
+      }),
+    ).pipe(Effect.provide(testLayer)),
+);

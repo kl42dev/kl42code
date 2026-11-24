@@ -1,0 +1,1521 @@
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
+import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
+import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+
+import {
+  OMP_GATEWAY_PROTOCOL,
+  buildManagedOmpGatewayArgs,
+  decodeGatewayChildFrame,
+  encodeGatewayParentFrame,
+  validateManagedOAuthAuthorizeUrl,
+  type OmpGatewayAccountSnapshot,
+  type OmpGatewayAuthFailureCode,
+  type OmpGatewayCancelReason,
+  type OmpGatewayChildFrame,
+  type OmpGatewayDrainReason,
+  type OmpGatewayExchangeErrorCode,
+  type OmpGatewayParentFrame,
+  type OmpGatewayTerminalOutcome,
+} from "./gatewayProtocol.ts";
+
+const STARTUP_TIMEOUT_MS = 15_000;
+const CONTROL_TIMEOUT_MS = 15_000;
+const DEFAULT_DRAIN_TIMEOUT_MS = 15_000;
+const TERMINATION_GRACE = Duration.seconds(1);
+
+const ALLOWED_HOST_ENV_KEYS: ReadonlyArray<string> = [
+  "PATH",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "TZ",
+  "TERM",
+];
+const ALLOWED_WIN32_ENV_KEYS: ReadonlyArray<string> = [
+  "Path",
+  "SYSTEMROOT",
+  "SystemRoot",
+  "WINDIR",
+  "COMSPEC",
+  "PATHEXT",
+];
+
+export class OmpGatewayProcessError extends Schema.TaggedError<
+  OmpGatewayProcessError,
+  { readonly brand: unique symbol }
+>()("OmpGatewayProcessError", {
+  reason: Schema.Literals([
+    "spawn-failed",
+    "handshake-timeout",
+    "incompatible-protocol",
+    "incompatible-profile-format",
+    "incompatible-provenance",
+    "profile-lease-held",
+    "profile-corrupt",
+    "protocol-violation",
+    "channel-closed",
+    "request-timeout",
+    "exchange-limit-reached",
+    "request-too-large",
+    "drain-timeout",
+    "drain-failed",
+    "child-exited",
+  ]),
+  exitCode: Schema.optionalKey(Schema.Int),
+  cause: Schema.optional(Schema.Defect()),
+}) {
+  override get message(): string {
+    switch (this.reason) {
+      case "incompatible-protocol":
+      case "incompatible-provenance":
+        return OMP_GATEWAY_PROTOCOL.incompatibleRuntimeMessage;
+      case "incompatible-profile-format":
+        return "The managed Claude gateway profile format is incompatible with this WS OMP runtime.";
+      case "profile-lease-held":
+        return "Another managed gateway process holds the private Claude profile lease.";
+      case "profile-corrupt":
+        return "The private Claude profile database could not be opened.";
+      case "handshake-timeout":
+        return "The managed WS OMP gateway did not complete its startup handshake in time.";
+      case "protocol-violation":
+        return "The managed WS OMP gateway sent an invalid pipe frame.";
+      case "exchange-limit-reached":
+        return "Too many concurrent managed gateway exchanges are active.";
+      case "request-too-large":
+        return "The managed gateway request exceeds the pipe size limit.";
+      case "drain-timeout":
+        return "The managed WS OMP gateway did not finish draining before the maintenance deadline.";
+      case "drain-failed":
+        return "The managed WS OMP gateway did not confirm store close and lease release.";
+      case "request-timeout":
+        return "The managed WS OMP gateway control request timed out.";
+      case "channel-closed":
+      case "child-exited":
+        return "The managed WS OMP gateway child is no longer running.";
+      case "spawn-failed":
+        return "Could not start the managed WS OMP gateway child.";
+    }
+  }
+}
+
+export class OmpGatewayExchangeError extends Schema.TaggedError<
+  OmpGatewayExchangeError,
+  { readonly brand: unique symbol }
+>()("OmpGatewayExchangeError", {
+  exchangeId: Schema.String,
+  phase: Schema.Literals(["pre-headers", "streaming"]),
+  code: Schema.String,
+  status: Schema.optionalKey(Schema.Int),
+  retryAfterSeconds: Schema.optionalKey(Schema.Int),
+}) {
+  override get message(): string {
+    return `Managed gateway exchange failed (${this.code}).`;
+  }
+}
+
+export interface OmpGatewayExpectedProvenance {
+  readonly runtimeVersion: string;
+  readonly ompCommit: string;
+  readonly t3Commit: string;
+}
+
+export interface OmpGatewayReadyInfo {
+  readonly childGeneration: number;
+  readonly profileId: string;
+  readonly runtimeVersion: string;
+  readonly ompCommit: string;
+  readonly t3Commit: string;
+  readonly allowedModels: ReadonlyArray<typeof OMP_GATEWAY_PROTOCOL.targetModel>;
+  readonly account: OmpGatewayAccountSnapshot;
+}
+
+export interface OmpGatewayAuthAuthorizeInfo {
+  readonly flowId: string;
+  readonly authorizationUrl: string;
+  readonly expectedState: string;
+  readonly redirectUri: typeof OMP_GATEWAY_PROTOCOL.oauthRedirectUri;
+  readonly listenerBound: boolean;
+  readonly expiresAt: string;
+}
+
+export type OmpGatewayAuthFlowEvent =
+  | { readonly type: "callback-closed"; readonly flowId: string; readonly port: 54545 }
+  | { readonly type: "verifying"; readonly flowId: string }
+  | {
+      readonly type: "completed";
+      readonly flowId: string;
+      readonly account: OmpGatewayAccountSnapshot;
+    }
+  | {
+      readonly type: "failed";
+      readonly flowId: string;
+      readonly code: OmpGatewayAuthFailureCode;
+      readonly listenerClosed: boolean;
+    };
+
+export interface OmpGatewayExchangeRequest {
+  readonly exchangeId: string;
+  readonly credentialGeneration: number;
+  readonly lineageTag: string;
+  readonly stream: boolean;
+  readonly body: Schema.JsonObject;
+  readonly initialCredits?: number;
+  readonly headerDeadlineMs?: number;
+  readonly idleDeadlineMs?: number;
+}
+
+export interface OmpGatewayExchangeHeaders {
+  readonly status: number;
+  readonly contentType: "application/json" | "text/event-stream";
+  readonly attestedModel: typeof OMP_GATEWAY_PROTOCOL.targetModel;
+  readonly credentialGeneration: number;
+  readonly retryAfterSeconds?: number;
+}
+
+export type OmpGatewaySseStreamItem =
+  | {
+      readonly kind: "sse";
+      readonly seq: number;
+      readonly event: string;
+      readonly data: Schema.JsonObject;
+    }
+  | {
+      readonly kind: "end";
+      readonly attestedModel: typeof OMP_GATEWAY_PROTOCOL.targetModel;
+      readonly terminal: OmpGatewayTerminalOutcome;
+    };
+
+export type OmpGatewayExchangeReply =
+  | {
+      readonly kind: "json";
+      readonly headers: OmpGatewayExchangeHeaders;
+      readonly body: Schema.JsonObject;
+      readonly terminal: OmpGatewayTerminalOutcome;
+    }
+  | {
+      readonly kind: "sse";
+      readonly headers: OmpGatewayExchangeHeaders;
+      readonly stream: Stream.Stream<
+        OmpGatewaySseStreamItem,
+        OmpGatewayProcessError | OmpGatewayExchangeError
+      >;
+    };
+
+export interface OmpGatewayDrainResult {
+  readonly refreshPersisted: boolean;
+  readonly storeClosed: boolean;
+  readonly leaseReleased: boolean;
+  readonly exitCode: number;
+}
+
+export interface OmpGatewayProcessSpawnOptions {
+  readonly command: string;
+  readonly args?: ReadonlyArray<string>;
+  readonly profileId: string;
+  readonly profileDir: string;
+  readonly childGeneration: number;
+  readonly hostEnv: NodeJS.ProcessEnv;
+  readonly extraEnv?: NodeJS.ProcessEnv;
+  readonly expectedProvenance?: OmpGatewayExpectedProvenance;
+  readonly startupTimeoutMs?: number;
+  readonly controlTimeoutMs?: number;
+}
+
+export type OmpGatewayAuthStartResult =
+  | {
+      readonly ok: true;
+      readonly authorize: OmpGatewayAuthAuthorizeInfo;
+      readonly events: Stream.Stream<OmpGatewayAuthFlowEvent, OmpGatewayProcessError>;
+    }
+  | {
+      readonly ok: false;
+      readonly flowId: string;
+      readonly code: OmpGatewayAuthFailureCode;
+      readonly listenerClosed: boolean;
+    };
+
+export interface OmpGatewayProcess {
+  readonly childGeneration: number;
+  readonly profileId: string;
+  readonly ready: OmpGatewayReadyInfo;
+  readonly currentAccount: Effect.Effect<OmpGatewayAccountSnapshot>;
+  readonly accountUpdates: Stream.Stream<OmpGatewayAccountSnapshot>;
+  readonly activeExchangeCount: Effect.Effect<number>;
+  readonly hasActiveAuthFlow: Effect.Effect<boolean>;
+  readonly getStatus: (
+    timeoutMs?: number,
+  ) => Effect.Effect<OmpGatewayAccountSnapshot, OmpGatewayProcessError>;
+  readonly startAuth: (input: {
+    readonly flowId: string;
+    readonly mode: "local-callback" | "manual-only";
+    readonly timeoutMs?: number;
+  }) => Effect.Effect<OmpGatewayAuthStartResult, OmpGatewayProcessError, Scope.Scope>;
+  readonly submitManualAuthInput: (input: {
+    readonly flowId: string;
+    readonly code: string;
+    readonly state: string | null;
+  }) => Effect.Effect<
+    {
+      readonly accepted: boolean;
+      readonly reason?: "flow-not-found" | "already-settled" | "invalid-code" | "state-mismatch";
+    },
+    OmpGatewayProcessError
+  >;
+  readonly cancelAuth: (
+    flowId: string,
+  ) => Effect.Effect<
+    { readonly cancelled: boolean; readonly listenerClosed: boolean },
+    OmpGatewayProcessError
+  >;
+  readonly signOut: () => Effect.Effect<OmpGatewayAccountSnapshot, OmpGatewayProcessError>;
+  readonly openExchange: (
+    input: OmpGatewayExchangeRequest,
+  ) => Effect.Effect<
+    OmpGatewayExchangeReply,
+    OmpGatewayProcessError | OmpGatewayExchangeError,
+    Scope.Scope
+  >;
+  readonly drain: (
+    reason: OmpGatewayDrainReason,
+    timeoutMs?: number,
+  ) => Effect.Effect<OmpGatewayDrainResult, OmpGatewayProcessError>;
+  readonly exited: Effect.Effect<number, OmpGatewayProcessError>;
+  readonly terminate: Effect.Effect<void>;
+}
+
+export function buildManagedOmpGatewayEnv(input: {
+  readonly hostEnv: NodeJS.ProcessEnv;
+  readonly profileDir: string;
+  readonly platform: NodeJS.Platform;
+  readonly extraEnv?: NodeJS.ProcessEnv;
+}): NodeJS.ProcessEnv {
+  const allowedKeys =
+    input.platform === "win32"
+      ? [...ALLOWED_HOST_ENV_KEYS, ...ALLOWED_WIN32_ENV_KEYS]
+      : ALLOWED_HOST_ENV_KEYS;
+  const env: NodeJS.ProcessEnv = {};
+  for (const key of allowedKeys) {
+    const value = input.hostEnv[key];
+    if (value !== undefined) env[key] = value;
+  }
+  const join = (subpath: string) =>
+    `${input.profileDir.replace(/[\\/]+$/, "")}${input.platform === "win32" ? "\\" : "/"}${subpath}`;
+  env.HOME = join("home");
+  env.TMPDIR = join("tmp");
+  env.TEMP = join("tmp");
+  env.TMP = join("tmp");
+  env.XDG_CONFIG_HOME = join("xdg-config");
+  env.XDG_DATA_HOME = join("xdg-data");
+  env.XDG_CACHE_HOME = join("xdg-cache");
+  env.XDG_STATE_HOME = join("xdg-state");
+  env.PI_CODING_AGENT_DIR = join("agent");
+  env.OMP_DAEMON_DIR = join("daemon");
+  env.CI = "true";
+  env.PI_NO_TITLE = "1";
+  if (input.extraEnv) {
+    for (const [key, value] of Object.entries(input.extraEnv)) {
+      if (value !== undefined) env[key] = value;
+    }
+  }
+  return env;
+}
+
+type ByteLineFrame =
+  | { readonly kind: "line"; readonly bytes: Uint8Array }
+  | { readonly kind: "oversized"; readonly bytes: number };
+
+function makeByteLineFramer(maxFrameBytes: number) {
+  let buffered: Uint8Array = new Uint8Array(0);
+  return {
+    push(chunk: Uint8Array): ReadonlyArray<ByteLineFrame> {
+      const results: Array<ByteLineFrame> = [];
+      let start = 0;
+      while (start < chunk.byteLength) {
+        const newline = chunk.indexOf(0x0a, start);
+        if (newline < 0) {
+          const remaining = chunk.subarray(start);
+          const nextLength = buffered.byteLength + remaining.byteLength;
+          if (nextLength > maxFrameBytes) {
+            buffered = new Uint8Array(0);
+            results.push({ kind: "oversized", bytes: nextLength });
+            return results;
+          }
+          const combined = new Uint8Array(nextLength);
+          combined.set(buffered, 0);
+          combined.set(remaining, buffered.byteLength);
+          buffered = combined;
+          break;
+        }
+        const piece = chunk.subarray(start, newline);
+        const total = buffered.byteLength + piece.byteLength;
+        if (total > maxFrameBytes) {
+          buffered = new Uint8Array(0);
+          results.push({ kind: "oversized", bytes: total });
+          return results;
+        }
+        let line: Uint8Array;
+        if (buffered.byteLength === 0) {
+          line = piece;
+        } else {
+          line = new Uint8Array(total);
+          line.set(buffered, 0);
+          line.set(piece, buffered.byteLength);
+          buffered = new Uint8Array(0);
+        }
+        if (line.byteLength > 0 && line[line.byteLength - 1] === 0x0d) {
+          line = line.subarray(0, line.byteLength - 1);
+        }
+        results.push({ kind: "line", bytes: line });
+        start = newline + 1;
+      }
+      return results;
+    },
+    hasTrailingBytes(): boolean {
+      return buffered.byteLength > 0;
+    },
+  };
+}
+
+interface PendingControlRequest {
+  readonly expectedType:
+    | "status.result"
+    | "auth.authorize"
+    | "auth.manual_input_result"
+    | "auth.cancel_result"
+    | "auth.sign_out_result"
+    | "drain.ack";
+  readonly flowId?: string;
+  readonly deferred: Deferred.Deferred<OmpGatewayChildFrame, OmpGatewayProcessError>;
+}
+
+type InternalExchangeQueueItem =
+  | {
+      readonly kind: "sse";
+      readonly frame: Extract<OmpGatewayChildFrame, { type: "exchange.sse" }>;
+    }
+  | {
+      readonly kind: "end";
+      readonly frame: Extract<OmpGatewayChildFrame, { type: "exchange.end" }>;
+    }
+  | {
+      readonly kind: "error";
+      readonly frame: Extract<OmpGatewayChildFrame, { type: "exchange.error" }>;
+    };
+
+interface ActiveExchangeState {
+  readonly exchangeId: string;
+  readonly credentialGeneration: number;
+  readonly initialCredits: number;
+  readonly expectedStream: boolean;
+  readonly headersDeferred: Deferred.Deferred<
+    OmpGatewayExchangeHeaders,
+    OmpGatewayProcessError | OmpGatewayExchangeError
+  >;
+  readonly jsonDeferred: Deferred.Deferred<
+    Extract<OmpGatewayChildFrame, { type: "exchange.json" }>,
+    OmpGatewayProcessError | OmpGatewayExchangeError
+  >;
+  readonly sseQueue: Queue.Queue<InternalExchangeQueueItem, OmpGatewayProcessError | Cause.Done>;
+  headersReceived: boolean;
+  contentType: "application/json" | "text/event-stream" | undefined;
+  expectedSeq: number;
+  remainingCredits: number;
+  cumulativeBytes: number;
+  settled: boolean;
+}
+
+interface ActiveAuthFlowState {
+  readonly flowId: string;
+  readonly mode: "local-callback" | "manual-only";
+  readonly events: Queue.Queue<OmpGatewayAuthFlowEvent, OmpGatewayProcessError | Cause.Done>;
+  settled: boolean;
+}
+
+const terminateGatewayProcess = Effect.fn("OmpGatewayProcess.terminateProcess")(function* (
+  kill: (signal: NodeJS.Signals) => boolean,
+  hasExited: () => boolean,
+) {
+  if (hasExited()) return;
+  if (!kill("SIGTERM")) return;
+  yield* Effect.sleep(TERMINATION_GRACE);
+  if (hasExited()) return;
+  kill("SIGKILL");
+});
+
+function mapStartupErrorCode(
+  code: Extract<OmpGatewayChildFrame, { type: "startup_error" }>["code"],
+): OmpGatewayProcessError["reason"] {
+  switch (code) {
+    case "unsupported-protocol-version":
+      return "incompatible-protocol";
+    case "unsupported-profile-format":
+      return "incompatible-profile-format";
+    case "profile-lease-held":
+      return "profile-lease-held";
+    case "profile-corrupt":
+      return "profile-corrupt";
+    case "startup-failed":
+      return "spawn-failed";
+  }
+}
+
+export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn")(function* (
+  options: OmpGatewayProcessSpawnOptions,
+): Effect.fn.Return<
+  OmpGatewayProcess,
+  OmpGatewayProcessError,
+  ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path | Scope.Scope
+> {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
+  const scope = yield* Effect.scope;
+
+  const profileSubdirs = [
+    options.profileDir,
+    path.join(options.profileDir, "home"),
+    path.join(options.profileDir, "tmp"),
+    path.join(options.profileDir, "xdg-config"),
+    path.join(options.profileDir, "xdg-data"),
+    path.join(options.profileDir, "xdg-cache"),
+    path.join(options.profileDir, "xdg-state"),
+    path.join(options.profileDir, "agent"),
+    path.join(options.profileDir, "daemon"),
+  ];
+  for (const directory of profileSubdirs) {
+    yield* fs
+      .makeDirectory(directory, { recursive: true, mode: 0o700 })
+      .pipe(
+        Effect.mapError((cause) => new OmpGatewayProcessError({ reason: "spawn-failed", cause })),
+      );
+  }
+
+  const childEnv = buildManagedOmpGatewayEnv({
+    hostEnv: options.hostEnv,
+    profileDir: options.profileDir,
+    platform,
+    ...(options.extraEnv === undefined ? {} : { extraEnv: options.extraEnv }),
+  });
+  const cliArgs = options.args ?? buildManagedOmpGatewayArgs(options.profileDir);
+  const spawnCommand = yield* resolveSpawnCommand(options.command, [...cliArgs], {
+    env: childEnv,
+  }).pipe(
+    Effect.mapError((cause) => new OmpGatewayProcessError({ reason: "spawn-failed", cause })),
+  );
+
+  const child = yield* spawner
+    .spawn(
+      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+        cwd: options.profileDir,
+        env: childEnv,
+        extendEnv: false,
+        shell: spawnCommand.shell,
+        detached: platform !== "win32",
+        stdin: { stream: "pipe", endOnDone: true },
+      }),
+    )
+    .pipe(
+      Effect.mapError((cause) => new OmpGatewayProcessError({ reason: "spawn-failed", cause })),
+    );
+
+  let childExited = false;
+  let draining = false;
+  let readyReceived = false;
+  let stderrBytes = 0;
+
+  const killProcessGroup = (signal: NodeJS.Signals): boolean => {
+    try {
+      if (platform === "win32") process.kill(Number(child.pid), signal);
+      else signalProcessGroup(Number(child.pid), signal);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const hasExited = (): boolean => {
+    if (childExited) return true;
+    try {
+      if (platform === "win32") process.kill(Number(child.pid), 0);
+      else signalProcessGroup(Number(child.pid), 0);
+      return false;
+    } catch {
+      return true;
+    }
+  };
+
+  const terminateWindowsTree = Effect.gen(function* () {
+    if (hasExited()) return;
+    const taskkill = yield* spawner.spawn(
+      ChildProcess.make("taskkill", ["/PID", String(child.pid), "/T", "/F"]),
+    );
+    yield* taskkill.exitCode;
+  }).pipe(Effect.scoped, Effect.ignore);
+
+  const terminateProcess =
+    platform === "win32"
+      ? terminateWindowsTree
+      : terminateGatewayProcess(killProcessGroup, hasExited);
+
+  yield* Scope.addFinalizer(scope, terminateProcess.pipe(Effect.ignore, Effect.uninterruptible));
+
+  const outgoing = yield* Queue.bounded<Uint8Array, OmpGatewayProcessError | Cause.Done>(
+    OMP_GATEWAY_PROTOCOL.maxQueuedOutboundFrames,
+  );
+  const transportDown = yield* Deferred.make<never, OmpGatewayProcessError>();
+  const readyDeferred = yield* Deferred.make<OmpGatewayReadyInfo, OmpGatewayProcessError>();
+  const exitDeferred = yield* Deferred.make<number, OmpGatewayProcessError>();
+  const accountUpdatesPubSub = yield* PubSub.bounded<OmpGatewayAccountSnapshot>(64);
+  const currentAccountRef = yield* SubscriptionRef.make<OmpGatewayAccountSnapshot>({
+    credentialGeneration: 0,
+    state: "signed-out",
+    accountLabel: null,
+    lineageTag: null,
+    authorizedAt: null,
+    estimatedExpiresAt: null,
+    invalidatedReason: null,
+    refresherActive: false,
+  });
+
+  const pendingControls = new Map<string, PendingControlRequest>();
+  const activeExchanges = new Map<string, ActiveExchangeState>();
+  const activeAuthFlows = new Map<string, ActiveAuthFlowState>();
+  const nextRequestSeqRef = yield* Ref.make(0);
+
+  const publishAccount = Effect.fnUntraced(function* (account: OmpGatewayAccountSnapshot) {
+    yield* SubscriptionRef.set(currentAccountRef, account);
+    yield* PubSub.publish(accountUpdatesPubSub, account);
+  });
+
+  const breakChannel = Effect.fn("OmpGatewayProcess.breakChannel")(function* (
+    error: OmpGatewayProcessError,
+    terminateChild: boolean,
+  ) {
+    const claimed = yield* Deferred.fail(transportDown, error);
+    if (!claimed) return;
+    yield* Deferred.fail(readyDeferred, error);
+    for (const [requestId, pending] of pendingControls) {
+      pendingControls.delete(requestId);
+      yield* Deferred.fail(pending.deferred, error);
+    }
+    for (const [exchangeId, exchange] of activeExchanges) {
+      activeExchanges.delete(exchangeId);
+      exchange.settled = true;
+      yield* Deferred.fail(exchange.headersDeferred, error);
+      yield* Deferred.fail(exchange.jsonDeferred, error);
+      yield* Queue.fail(exchange.sseQueue, error);
+    }
+    for (const [flowId, flow] of activeAuthFlows) {
+      activeAuthFlows.delete(flowId);
+      flow.settled = true;
+      yield* Queue.fail(flow.events, error);
+    }
+    yield* Queue.fail(outgoing, error);
+    if (terminateChild) {
+      yield* terminateProcess.pipe(Effect.ignore, Effect.forkIn(scope));
+    }
+  });
+
+  const failProtocol = (cause?: unknown) =>
+    breakChannel(
+      new OmpGatewayProcessError({
+        reason: "protocol-violation",
+        ...(cause === undefined ? {} : { cause }),
+      }),
+      true,
+    );
+
+  // Per-frame dispatch stays untraced to avoid a span per streamed SSE event.
+  const handleChildFrame = Effect.fnUntraced(function* (
+    frame: OmpGatewayChildFrame,
+    frameBytes: number,
+  ) {
+    if (frame.childGeneration !== options.childGeneration) {
+      return yield* failProtocol();
+    }
+
+    if (!readyReceived) {
+      if (frame.type === "startup_error") {
+        const error = new OmpGatewayProcessError({ reason: mapStartupErrorCode(frame.code) });
+        yield* Deferred.fail(readyDeferred, error);
+        yield* breakChannel(error, false);
+        return;
+      }
+      if (frame.type !== "ready") {
+        return yield* failProtocol();
+      }
+      if (
+        frame.protocolVersion !== OMP_GATEWAY_PROTOCOL.protocolVersion ||
+        frame.profileFormatVersion !== OMP_GATEWAY_PROTOCOL.profileFormatVersion ||
+        frame.capability !== OMP_GATEWAY_PROTOCOL.capability ||
+        frame.profileId !== options.profileId ||
+        !frame.allowedModels.includes(OMP_GATEWAY_PROTOCOL.targetModel)
+      ) {
+        const error = new OmpGatewayProcessError({ reason: "incompatible-protocol" });
+        yield* Deferred.fail(readyDeferred, error);
+        yield* breakChannel(error, true);
+        return;
+      }
+      if (
+        options.expectedProvenance !== undefined &&
+        (frame.runtimeVersion !== options.expectedProvenance.runtimeVersion ||
+          frame.ompCommit !== options.expectedProvenance.ompCommit ||
+          frame.t3Commit !== options.expectedProvenance.t3Commit)
+      ) {
+        const error = new OmpGatewayProcessError({ reason: "incompatible-provenance" });
+        yield* Deferred.fail(readyDeferred, error);
+        yield* breakChannel(error, true);
+        return;
+      }
+      readyReceived = true;
+      yield* publishAccount(frame.account);
+      yield* Deferred.succeed(readyDeferred, {
+        childGeneration: frame.childGeneration,
+        profileId: frame.profileId,
+        runtimeVersion: frame.runtimeVersion,
+        ompCommit: frame.ompCommit,
+        t3Commit: frame.t3Commit,
+        allowedModels: frame.allowedModels,
+        account: frame.account,
+      });
+      return;
+    }
+
+    switch (frame.type) {
+      case "ready":
+      case "startup_error":
+        return yield* failProtocol();
+
+      case "account.updated":
+        yield* publishAccount(frame.account);
+        return;
+
+      case "status.result":
+      case "auth.authorize":
+      case "auth.manual_input_result":
+      case "auth.cancel_result":
+      case "auth.sign_out_result":
+      case "drain.ack": {
+        const pending = pendingControls.get(frame.requestId);
+        if (pending === undefined || pending.expectedType !== frame.type) {
+          return yield* failProtocol();
+        }
+        if (pending.flowId !== undefined && "flowId" in frame && frame.flowId !== pending.flowId) {
+          return yield* failProtocol();
+        }
+        pendingControls.delete(frame.requestId);
+        if (frame.type === "status.result" || frame.type === "auth.sign_out_result") {
+          yield* publishAccount(frame.account);
+        }
+        yield* Deferred.succeed(pending.deferred, frame);
+        return;
+      }
+
+      case "auth.callback_closed": {
+        const flow = activeAuthFlows.get(frame.flowId);
+        if (flow === undefined || flow.settled) return;
+        Queue.offerUnsafe(flow.events, {
+          type: "callback-closed",
+          flowId: frame.flowId,
+          port: frame.port,
+        });
+        return;
+      }
+
+      case "auth.verifying": {
+        const flow = activeAuthFlows.get(frame.flowId);
+        if (flow === undefined || flow.settled) return;
+        Queue.offerUnsafe(flow.events, { type: "verifying", flowId: frame.flowId });
+        return;
+      }
+
+      case "auth.completed": {
+        const flow = activeAuthFlows.get(frame.flowId);
+        yield* publishAccount(frame.account);
+        if (flow === undefined || flow.settled) return;
+        flow.settled = true;
+        activeAuthFlows.delete(frame.flowId);
+        Queue.offerUnsafe(flow.events, {
+          type: "completed",
+          flowId: frame.flowId,
+          account: frame.account,
+        });
+        yield* Queue.end(flow.events);
+        return;
+      }
+
+      case "auth.failed": {
+        // An immediate port-in-use failure can arrive instead of auth.authorize for auth.start.
+        for (const [requestId, pending] of pendingControls) {
+          if (pending.expectedType === "auth.authorize" && pending.flowId === frame.flowId) {
+            pendingControls.delete(requestId);
+            yield* Deferred.succeed(pending.deferred, frame);
+          }
+        }
+        const flow = activeAuthFlows.get(frame.flowId);
+        if (flow === undefined || flow.settled) return;
+        flow.settled = true;
+        activeAuthFlows.delete(frame.flowId);
+        Queue.offerUnsafe(flow.events, {
+          type: "failed",
+          flowId: frame.flowId,
+          code: frame.code,
+          listenerClosed: frame.listenerClosed,
+        });
+        yield* Queue.end(flow.events);
+        return;
+      }
+
+      case "exchange.headers": {
+        const exchange = activeExchanges.get(frame.exchangeId);
+        if (exchange === undefined || exchange.settled) return;
+        if (exchange.headersReceived) return yield* failProtocol();
+        if (
+          frame.attestedModel !== OMP_GATEWAY_PROTOCOL.targetModel ||
+          frame.credentialGeneration !== exchange.credentialGeneration ||
+          (exchange.expectedStream && frame.contentType !== "text/event-stream") ||
+          (!exchange.expectedStream && frame.contentType !== "application/json")
+        ) {
+          return yield* failProtocol();
+        }
+        exchange.headersReceived = true;
+        exchange.contentType = frame.contentType;
+        yield* Deferred.succeed(exchange.headersDeferred, {
+          status: frame.status,
+          contentType: frame.contentType,
+          attestedModel: frame.attestedModel,
+          credentialGeneration: frame.credentialGeneration,
+          ...(frame.retryAfterSeconds === undefined
+            ? {}
+            : { retryAfterSeconds: frame.retryAfterSeconds }),
+        });
+        return;
+      }
+
+      case "exchange.json": {
+        const exchange = activeExchanges.get(frame.exchangeId);
+        if (exchange === undefined || exchange.settled) return;
+        if (!exchange.headersReceived || exchange.contentType !== "application/json") {
+          return yield* failProtocol();
+        }
+        exchange.settled = true;
+        activeExchanges.delete(frame.exchangeId);
+        yield* Deferred.succeed(exchange.jsonDeferred, frame);
+        return;
+      }
+
+      case "exchange.sse": {
+        const exchange = activeExchanges.get(frame.exchangeId);
+        if (exchange === undefined || exchange.settled) return;
+        if (
+          !exchange.headersReceived ||
+          exchange.contentType !== "text/event-stream" ||
+          frame.seq !== exchange.expectedSeq ||
+          exchange.remainingCredits <= 0
+        ) {
+          return yield* failProtocol();
+        }
+        exchange.cumulativeBytes += frameBytes;
+        if (exchange.cumulativeBytes > OMP_GATEWAY_PROTOCOL.maxExchangeResponseBytes) {
+          return yield* failProtocol();
+        }
+        exchange.expectedSeq += 1;
+        exchange.remainingCredits -= 1;
+        if (!Queue.offerUnsafe(exchange.sseQueue, { kind: "sse", frame })) {
+          return yield* failProtocol();
+        }
+        return;
+      }
+
+      case "exchange.end": {
+        const exchange = activeExchanges.get(frame.exchangeId);
+        if (exchange === undefined || exchange.settled) return;
+        if (!exchange.headersReceived || exchange.contentType !== "text/event-stream") {
+          return yield* failProtocol();
+        }
+        exchange.settled = true;
+        activeExchanges.delete(frame.exchangeId);
+        if (!Queue.offerUnsafe(exchange.sseQueue, { kind: "end", frame })) {
+          return yield* failProtocol();
+        }
+        yield* Queue.end(exchange.sseQueue);
+        return;
+      }
+
+      case "exchange.error": {
+        if (frame.account !== undefined) {
+          yield* publishAccount(frame.account);
+        }
+        const exchange = activeExchanges.get(frame.exchangeId);
+        if (exchange === undefined || exchange.settled) return;
+        exchange.settled = true;
+        activeExchanges.delete(frame.exchangeId);
+        const error = new OmpGatewayExchangeError({
+          exchangeId: frame.exchangeId,
+          phase: frame.phase,
+          code: frame.code,
+          ...(frame.status === undefined ? {} : { status: frame.status }),
+          ...(frame.retryAfterSeconds === undefined
+            ? {}
+            : { retryAfterSeconds: frame.retryAfterSeconds }),
+        });
+        if (!exchange.headersReceived) {
+          yield* Deferred.fail(exchange.headersDeferred, error);
+        } else if (exchange.contentType === "application/json") {
+          yield* Deferred.fail(exchange.jsonDeferred, error);
+        } else {
+          Queue.offerUnsafe(exchange.sseQueue, { kind: "error", frame });
+          yield* Queue.end(exchange.sseQueue);
+        }
+        return;
+      }
+    }
+  });
+
+  yield* child.exitCode.pipe(
+    Effect.matchEffect({
+      onFailure: (cause) =>
+        Deferred.fail(exitDeferred, new OmpGatewayProcessError({ reason: "child-exited", cause })),
+      onSuccess: (code) =>
+        Effect.suspend(() => {
+          childExited = true;
+          return Deferred.succeed(exitDeferred, Number(code));
+        }),
+    }),
+    Effect.forkIn(scope),
+  );
+
+  yield* Effect.gen(function* () {
+    const framer = makeByteLineFramer(OMP_GATEWAY_PROTOCOL.maxFrameBytes);
+    let violated = false;
+    yield* child.stdout.pipe(
+      Stream.runForEach((chunk) =>
+        Effect.gen(function* () {
+          if (violated) return;
+          const frames = framer.push(chunk);
+          for (const item of frames) {
+            if (item.kind === "oversized") {
+              violated = true;
+              yield* failProtocol();
+              return;
+            }
+            if (item.bytes.byteLength === 0) continue;
+            const decoded = decodeGatewayChildFrame(item.bytes);
+            if (Result.isFailure(decoded)) {
+              violated = true;
+              yield* failProtocol();
+              return;
+            }
+            yield* handleChildFrame(decoded.success, item.bytes.byteLength);
+          }
+        }),
+      ),
+    );
+    if (!violated && framer.hasTrailingBytes()) {
+      yield* failProtocol();
+    }
+  }).pipe(
+    Effect.matchCauseEffect({
+      onFailure: (cause) =>
+        breakChannel(new OmpGatewayProcessError({ reason: "channel-closed", cause }), true),
+      onSuccess: () =>
+        breakChannel(new OmpGatewayProcessError({ reason: "channel-closed" }), false),
+    }),
+    Effect.forkIn(scope),
+  );
+
+  // Drain stderr without retaining raw content that could hold vendor error text or credentials.
+  yield* child.stderr.pipe(
+    Stream.runForEach((chunk) =>
+      Effect.sync(() => {
+        stderrBytes += chunk.byteLength;
+      }),
+    ),
+    Effect.ignore,
+    Effect.forkIn(scope),
+  );
+
+  yield* Stream.fromQueue(outgoing).pipe(
+    Stream.run(child.stdin),
+    Effect.catchCause((cause) =>
+      breakChannel(new OmpGatewayProcessError({ reason: "channel-closed", cause }), false),
+    ),
+    Effect.forkIn(scope),
+  );
+
+  const sendFrame =
+    /* Multiplexed pipe writes include per-chunk pull frames; avoid a span per write. */
+    Effect.fnUntraced(function* (
+      frame: OmpGatewayParentFrame,
+    ): Effect.fn.Return<void, OmpGatewayProcessError> {
+      const encoded = encodeGatewayParentFrame(frame);
+      if (Result.isFailure(encoded)) {
+        return yield* new OmpGatewayProcessError({
+          reason:
+            encoded.failure.reason === "frame-too-large"
+              ? "request-too-large"
+              : "protocol-violation",
+        });
+      }
+      const accepted = yield* Queue.offer(outgoing, encoded.success);
+      if (!accepted) {
+        return yield* Deferred.await(transportDown);
+      }
+    });
+
+  const nextRequestId = (prefix: string) =>
+    Ref.updateAndGet(nextRequestSeqRef, (seq) => seq + 1).pipe(
+      Effect.map((seq) => `${prefix}-${options.childGeneration}-${seq}`),
+    );
+
+  const sendControl = Effect.fn("OmpGatewayProcess.sendControl")(function* <
+    T extends PendingControlRequest["expectedType"],
+  >(input: {
+    readonly expectedType: T;
+    readonly flowId?: string;
+    readonly buildFrame: (requestId: string) => OmpGatewayParentFrame;
+    readonly timeoutMs?: number;
+  }): Effect.fn.Return<OmpGatewayChildFrame, OmpGatewayProcessError> {
+    const requestId = yield* nextRequestId("ctl");
+    const deferred = yield* Deferred.make<OmpGatewayChildFrame, OmpGatewayProcessError>();
+    pendingControls.set(requestId, {
+      expectedType: input.expectedType,
+      ...(input.flowId === undefined ? {} : { flowId: input.flowId }),
+      deferred,
+    });
+    yield* sendFrame(input.buildFrame(requestId)).pipe(
+      Effect.tapError(() => Effect.sync(() => pendingControls.delete(requestId))),
+    );
+    const timeoutMs = input.timeoutMs ?? options.controlTimeoutMs ?? CONTROL_TIMEOUT_MS;
+    return yield* Effect.raceFirst(Deferred.await(deferred), Deferred.await(transportDown)).pipe(
+      Effect.timeoutOrElse({
+        duration: Duration.millis(timeoutMs),
+        orElse: () => Effect.fail(new OmpGatewayProcessError({ reason: "request-timeout" })),
+      }),
+      Effect.ensuring(Effect.sync(() => pendingControls.delete(requestId))),
+    );
+  });
+
+  // Immediately initiate the versioned hello -> ready handshake bound to this child generation.
+  yield* sendFrame({
+    type: "hello",
+    protocolVersion: OMP_GATEWAY_PROTOCOL.protocolVersion,
+    profileFormatVersion: OMP_GATEWAY_PROTOCOL.profileFormatVersion,
+    capability: OMP_GATEWAY_PROTOCOL.capability,
+    childGeneration: options.childGeneration,
+    profileId: options.profileId,
+    allowedModel: OMP_GATEWAY_PROTOCOL.targetModel,
+  });
+
+  const readyInfo = yield* Effect.raceFirst(
+    Deferred.await(readyDeferred),
+    Deferred.await(exitDeferred).pipe(
+      Effect.flatMap((code) =>
+        Effect.fail(
+          new OmpGatewayProcessError({
+            reason: "incompatible-protocol",
+            exitCode: code,
+          }),
+        ),
+      ),
+    ),
+  ).pipe(
+    Effect.timeoutOrElse({
+      duration: Duration.millis(options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS),
+      orElse: () => Effect.fail(new OmpGatewayProcessError({ reason: "handshake-timeout" })),
+    }),
+    Effect.tapError(() =>
+      Effect.logDebug("Managed OMP gateway handshake failed.", {
+        childGeneration: options.childGeneration,
+        stderrBytes,
+      }),
+    ),
+  );
+
+  const getStatus: OmpGatewayProcess["getStatus"] = Effect.fn("OmpGatewayProcess.getStatus")(
+    function* (timeoutMs) {
+      const reply = yield* sendControl({
+        expectedType: "status.result",
+        buildFrame: (requestId) => ({
+          type: "status.get",
+          childGeneration: options.childGeneration,
+          requestId,
+        }),
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      });
+      if (reply.type !== "status.result") {
+        return yield* new OmpGatewayProcessError({ reason: "protocol-violation" });
+      }
+      return reply.account;
+    },
+  );
+
+  const startAuth: OmpGatewayProcess["startAuth"] = Effect.fn("OmpGatewayProcess.startAuth")(
+    function* (input) {
+      if (draining) {
+        return yield* new OmpGatewayProcessError({ reason: "channel-closed" });
+      }
+      if (activeAuthFlows.has(input.flowId)) {
+        return yield* new OmpGatewayProcessError({ reason: "protocol-violation" });
+      }
+      const eventsQueue = yield* Queue.unbounded<
+        OmpGatewayAuthFlowEvent,
+        OmpGatewayProcessError | Cause.Done
+      >();
+      const flowState: ActiveAuthFlowState = {
+        flowId: input.flowId,
+        mode: input.mode,
+        events: eventsQueue,
+        settled: false,
+      };
+      activeAuthFlows.set(input.flowId, flowState);
+      const authScope = yield* Effect.scope;
+      yield* Scope.addFinalizer(
+        authScope,
+        Effect.suspend(() => {
+          if (flowState.settled) return Effect.void;
+          flowState.settled = true;
+          activeAuthFlows.delete(input.flowId);
+          return Queue.end(eventsQueue).pipe(Effect.ignore);
+        }),
+      );
+
+      const timeoutMs = input.timeoutMs ?? OMP_GATEWAY_PROTOCOL.interactiveAuthDeadlineMs;
+      const reply = yield* sendControl({
+        expectedType: "auth.authorize",
+        flowId: input.flowId,
+        buildFrame: (requestId) => ({
+          type: "auth.start",
+          childGeneration: options.childGeneration,
+          requestId,
+          flowId: input.flowId,
+          mode: input.mode,
+          ...(input.mode === "local-callback"
+            ? { callbackPort: OMP_GATEWAY_PROTOCOL.oauthCallbackPort }
+            : {}),
+          timeoutMs,
+        }),
+      }).pipe(
+        Effect.tapError(() =>
+          Effect.sync(() => {
+            flowState.settled = true;
+            activeAuthFlows.delete(input.flowId);
+          }),
+        ),
+      );
+
+      if (reply.type === "auth.failed") {
+        flowState.settled = true;
+        activeAuthFlows.delete(input.flowId);
+        yield* Queue.end(eventsQueue).pipe(Effect.ignore);
+        return {
+          ok: false,
+          flowId: reply.flowId,
+          code: reply.code,
+          listenerClosed: reply.listenerClosed,
+        } satisfies OmpGatewayAuthStartResult;
+      }
+      if (reply.type !== "auth.authorize") {
+        return yield* new OmpGatewayProcessError({ reason: "protocol-violation" });
+      }
+      if (input.mode === "manual-only" && reply.listenerBound) {
+        yield* failProtocol();
+        return yield* new OmpGatewayProcessError({ reason: "protocol-violation" });
+      }
+      const validatedUrl = validateManagedOAuthAuthorizeUrl(reply.authorizationUrl);
+      if (!validatedUrl.ok) {
+        yield* failProtocol();
+        return yield* new OmpGatewayProcessError({ reason: "protocol-violation" });
+      }
+
+      return {
+        ok: true,
+        authorize: {
+          flowId: reply.flowId,
+          authorizationUrl: validatedUrl.url,
+          expectedState: validatedUrl.state,
+          redirectUri: reply.redirectUri,
+          listenerBound: reply.listenerBound,
+          expiresAt: reply.expiresAt,
+        },
+        events: Stream.fromQueue(eventsQueue),
+      } satisfies OmpGatewayAuthStartResult;
+    },
+  );
+
+  const submitManualAuthInput: OmpGatewayProcess["submitManualAuthInput"] = Effect.fn(
+    "OmpGatewayProcess.submitManualAuthInput",
+  )(function* (input) {
+    const reply = yield* sendControl({
+      expectedType: "auth.manual_input_result",
+      flowId: input.flowId,
+      buildFrame: (requestId) => ({
+        type: "auth.manual_input",
+        childGeneration: options.childGeneration,
+        requestId,
+        flowId: input.flowId,
+        code: input.code,
+        state: input.state,
+      }),
+    });
+    if (reply.type !== "auth.manual_input_result") {
+      return yield* new OmpGatewayProcessError({ reason: "protocol-violation" });
+    }
+    return {
+      accepted: reply.accepted,
+      ...(reply.reason === undefined ? {} : { reason: reply.reason }),
+    };
+  });
+
+  const cancelAuth: OmpGatewayProcess["cancelAuth"] = Effect.fn("OmpGatewayProcess.cancelAuth")(
+    function* (flowId) {
+      const reply = yield* sendControl({
+        expectedType: "auth.cancel_result",
+        flowId,
+        buildFrame: (requestId) => ({
+          type: "auth.cancel",
+          childGeneration: options.childGeneration,
+          requestId,
+          flowId,
+        }),
+      });
+      if (reply.type !== "auth.cancel_result") {
+        return yield* new OmpGatewayProcessError({ reason: "protocol-violation" });
+      }
+      return { cancelled: reply.cancelled, listenerClosed: reply.listenerClosed };
+    },
+  );
+
+  const signOut: OmpGatewayProcess["signOut"] = Effect.fn("OmpGatewayProcess.signOut")(
+    function* () {
+      const reply = yield* sendControl({
+        expectedType: "auth.sign_out_result",
+        buildFrame: (requestId) => ({
+          type: "auth.sign_out",
+          childGeneration: options.childGeneration,
+          requestId,
+        }),
+      });
+      if (reply.type !== "auth.sign_out_result") {
+        return yield* new OmpGatewayProcessError({ reason: "protocol-violation" });
+      }
+      return reply.account;
+    },
+  );
+
+  const cancelExchangeFrame = (exchangeId: string, reason: OmpGatewayCancelReason) =>
+    sendFrame({
+      type: "exchange.cancel",
+      childGeneration: options.childGeneration,
+      exchangeId,
+      reason,
+    }).pipe(Effect.ignore);
+
+  const openExchange: OmpGatewayProcess["openExchange"] = Effect.fn(
+    "OmpGatewayProcess.openExchange",
+  )(function* (input) {
+    if (draining) {
+      return yield* new OmpGatewayExchangeError({
+        exchangeId: input.exchangeId,
+        phase: "pre-headers",
+        code: "draining" satisfies OmpGatewayExchangeErrorCode,
+      });
+    }
+    if (activeExchanges.size >= OMP_GATEWAY_PROTOCOL.maxConcurrentExchanges) {
+      return yield* new OmpGatewayProcessError({ reason: "exchange-limit-reached" });
+    }
+    if (activeExchanges.has(input.exchangeId)) {
+      return yield* new OmpGatewayProcessError({ reason: "protocol-violation" });
+    }
+
+    const initialCredits = input.initialCredits ?? OMP_GATEWAY_PROTOCOL.defaultInitialCredits;
+    const headerDeadlineMs = input.headerDeadlineMs ?? OMP_GATEWAY_PROTOCOL.headerDeadlineMs;
+    const idleDeadlineMs = input.idleDeadlineMs ?? OMP_GATEWAY_PROTOCOL.idleDeadlineMs;
+    const exchangeScope = yield* Effect.scope;
+
+    const exchangeState: ActiveExchangeState = {
+      exchangeId: input.exchangeId,
+      credentialGeneration: input.credentialGeneration,
+      initialCredits,
+      expectedStream: input.stream,
+      headersDeferred: yield* Deferred.make<
+        OmpGatewayExchangeHeaders,
+        OmpGatewayProcessError | OmpGatewayExchangeError
+      >(),
+      jsonDeferred: yield* Deferred.make<
+        Extract<OmpGatewayChildFrame, { type: "exchange.json" }>,
+        OmpGatewayProcessError | OmpGatewayExchangeError
+      >(),
+      sseQueue: yield* Queue.bounded<
+        InternalExchangeQueueItem,
+        OmpGatewayProcessError | Cause.Done
+      >(initialCredits + 1),
+      headersReceived: false,
+      contentType: undefined,
+      expectedSeq: 0,
+      remainingCredits: initialCredits,
+      cumulativeBytes: 0,
+      settled: false,
+    };
+
+    activeExchanges.set(input.exchangeId, exchangeState);
+    yield* Scope.addFinalizer(
+      exchangeScope,
+      Effect.suspend(() => {
+        if (exchangeState.settled) return Effect.void;
+        exchangeState.settled = true;
+        activeExchanges.delete(input.exchangeId);
+        return cancelExchangeFrame(input.exchangeId, "client-disconnected");
+      }),
+    );
+
+    yield* sendFrame({
+      type: "exchange.start",
+      childGeneration: options.childGeneration,
+      exchangeId: input.exchangeId,
+      credentialGeneration: input.credentialGeneration,
+      lineageTag: input.lineageTag,
+      targetModel: OMP_GATEWAY_PROTOCOL.targetModel,
+      stream: input.stream,
+      initialCredits,
+      headerDeadlineMs,
+      idleDeadlineMs,
+      body: input.body,
+    }).pipe(
+      Effect.tapError(() =>
+        Effect.sync(() => {
+          exchangeState.settled = true;
+          activeExchanges.delete(input.exchangeId);
+        }),
+      ),
+    );
+
+    const headers = yield* Effect.raceFirst(
+      Deferred.await(exchangeState.headersDeferred),
+      Deferred.await(transportDown),
+    ).pipe(
+      Effect.timeoutOrElse({
+        duration: Duration.millis(headerDeadlineMs),
+        orElse: () =>
+          Effect.suspend(() => {
+            exchangeState.settled = true;
+            activeExchanges.delete(input.exchangeId);
+            return cancelExchangeFrame(input.exchangeId, "timeout").pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new OmpGatewayExchangeError({
+                    exchangeId: input.exchangeId,
+                    phase: "pre-headers",
+                    code: "header-timeout" satisfies OmpGatewayExchangeErrorCode,
+                  }),
+                ),
+              ),
+            );
+          }),
+      }),
+    );
+
+    if (headers.contentType === "application/json") {
+      const jsonFrame = yield* Effect.raceFirst(
+        Deferred.await(exchangeState.jsonDeferred),
+        Deferred.await(transportDown),
+      ).pipe(
+        Effect.timeoutOrElse({
+          duration: Duration.millis(idleDeadlineMs),
+          orElse: () =>
+            Effect.suspend(() => {
+              exchangeState.settled = true;
+              activeExchanges.delete(input.exchangeId);
+              return cancelExchangeFrame(input.exchangeId, "timeout").pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new OmpGatewayExchangeError({
+                      exchangeId: input.exchangeId,
+                      phase: "streaming",
+                      code: "idle-timeout" satisfies OmpGatewayExchangeErrorCode,
+                    }),
+                  ),
+                ),
+              );
+            }),
+        }),
+      );
+      return {
+        kind: "json",
+        headers,
+        body: jsonFrame.body,
+        terminal: jsonFrame.terminal,
+      } satisfies OmpGatewayExchangeReply;
+    }
+
+    // Pull-based SSE stream replenishes credits in batches so slow exchanges backpressure themselves.
+    const replenishBatch = Math.max(1, Math.floor(initialCredits / 2));
+    const pullNext = Effect.fnUntraced(function* (
+      unreplenished: number,
+    ): Effect.fn.Return<
+      readonly [ReadonlyArray<OmpGatewaySseStreamItem>, Option.Option<number>],
+      OmpGatewayProcessError | OmpGatewayExchangeError
+    > {
+      const taken = yield* Queue.take(exchangeState.sseQueue).pipe(
+        Effect.asSome,
+        Effect.catchIf(Cause.isDone, () => Effect.succeedNone),
+        Effect.timeoutOrElse({
+          duration: Duration.millis(idleDeadlineMs),
+          orElse: () =>
+            Effect.suspend(() => {
+              exchangeState.settled = true;
+              activeExchanges.delete(input.exchangeId);
+              return cancelExchangeFrame(input.exchangeId, "timeout").pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new OmpGatewayExchangeError({
+                      exchangeId: input.exchangeId,
+                      phase: "streaming",
+                      code: "idle-timeout" satisfies OmpGatewayExchangeErrorCode,
+                    }),
+                  ),
+                ),
+              );
+            }),
+        }),
+      );
+      if (Option.isNone(taken)) {
+        return [[], Option.none<number>()] as const;
+      }
+      const item = taken.value;
+      if (item.kind === "error") {
+        return yield* new OmpGatewayExchangeError({
+          exchangeId: input.exchangeId,
+          phase: item.frame.phase,
+          code: item.frame.code,
+          ...(item.frame.status === undefined ? {} : { status: item.frame.status }),
+          ...(item.frame.retryAfterSeconds === undefined
+            ? {}
+            : { retryAfterSeconds: item.frame.retryAfterSeconds }),
+        });
+      }
+      if (item.kind === "end") {
+        return [
+          [
+            {
+              kind: "end",
+              attestedModel: item.frame.attestedModel,
+              terminal: item.frame.terminal,
+            } satisfies OmpGatewaySseStreamItem,
+          ],
+          Option.none<number>(),
+        ] as const;
+      }
+      let nextUnreplenished = unreplenished + 1;
+      if (nextUnreplenished >= replenishBatch && !exchangeState.settled) {
+        const grant = nextUnreplenished;
+        nextUnreplenished = 0;
+        exchangeState.remainingCredits += grant;
+        yield* sendFrame({
+          type: "exchange.pull",
+          childGeneration: options.childGeneration,
+          exchangeId: input.exchangeId,
+          credits: grant,
+        });
+      }
+      return [
+        [
+          {
+            kind: "sse",
+            seq: item.frame.seq,
+            event: item.frame.event,
+            data: item.frame.data,
+          } satisfies OmpGatewaySseStreamItem,
+        ],
+        Option.some(nextUnreplenished),
+      ] as const;
+    });
+
+    return {
+      kind: "sse",
+      headers,
+      stream: Stream.paginate(0, pullNext),
+    } satisfies OmpGatewayExchangeReply;
+  });
+
+  const drain: OmpGatewayProcess["drain"] = Effect.fn("OmpGatewayProcess.drain")(function* (
+    reason,
+    timeoutMs = DEFAULT_DRAIN_TIMEOUT_MS,
+  ) {
+    draining = true;
+    const reply = yield* sendControl({
+      expectedType: "drain.ack",
+      buildFrame: (requestId) => ({
+        type: "drain",
+        childGeneration: options.childGeneration,
+        requestId,
+        reason,
+      }),
+      timeoutMs,
+    }).pipe(
+      Effect.mapError((error) =>
+        error.reason === "request-timeout"
+          ? new OmpGatewayProcessError({ reason: "drain-timeout", cause: error })
+          : new OmpGatewayProcessError({ reason: "drain-failed", cause: error }),
+      ),
+    );
+    if (reply.type !== "drain.ack" || !reply.storeClosed || !reply.leaseReleased) {
+      return yield* new OmpGatewayProcessError({ reason: "drain-failed" });
+    }
+    // End stdin cleanly so the child exits normally after flushing drain.ack.
+    yield* Queue.end(outgoing);
+    const exitCode = yield* Deferred.await(exitDeferred).pipe(
+      Effect.timeoutOrElse({
+        duration: Duration.millis(timeoutMs),
+        orElse: () => Effect.fail(new OmpGatewayProcessError({ reason: "drain-timeout" })),
+      }),
+    );
+    return {
+      refreshPersisted: reply.refreshPersisted,
+      storeClosed: reply.storeClosed,
+      leaseReleased: reply.leaseReleased,
+      exitCode,
+    } satisfies OmpGatewayDrainResult;
+  });
+
+  return {
+    childGeneration: options.childGeneration,
+    profileId: options.profileId,
+    ready: readyInfo,
+    currentAccount: SubscriptionRef.get(currentAccountRef),
+    accountUpdates: Stream.fromPubSub(accountUpdatesPubSub),
+    activeExchangeCount: Effect.sync(() => activeExchanges.size),
+    hasActiveAuthFlow: Effect.sync(() => activeAuthFlows.size > 0),
+    getStatus,
+    startAuth,
+    submitManualAuthInput,
+    cancelAuth,
+    signOut,
+    openExchange,
+    drain,
+    exited: Deferred.await(exitDeferred),
+    terminate: breakChannel(new OmpGatewayProcessError({ reason: "channel-closed" }), true).pipe(
+      Effect.andThen(terminateProcess),
+      Effect.ignore,
+      Effect.uninterruptible,
+    ),
+  } satisfies OmpGatewayProcess;
+});
