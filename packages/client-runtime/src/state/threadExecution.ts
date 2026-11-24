@@ -393,19 +393,33 @@ export function canResumeThread(
   resumableRunId: RunId | null,
   queueHeld: boolean,
 ): boolean {
-  if (latestExecutedRun(projection.runs ?? [])?.managedHostRecovery !== undefined) return false;
+  const recoveryRun =
+    projection.runs === undefined ? null : findManagedHostRecoveryRun(projection.runs);
+  if (recoveryRun !== null && recoveryRun.status !== "queued") return false;
   if (resumableRunId === null) return queueHeld;
   return !projection.runtimeRequests.some((request) => request.status === "pending");
 }
 
-export function managedThreadRecovery(projection: Pick<ThreadStructure, "runs" | "thread">) {
-  const latest = latestExecutedRun(projection.runs);
+const managedHostRecoveryRuns = new WeakMap<
+  ThreadStructure["runs"],
+  ThreadStructure["runs"][number] | null
+>();
+
+function findManagedHostRecoveryRun(runs: ThreadStructure["runs"]) {
+  const cached = managedHostRecoveryRuns.get(runs);
+  if (cached !== undefined) return cached;
+  const latest = latestExecutedRun(runs);
   const run =
     latest?.managedHostRecovery !== undefined
       ? latest
-      : projection.runs.find(
-          (run) => run.status === "queued" && run.managedHostRecovery !== undefined,
-        );
+      : (runs.find((run) => run.status === "queued" && run.managedHostRecovery !== undefined) ??
+        null);
+  managedHostRecoveryRuns.set(runs, run);
+  return run;
+}
+
+export function managedThreadRecovery(projection: Pick<ThreadStructure, "runs" | "thread">) {
+  const run = findManagedHostRecoveryRun(projection.runs);
   if (run?.managedHostRecovery === undefined || run.threadId !== projection.thread.id) return null;
   const recovery = run.managedHostRecovery;
   const retryTarget =
