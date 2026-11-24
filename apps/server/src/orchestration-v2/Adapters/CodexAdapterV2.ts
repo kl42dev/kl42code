@@ -52,6 +52,7 @@ import {
   parseGoalCommand,
   ProviderMcpSignInError,
   ProviderSetupError,
+  resolveContextPolicy,
   type ServerProviderCompatibilityAdvisory,
   type ServerProviderModel,
   isDelegatedAppThread,
@@ -59,6 +60,7 @@ import {
 } from "@t3tools/contracts";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   COMPUTER_USE_TOOL_SOURCE,
@@ -73,7 +75,10 @@ import { mcpToolResultOutput } from "@t3tools/shared/toolOutput";
 import { oauthCallbackUrl } from "@t3tools/shared/oauthCallback";
 import type {
   ChatAttachment,
+  ContextPolicyBasis,
+  ContextPolicyBinding,
   ContextPolicyCapability,
+  ContextPolicySnapshot,
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
   OrchestrationV2ExecutionNode,
@@ -107,6 +112,7 @@ import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -212,6 +218,57 @@ export const codexNativeThreadContextPolicy = {
 const verifiedContextPolicyVersions: ReadonlySet<string> = new Set();
 export const isCodexContextPolicyVersionVerified = (version: string) =>
   verifiedContextPolicyVersions.has(version);
+
+type CodexContextPolicyPlan = Pick<
+  ContextPolicySnapshot,
+  "key" | "threadRevision" | "basis" | "resolution"
+>;
+
+interface CodexThreadContextPolicy {
+  readonly owner: ThreadId;
+  loaded: boolean;
+  atTokens: number | undefined;
+  window?: ContextPolicyBasis;
+  applied?: NonNullable<ContextPolicyBinding["previousApplied"]>;
+}
+
+function planCodexContextPolicy(
+  snapshot: ContextPolicySnapshot | undefined,
+  modelSelection: ModelSelection | undefined,
+  observed: ContextPolicyBasis | undefined,
+): CodexContextPolicyPlan | undefined {
+  if (
+    !snapshot ||
+    !modelSelection ||
+    !modelSelectionsEqual(snapshot.basis.modelSelection, modelSelection)
+  )
+    return undefined;
+  const { key, threadRevision, policy, capability } = snapshot;
+  const windowTokens =
+    observed !== undefined && modelSelectionsEqual(observed.modelSelection, modelSelection)
+      ? observed.windowTokens
+      : snapshot.basis.windowTokens;
+  return {
+    key,
+    ...(threadRevision === undefined ? {} : { threadRevision }),
+    basis: { modelSelection, ...(windowTokens === undefined ? {} : { windowTokens }) },
+    resolution: resolveContextPolicy({
+      policy,
+      capability:
+        capability?.mode === "native" && capability.scope === "thread"
+          ? { ...capability, ...codexNativeThreadContextPolicy }
+          : undefined,
+      windowTokens,
+      sessionQualified: true,
+    }),
+  };
+}
+
+function codexContextPolicyLimit(plan: CodexContextPolicyPlan | undefined): number | undefined {
+  return plan?.resolution.status === "ready" && plan.resolution.target.mode === "threshold"
+    ? plan.resolution.target.atTokens
+    : undefined;
+}
 
 type CodexFileChangeKinds = Readonly<
   Record<string, CodexSchema.V2ItemStartedNotification__PatchChangeKind>
@@ -1402,6 +1459,7 @@ function failureResetAt(
 }
 
 interface ActiveCodexTurnContext {
+  contextPolicyWindow?: number | null;
   hookStopReason?: string;
   appliedServiceTier?: string;
   capacityRetryAttempt?: number;
@@ -1670,6 +1728,7 @@ function codexThreadRuntimeParams(input: {
   readonly mcpSession: McpProviderSession.McpProviderSessionConfig | undefined;
   readonly stdioMcpServers?: ReadonlyArray<string>;
   readonly modelSelection?: { readonly model: string };
+  readonly contextPolicyLimit?: number | undefined;
   readonly cwd: string | null;
   /** This app-server's Library projection; its servers are thread config, never `config.toml`. */
   readonly library?: CodexLibrary | undefined;
@@ -1692,6 +1751,12 @@ function codexThreadRuntimeParams(input: {
     ...(input.modelSelection === undefined ? {} : { model: input.modelSelection.model }),
     config: {
       ...CODEX_THREAD_CONFIG,
+      ...(input.contextPolicyLimit === undefined
+        ? {}
+        : {
+            model_auto_compact_token_limit: input.contextPolicyLimit,
+            model_auto_compact_token_limit_scope: "total",
+          }),
       ...Object.fromEntries(
         (input.library?.threadMcpServers ?? []).map((server) => [
           `mcp_servers.${server.name}`,
@@ -1731,6 +1796,8 @@ function codexThreadRuntimeParams(input: {
 const decodeCodexResumeMetadata = Schema.decodeUnknownEffect(
   Schema.Struct({
     thread: Schema.Struct({ id: Schema.String, updatedAt: Schema.Number }),
+    model: Schema.optionalKey(Schema.String),
+    modelProvider: Schema.optionalKey(Schema.String),
     serviceTier: Schema.optionalKey(Schema.NullOr(Schema.String)),
   }),
 );
@@ -2083,6 +2150,7 @@ export interface CodexAdapterV2Options {
   readonly compatibility?: (
     version: string,
   ) => Effect.Effect<ServerProviderCompatibilityAdvisory | undefined>;
+  readonly isContextPolicyVersionVerified?: (version: string) => boolean;
   readonly digest: Digest.Digest["Service"];
   readonly fileSystem: FileSystem.FileSystem;
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
@@ -2226,6 +2294,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         >(undefined);
         // Codex rejects a second initialize on the shared app-server.
         const initializePermit = yield* Semaphore.make(1);
+        let nativeContextPolicyVerified = false;
+        const contextPolicyLock = yield* KeyedLock.make<string>();
+        const contextPolicies = new Map<string, CodexThreadContextPolicy>();
+        const activeMcpRequestsByThread = new Map<string, number>();
         // Skill roots are app-server wide, which is why this app-server serves one projection.
         const applyLibrary = Effect.fn("CodexAdapterV2.applyLibrary")(function* (
           projection: CodexLibrary,
@@ -2289,6 +2361,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 advisory,
               });
             if (refused) return yield* refused;
+            nativeContextPolicyVerified =
+              sessionGeneration !== undefined &&
+              !!version &&
+              endpoint === undefined &&
+              resolvedRuntime === undefined &&
+              (
+                adapterOptions.isContextPolicyVersionVerified ?? isCodexContextPolicyVersionVerified
+              )(version);
             yield* client.notify("initialized", undefined);
             if (library !== undefined) yield* applyLibrary(library);
             yield* Ref.set(initialized, true);
@@ -2352,7 +2432,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         });
         // A failed open is discarded, so the next turn spawns the updated binary. A Library
         // app-server is useless without its projection, so it must apply before any thread.
-        if (adapterOptions.compatibility !== undefined || library !== undefined) {
+        if (
+          adapterOptions.compatibility !== undefined ||
+          library !== undefined ||
+          adapterOptions.isContextPolicyVersionVerified !== undefined
+        ) {
           yield* ensureInitialized;
         }
         const now = yield* DateTime.now;
@@ -2555,6 +2639,138 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const turnTerminalizationPermit = yield* Semaphore.make(1);
         const goalsByNativeThread = new Map<string, OrchestrationV2ProviderGoal | null>();
         const rootProviderThreads = new Map<string, OrchestrationV2ProviderThread>();
+        const threadContextPolicyState = (nativeThreadId: string, owner: ThreadId | null) => {
+          const state = contextPolicies.get(nativeThreadId);
+          return state?.owner === owner ? state : undefined;
+        };
+        const withContextPolicyLock = <A, E, R>(
+          effect: Effect.Effect<A, E, R>,
+          nativeThreadId: string | null | undefined,
+        ) =>
+          nativeContextPolicyVerified && nativeThreadId != null
+            ? contextPolicyLock.withLock(nativeThreadId, effect)
+            : effect;
+
+        const withContextPolicyEvidence = (
+          thread: OrchestrationV2ProviderThread,
+          plan: CodexContextPolicyPlan | undefined,
+          failure?: "bindingFailed",
+        ): OrchestrationV2ProviderThread => {
+          const nativeThreadId = thread.nativeThreadRef?.nativeId;
+          if (
+            !nativeContextPolicyVerified ||
+            sessionGeneration === undefined ||
+            nativeThreadId == null
+          )
+            return thread;
+          const state = threadContextPolicyState(nativeThreadId, thread.appThreadId);
+          const attachment = {
+            providerSessionId: input.providerSessionId,
+            providerThreadId: thread.id,
+            nativeThreadId,
+            generation: sessionGeneration,
+          };
+          const {
+            contextPolicyBinding: _binding,
+            contextPolicyNegotiation: _negotiation,
+            ...rest
+          } = thread;
+          let binding: ContextPolicyBinding | undefined;
+          if (plan !== undefined) {
+            const { resolution, ...identity } = plan;
+            const previous =
+              state?.loaded && Equal.equals(state.applied?.basis, identity.basis)
+                ? state.applied
+                : undefined;
+            let result: ContextPolicyBinding["result"];
+            if (failure !== undefined) {
+              result = { status: "failed", reason: failure };
+            } else if (resolution.status !== "ready") {
+              result = resolution;
+            } else if (
+              state?.loaded &&
+              state.atTokens === codexContextPolicyLimit(plan) &&
+              (state.atTokens === undefined ||
+                (state.applied !== undefined &&
+                  modelSelectionsEqual(
+                    state.applied.basis.modelSelection,
+                    identity.basis.modelSelection,
+                  )))
+            ) {
+              result = { status: "applied", target: resolution.target };
+              state.applied = { ...identity, target: resolution.target };
+            } else {
+              result = { status: "pending", reason: "safeSession" };
+            }
+            binding = {
+              ...identity,
+              attachment,
+              result,
+              ...(result.status !== "applied" && previous !== undefined
+                ? { previousApplied: previous }
+                : {}),
+            };
+          }
+          const window =
+            state?.loaded &&
+            (plan === undefined ||
+              (state.window !== undefined &&
+                modelSelectionsEqual(state.window.modelSelection, plan.basis.modelSelection)))
+              ? state.window
+              : undefined;
+          const windowTokens = binding?.basis.windowTokens ?? window?.windowTokens;
+          return {
+            ...rest,
+            ...(thread.contextUsage != null &&
+            windowTokens !== undefined &&
+            thread.contextUsage.maxTokens !== windowTokens
+              ? { contextUsage: null }
+              : {}),
+            ...(binding === undefined ? {} : { contextPolicyBinding: binding }),
+            ...(window === undefined
+              ? {}
+              : {
+                  contextPolicyNegotiation: { attachment, basis: window, canCompact: true },
+                }),
+          };
+        };
+
+        const recordContextPolicyLoad = Effect.fn("CodexAdapterV2.recordContextPolicyLoad")(
+          function* (
+            thread: OrchestrationV2ProviderThread,
+            plan: CodexContextPolicyPlan | undefined,
+            appliedLimit: number | undefined,
+            response: { readonly model?: string; readonly modelProvider?: string },
+          ) {
+            const nativeThreadId = thread.nativeThreadRef?.nativeId;
+            const owner = thread.appThreadId;
+            if (!nativeContextPolicyVerified || nativeThreadId == null || owner === null)
+              return thread;
+            const previous = contextPolicies.get(nativeThreadId);
+            if (previous !== undefined && previous.owner !== owner)
+              return yield* toProtocolError(
+                "Codex returned a native thread owned by another app thread.",
+              );
+            const state: CodexThreadContextPolicy = { owner, loaded: true, atTokens: appliedLimit };
+            if (previous?.window !== undefined) state.window = previous.window;
+            contextPolicies.set(nativeThreadId, state);
+            if (appliedLimit !== undefined) {
+              if (
+                plan?.resolution.status !== "ready" ||
+                plan.resolution.target.mode !== "threshold" ||
+                response.model !== plan.basis.modelSelection.model ||
+                response.modelProvider !== "openai"
+              ) {
+                return yield* toProtocolError(
+                  "Codex did not confirm the requested context policy model.",
+                );
+              }
+              const { resolution, ...identity } = plan;
+              state.applied = { ...identity, target: resolution.target };
+            }
+            return withContextPolicyEvidence(thread, plan);
+          },
+        );
         const goalHolds = new Map<string, CodexGoalHold>();
         const continuedRuns = new Map<ProviderTurnId, Array<ActiveCodexTurnContext>>();
         const capacityContinuations = new Map<
@@ -2580,6 +2796,28 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           eventSink === undefined
             ? Queue.offer(events, event).pipe(Effect.asVoid)
             : eventSink.offer(event);
+
+        const publishContextPolicyEvidence = Effect.fn(
+          "CodexAdapterV2.publishContextPolicyEvidence",
+        )(function* (
+          thread: OrchestrationV2ProviderThread,
+          plan: CodexContextPolicyPlan | undefined,
+          failure?: "bindingFailed",
+        ) {
+          const next = withContextPolicyEvidence(thread, plan, failure);
+          if (
+            Equal.equals(thread.contextPolicyBinding, next.contextPolicyBinding) &&
+            Equal.equals(thread.contextPolicyNegotiation, next.contextPolicyNegotiation)
+          )
+            return thread;
+          const providerThread = { ...next, updatedAt: yield* DateTime.now };
+          yield* emitProviderEvent({
+            type: "provider_thread.updated",
+            driver: CODEX_PROVIDER,
+            providerThread,
+          });
+          return providerThread;
+        });
 
         const promptSuggestionsEnabled = input.promptSuggestions ?? Effect.succeed(false);
         // Best effort: older Codex lacks thread/sample, and a sample fails once the user sends again.
@@ -2617,6 +2855,33 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           Effect.catchCause((cause) =>
             Effect.logDebug("orchestration-v2.codex-prompt-suggestion-failed", { cause }),
           ),
+        );
+
+        const observeContextPolicyWindow = Effect.fn("CodexAdapterV2.observeContextPolicyWindow")(
+          function* (
+            context: ActiveCodexTurnContext,
+            nativeThreadId: string,
+            executedModel?: string,
+          ) {
+            const { modelSelection, contextPolicy, threadId } = context.input;
+            const state = threadContextPolicyState(nativeThreadId, threadId);
+            const changedModel =
+              executedModel !== undefined && executedModel !== modelSelection.model;
+            if (!state?.loaded || (context.contextPolicyWindow === undefined && !changedModel))
+              return;
+            const windowTokens = context.contextPolicyWindow;
+            const window: ContextPolicyBasis = {
+              modelSelection,
+              ...(!changedModel && windowTokens != null ? { windowTokens } : {}),
+            };
+            if (Equal.equals(state.window, window)) return;
+            state.window = window;
+            const providerThread = yield* publishContextPolicyEvidence(
+              rootProviderThreads.get(nativeThreadId) ?? context.providerThread,
+              planCodexContextPolicy(contextPolicy, modelSelection, window),
+            );
+            rootProviderThreads.set(nativeThreadId, providerThread);
+          },
         );
 
         const emitImageWorkState =
@@ -5293,6 +5558,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (context === undefined) {
               return;
             }
+            if (
+              nativeContextPolicyVerified &&
+              context.subagent === null &&
+              context.providerThread.nativeThreadRef?.nativeId === payload.threadId
+            ) {
+              const window = payload.tokenUsage.modelContextWindow;
+              context.contextPolicyWindow =
+                window != null && Number.isSafeInteger(window) && window > 0 ? window : null;
+            }
             const now = yield* DateTime.now;
             yield* emitProviderEvent({
               type: "provider_turn.updated",
@@ -5630,6 +5904,17 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         // their command items, while the shared provider session stays alive.
         yield* client.handleServerNotification("thread/closed", (payload) =>
           Effect.gen(function* () {
+            const policy = contextPolicies.get(payload.threadId);
+            if (policy !== undefined) {
+              policy.loaded = false;
+              const thread = rootProviderThreads.get(payload.threadId);
+              if (thread !== undefined) {
+                rootProviderThreads.set(
+                  payload.threadId,
+                  withContextPolicyEvidence(thread, undefined),
+                );
+              }
+            }
             const closing = threadClosings.get(payload.threadId);
             threadClosings.delete(payload.threadId);
             if (closing !== undefined) yield* Deferred.succeed(closing, undefined);
@@ -7156,6 +7441,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 (goalsByNativeThread.get(nativeThreadId)?.status === "active" ||
                   (activation !== undefined && !activation.stopped));
               const executedModel = reportedTurnModel(nativeThreadId ?? "", input.nativeTurnId);
+              if (
+                nativeContextPolicyVerified &&
+                nativeThreadId != null &&
+                input.status === "completed" &&
+                !input.continueRun &&
+                input.context.subagent === null
+              ) {
+                yield* observeContextPolicyWindow(input.context, nativeThreadId, executedModel);
+              }
               const usageState = usageStateForThread(
                 nativeThreadId ?? String(input.context.providerThread.id),
               );
@@ -7858,6 +8152,176 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           );
         });
 
+        const unsubscribeNativeThread = Effect.fn("CodexAdapterV2.unsubscribeNativeThread")(
+          function* (threadId: string) {
+            const pending = threadClosings.get(threadId);
+            const closed = pending ?? (yield* Deferred.make<void>());
+            if (pending === undefined) threadClosings.set(threadId, closed);
+            const { status } = yield* client.request("thread/unsubscribe", { threadId });
+            if (nativeContextPolicyVerified) {
+              if (
+                (status === "notLoaded" || (status === "notSubscribed" && pending === undefined)) &&
+                threadClosings.get(threadId) === closed
+              ) {
+                threadClosings.delete(threadId);
+                yield* Deferred.succeed(closed, undefined);
+              }
+              if (status === "notLoaded") {
+                const state = contextPolicies.get(threadId);
+                if (state !== undefined) state.loaded = false;
+              }
+            }
+            return { status, closed };
+          },
+        );
+
+        const readNativePolicyStatus = Effect.fn("CodexAdapterV2.readNativePolicyStatus")(
+          function* (threadId: string) {
+            const { thread } = yield* client.request("thread/read", {
+              threadId,
+              includeTurns: false,
+            });
+            return thread.id === threadId ? thread.status.type : undefined;
+          },
+          Effect.timeout("10 seconds"),
+          Effect.orElseSucceed(() => undefined),
+        );
+
+        const hasLocalPolicyReloadBlocker = Effect.fn("CodexAdapterV2.hasLocalPolicyReloadBlocker")(
+          function* (threadId: string, providerThread: OrchestrationV2ProviderThread) {
+            if (
+              goalHolds.has(threadId) ||
+              goalActivations.has(threadId) ||
+              goalStops.has(threadId) ||
+              goalsByNativeThread.get(threadId)?.status === "active" ||
+              capacityContinuations.has(threadId) ||
+              activeMcpRequestsByThread.has(threadId) ||
+              (providerThread.pendingBackgroundTasks?.length ?? 0) > 0 ||
+              (yield* Ref.get(pendingRootTurns)).has(threadId) ||
+              (yield* findActiveTurnByNativeThreadId(threadId)) !== undefined
+            )
+              return true;
+            for (const child of (yield* Ref.get(subagentThreads)).values()) {
+              if (
+                isOrchestrationV2WorkActive(child.task.status) &&
+                approvalOwnerCodexTurn(child.parentContext).owner.providerThread.nativeThreadRef
+                  ?.nativeId === threadId
+              )
+                return true;
+            }
+            return yield* runtime.hasPendingBackgroundWorkForThread(providerThread);
+          },
+        );
+
+        const rebindContextPolicy = Effect.fn("CodexAdapterV2.rebindContextPolicy")(function* (
+          turn: ProviderAdapter.ProviderAdapterV2TurnInput,
+        ) {
+          const { providerThread, contextPolicyAttachment, modelSelection, contextPolicy } = turn;
+          const threadId = providerThread.nativeThreadRef?.nativeId;
+          if (
+            !nativeContextPolicyVerified ||
+            threadId == null ||
+            providerThread.appThreadId !== turn.threadId ||
+            providerThread.providerSessionId !== input.providerSessionId ||
+            contextPolicyAttachment?.nativeThreadId !== threadId ||
+            contextPolicyAttachment.generation !== sessionGeneration ||
+            contextPolicyAttachment.providerThreadId !== providerThread.id ||
+            contextPolicyAttachment.providerSessionId !== input.providerSessionId
+          )
+            return providerThread;
+          const state = threadContextPolicyState(threadId, turn.threadId);
+          const plan = planCodexContextPolicy(
+            contextPolicy,
+            modelSelection,
+            state?.window ?? state?.applied?.basis,
+          );
+          if (plan === undefined || state === undefined) return providerThread;
+          const atTokens = codexContextPolicyLimit(plan);
+          const reload =
+            !state.loaded ||
+            atTokens !== state.atTokens ||
+            (atTokens !== undefined &&
+              (state.applied === undefined ||
+                !modelSelectionsEqual(state.applied.basis.modelSelection, modelSelection)));
+          if (reload && !(yield* hasLocalPolicyReloadBlocker(threadId, providerThread))) {
+            const params = yield* threadRuntimeParams({
+              threadId: turn.threadId,
+              mcpSession: yield* readMcpSession(turn.threadId),
+              modelSelection,
+              runtimePolicy: turn.runtimePolicy,
+              contextPolicyLimit: atTokens,
+            });
+            const status = yield* readNativePolicyStatus(threadId);
+            if (
+              (status === "idle" || status === "notLoaded") &&
+              !(yield* hasLocalPolicyReloadBlocker(threadId, providerThread))
+            ) {
+              const rebind = Effect.gen(function* () {
+                if (status === "idle") {
+                  const unsubscribe = yield* unsubscribeNativeThread(threadId).pipe(
+                    Effect.timeout("10 seconds"),
+                  );
+                  if (unsubscribe.status === "notSubscribed") return;
+                  yield* Deferred.await(unsubscribe.closed).pipe(Effect.timeout("10 seconds"));
+                }
+                state.loaded = false;
+                const response = yield* resumeNativeThread(threadId, {
+                  excludeTurns: true,
+                  ...params,
+                }).pipe(Effect.flatMap(decodeCodexResumeMetadata));
+                if (response.thread.id !== threadId)
+                  return yield* toProtocolError(
+                    "Codex resumed a different native thread during context policy reload.",
+                  );
+                yield* recordContextPolicyLoad(providerThread, plan, atTokens, response);
+              }).pipe(
+                Effect.tapError(() => {
+                  const current = threadContextPolicyState(threadId, turn.threadId);
+                  if (current !== undefined) current.loaded = false;
+                  return publishContextPolicyEvidence(providerThread, plan, "bindingFailed");
+                }),
+              );
+              yield* rebind;
+            }
+          }
+          return yield* publishContextPolicyEvidence(providerThread, plan);
+        });
+
+        const resumeForIdleRequest = Effect.fn("CodexAdapterV2.resumeForIdleRequest")(function* (
+          thread: OrchestrationV2ProviderThread,
+          threadId: string,
+        ) {
+          const state = threadContextPolicyState(threadId, thread.appThreadId);
+          const target = state?.applied?.target;
+          const basis = state?.applied?.basis;
+          const restore =
+            target?.mode === "threshold" &&
+            basis !== undefined &&
+            (state?.window === undefined || Equal.equals(state.window, basis))
+              ? target.atTokens
+              : undefined;
+          const params = yield* threadRuntimeParams({
+            threadId: thread.appThreadId,
+            mcpSession: yield* readMcpSession(thread.appThreadId),
+            contextPolicyLimit: restore,
+          });
+          const response = yield* resumeNativeThread(threadId, { excludeTurns: true, ...params });
+          if (state === undefined) return;
+          const metadata = yield* decodeCodexResumeMetadata(response);
+          if (
+            metadata.thread.id !== threadId ||
+            (restore !== undefined &&
+              (metadata.model !== basis?.modelSelection.model ||
+                metadata.modelProvider !== "openai"))
+          )
+            return yield* toProtocolError(
+              "Codex did not confirm the native thread for the idle request.",
+            );
+          state.loaded = true;
+          state.atTokens = restore;
+          if (restore === undefined) delete state.applied;
+        });
+
         const startNativeTurn = Effect.fn("CodexAdapterV2.startNativeTurn")(
           function* (
             turnInput: ProviderAdapter.ProviderAdapterV2TurnInput,
@@ -8120,23 +8584,35 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           providerThread: OrchestrationV2ProviderThread,
           threadId: string,
           request: Effect.Effect<A, E, R>,
-        ) =>
-          request.pipe(
+        ) => {
+          const execute = request.pipe(
             Effect.catchIf(isCodexThreadNotFoundError, () =>
-              readMcpSession(providerThread.appThreadId).pipe(
-                Effect.flatMap((mcpSession) =>
-                  threadRuntimeParams({
-                    threadId: providerThread.appThreadId,
-                    mcpSession,
-                  }),
-                ),
-                Effect.flatMap((params) =>
-                  resumeNativeThread(threadId, { excludeTurns: true, ...params }),
-                ),
+              withContextPolicyLock(resumeForIdleRequest(providerThread, threadId), threadId).pipe(
                 Effect.andThen(request),
               ),
             ),
           );
+          if (!nativeContextPolicyVerified) return execute;
+          // Register under the reload lock, then let an ordinary send use the current binding.
+          return Effect.acquireUseRelease(
+            contextPolicyLock.withLock(
+              threadId,
+              Effect.sync(() => {
+                activeMcpRequestsByThread.set(
+                  threadId,
+                  (activeMcpRequestsByThread.get(threadId) ?? 0) + 1,
+                );
+              }),
+            ),
+            () => execute,
+            () =>
+              Effect.sync(() => {
+                const remaining = (activeMcpRequestsByThread.get(threadId) ?? 1) - 1;
+                if (remaining === 0) activeMcpRequestsByThread.delete(threadId);
+                else activeMcpRequestsByThread.set(threadId, remaining);
+              }),
+          );
+        };
         const mcpApps: ProviderAdapter.ProviderAdapterV2McpApps = {
           listTools: Effect.fn("CodexAdapterV2.listTools")(
             function* (toolsInput) {
@@ -8296,57 +8772,100 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             return false;
           }),
-          ensureThread: (threadInput) =>
-            ensureInitialized.pipe(
-              Effect.andThen(readMcpSession(threadInput.threadId)),
-              Effect.flatMap((mcpSession) =>
-                threadRuntimeParams({
+          ensureThread: Effect.fn("CodexAdapterV2.ensureThread")(
+            function* (threadInput) {
+              yield* ensureInitialized;
+              const plan = nativeContextPolicyVerified
+                ? planCodexContextPolicy(
+                    threadInput.contextPolicy,
+                    threadInput.modelSelection,
+                    undefined,
+                  )
+                : undefined;
+              const atTokens = codexContextPolicyLimit(plan);
+              const response = yield* client.request("thread/start", {
+                ...(yield* threadRuntimeParams({
                   threadId: threadInput.threadId,
-                  mcpSession,
+                  mcpSession: yield* readMcpSession(threadInput.threadId),
                   modelSelection: threadInput.modelSelection,
                   runtimePolicy: threadInput.runtimePolicy,
-                }),
+                  contextPolicyLimit: atTokens,
+                })),
+                // Codex tags the child's MCP calls with thread_source "subagent".
+                ...(IdAllocator.isDelegatedTaskThread(threadInput.threadId)
+                  ? { threadSource: "subagent" }
+                  : {}),
+              });
+              if (usageStateForThread(response.thread.id).pricing === undefined) {
+                rememberThreadServiceTier(response.thread.id, response.serviceTier);
+              }
+              const providerThread = providerThreadFromCodexThread({
+                appThreadId: threadInput.threadId,
+                idAllocator,
+                ownerNodeId: null,
+                providerSessionId: input.providerSessionId,
+                providerInstanceId: adapterOptions.instanceId,
+                thread: response.thread,
+              });
+              return yield* recordContextPolicyLoad(providerThread, plan, atTokens, response);
+            },
+            (effect, threadInput) =>
+              effect.pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ProviderAdapter.ProviderAdapterEnsureThreadError({
+                      driver: CODEX_PROVIDER,
+                      threadId: threadInput.threadId,
+                      cause,
+                    }),
+                ),
               ),
-              Effect.flatMap((params) =>
-                client.request("thread/start", {
-                  ...params,
-                  // Codex tags the child's MCP calls with thread_source "subagent".
-                  ...(IdAllocator.isDelegatedTaskThread(threadInput.threadId)
-                    ? { threadSource: "subagent" }
-                    : {}),
-                }),
-              ),
-              Effect.map((response): OrchestrationV2ProviderThread => {
-                if (usageStateForThread(response.thread.id).pricing === undefined) {
-                  rememberThreadServiceTier(response.thread.id, response.serviceTier);
-                }
-                return providerThreadFromCodexThread({
-                  appThreadId: threadInput.threadId,
-                  idAllocator,
-                  ownerNodeId: null,
-                  providerSessionId: input.providerSessionId,
-                  providerInstanceId: adapterOptions.instanceId,
-                  thread: response.thread,
-                });
-              }),
-              Effect.mapError(
-                (cause) =>
-                  new ProviderAdapter.ProviderAdapterEnsureThreadError({
-                    driver: CODEX_PROVIDER,
-                    threadId: threadInput.threadId,
-                    cause,
-                  }),
-              ),
-            ),
+          ),
           resumeThread: Effect.fn("CodexAdapterV2.resumeThread")(
             function* (threadInput) {
               const nativeThreadId = yield* getNativeThreadId(threadInput.providerThread);
               const appThreadId = threadInput.threadId ?? threadInput.providerThread.appThreadId;
+              const closing = nativeContextPolicyVerified
+                ? threadClosings.get(nativeThreadId)
+                : undefined;
+              if (closing !== undefined)
+                yield* Deferred.await(closing).pipe(Effect.timeoutOption("10 seconds"));
+              const existing = contextPolicies.get(nativeThreadId);
+              if (
+                existing !== undefined &&
+                appThreadId !== null &&
+                existing.owner !== appThreadId
+              ) {
+                return yield* new ProviderAdapter.ProviderAdapterThreadInUseError({
+                  driver: CODEX_PROVIDER,
+                  providerThreadId: threadInput.providerThread.id,
+                  detail: CODEX_THREAD_IN_USE_MESSAGE,
+                  cause: "The native thread is loaded for another app thread.",
+                });
+              }
+              const state = threadContextPolicyState(nativeThreadId, appThreadId);
+              const modelSelection =
+                threadInput.modelSelection ?? state?.applied?.basis.modelSelection;
+              const plan = nativeContextPolicyVerified
+                ? planCodexContextPolicy(
+                    threadInput.contextPolicy,
+                    modelSelection,
+                    state?.window ?? state?.applied?.basis,
+                  )
+                : undefined;
+              // A loaded-thread resume can ignore config overrides. The ordinary send owns reload.
+              const desiredLimit = codexContextPolicyLimit(plan);
+              const canApplyOnResume =
+                desiredLimit !== undefined &&
+                state?.loaded !== true &&
+                (yield* readNativePolicyStatus(nativeThreadId)) === "notLoaded";
+              const atTokens = canApplyOnResume ? desiredLimit : undefined;
               const resume = resumeNativeThread(nativeThreadId, {
                 excludeTurns: true,
                 ...(yield* threadRuntimeParams({
                   threadId: appThreadId,
                   mcpSession: yield* readMcpSession(appThreadId),
+                  contextPolicyLimit: atTokens,
                   ...(threadInput.modelSelection === undefined
                     ? {}
                     : { modelSelection: threadInput.modelSelection }),
@@ -8378,8 +8897,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 usageState.pricing = undefined;
                 rememberThreadServiceTier(nativeThreadId, response.serviceTier);
               }
-              const resumed = {
+              if (nativeContextPolicyVerified && response.thread.id !== nativeThreadId) {
+                yield* releaseGoalUpdates(nativeThreadId);
+                return yield* toProtocolError("Codex resumed a different native thread.");
+              }
+              const resumedThread = {
                 ...threadInput.providerThread,
+                ...(nativeContextPolicyVerified ? { appThreadId } : {}),
                 providerSessionId: input.providerSessionId,
                 providerInstanceId: adapterOptions.instanceId,
                 status: "idle",
@@ -8391,26 +8915,37 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 nativeConversationHeadRef: threadInput.providerThread.nativeConversationHeadRef,
                 updatedAt: codexTimestamp(response.thread.updatedAt),
               } satisfies OrchestrationV2ProviderThread;
+              const resumed =
+                state?.loaded === true
+                  ? withContextPolicyEvidence(resumedThread, plan)
+                  : yield* recordContextPolicyLoad(resumedThread, plan, atTokens, response).pipe(
+                      Effect.onError(() => releaseGoalUpdates(nativeThreadId)),
+                    );
               rootProviderThreads.set(nativeThreadId, resumed);
               yield* releaseGoalUpdates(nativeThreadId);
               return rootProviderThreads.get(nativeThreadId) ?? resumed;
             },
             (effect, threadInput) =>
-              effect.pipe(
+              withContextPolicyLock(
+                effect,
+                threadInput.providerThread.nativeThreadRef?.nativeId,
+              ).pipe(
                 Effect.mapError((cause) =>
-                  isCodexActiveWriterError(cause)
-                    ? new ProviderAdapter.ProviderAdapterThreadInUseError({
-                        driver: CODEX_PROVIDER,
-                        providerThreadId: threadInput.providerThread.id,
-                        detail: CODEX_THREAD_IN_USE_MESSAGE,
-                        cause,
-                      })
-                    : new ProviderAdapter.ProviderAdapterResumeThreadError({
-                        driver: CODEX_PROVIDER,
-                        providerSessionId: input.providerSessionId,
-                        providerThreadId: threadInput.providerThread.id,
-                        cause,
-                      }),
+                  cause._tag === "ProviderAdapterThreadInUseError"
+                    ? cause
+                    : isCodexActiveWriterError(cause)
+                      ? new ProviderAdapter.ProviderAdapterThreadInUseError({
+                          driver: CODEX_PROVIDER,
+                          providerThreadId: threadInput.providerThread.id,
+                          detail: CODEX_THREAD_IN_USE_MESSAGE,
+                          cause,
+                        })
+                      : new ProviderAdapter.ProviderAdapterResumeThreadError({
+                          driver: CODEX_PROVIDER,
+                          providerSessionId: input.providerSessionId,
+                          providerThreadId: threadInput.providerThread.id,
+                          cause,
+                        }),
                 ),
               ),
           ),
@@ -8432,7 +8967,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               );
             },
             (effect, turnInput) =>
-              effect.pipe(
+              withContextPolicyLock(
+                effect,
+                turnInput.providerThread.nativeThreadRef?.nativeId,
+              ).pipe(
                 Effect.mapError(
                   (cause) =>
                     new ProviderAdapter.ProviderAdapterTurnStartError({
@@ -8482,11 +9020,17 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 readonly [preparedCodexImages]?: CodexPromptImages;
               },
             ) {
-              const { [preparedCodexImages]: images, ...turnInput } = input;
+              const { [preparedCodexImages]: images, ...requested } = input;
               const continuation =
-                turnInput.restartContinuationOfRunId !== undefined || turnInput.resume === true;
-              const goalCommand = !continuation ? parseGoalCommand(turnInput.message) : null;
-              if (goalCommand !== null) return yield* runGoalCommand(turnInput, goalCommand);
+                requested.restartContinuationOfRunId !== undefined || requested.resume === true;
+              const goalCommand = !continuation ? parseGoalCommand(requested.message) : null;
+              if (goalCommand !== null) return yield* runGoalCommand(requested, goalCommand);
+              const turnInput =
+                !continuation &&
+                nativeContextPolicyVerified &&
+                requested.contextPolicy !== undefined
+                  ? { ...requested, providerThread: yield* rebindContextPolicy(requested) }
+                  : requested;
               const nativeThreadId = turnInput.providerThread.nativeThreadRef?.nativeId;
               if (
                 !continuation &&
@@ -8508,7 +9052,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               yield* startNativeTurn(turnInput, codexInput);
             },
             (effect, turnInput) =>
-              effect.pipe(
+              withContextPolicyLock(
+                effect,
+                turnInput.providerThread.nativeThreadRef?.nativeId,
+              ).pipe(
                 Effect.mapError((cause) =>
                   cause._tag === "ProviderAdapterTurnStartError"
                     ? cause
@@ -8619,12 +9166,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               // unarchives it on the next turn.
               if (unloadInput.archive === true) {
                 yield* client.request("thread/archive", { threadId: nativeThreadId });
+                const state = contextPolicies.get(nativeThreadId);
+                if (state !== undefined) state.loaded = false;
               } else {
-                // A resume may already wait on the pending entry; replacing it would strand that wait.
-                if (!threadClosings.has(nativeThreadId)) {
-                  threadClosings.set(nativeThreadId, yield* Deferred.make<void>());
-                }
-                yield* client.request("thread/unsubscribe", { threadId: nativeThreadId });
+                yield* unsubscribeNativeThread(nativeThreadId);
               }
               // No turn/completed arrives for an unloaded thread, so a Stop Codex never
               // confirmed would otherwise keep its turn open for the life of the session.
@@ -8645,7 +9190,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               }
             },
             (effect, unloadInput) =>
-              effect.pipe(
+              withContextPolicyLock(
+                effect,
+                unloadInput.providerThread.nativeThreadRef?.nativeId,
+              ).pipe(
                 Effect.mapError((cause) =>
                   cause._tag === "ProviderAdapterProtocolError"
                     ? cause
@@ -9373,18 +9921,17 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               // thread/revert requires the thread loaded in this app-server; resume after restart or idle release.
               // Like withLoadedThread, resume with the thread's saved model and cwd, not the session's.
               if (!loaded) {
-                yield* resumeNativeThread(threadId, {
-                  excludeTurns: true,
-                  ...(yield* threadRuntimeParams({
-                    threadId: threadInput.providerThread.appThreadId,
-                    mcpSession: yield* readMcpSession(threadInput.providerThread.appThreadId),
-                  })),
-                });
+                yield* resumeForIdleRequest(threadInput.providerThread, threadId);
               }
               const response = yield* ensureInitialized.pipe(
                 Effect.andThen(revertCodexThread(client, threadId, numTurns)),
               );
               turnTokenUsageByThread.delete(threadId);
+              const state = contextPolicies.get(threadId);
+              if (state !== undefined) {
+                delete state.window;
+                delete state.applied;
+              }
               return {
                 providerThread: {
                   ...threadInput.providerThread,
@@ -9404,7 +9951,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               };
             },
             (effect, threadInput) =>
-              effect.pipe(
+              withContextPolicyLock(
+                effect,
+                threadInput.providerThread.nativeThreadRef?.nativeId,
+              ).pipe(
                 Effect.mapError(
                   (cause) =>
                     new ProviderAdapter.ProviderAdapterRollbackThreadError({
@@ -9419,6 +9969,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             function* (threadInput) {
               const threadId = yield* getNativeThreadId(threadInput.sourceProviderThread);
               const boundary = yield* resolveCodexForkBoundary(threadInput);
+              yield* ensureInitialized;
+              const plan = nativeContextPolicyVerified
+                ? planCodexContextPolicy(
+                    threadInput.contextPolicy,
+                    threadInput.modelSelection,
+                    undefined,
+                  )
+                : undefined;
+              const atTokens = codexContextPolicyLimit(plan);
               const fork = client.request("thread/fork", {
                 threadId,
                 excludeTurns: true,
@@ -9426,6 +9985,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ...(yield* threadRuntimeParams({
                   threadId: threadInput.targetThreadId,
                   mcpSession: yield* readMcpSession(threadInput.targetThreadId),
+                  contextPolicyLimit: atTokens,
                   ...(threadInput.modelSelection === undefined
                     ? {}
                     : { modelSelection: threadInput.modelSelection }),
@@ -9459,6 +10019,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               if (usageStateForThread(response.thread.id).pricing === undefined) {
                 rememberThreadServiceTier(response.thread.id, response.serviceTier);
               }
+              if (nativeContextPolicyVerified && response.thread.id === threadId)
+                return yield* toProtocolError(
+                  "Codex returned the source thread as the policy fork.",
+                );
               let forkedThread = response.thread;
               if (boundary.rollbackTurnCount > 0) {
                 const { historyMode } = yield* ensureInitialized.pipe(
@@ -9485,7 +10049,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   ),
                 )).thread;
               }
-              return providerThreadFromCodexThread({
+              if (nativeContextPolicyVerified && forkedThread.id !== response.thread.id)
+                return yield* toProtocolError(
+                  "Codex reverted a different native thread after fork.",
+                );
+              const providerThread = providerThreadFromCodexThread({
                 appThreadId: threadInput.targetThreadId,
                 idAllocator,
                 ownerNodeId: threadInput.ownerNodeId ?? null,
@@ -9499,6 +10067,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     : { providerTurnId: threadInput.providerTurnId }),
                 },
               });
+              return yield* recordContextPolicyLoad(providerThread, plan, atTokens, response);
             },
             (effect, threadInput) =>
               effect.pipe(

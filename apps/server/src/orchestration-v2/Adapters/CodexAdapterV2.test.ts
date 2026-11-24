@@ -14,6 +14,8 @@ import {
   CommandId,
   CheckpointId,
   CodexSettings,
+  type ContextPolicyCapability,
+  type ContextPolicySnapshot,
   EnvironmentId,
   MessageId,
   type ModelSelection,
@@ -31,11 +33,13 @@ import {
   ProviderSetupError,
   ProviderThreadId,
   ProviderTurnId,
+  resolveContextPolicy,
   RunAttemptId,
   RunId,
   ThreadId,
   TurnItemId,
   type ServerProviderModel,
+  type ThreadContextPolicy,
 } from "@t3tools/contracts";
 import { assert, describe, it } from "@effect/vitest";
 import * as CodexClient from "effect-codex-app-server/client";
@@ -1573,6 +1577,611 @@ function withReplayRequestId(
     ? { ...entry, frame: { ...entry.frame, id } }
     : entry;
 }
+
+describe("CodexAdapterV2 native thread context policy", () => {
+  const capability = {
+    mode: "native",
+    thresholds: 1,
+    canDisableRoutine: false,
+    scope: "thread",
+    applies: "nextSession",
+  } as const satisfies ContextPolicyCapability;
+  const generation = "context-policy-generation";
+  const fixtureVersion = "0.999.1";
+  const testLayer = Layer.mergeAll(
+    IdAllocator.layer,
+    McpProviderSessions.layer,
+    NodeServices.layer,
+    NodeCrypto.layer,
+  );
+  const threshold = (value: number): ThreadContextPolicy => ({
+    mode: "threshold",
+    at: { unit: "tokens", value },
+  });
+  const halfWindow = {
+    mode: "threshold",
+    at: { unit: "windowShare", basisPoints: 5_000 },
+  } as const;
+  const admitted = (
+    revision: string,
+    policy: ThreadContextPolicy | undefined,
+    windowTokens?: number,
+    modelSelection: ModelSelection = CODEX_TEST_MODEL_SELECTION,
+  ): ContextPolicySnapshot => ({
+    key:
+      policy === undefined
+        ? { source: "baseline" }
+        : { source: "thread", revision: CommandId.make(revision) },
+    threadRevision: CommandId.make(revision),
+    basis: { modelSelection, ...(windowTokens === undefined ? {} : { windowTokens }) },
+    ...(policy === undefined ? {} : { policy }),
+    capability,
+    resolution: resolveContextPolicy({ policy, capability, windowTokens, sessionQualified: true }),
+  });
+
+  const openFixture = Effect.fn("CodexContextPolicyTest.openFixture")(function* (
+    version = fixtureVersion,
+  ) {
+    const inbound = yield* Queue.unbounded<Uint8Array>();
+    const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+    const baseLimit = 99_000;
+    const nativeThreads = new Map<string, { readonly config: Record<string, unknown> }>();
+    const requests: Array<{ readonly method: string; readonly params: Record<string, unknown> }> =
+      [];
+    let nextThread = 0;
+    let nextTurn = 0;
+    let busy = false;
+    let wrongResumeId = false;
+    let heldClose: Deferred.Deferred<string> | undefined;
+    let heldResourceRead: Deferred.Deferred<number> | undefined;
+    const emit = (frame: unknown) =>
+      Queue.offer(inbound, new TextEncoder().encode(JSON.stringify(frame) + "\n"));
+    const client = yield* CodexClient.make(
+      Stdio.make({
+        args: Effect.succeed([]),
+        stdin: Stream.fromQueue(inbound),
+        stdout: () =>
+          Sink.forEach((chunk: string | Uint8Array) =>
+            Effect.gen(function* () {
+              const { id, method, params } = JSON.parse(
+                typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk),
+              ) as { id?: number; method: string; params: Record<string, unknown> };
+              if (id === undefined) return;
+              requests.push({ method, params });
+              const threadId = String(params.threadId);
+              switch (method) {
+                case "initialize":
+                  yield* emit({
+                    id,
+                    result: {
+                      userAgent: `fixture/${version}`,
+                      codexHome: "/tmp/fake-codex",
+                      platformFamily: "unix",
+                      platformOs: "macos",
+                    },
+                  });
+                  return;
+                case "config/read":
+                  yield* emit({
+                    id,
+                    result: {
+                      config: {
+                        model_auto_compact_token_limit: baseLimit,
+                        mcp_servers: { example: { command: "fixture-mcp" } },
+                      },
+                      origins: {},
+                    },
+                  });
+                  return;
+                case "thread/read":
+                case "thread/start":
+                case "thread/fork":
+                case "thread/resume": {
+                  const current = method === "thread/read" || method === "thread/resume";
+                  const nativeId = current ? threadId : `policy-native-${++nextThread}`;
+                  const loaded = nativeThreads.has(nativeId);
+                  const status = loaded
+                    ? busy
+                      ? { type: "active", activeFlags: [] }
+                      : { type: "idle" }
+                    : { type: "notLoaded" };
+                  if (method !== "thread/read" && !loaded) {
+                    nativeThreads.set(nativeId, {
+                      config: params.config as Record<string, unknown>,
+                    });
+                  }
+                  yield* emit({
+                    id,
+                    result: {
+                      thread: {
+                        id:
+                          method === "thread/resume" && wrongResumeId
+                            ? "different-native-thread"
+                            : nativeId,
+                        sessionId: nativeId,
+                        projectId: null,
+                        forkedFromId: method === "thread/fork" ? threadId : null,
+                        preview: "",
+                        ephemeral: false,
+                        modelProvider: "openai",
+                        createdAt: 1782622440,
+                        updatedAt: 1782622440,
+                        status,
+                        path: `/tmp/${nativeId}.jsonl`,
+                        cwd: "/workspace",
+                        cliVersion: version,
+                        source: "vscode",
+                        threadSource: null,
+                        agentNickname: null,
+                        agentRole: null,
+                        gitInfo: null,
+                        name: null,
+                        turns: [],
+                      },
+                      model: params.model ?? "gpt-5.4",
+                      modelProvider: "openai",
+                      cwd: "/workspace",
+                      approvalPolicy: "never",
+                      approvalsReviewer: "user",
+                      sandbox: { type: "dangerFullAccess" },
+                    },
+                  });
+                  return;
+                }
+                case "thread/unsubscribe":
+                  nativeThreads.delete(threadId);
+                  yield* emit({ id, result: { status: "unsubscribed" } });
+                  if (heldClose === undefined) {
+                    yield* emit({ method: "thread/closed", params: { threadId } });
+                  } else {
+                    yield* Deferred.succeed(heldClose, threadId);
+                    heldClose = undefined;
+                  }
+                  return;
+                case "mcpServer/resource/read":
+                  if (heldResourceRead !== undefined && nativeThreads.has(threadId)) {
+                    yield* Deferred.succeed(heldResourceRead, id);
+                    heldResourceRead = undefined;
+                    return;
+                  }
+                  yield* emit(
+                    nativeThreads.has(threadId)
+                      ? { id, result: { contents: [] } }
+                      : { id, error: { code: -32600, message: `thread not found: ${threadId}` } },
+                  );
+                  return;
+                case "turn/start":
+                  yield* emit({
+                    id,
+                    result: {
+                      turn: makeCodexReplayTurn({
+                        id: `policy-turn-${++nextTurn}`,
+                        status: "inProgress",
+                      }),
+                    },
+                  });
+                  return;
+                case "thread/name/set":
+                case "thread/compact/start":
+                  yield* emit({ id, result: {} });
+                  return;
+                default:
+                  yield* emit({
+                    id,
+                    error: { code: -32601, message: `Unexpected fixture method: ${method}` },
+                  });
+              }
+            }),
+          ),
+        stderr: () => Sink.drain,
+      }),
+    );
+    const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
+      instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+      settings: DEFAULT_CODEX_SETTINGS,
+      environment: {},
+      clientFactory: { open: () => Effect.succeed(client) },
+      digest: yield* Digest.Digest,
+      fileSystem: yield* FileSystem.FileSystem,
+      idAllocator: yield* IdAllocator.IdAllocatorV2,
+      serverConfig: yield* ProviderReplayHarness.makeReplayServerConfig(
+        "codex-context-policy",
+      ).pipe(Effect.orDie),
+      isContextPolicyVersionVerified: (candidate) => candidate === fixtureVersion,
+    });
+    const providerSessionId = ProviderSessionId.make("context-policy-session");
+    const threadId = ThreadId.make("context-policy-first");
+    const runtime = yield* adapter.openSession({
+      threadId,
+      providerSessionId,
+      modelSelection: CODEX_TEST_MODEL_SELECTION,
+      runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+      continuationGeneration: generation,
+    });
+    yield* runtime.events.pipe(
+      Stream.runForEach((event) => Queue.offer(events, event)),
+      Effect.forkScoped,
+    );
+    const openThread = (contextPolicy?: ContextPolicySnapshot) =>
+      runtime.ensureThread({
+        threadId,
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        ...(contextPolicy === undefined ? {} : { contextPolicy }),
+      });
+    const nativeId = (thread: OrchestrationV2ProviderThread) => {
+      const id = thread.nativeThreadRef?.nativeId;
+      if (id == null) throw new Error("Fixture did not load a native thread");
+      return id;
+    };
+    const nativeConfig = (thread: OrchestrationV2ProviderThread) =>
+      nativeThreads.get(nativeId(thread))?.config;
+    const nativeLimit = (thread: OrchestrationV2ProviderThread) =>
+      nativeConfig(thread)?.model_auto_compact_token_limit ?? baseLimit;
+    const turnInput = Effect.fn("CodexContextPolicyTest.turnInput")(function* (
+      providerThread: OrchestrationV2ProviderThread,
+      contextPolicy?: ContextPolicySnapshot,
+    ) {
+      const threadId = providerThread.appThreadId!;
+      return {
+        ...makeCodexTestTurnInput({
+          threadId,
+          providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make(`policy-attempt-${nextTurn + 1}`),
+          text: "fixture",
+        }),
+        modelSelection: contextPolicy?.basis.modelSelection ?? CODEX_TEST_MODEL_SELECTION,
+        ...(contextPolicy === undefined ? {} : { contextPolicy }),
+        contextPolicyAttachment: {
+          providerSessionId,
+          providerThreadId: providerThread.id,
+          nativeThreadId: nativeId(providerThread),
+          generation,
+        },
+      };
+    });
+    const send = Effect.fn("CodexContextPolicyTest.send")(function* (
+      thread: OrchestrationV2ProviderThread,
+      contextPolicy?: ContextPolicySnapshot,
+      windowTokens?: number,
+      reroutedModel?: string,
+    ) {
+      yield* runtime.startTurn(yield* turnInput(thread, contextPolicy));
+      const turnId = `policy-turn-${nextTurn}`;
+      if (reroutedModel !== undefined) {
+        yield* emit({
+          method: "model/rerouted",
+          params: {
+            threadId: nativeId(thread),
+            turnId,
+            fromModel:
+              contextPolicy?.basis.modelSelection.model ?? CODEX_TEST_MODEL_SELECTION.model,
+            toModel: reroutedModel,
+            reason: "highRiskCyberActivity",
+          },
+        });
+      }
+      if (windowTokens !== undefined) {
+        const tokens = {
+          totalTokens: 15,
+          inputTokens: 10,
+          cachedInputTokens: 2,
+          outputTokens: 5,
+          reasoningOutputTokens: 1,
+        };
+        yield* emit({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: nativeId(thread),
+            turnId,
+            tokenUsage: { total: tokens, last: tokens, modelContextWindow: windowTokens },
+          },
+        });
+      }
+      yield* emit({
+        method: "turn/completed",
+        params: {
+          threadId: nativeId(thread),
+          turn: makeCodexReplayTurn({ id: turnId, status: "completed" }),
+        },
+      });
+      const updates: Array<OrchestrationV2ProviderThread> = [];
+      while (true) {
+        const event = yield* Queue.take(events);
+        if (event.type === "provider_thread.updated") updates.push(event.providerThread);
+        if (event.type === "turn.terminal") return updates;
+      }
+    });
+    return {
+      runtime,
+      openThread,
+      nativeId,
+      nativeConfig,
+      nativeLimit,
+      requests,
+      send,
+      turnInput,
+      setBusy: (value: boolean) => {
+        busy = value;
+      },
+      mismatchNextResume: () => {
+        wrongResumeId = true;
+      },
+      holdClose: Effect.gen(function* () {
+        const closed = yield* Deferred.make<string>();
+        heldClose = closed;
+        return {
+          unsubscribed: Deferred.await(closed),
+          complete: Deferred.await(closed).pipe(
+            Effect.flatMap((threadId) => emit({ method: "thread/closed", params: { threadId } })),
+          ),
+        };
+      }),
+      holdResourceRead: Effect.gen(function* () {
+        const requested = yield* Deferred.make<number>();
+        heldResourceRead = requested;
+        return {
+          requested: Deferred.await(requested),
+          complete: Deferred.await(requested).pipe(
+            Effect.flatMap((id) => emit({ id, result: { contents: [] } })),
+          ),
+        };
+      }),
+      takeEvents: Queue.take(events),
+    };
+  });
+
+  it.effect("loads, forks, reloads and clears only the addressed same-cwd native thread", () =>
+    Effect.gen(function* () {
+      const fixture = yield* openFixture();
+      const firstPolicy = admitted("first-count", threshold(30_000), 200_000);
+      const first = yield* fixture.openThread(firstPolicy);
+      assert.equal(fixture.nativeLimit(first), 30_000);
+      assert.equal(fixture.nativeConfig(first)?.model_auto_compact_token_limit_scope, "total");
+      assert.equal(
+        fixture.nativeConfig(first)?.["mcp_servers.example.env.T3CODE_THREAD_ID"],
+        first.appThreadId,
+      );
+      assert.deepInclude(first.contextPolicyBinding, {
+        attachment: {
+          providerSessionId: fixture.runtime.providerSessionId,
+          providerThreadId: first.id,
+          nativeThreadId: fixture.nativeId(first),
+          generation,
+        },
+        result: { status: "applied", target: { mode: "threshold", atTokens: 30_000 } },
+      });
+      const second = yield* fixture.runtime.forkThread({
+        sourceProviderThread: first,
+        targetThreadId: ThreadId.make("context-policy-second"),
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        contextPolicy: admitted("fork-share", halfWindow, 100_000),
+      });
+      assert.equal(fixture.nativeLimit(second), 50_000);
+      assert.equal(fixture.nativeLimit(first), 30_000);
+
+      yield* fixture.runtime.unloadThread!({ providerThread: first });
+      yield* fixture.runtime.mcpApps!.readResource({
+        providerThread: first,
+        server: "example",
+        uri: "fixture:resource",
+      });
+      assert.equal(fixture.nativeLimit(first), 30_000);
+
+      yield* fixture.runtime.unloadThread!({ providerThread: second });
+      const recovered = yield* fixture.runtime.resumeThread({
+        providerThread: second,
+        modelSelection: CODEX_TEST_MODEL_SELECTION,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        contextPolicy: admitted("fork-recovery", halfWindow, 100_000),
+      });
+      assert.equal(fixture.nativeId(recovered), fixture.nativeId(second));
+      assert.equal(fixture.nativeLimit(recovered), 50_000);
+
+      const noReload = fixture.requests.filter(
+        ({ method }) => method === "thread/unsubscribe",
+      ).length;
+      const revision = admitted("same-amount", threshold(30_000), 200_000);
+      const samePolicy = yield* fixture.send(first, revision);
+      assert.equal(
+        samePolicy.at(-1)?.contextPolicyBinding?.threadRevision,
+        revision.threadRevision,
+      );
+      assert.lengthOf(
+        fixture.requests.filter(({ method }) => method === "thread/unsubscribe"),
+        noReload,
+      );
+
+      const reset = admitted("reset", undefined);
+      const resumeCount = fixture.requests.filter(
+        ({ method }) => method === "thread/resume",
+      ).length;
+      const heldClose = yield* fixture.holdClose;
+      const resetting = yield* fixture
+        .send(first, reset)
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      assert.equal(yield* heldClose.unsubscribed, fixture.nativeId(first));
+      assert.lengthOf(
+        fixture.requests.filter(({ method }) => method === "thread/resume"),
+        resumeCount,
+      );
+      yield* heldClose.complete;
+      const updates = yield* Fiber.join(resetting);
+      assert.deepEqual(updates.at(-1)?.contextPolicyBinding?.result, {
+        status: "applied",
+        target: { mode: "defaults" },
+      });
+      assert.equal(updates.at(-1)?.contextPolicyBinding?.threadRevision, reset.threadRevision);
+      assert.equal(fixture.nativeLimit(first), 99_000);
+      assert.notProperty(fixture.nativeConfig(first), "model_auto_compact_token_limit");
+      assert.notProperty(fixture.nativeConfig(first), "model_auto_compact_token_limit_scope");
+      assert.equal(fixture.nativeLimit(second), 50_000);
+      const bypass = admitted("bypass", { mode: "providerDefaults" });
+      const bypassed = yield* fixture.send(second, bypass);
+      assert.deepEqual(bypassed.at(-1)?.contextPolicyBinding?.result, {
+        status: "applied",
+        target: { mode: "defaults" },
+      });
+      assert.equal(fixture.nativeLimit(second), 99_000);
+      assert.lengthOf(
+        fixture.requests.filter(({ method }) => method === "initialize"),
+        1,
+      );
+      assert.isFalse(
+        fixture.requests.some(
+          ({ method }) => method.startsWith("config/") && method !== "config/read",
+        ),
+      );
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect.each([
+    { choice: "share", policy: halfWindow, first: 100_000, second: 40_000 },
+    { choice: "count", policy: threshold(100_000), first: 100_000, second: 99_000 },
+  ])(
+    "revalidates a $choice against a changed model and observed window",
+    ({ choice, policy, first, second }) =>
+      Effect.gen(function* () {
+        const fixture = yield* openFixture();
+        const pending = admitted("unknown", policy);
+        const thread = yield* fixture.openThread(pending);
+        assert.equal(fixture.nativeLimit(thread), 99_000);
+        assert.deepEqual(thread.contextPolicyBinding?.result, {
+          status: "pending",
+          reason: "unknownWindow",
+        });
+        const learned = yield* fixture.send(thread, pending, 200_000);
+        assert.equal(learned.at(-1)?.contextPolicyNegotiation?.basis.windowTokens, 200_000);
+        yield* fixture.send(thread, pending, 80_000);
+        assert.equal(fixture.nativeLimit(thread), first);
+        const changed = yield* fixture.send(thread, pending);
+        assert.equal(fixture.nativeLimit(thread), second);
+        assert.deepEqual(
+          changed.at(-1)?.contextPolicyBinding?.result,
+          choice === "share"
+            ? { status: "applied", target: { mode: "threshold", atTokens: 40_000 } }
+            : { status: "parked", reason: "outOfRange" },
+        );
+
+        const selection = { ...CODEX_TEST_MODEL_SELECTION, model: "another-model" };
+        const newModel = admitted("new-model", policy, undefined, selection);
+        const afterSwitch = yield* fixture.send(thread, newModel, 260_000);
+        assert.equal(fixture.nativeLimit(thread), 99_000);
+        assert.deepEqual(afterSwitch.at(-1)?.contextPolicyNegotiation?.basis, {
+          modelSelection: selection,
+          windowTokens: 260_000,
+        });
+        yield* fixture.send(thread, newModel);
+        assert.equal(fixture.nativeLimit(thread), choice === "share" ? 130_000 : 100_000);
+        const rerouted = yield* fixture.send(thread, newModel, 300_000, "rerouted-model");
+        assert.deepEqual(rerouted.at(-1)?.contextPolicyBinding?.result, {
+          status: "pending",
+          reason: "unknownWindow",
+        });
+        assert.isUndefined(rerouted.at(-1)?.contextPolicyNegotiation?.basis.windowTokens);
+        yield* fixture.send(thread, newModel);
+        assert.equal(fixture.nativeLimit(thread), 99_000);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "keeps the confirmed setting while native work blocks a reload and rejects a mismatched reply",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* openFixture();
+        const initial = admitted("start", threshold(30_000), 200_000);
+        const thread = yield* fixture.openThread(initial);
+        const changed = admitted("changed", threshold(60_000), 200_000);
+        fixture.setBusy(true);
+        const pending = yield* fixture.send(thread, changed);
+        assert.deepInclude(pending.at(-1)?.contextPolicyBinding, {
+          result: { status: "pending", reason: "safeSession" },
+          previousApplied: {
+            key: initial.key,
+            threadRevision: initial.threadRevision!,
+            basis: changed.basis,
+            target: { mode: "threshold", atTokens: 30_000 },
+          },
+        });
+        assert.equal(fixture.nativeLimit(thread), 30_000);
+        assert.isFalse(fixture.requests.some(({ method }) => method === "thread/unsubscribe"));
+        fixture.setBusy(false);
+        const heldRead = yield* fixture.holdResourceRead;
+        const reading = yield* fixture.runtime
+          .mcpApps!.readResource({
+            providerThread: thread,
+            server: "example",
+            uri: "fixture:resource",
+          })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* heldRead.requested;
+        const duringRead = yield* fixture.send(thread, changed);
+        assert.deepEqual(duringRead.at(-1)?.contextPolicyBinding?.result, {
+          status: "pending",
+          reason: "safeSession",
+        });
+        assert.isFalse(fixture.requests.some(({ method }) => method === "thread/unsubscribe"));
+        yield* heldRead.complete;
+        yield* Fiber.join(reading);
+        fixture.mismatchNextResume();
+        const failed = yield* fixture.runtime
+          .startTurn(yield* fixture.turnInput(thread, changed))
+          .pipe(Effect.flip);
+        assert.instanceOf(failed, ProviderAdapter.ProviderAdapterTurnStartError);
+        assert.lengthOf(
+          fixture.requests.filter(({ method }) => method === "turn/start"),
+          2,
+        );
+        const event = yield* fixture.takeEvents;
+        assert.equal(event.type, "provider_thread.updated");
+        if (event.type === "provider_thread.updated") {
+          assert.deepInclude(event.providerThread.contextPolicyBinding, {
+            threadRevision: changed.threadRevision!,
+            result: { status: "failed", reason: "bindingFailed" },
+          });
+          assert.isUndefined(event.providerThread.contextPolicyBinding?.previousApplied);
+          assert.equal(
+            event.providerThread.contextPolicyBinding?.attachment.nativeThreadId,
+            fixture.nativeId(thread),
+          );
+        }
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("leaves an unqualified runtime and native Off on Codex defaults", () =>
+    Effect.gen(function* () {
+      const unqualified = yield* openFixture("0.159.0");
+      const thread = yield* unqualified.openThread(
+        admitted("unverified", threshold(55_000), 200_000),
+      );
+      assert.equal(unqualified.nativeLimit(thread), 99_000);
+      assert.isUndefined(thread.contextPolicyBinding);
+      const qualified = yield* openFixture();
+      const baseline = yield* qualified.openThread();
+      assert.isUndefined(baseline.contextPolicyBinding);
+      assert.deepEqual(yield* qualified.send(baseline), []);
+      assert.isFalse(
+        qualified.requests.some(
+          ({ method }) =>
+            method === "thread/read" ||
+            method === "thread/unsubscribe" ||
+            method === "thread/resume",
+        ),
+      );
+      const off = admitted("off", { mode: "off" }, 200_000);
+      const ordinary = yield* qualified.openThread(off);
+      assert.deepEqual(ordinary.contextPolicyBinding?.result, {
+        status: "parked",
+        reason: "unsupportedOff",
+      });
+      assert.notProperty(qualified.nativeConfig(ordinary), "model_auto_compact_token_limit");
+      yield* qualified.runtime.compactThread!(yield* qualified.turnInput(ordinary, off));
+      assert.isTrue(qualified.requests.some(({ method }) => method === "thread/compact/start"));
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+});
 
 describe("CodexAdapterV2 process exit", () => {
   it.effect.each([
