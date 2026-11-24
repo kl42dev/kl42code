@@ -6,6 +6,7 @@ import {
 import type { PiDurableModelCatalog } from "@t3tools/contracts/piDurableHost";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { UNKNOWN_CONTEXT_FILES_DECLARATION } from "@t3tools/provider-core/server/contextFiles";
 import {
   defaultProviderContinuationIdentity,
   type ProviderDriver,
@@ -51,6 +52,7 @@ export function makePiDurableDriver<R>(
       supportsMultipleInstances: true,
       hasDefaultInstance: false,
     },
+    contextFiles: UNKNOWN_CONTEXT_FILES_DECLARATION,
     configSchema: PiDurableSettings,
     defaultConfig: () => decodeSettings({}),
     getStaticCapabilities: () =>

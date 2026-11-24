@@ -51,6 +51,7 @@ const EXPECTED_DRIVERS = [
   },
   { driverKind: "antigravity", status: "unknown", expectedFiles: [] },
   { driverKind: "pi", status: "unknown", expectedFiles: [] },
+  { driverKind: "piDurable", status: "unknown", expectedFiles: [] },
   { driverKind: "opencode", status: "unknown", expectedFiles: [] },
   { driverKind: "grok", status: "unknown", expectedFiles: [] },
   { driverKind: "kiro", status: "unknown", expectedFiles: [] },
