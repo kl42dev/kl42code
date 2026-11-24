@@ -386,7 +386,7 @@ it.effect("streams the owning project's context policy in a Team Host view", () 
       effectiveContextPolicy: { key: { source: "baseline" } },
     } as const;
     const stream = yield* subscribeOrchestrationV2Thread(
-      { threadId, acceptBoundedSnapshot: true },
+      { threadId, acceptBoundedSnapshot: true, requestCompletionMarker: true },
       true,
     ).pipe(
       Effect.provide(
@@ -403,6 +403,7 @@ it.effect("streams the owning project's context policy in a Team Host view", () 
       Effect.forkScoped({ startImmediately: true }),
     );
     assert.include(yield* Queue.take(received), { kind: "snapshot" });
+    assert.deepEqual(yield* Queue.take(received), { kind: "synchronized" });
     yield* Queue.offer(updates, {
       sequence: 2,
       commandId: null,
@@ -826,10 +827,7 @@ it.effect("shares each live event item across subscribers and dedupes bodies per
         Effect.map((items) => Array.from(items)),
         Effect.provideService(ThreadManagement.ThreadManagementService, {
           ensureLegacyTranscript: () => Effect.void,
-          getThreadRecords: (threadId: ThreadId) =>
-            Effect.fail(
-              new Orchestrator.OrchestratorProjectionError({ threadId, cause: "no thread" }),
-            ),
+          getThreadRecords: () => Effect.succeed(idleThreadProjection(liveThreadShell(threadId))),
           streamStoredEventsFrom: () => Stream.fromIterable(live),
         } as unknown as ThreadManagement.ThreadManagementService["Service"]),
       );

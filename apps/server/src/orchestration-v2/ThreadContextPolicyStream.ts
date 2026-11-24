@@ -61,6 +61,19 @@ export function streamThreadWithContextPolicy<E>(
       pending = undefined;
       if (initial === undefined) return Stream.empty;
 
+      if (!completionMarker) {
+        if ("replay" in initial) {
+          return rpcInitialItems<OrchestrationV2ThreadStreamItem>(initial.replay).pipe(
+            Stream.concat(coalesceThreadLiveStream(live)),
+          );
+        }
+        const { effectiveContextPolicy: _effectivePolicy, ...projection } =
+          initial.snapshot.projection;
+        return rpcInitialItems<OrchestrationV2ThreadStreamItem>([
+          { ...initial.snapshot, projection },
+        ]).pipe(Stream.concat(coalesceThreadLiveStream(live)));
+      }
+
       const settingsChanges = yield* settings.subscribeChanges;
       const readSettings = settings.getSettings.pipe(Effect.orElseSucceed(() => undefined));
       const thread =
@@ -87,10 +100,9 @@ export function streamThreadWithContextPolicy<E>(
             ]
           : initial.replay;
       const replayPolicy = "replay" in initial && effectivePolicy !== undefined;
-      const marker =
-        completionMarker || replayPolicy
-          ? Stream.make(replayPolicy ? policyUpdate(state) : { kind: "synchronized" as const })
-          : Stream.empty;
+      const marker = Stream.make(
+        replayPolicy ? policyUpdate(state) : { kind: "synchronized" as const },
+      );
 
       const tail = live.pipe(
         Stream.merge(settingsChanges.pipe(Stream.as({ kind: "settings-changed" } as const)), {

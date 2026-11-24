@@ -161,6 +161,7 @@ export const teamHostThread = (threadId: ThreadId) =>
   subscribe(ORCHESTRATION_V2_WS_METHODS.subscribeThread, {
     threadId,
     acceptBoundedSnapshot: true,
+    requestCompletionMarker: true,
   }).pipe(
     Stream.scan(
       (): OrchestrationV2ThreadProjection | null => null,

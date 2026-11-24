@@ -154,7 +154,8 @@ it.effect("relays a linked thread's snapshot and live items, and stops when the 
       };
 
       const received = yield* Queue.unbounded<unknown>();
-      const subscription = yield* a.relay.subscribe(input).pipe(
+      const optedIn = { ...input, requestCompletionMarker: true } as const;
+      const subscription = yield* a.relay.subscribe(optedIn).pipe(
         Stream.runForEach((item) => Queue.offer(received, item)),
         Effect.forkScoped,
       );
@@ -166,6 +167,7 @@ it.effect("relays a linked thread's snapshot and live items, and stops when the 
           effectiveContextPolicy,
         },
       });
+      expect(yield* Queue.take(received)).toEqual({ kind: "synchronized" });
       yield* Queue.offer(b.live, archived(8));
       expect(yield* Queue.take(received)).toMatchObject({
         kind: "event",
@@ -200,7 +202,7 @@ it.effect("relays a linked thread's snapshot and live items, and stops when the 
       yield* Deferred.await(b.closed);
 
       expect(
-        Option.getOrUndefined(yield* a.relay.subscribe(input).pipe(Stream.runHead)),
+        Option.getOrUndefined(yield* a.relay.subscribe(optedIn).pipe(Stream.runHead)),
       ).toMatchObject({
         kind: "snapshot",
         projection: { effectiveContextPolicy: baseline },
@@ -226,6 +228,43 @@ it.effect("tells the client when the linked environment closes the stream", () =
         .pipe(Stream.runDrain, Effect.flip, Effect.forkScoped);
       yield* Queue.end(b.live);
       expect(yield* Fiber.join(ended)).toMatchObject({ reason: "unreachable", label: "Box" });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("keeps a linked subscription without opt-in on the legacy stream", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox;
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "read-only");
+      const received = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+      yield* a.relay.subscribe(input).pipe(
+        Stream.runForEach((item) => Queue.offer(received, item)),
+        Effect.forkScoped,
+      );
+      const first = yield* Queue.take(received);
+      expect(first.kind).toBe("snapshot");
+      if (first.kind === "snapshot") {
+        expect(first.projection).not.toHaveProperty("effectiveContextPolicy");
+      }
+
+      const projectId = boxShell.projectId;
+      yield* b.settings.updateSettings({
+        projectContextDefaults: { [projectId]: { contextPolicy: null } },
+      });
+      const metadata = archived(8);
+      yield* Queue.offer(b.live, {
+        ...metadata,
+        event: {
+          ...metadata.event,
+          type: "thread.metadata-updated",
+          payload: boxProjection.thread,
+        },
+      });
+      const next = yield* Queue.take(received);
+      expect(next).toMatchObject({ kind: "event", sequence: 8 });
+      expect(next).not.toHaveProperty("effectiveContextPolicy");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

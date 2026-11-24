@@ -118,6 +118,12 @@ export const PeerLinkThreadInput = Schema.Struct({
 });
 export type PeerLinkThreadInput = typeof PeerLinkThreadInput.Type;
 
+export const PeerLinkThreadSubscribeInput = Schema.Struct({
+  ...PeerLinkThreadInput.fields,
+  requestCompletionMarker: Schema.optionalKey(Schema.Literal(true)),
+});
+export type PeerLinkThreadSubscribeInput = typeof PeerLinkThreadSubscribeInput.Type;
+
 export const PeerLinkThreadHistoryInput = Schema.Struct({
   ...PeerLinkThreadInput.fields,
   /** The `historyCursor` of the snapshot or of the page before. */

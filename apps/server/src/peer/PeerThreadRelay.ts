@@ -10,6 +10,7 @@ import {
   type PeerLinkThreadInput,
   type PeerLinkThreadItemInput,
   PeerLinkThreadReadError,
+  type PeerLinkThreadSubscribeInput,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -45,7 +46,7 @@ export class PeerThreadRelay extends Context.Service<
   {
     /** A snapshot of the thread, then its live items, until the client or the peer ends it. */
     readonly subscribe: (
-      input: PeerLinkThreadInput,
+      input: PeerLinkThreadSubscribeInput,
     ) => Stream.Stream<OrchestrationV2ThreadStreamItem, PeerLinkThreadReadError>;
     /** The turns before a snapshot's window, as the owner's client pages them. */
     readonly historyPage: (
@@ -231,7 +232,11 @@ const make = Effect.gen(function* () {
 
   const subscribe: PeerThreadRelay["Service"]["subscribe"] = (input) =>
     Stream.unwrap(
-      open(input, PEER_LINK_THREAD_STREAM_ROUTE, {}).pipe(
+      open(
+        input,
+        PEER_LINK_THREAD_STREAM_ROUTE,
+        input.requestCompletionMarker === true ? { requestCompletionMarker: "1" } : {},
+      ).pipe(
         Effect.map(({ label, response }) =>
           response.stream.pipe(
             Stream.timeoutOrElse({
@@ -244,7 +249,9 @@ const make = Effect.gen(function* () {
             // That includes an event type from a newer peer, which cannot be encoded again.
             Stream.filterMap((event) => {
               const item = decodeStreamItem(event.data);
-              return Option.isSome(item) && item.value.kind !== "unknown-event"
+              return Option.isSome(item) &&
+                item.value.kind !== "unknown-event" &&
+                (item.value.kind !== "synchronized" || input.requestCompletionMarker === true)
                 ? Result.succeed(item.value)
                 : Result.failVoid;
             }),
