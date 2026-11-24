@@ -169,6 +169,27 @@ describe("agentToolsCopy", () => {
     );
     expect(policyErr.groups[0]?.choiceLabel).toBe("Unknown");
 
+    // Read-only policy edit enums use inspection-only wording and never promise editing.
+    const peerOrigin = presentThreadToolsSnapshot(
+      { ...ownerWarmSnapshot, policy: { ...ownerWarmSnapshot.policy, edit: "peer_origin" } },
+      "en-US",
+      m,
+    );
+    expect(peerOrigin.policy.editNotice).toBe(
+      "Inspect full tool details on the owning environment.",
+    );
+    expect(peerOrigin.policy.editNotice).not.toMatch(/chang|edit/i);
+
+    const unsupportedEdit = presentThreadToolsSnapshot(
+      { ...ownerWarmSnapshot, policy: { ...ownerWarmSnapshot.policy, edit: "unsupported" } },
+      "en-US",
+      m,
+    );
+    expect(unsupportedEdit.policy.editNotice).toBe(
+      "Tool inspection is read-only on this environment.",
+    );
+    expect(unsupportedEdit.policy.editNotice).not.toMatch(/chang|edit/i);
+
     const future = presentThreadToolsSnapshot(
       threadToolsFutureDescriptorFixture.expected,
       "en-US",

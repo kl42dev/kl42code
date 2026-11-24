@@ -360,10 +360,10 @@ A total marked **At least** excludes finished turns whose costs are unknown.
 
 **Tools** starts collapsed at the bottom of the Agent panel and is read-only. Expand it on a direct
 thread to inspect the thread's T3 tool groups, active tool connection, capability access, catalog
-mode, and—when you are the environment owner—observed provider tools, provider MCP servers, and
-extensions. Choose **Refresh** to take a fresh sample. On a linked thread, **Tools** shows only the
-policy summary included on the linked stream, or marks settings unknown when none is present; open
-the thread on its owning environment for full details. Tool settings apply to new calls—the agent
+mode, and—over a direct connection with full access—observed provider tools, provider MCP servers,
+and extensions. Choose **Refresh** to take a fresh sample. On a linked thread, **Tools** shows only
+the linked policy summary when available, or marks settings unknown when none is present; open the
+thread on its owning environment to inspect full details. Tool settings apply to new calls—the agent
 may still display an older list—and provider tools, shell commands, and independently configured
 MCP servers keep their own permissions.
 

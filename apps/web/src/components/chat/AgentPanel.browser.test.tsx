@@ -468,7 +468,7 @@ describe("AgentPanel read-only Tools section", () => {
 
     await expect
       .element(screen.getByRole("status"))
-      .toHaveTextContent("Showing tool policy summary from the linked thread stream.");
+      .toHaveTextContent("Showing the tool policy summary from this linked preview.");
     await expect.element(screen.getByText("Browser preview", { exact: true })).toBeVisible();
     await expect
       .element(screen.getByText("1 other saved group is off (newer server version)."))

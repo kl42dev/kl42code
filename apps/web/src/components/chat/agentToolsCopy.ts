@@ -19,7 +19,7 @@ const COPY_MESSAGES: Readonly<Record<ThreadToolsCopyKey, string>> = {
     "Tool details are unavailable because this provider subagent is not linked to an owning thread.",
   ),
   read_only: msg("Tools are read-only in this release."),
-  linked_summary: msg("Showing tool policy summary from the linked thread stream."),
+  linked_summary: msg("Showing the tool policy summary from this linked preview."),
   linked_unknown: msg("Tool settings are unknown from this linked preview."),
   no_attachment: msg("No active T3 tool connection"),
   attachment_unknown: msg("Connection unknown"),
@@ -176,8 +176,8 @@ const CATALOG_PROVENANCE_LABELS: Readonly<
 
 const POLICY_EDIT_MESSAGES: Readonly<Record<ThreadToolsSnapshot["policy"]["edit"], string>> = {
   read_only: COPY_MESSAGES.read_only,
-  peer_origin: msg("Tool settings can only be changed on the owning environment."),
-  unsupported: msg("Tool editing is not supported by this environment."),
+  peer_origin: msg("Inspect full tool details on the owning environment."),
+  unsupported: msg("Tool inspection is read-only on this environment."),
   unavailable: COPY_MESSAGES.policy_unavailable,
 };
 
