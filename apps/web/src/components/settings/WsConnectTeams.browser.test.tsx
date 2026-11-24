@@ -23,6 +23,7 @@ const team = {
   legacyDefault: false,
 };
 const teamsPath = "/v1/ws-connect/teams";
+const upgradeNote = "Upgrade this relay to add team members from this app.";
 
 async function fixture(
   handle: (url: URL, method: string | undefined) => Response,
@@ -92,6 +93,7 @@ it("protects the last enabled team administrator and leaves disabled administrat
   const enabled = screen.getByRole("listitem").filter({ hasText: "rowan · Team administrator" });
   const paused = screen.getByRole("listitem").filter({ hasText: "paused · Team administrator" });
   expect(screen.getByRole("button", { name: "Add member" }).query()).toBeNull();
+  await expect.element(screen.getByText(upgradeNote, { exact: true })).toBeVisible();
   for (const name of ["Make member", "Remove member"]) {
     const control = enabled.getByRole("button", { name });
     await expect.element(control).toBeDisabled();
@@ -265,6 +267,7 @@ it("shows the name of an added member at the top of a roster longer than one pag
   await screen.getByRole("button", { name: "Manage roster" }).click();
   await screen.getByRole("button", { name: "Load roster" }).click();
   await expect.element(screen.getByRole("button", { name: "Load more" })).toBeVisible();
+  expect(screen.getByText(upgradeNote, { exact: true }).query()).toBeNull();
   await screen.getByRole("button", { name: "Add member" }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByRole("textbox", { name: "Account ID" }).fill(rory.userId);
@@ -298,6 +301,7 @@ it("shows the appointed administrator on the team row without requiring roster a
     { router: false },
   );
   await screen.getByRole("button", { name: "Load installation teams" }).click();
+  expect(screen.getByText(upgradeNote, { exact: true }).query()).toBeNull();
   await screen.getByRole("button", { name: "Appoint team administrator" }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByRole("textbox", { name: "Account ID" }).fill(rory.userId);

@@ -391,6 +391,11 @@ function TeamRoster({
           />
         ) : null}
       </WsConnectActions>
+      {members && !addMembersAvailable ? (
+        <Text className="text-xs text-foreground-muted">
+          {gt("Upgrade this relay to add team members from this app.")}
+        </Text>
+      ) : null}
       <WsConnectIssueMessage issue={issue} />
       {addedMemberLabel ? <TeamMemberAdded memberLabel={addedMemberLabel} team={label} /> : null}
       {members ? (
