@@ -16,10 +16,18 @@ import {
   type ThreadTaskStopSummaryV1,
 } from "@t3tools/contracts";
 import { queuedRunsInDeliveryOrder } from "@t3tools/shared/queuedRunOrder";
+import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom } from "effect/reactivity";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
-import { subscribe } from "../rpc/client.ts";
+import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import { isRpcClientError, subscribeInSession, subscriptionRetryDelay } from "../rpc/client.ts";
+import type { RpcSession } from "../rpc/session.ts";
 import { followStreamInEnvironment } from "./environmentStreams.ts";
 import { reuseUnchanged } from "./serverConfigProjection.ts";
 
@@ -543,11 +551,149 @@ function parseSubscriptionTargetKey(key: string): ThreadTasksSubscriptionTarget 
   }
 }
 
+const THREAD_TASKS_RETRY_DELAY = Duration.seconds(1);
+
+type SessionAuthorityCheck =
+  | { readonly kind: "unsupported" }
+  | { readonly kind: "ready"; readonly authorityKey: string | null };
+
+const resolveSessionAuthority = Effect.fn("ThreadTasks.resolveSessionAuthority")(function* (
+  supervisor: EnvironmentSupervisor.EnvironmentSupervisor["Service"],
+  session: RpcSession,
+  target: ThreadTasksSubscriptionTarget,
+  transportEnvId: EnvironmentId,
+  externalAuthorityKey: string | null | undefined,
+): Effect.fn.Return<SessionAuthorityCheck> {
+  const initialConfig = yield* session.initialConfig.pipe(
+    Effect.asSome,
+    Effect.orElseSucceed(() => Option.none()),
+  );
+  if (Option.isSome(initialConfig)) {
+    const env = initialConfig.value.environment;
+    if (env !== undefined) {
+      if (env.environmentId !== undefined && env.environmentId !== transportEnvId) {
+        return { kind: "ready", authorityKey: null };
+      }
+      if (env.capabilities !== undefined) {
+        const supported =
+          target.mode === "linked"
+            ? env.capabilities.peerThreadTasksRelayV1 === true
+            : env.capabilities.threadTasksV1 === true;
+        if (!supported) {
+          return { kind: "unsupported" };
+        }
+      }
+    }
+  }
+
+  const prepared = yield* SubscriptionRef.get(supervisor.prepared);
+  if (Option.isNone(prepared) || prepared.value.environmentId !== transportEnvId) {
+    return { kind: "ready", authorityKey: null };
+  }
+
+  const conn = prepared.value;
+  let routeAuthority: string | null = null;
+  if (conn.httpAuthorization === null) {
+    routeAuthority =
+      conn.target._tag === "PrimaryConnectionTarget"
+        ? `primary:${conn.environmentId}:${conn.httpBaseUrl}`
+        : null;
+  } else {
+    switch (conn.httpAuthorization._tag) {
+      case "TeamHost": {
+        const valid = yield* Effect.isSuccess(conn.httpAuthorization.valid);
+        routeAuthority = valid
+          ? `teamHost:${conn.environmentId}:${[...conn.httpAuthorization.permissions].sort().join(",")}`
+          : null;
+        break;
+      }
+      case "Bearer":
+        routeAuthority = `bearer:${conn.environmentId}:${conn.httpAuthorization.token}`;
+        break;
+      case "Dpop":
+        // DPoP scopes can narrow server-side across reconnects; require an explicit verified key.
+        routeAuthority =
+          externalAuthorityKey !== undefined && externalAuthorityKey !== null
+            ? `dpop:${conn.environmentId}:${externalAuthorityKey}`
+            : null;
+        break;
+    }
+  }
+
+  if (routeAuthority === null) {
+    return { kind: "ready", authorityKey: null };
+  }
+  if (externalAuthorityKey !== undefined) {
+    return {
+      kind: "ready",
+      authorityKey:
+        externalAuthorityKey === null ? null : `${routeAuthority}|${externalAuthorityKey}`,
+    };
+  }
+  return { kind: "ready", authorityKey: routeAuthority };
+});
+
+type FailureDisposition =
+  | { readonly kind: "retry"; readonly reason: Unavailable; readonly dropCut?: boolean }
+  | { readonly kind: "stop"; readonly reason: Unavailable };
+
+function classifyTasksStreamCause(cause: Cause.Cause<unknown>): FailureDisposition {
+  const isChunkDecodeDefect =
+    cause.reasons.length > 0 &&
+    cause.reasons.every((reason) => reason._tag === "Die" && Schema.isSchemaError(reason.defect));
+  if (isChunkDecodeDefect) {
+    return { kind: "retry", reason: "incomplete" };
+  }
+
+  const firstFail = cause.reasons.find((reason) => reason._tag === "Fail");
+  if (firstFail !== undefined && firstFail._tag === "Fail") {
+    const error = firstFail.error;
+    if (isRpcClientError(error)) {
+      return { kind: "retry", reason: "offline" };
+    }
+    if (hasStringTag(error, "_tag")) {
+      if (error._tag === "EnvironmentAuthorizationError") {
+        return { kind: "stop", reason: "permission_denied" };
+      }
+      if (error._tag === "ThreadTasksError" && hasStringTag(error, "reason")) {
+        switch (error.reason) {
+          case "thread_not_found":
+            return { kind: "stop", reason: "not_found" };
+          case "unsupported":
+          case "incompatible":
+            return { kind: "stop", reason: "unsupported" };
+          case "incomplete":
+            return { kind: "retry", reason: "incomplete" };
+          default:
+            return { kind: "retry", reason: "offline" };
+        }
+      }
+      if (error._tag === "PeerLinkThreadReadError" && hasStringTag(error, "reason")) {
+        switch (error.reason) {
+          case "incompatible":
+            return { kind: "stop", reason: "unsupported" };
+          case "expired":
+            return { kind: "stop", reason: "expired" };
+          case "rejected":
+            return { kind: "stop", reason: "permission_denied" };
+          case "thread_not_found":
+            return { kind: "stop", reason: "not_found" };
+          case "disabled":
+          case "unknown_link":
+            return { kind: "retry", reason: "offline", dropCut: true };
+          case "unreachable":
+            return { kind: "retry", reason: "offline" };
+        }
+      }
+    }
+    return { kind: "retry", reason: mapThreadTasksStreamError(error) };
+  }
+
+  return { kind: "retry", reason: "offline" };
+}
+
 /**
- * @public Opt-in Tasks subscription atom family for WP3/WP4.
- * Opens no RPC subscription until mounted, tears down immediately on unmount (`idleTtlMs: 0`),
- * gates on destination capabilities (`threadTasksV1` / `peerThreadTasksRelayV1`) before opening a
- * stream, and stays completely decoupled from `threadDetail.ts` and its history reducer.
+ * @public Opt-in Tasks subscription atom family (`idleTtlMs: 0`, capability-gated, session-bound).
  */
 export function createThreadTasksSubscriptionAtomFamily<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
@@ -555,52 +701,222 @@ export function createThreadTasksSubscriptionAtomFamily<R, E>(
     readonly capabilitiesAtom: (
       environmentId: EnvironmentId,
     ) => Atom.Atom<ThreadTasksCapabilities | null>;
+    readonly authorityKeyAtom?: (environmentId: EnvironmentId) => Atom.Atom<string | null>;
   },
 ) {
   let nextConnectionOrdinal = 0;
+  const allocateConnectionId = () => `tasks:${++nextConnectionOrdinal}`;
 
-  const liveStreamFamily = Atom.family((key: string) => {
+  const liveStreamFamily = Atom.family((liveKey: string) => {
+    const [key, serializedAuthority] = JSON.parse(liveKey) as [string, string | null | undefined];
     const target = parseSubscriptionTargetKey(key);
     const transportEnvId =
       target.mode === "linked" ? target.viaEnvironmentId : target.environmentId;
     const owner: Owner = { environmentId: target.environmentId, threadId: target.threadId };
-    let retainedState: ThreadTasksState = initialThreadTasksState;
+    let currentState: ThreadTasksState = initialThreadTasksState;
+    let lastVerifiedAuthority: string | null = null;
+    const emit = (next: ThreadTasksState) => {
+      currentState = next;
+      return next;
+    };
 
-    const frames =
-      target.mode === "linked"
-        ? subscribe(WS_METHODS.peerLinksSubscribeThreadTasks, {
-            environmentId: target.environmentId,
-            threadId: target.threadId,
-          })
-        : subscribe(ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks, {
-            threadId: target.threadId,
-            ...(target.mode === "targeted" ? { targets: [...target.targets] } : {}),
-          });
+    const sessionBoundStream = Stream.unwrap(
+      Effect.gen(function* () {
+        const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+
+        return SubscriptionRef.changes(supervisor.session).pipe(
+          Stream.switchMap(
+            Option.match({
+              onNone: () =>
+                Stream.suspend(() =>
+                  currentState.connectionId !== null && currentState.sync.kind !== "unavailable"
+                    ? Stream.make(
+                        emit(
+                          reduceThreadTasks(currentState, {
+                            kind: "unavailable",
+                            connectionId: currentState.connectionId,
+                            reason: "offline",
+                          }),
+                        ),
+                      )
+                    : Stream.empty,
+                ),
+              onSome: (session) =>
+                Stream.unwrap(
+                  Effect.gen(function* () {
+                    const authorityCheck = yield* resolveSessionAuthority(
+                      supervisor,
+                      session,
+                      target,
+                      transportEnvId,
+                      serializedAuthority,
+                    );
+                    if (authorityCheck.kind === "unsupported") {
+                      lastVerifiedAuthority = null;
+                      const connectionId = allocateConnectionId();
+                      const connected = emit(
+                        reduceThreadTasks(currentState, {
+                          kind: "connect",
+                          connectionId,
+                          owner,
+                          mode: target.mode,
+                          retainCut: false,
+                        }),
+                      );
+                      const unsupported = emit(
+                        reduceThreadTasks(connected, {
+                          kind: "unavailable",
+                          connectionId,
+                          reason: "unsupported",
+                        }),
+                      );
+                      return Stream.make(unsupported);
+                    }
+
+                    const sameAuthority =
+                      authorityCheck.authorityKey !== null &&
+                      lastVerifiedAuthority !== null &&
+                      authorityCheck.authorityKey === lastVerifiedAuthority;
+                    lastVerifiedAuthority = authorityCheck.authorityKey;
+
+                    const openAttemptFrames = () =>
+                      target.mode === "linked"
+                        ? subscribeInSession(session, WS_METHODS.peerLinksSubscribeThreadTasks, {
+                            environmentId: target.environmentId,
+                            threadId: target.threadId,
+                          })
+                        : subscribeInSession(
+                            session,
+                            ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks,
+                            {
+                              threadId: target.threadId,
+                              ...(target.mode === "targeted"
+                                ? { targets: [...target.targets] }
+                                : {}),
+                            },
+                          );
+
+                    let retries = 0;
+                    const subscribeAttempt = (
+                      isFirstAttempt: boolean,
+                    ): Stream.Stream<
+                      ThreadTasksState,
+                      never,
+                      EnvironmentSupervisor.EnvironmentSupervisor
+                    > =>
+                      Stream.suspend(() => {
+                        const connectionId = allocateConnectionId();
+                        const retainCut = isFirstAttempt
+                          ? sameAuthority && currentState.cut !== null
+                          : currentState.cut !== null;
+                        const connecting = emit(
+                          reduceThreadTasks(currentState, {
+                            kind: "connect",
+                            connectionId,
+                            owner,
+                            mode: target.mode,
+                            retainCut,
+                          }),
+                        );
+                        const retryLater = () =>
+                          Stream.fromEffect(
+                            Effect.sleep(
+                              subscriptionRetryDelay(THREAD_TASKS_RETRY_DELAY, retries++),
+                            ),
+                          ).pipe(Stream.drain, Stream.concat(subscribeAttempt(false)));
+
+                        const attemptFrames = openAttemptFrames().pipe(
+                          Stream.map((frame) => {
+                            const next = emit(
+                              reduceThreadTasks(currentState, {
+                                kind: "frame",
+                                connectionId,
+                                frame,
+                              }),
+                            );
+                            if (next.sync.kind === "ready") {
+                              retries = 0;
+                            }
+                            return next;
+                          }),
+                          Stream.takeUntil(
+                            (next) =>
+                              next.sync.kind === "unavailable" && next.sync.reason === "incomplete",
+                          ),
+                          Stream.concat(
+                            Stream.suspend(() => {
+                              if (
+                                currentState.sync.kind === "unavailable" &&
+                                currentState.sync.reason === "incomplete"
+                              ) {
+                                return retryLater();
+                              }
+                              const offline =
+                                currentState.sync.kind === "unavailable"
+                                  ? Stream.empty
+                                  : Stream.make(
+                                      emit(
+                                        reduceThreadTasks(currentState, {
+                                          kind: "unavailable",
+                                          connectionId,
+                                          reason: "offline",
+                                        }),
+                                      ),
+                                    );
+                              return offline.pipe(Stream.concat(retryLater()));
+                            }),
+                          ),
+                          Stream.catchCause((cause) => {
+                            const disposition = classifyTasksStreamCause(cause);
+                            let nextState: ThreadTasksState;
+                            if (disposition.kind === "retry" && disposition.dropCut === true) {
+                              const resetConnectionId = allocateConnectionId();
+                              const cleared = emit(
+                                reduceThreadTasks(currentState, {
+                                  kind: "connect",
+                                  connectionId: resetConnectionId,
+                                  owner,
+                                  mode: target.mode,
+                                  retainCut: false,
+                                }),
+                              );
+                              nextState = emit(
+                                reduceThreadTasks(cleared, {
+                                  kind: "unavailable",
+                                  connectionId: resetConnectionId,
+                                  reason: disposition.reason,
+                                }),
+                              );
+                            } else {
+                              nextState = emit(
+                                reduceThreadTasks(currentState, {
+                                  kind: "unavailable",
+                                  connectionId,
+                                  reason: disposition.reason,
+                                }),
+                              );
+                            }
+                            return disposition.kind === "stop"
+                              ? Stream.make(nextState)
+                              : Stream.make(nextState).pipe(Stream.concat(retryLater()));
+                          }),
+                        );
+
+                        return Stream.make(connecting).pipe(Stream.concat(attemptFrames));
+                      });
+
+                    return subscribeAttempt(true);
+                  }),
+                ),
+            }),
+          ),
+        );
+      }),
+    );
 
     return runtime
-      .atom(
-        followStreamInEnvironment(
-          transportEnvId,
-          Stream.suspend(() => {
-            nextConnectionOrdinal += 1;
-            const connectionId = `tasks:${nextConnectionOrdinal}`;
-            return followThreadTasksStream({
-              owner,
-              mode: target.mode,
-              connectionId,
-              initialState: retainedState,
-              retainCut: retainedState.cut !== null,
-              frames,
-            }).pipe(
-              Stream.map((next) => {
-                retainedState = next;
-                return next;
-              }),
-            );
-          }),
-        ),
-      )
-      .pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:live:${key}`));
+      .atom(followStreamInEnvironment(transportEnvId, sessionBoundStream))
+      .pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:live:${liveKey}`));
   });
 
   const gatedFamily = Atom.family((key: string) => {
@@ -611,6 +927,10 @@ export function createThreadTasksSubscriptionAtomFamily<R, E>(
 
     return Atom.make((get): ThreadTasksState => {
       const capabilities = get(options.capabilitiesAtom(transportEnvId));
+      const externalAuthority =
+        options.authorityKeyAtom === undefined
+          ? undefined
+          : get(options.authorityKeyAtom(transportEnvId));
       const loading = reduceThreadTasks(initialThreadTasksState, {
         kind: "connect",
         connectionId: "pending",
@@ -629,7 +949,7 @@ export function createThreadTasksSubscriptionAtomFamily<R, E>(
           reason: "unsupported",
         });
       }
-      const result = get(liveStreamFamily(key));
+      const result = get(liveStreamFamily(JSON.stringify([key, externalAuthority])));
       if (AsyncResult.isSuccess(result)) return result.value;
       if (AsyncResult.isFailure(result)) {
         return reduceThreadTasks(loading, {

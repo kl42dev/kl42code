@@ -530,6 +530,38 @@ export function subscribeDynamicWithSession<TTag extends EnvironmentSubscription
   );
 }
 
+export function subscribeInSession<TTag extends EnvironmentSubscriptionRpcTag>(
+  session: RpcSession,
+  tag: TTag,
+  input: EnvironmentRpcInput<TTag>,
+): Stream.Stream<
+  EnvironmentRpcStreamValue<TTag>,
+  EnvironmentRpcStreamFailure<TTag>,
+  EnvironmentSupervisor.EnvironmentSupervisor
+> {
+  const method = (
+    tag === WS_METHODS.subscribeServerConfig ? session.subscribeServerConfig : session.client[tag]
+  ) as (
+    input: EnvironmentRpcInput<TTag>,
+  ) => Stream.Stream<EnvironmentRpcStreamValue<TTag>, EnvironmentRpcStreamFailure<TTag>>;
+  return Stream.unwrap(
+    Effect.gen(function* () {
+      const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+      const observer = yield* EnvironmentRpcSubscriptionObserver;
+      const completeObservation = yield* observer.observe({
+        environmentId: supervisor.target.environmentId,
+        method: tag,
+        input,
+      });
+      return Stream.suspend(() => method(input)).pipe(Stream.ensuring(completeObservation));
+    }),
+  ).pipe(
+    Stream.withSpan("EnvironmentRpc.subscribeInSession", {
+      attributes: { "rpc.method": tag },
+    }),
+  );
+}
+
 export function subscribe<TTag extends EnvironmentSubscriptionRpcTag>(
   tag: TTag,
   input: EnvironmentRpcInput<TTag>,
