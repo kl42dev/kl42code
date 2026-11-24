@@ -9,11 +9,15 @@ import {
 import {
   AuthOrchestrationOperateScope,
   EnvironmentAuthorizationError,
+  THREAD_TOOLS_READ_METHOD,
+  ThreadToolsReadError,
   clientRpcRequiredScopes,
   authScopeRequiredResponse,
   type AuthEnvironmentScope,
   type EnvironmentId,
   type ClientGuardedRpcTag,
+  type ThreadToolsReadInput,
+  type ThreadToolsSnapshot,
   ORCHESTRATION_V2_WS_METHODS,
   WS_METHODS,
 } from "@t3tools/contracts";
@@ -604,3 +608,39 @@ export const runStream = <
   tag: TTag,
   input: EnvironmentRpcInput<TTag>,
 ) => runStreamGuarded(tag, input);
+
+type ThreadToolsRpcClient = {
+  readonly [THREAD_TOOLS_READ_METHOD]?: (
+    input: ThreadToolsReadInput,
+  ) => Effect.Effect<
+    ThreadToolsSnapshot,
+    ThreadToolsReadError | EnvironmentAuthorizationError | RpcClientError.RpcClientError
+  >;
+};
+
+/**
+ * Calls `orchestration.readThreadTools` on the active session once Package B wires it into
+ * `WsRpcGroup`, keeping raw RPC client access inside the shared RPC boundary.
+ */
+export const requestThreadToolsRead = Effect.fn("EnvironmentRpc.readThreadTools")(function* (
+  input: ThreadToolsReadInput,
+) {
+  const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+  yield* Effect.annotateCurrentSpan({
+    "environment.id": supervisor.target.environmentId,
+    "rpc.method": THREAD_TOOLS_READ_METHOD,
+  });
+  yield* authorizeRequest(THREAD_TOOLS_READ_METHOD, input);
+  const session = yield* currentSession();
+  const method = (session.client as unknown as ThreadToolsRpcClient)[THREAD_TOOLS_READ_METHOD];
+  if (typeof method !== "function") {
+    return yield* new ThreadToolsReadError({ threadId: input.threadId, reason: "unavailable" });
+  }
+  const observer = yield* EnvironmentRpcRequestObserver;
+  const completeObservation = yield* observer.observe({
+    environmentId: supervisor.target.environmentId,
+    environmentLabel: supervisor.target.label,
+    method: THREAD_TOOLS_READ_METHOD,
+  });
+  return yield* method(input).pipe(Effect.ensuring(completeObservation));
+});
