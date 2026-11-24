@@ -1,4 +1,6 @@
+import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
+import type { TeamHostWorkspaceView } from "@t3tools/client-runtime/relay/team-host-settings";
 import {
   describeThreadToolsCopy,
   describeThreadToolsError,
@@ -9,7 +11,12 @@ import {
   type PresentedThreadToolsSnapshot,
   type ThreadToolsReadState,
 } from "@t3tools/client-runtime/state/thread-tools";
-import type { ScopedThreadRef, ThreadToolsGroupId, ThreadToolsSnapshot } from "@t3tools/contracts";
+import type {
+  ScopedThreadRef,
+  ThreadId,
+  ThreadToolsGroupId,
+  ThreadToolsSnapshot,
+} from "@t3tools/contracts";
 import { useGT, useLocale, useMessages } from "gt-react";
 import { ChevronDownIcon } from "lucide-react";
 import { useId, useState, type ReactNode } from "react";
@@ -475,14 +482,19 @@ function getSnapshotFromState(state: ThreadToolsReadState): ThreadToolsSnapshot 
   return undefined;
 }
 
-export function DirectAgentToolsSection({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
+function DirectToolsDisclosure(props: {
+  readonly state: ThreadToolsReadState;
+  readonly expanded: boolean;
+  readonly onToggleExpanded: () => void;
+  readonly refresh: () => void;
+  readonly className?: string;
+}) {
   const gt = useGT();
   const resolve = useMessages();
   const locale = useLocale();
   const contentId = useId();
-  const [expanded, setExpanded] = useState(false);
   const [retryInFlight, setRetryInFlight] = useState(false);
-  const { state, refresh } = useWebAgentTools(threadRef, expanded);
+  const { state, expanded, onToggleExpanded, refresh, className } = props;
 
   const snapshot = expanded ? getSnapshotFromState(state) : undefined;
   const presented =
@@ -548,7 +560,9 @@ export function DirectAgentToolsSection({ threadRef }: { readonly threadRef: Sco
   }
 
   return (
-    <section className="space-y-3 border-b border-border px-4 py-4 last:border-b-0">
+    <section
+      className={cn("space-y-3 border-b border-border px-4 py-4 last:border-b-0", className)}
+    >
       <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
         <h2 className="min-w-0 flex-1 text-sm font-semibold">
           <button
@@ -557,7 +571,7 @@ export function DirectAgentToolsSection({ threadRef }: { readonly threadRef: Sco
             aria-controls={contentId}
             onClick={() => {
               setRetryInFlight(false);
-              setExpanded((open) => !open);
+              onToggleExpanded();
             }}
             className="flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-sm text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
@@ -632,6 +646,43 @@ export function DirectAgentToolsSection({ threadRef }: { readonly threadRef: Sco
         </div>
       ) : null}
     </section>
+  );
+}
+
+export function DirectAgentToolsSection({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
+  const [expanded, setExpanded] = useState(false);
+  const { state, refresh } = useWebAgentTools(threadRef, expanded);
+
+  return (
+    <DirectToolsDisclosure
+      state={state}
+      expanded={expanded}
+      onToggleExpanded={() => setExpanded((open) => !open)}
+      refresh={refresh}
+    />
+  );
+}
+
+export function TeamHostAgentToolsSection({
+  workspace,
+  threadId,
+}: {
+  readonly workspace: TeamHostWorkspaceView;
+  readonly threadId: ThreadId;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const atom = workspace.tools(threadId, expanded);
+  const state = useAtomValue(atom);
+  const refresh = useAtomRefresh(atom);
+
+  return (
+    <DirectToolsDisclosure
+      state={state}
+      expanded={expanded}
+      onToggleExpanded={() => setExpanded((open) => !open)}
+      refresh={refresh}
+      className="rounded-lg border border-border px-3 py-3"
+    />
   );
 }
 

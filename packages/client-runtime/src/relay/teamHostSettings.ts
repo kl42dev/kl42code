@@ -27,6 +27,7 @@ import {
   type TeamHostTarget,
 } from "../connection/teamHostConnections.ts";
 import { createRuntimeCommand, runAtomCommand } from "../state/runtime.ts";
+import { createTeamHostThreadToolsAtoms } from "../state/threadTools.ts";
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
 import { wsConnectMyTeamsAtom } from "./wsConnectRelayStore.ts";
 import {
@@ -167,13 +168,39 @@ export function createTeamHostSettings<R, E>(
   });
   let nextWorkspaceKey = 0;
   function makeHandleState(handle: TeamHostConnection) {
-    const createWorkspace = (profile: TeamHostProfile) => ({
-      key: ++nextWorkspaceKey,
-      profile,
-      shell: runtime.atom(handle.follow(teamHostShell)),
-      thread: Atom.family((id: ThreadId) => runtime.atom(handle.follow(teamHostThread(id)))),
-    });
-    return runtime.atom(
+    let handleAtom!: Atom.Atom<
+      AsyncResult.AsyncResult<
+        {
+          readonly state: TeamHostConnectionState;
+          readonly route: { readonly label: string; readonly origin: string } | null;
+          readonly workspace: ReturnType<typeof createWorkspace> | null;
+        },
+        unknown
+      >
+    >;
+    const connectionStateAtom = Atom.make(
+      (get) => AsyncResult.getOrElse(get(handleAtom), () => null)?.state ?? null,
+    );
+    const createWorkspace = (profile: TeamHostProfile) => {
+      const key = ++nextWorkspaceKey;
+      const shell = runtime.atom(handle.follow(teamHostShell));
+      const thread = Atom.family((id: ThreadId) => runtime.atom(handle.follow(teamHostThread(id))));
+      const tools = createTeamHostThreadToolsAtoms(runtime, {
+        workspaceKey: key,
+        handle,
+        connectionStateAtom,
+        shellAtom: shell,
+        threadAtom: thread,
+      });
+      return {
+        key,
+        profile,
+        shell,
+        thread,
+        tools: tools.toolsAtom,
+      };
+    };
+    handleAtom = runtime.atom(
       handle.state.pipe(
         Stream.mapEffect((state) =>
           state.access === null
@@ -198,6 +225,7 @@ export function createTeamHostSettings<R, E>(
         ),
       ),
     );
+    return handleAtom;
   }
   const stateByHandle = new WeakMap<TeamHostConnection, ReturnType<typeof makeHandleState>>();
   const handleState = (handle: TeamHostConnection) => {

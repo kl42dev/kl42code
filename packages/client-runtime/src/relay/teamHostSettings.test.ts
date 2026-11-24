@@ -1,8 +1,13 @@
 import {
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ORCHESTRATION_V2_WS_METHODS,
+  THREAD_TOOLS_READ_METHOD,
   type OrchestrationV2Command,
   type OrchestrationV2ShellStreamItem,
+  type ServerConfig,
+  type ThreadToolsReadInput,
+  type ThreadToolsSnapshot,
 } from "@t3tools/contracts";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -35,6 +40,7 @@ import {
   v2ShellSnapshot,
   v2ThreadId,
 } from "../state/orchestrationV2TestFixtures.ts";
+import { threadToolsReadFixtures } from "../state/threadToolsFixtures.ts";
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
 import { createTeamHostSettings } from "./teamHostSettings.ts";
 import { teamHostShell } from "./teamHostWorkspace.ts";
@@ -67,6 +73,12 @@ const firstConnection: TeamHostConnectionState = {
 
 const makeLiveHost = Effect.fn("TestTeamHostSettings.makeLiveHost")(function* (
   shell: ReadonlyArray<OrchestrationV2ShellStreamItem> = [],
+  options?: {
+    readonly serverConfig?: ServerConfig;
+    readonly readThreadTools?: (
+      input: ThreadToolsReadInput,
+    ) => Effect.Effect<ThreadToolsSnapshot, RpcClientError.RpcClientError>;
+  },
 ) {
   const dispatch = vi.fn(
     (_generation: number, _command: OrchestrationV2Command) =>
@@ -75,6 +87,11 @@ const makeLiveHost = Effect.fn("TestTeamHostSettings.makeLiveHost")(function* (
         RpcClientError.RpcClientError
       >,
   );
+  const readToolsCalls: Array<{
+    readonly generation: number;
+    readonly input: ThreadToolsReadInput;
+  }> = [];
+  let initialConfigCalls = 0;
   const origin = target.origins[0]!;
   const route: TeamHostConnectionTarget = {
     _tag: "TeamHostConnectionTarget",
@@ -129,8 +146,21 @@ const makeLiveHost = Effect.fn("TestTeamHostSettings.makeLiveHost")(function* (
             [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: (command: OrchestrationV2Command) =>
               dispatch(state.connection.generation, command),
             [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: () => Stream.fromIterable(shell),
+            ...(options?.readThreadTools
+              ? {
+                  [THREAD_TOOLS_READ_METHOD]: (input: ThreadToolsReadInput) => {
+                    readToolsCalls.push({ generation: state.connection.generation, input });
+                    return options.readThreadTools!(input);
+                  },
+                }
+              : {}),
           } as unknown as RpcSession["client"],
-          initialConfig: Effect.die("Unexpected initial config"),
+          initialConfig: options?.serverConfig
+            ? Effect.sync(() => {
+                initialConfigCalls += 1;
+                return options.serverConfig!;
+              })
+            : Effect.die("Unexpected initial config"),
           subscribeServerConfig: () => Stream.never,
           ready: Effect.void,
           probe: Effect.void,
@@ -141,10 +171,21 @@ const makeLiveHost = Effect.fn("TestTeamHostSettings.makeLiveHost")(function* (
     );
   });
   yield* setLive(firstConnection);
-  return { dispatch, supervisor, setLive };
+  return {
+    dispatch,
+    readToolsCalls,
+    getInitialConfigCalls: () => initialConfigCalls,
+    supervisor,
+    setLive,
+  };
 });
 
-const setup = Effect.fn("TestTeamHostSettings.setup")(function* () {
+const setup = Effect.fn("TestTeamHostSettings.setup")(function* (options?: {
+  readonly serverConfig?: ServerConfig;
+  readonly readThreadTools?: (
+    input: ThreadToolsReadInput,
+  ) => Effect.Effect<ThreadToolsSnapshot, RpcClientError.RpcClientError>;
+}) {
   const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (registry) =>
     Effect.sync(() => registry.dispose()),
   );
@@ -155,7 +196,7 @@ const setup = Effect.fn("TestTeamHostSettings.setup")(function* () {
     onUnauthorized: () => undefined,
   } satisfies ManagedRelaySession;
   registry.set(managedRelaySessionAtom, session);
-  const live = yield* makeLiveHost();
+  const live = yield* makeLiveHost([], options);
   const environment = yield* Layer.build(
     Layer.merge(
       Layer.succeed(EnvironmentSupervisor, live.supervisor),
@@ -495,5 +536,133 @@ describe("team host settings", () => {
         const connected = yield* when((view) => view.rows[0]?.handle !== undefined);
         expect(settings.workspace(registry, connected.rows[0]!)?.teamLabel).toBeNull();
       }),
+  );
+
+  it.effect(
+    "reads thread tools lazily for viewer and trusted-operator profiles, gates legacy servers, and drops live state on disconnect or close",
+    () =>
+      Effect.gen(function* () {
+        const snapshot: ThreadToolsSnapshot = {
+          ...threadToolsReadFixtures.scopedDirect.state.snapshot,
+          threadId: v2ThreadId,
+        };
+        const serverConfig = {
+          environment: {
+            capabilities: { threadToolsReadVersion: 1 },
+          },
+          settings: DEFAULT_SERVER_SETTINGS,
+        } as unknown as ServerConfig;
+        const {
+          registry,
+          settings,
+          setConnection,
+          closed,
+          when,
+          waitForDirectory,
+          readToolsCalls,
+          getInitialConfigCalls,
+        } = yield* setup({
+          serverConfig,
+          readThreadTools: () => Effect.succeed(snapshot),
+        });
+        const listed = (yield* waitForDirectory()).rows[0]!;
+        yield* Effect.promise(() => settings.connect(registry, listed.target));
+        const viewerRow = (yield* when((view) => view.rows[0]?.activeProfile === "viewer"))
+          .rows[0]!;
+        const viewerWorkspace = settings.workspace(registry, viewerRow)!;
+
+        // Collapsed tools must cause zero initialConfig reads and zero RPCs.
+        const collapsedAtom = viewerWorkspace.tools(v2ThreadId, false);
+        yield* AtomRegistry.mount(registry, collapsedAtom);
+        expect(registry.get(collapsedAtom)).toEqual({ status: "collapsed" });
+        expect(getInitialConfigCalls()).toBe(0);
+        expect(readToolsCalls).toHaveLength(0);
+
+        // Expanding on viewer reads once through handle.run with Team Host authorization.
+        const viewerExpandedAtom = viewerWorkspace.tools(v2ThreadId, true);
+        const unmountViewer = registry.mount(viewerExpandedAtom);
+        const viewerReady = yield* AtomRegistry.toStream(registry, viewerExpandedAtom).pipe(
+          Stream.filter((state) => state.status === "ready"),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        expect(viewerReady.status).toBe("ready");
+        if (viewerReady.status === "ready") {
+          expect(viewerReady.snapshot.provider).toEqual({ visibility: "restricted" });
+        }
+        expect(readToolsCalls).toEqual([{ generation: 1, input: { threadId: v2ThreadId } }]);
+
+        // Dropping transport leaves live ready state immediately without firing a wire call.
+        yield* setConnection({
+          ...firstConnection,
+          access: null,
+          connection: { ...firstConnection.connection, phase: "connecting" },
+        });
+        const disconnectedState = yield* AtomRegistry.toStream(registry, viewerExpandedAtom).pipe(
+          Stream.filter((state) => state.status !== "ready"),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        expect(disconnectedState.status).toBe("error");
+        expect(readToolsCalls).toHaveLength(1);
+        unmountViewer();
+
+        // Upgrading to trusted-operator gets a fresh workspace & tools slot and reads once.
+        yield* setConnection({
+          ...firstConnection,
+          access: operatorAccess,
+          connection: { ...firstConnection.connection, generation: 2 },
+        });
+        const operatorRow = (yield* when(
+          (view) => view.rows[0]?.activeProfile === "trusted-operator",
+        )).rows[0]!;
+        const operatorWorkspace = settings.workspace(registry, operatorRow)!;
+        const operatorExpandedAtom = operatorWorkspace.tools(v2ThreadId, true);
+        const unmountOperator = registry.mount(operatorExpandedAtom);
+        const operatorReady = yield* AtomRegistry.toStream(registry, operatorExpandedAtom).pipe(
+          Stream.filter((state) => state.status === "ready"),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        expect(operatorReady.status).toBe("ready");
+        expect(readToolsCalls).toHaveLength(2);
+        expect(readToolsCalls[1]).toEqual({ generation: 2, input: { threadId: v2ThreadId } });
+
+        // Closing the Team Host handle drops cached tools data immediately.
+        yield* setConnection(closed);
+        const closedState = yield* AtomRegistry.toStream(registry, operatorExpandedAtom).pipe(
+          Stream.filter((state) => state.status === "forbidden"),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        expect(closedState).toEqual({ status: "forbidden" });
+        unmountOperator();
+      }),
+  );
+
+  it.effect("gates legacy team host servers without threadToolsReadVersion", () =>
+    Effect.gen(function* () {
+      const legacyConfig = {
+        environment: { capabilities: {} },
+        settings: DEFAULT_SERVER_SETTINGS,
+      } as unknown as ServerConfig;
+      const { registry, settings, when, waitForDirectory, readToolsCalls } = yield* setup({
+        serverConfig: legacyConfig,
+        readThreadTools: () => Effect.die("Unexpected readThreadTools on legacy team host"),
+      });
+      const listed = (yield* waitForDirectory()).rows[0]!;
+      yield* Effect.promise(() => settings.connect(registry, listed.target));
+      const viewerRow = (yield* when((view) => view.rows[0]?.activeProfile === "viewer")).rows[0]!;
+      const workspace = settings.workspace(registry, viewerRow)!;
+      const expandedAtom = workspace.tools(v2ThreadId, true);
+      yield* AtomRegistry.mount(registry, expandedAtom);
+      const state = yield* AtomRegistry.toStream(registry, expandedAtom).pipe(
+        Stream.filter((entry) => entry.status === "unsupported"),
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      );
+      expect(state).toEqual({ status: "unsupported" });
+      expect(readToolsCalls).toHaveLength(0);
+    }),
   );
 });

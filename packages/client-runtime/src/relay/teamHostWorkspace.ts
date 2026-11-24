@@ -25,6 +25,7 @@ import {
 } from "../rpc/client.ts";
 import { applyOrchestrationV2ProjectionEvent } from "../state/orchestrationV2Projection.ts";
 import { applyShellStreamEvent, mergeShellSnapshotProjects } from "../state/shellReducer.ts";
+import type { ThreadToolsReadState } from "../state/threadToolsFixtures.ts";
 
 export type TeamHostWorkspacePhase =
   | "available"
@@ -49,6 +50,7 @@ export interface TeamHostWorkspaceView {
   readonly thread: (
     id: ThreadId,
   ) => Atom.Atom<AsyncResult.AsyncResult<OrchestrationV2ThreadProjection | null, unknown>>;
+  readonly tools: (id: ThreadId, expanded: boolean) => Atom.Atom<ThreadToolsReadState>;
   readonly send:
     | ((
         thread: OrchestrationV2ThreadProjection["thread"],

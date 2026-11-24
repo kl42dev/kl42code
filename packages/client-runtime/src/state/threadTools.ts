@@ -1,14 +1,17 @@
 import {
   AuthOrchestrationReadScope,
   EnvironmentAuthorizationError,
+  EnvironmentId,
   PROVIDER_DISPLAY_NAMES,
   ProviderDriverKind,
   ThreadToolsReadCapabilities,
   ThreadToolsReadError,
   ToolkitPolicySummary,
+  WS_METHODS,
   type AuthSessionState,
-  type EnvironmentId,
   type ExecutionEnvironmentCapabilities,
+  type OrchestrationV2ShellSnapshot,
+  type OrchestrationV2ThreadProjection,
   type ProjectId,
   type ScopedThreadRef,
   type ServerConfig,
@@ -31,10 +34,24 @@ import type { RpcClientError } from "effect/rpc";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
-import type { PreparedConnection } from "../connection/model.ts";
+import {
+  ConnectionBlockedError,
+  type ConnectionAttemptError,
+  type PreparedConnection,
+} from "../connection/model.ts";
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
-import { isAuthorizationFailure, isRpcClientError, requestThreadToolsRead } from "../rpc/client.ts";
+import type {
+  TeamHostConnection,
+  TeamHostConnectionState,
+} from "../connection/teamHostConnections.ts";
+import {
+  getInitialServerConfig,
+  isAuthorizationFailure,
+  isRpcClientError,
+  requestThreadToolsRead,
+  subscribe,
+} from "../rpc/client.ts";
 import type { EnvironmentThreadShell, ThreadStructure } from "./models.ts";
 import {
   environmentSessionGenerationAtom,
@@ -42,6 +59,10 @@ import {
   provideAtomRuntime,
   provideSessionRpcPermissionGuard,
 } from "./runtime.ts";
+import {
+  applyServerConfigProjection,
+  type ServerConfigProjection,
+} from "./serverConfigProjection.ts";
 import { sessionDeniesScope } from "./session.ts";
 import type {
   ThreadToolsCopyKey,
@@ -63,9 +84,10 @@ export type ThreadWithToolkitPolicySummary = {
 };
 
 export interface ThreadToolsDirectContext {
-  readonly capability: "unknown" | "supported" | "unsupported";
+  readonly capability: "unknown" | "supported" | "unsupported" | "unavailable";
   readonly grant: "unknown" | "allowed" | "forbidden";
   readonly grantGeneration: number;
+  readonly transportConnected?: boolean | undefined;
   readonly attachmentSignature: string;
   readonly attachmentGeneration?: number | undefined;
   readonly summary?: ToolkitPolicySummary | undefined;
@@ -92,6 +114,7 @@ export type ThreadToolsReadFn<E = ThreadToolsReadFailure> = (
 const isToolkitPolicySummary = Schema.is(ToolkitPolicySummary);
 const isThreadToolsReadError = Schema.is(ThreadToolsReadError);
 const isEnvironmentAuthorizationError = Schema.is(EnvironmentAuthorizationError);
+const isConnectionBlockedError = Schema.is(ConnectionBlockedError);
 
 const COLLAPSED_STATE = Object.freeze({ status: "collapsed" as const });
 const COLLAPSED_ATOM = Atom.make<ThreadToolsReadState>(COLLAPSED_STATE).pipe(
@@ -263,7 +286,11 @@ function mapReadErrorReason(cause: Cause.Cause<unknown>): ThreadToolsReadError["
 function isAuthErrorCause(cause: Cause.Cause<unknown>): boolean {
   if (isAuthorizationFailure(cause)) return true;
   const error = Option.getOrNull(Cause.findErrorOption(cause));
-  return isEnvironmentAuthorizationError(error);
+  if (isEnvironmentAuthorizationError(error)) return true;
+  return (
+    isConnectionBlockedError(error) &&
+    (error.reason === "permission" || error.reason === "authentication")
+  );
 }
 
 interface DestinationSlot<E> {
@@ -503,18 +530,27 @@ export function createThreadToolsAtoms<E = ThreadToolsReadFailure>(options: {
         slot.state = { status: "unsupported" };
         return slot.state;
       }
-      if (context.capability === "unknown") {
-        cancelActiveFiber(slot);
-        slot.lastSnapshot = undefined;
-        slot.hasStartedFetch = false;
-        slot.state = { status: "loading" };
-        return slot.state;
-      }
       if (context.grant === "forbidden") {
         cancelActiveFiber(slot);
         slot.lastSnapshot = undefined;
         slot.hasStartedFetch = false;
         slot.state = { status: "forbidden" };
+        return slot.state;
+      }
+      if (context.transportConnected === false || context.capability === "unavailable") {
+        cancelActiveFiber(slot);
+        slot.hasStartedFetch = false;
+        slot.state =
+          slot.lastSnapshot !== undefined
+            ? { status: "error", reason: "unavailable", previous: slot.lastSnapshot }
+            : { status: "error", reason: "unavailable" };
+        return slot.state;
+      }
+      if (context.capability === "unknown") {
+        cancelActiveFiber(slot);
+        slot.lastSnapshot = undefined;
+        slot.hasStartedFetch = false;
+        slot.state = { status: "loading" };
         return slot.state;
       }
       if (context.grant === "unknown") {
@@ -732,6 +768,195 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
         (count) => count + 1,
       );
     },
+  };
+}
+
+const teamHostServerConfigStream = subscribe(WS_METHODS.subscribeServerConfig, {}).pipe(
+  Stream.scan(
+    (): Option.Option<ServerConfigProjection> => Option.none(),
+    (projection, event) => applyServerConfigProjection(projection, event),
+  ),
+  Stream.map(Option.getOrNull),
+  Stream.changes,
+);
+
+export function createTeamHostThreadToolsAtoms<R, E>(
+  runtime: Atom.AtomRuntime<R, E>,
+  options: {
+    readonly workspaceKey: number;
+    readonly handle: TeamHostConnection;
+    readonly connectionStateAtom: Atom.Atom<TeamHostConnectionState | null>;
+    readonly shellAtom: Atom.Atom<
+      AsyncResult.AsyncResult<OrchestrationV2ShellSnapshot | null, unknown>
+    >;
+    readonly threadAtom: (
+      threadId: ThreadId,
+    ) => Atom.Atom<AsyncResult.AsyncResult<OrchestrationV2ThreadProjection | null, unknown>>;
+    readonly read?: ThreadToolsReadFn<ThreadToolsReadFailure | ConnectionAttemptError | E>;
+  },
+) {
+  const destinationId = EnvironmentId.make(`team-host:${options.workspaceKey}`);
+
+  const initialConfigByGenerationAtom = Atom.family((generation: number) =>
+    runtime
+      .atom(options.handle.run(getInitialServerConfig()))
+      .pipe(
+        Atom.setIdleTTL(0),
+        Atom.withLabel(`thread-tools:team-host-config:${options.workspaceKey}:${generation}`),
+      ),
+  );
+
+  const liveServerConfigAtom = runtime
+    .atom(options.handle.follow(teamHostServerConfigStream))
+    .pipe(
+      Atom.setIdleTTL(0),
+      Atom.withLabel(`thread-tools:team-host-config-stream:${options.workspaceKey}`),
+    );
+
+  let grantGeneration = 0;
+  let lastGrantFingerprint: string | null = null;
+  const grantStateAtom = Atom.make((get) => {
+    const state = get(options.connectionStateAtom);
+    if (state === null) {
+      return {
+        grant: "unknown" as const,
+        grantGeneration,
+        transportConnected: true,
+        connectionGeneration: null as number | null,
+      };
+    }
+    if (state.closed) {
+      const fingerprint = "closed";
+      if (fingerprint !== lastGrantFingerprint) {
+        lastGrantFingerprint = fingerprint;
+        grantGeneration += 1;
+      }
+      return {
+        grant: "forbidden" as const,
+        grantGeneration,
+        transportConnected: false,
+        connectionGeneration: null as number | null,
+      };
+    }
+    const lastFailure = state.connection.lastFailure;
+    const permissionDenied =
+      lastFailure?.reason === "permission" || lastFailure?.reason === "authentication";
+    if (state.access === null) {
+      if (permissionDenied) {
+        const fingerprint = "denied";
+        if (fingerprint !== lastGrantFingerprint) {
+          lastGrantFingerprint = fingerprint;
+          grantGeneration += 1;
+        }
+        return {
+          grant: "forbidden" as const,
+          grantGeneration,
+          transportConnected: false,
+          connectionGeneration: null as number | null,
+        };
+      }
+      return {
+        grant: "allowed" as const,
+        grantGeneration,
+        transportConnected: false,
+        connectionGeneration: null as number | null,
+      };
+    }
+    const permissions = state.access.permissions;
+    const hasRead = permissions.includes(AuthOrchestrationReadScope);
+    const fingerprint = `${state.connection.generation}:${state.access.profile}:${state.access.expiresAtEpochMs}:${[...permissions].sort().join(",")}`;
+    if (fingerprint !== lastGrantFingerprint) {
+      lastGrantFingerprint = fingerprint;
+      grantGeneration += 1;
+    }
+    return {
+      grant: (hasRead ? "allowed" : "forbidden") as ThreadToolsDirectContext["grant"],
+      grantGeneration,
+      transportConnected: state.connection.phase === "connected",
+      connectionGeneration: state.connection.generation,
+    };
+  }).pipe(
+    Atom.setIdleTTL(0),
+    Atom.withLabel(`thread-tools:team-host-grant:${options.workspaceKey}`),
+  );
+
+  const contextAtom = Atom.family((threadId: ThreadId) => {
+    const threadAtom = options.threadAtom(threadId);
+    return Atom.make((get): ThreadToolsDirectContext => {
+      const { grant, grantGeneration, transportConnected, connectionGeneration } =
+        get(grantStateAtom);
+      const projection = AsyncResult.getOrElse(get(threadAtom), () => null);
+      const shellSnapshot = AsyncResult.getOrElse(get(options.shellAtom), () => null);
+      const shellThread =
+        shellSnapshot?.threads.find((candidate) => candidate.id === threadId) ?? null;
+
+      let capability: ThreadToolsDirectContext["capability"] = "unknown";
+      let effectiveGrant = grant;
+      let serverConfig: ServerConfig | null = null;
+
+      if (grant === "allowed" && transportConnected && connectionGeneration !== null) {
+        const streamConfig = AsyncResult.getOrElse(get(liveServerConfigAtom), () => null)?.config;
+        if (streamConfig !== undefined) {
+          serverConfig = streamConfig;
+        } else {
+          const initialResult = get(initialConfigByGenerationAtom(connectionGeneration));
+          if (initialResult._tag === "Success") {
+            serverConfig = initialResult.value;
+          } else if (initialResult._tag === "Failure") {
+            if (isAuthErrorCause(initialResult.cause)) {
+              effectiveGrant = "forbidden";
+            } else {
+              capability = "unavailable";
+            }
+          }
+        }
+        if (serverConfig !== null) {
+          capability = supportsThreadToolsRead(serverConfig.environment.capabilities)
+            ? "supported"
+            : "unsupported";
+        }
+      }
+
+      const projectId = projection?.thread.projectId ?? shellThread?.projectId ?? null;
+      return {
+        capability,
+        grant: effectiveGrant,
+        grantGeneration,
+        transportConnected,
+        attachmentSignature: deriveThreadToolsAttachmentSignature(projection, shellThread),
+        summary:
+          selectThreadToolkitPolicySummary(projection?.thread) ??
+          selectThreadToolkitPolicySummary(shellThread),
+        settingsSignature: deriveThreadToolsSettingsSignature(
+          serverConfig === null
+            ? null
+            : {
+                capabilities: serverConfig.environment.capabilities,
+                settings: serverConfig.settings,
+              },
+          projectId,
+        ),
+      };
+    }).pipe(
+      Atom.setIdleTTL(0),
+      Atom.withLabel(`thread-tools:team-host-context:${options.workspaceKey}:${threadId}`),
+    );
+  });
+
+  const defaultRead: ThreadToolsReadFn<ThreadToolsReadFailure | ConnectionAttemptError | E> = (
+    { input },
+    registry,
+  ) =>
+    options.handle.run(requestThreadToolsRead(input)).pipe(provideAtomRuntime(registry, runtime));
+
+  const atoms = createThreadToolsAtoms({
+    contextAtom: (_envId, threadId) => contextAtom(threadId),
+    read: options.read ?? defaultRead,
+  });
+
+  return {
+    toolsAtom: (threadId: ThreadId, expanded: boolean): Atom.Atom<ThreadToolsReadState> =>
+      atoms.directAtom({ environmentId: destinationId, threadId, expanded }),
   };
 }
 
