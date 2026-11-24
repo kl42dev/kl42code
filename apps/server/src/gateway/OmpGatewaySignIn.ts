@@ -16,6 +16,7 @@ import {
   type OmpGatewayAccountSnapshot,
   type OmpGatewayAuthAuthorizeInfo,
   type OmpGatewayAuthFailureCode,
+  type OmpGatewayDeadlineFactory,
   type OmpGatewayExchangeError,
   type OmpGatewayExchangeReply,
   type OmpGatewayExchangeRequest,
@@ -206,6 +207,7 @@ export interface OmpGatewaySignInOptions {
   readonly controlTimeoutMs?: number;
   readonly startupTimeoutMs?: number;
   readonly authTimeoutMs?: number;
+  readonly deadlineFactory?: OmpGatewayDeadlineFactory;
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -786,6 +788,9 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
           ...(options.controlTimeoutMs === undefined
             ? {}
             : { controlTimeoutMs: options.controlTimeoutMs }),
+          ...(options.deadlineFactory === undefined
+            ? {}
+            : { deadlineFactory: options.deadlineFactory }),
         }).pipe(
           Scope.provide(childScope),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),

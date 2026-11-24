@@ -38,7 +38,20 @@ import {
 const STARTUP_TIMEOUT_MS = 15_000;
 const CONTROL_TIMEOUT_MS = 15_000;
 const DEFAULT_DRAIN_TIMEOUT_MS = 15_000;
-const TERMINATION_GRACE = Duration.seconds(1);
+const TERMINATION_GRACE_MS = 1_000;
+
+export type OmpGatewayDeadlineKind =
+  | "startup"
+  | "control"
+  | "drain"
+  | "header"
+  | "idle"
+  | "terminate-grace";
+
+export type OmpGatewayDeadlineFactory = (
+  kind: OmpGatewayDeadlineKind,
+  ms: number,
+) => Effect.Effect<void> | undefined;
 
 const ALLOWED_HOST_ENV_KEYS: ReadonlyArray<string> = [
   "PATH",
@@ -236,6 +249,7 @@ export interface OmpGatewayProcessSpawnOptions {
   readonly expectedProvenance?: OmpGatewayExpectedProvenance;
   readonly startupTimeoutMs?: number;
   readonly controlTimeoutMs?: number;
+  readonly deadlineFactory?: OmpGatewayDeadlineFactory;
 }
 
 export type OmpGatewayAuthStartResult =
@@ -448,13 +462,28 @@ interface ActiveAuthFlowState {
   settled: boolean;
 }
 
+const withDeadline = <A, E, R, E2, R2>(
+  effect: Effect.Effect<A, E, R>,
+  deadline: Effect.Effect<void>,
+  onTimeout: () => Effect.Effect<never, E2, R2>,
+): Effect.Effect<A, E | E2, R | R2> =>
+  Effect.raceFirst(
+    Effect.map(effect, (value) => ({ _tag: "ok" as const, value })),
+    Effect.as(deadline, { _tag: "timeout" as const }),
+  ).pipe(
+    Effect.flatMap((outcome) =>
+      outcome._tag === "ok" ? Effect.succeed(outcome.value) : onTimeout(),
+    ),
+  );
+
 const terminateGatewayProcess = Effect.fn("OmpGatewayProcess.terminateProcess")(function* (
   kill: (signal: NodeJS.Signals) => boolean,
   hasExited: () => boolean,
+  graceWait: Effect.Effect<void>,
 ) {
   if (hasExited()) return;
   if (!kill("SIGTERM")) return;
-  yield* Effect.sleep(TERMINATION_GRACE);
+  yield* graceWait;
   if (hasExited()) return;
   kill("SIGKILL");
 });
@@ -570,10 +599,17 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
     yield* taskkill.exitCode;
   }).pipe(Effect.scoped, Effect.ignore);
 
+  const awaitDeadline = (kind: OmpGatewayDeadlineKind, ms: number): Effect.Effect<void> =>
+    options.deadlineFactory?.(kind, ms) ?? Effect.sleep(Duration.millis(ms));
+
   const terminateProcess =
     platform === "win32"
       ? terminateWindowsTree
-      : terminateGatewayProcess(killProcessGroup, hasExited);
+      : terminateGatewayProcess(
+          killProcessGroup,
+          hasExited,
+          awaitDeadline("terminate-grace", TERMINATION_GRACE_MS),
+        );
 
   yield* Scope.addFinalizer(scope, terminateProcess.pipe(Effect.ignore, Effect.uninterruptible));
 
@@ -993,6 +1029,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
     readonly flowId?: string;
     readonly buildFrame: (requestId: string) => OmpGatewayParentFrame;
     readonly timeoutMs?: number;
+    readonly deadlineKind?: OmpGatewayDeadlineKind;
   }): Effect.fn.Return<OmpGatewayChildFrame, OmpGatewayProcessError> {
     const requestId = yield* nextRequestId("ctl");
     const deferred = yield* Deferred.make<OmpGatewayChildFrame, OmpGatewayProcessError>();
@@ -1005,13 +1042,11 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       Effect.tapError(() => Effect.sync(() => pendingControls.delete(requestId))),
     );
     const timeoutMs = input.timeoutMs ?? options.controlTimeoutMs ?? CONTROL_TIMEOUT_MS;
-    return yield* Effect.raceFirst(Deferred.await(deferred), Deferred.await(transportDown)).pipe(
-      Effect.timeoutOrElse({
-        duration: Duration.millis(timeoutMs),
-        orElse: () => Effect.fail(new OmpGatewayProcessError({ reason: "request-timeout" })),
-      }),
-      Effect.ensuring(Effect.sync(() => pendingControls.delete(requestId))),
-    );
+    return yield* withDeadline(
+      Effect.raceFirst(Deferred.await(deferred), Deferred.await(transportDown)),
+      awaitDeadline(input.deadlineKind ?? "control", timeoutMs),
+      () => Effect.fail(new OmpGatewayProcessError({ reason: "request-timeout" })),
+    ).pipe(Effect.ensuring(Effect.sync(() => pendingControls.delete(requestId))));
   });
 
   // Immediately initiate the versioned hello -> ready handshake bound to this child generation.
@@ -1025,23 +1060,23 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
     allowedModel: OMP_GATEWAY_PROTOCOL.targetModel,
   });
 
-  const readyInfo = yield* Effect.raceFirst(
-    Deferred.await(readyDeferred),
-    Deferred.await(exitDeferred).pipe(
-      Effect.flatMap((code) =>
-        Effect.fail(
-          new OmpGatewayProcessError({
-            reason: "incompatible-protocol",
-            exitCode: code,
-          }),
+  const readyInfo = yield* withDeadline(
+    Effect.raceFirst(
+      Deferred.await(readyDeferred),
+      Deferred.await(exitDeferred).pipe(
+        Effect.flatMap((code) =>
+          Effect.fail(
+            new OmpGatewayProcessError({
+              reason: "incompatible-protocol",
+              exitCode: code,
+            }),
+          ),
         ),
       ),
     ),
+    awaitDeadline("startup", options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS),
+    () => Effect.fail(new OmpGatewayProcessError({ reason: "handshake-timeout" })),
   ).pipe(
-    Effect.timeoutOrElse({
-      duration: Duration.millis(options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS),
-      orElse: () => Effect.fail(new OmpGatewayProcessError({ reason: "handshake-timeout" })),
-    }),
     Effect.tapError(() =>
       Effect.logDebug("Managed OMP gateway handshake failed.", {
         childGeneration: options.childGeneration,
@@ -1308,13 +1343,35 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       ),
     );
 
-    const headers = yield* Effect.raceFirst(
-      Deferred.await(exchangeState.headersDeferred),
-      Deferred.await(transportDown),
-    ).pipe(
-      Effect.timeoutOrElse({
-        duration: Duration.millis(headerDeadlineMs),
-        orElse: () =>
+    const headers = yield* withDeadline(
+      Effect.raceFirst(
+        Deferred.await(exchangeState.headersDeferred),
+        Deferred.await(transportDown),
+      ),
+      awaitDeadline("header", headerDeadlineMs),
+      () =>
+        Effect.suspend(() => {
+          exchangeState.settled = true;
+          activeExchanges.delete(input.exchangeId);
+          return cancelExchangeFrame(input.exchangeId, "timeout").pipe(
+            Effect.andThen(
+              Effect.fail(
+                new OmpGatewayExchangeError({
+                  exchangeId: input.exchangeId,
+                  phase: "pre-headers",
+                  code: "header-timeout" satisfies OmpGatewayExchangeErrorCode,
+                }),
+              ),
+            ),
+          );
+        }),
+    );
+
+    if (headers.contentType === "application/json") {
+      const jsonFrame = yield* withDeadline(
+        Effect.raceFirst(Deferred.await(exchangeState.jsonDeferred), Deferred.await(transportDown)),
+        awaitDeadline("idle", idleDeadlineMs),
+        () =>
           Effect.suspend(() => {
             exchangeState.settled = true;
             activeExchanges.delete(input.exchangeId);
@@ -1323,40 +1380,13 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
                 Effect.fail(
                   new OmpGatewayExchangeError({
                     exchangeId: input.exchangeId,
-                    phase: "pre-headers",
-                    code: "header-timeout" satisfies OmpGatewayExchangeErrorCode,
+                    phase: "streaming",
+                    code: "idle-timeout" satisfies OmpGatewayExchangeErrorCode,
                   }),
                 ),
               ),
             );
           }),
-      }),
-    );
-
-    if (headers.contentType === "application/json") {
-      const jsonFrame = yield* Effect.raceFirst(
-        Deferred.await(exchangeState.jsonDeferred),
-        Deferred.await(transportDown),
-      ).pipe(
-        Effect.timeoutOrElse({
-          duration: Duration.millis(idleDeadlineMs),
-          orElse: () =>
-            Effect.suspend(() => {
-              exchangeState.settled = true;
-              activeExchanges.delete(input.exchangeId);
-              return cancelExchangeFrame(input.exchangeId, "timeout").pipe(
-                Effect.andThen(
-                  Effect.fail(
-                    new OmpGatewayExchangeError({
-                      exchangeId: input.exchangeId,
-                      phase: "streaming",
-                      code: "idle-timeout" satisfies OmpGatewayExchangeErrorCode,
-                    }),
-                  ),
-                ),
-              );
-            }),
-        }),
       );
       return {
         kind: "json",
@@ -1374,28 +1404,28 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       readonly [ReadonlyArray<OmpGatewaySseStreamItem>, Option.Option<number>],
       OmpGatewayProcessError | OmpGatewayExchangeError
     > {
-      const taken = yield* Queue.take(exchangeState.sseQueue).pipe(
-        Effect.asSome,
-        Effect.catchIf(Cause.isDone, () => Effect.succeedNone),
-        Effect.timeoutOrElse({
-          duration: Duration.millis(idleDeadlineMs),
-          orElse: () =>
-            Effect.suspend(() => {
-              exchangeState.settled = true;
-              activeExchanges.delete(input.exchangeId);
-              return cancelExchangeFrame(input.exchangeId, "timeout").pipe(
-                Effect.andThen(
-                  Effect.fail(
-                    new OmpGatewayExchangeError({
-                      exchangeId: input.exchangeId,
-                      phase: "streaming",
-                      code: "idle-timeout" satisfies OmpGatewayExchangeErrorCode,
-                    }),
-                  ),
+      const taken = yield* withDeadline(
+        Queue.take(exchangeState.sseQueue).pipe(
+          Effect.asSome,
+          Effect.catchIf(Cause.isDone, () => Effect.succeedNone),
+        ),
+        awaitDeadline("idle", idleDeadlineMs),
+        () =>
+          Effect.suspend(() => {
+            exchangeState.settled = true;
+            activeExchanges.delete(input.exchangeId);
+            return cancelExchangeFrame(input.exchangeId, "timeout").pipe(
+              Effect.andThen(
+                Effect.fail(
+                  new OmpGatewayExchangeError({
+                    exchangeId: input.exchangeId,
+                    phase: "streaming",
+                    code: "idle-timeout" satisfies OmpGatewayExchangeErrorCode,
+                  }),
                 ),
-              );
-            }),
-        }),
+              ),
+            );
+          }),
       );
       if (Option.isNone(taken)) {
         return [[], Option.none<number>()] as const;
@@ -1470,6 +1500,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
         reason,
       }),
       timeoutMs,
+      deadlineKind: "drain",
     }).pipe(
       Effect.mapError((error) =>
         error.reason === "request-timeout"
@@ -1482,11 +1513,10 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
     }
     // End stdin cleanly so the child exits normally after flushing drain.ack.
     yield* Queue.end(outgoing);
-    const exitCode = yield* Deferred.await(exitDeferred).pipe(
-      Effect.timeoutOrElse({
-        duration: Duration.millis(timeoutMs),
-        orElse: () => Effect.fail(new OmpGatewayProcessError({ reason: "drain-timeout" })),
-      }),
+    const exitCode = yield* withDeadline(
+      Deferred.await(exitDeferred),
+      awaitDeadline("drain", timeoutMs),
+      () => Effect.fail(new OmpGatewayProcessError({ reason: "drain-timeout" })),
     );
     return {
       refreshPersisted: reply.refreshPersisted,

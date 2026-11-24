@@ -422,6 +422,7 @@ const makeHarness = (options: {
   readonly verifyManagedReceipt?: (receipt: WsOmpActivationReceipt) => boolean;
   readonly extraEnv?: NodeJS.ProcessEnv;
   readonly drainTimeoutMs?: number;
+  readonly deadlineFactory?: OmpGatewaySignIn.OmpGatewaySignInOptions["deadlineFactory"];
 }) => {
   const baseLayer = Layer.mergeAll(
     NodeCryptoService.layer,
@@ -441,6 +442,9 @@ const makeHarness = (options: {
           ...(options.drainTimeoutMs === undefined
             ? {}
             : { drainTimeoutMs: options.drainTimeoutMs }),
+          ...(options.deadlineFactory === undefined
+            ? {}
+            : { deadlineFactory: options.deadlineFactory }),
           resolveLaunchSpec: (inspection) => ({
             command: process.execPath,
             args: [options.scriptPath],
@@ -842,10 +846,11 @@ it.live(
 
         // Drain timeout defers activation, keeps admission fenced until child exits, then re-opens.
         const stuckRendezvous = yield* startRendezvous();
+        const drainDeadline = yield* Deferred.make<void>();
         const stuckHarness = makeHarness({
           baseDir,
           scriptPath,
-          drainTimeoutMs: 60,
+          deadlineFactory: (kind) => (kind === "drain" ? Deferred.await(drainDeadline) : undefined),
           extraEnv: {
             SCRIPTED_MODE: "never-drain",
             RENDEZVOUS_PORT: String(stuckRendezvous.port),
@@ -870,17 +875,20 @@ it.live(
           );
 
           let deferredRan = false;
-          const timeoutErr = yield* owner
+          const timeoutFiber = yield* owner
             .withRuntimeMaintenance({
               operation: "update",
               run: Effect.sync(() => {
                 deferredRan = true;
               }),
             })
-            .pipe(Effect.flip);
+            .pipe(Effect.flip, Effect.forkScoped);
+          expect(yield* stuckRendezvous.arrived).toBe("stuck-drain");
+          expect(timeoutFiber.pollUnsafe()).toBeUndefined();
+          yield* Deferred.succeed(drainDeadline, undefined);
+          const timeoutErr = yield* Fiber.join(timeoutFiber);
           expect(timeoutErr.reason).toBe("drain-timeout");
           expect(deferredRan).toBe(false);
-          expect(yield* stuckRendezvous.arrived).toBe("stuck-drain");
 
           // Admission remains fenced with drain-deferred while stuck child is still alive.
           const fencedErr = yield* owner

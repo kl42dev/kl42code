@@ -15,6 +15,8 @@ export {
   type OmpGatewayAuthAuthorizeInfo,
   type OmpGatewayAuthFlowEvent,
   type OmpGatewayAuthStartResult,
+  type OmpGatewayDeadlineFactory,
+  type OmpGatewayDeadlineKind,
   type OmpGatewayDrainResult,
   type OmpGatewayExchangeError,
   type OmpGatewayExchangeHeaders,

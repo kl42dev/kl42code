@@ -395,7 +395,14 @@ class BridgeRuntimeTests(unittest.TestCase):
                 self.assertTrue((f.root / 'active-bridge.json').is_file())
                 self.assertTrue((f.root / 'omp-bridge').is_file())
             finally:
-                running.communicate(timeout=20)
+                if running.stdin and not running.stdin.closed:
+                    running.stdin.close()
+                if running.stdout and not running.stdout.closed:
+                    running.stdout.close()
+                running.wait()
+                if running.poll() is None:
+                    os.kill(running.pid, 9)
+                    running.wait()
 
         # Deactivate refuses while a native daemon lock is held.
         daemon = f.base / 'deactivate-daemon'

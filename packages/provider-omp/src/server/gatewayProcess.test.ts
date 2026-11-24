@@ -452,6 +452,9 @@ function handleFrame(frame) {
       return;
     }
     if (mode === "never-drain") {
+      connectRendezvous("stuck-drain", () => {
+        process.exit(0);
+      });
       return;
     }
     writeFrame({
@@ -770,7 +773,9 @@ it.live(
           exitCode: 0,
         });
 
-        // A child that never acknowledges drain fails with drain-timeout rather than claiming exit.
+        // A child that never acknowledges drain fails with drain-timeout on the injected deadline.
+        const stuckRendezvous = yield* startRendezvous();
+        const drainDeadline = yield* Deferred.make<void>();
         const stuck = yield* spawnManagedOmpGatewayProcess({
           command: process.execPath,
           args: [scriptPath],
@@ -778,10 +783,21 @@ it.live(
           profileDir,
           childGeneration: 2,
           hostEnv: process.env,
-          extraEnv: { SCRIPTED_MODE: "never-drain" },
+          extraEnv: {
+            SCRIPTED_MODE: "never-drain",
+            RENDEZVOUS_PORT: String(stuckRendezvous.port),
+          },
+          deadlineFactory: (kind) => (kind === "drain" ? Deferred.await(drainDeadline) : undefined),
         });
-        const timeoutError = yield* stuck.drain("maintenance", 50).pipe(Effect.flip);
+        const stuckDrainFiber = yield* stuck
+          .drain("maintenance")
+          .pipe(Effect.flip, Effect.forkScoped);
+        expect(yield* stuckRendezvous.arrived).toBe("stuck-drain");
+        expect(stuckDrainFiber.pollUnsafe()).toBeUndefined();
+        yield* Deferred.succeed(drainDeadline, undefined);
+        const timeoutError = yield* Fiber.join(stuckDrainFiber);
         expect(timeoutError).toMatchObject({ reason: "drain-timeout" });
+        yield* stuckRendezvous.release;
         yield* stuck.terminate;
       }),
     ).pipe(Effect.provide(testLayer)),
