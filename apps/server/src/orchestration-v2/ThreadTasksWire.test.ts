@@ -12,6 +12,8 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
   RunId,
   THREAD_TASKS_MAX_FRAME_BYTES,
   THREAD_TASKS_MAX_ROW_BYTES,
@@ -27,6 +29,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -97,7 +100,11 @@ function makeThread(threadId: ThreadId, now: DateTime.Utc): OrchestrationV2AppTh
   };
 }
 
-function makeWireLayer() {
+function makeWireLayer(options?: {
+  readonly onParentLookup?: () => void;
+  readonly onActiveWorkRead?: () => void;
+  readonly scheduleThreadChanges?: Stream.Stream<ThreadId | "*">;
+}) {
   const layerDb = Sqlite.layerMemory;
   const layerInfra = Layer.mergeAll(
     OrchestrationEventStore.layer,
@@ -109,7 +116,26 @@ function makeWireLayer() {
   const layerReceipts = CommandReceiptStore.layerFromApplicationReceipts.pipe(
     Layer.provide(layerInfra),
   );
-  const layerProjection = ProjectionStore.layer.pipe(Layer.provide(layerDb));
+  const baseProjection = ProjectionStore.layer.pipe(Layer.provide(layerDb));
+  const layerProjection =
+    options?.onParentLookup === undefined && options?.onActiveWorkRead === undefined
+      ? baseProjection
+      : Layer.effect(
+          ProjectionStore.ProjectionStoreV2,
+          Effect.map(ProjectionStore.ProjectionStoreV2, (store) =>
+            ProjectionStore.ProjectionStoreV2.of({
+              ...store,
+              getParentThreadIdsForChild: (childId) =>
+                Effect.sync(() => {
+                  options.onParentLookup?.();
+                }).pipe(Effect.andThen(store.getParentThreadIdsForChild(childId))),
+              getThreadActiveWork: (threadId, opts) =>
+                Effect.sync(() => {
+                  options.onActiveWorkRead?.();
+                }).pipe(Effect.andThen(store.getThreadActiveWork(threadId, opts))),
+            }),
+          ),
+        ).pipe(Layer.provide(baseProjection));
   const layerProjects = ProjectStore.layer.pipe(Layer.provide(layerDb));
   const layerOutbox = EffectOutbox.layer.pipe(Layer.provide(layerDb));
   const layerPositions = TurnItemPositionStore.layer.pipe(Layer.provide(layerDb));
@@ -153,7 +179,7 @@ function makeWireLayer() {
       list: () => Effect.succeed({ tasks: [] }),
       subscribeList: () => Stream.empty,
       listForThread: () => Effect.succeed([]),
-      threadChanges: Stream.empty,
+      threadChanges: options?.scheduleThreadChanges ?? Stream.empty,
       upsert: () => Effect.die("unused"),
       setEnabled: () => Effect.die("unused"),
       delete: () => Effect.die("unused"),
@@ -568,5 +594,406 @@ describe("ThreadTasksWire", () => {
         assert.strictEqual(totalRows, 120);
       }).pipe(Effect.provide(makeWireLayer()));
     }),
+  );
+
+  it.effect(
+    "skips Tasks parent lookups with zero readers, invalidates on persistent/command transitions, ignores unchanged churn, and preserves semantic keys across rollback",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:wire-semantic");
+        const otherThreadId = ThreadId.make("thread:wire-other");
+        const runId = RunId.make("run:wire-sem:1");
+        const attemptId = RunAttemptId.make("attempt:wire-sem:1");
+        const ptId = ProviderThreadId.make("pt:wire-sem:1");
+        const pTurnId = ProviderTurnId.make("pturn:wire-sem:1");
+        const dynItemId = TurnItemId.make("item:wire-dyn:1");
+        const cmdItemId = TurnItemId.make("item:wire-cmd:1");
+        const owner = { environmentId: envId, threadId };
+        let parentLookupCount = 0;
+        let activeWorkReadCount = 0;
+        const schedulePubSub = yield* PubSub.unbounded<ThreadId | "*">();
+
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const tasks = yield* ThreadTasksService.ThreadTasksService;
+
+          const baseRun = {
+            id: runId,
+            threadId,
+            ordinal: 1,
+            providerInstanceId: instanceId,
+            modelSelection,
+            providerThreadId: ptId,
+            userMessageId: MessageId.make("msg:wire-sem:1"),
+            rootNodeId: NodeId.make("node:wire-sem:1"),
+            activeAttemptId: attemptId,
+            status: "running" as const,
+            requestedAt: now,
+            startedAt: now,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          };
+          const baseProviderTurn = {
+            id: pTurnId,
+            providerThreadId: ptId,
+            nodeId: NodeId.make("node:wire-sem:1"),
+            runAttemptId: attemptId,
+            nativeTurnRef: null,
+            ordinal: 1,
+            status: "running" as const,
+            startedAt: now,
+            completedAt: null,
+            tokenUsage: {
+              usedTokens: 30,
+              inputTokens: 10,
+              outputTokens: 20,
+              updatedAt: DateTime.formatIso(now),
+            },
+          };
+          const basePt = {
+            id: ptId,
+            driver,
+            providerInstanceId: instanceId,
+            providerSessionId: null,
+            appThreadId: threadId,
+            ownerNodeId: null,
+            nativeThreadRef: null,
+            nativeConversationHeadRef: null,
+            status: "active" as const,
+            firstRunOrdinal: 1,
+            lastRunOrdinal: 1,
+            handoffIds: [],
+            forkedFrom: null,
+            pendingBackgroundTasks: [
+              {
+                taskId: "roster-cmd-sem",
+                kind: "command" as const,
+                command: "sleep 10",
+              },
+            ],
+            createdAt: now,
+            updatedAt: now,
+          };
+
+          // 1. With ZERO Tasks readers open, relevant commits must NOT run parent lookups or Tasks reads.
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:sem:thread"),
+                type: "thread.created",
+                threadId,
+                occurredAt: now,
+                payload: makeThread(threadId, now),
+              },
+              {
+                id: EventId.make("e:sem:run"),
+                type: "run.created",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: baseRun,
+              },
+              {
+                id: EventId.make("e:sem:pt"),
+                type: "provider-thread.updated",
+                threadId,
+                occurredAt: now,
+                payload: basePt,
+              },
+              {
+                id: EventId.make("e:sem:pturn"),
+                type: "provider-turn.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: baseProviderTurn,
+              },
+              {
+                id: EventId.make("e:sem:dyn-0"),
+                type: "turn-item.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  id: dynItemId,
+                  type: "dynamic_tool",
+                  status: "running",
+                  threadId,
+                  runId,
+                  nodeId: NodeId.make("node:wire-sem:1"),
+                  providerThreadId: ptId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 1,
+                  title: "watchTool",
+                  toolName: "watchTool",
+                  input: { persistent: false },
+                  output: null,
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("e:sem:cmd-0"),
+                type: "turn-item.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  id: cmdItemId,
+                  type: "command_execution",
+                  status: "running",
+                  threadId,
+                  runId,
+                  nodeId: NodeId.make("node:wire-sem:1"),
+                  providerThreadId: ptId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 2,
+                  title: "build",
+                  input: "npm run build",
+                  output: "line 1",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+          assert.strictEqual(
+            parentLookupCount,
+            0,
+            "zero parent lookups should run when no Tasks or child-status readers exist",
+          );
+          assert.strictEqual(
+            activeWorkReadCount,
+            0,
+            "zero Tasks active-work reads should run when no Tasks reader exists",
+          );
+
+          // 2. Open Tasks reader.
+          const collected = yield* Queue.unbounded<ThreadTasksFrameV1Type>();
+          const readyQueue = yield* Queue.unbounded<number>();
+          const fiber = yield* tasks.subscribe({ owner, authority }).pipe(
+            Stream.runForEach((frame) =>
+              Effect.gen(function* () {
+                yield* Queue.offer(collected, frame);
+                if (frame.kind === "ready") {
+                  yield* Queue.offer(readyQueue, frame.revision);
+                }
+              }),
+            ),
+            Effect.forkScoped,
+          );
+          assert.strictEqual(yield* Queue.take(readyQueue), 1);
+          yield* Queue.clear(collected);
+          const readsAfterOpen = activeWorkReadCount;
+          assert.strictEqual(readsAfterOpen, 1);
+
+          // 3. Unchanged stdout, usage, roster churn, and schedule changes on another thread
+          // must emit ZERO frames and trigger ZERO Tasks reloads or parent lookups.
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:sem:cmd-stdout"),
+                type: "turn-item.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  id: cmdItemId,
+                  type: "command_execution",
+                  status: "running",
+                  threadId,
+                  runId,
+                  nodeId: NodeId.make("node:wire-sem:1"),
+                  providerThreadId: ptId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 2,
+                  title: "build",
+                  input: "npm run build",
+                  output: "line 1\nline 2\nline 3",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("e:sem:pturn-usage"),
+                type: "provider-turn.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  ...baseProviderTurn,
+                  tokenUsage: {
+                    usedTokens: 300,
+                    inputTokens: 100,
+                    outputTokens: 200,
+                    updatedAt: DateTime.formatIso(now),
+                  },
+                },
+              },
+              {
+                id: EventId.make("e:sem:pt-same"),
+                type: "provider-thread.updated",
+                threadId,
+                occurredAt: now,
+                payload: basePt,
+              },
+            ],
+          });
+          yield* PubSub.publish(schedulePubSub, otherThreadId);
+          yield* TestClock.adjust("500 millis");
+          assert.lengthOf(
+            yield* Queue.clear(collected),
+            0,
+            "unchanged stdout/usage/roster churn and other-thread schedules must emit zero frames",
+          );
+          assert.strictEqual(
+            activeWorkReadCount,
+            readsAfterOpen,
+            "unchanged churn and other-thread schedules must not reload Tasks",
+          );
+          assert.strictEqual(
+            parentLookupCount,
+            0,
+            "indexed Tasks reader must not run SQL parent lookups",
+          );
+
+          // 4. Dynamic tool switching input.persistent to true must emit a patch (tool -> background).
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:sem:dyn-persistent"),
+                type: "turn-item.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  id: dynItemId,
+                  type: "dynamic_tool",
+                  status: "running",
+                  threadId,
+                  runId,
+                  nodeId: NodeId.make("node:wire-sem:1"),
+                  providerThreadId: ptId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 1,
+                  title: "watchTool",
+                  toolName: "watchTool",
+                  input: { persistent: true },
+                  output: null,
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+          yield* TestClock.adjust("300 millis");
+          const persistentFrames = yield* Queue.clear(collected);
+          assert.isTrue(
+            persistentFrames.some((f) => f.kind === "ready" && f.revision === 2),
+            "persistent-bit transition must invalidate and emit revision 2",
+          );
+          yield* Queue.clear(readyQueue);
+
+          // 5. Roster command fallback change (without description) must emit a patch.
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:sem:pt-cmd-change"),
+                type: "provider-thread.updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  ...basePt,
+                  pendingBackgroundTasks: [
+                    {
+                      taskId: "roster-cmd-sem",
+                      kind: "command" as const,
+                      command: "sleep 20",
+                    },
+                  ],
+                },
+              },
+            ],
+          });
+          yield* TestClock.adjust("300 millis");
+          const cmdFrames = yield* Queue.clear(collected);
+          assert.isTrue(
+            cmdFrames.some((f) => f.kind === "ready" && f.revision === 3),
+            "roster command fallback change must invalidate and emit revision 3",
+          );
+          yield* Queue.clear(readyQueue);
+
+          // 6. Rolled-back commit must NOT poison semantic keys for a subsequent identical write.
+          const rolledBack = yield* Effect.exit(
+            eventSink.withProviderBatch(
+              Effect.gen(function* () {
+                yield* eventSink.write({
+                  events: [
+                    {
+                      id: EventId.make("e:sem:run-waiting-rb"),
+                      type: "run.updated",
+                      threadId,
+                      runId,
+                      occurredAt: now,
+                      payload: { ...baseRun, status: "waiting" as const },
+                    },
+                  ],
+                });
+                return yield* Effect.fail("rollback-run-waiting");
+              }),
+            ),
+          );
+          assert.strictEqual(rolledBack._tag, "Failure");
+          yield* TestClock.adjust("300 millis");
+          assert.lengthOf(yield* Queue.clear(collected), 0);
+
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:sem:run-waiting-ok"),
+                type: "run.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: { ...baseRun, status: "waiting" as const },
+              },
+            ],
+          });
+          yield* TestClock.adjust("300 millis");
+          const afterRetryFrames = yield* Queue.clear(collected);
+          assert.isTrue(
+            afterRetryFrames.some((f) => f.kind === "ready" && f.revision === 4),
+            "subsequent write after rolled-back commit must not be suppressed by poisoned semantic key",
+          );
+
+          yield* Fiber.interrupt(fiber);
+        }).pipe(
+          Effect.provide(
+            makeWireLayer({
+              onParentLookup: () => {
+                parentLookupCount += 1;
+              },
+              onActiveWorkRead: () => {
+                activeWorkReadCount += 1;
+              },
+              scheduleThreadChanges: Stream.fromPubSub(schedulePubSub),
+            }),
+          ),
+        );
+      }),
   );
 });

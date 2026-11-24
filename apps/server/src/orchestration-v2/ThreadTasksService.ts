@@ -1753,6 +1753,29 @@ const make = Effect.gen(function* () {
         backgroundOwners,
       } satisfies ThreadTaskActiveWork,
       remotePeerGroups,
+      localChildIds: Array.from(localChildTasks.keys()),
+      semanticKeys: [
+        ...activeWork.runs.map((run) => EventSink.tasksRunSemanticKey(owner.threadId, run)),
+        ...activeWork.attempts.map((attempt) =>
+          EventSink.tasksRunAttemptSemanticKey(owner.threadId, attempt),
+        ),
+        ...activeWork.turnItems.flatMap((item) => {
+          const entry = EventSink.tasksTurnItemSemanticKey(owner.threadId, item);
+          return entry === null ? [] : [entry];
+        }),
+        ...activeWork.runtimeRequests.map((req) =>
+          EventSink.tasksRuntimeRequestSemanticKey(owner.threadId, req),
+        ),
+        ...activeWork.providerThreads.map((pt) =>
+          EventSink.tasksProviderThreadSemanticKey(owner.threadId, pt),
+        ),
+        ...activeWork.providerTurns.map((turn) =>
+          EventSink.tasksProviderTurnSemanticKey(owner.threadId, turn),
+        ),
+        ...activeWork.subagents.map((sub) =>
+          EventSink.tasksSubagentSemanticKey(owner.threadId, sub),
+        ),
+      ] satisfies ReadonlyArray<EventSink.TasksSemanticKeyEntry>,
     };
   });
 
@@ -1791,8 +1814,12 @@ const make = Effect.gen(function* () {
         const markDirty = Queue.offer(dirtyQueue, undefined).pipe(Effect.asVoid);
 
         // Subscribe to EVERY invalidation source BEFORE the initial read to avoid missed wakes.
+        const tasksReader = yield* eventSink.openTasksInvalidationReader({
+          threadIds: [input.owner.threadId],
+          trackChildren: true,
+        });
         yield* Effect.forkScoped(
-          eventSink.tasksInvalidations.pipe(
+          tasksReader.stream.pipe(
             Stream.filter((threadId) => threadId === input.owner.threadId),
             Stream.runForEach(() => markDirty),
           ),
@@ -1937,16 +1964,19 @@ const make = Effect.gen(function* () {
 
         const loadCut = Effect.fnUntraced(function* () {
           const peerStates = yield* Ref.get(peerStatesRef);
-          const [{ activeWork, remotePeerGroups }, receipts] = yield* Effect.all([
-            assembleNormalized({ ...input, peerStates }),
-            receiptReader
-              .recent({ owner: input.owner, authority: input.authority })
-              .pipe(
-                Effect.catchCause(() =>
-                  Effect.succeed([] as ReadonlyArray<ThreadTaskStopSummaryV1>),
+          const [{ activeWork, remotePeerGroups, localChildIds, semanticKeys }, receipts] =
+            yield* Effect.all([
+              assembleNormalized({ ...input, peerStates }),
+              receiptReader
+                .recent({ owner: input.owner, authority: input.authority })
+                .pipe(
+                  Effect.catchCause(() =>
+                    Effect.succeed([] as ReadonlyArray<ThreadTaskStopSummaryV1>),
+                  ),
                 ),
-              ),
-          ]);
+            ]);
+          yield* tasksReader.setWatchedChildren(localChildIds);
+          yield* tasksReader.seedSemanticKeys(semanticKeys);
           yield* syncPeerObservers(remotePeerGroups);
           const refreshedPeerStates = yield* Ref.get(peerStatesRef);
           const finalWork =

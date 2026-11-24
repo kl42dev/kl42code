@@ -535,12 +535,24 @@ export const layer = Layer.effect(
     const threadChangesPubSub = yield* PubSub.unbounded<ThreadId | "*">();
     const dueTasks = DueHint.make();
     const pendingWebhooks = DueHint.make();
-    // Every scheduled_tasks write that can change next_run_at, enabled or run state notifies.
-    const notifyChanged = dueTasks.invalidate.pipe(
-      Effect.andThen(PubSub.publish(changesPubSub, undefined)),
-      Effect.andThen(PubSub.publish(threadChangesPubSub, "*")),
-      Effect.asVoid,
-    );
+    // Every scheduled_tasks write that can change next_run_at, enabled, binding or run state notifies
+    // the full-list stream and ONLY the exact affected bound thread IDs (never wildcard).
+    const notifyChanged = (affectedThreads: ReadonlyArray<string | null | undefined> = []) => {
+      const uniqueThreads = [
+        ...new Set(affectedThreads.filter((id): id is string => id != null && id.length > 0)),
+      ];
+      return dueTasks.invalidate.pipe(
+        Effect.andThen(PubSub.publish(changesPubSub, undefined)),
+        Effect.andThen(
+          Effect.forEach(
+            uniqueThreads,
+            (threadId) => PubSub.publish(threadChangesPubSub, ThreadId.make(threadId)),
+            { discard: true },
+          ),
+        ),
+        Effect.asVoid,
+      );
+    };
 
     const selectAllRows = () =>
       sql<ScheduledTaskRow>`
@@ -665,7 +677,7 @@ export const layer = Layer.effect(
         readonly secretChanged: boolean;
       },
     ) =>
-      sql<{ task_id: string }>`
+      sql<{ task_id: string; thread_id: string | null }>`
         INSERT INTO scheduled_tasks (
           task_id,
           title,
@@ -760,14 +772,14 @@ export const layer = Layer.effect(
             WHEN ${webhook.secretChanged ? 1 : 0} = 1 THEN excluded.webhook_secret
             ELSE scheduled_tasks.webhook_secret
           END
-        RETURNING task_id
+        RETURNING task_id, thread_id
       `.pipe(
         Effect.mapError((cause) =>
           taskError("Could not save schedule task.", { taskId: task.id, cause }),
         ),
         Effect.flatMap((rows) =>
           rows.length > 0
-            ? Effect.void
+            ? Effect.succeed(rows[0]!.thread_id)
             : taskError("Schedule task not found.", { taskId: task.id }),
         ),
       );
@@ -776,10 +788,15 @@ export const layer = Layer.effect(
       sql
         .withTransaction(
           sql`DELETE FROM scheduled_task_webhook_deliveries WHERE task_id = ${id}`.pipe(
-            Effect.andThen(sql`DELETE FROM scheduled_tasks WHERE task_id = ${id}`),
+            Effect.andThen(
+              sql<{ thread_id: string | null }>`
+                DELETE FROM scheduled_tasks WHERE task_id = ${id} RETURNING thread_id
+              `,
+            ),
           ),
         )
         .pipe(
+          Effect.map((rows) => rows.map((row) => row.thread_id)),
           Effect.mapError((cause) =>
             taskError("Could not delete schedule task.", { taskId: id, cause }),
           ),
@@ -856,7 +873,7 @@ export const layer = Layer.effect(
               ) THEN 0 ELSE 1 END
           WHERE task_id = ${task.id} AND last_run_status = 'running'
         `;
-        yield* notifyChanged;
+        yield* notifyChanged([source.threadId, task.threadId]);
       },
       (effect, task, _startedAtIso, _message, _pendingDeliveryId) =>
         effect.pipe(
@@ -900,12 +917,14 @@ export const layer = Layer.effect(
     // cleanup here; a later deletion finds the binding. An unconfirmed lookup keeps the binding.
     const bindThread = Effect.fn("ScheduledTaskService.bindThread")(
       function* (task: ScheduledTask, threadId: ThreadId) {
-        yield* sql`
+        const bound = yield* sql<{ task_id: string }>`
           UPDATE scheduled_tasks SET thread_id = ${threadId}
           WHERE task_id = ${task.id} AND created_at = ${task.createdAt}
             AND project_id = ${task.projectId}
             AND thread_id IS NULL AND thread_mode != 'new_thread'
+          RETURNING task_id
         `;
+        if (bound.length > 0) yield* notifyChanged([threadId]);
         const shell = yield* threadManagement.getThreadShell(threadId);
         if (shell === null || shell.deletedAt != null) yield* deleteForThread(threadId);
       },
@@ -937,15 +956,17 @@ export const layer = Layer.effect(
       });
       if (run === null || !ThreadManagementService.isTerminalRunStatus(run.status)) return;
       if (run.status === "completed") {
-        const removed = yield* sql`
+        const removed = yield* sql<{ task_id: string; thread_id: string | null }>`
           DELETE FROM scheduled_tasks
           WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
             AND last_run_status = 'succeeded' AND next_run_at IS NULL
             AND json_extract(schedule_json, '$.type') = 'once'
             AND julianday(last_run_at) >= julianday(json_extract(schedule_json, '$.runAt'))
-          RETURNING task_id
+          RETURNING task_id, thread_id
         `;
-        if (removed.length > 0) yield* notifyChanged;
+        if (removed.length > 0) {
+          yield* notifyChanged([threadId, ...removed.map((row) => row.thread_id)]);
+        }
         return;
       }
       // Only the run's failed errors feed latestRootProviderFailure; a long-lived task
@@ -968,15 +989,17 @@ export const layer = Layer.effect(
         return;
       const error =
         latestRootProviderFailure(run, turnItems)?.message ?? UNSUCCESSFUL_RUN_ERRORS[run.status];
-      const updated = yield* sql`
+      const updated = yield* sql<{ task_id: string; thread_id: string | null }>`
         UPDATE scheduled_tasks
         SET last_run_status = 'failed', last_run_error = ${error}
         WHERE task_id = ${taskId} AND last_run_at = ${startedAtIso}
           AND (last_run_status = 'succeeded'
             OR (last_run_status = 'failed' AND last_run_error = ${HELD_OCCURRENCE_ERROR}))
-        RETURNING task_id
+        RETURNING task_id, thread_id
       `;
-      if (updated.length > 0) yield* notifyChanged;
+      if (updated.length > 0) {
+        yield* notifyChanged([threadId, ...updated.map((row) => row.thread_id)]);
+      }
     });
 
     const runTask = Effect.fn("ScheduledTaskService.runTask")(function* (
@@ -1078,7 +1101,7 @@ export const layer = Layer.effect(
               ),
             );
 
-        yield* notifyChanged;
+        yield* notifyChanged([active.threadId]);
 
         const fireKey =
           webhook === undefined
@@ -1232,7 +1255,7 @@ export const layer = Layer.effect(
                   ),
             ),
           );
-        if (written) yield* notifyChanged;
+        if (written) yield* notifyChanged([active.threadId, recorded.threadId, threadId]);
         if (written && threadId !== null) {
           yield* recordRunOutcome(active.id, startedAtIso, threadId, messageId).pipe(
             Effect.catchCause((cause) =>
@@ -1291,7 +1314,7 @@ export const layer = Layer.effect(
         rescheduledTo: next,
       });
       // `task` can be a stale batch snapshot; a run or edit since then already moved the row on.
-      const updated = yield* sql`
+      const updated = yield* sql<{ task_id: string; thread_id: string | null }>`
         UPDATE scheduled_tasks
         SET next_run_at = ${next},
             updated_at = ${iso(now)}
@@ -1308,13 +1331,15 @@ export const layer = Layer.effect(
         WHERE task_id = ${task.id}
           AND next_run_at IS ${task.nextRunAt}
           AND last_run_at IS ${task.lastRunAt}
-        RETURNING task_id
+        RETURNING task_id, thread_id
       `.pipe(
         Effect.mapError((cause) =>
           taskError("Could not reschedule missed schedule task run.", { taskId: task.id, cause }),
         ),
       );
-      if (updated.length > 0) yield* notifyChanged;
+      if (updated.length > 0) {
+        yield* notifyChanged([task.threadId, ...updated.map((row) => row.thread_id)]);
+      }
     });
 
     const runDueTasks = Effect.fn("ScheduledTaskService.runDueTasks")(function* () {
@@ -1414,7 +1439,7 @@ export const layer = Layer.effect(
           }),
         { concurrency: 1, discard: true },
       );
-      yield* notifyChanged;
+      yield* notifyChanged(stuck.map((row) => row.thread_id));
     }).pipe(
       Effect.catch((cause) =>
         Effect.logWarning("Could not reset interrupted schedule task runs", { cause }),
@@ -1684,14 +1709,14 @@ export const layer = Layer.effect(
         lastRunError: existingTask?.lastRunError ?? null,
         runCount: existingTask?.runCount ?? 0,
       };
-      yield* saveTask(
+      const savedThreadId = yield* saveTask(
         task,
         input.requireExisting === true,
         scheduleUnchanged ? existingTask.schedule : null,
         threadId === null && input.unbindThread === true ? (existingTask?.threadId ?? null) : null,
         webhook,
       );
-      yield* notifyChanged;
+      yield* notifyChanged([existingTask?.threadId, task.threadId, savedThreadId]);
       return { task: (yield* findTask(id)) ?? task };
     });
 
@@ -1723,13 +1748,13 @@ export const layer = Layer.effect(
       const next = nextRunAt({ enabled: input.enabled, schedule: existing.schedule }, now);
       // RETURNING so a task deleted between the load and this UPDATE is a
       // visible not-found error, not a false success.
-      const updated = yield* sql<{ task_id: string }>`
+      const updated = yield* sql<{ task_id: string; thread_id: string | null }>`
           UPDATE scheduled_tasks
           SET enabled = ${input.enabled ? 1 : 0},
               next_run_at = ${next},
               updated_at = ${iso(now)}
           WHERE task_id = ${input.id}
-          RETURNING task_id
+          RETURNING task_id, thread_id
         `.pipe(
         Effect.mapError((cause) =>
           taskError("Could not update schedule task.", { taskId: input.id, cause }),
@@ -1738,7 +1763,7 @@ export const layer = Layer.effect(
       if (updated.length === 0) {
         return yield* taskError("Schedule task not found.", { taskId: input.id });
       }
-      yield* notifyChanged;
+      yield* notifyChanged([existing.threadId, ...updated.map((row) => row.thread_id)]);
       return {
         task: { ...existing, enabled: input.enabled, nextRunAt: next, updatedAt: iso(now) },
       };
@@ -1778,8 +1803,8 @@ export const layer = Layer.effect(
 
     const deleteTask: ScheduledTaskService["Service"]["delete"] = (input) =>
       deleteRow(input.id).pipe(
-        Effect.andThen(forgetWebhookTask(input.id)),
-        Effect.andThen(notifyChanged),
+        Effect.tap(() => forgetWebhookTask(input.id)),
+        Effect.tap((deletedThreads) => notifyChanged(deletedThreads)),
         Effect.as({ id: input.id }),
       );
 
@@ -1808,23 +1833,23 @@ export const layer = Layer.effect(
       yield* Effect.forEach(removed, ({ task_id }) => forgetWebhookTask(task_id), {
         discard: true,
       });
-      if (removed.length > 0) yield* notifyChanged;
+      if (removed.length > 0) yield* notifyChanged([threadId]);
     });
 
     const moveThreadTasks: ScheduledTaskService["Service"]["moveThreadTasks"] = Effect.fn(
       "ScheduledTaskService.moveThreadTasks",
     )(function* (input) {
       if (input.threadIds.length === 0) return;
-      const moved = yield* sql<{ task_id: ScheduledTaskId }>`
+      const moved = yield* sql<{ task_id: ScheduledTaskId; thread_id: string | null }>`
         UPDATE scheduled_tasks SET project_id = ${input.projectId}
         WHERE project_id != ${input.projectId} AND thread_id IN ${sql.in(input.threadIds)}
-        RETURNING task_id
+        RETURNING task_id, thread_id
       `.pipe(
         Effect.mapError((cause) =>
           taskError("Could not move the thread's schedule tasks.", { cause }),
         ),
       );
-      if (moved.length > 0) yield* notifyChanged;
+      if (moved.length > 0) yield* notifyChanged(moved.map((row) => row.thread_id));
     });
 
     const runNow: ScheduledTaskService["Service"]["runNow"] = Effect.fn(
@@ -1856,11 +1881,11 @@ export const layer = Layer.effect(
       const now = yield* localNow;
       // Matching created_at keeps a rotation from landing on a task deleted
       // and recreated under the same id since it was loaded.
-      const updated = yield* sql<{ task_id: string }>`
+      const updated = yield* sql<{ task_id: string; thread_id: string | null }>`
           UPDATE scheduled_tasks
           SET webhook_token = ${token}, updated_at = ${iso(now)}
           WHERE task_id = ${input.id} AND created_at = ${task.createdAt}
-          RETURNING task_id
+          RETURNING task_id, thread_id
         `.pipe(
         Effect.mapError((cause) =>
           taskError("Could not rotate webhook token.", { taskId: input.id, cause }),
@@ -1869,7 +1894,7 @@ export const layer = Layer.effect(
       if (updated.length === 0) {
         return yield* taskError("Schedule task was deleted or replaced.", { taskId: input.id });
       }
-      yield* notifyChanged;
+      yield* notifyChanged([task.threadId, ...updated.map((row) => row.thread_id)]);
       return { task: yield* loadTask(input.id) };
     });
 

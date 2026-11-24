@@ -22,6 +22,7 @@ import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Fiber from "effect/Fiber";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as Deferred from "effect/Deferred";
 import * as Ref from "effect/Ref";
@@ -1225,4 +1226,111 @@ it.effect("a run interrupted right after it reserves the task does not block the
       assert.equal(yield* Ref.get(launches), 1);
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect(
+  "publishes exact bound thread IDs instead of wildcard on schedule writes, moves, dispatches, and deletes",
+  () =>
+    Effect.gen(function* () {
+      const project = ProjectId.make("project:sched-scope");
+      const threadA = ThreadId.make("thread:sched-a");
+      const threadB = ThreadId.make("thread:sched-b");
+      const taskId = ScheduledTaskId.make("task:sched-scoped");
+      const shells = new Map<ThreadId, ReturnType<typeof threadShell>>([
+        [threadA, threadShell(project)],
+        [threadB, threadShell(project)],
+      ]);
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              getThreadShell: (id) => Effect.succeed(shells.get(id) ?? null),
+              sendToThread: () =>
+                Effect.succeed({
+                  commandId: CommandId.make("cmd:sched-run"),
+                  threadId: threadA,
+                  runId: null,
+                } as never),
+              getProjectThreadRecords: () =>
+                Effect.succeed({ runs: [], messages: [], turnItems: [] } as never),
+            }),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const changes = yield* Queue.unbounded<ThreadId | "*">();
+        const sub = yield* Effect.forkScoped(
+          service.threadChanges.pipe(Stream.runForEach((id) => Queue.offer(changes, id))),
+          { startImmediately: true },
+        );
+
+        // 1. Create on threadB -> notifies threadB only (never wildcard or threadA)
+        yield* service.upsert({
+          id: taskId,
+          title: "On B",
+          prompt: "Run on B",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 60_000 },
+          projectId: project,
+          threadId: threadB,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        const createdThread = yield* Queue.take(changes);
+        const extraCreate = yield* Queue.clear(changes);
+        assert.deepStrictEqual([createdThread, ...extraCreate], [threadB]);
+
+        // 2. Move from threadB to threadA -> notifies BOTH old and new bound thread IDs
+        yield* service.upsert({
+          id: taskId,
+          title: "Moved to A",
+          prompt: "Run on A",
+          enabled: true,
+          schedule: { type: "interval", everyMs: 60_000 },
+          projectId: project,
+          threadId: threadA,
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        });
+        const movedFirst = yield* Queue.take(changes);
+        const movedSecond = yield* Queue.take(changes);
+        const extraMove = yield* Queue.clear(changes);
+        const movedAll = [movedFirst, movedSecond, ...extraMove];
+        assert.isFalse(movedAll.includes("*"));
+        assert.isTrue(movedAll.includes(threadB), "old bound threadB must wake on move");
+        assert.isTrue(movedAll.includes(threadA), "new bound threadA must wake on move");
+
+        // 3. Dispatch on threadA -> notifies threadA on dispatch marker and completion (never wildcard or threadB)
+        yield* service.runNow({ id: taskId });
+        const dispatchStart = yield* Queue.take(changes);
+        const dispatchDone = yield* Queue.take(changes);
+        const extraDispatch = yield* Queue.clear(changes);
+        const dispatchAll = [dispatchStart, dispatchDone, ...extraDispatch];
+        assert.isFalse(dispatchAll.includes("*"));
+        assert.isFalse(dispatchAll.includes(threadB));
+        assert.isTrue(dispatchAll.every((id) => id === threadA));
+
+        // 4. Delete -> notifies previously bound threadA (never wildcard)
+        yield* service.delete({ id: taskId });
+        const deletedThread = yield* Queue.take(changes);
+        const extraDelete = yield* Queue.clear(changes);
+        assert.deepStrictEqual([deletedThread, ...extraDelete], [threadA]);
+
+        yield* Fiber.interrupt(sub);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

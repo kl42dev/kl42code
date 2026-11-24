@@ -333,8 +333,12 @@ const makeChildStatusRoute = (
           const outQueue = yield* Queue.bounded<PeerThreadChildStatusFrameV1, Cause.Done>(32);
 
           // Subscribe before the initial cut so no child status change is missed.
+          const tasksReader = yield* eventSink.openTasksInvalidationReader({
+            threadIds: requestInput.childThreadIds,
+            trackChildren: false,
+          });
           yield* Effect.forkScoped(
-            eventSink.tasksInvalidations.pipe(
+            tasksReader.stream.pipe(
               Stream.filter((threadId) => watchedIds.has(threadId)),
               Stream.runForEach(() => Queue.offer(dirtyQueue, undefined).pipe(Effect.asVoid)),
             ),

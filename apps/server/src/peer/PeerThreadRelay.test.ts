@@ -169,6 +169,12 @@ const serveBox = Effect.gen(function* () {
   });
   const eventSink = Layer.mock(EventSink.EventSinkV2)({
     tasksInvalidations: Stream.fromPubSub(childStatusInvalidations),
+    openTasksInvalidationReader: () =>
+      Effect.succeed({
+        stream: Stream.fromPubSub(childStatusInvalidations),
+        setWatchedChildren: () => Effect.void,
+        seedSemanticKeys: () => Effect.void,
+      }),
   });
   const peer = yield* servePeer(box, Layer.empty, LinkThreadHttp.layer).pipe(
     Effect.provide(
