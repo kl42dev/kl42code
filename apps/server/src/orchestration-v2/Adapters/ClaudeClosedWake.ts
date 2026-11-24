@@ -37,6 +37,7 @@ interface ClosedWakeOutput {
   readonly frames: ReadonlyArray<WakeFrame>;
   readonly result?: SDKResultMessage;
   readonly receivedAt: DateTime.Utc;
+  readonly fallbackStatus?: WakeStatus;
 }
 export interface ClosedClaudeWake extends ClosedWakeOutput {
   readonly id: string;
@@ -183,7 +184,7 @@ export const projectClosedClaudeWake = Effect.fn("ClaudeAdapterV2.projectClosedC
   ) {
     const terminal: WakeTerminal =
       wake.result === undefined
-        ? { status: "completed", failure: null }
+        ? { status: wake.fallbackStatus ?? "completed", failure: null }
         : output.terminal(wake.result, wake.receivedAt);
     const results = new Map(
       wake.frames.flatMap(output.toolResults).map((entry) => [entry.id, entry]),
@@ -394,7 +395,11 @@ function settleClaudeWakeBuffer(input: {
         endedBeforeClose: true,
       });
   }
-  if (notices.size === 0 && !input.offered && tail.some(input.isRootFrame)) {
+  if (
+    notices.size === 0 &&
+    (!input.offered || complete.length > 0) &&
+    tail.some(input.isRootFrame)
+  ) {
     notices.set("incomplete", {
       key: "incomplete",
       report: {

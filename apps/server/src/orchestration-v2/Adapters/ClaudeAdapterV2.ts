@@ -10246,7 +10246,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         });
 
         const writeClosedWakeItems = (
-          wake: Pick<ClosedClaudeWake, "frames" | "result" | "receivedAt">,
+          wake: Pick<ClosedClaudeWake, "frames" | "result" | "receivedAt" | "fallbackStatus">,
           context: ActiveClaudeTurnContext,
         ) => {
           const { threadId, runId, rootNodeId } = context.input;
@@ -10387,6 +10387,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               {
                 frames: lastTurn.heldRootFrames.splice(0).filter(isClaudeWakeSnapshot),
                 receivedAt: yield* DateTime.now,
+                fallbackStatus: interrupted ? "interrupted" : "failed",
               },
               lastTurn,
             );
@@ -14553,21 +14554,18 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const nativeThreadId = turnInput.providerThread.nativeThreadRef?.nativeId ?? null;
             if (currentTurn === null && turnInput.requestRuntimeRestart === true) {
               if (nativeThreadId === null) return;
-              if (existing === null || existing.nativeThreadId !== nativeThreadId) {
-                yield* clearWakeStateForNativeThread(nativeThreadId);
-                yield* resetBackgroundTaskStateForNativeThreadProcess(nativeThreadId, {
-                  status: "idle",
-                });
-                return;
-              }
-              yield* closeLiveQueryForNativeThread(nativeThreadId);
-              const current = yield* Ref.get(queryContext);
-              if (current === null || current.query === existing.query) {
-                yield* clearWakeStateForNativeThread(nativeThreadId);
-                yield* resetBackgroundTaskStateForNativeThreadProcess(nativeThreadId, {
-                  status: "idle",
-                });
-              }
+              if (existing?.nativeThreadId === nativeThreadId)
+                yield* closeLiveQueryForNativeThread(nativeThreadId);
+              // Only the closed thread is cleared, so Stop can leave SDK replay alone.
+              yield* queryTransitionLock.withPermits(1)(
+                Effect.gen(function* () {
+                  if ((yield* Ref.get(queryContext))?.nativeThreadId === nativeThreadId) return;
+                  yield* clearWakeStateForNativeThread(nativeThreadId);
+                  yield* resetBackgroundTaskStateForNativeThreadProcess(nativeThreadId, {
+                    status: "idle",
+                  });
+                }),
+              );
               return;
             }
             if (existing === null) {
