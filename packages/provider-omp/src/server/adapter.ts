@@ -374,6 +374,21 @@ const ompCompactionMethods: ReadonlySet<unknown> = new Set([
   "soft",
 ]);
 
+function withoutOmpPolicyEvidence(
+  providerThread: OrchestrationV2ProviderThread,
+): OrchestrationV2ProviderThread {
+  const {
+    contextPolicyBinding: _binding,
+    contextPolicyNegotiation: _negotiation,
+    contextUsage,
+    ...rest
+  } = providerThread;
+  if (contextUsage === undefined) return rest;
+  if (contextUsage === null) return { ...rest, contextUsage: null };
+  const { policyMeasurement: _measurement, ...usage } = contextUsage;
+  return { ...rest, contextUsage: usage };
+}
+
 function withOmpPolicyBinding(
   providerThread: OrchestrationV2ProviderThread,
   binding: ContextPolicyBinding | undefined,
@@ -4687,10 +4702,21 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             );
             const requestedPolicy = turnInput.contextPolicy ?? admittedPolicy;
             const priorThread = state.providerThread;
+            const policyTarget =
+              priorThread.id === turnInput.providerThread.id
+                ? priorThread
+                : withOmpPolicyBinding(
+                    {
+                      ...priorThread,
+                      id: turnInput.providerThread.id,
+                      appThreadId: turnInput.providerThread.appThreadId ?? priorThread.appThreadId,
+                    },
+                    undefined,
+                  );
             const binding =
               requestedPolicy === undefined && priorThread.contextPolicyBinding === undefined
                 ? undefined
-                : yield* readPolicyBinding(priorThread, requestedPolicy, todoState);
+                : yield* readPolicyBinding(policyTarget, requestedPolicy, todoState);
             const startedAt = yield* DateTime.now;
             const syntheticNativeTurnId = `${state.providerThread.id}:attempt:${turnInput.attemptId}`;
             const providerTurn: OrchestrationV2ProviderTurn = {
@@ -5408,7 +5434,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                   ? {}
                   : { contextPolicy: forkInput.contextPolicy }),
                 existingProviderThread: {
-                  ...source,
+                  ...withoutOmpPolicyEvidence(source),
                   id: idAllocator.derive.providerThread({
                     driver: OMP_PROVIDER,
                     nativeThreadId: nativeId,

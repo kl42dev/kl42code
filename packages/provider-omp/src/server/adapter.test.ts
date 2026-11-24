@@ -11,6 +11,7 @@ import {
   ProviderDriverKind,
   CheckpointId,
   ProviderSessionId,
+  ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
@@ -1102,6 +1103,208 @@ describe("OmpAdapterV2", () => {
             contextPolicy: policy,
           }),
         );
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "strips source policy evidence on fork and binds the adopted provider thread on turn 1",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const host = yield* ProviderHost.ProviderHost;
+        const directory = yield* fs.makeTempDirectoryScoped();
+        const sourcePath = `${directory}/source.jsonl`;
+        const forkPath = `${host.paths.stateDir}/omp-sessions/policy-fork-result.jsonl`;
+        yield* fs.makeDirectory(`${host.paths.stateDir}/omp-sessions`, { recursive: true });
+        for (const path of [sourcePath, forkPath])
+          yield* fs.writeFileString(path, '{"type":"session","id":"fixture-session"}\n');
+        const canonicalSource = yield* fs.realPath(sourcePath);
+        const canonicalFork = yield* fs.realPath(forkPath);
+        const now = yield* DateTime.now;
+        const sourcePolicy = contextThreshold({ unit: "tokens", value: 30_000 }, 120_000);
+        const sourceAttachment = {
+          providerSessionId: ProviderSessionId.make("provider-session-source"),
+          providerThreadId: ProviderThreadId.make("provider-thread-source"),
+          nativeThreadId: canonicalSource,
+          generation: "source-generation",
+        };
+        const sourceThread: OrchestrationV2ProviderThread = {
+          id: sourceAttachment.providerThreadId,
+          driver: ProviderDriverKind.make("omp"),
+          providerInstanceId: OMP_INSTANCE_ID,
+          providerSessionId: sourceAttachment.providerSessionId,
+          appThreadId: ThreadId.make("source-app-thread"),
+          ownerNodeId: null,
+          nativeThreadRef: {
+            driver: ProviderDriverKind.make("omp"),
+            nativeId: canonicalSource,
+            stability: "strong",
+          },
+          nativeConversationHeadRef: null,
+          status: "idle",
+          firstRunOrdinal: 1,
+          lastRunOrdinal: 1,
+          handoffIds: [],
+          forkedFrom: null,
+          pendingBackgroundTasks: [],
+          nativeMetadata: null,
+          contextUsage: {
+            usedTokens: 12_000,
+            maxTokens: 120_000,
+            updatedAt: DateTime.formatIso(now),
+            policyMeasurement: {
+              boundary: {
+                runId: RunId.make("run:source:1"),
+                attemptId: RunAttemptId.make("run-attempt:source:1"),
+                providerTurnId: ProviderTurnId.make("provider-turn:source:1"),
+              },
+              attachment: sourceAttachment,
+              basis: sourcePolicy.basis,
+              quality: "exact",
+              source: "session",
+              sampleOrdinal: 1,
+            },
+          },
+          contextPolicyBinding: {
+            key: sourcePolicy.key,
+            threadRevision: contextRevision,
+            basis: sourcePolicy.basis,
+            attachment: sourceAttachment,
+            result: { status: "applied", target: { mode: "threshold", atTokens: 30_000 } },
+          },
+          contextPolicyNegotiation: {
+            attachment: sourceAttachment,
+            basis: sourcePolicy.basis,
+            canCompact: true,
+          },
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        // Unqualified runtime must still never leak source policy evidence onto the forked row.
+        const unqualifiedTargetFake = yield* makeFakeOmp;
+        unqualifiedTargetFake.setNativeSession("fixture-session", canonicalSource);
+        unqualifiedTargetFake.claimSessionOnTitle();
+        const unqualifiedForkFake = yield* makeFakeOmp;
+        unqualifiedForkFake.setNativeSession("fixture-session", canonicalFork);
+        let unqualifiedLaunches = 0;
+        const unqualifiedAdapter = yield* makeAdapter({
+          spawner: ChildProcessSpawner.make((command) => {
+            unqualifiedLaunches += 1;
+            if (unqualifiedLaunches === 1) return unqualifiedTargetFake.spawner.spawn(command);
+            unqualifiedTargetFake.setNativeSession("fixture-session", canonicalFork);
+            return unqualifiedForkFake.spawner.spawn(command);
+          }),
+        });
+        const unqualifiedRuntime = yield* unqualifiedAdapter.openSession({
+          threadId: ThreadId.make("fork-unqualified-target"),
+          providerSessionId: ProviderSessionId.make("provider-session-fork-unqualified"),
+          modelSelection: contextSelection,
+          runtimePolicy,
+        });
+        const unqualifiedForked = yield* unqualifiedRuntime.forkThread({
+          sourceProviderThread: sourceThread,
+          targetThreadId: ThreadId.make("fork-unqualified-target"),
+          modelSelection: contextSelection,
+          runtimePolicy,
+        });
+        assert.isUndefined(unqualifiedForked.contextPolicyBinding);
+        assert.isUndefined(unqualifiedForked.contextPolicyNegotiation);
+        assert.isUndefined(unqualifiedForked.contextUsage?.policyMeasurement);
+
+        // Qualified runtime + fork adoption (orchestrator assigns a distinct providerThread.id).
+        const targetThreadId = ThreadId.make("fork-qualified-target");
+        const targetSessionId = ProviderSessionId.make("provider-session-fork-qualified");
+        const forkPolicy = contextThreshold({ unit: "tokens", value: 40_000 }, 120_000);
+        const targetFake = yield* makeFakeOmp;
+        targetFake.setNativeSession("fixture-session", canonicalSource);
+        targetFake.claimSessionOnTitle();
+        setContextWindow(targetFake, 120_000);
+        targetFake.setCompactionSettings({ ...contextSettings, thresholdTokens: 40_000 });
+        const forkFake = yield* makeFakeOmp;
+        forkFake.setNativeSession("fixture-session", canonicalFork);
+        let qualifiedLaunches = 0;
+        const qualifiedAdapter = yield* makeAdapter(
+          {
+            spawner: ChildProcessSpawner.make((command) => {
+              qualifiedLaunches += 1;
+              if (qualifiedLaunches === 1) return targetFake.spawner.spawn(command);
+              targetFake.setNativeSession("fixture-session", canonicalFork);
+              return forkFake.spawner.spawn(command);
+            }),
+          },
+          "",
+          fixtureContextCapability,
+        );
+        const runtime = yield* qualifiedAdapter.openSession({
+          threadId: targetThreadId,
+          providerSessionId: targetSessionId,
+          continuationGeneration: contextGeneration,
+          modelSelection: contextSelection,
+          runtimePolicy,
+          contextPolicy: forkPolicy,
+        });
+        const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* runtime.events.pipe(
+          Stream.runForEach((event) => Queue.offer(emitted, event)),
+          Effect.forkScoped,
+        );
+        const forked = yield* runtime.forkThread({
+          sourceProviderThread: sourceThread,
+          targetThreadId,
+          modelSelection: contextSelection,
+          runtimePolicy,
+          contextPolicy: forkPolicy,
+        });
+        assert.isUndefined(forked.contextPolicyNegotiation);
+        assert.isUndefined(forked.contextUsage?.policyMeasurement);
+        const adoptedId = ProviderThreadId.make("provider-thread-orchestrator-adopted");
+        assert.notStrictEqual(forked.id, adoptedId);
+        const { contextPolicyBinding: _stripped, ...forkedWithoutBinding } = forked;
+        const adoptedThread: OrchestrationV2ProviderThread = {
+          ...forkedWithoutBinding,
+          id: adoptedId,
+        };
+        yield* startTurn(
+          runtime,
+          adoptedThread,
+          contextSelection.model,
+          [],
+          "First message on fork",
+          contextSelection,
+          1,
+          targetThreadId,
+          false,
+          "default",
+          runtimePolicy.runtimeMode,
+          forkPolicy,
+        );
+        const snapshot = yield* runtime.readThreadSnapshot({ providerThread: adoptedThread });
+        assert.deepEqual(snapshot.providerThread.contextPolicyBinding, {
+          key: forkPolicy.key,
+          threadRevision: contextRevision,
+          basis: forkPolicy.basis,
+          attachment: {
+            providerSessionId: targetSessionId,
+            providerThreadId: adoptedId,
+            nativeThreadId: canonicalFork,
+            generation: contextGeneration,
+          },
+          result: { status: "applied", target: { mode: "threshold", atTokens: 40_000 } },
+        });
+        const published = yield* Effect.gen(function* () {
+          while (true) {
+            const event = yield* Queue.take(emitted);
+            if (
+              event.type === "provider_thread.updated" &&
+              event.providerThread.id === adoptedId &&
+              event.providerThread.contextPolicyBinding !== undefined
+            )
+              return event.providerThread;
+          }
+        });
+        assert.strictEqual(published.contextPolicyBinding?.attachment.providerThreadId, adoptedId);
+        assert.isUndefined(published.contextPolicyBinding?.previousApplied);
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
   it.effect("queries Omp only before reusing an untagged root grant", () =>
