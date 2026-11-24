@@ -49,7 +49,11 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { ClaudeDriver, type ClaudeDriverEnv } from "./Drivers/ClaudeDriver.ts";
+import {
+  ClaudeDriver,
+  qualifyClaudeContextPolicy,
+  type ClaudeDriverEnv,
+} from "./Drivers/ClaudeDriver.ts";
 import { CodexDriver, type CodexDriverEnv } from "./Drivers/CodexDriver.ts";
 import * as ModelManifest from "./ModelManifest.ts";
 import * as ResetCreditCoordinator from "./resetCreditCoordinator.ts";
@@ -1422,4 +1426,89 @@ describe("ProviderInstanceRegistry secret environment", () => {
       expect(yield* registry.listUnavailable).toEqual([]);
     });
   });
+});
+
+it("rejects Bedrock and non-Anthropic endpointStatus snapshots in qualifyClaudeContextPolicy", () => {
+  const version = "2.1.321";
+  const verified = new Map([
+    [
+      version,
+      {
+        reserveTokens: 33_000,
+        models: new Map([["claude-sonnet-4-6", new Set([200_000])]]),
+      },
+    ],
+  ]);
+  const baseSnapshot = {
+    instanceId: ProviderInstanceId.make("claudeAgent"),
+    driver: ProviderDriverKind.make("claudeAgent"),
+    enabled: true,
+    installed: true,
+    version,
+    status: "ready" as const,
+    auth: { status: "authenticated" as const, type: "max", label: "Claude Max" },
+    models: [],
+    slashCommands: [],
+    skills: [],
+    checkedAt: DateTime.formatIso(TEST_EPOCH),
+  };
+
+  expect(
+    qualifyClaudeContextPolicy(
+      {
+        ...baseSnapshot,
+        endpointStatus: { hostname: "api.anthropic.com", source: "vendorDefault" },
+      },
+      verified,
+    ),
+  ).toBeDefined();
+  expect(
+    qualifyClaudeContextPolicy(
+      {
+        ...baseSnapshot,
+        auth: { status: "authenticated", type: "apiKey", label: "Claude API Key" },
+        endpointStatus: {
+          hostname: "api.anthropic.com",
+          source: "instance",
+          instanceEndpoint: { host: "api.anthropic.com", hasCredential: true },
+        },
+      },
+      verified,
+    ),
+  ).toBeDefined();
+
+  for (const snapshot of [
+    {
+      ...baseSnapshot,
+      auth: { status: "authenticated" as const, type: "bedrock", label: "Amazon Bedrock" },
+    },
+    {
+      ...baseSnapshot,
+      auth: { status: "authenticated" as const, type: "vertex", label: "Google Vertex" },
+    },
+    {
+      ...baseSnapshot,
+      auth: { status: "authenticated" as const, type: "foundry", label: "Microsoft Foundry" },
+    },
+    {
+      ...baseSnapshot,
+      auth: { status: "unknown" as const },
+      endpointStatus: { hostname: "proxy.example", source: "harnessHome" as const },
+    },
+    {
+      ...baseSnapshot,
+      auth: { status: "authenticated" as const, type: "customEndpoint", label: "Custom" },
+    },
+    {
+      ...baseSnapshot,
+      endpointStatus: {
+        hostname: "api.anthropic.com",
+        source: "instance" as const,
+        instanceEndpoint: { host: "api.anthropic.com:8443", hasCredential: true },
+      },
+    },
+  ]) {
+    expect(qualifyClaudeContextPolicy(snapshot, verified)).toBeUndefined();
+  }
+  expect(qualifyClaudeContextPolicy(baseSnapshot)).toBeUndefined();
 });

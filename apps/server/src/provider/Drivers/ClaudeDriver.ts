@@ -140,8 +140,19 @@ const verifiedClaudeContextPolicies: ReadonlyMap<
   Omit<ClaudeContextPolicyQualification, "cliVersion" | "endpoint">
 > = new Map();
 
-function qualifyClaudeContextPolicy(
+const NON_FIRST_PARTY_CLAUDE_AUTH_TYPES = new Set([
+  "bedrock",
+  "vertex",
+  "foundry",
+  "customEndpoint",
+]);
+
+export function qualifyClaudeContextPolicy(
   snapshot: ServerProvider,
+  verified: ReadonlyMap<
+    string,
+    Omit<ClaudeContextPolicyQualification, "cliVersion" | "endpoint">
+  > = verifiedClaudeContextPolicies,
 ): ClaudeContextPolicyQualification | undefined {
   const endpoint = "https://api.anthropic.com";
   const cliVersion = snapshot.version;
@@ -149,11 +160,17 @@ function qualifyClaudeContextPolicy(
     !snapshot.enabled ||
     !snapshot.installed ||
     cliVersion === null ||
-    (snapshot.auth.endpoint !== undefined && snapshot.auth.endpoint !== endpoint)
+    (snapshot.auth.type !== undefined &&
+      NON_FIRST_PARTY_CLAUDE_AUTH_TYPES.has(snapshot.auth.type)) ||
+    (snapshot.auth.endpoint !== undefined && snapshot.auth.endpoint !== endpoint) ||
+    (snapshot.endpointStatus !== undefined &&
+      (snapshot.endpointStatus.hostname.toLowerCase() !== "api.anthropic.com" ||
+        (snapshot.endpointStatus.instanceEndpoint !== undefined &&
+          snapshot.endpointStatus.instanceEndpoint.host.toLowerCase() !== "api.anthropic.com")))
   )
     return undefined;
-  const verified = verifiedClaudeContextPolicies.get(cliVersion);
-  return verified === undefined ? undefined : { cliVersion, endpoint, ...verified };
+  const match = verified.get(cliVersion);
+  return match === undefined ? undefined : { cliVersion, endpoint, ...match };
 }
 
 export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.Path> = {
