@@ -1909,10 +1909,19 @@ it.effect(
           threadRevision: null,
           windowTokens: null,
           capability: nativeCap,
-          editable: true,
+          editable: false,
           effectiveStatus: { status: "defaults" },
           observedAutoCompactThreshold: 167_000,
         },
+      });
+      const writableBaseline = yield* server
+        .callTool({ name: "t3_thread_configure", arguments: { threadId: targetId } })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, clientScope("auto")),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+      expect(writableBaseline.structuredContent).toMatchObject({
+        contextPolicyState: { editable: true },
       });
 
       // Project default share resolves once qualified window evidence arrives; unknown window stays pending.
@@ -2695,6 +2704,27 @@ it.effect(
           dispatchMode: { type: "start_immediately" },
           createdBy: "user",
           creationSource: "web",
+        });
+      }
+
+      // Read editability mirrors caller grant, mode ceiling, and link fence without taking a write permit.
+      const readOnlyLinkedScope: McpInvocationContext.McpInvocationScope = {
+        ...linkedClientScope,
+        client: { ...linkedClientScope.client!, access: "read-only" },
+      };
+      for (const [label, targetId, callScope, expectedEditable] of [
+        ["within ceiling", supervisedTargetId, threadScopeFor(autoCallerId), true],
+        ["above runtime ceiling", fullTargetId, threadScopeFor(autoCallerId), false],
+        ["above interaction ceiling", supervisedTargetId, threadScopeFor(planCallerId), false],
+        ["linked own thread", linkedOwnId, linkedClientScope, true],
+        ["linked outside fence (user)", supervisedTargetId, linkedClientScope, false],
+        ["linked outside fence (other link)", linkedOtherId, linkedClientScope, false],
+        ["read-only linked reader", linkedOwnId, readOnlyLinkedScope, false],
+      ] as const) {
+        const readResult = yield* configure({ threadId: targetId }, callScope);
+        expect(readResult.isError, label).toBe(false);
+        expect(readResult.structuredContent, label).toMatchObject({
+          contextPolicyState: { editable: expectedEditable },
         });
       }
 

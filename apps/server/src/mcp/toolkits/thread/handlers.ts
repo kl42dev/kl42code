@@ -34,9 +34,13 @@ import { matchesContextPolicyAttachment } from "../../../orchestration-v2/Contex
 import { resolveEffectiveContextPolicy } from "../../../orchestration-v2/EffectiveContextPolicy.ts";
 import * as ProviderAdapterRegistry from "../../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import { assertSameLink } from "../../linkOrigin.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import {
+  assertLiveCaller,
+  assertTargetWithinLimits,
+  type Caller,
   dispatchFailure,
   newCommandId,
   readCaller,
@@ -211,6 +215,7 @@ const buildThreadContextPolicyState = (input: {
   readonly boundaryProviderTurns: ReadonlyArray<OrchestrationV2ProviderTurn>;
   readonly settings: Pick<ServerSettingsValue, "projectSettingsOverrides">;
   readonly capability: ContextPolicyCapability | undefined;
+  readonly editable: boolean;
 }): ThreadConfigureContextPolicyState => {
   const {
     thread,
@@ -222,6 +227,7 @@ const buildThreadContextPolicyState = (input: {
     boundaryProviderTurns,
     settings,
     capability,
+    editable,
   } = input;
   const effective = resolveEffectiveContextPolicy(thread, settings);
   const rawProjectOverrides = settings.projectSettingsOverrides[thread.projectId];
@@ -422,7 +428,7 @@ const buildThreadContextPolicyState = (input: {
     ...(backgroundPointInactive === undefined ? {} : { backgroundPointInactive }),
     windowTokens: windowTokens ?? null,
     capability: capability ?? null,
-    editable: thread.deletedAt === null && thread.lineage?.relationshipToParent !== "subagent",
+    editable,
     effectiveStatus,
     ...(previousApplied === undefined ? {} : { previousApplied }),
     observedAutoCompactThreshold,
@@ -451,6 +457,30 @@ const threadForContextPolicyRead = (thread: OrchestrationV2AppThread): Orchestra
   return rest;
 };
 
+const canEditThreadContextPolicy = Effect.fn("mcp.canEditThreadContextPolicy")(function* (
+  caller: Caller,
+  thread: OrchestrationV2AppThread,
+) {
+  if (
+    thread.deletedAt !== null ||
+    thread.lineage?.relationshipToParent === "subagent" ||
+    caller.scope.client?.access === "read-only"
+  ) {
+    return false;
+  }
+  return yield* assertLiveCaller(caller).pipe(
+    Effect.andThen(
+      thread.id === caller.scope.thread?.threadId
+        ? Effect.void
+        : assertTargetWithinLimits(caller.limits, thread).pipe(
+            Effect.andThen(assertSameLink(caller, thread)),
+          ),
+    ),
+    Effect.as(true),
+    Effect.orElseSucceed(() => false),
+  );
+});
+
 const readThreadContextPolicyState = Effect.fn("mcp.readThreadContextPolicyState")(
   function* (input: {
     readonly threads: Pick<
@@ -458,6 +488,7 @@ const readThreadContextPolicyState = Effect.fn("mcp.readThreadContextPolicyState
       "getProjectThreadRecords"
     >;
     readonly thread: OrchestrationV2AppThread;
+    readonly editable: boolean;
     readonly providerThreads?: ReadonlyArray<OrchestrationV2ProviderThread> | undefined;
     readonly providerSessions?: ReadonlyArray<OrchestrationV2ProviderSession> | undefined;
     readonly runs?: ReadonlyArray<OrchestrationV2Run> | undefined;
@@ -523,6 +554,7 @@ const readThreadContextPolicyState = Effect.fn("mcp.readThreadContextPolicyState
       boundaryProviderTurns,
       settings,
       capability,
+      editable: input.editable,
     });
   },
 );
@@ -642,11 +674,12 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       input.contextPolicy === undefined,
     McpToolAccess.reads((input) =>
       Effect.gen(function* () {
-        const { threads, projection } = yield* readThread(
+        const readContext = yield* readThread(
           input.threadId,
           ["providerThreads", "providerSessions", "runs"],
           { latestRunLimit: 1 },
         );
+        const { threads, projection } = readContext;
         const { thread } = projection;
         const nativeSubagent =
           thread.lineage !== undefined && isProviderNativeSubagentThread(thread);
@@ -658,6 +691,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
                 ...projection,
                 threads,
                 thread: policyThread,
+                editable: yield* canEditThreadContextPolicy(readContext, thread),
               });
         return {
           threadId: thread.id,
@@ -742,6 +776,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
               ...projection,
               threads,
               thread: nextThread,
+              editable: true,
             }),
           );
           return {

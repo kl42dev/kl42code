@@ -736,6 +736,16 @@ it.effect("reads the owning project's defaults through a read-only link", () =>
         ...boxContextDefaults,
       });
 
+      const readThread = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+        environmentId: box.environmentId,
+        threadId: boxThread,
+      });
+      expect(readThread.isError).toBe(false);
+      expect(readThread.structuredContent).toMatchObject({
+        threadId: boxThread,
+        contextPolicyState: { editable: false },
+      });
+
       const refused = yield* a
         .call("thread:laptop-full", "t3_project_update", {
           environmentId: box.environmentId,
