@@ -391,19 +391,31 @@ export const layer: Layer.Layer<IdAllocatorV2> = Layer.succeed(
           make: ProviderSessionId.make,
         })(input),
       runtimeRequest: (input) =>
-        randomId<RuntimeRequestId, typeof input>({
-          kind: "runtime_request",
-          prefix: "runtime-request",
-          parts: [
-            "provider",
-            input.driver,
-            ...(input.providerTurnId === undefined ? [] : ["provider-turn", input.providerTurnId]),
-            ...(input.nativeRequestId === undefined
-              ? []
-              : ["native-request", input.nativeRequestId]),
-          ],
-          make: RuntimeRequestId.make,
-        })(input),
+        randomUuidV4.pipe(
+          Effect.map((uuid) => {
+            const base = joinId(
+              "runtime-request",
+              "provider",
+              input.driver,
+              ...(input.providerTurnId === undefined
+                ? []
+                : ["provider-turn", input.providerTurnId]),
+            );
+            const suffix =
+              input.nativeRequestId === undefined
+                ? encodePart(uuid)
+                : `native-request:${encodedNativeId(input.nativeRequestId)}:${encodePart(uuid)}`;
+            return RuntimeRequestId.make(`${base}:${suffix}`);
+          }),
+          Effect.mapError(
+            (cause) =>
+              new IdAllocatorV2AllocationError({
+                kind: "runtime_request",
+                input,
+                cause,
+              }),
+          ),
+        ),
       checkpointScope: (input) =>
         Effect.succeed(
           CheckpointScopeId.make(

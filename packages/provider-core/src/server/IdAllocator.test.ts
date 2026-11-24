@@ -1,7 +1,8 @@
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
 
-import { derive } from "./IdAllocator.ts";
+import { IdAllocatorV2, derive, layer } from "./IdAllocator.ts";
 
 const REAL_OMP_SESSION_PATH =
   "/Users/klukacin/.omp/agent/sessions/--Users-klukacin-projects-t3code-project-repo--/2026-11-24T15-00-00-000Z_550e8400-e29b-41d4-a716-446655440000.jsonl";
@@ -45,4 +46,43 @@ describe("provider-derived IDs", () => {
       "turn-item:provider:claudeAgent:native-item:" + suffix,
     );
   });
+
+  it.effect.each([
+    ["ordinary", "req/item:1", "req%2Fitem%3A1"],
+    [
+      "real OMP session path (>128 units)",
+      REAL_OMP_SESSION_PATH,
+      encodeURIComponent(REAL_OMP_SESSION_PATH),
+    ],
+    [
+      "inline image",
+      "data:image/png;base64,QUJD",
+      "sha256:02e31b6c2ad610670182d18320fef87d7f6b1e711f668eb5b8751c233285c351",
+    ],
+  ] as const)(
+    "encodes or hashes allocate.runtimeRequest nativeRequestId with %s",
+    ([_label, nativeRequestId, suffix]) =>
+      Effect.gen(function* () {
+        const allocator = yield* IdAllocatorV2;
+        const requestId = yield* allocator.allocate.runtimeRequest({
+          driver: ProviderDriverKind.make("acp"),
+          nativeRequestId,
+        });
+        const approvalNodeId = derive.approvalNode({ requestId });
+        const approvalTurnItemId = derive.approvalTurnItem({ requestId });
+
+        expect(requestId.startsWith(`runtime-request:provider:acp:native-request:${suffix}:`)).toBe(
+          true,
+        );
+        expect(approvalNodeId).toBe(`node:runtime-request:${encodeURIComponent(requestId)}`);
+        expect(approvalTurnItemId).toBe(
+          `turn-item:runtime-request:${encodeURIComponent(requestId)}`,
+        );
+        if (nativeRequestId.includes("QUJD")) {
+          expect(requestId).not.toContain("QUJD");
+          expect(approvalNodeId).not.toContain("QUJD");
+          expect(approvalTurnItemId).not.toContain("QUJD");
+        }
+      }).pipe(Effect.provide(layer)),
+  );
 });
