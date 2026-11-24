@@ -166,7 +166,11 @@ function makeHarness(options: HarnessOptions = {}) {
   const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
     { name: "thread-launch" },
     layerRegistry,
-    { databaseLayer: layerDatabase, runEffectWorker: false },
+    {
+      databaseLayer: layerDatabase,
+      runEffectWorker: false,
+      serverSettings: options.serverSettings,
+    },
   );
   const layerServerSettings = ServerSettings.layerTest(options.serverSettings);
   const layerReceipts = CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase));
@@ -390,7 +394,13 @@ it.effect.each(
 )(
   "attributes $createdBy-configured automations in $target threads without changing their prompt",
   ({ target, createdBy }) => {
-    const harness = makeHarness();
+    const harness = makeHarness({
+      serverSettings: {
+        projectSettingsOverrides: {
+          [projectId]: { contextPolicy: { mode: "off" }, contextPolicyRevision: "saved-default" },
+        },
+      },
+    });
     const layerScheduledTasks = ScheduledTasks.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
@@ -413,6 +423,15 @@ it.effect.each(
               launchInput({ command: "command:existing", thread: "thread:existing" }),
             )
           : null;
+      const bypassId = CommandId.make("command:existing-provider-defaults");
+      if (existing !== null) {
+        yield* threads.dispatch({
+          type: "thread.context-policy.set",
+          commandId: bypassId,
+          threadId: existing.threadId,
+          contextPolicy: { mode: "providerDefaults" },
+        });
+      }
       const { task } = yield* tasks.upsert({
         id: ScheduledTaskId.make("scheduled-task:attribution"),
         title: "Daily audit",
@@ -439,8 +458,20 @@ it.effect.each(
         projectThreads[0];
       assert.isDefined(thread);
       assert.equal(result.threadId, thread!.id);
-      const projection = yield* threads.getThreadProjection(thread!.id);
+      const projection = yield* existing === null
+        ? preparationSettled(thread!.id)
+        : threads.getThreadProjection(thread!.id);
       const wire = yield* encodeThreadProjection(projection);
+      assert.deepEqual(
+        wire.runs[0]?.contextPolicy?.key,
+        existing === null
+          ? { source: "project", projectId, revision: "saved-default" }
+          : { source: "thread", revision: bypassId },
+      );
+      assert.deepEqual(
+        wire.runs[0]?.contextPolicy?.policy,
+        existing === null ? { mode: "off" } : { mode: "providerDefaults" },
+      );
       assert.equal(wire.messages[0]?.text, task.prompt);
       assert.equal(wire.messages[0]?.scheduledTaskId, task.id);
       assert.equal(wire.messages[0]?.createdBy, createdBy);

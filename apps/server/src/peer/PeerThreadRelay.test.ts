@@ -46,7 +46,11 @@ const boxItem = TurnItemId.make("item:box");
 const input = { environmentId: box.environmentId, threadId: boxThread };
 
 const boxShell = { ...liveThreadShell(boxThread, { activeRunId: null }), title: "On the box" };
-const boxProjection = idleThreadProjection(boxShell);
+const effectiveContextPolicy = {
+  key: { source: "project", projectId: boxShell.projectId, revision: "box-policy" },
+  policy: { mode: "off" },
+} as const;
+const boxProjection = { ...idleThreadProjection(boxShell), effectiveContextPolicy };
 
 const archived = (sequence: number): OrchestrationV2StoredEvent => ({
   sequence,
@@ -131,7 +135,10 @@ it.effect("relays a linked thread's snapshot and live items, and stops when the 
       expect(yield* Queue.take(received)).toMatchObject({
         kind: "snapshot",
         snapshotSequence: 7,
-        projection: { thread: { id: boxThread, title: "On the box" } },
+        projection: {
+          thread: { id: boxThread, title: "On the box" },
+          effectiveContextPolicy,
+        },
       });
       yield* Queue.offer(b.live, archived(8));
       expect(yield* Queue.take(received)).toMatchObject({

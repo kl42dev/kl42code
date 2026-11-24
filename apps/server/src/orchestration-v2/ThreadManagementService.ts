@@ -62,6 +62,7 @@ import * as Stream from "effect/Stream";
 
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import { resolveEffectiveContextPolicy } from "./EffectiveContextPolicy.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
@@ -736,9 +737,27 @@ const make = Effect.gen(function* () {
       Effect.andThen(orchestrator.getCheckpointContext(threadId)),
     );
 
+  const withEffectiveContextPolicy = Effect.fn(
+    "ThreadManagementService.withEffectiveContextPolicy",
+  )(function* <Snapshot extends { readonly projection: OrchestrationV2ThreadProjection }>(
+    snapshot: Snapshot,
+  ) {
+    const settings = yield* Effect.option(serverSettings.getSettings);
+    if (Option.isNone(settings)) return snapshot;
+    const { projection } = snapshot;
+    return {
+      ...snapshot,
+      projection: {
+        ...projection,
+        effectiveContextPolicy: resolveEffectiveContextPolicy(projection.thread, settings.value),
+      },
+    };
+  });
+
   const getThreadSnapshot: ThreadManagementServiceShape["getThreadSnapshot"] = (threadId) =>
     ensureProjectionTranscript(threadId).pipe(
       Effect.andThen(orchestrator.getThreadSnapshot(threadId)),
+      Effect.flatMap(withEffectiveContextPolicy),
     );
   // Full-thread exports can otherwise hold every SQLite reader and stall ordinary thread opens.
   const transcriptExportPermits = yield* Semaphore.make(2);
@@ -783,6 +802,7 @@ const make = Effect.gen(function* () {
   ) =>
     ensureProjectionTranscript(threadId).pipe(
       Effect.andThen(orchestrator.getThreadSnapshotWindow(threadId, options)),
+      Effect.flatMap(withEffectiveContextPolicy),
     );
 
   const assertDispatchTargetEnabled = (command: OrchestrationV2ServerCommand) => {

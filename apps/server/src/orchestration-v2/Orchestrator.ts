@@ -243,6 +243,7 @@ import {
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
+import { resolveEffectiveContextPolicy } from "./EffectiveContextPolicy.ts";
 
 const isThreadContextPolicy = Schema.is(ThreadContextPolicy);
 
@@ -1829,28 +1830,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     thread: OrchestrationV2AppThread,
     modelSelection: ModelSelection,
     providerThread: OrchestrationV2ProviderThread | undefined,
-    message: Pick<OrchestrationV2ConversationMessage, "text" | "attachments" | "idleCompaction">,
-  ): Effect.fn.Return<ContextPolicySnapshot | undefined> {
+    readMessage: Effect.Effect<
+      | Pick<OrchestrationV2ConversationMessage, "text" | "attachments" | "idleCompaction">
+      | undefined,
+      OrchestratorV2Error
+    >,
+  ): Effect.fn.Return<ContextPolicySnapshot | undefined, OrchestratorV2Error> {
+    const effective = yield* serverSettings
+      .withSettingsSnapshot((settings) =>
+        Effect.succeed(resolveEffectiveContextPolicy(thread, settings)),
+      )
+      .pipe(
+        Effect.mapError((cause) => new OrchestratorProjectionError({ threadId: thread.id, cause })),
+      );
+    if (effective.policy === undefined && effective.threadRevision === undefined) return undefined;
+    const message = yield* readMessage;
     if (
-      thread.contextPolicyRevision === undefined ||
+      message === undefined ||
       message.idleCompaction !== undefined ||
       isNativeMaintenanceCommand(message) ||
       parseGoalCommand(message) !== null
     )
       return undefined;
-    const policy = thread.contextPolicy;
+    const { policy } = effective;
     const facts =
       policy === undefined || policy.mode === "providerDefaults"
         ? { capability: undefined, sessionQualified: false, windowTokens: undefined }
         : yield* readContextPolicyBasis(modelSelection, providerThread);
     const { capability, windowTokens } = facts;
     return {
-      key:
-        policy === undefined
-          ? { source: "baseline" }
-          : { source: "thread", revision: thread.contextPolicyRevision },
-      threadRevision: thread.contextPolicyRevision,
-      ...(policy === undefined ? {} : { policy }),
+      ...effective,
       ...(capability === undefined ? {} : { capability }),
       basis: { modelSelection, ...(windowTokens === undefined ? {} : { windowTokens }) },
       resolution: resolveContextPolicy({ policy, ...facts }),
@@ -3384,7 +3393,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               projection.thread,
               queuedRun.modelSelection,
               freshContext ? undefined : activeProviderThread,
-              queuedMessage,
+              Effect.succeed(queuedMessage),
             )
           : undefined;
       const startingRun: OrchestrationV2Run = {
@@ -8478,7 +8487,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               projection.thread,
               modelSelection,
               freshContext ? undefined : activeProviderThread,
-              command,
+              Effect.succeed(command),
             );
     const activeRun = projection.runs.find(isActiveRun);
     // Messages after failed or stopped worktree setup must wait for a worktree,
@@ -13215,22 +13224,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           updatedAt: now,
         },
       });
-      const message =
-        projection.thread.contextPolicyRevision === undefined
-          ? undefined
-          : (yield* loadProjectionForCommand(command, ["messages"], {
-              messageRunIds: [state.run.id],
-              messageRoles: ["user"],
-            })).messages.find((message) => message.id === state.run.userMessageId);
-      const contextPolicy =
-        message === undefined
-          ? undefined
-          : yield* admitContextPolicy(
-              projection.thread,
-              state.run.modelSelection,
-              state.providerThread,
-              message,
-            );
+      const contextPolicy = yield* admitContextPolicy(
+        projection.thread,
+        state.run.modelSelection,
+        state.providerThread,
+        loadProjectionForCommand(command, ["messages"], {
+          messageRunIds: [state.run.id],
+          messageRoles: ["user"],
+        }).pipe(
+          Effect.map(({ messages }) =>
+            messages.find((message) => message.id === state.run.userMessageId),
+          ),
+        ),
+      );
       yield* emitEvent({
         type: "run.updated",
         threadId: command.threadId,

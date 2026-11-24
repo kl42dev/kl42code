@@ -2392,6 +2392,13 @@ export type OrchestrationV2DomainEvent = typeof OrchestrationV2DomainEvent.Type;
 export const OrchestrationV2ThreadProjection = Schema.Struct({
   thread: OrchestrationV2AppThread,
   usageTotals: Schema.optionalKey(ThreadUsageTotals),
+  effectiveContextPolicy: Schema.optionalKey(
+    ContextPolicySnapshot.mapFields(({ key, policy, threadRevision }) => ({
+      key,
+      policy,
+      threadRevision,
+    })),
+  ),
   runs: Schema.Array(OrchestrationV2Run),
   attempts: Schema.Array(OrchestrationV2RunAttempt),
   nodes: Schema.Array(OrchestrationV2ExecutionNode),
