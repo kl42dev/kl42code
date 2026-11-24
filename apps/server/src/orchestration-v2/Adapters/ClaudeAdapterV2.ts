@@ -10812,8 +10812,21 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const ownsLiveQuery = yield* Ref.modify(queryContext, (current) =>
             current === closed ? [true, null] : [false, current],
           );
-          if (!ownsLiveQuery) return yield* endSubagentsOfReplacedQuery(closed);
+          if (!ownsLiveQuery) {
+            if (closed.contextPolicyBinding !== undefined) {
+              const live = yield* Ref.get(queryContext);
+              delete closed.contextPolicyBinding;
+              if (
+                live?.nativeThreadId !== closed.nativeThreadId ||
+                live.contextPolicyBinding === undefined
+              ) {
+                yield* publishContextPolicyThread(closed.nativeThreadId);
+              }
+            }
+            return yield* endSubagentsOfReplacedQuery(closed);
+          }
           if (closed.contextPolicyBinding !== undefined) {
+            delete closed.contextPolicyBinding;
             yield* publishContextPolicyThread(closed.nativeThreadId);
           }
           yield* finalizeActiveTurnAfterQueryExit(closed, cause);
@@ -14434,6 +14447,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             );
             if (!closedForContextPolicy) return yield* reuseQuery(existing);
           } else if (existing !== null) {
+            existing.stopping = true;
             yield* existing.query.close.pipe(Effect.ignore);
           }
           clearedNativeSessions.delete(nativeThreadId);
@@ -14620,6 +14634,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           yield* sdkMessageLock.withPermits(1)(
             Effect.gen(function* () {
               const replaced = yield* Ref.get(queryContext);
+              const replacedBinding = replaced?.contextPolicyBinding;
+              if (replaced !== null) {
+                delete replaced.contextPolicyBinding;
+              }
               for (const subagent of (yield* Ref.get(sessionSubagentsByTaskId)).values()) {
                 if (subagent.task.status === "running") subagentsFromEarlierProcesses.add(subagent);
               }
@@ -14658,6 +14676,22 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 status: "active",
               });
               yield* Ref.set(queryContext, context);
+              if (
+                replaced !== null &&
+                replacedBinding !== undefined &&
+                (replaced.nativeThreadId !== nativeThreadId ||
+                  context.contextPolicyBinding === undefined)
+              ) {
+                yield* publishContextPolicyThread(replaced.nativeThreadId);
+                if (
+                  replaced.nativeThreadId !== nativeThreadId &&
+                  context.contextPolicyBinding === undefined &&
+                  (yield* Ref.get(lastProviderThreadByNativeThread)).get(replaced.nativeThreadId)
+                    ?.appThreadId === turnInput.threadId
+                ) {
+                  yield* publishContextPolicyThread(nativeThreadId);
+                }
+              }
             }).pipe(queryTransitionLock.withPermits(1)),
           );
           yield* querySession.messages.pipe(
@@ -14994,7 +15028,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               }
               if (
                 recordLiveTurn &&
-                liveBinding !== undefined &&
                 !Equal.equals(liveBinding, turnInput.providerThread.contextPolicyBinding)
               ) {
                 yield* emitProviderEvent({
