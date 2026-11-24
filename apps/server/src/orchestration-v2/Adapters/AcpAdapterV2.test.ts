@@ -4410,9 +4410,15 @@ describe("AcpAdapterV2", () => {
                     toolCallId: "fetch-a",
                     title: "Fetch the guide",
                     kind: "fetch",
-                    status: "completed",
+                    status: "pending",
                     rawInput: { url: "https://example.test/guide" },
-                    rawOutput: "Guide data:image/png;base64,QUNQX0NISUxE",
+                    _meta: { "github.com/copilot": { agentId: "agent-a" } },
+                  });
+                  yield* update({
+                    sessionUpdate: "tool_call_update",
+                    toolCallId: "fetch-a",
+                    status: "completed",
+                    rawOutput: { content: "Guide data:image/png;base64," + "A".repeat(9_000) },
                     _meta: { "github.com/copilot": { agentId: "agent-a" } },
                   });
                   yield* chunk("`a.txt` says", "task-a");
@@ -4516,7 +4522,9 @@ describe("AcpAdapterV2", () => {
       );
       const fetch = items.find(
         (item) =>
-          item.threadId === tasks.get("task-a")?.childThreadId && item.type === "web_search",
+          item.threadId === tasks.get("task-a")?.childThreadId &&
+          item.type === "web_search" &&
+          item.status === "completed",
       );
       assert.deepEqual(fetch?.type === "web_search" ? fetch.results : undefined, [
         { url: "https://example.test/guide", snippet: "Guide [image omitted]" },

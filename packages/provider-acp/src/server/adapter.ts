@@ -3579,6 +3579,31 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
         });
 
+        const subagentToolKey = (
+          subagent: ActiveAcpSubagent,
+          sessionId: string,
+          toolCallId: string,
+        ) => {
+          const taskId = subagent.task.nativeTaskRef?.nativeId ?? String(subagent.task.id);
+          return sessionId === subagent.childSessionId
+            ? `${taskId}:tool:${toolCallId}`
+            : `${taskId}:session:${sessionId}:tool:${toolCallId}`;
+        };
+
+        const parseSubagentToolUpdate = (
+          subagent: ActiveAcpSubagent,
+          notification: EffectAcpSchema.SessionNotification,
+        ) => {
+          const { update, sessionId } = notification;
+          const trackedKind =
+            update.sessionUpdate === "tool_call_update" && update.kind === undefined
+              ? subagent.toolState.tools.get(
+                  subagentToolKey(subagent, sessionId, update.toolCallId),
+                )?.kind
+              : undefined;
+          return parseSessionUpdateEvent(notification, trackedKind);
+        };
+
         const projectSubagentTool = Effect.fnUntraced(function* (
           subagent: ActiveAcpSubagent,
           sessionId: string,
@@ -3588,11 +3613,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           projectedStatus?: ProjectedToolStatus,
           owner?: ActiveAcpTurn,
         ) {
-          const nativeTaskId = subagent.task.nativeTaskRef?.nativeId ?? String(subagent.task.id);
-          const key =
-            sessionId === subagent.childSessionId
-              ? `${nativeTaskId}:tool:${toolCall.toolCallId}`
-              : `${nativeTaskId}:session:${sessionId}:tool:${toolCall.toolCallId}`;
+          const key = subagentToolKey(subagent, sessionId, toolCall.toolCallId);
           const context = subagent.toolState;
           const rootSessionId = yield* Ref.get(activeSessionId);
           subagent.toolSessionIds.set(key, sessionId);
@@ -4222,7 +4243,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
           const update = notification.update;
           if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-            for (const event of parseSessionUpdateEvent(notification).events) {
+            for (const event of parseSubagentToolUpdate(subagent, notification).events) {
               if (event._tag === "ToolCallUpdated") {
                 const tool = flavor.normalizeToolCall?.(event.toolCall) ?? event.toolCall;
                 yield* projectSubagentTool(
@@ -6053,7 +6074,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               if (subagent === undefined) return;
               const nativeTaskId =
                 subagent.task.nativeTaskRef?.nativeId ?? String(subagent.task.id);
-              for (const event of parseSessionUpdateEvent(notification).events) {
+              for (const event of parseSubagentToolUpdate(subagent, notification).events) {
                 if (event._tag !== "ToolCallUpdated") continue;
                 const toolCall = flavor.normalizeToolCall?.(event.toolCall) ?? event.toolCall;
                 const subagentUpdate = extractSubagentUpdate(toolCall);
