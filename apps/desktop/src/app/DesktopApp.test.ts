@@ -320,7 +320,7 @@ it.effect.each([false, true])(
       assert.isAbove(events.indexOf("token"), events.indexOf("backend"));
       assert.isFalse(yield* Deferred.isDone(registrationStopped));
       const shutdown = yield* DesktopShutdown.DesktopShutdown;
-      yield* shutdown.request;
+      yield* shutdown.request();
       yield* Deferred.await(firstStopStarted);
       yield* Deferred.await(secondStopStarted);
       assert.isFalse(yield* Deferred.isDone(historyStarted));
@@ -378,7 +378,7 @@ it.effect(
         registerLinuxUrlHandler: Effect.void,
       });
       yield* Deferred.await(windowStarted);
-      yield* (yield* DesktopShutdown.DesktopShutdown).request;
+      yield* (yield* DesktopShutdown.DesktopShutdown).request();
       yield* Fiber.join(app);
 
       const content = yield* fs.readFileString(launcher);

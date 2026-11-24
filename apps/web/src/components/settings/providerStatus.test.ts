@@ -58,6 +58,27 @@ describe("getProviderSummary", () => {
       detail: "Run codex login.",
     });
   });
+
+  it("gives a managed host's own reason instead of a missing CLI", () => {
+    expect(
+      getProviderSummary({
+        ...provider,
+        driver: ProviderDriverKind.make("piDurable"),
+        installed: false,
+        status: "error",
+        auth: { status: "unknown" },
+        managedHost: {
+          phase: "unavailable",
+          reason: "credential-unavailable",
+          activeCount: 0,
+          parkedCount: 0,
+        },
+      }),
+    ).toEqual({
+      headline: "Unavailable",
+      detail: "The saved secret reference did not return a usable API key.",
+    });
+  });
 });
 
 describe("Antigravity with unchecked sign-in", () => {

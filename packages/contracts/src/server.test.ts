@@ -7,6 +7,7 @@ import {
   applyServerProviderDeltas,
   OtlpEndpointCheckInput,
   resolveEnvironmentMachineKind,
+  ServerConfigProviderStatusDeltasPayload,
   ServerConfigStreamProviderStatusDeltasEvent,
   ServerObservability,
   ServerProvider,
@@ -145,6 +146,32 @@ describe("ServerProvider", () => {
     const legacyCodec = ServerProvider.mapFields(({ capabilities: _, ...legacy }) => legacy);
     const legacy = Schema.decodeSync(legacyCodec)(serverPayload);
     expect(legacy).toEqual(decodeServerProvider(baseProviderSnapshot));
+  });
+  it("carries managed host state through full snapshots and provider deltas", () => {
+    const legacy = decodeServerProvider({ ...baseProviderSnapshot, driver: "piDurable" });
+    expect(legacy.managedHost).toBeUndefined();
+    const host = {
+      phase: "running",
+      activeCount: 2,
+      parkedCount: 1,
+      hostVersion: "1.8",
+      runtimeVersion: "1.6.0",
+      epoch: "94184713-3664-4f01-8889-a4576eb7acd1",
+    };
+    const live = decodeServerProvider({ ...legacy, managedHost: host });
+    expect(live.managedHost).toEqual(host);
+    const codec = Schema.toCodecJson(ServerConfigProviderStatusDeltasPayload);
+    const wire = JSON.parse(
+      JSON.stringify(
+        Schema.encodeSync(codec)({ providers: serverProviderDeltas([legacy], [live]) }),
+      ),
+    );
+    expect(
+      applyServerProviderDeltas([legacy], Schema.decodeUnknownSync(codec)(wire).providers),
+    ).toEqual([live]);
+    expect(
+      decodeServerProvider({ ...live, managedHost: { ...host, phase: "future" } }).managedHost,
+    ).toBeUndefined();
   });
 });
 

@@ -1,4 +1,8 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import {
+  canConfigurePiDurable,
+  getPiDurableConfig,
+} from "@t3tools/client-runtime/managed-provider-host";
 import { m as resolveMessage } from "~/i18n/messages";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { useAtomValue } from "@effect/atom-react";
@@ -205,11 +209,20 @@ export function AddProviderInstanceDialog({
   // Drivers the administrator's policy leaves out are not offered at all.
   const managedPolicy = useManagedPolicy(environmentId);
   const gatewayHarnessOptions = availableGatewayHarnesses(managedPolicy);
-  const featuredDriverOptions = FEATURED_DRIVER_OPTIONS.filter((option) =>
-    isManagedDriverAllowed(managedPolicy, option.driverKind),
+  const capabilities = useAtomValue(
+    serverEnvironment.configValueAtom(environmentId),
+    (config) => config?.environment.capabilities,
   );
-  const moreDriverOptions = MORE_DRIVER_OPTIONS.filter((option) =>
-    isManagedDriverAllowed(managedPolicy, option.driverKind),
+  const supportsPiDurable = canConfigurePiDurable(capabilities, managedPolicy);
+  const featuredDriverOptions = FEATURED_DRIVER_OPTIONS.filter(
+    (option) =>
+      isManagedDriverAllowed(managedPolicy, option.driverKind) &&
+      (option.driverKind !== "piDurable" || supportsPiDurable),
+  );
+  const moreDriverOptions = MORE_DRIVER_OPTIONS.filter(
+    (option) =>
+      isManagedDriverAllowed(managedPolicy, option.driverKind) &&
+      (option.driverKind !== "piDurable" || supportsPiDurable),
   );
   const acpRegistryAllowed = isManagedDriverAllowed(managedPolicy, ACP_REGISTRY_DRIVER_KIND);
   const [driver, setDriver] = useState<ProviderDriverKind>(
@@ -419,17 +432,20 @@ export function AddProviderInstanceDialog({
     if (isSaving || createdInstanceId) return;
     setHasAttemptedSubmit(true);
     if (instanceIdError !== null || (isAcpRegistry && acpSelectionError !== null)) return;
+    if (driver === "piDurable" && !supportsPiDurable) return;
 
     const config =
       driver === "codex"
         ? { ...configByDriver[driver], setupMode: "existing" }
-        : (configByDriver[driver] ?? {});
+        : driver === "piDurable"
+          ? getPiDurableConfig(configByDriver[driver])
+          : (configByDriver[driver] ?? {});
     const hasConfig = Object.keys(config).length > 0;
     const normalizedAccentColor = normalizeProviderAccentColor(accentColor);
 
     const nextInstance: ProviderInstanceConfig = {
       driver,
-      enabled: true,
+      enabled: driver !== "piDurable",
       ...(label.trim().length > 0 ? { displayName: label.trim() } : {}),
       ...(normalizedAccentColor ? { accentColor: normalizedAccentColor } : {}),
       ...(hasConfig ? { config } : {}),

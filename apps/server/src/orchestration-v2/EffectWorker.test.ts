@@ -3,6 +3,7 @@ import {
   CheckpointId,
   CheckpointScopeId,
   CommandId,
+  MessageId,
   NodeId,
   ProjectId,
   ProviderInstanceId,
@@ -91,6 +92,7 @@ function layerExecutorFor(input: {
   readonly threads?: Partial<ThreadManagementService.ThreadManagementService["Service"]>;
   readonly continueAfterRestart?: boolean;
   readonly interrupt?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["interrupt"];
+  readonly steer?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["steer"];
   readonly rollback?: CheckpointRollbackService.CheckpointRollbackServiceV2Shape["execute"];
   readonly respond?: RuntimeRequestService.RuntimeRequestServiceV2["Service"]["respond"];
 }) {
@@ -100,7 +102,7 @@ function layerExecutorFor(input: {
       ProviderTurnControlService.ProviderTurnControlServiceV2,
       ProviderTurnControlService.ProviderTurnControlServiceV2.of({
         interrupt: input.interrupt ?? (() => Effect.void),
-        steer: () => Effect.void,
+        steer: input.steer ?? (() => Effect.void),
         applyModelSelection: () => Effect.void,
         applyThreadTitle: () => Effect.void,
         interruptAndAwaitTerminal: (request) =>
@@ -185,6 +187,72 @@ function layerExecutorFor(input: {
     ),
   );
 }
+
+it.effect("keeps a declined steer in T3 with a distinct follow-up command", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const events = yield* Ref.make<ReadonlyArray<string>>([]);
+    const messageId = MessageId.make("message:steer-fallback");
+    const instanceId = ProviderInstanceId.make("piDurable");
+    const selection = { instanceId, model: "fixture" };
+    const base = restartEffect(now, { type: "detach" });
+    const effect = {
+      ...base,
+      id: "effect:steer-fallback",
+      request: {
+        type: "provider-turn.steer",
+        providerSessionId: oldSessionId,
+        providerThreadId,
+        providerTurnId,
+        messageId,
+      },
+    } satisfies EffectOutbox.OrchestrationEffectV2;
+    const layer = layerExecutorFor({
+      events,
+      steer: (input) => {
+        assert.equal(input.deliveryRequestId, effect.id);
+        return Effect.fail(
+          new ProviderTurnControlService.ProviderTurnControlError({
+            threadId,
+            operation: "steer",
+            providerTurnId,
+            steerDeclined: true,
+          }),
+        );
+      },
+      threads: {
+        getThreadRecords: () =>
+          Effect.succeed({
+            messages: [
+              {
+                id: messageId,
+                runId,
+                text: "Fixture follow-up.",
+                attachments: [],
+                createdBy: "user",
+                creationSource: "web",
+              },
+            ],
+            runs: [{ id: runId, modelSelection: selection }],
+          } as unknown as OrchestrationV2ThreadProjection),
+        dispatch: (command) =>
+          Effect.sync(() => {
+            if (command.type !== "message.dispatch")
+              throw new Error("Expected the queued fallback.");
+            assert.equal(command.commandId, "command:steer-follow-up:effect:steer-fallback");
+            assert.equal(command.messageId, messageId);
+            assert.deepEqual(command.dispatchMode, { type: "queue_after_active" });
+            return { sequence: 1, storedEvents: [] } as never;
+          }).pipe(Effect.tap(() => Ref.update(events, (previous) => [...previous, "queued"]))),
+      },
+    });
+    yield* Effect.gen(function* () {
+      const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+      yield* executor.execute(effect);
+      assert.deepEqual(yield* Ref.get(events), ["queued"]);
+    }).pipe(Effect.provide(layer));
+  }),
+);
 
 it.effect.each([
   {

@@ -60,6 +60,9 @@ import {
   latestProviderVersionCacheKeys,
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import type { ProviderSnapshotSource } from "./builtInProviderCatalog.ts";
+import * as PiDurableHostLifecycle from "./PiDurableHostLifecycle.ts";
+import { PI_DURABLE_DRIVER } from "@t3tools/provider-pi-durable/server";
+import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
 
 export type ProviderMaintenanceActionKind = "update";
 
@@ -613,6 +616,10 @@ export const layer = Layer.effect(
     const config = yield* ServerConfig.ServerConfig;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const hostLifecycle = Option.getOrUndefined(
+      yield* Effect.serviceOption(PiDurableHostLifecycle.PiDurableHostLifecycle),
+    );
+    if (hostLifecycle !== undefined) yield* hostLifecycle.discover;
 
     const changesPubSub = yield* Effect.acquireRelease(
       PubSub.unbounded<ReadonlyArray<ServerProvider>>(),
@@ -643,7 +650,8 @@ export const layer = Layer.effect(
       bootSources,
       (source, index) =>
         Effect.gen(function* () {
-          if (isModelGatewayInstanceId(source.instanceId)) return undefined;
+          if (isModelGatewayInstanceId(source.instanceId) || source.driverKind === "piDurable")
+            return undefined;
           const filePath = yield* resolveProviderStatusCachePath({
             cacheDir: config.providerStatusCacheDir,
             instanceId: source.instanceId,
@@ -795,6 +803,7 @@ export const layer = Layer.effect(
     const persistProvider = Effect.fn("ProviderRegistry.persistProvider")(function* (
       provider: ServerProvider,
     ) {
+      if (provider.driver === "piDurable") return;
       const key = snapshotInstanceKey(provider);
       if (isModelGatewayInstanceId(key)) return;
       const filePath = yield* resolveProviderStatusCachePath({
@@ -1953,34 +1962,99 @@ export const layer = Layer.effect(
       }
     });
 
+    const withManagedHosts = Effect.fn("ProviderRegistry.withManagedHosts")(function* (
+      providers: ReadonlyArray<ServerProvider>,
+    ) {
+      if (hostLifecycle === undefined) return providers;
+      const hosts = yield* hostLifecycle.hosts;
+      const current = providers.map((provider) => {
+        if (provider.driver !== PI_DURABLE_DRIVER) return provider;
+        const host = hosts.get(provider.instanceId);
+        if (host === undefined || (host.phase === "stopped" && provider.managedHost !== undefined))
+          return provider;
+        const admissionClosed = host.phase === "recovery-required" || host.phase === "stopping";
+        return {
+          ...provider,
+          ...(admissionClosed
+            ? {
+                enabled: false,
+                installed: false,
+                status: "error" as const,
+                availability: "unavailable" as const,
+                models: [],
+              }
+            : {}),
+          managedHost: host,
+        };
+      });
+      const known = new Set(current.map(({ instanceId }) => instanceId));
+      for (const [instanceId, host] of hosts) {
+        if (known.has(instanceId) || host.epoch === undefined) continue;
+        current.push({
+          ...(yield* buildUnavailableProviderSnapshot({
+            driverKind: PI_DURABLE_DRIVER,
+            instanceId,
+            displayName: "Pi Durable",
+            reason: "This host has no configured provider instance.",
+            checkedAt: "1970-01-01T00:00:00.000Z",
+          })),
+          managedHost: host,
+        });
+      }
+      return current;
+    });
+    const getProviders = Ref.get(providersRef).pipe(Effect.flatMap(withManagedHosts));
+    const rawChanges = Stream.fromPubSub(changesPubSub);
+    const streamChanges =
+      hostLifecycle === undefined
+        ? rawChanges
+        : Stream.merge(rawChanges, hostLifecycle.changes).pipe(
+            Stream.mapEffect(() => getProviders),
+            Stream.changes,
+          );
     return {
-      getProviders: Ref.get(providersRef),
+      getProviders,
       refresh: (provider?: ProviderDriverKind) =>
-        refresh(provider).pipe(Effect.catchCause(recoverRefreshFailure)),
+        refresh(provider).pipe(
+          Effect.catchCause(recoverRefreshFailure),
+          Effect.flatMap(withManagedHosts),
+        ),
       refreshInstance: (instanceId: ProviderInstanceId) =>
-        refreshInstance(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
+        refreshInstance(instanceId).pipe(
+          Effect.catchCause(recoverRefreshFailure),
+          Effect.flatMap(withManagedHosts),
+        ),
       refreshMachineSkills,
       reloadSecretsAndRefresh: (instanceId?: ProviderInstanceId) =>
-        reloadSecretsAndRefresh(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
+        reloadSecretsAndRefresh(instanceId).pipe(
+          Effect.catchCause(recoverRefreshFailure),
+          Effect.flatMap(withManagedHosts),
+        ),
       applySecretAndRefresh: (reference: SecretReference, value: string) =>
-        applySecretAndRefresh(reference, value).pipe(Effect.catchCause(recoverRefreshFailure)),
+        applySecretAndRefresh(reference, value).pipe(
+          Effect.catchCause(recoverRefreshFailure),
+          Effect.flatMap(withManagedHosts),
+        ),
       readCapabilityInventory,
       refreshWorkspaceSnapshot: (input) =>
-        refreshWorkspaceSnapshot(input).pipe(Effect.catchCause(recoverRefreshFailure)),
+        refreshWorkspaceSnapshot(input).pipe(
+          Effect.catchCause(recoverRefreshFailure),
+          Effect.flatMap(withManagedHosts),
+        ),
       workspaceSkillInventory,
       invalidateWorkspaceCatalogs,
       personalSkillReaders,
-      refreshAfterUpdate,
+      refreshAfterUpdate: (provider, instanceId) =>
+        refreshAfterUpdate(provider, instanceId).pipe(Effect.flatMap(withManagedHosts)),
       invalidateModelCaches,
       refreshModelCatalog: refreshModelCatalog().pipe(
         Effect.catchCause(recoverRefreshFailure),
         Effect.asVoid,
       ),
       getProviderMaintenanceCapabilitiesForInstance,
-      setProviderMaintenanceActionState,
-      get streamChanges() {
-        return Stream.fromPubSub(changesPubSub);
-      },
+      setProviderMaintenanceActionState: (input) =>
+        setProviderMaintenanceActionState(input).pipe(Effect.flatMap(withManagedHosts)),
+      streamChanges,
     } satisfies ProviderRegistry["Service"];
   }),
 );

@@ -1,4 +1,5 @@
 import { ActivePromptSkillNames, StoredActivePromptSkills } from "./activePrompts.ts";
+import { ManagedProviderHostReason } from "./managedProviderHost.ts";
 import { EasDeviceHostConfigs, SimlockDeviceHostConfigs, SshDeviceHostConfigs } from "./device.ts";
 import {
   AuthOrchestrationOperateScope,
@@ -1821,9 +1822,19 @@ export const providerInstanceConfigEnabledFlag = (config: unknown): boolean | un
 
 // Must match each driver's enabled decoding default.
 const DEFAULT_DISABLED_PROVIDER_DRIVERS: ReadonlySet<ProviderDriverKind> = new Set(
-  ["cursor", "grok", "fx", "kiro", "muse", "pi", "omp", "opencode", "antigravity", "omlx"].map(
-    (driver) => ProviderDriverKind.make(driver),
-  ),
+  [
+    "cursor",
+    "grok",
+    "fx",
+    "kiro",
+    "muse",
+    "pi",
+    "piDurable",
+    "omp",
+    "opencode",
+    "antigravity",
+    "omlx",
+  ].map((driver) => ProviderDriverKind.make(driver)),
 );
 
 const DEFAULT_ENABLED_DEFAULT_INSTANCES: ReadonlySet<ProviderInstanceId> = new Set(
@@ -1864,7 +1875,11 @@ export const resolveProjectProviderInstanceEnabled = (
       !resolveProviderInstanceEnabled(instanceConfig))
   )
     return false;
-  if (override !== undefined) return override;
+  if (override !== undefined) {
+    return instanceConfig?.driver === "piDurable"
+      ? override && resolveProviderInstanceEnabled(instanceConfig)
+      : override;
+  }
   return instanceConfig !== undefined
     ? resolveProviderInstanceEnabled(instanceConfig)
     : isUnconfiguredDefaultInstanceEnabled(instanceId);
@@ -1979,12 +1994,22 @@ export class ServerSettingsError extends Schema.TaggedError<ServerSettingsError>
     managedBy: Schema.optional(Schema.String),
     /** For `use-disallowed-provider`: the provider's name as users know it. */
     providerLabel: Schema.optional(Schema.String),
+    managedHostReason: ForwardCompatibleOptional(ManagedProviderHostReason),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
   override get message(): string {
     if (this.operation === "write-provider-endpoint") {
       return "Set an HTTP or HTTPS base URL without credentials, a query, or a fragment, and enter a valid endpoint credential if one is needed.";
+    }
+    if (this.managedHostReason === "development-disabled") {
+      return "Pi Durable is unavailable on this server.";
+    }
+    if (this.managedHostReason === "unsupported-platform") {
+      return "Pi Durable is unavailable on this platform.";
+    }
+    if (this.managedHostReason === "instance-host-must-stop") {
+      return "Stop the Pi Durable host before removing its provider instance.";
     }
     if (this.operation === "write-managed-setting") {
       return `${this.managedSetting ?? "This setting"} is managed by ${this.managedBy ?? "your organization"} and cannot be changed.`;

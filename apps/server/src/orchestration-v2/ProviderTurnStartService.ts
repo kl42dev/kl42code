@@ -1,3 +1,4 @@
+import { PI_DURABLE_DRIVER } from "@t3tools/provider-pi-durable/server";
 import { classifyCodexManagedError } from "../provider/CodexManagedErrors.ts";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
@@ -48,6 +49,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { makeRestoreMissingWorktree } from "../workspace/restoreMissingWorktree.ts";
 import type * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as EventSink from "./EventSink.ts";
+import { holdStartingProviderHostRun } from "./holdStartingProviderHostRun.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
@@ -257,6 +259,7 @@ export interface ProviderTurnStartServiceV2Shape {
     readonly threadId: ThreadId;
     readonly runId: RunId;
     readonly willRetry?: boolean;
+    readonly deliveryRequestId?: string;
   }) => Effect.Effect<void, ProviderTurnStartError>;
   readonly failStartingRun: (input: {
     readonly threadId: ThreadId;
@@ -540,6 +543,7 @@ export const layer: Layer.Layer<
         readonly threadId: ThreadId;
         readonly runId: RunId;
         readonly willRetry?: boolean;
+        readonly deliveryRequestId?: string;
       },
       captureStartingRun: (run: OrchestrationV2Run) => void,
     ) {
@@ -559,6 +563,22 @@ export const layer: Layer.Layer<
         (candidate) => candidate.id === run.providerThreadId,
       );
       const continuation = run.providerContinuation;
+      const managedHost = providerThread?.driver === PI_DURABLE_DRIVER;
+      const requeueIfHostHeld = Effect.fn("ProviderTurnStartService.requeueIfHostHeld")(
+        function* () {
+          if (
+            !managedHost ||
+            (yield* projectionStore.getProviderHostQueueHold(run.providerInstanceId)) === undefined
+          )
+            return false;
+          yield* holdStartingProviderHostRun(run, projection.turnItems).pipe(
+            Effect.provideService(EventSink.EventSinkV2, eventSink),
+            Effect.provideService(IdAllocator.IdAllocatorV2, idAllocator),
+          );
+          return true;
+        },
+      );
+      if (managedHost && (yield* requeueIfHostHeld())) return;
       const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
       const checkpointScope = projection.checkpointScopes.find(
         (candidate) => candidate.id === rootNode?.checkpointScopeId,
@@ -1041,6 +1061,7 @@ export const layer: Layer.Layer<
           : Effect.succeed(continuationSession),
       );
       if (sessionResult._tag === "Failure") {
+        if (managedHost && (yield* requeueIfHostHeld())) return;
         const failure = sessionResult.failure;
         const requiresSignIn =
           "cause" in failure &&
@@ -1062,6 +1083,7 @@ export const layer: Layer.Layer<
       ) {
         const loaded = yield* Effect.result(load);
         if (loaded._tag === "Success") return loaded.success;
+        if (managedHost && (yield* requeueIfHostHeld())) return undefined;
         if (input.willRetry === true) return yield* loaded.failure;
         yield* settleStartFailure({
           signal: "provider-thread-load-failure",
@@ -1801,7 +1823,8 @@ export const layer: Layer.Layer<
         // session here would silently split the conversation from it.
         if (
           resumed._tag === "Failure" &&
-          resumed.failure._tag === "ProviderAdapterThreadInUseError"
+          (session.driver === PI_DURABLE_DRIVER ||
+            resumed.failure._tag === "ProviderAdapterThreadInUseError")
         ) {
           return yield* loadFromProvider(Effect.fail(resumed.failure));
         }
@@ -2124,9 +2147,11 @@ export const layer: Layer.Layer<
         runId: run.id,
         activeAttemptId: attempt.id,
         expectedStatus: "starting",
+        ...(managedHost ? { unlessProviderHostQueueHeld: run.providerInstanceId } : {}),
         events,
       });
       if (!runningWrite.committed) {
+        if (managedHost) yield* requeueIfHostHeld();
         return;
       }
       // Delegated (app_owned) children run their own runs; routing them here ingests their items twice.
@@ -2278,7 +2303,8 @@ export const layer: Layer.Layer<
           );
         },
         Effect.mapError((cause) =>
-          cause._tag === "ProviderAdapterTurnStartError"
+          cause._tag === "ProviderAdapterTurnStartError" ||
+          cause._tag === "ProviderAdapterDeliveryUnknownError"
             ? cause
             : new ProviderAdapter.ProviderAdapterTurnStartError({
                 driver: session.driver,
@@ -2301,6 +2327,9 @@ export const layer: Layer.Layer<
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,
+        ...(input.deliveryRequestId === undefined
+          ? {}
+          : { deliveryRequestId: input.deliveryRequestId }),
         providerSessionId,
         session: deliverySession,
         run: runningRun,

@@ -27,6 +27,7 @@ import { AcpRegistryDriver } from "@t3tools/provider-acp-registry/server";
 import { ModelCatalog } from "@t3tools/provider-core/server/ModelCatalog";
 import { OpenCodeRuntime } from "@t3tools/provider-opencode/server/OpenCodeRuntime";
 import { OpenCodeSettings } from "@t3tools/provider-opencode/settings";
+import { PiDurableSettings } from "@t3tools/provider-pi-durable/settings";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
@@ -57,6 +58,7 @@ import { ProviderDriverError } from "./Errors.ts";
 import * as ProviderInstallationGate from "./ProviderInstallationGate.ts";
 import * as ProviderOrchestrationAdapterInfrastructure from "./ProviderOrchestrationAdapterInfrastructure.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as ProviderHostLive from "./ProviderHostLive.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
@@ -439,6 +441,7 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         Effect.provide(
           Layer.mergeAll(
             layerTest,
+            Layer.mock(ProcessRunner.ProcessRunner)({}),
             Layer.mock(AcpRegistrySupport.AcpRegistryCatalog)({}),
             Layer.mock(AntigravityInstallation)({
               managedDirectory: "unused-managed-installation",
@@ -1117,6 +1120,53 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
 const DisabledByDefaultConfig = Schema.Struct({
   enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
 });
+
+it.effect.each([
+  { reason: "credential-unavailable", blocked: false, fullAccessOptIn: true },
+  { reason: "policy-denied", blocked: true, fullAccessOptIn: true },
+  { reason: "invalid-configuration", blocked: false, fullAccessOptIn: "invalid" },
+])("keeps the Pi Durable host reason $reason when no driver can start", (scenario) =>
+  Effect.gen(function* () {
+    const driverKind = ProviderDriverKind.make("piDurable");
+    const instanceId = ProviderInstanceId.make("durable-work");
+    const driver: AnyProviderDriver = {
+      driverKind,
+      metadata: { displayName: "Pi Durable" },
+      configSchema: PiDurableSettings,
+      defaultConfig: () => ({}),
+      create: () => Effect.die("Unavailable instances must not reach the driver"),
+    };
+    const { registry, mutator } = yield* makeProviderInstanceRegistry({
+      drivers: [driver],
+      configMap: {
+        [instanceId]: {
+          driver: driverKind,
+          enabled: true,
+          config: {
+            fullAccessOptIn: scenario.fullAccessOptIn,
+            credential: { provider: SecretProviderId.make("vault"), reference: "missing" },
+          },
+        },
+      },
+      blockedReason: () => (scenario.blocked ? "Blocked by organization policy." : undefined),
+    });
+    if (scenario.reason === "credential-unavailable") yield* mutator.reloadSecrets(instanceId);
+
+    const [unavailable] = yield* registry.listUnavailable;
+    expect(unavailable?.managedHost).toEqual({
+      phase: "unavailable",
+      activeCount: 0,
+      parkedCount: 0,
+      reason: scenario.reason,
+    });
+  }).pipe(
+    Effect.provideService(SecretResolver.SecretResolver, {
+      read: (references) => Effect.succeed(references.map(() => undefined)),
+      invalidate: () => Effect.void,
+      label: (provider) => Effect.succeed(provider),
+    }),
+  ),
+);
 
 describe("ProviderInstanceRegistry secret environment", () => {
   const driverKind = ProviderDriverKind.make("fake");

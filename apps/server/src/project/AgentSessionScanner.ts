@@ -3,6 +3,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeZlib from "node:zlib";
 
 import {
+  EXTERNAL_TRANSCRIPT_SOURCES,
   AgentSessionImportSource,
   AgentSessionScanError,
   ClaudeSettings,
@@ -509,7 +510,7 @@ export function parseAgentSessionTranscript(
   },
   lines = splitTranscriptRecords(input.contents, MAX_IMPORT_RECORDS + 1),
 ): AgentSessionThread | null {
-  if (lines.length > MAX_IMPORT_RECORDS) return null;
+  if (input.source === "piDurable" || lines.length > MAX_IMPORT_RECORDS) return null;
   const records = lines.flatMap((line) => Option.toArray(decodeTranscriptRecord(line)));
   const claudeFields =
     input.source === "claudeAgent"
@@ -1807,7 +1808,7 @@ export const make = Effect.gen(function* () {
     let truncated = false;
     let metadataTruncated = false;
 
-    for (const source of ["claudeAgent", "codex", "pi", "omp"] as const) {
+    for (const source of EXTERNAL_TRANSCRIPT_SOURCES) {
       const instances: Array<{
         readonly instanceId: ProviderInstanceId;
         readonly config: ProviderInstanceConfig;

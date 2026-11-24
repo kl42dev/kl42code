@@ -44,6 +44,7 @@ import {
   type TurnItemId,
 } from "@t3tools/contracts";
 import { delegatedTaskProgress } from "@t3tools/provider-core/server/subagentProjection";
+import { PI_DURABLE_DRIVER } from "@t3tools/provider-pi-durable/server";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as Clock from "effect/Clock";
@@ -1420,6 +1421,34 @@ const make = Effect.gen(function* () {
               threadId: input.threadId,
               reason: "superseded",
             });
+          }
+          const bound = records.providerThreads.find(
+            (thread) =>
+              thread.id === (target?.providerThreadId ?? records.thread.activeProviderThreadId),
+          );
+          if (bound?.driver === PI_DURABLE_DRIVER) {
+            const session =
+              bound.providerSessionId === null
+                ? Option.none()
+                : yield* sessions.get(bound.providerSessionId);
+            const confirmed =
+              target !== undefined &&
+              Option.isSome(session) &&
+              session.value.forceStopTurn !== undefined &&
+              (yield* session.value
+                .forceStopTurn({
+                  providerThread: bound,
+                  runId: target.id,
+                  attemptId: target.activeAttemptId,
+                })
+                .pipe(Effect.orElseSucceed(() => false)));
+            if (!confirmed) {
+              return yield* new OrchestrationV2ForceStopThreadError({
+                threadId: input.threadId,
+                cause: { operation: "provider-host.stop", instanceId: bound.providerInstanceId },
+              });
+            }
+            return { records, target, killed: false };
           }
           // Shared scopes are never tracked per thread, so this only kills the thread's own agent.
           const killed = yield* agentScope.kill(input.threadId);

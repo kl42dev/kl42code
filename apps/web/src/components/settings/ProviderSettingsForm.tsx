@@ -21,6 +21,7 @@ import { Button } from "../ui/button";
 import { DraftInput } from "../ui/draft-input";
 import { Input } from "../ui/input";
 import { SecretInput } from "./SecretInput";
+import { PiDurableConfiguration } from "./PiDurableConfiguration";
 import { SecretSourceInput, useSecretSources } from "./SecretSourceInput";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
@@ -921,6 +922,15 @@ export function ProviderSettingsForm({
   environmentId,
 }: ProviderSettingsFormProps) {
   const resolve = useMessages();
+  if (definition.driverKind === "piDurable" && environmentId !== undefined)
+    return (
+      <PiDurableConfiguration
+        value={value}
+        onChange={onChange}
+        environmentId={environmentId}
+        managed={managed}
+      />
+    );
   const fields = deriveProviderSettingsFields(definition, value, resolve);
   const isLocalAcp =
     definition.driverKind === "acpRegistry" &&

@@ -4,6 +4,7 @@ import {
   isModelGatewayInstanceId,
   MODEL_GATEWAY_DRIVER,
   type GatewayPresetEntry,
+  type ManagedProviderHostReason,
   ProviderInstanceId,
   type ProviderInstanceConfig,
   type ProviderInstanceConfigMap,
@@ -38,6 +39,7 @@ import { gatewayStaticCapabilities } from "../gateway/gatewayProviderInstance.ts
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import type { ProviderAdapterDriverCreateError } from "@t3tools/provider-core/server/adapterDriver";
 import type { AnyProviderDriver, ProviderInstance } from "@t3tools/provider-core/server/driver";
+import { emptyManagedHost, isPiDurableDriver } from "@t3tools/provider-pi-durable/server";
 
 export class ProviderInstanceRegistry extends Context.Service<
   ProviderInstanceRegistry,
@@ -309,7 +311,11 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
     };
   }
   const driver = driversById.get(entry.driver);
-  const unavailableSnapshot = (reason: string, capabilities?: ServerProviderCapabilities) =>
+  const unavailableSnapshot = (
+    reason: string,
+    capabilities?: ServerProviderCapabilities,
+    hostReason?: ManagedProviderHostReason,
+  ) =>
     buildUnavailableProviderSnapshot({
       driverKind: entry.driver,
       instanceId,
@@ -317,12 +323,19 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
       accentColor: entry.accentColor,
       reason,
       capabilities,
+      ...(isPiDurableDriver(entry.driver)
+        ? { managedHost: { ...emptyManagedHost(hostReason), phase: "unavailable" } }
+        : {}),
     });
   const blocked = input.blockedReason(entry.driver);
   if (blocked !== undefined) {
     return {
       kind: "unavailable" as const,
-      snapshot: yield* unavailableSnapshot(blocked, driver?.getStaticCapabilities?.(undefined)),
+      snapshot: yield* unavailableSnapshot(
+        blocked,
+        driver?.getStaticCapabilities?.(undefined),
+        "policy-denied",
+      ),
     };
   }
   if (!driver) {
@@ -349,6 +362,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
       snapshot: yield* unavailableSnapshot(
         `Invalid config for instance '${rawInstanceId}': ${detail}`,
         driver.getStaticCapabilities?.(undefined),
+        "invalid-configuration",
       ),
     };
   }
@@ -379,6 +393,7 @@ const buildEntry = Effect.fn("ProviderInstanceRegistry.buildEntry")(function* <R
       snapshot: yield* unavailableSnapshot(
         `Could not read ${unreadable.join(", ")} from its secret provider. Unlock it, then refresh.`,
         capabilities,
+        "credential-unavailable",
       ),
     };
   }

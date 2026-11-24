@@ -453,6 +453,14 @@ export class ProviderAdapterTurnStartError extends Schema.TaggedError<ProviderAd
   }
 }
 
+export class ProviderAdapterDeliveryUnknownError extends Schema.TaggedError<
+  ProviderAdapterDeliveryUnknownError,
+  { readonly brand: unique symbol }
+>()("ProviderAdapterDeliveryUnknownError", {
+  driver: ProviderDriverKind,
+  providerThreadId: ProviderThreadId,
+}) {}
+
 export class ProviderAdapterSteerRunUnsupportedError extends Schema.TaggedError<ProviderAdapterSteerRunUnsupportedError>()(
   "ProviderAdapterSteerRunUnsupportedError",
   {
@@ -627,6 +635,7 @@ export const ProviderAdapterV2Error = Schema.Union([
   ProviderAdapterRollbackThreadError,
   ProviderAdapterForkThreadError,
   ProviderAdapterTurnStartError,
+  ProviderAdapterDeliveryUnknownError,
   ProviderResumeUnsupportedError,
   ProviderAdapterSteerRunUnsupportedError,
   ProviderAdapterSteerRunError,
@@ -678,6 +687,7 @@ export interface ProviderAdapterV2TurnInput {
   readonly providerTurnOrdinal: number;
   readonly restartContinuationOfRunId?: RunId;
   readonly resume?: true;
+  readonly deliveryRequestId?: string;
   readonly attemptId: RunAttemptId;
   readonly rootNodeId: NodeId;
   readonly providerThread: OrchestrationV2ProviderThread;
@@ -700,6 +710,7 @@ export type ProviderAdapterV2ResumeTurnInput = Omit<
   "message" | "resume"
 > & {
   readonly messageId: MessageId;
+  readonly resumeReason?: "interrupted-native-work";
 };
 
 export function resumeTurnInput(
@@ -714,6 +725,7 @@ export function resumeTurnInput(
 }
 
 export interface ProviderAdapterV2SteerInput {
+  readonly deliveryRequestId?: string;
   readonly threadId: ThreadId;
   readonly runId: RunId;
   readonly providerThread: OrchestrationV2ProviderThread;
@@ -910,6 +922,7 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly startTurn: (
     input: ProviderAdapterV2TurnInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
+  readonly tightenRuntimeMode?: (mode: RuntimeMode) => Effect.Effect<void, ProviderAdapterV2Error>;
   readonly resumeTurn?: (
     input: ProviderAdapterV2ResumeTurnInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
@@ -945,6 +958,12 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly interruptTurn: (
     input: ProviderAdapterV2InterruptInput,
   ) => Effect.Effect<void, ProviderAdapterV2Error>;
+  /** A detached host must confirm the exact conversation before T3 can force settlement. */
+  readonly forceStopTurn?: (input: {
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly runId: RunId;
+    readonly attemptId: RunAttemptId | null;
+  }) => Effect.Effect<boolean, ProviderAdapterV2Error>;
   readonly readSubagentWork?: (input: {
     readonly providerThread: OrchestrationV2ProviderThread;
     readonly nativeTaskId: string;

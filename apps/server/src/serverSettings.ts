@@ -12,6 +12,7 @@ import {
   ProjectSettingsOverrides,
   type ProviderInstanceConfig,
   type ProviderInstanceMutation,
+  type ManagedProviderHostReason,
   defaultInstanceIdForDriver,
   isProviderDriverKind,
   ProviderDriverKind,
@@ -55,6 +56,9 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
 import { normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
 import type { WsConnectClientConfig } from "@t3tools/contracts/wsConnectAuth";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { hasHostRecord, supportsPiDurableHost } from "@t3tools/provider-pi-durable/server";
+import { PI_DURABLE_CONTROL_DIRECTORY } from "@t3tools/contracts/piDurableHost";
 import * as ServerConfig from "./config.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
@@ -467,6 +471,68 @@ const ensureGatewayRowsUnchanged = Effect.fn("serverSettings.ensureGatewayRowsUn
   },
 );
 
+function restrictPiDurable(settings: ServerSettings, allowed: boolean): ServerSettings {
+  if (allowed) return settings;
+  const instances = Object.entries(settings.providerInstances);
+  if (
+    !instances.some(([, instance]) => instance.driver === "piDurable" && instance.enabled !== false)
+  ) {
+    return settings;
+  }
+  return {
+    ...settings,
+    providerInstances: Object.fromEntries(
+      instances.map(([id, instance]) => [
+        id,
+        instance.driver === "piDurable" ? { ...instance, enabled: false } : instance,
+      ]),
+    ) as ServerSettings["providerInstances"],
+  };
+}
+
+function refusedPiDurableWrite(
+  current: ServerSettings,
+  next: ServerSettings,
+  reason: ManagedProviderHostReason,
+  settingsPath: string,
+  patch: ServerSettingsPatch,
+  mutation: ProviderInstanceMutation | undefined,
+) {
+  const failure = (id: string) =>
+    new ServerSettingsError({
+      settingsPath,
+      operation: "write-file",
+      providerInstanceId: id,
+      managedHostReason: reason,
+    });
+  for (const [id, instance] of Object.entries(next.providerInstances)) {
+    if (instance.driver !== "piDurable") continue;
+    const previous = current.providerInstances[id as ProviderInstanceId];
+    const touched = mutation?.instanceId === id || Object.hasOwn(patch.providerInstances ?? {}, id);
+    if (
+      previous?.driver !== instance.driver ||
+      (resolveProviderInstanceEnabled(instance) &&
+        (touched || !resolveProviderInstanceEnabled(previous)))
+    )
+      return failure(id);
+  }
+  for (const [projectId, overrides] of Object.entries(next.projectSettingsOverrides)) {
+    const patchedOverrides = patch.projectSettingsOverrides?.[projectId as ProjectId];
+    for (const [id, override] of Object.entries(overrides?.providerInstances ?? {})) {
+      if (
+        override.enabled === true &&
+        next.providerInstances[id as ProviderInstanceId]?.driver === "piDurable" &&
+        (Object.hasOwn(patchedOverrides?.providerInstances ?? {}, id) ||
+          current.projectSettingsOverrides[projectId as ProjectId]?.providerInstances?.[
+            id as ProviderInstanceId
+          ]?.enabled !== true)
+      )
+        return failure(id);
+    }
+  }
+  return undefined;
+}
+
 export class ServerSettingsService extends Context.Service<
   ServerSettingsService,
   {
@@ -771,7 +837,8 @@ function selectionSupportsTextGeneration(
   settings: ServerSettings,
   selection: ModelSelection,
 ): boolean {
-  return settings.providerInstances[selection.instanceId]?.driver !== ACP_REGISTRY_DRIVER;
+  const driver = settings.providerInstances[selection.instanceId]?.driver;
+  return driver !== ACP_REGISTRY_DRIVER && driver !== "piDurable";
 }
 
 type DriverAllowed = (driver: ProviderDriverKind) => boolean;
@@ -801,6 +868,7 @@ function fallbackTextGenerationProvider(
     settings.providerInstances,
     (instanceId, driver) =>
       // A default instance id can be configured with another driver.
+      settings.providerInstances[instanceId]?.driver !== "piDurable" &&
       isDriverAllowed(settings.providerInstances[instanceId]?.driver ?? driver) &&
       resolveProviderInstanceEnabled(
         settings.providerInstances[instanceId] ?? { driver, config: {} },
@@ -939,7 +1007,16 @@ function foldLegacyProjectSettings(
 }
 
 const make = Effect.gen(function* () {
-  const { settingsPath } = yield* ServerConfig.ServerConfig;
+  const config = yield* ServerConfig.ServerConfig;
+  const { settingsPath, devEnablePiDurable } = config;
+  const platform = yield* HostProcess.Platform;
+  const architecture = yield* HostProcess.Architecture;
+  const supportsHost = supportsPiDurableHost(platform, architecture);
+  const piDurableGate = supportsHost
+    ? devEnablePiDurable === true
+      ? undefined
+      : "development-disabled"
+    : "unsupported-platform";
   const fs = yield* FileSystem.FileSystem;
   const pathService = yield* Path.Path;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
@@ -954,7 +1031,10 @@ const make = Effect.gen(function* () {
     resolveTextGenerationProvider(
       protectKeptEndpointCredentials(
         settings,
-        managedProviders.applyLimits(managed.applyLocks(settings)),
+        restrictPiDurable(
+          managedProviders.applyLimits(managed.applyLocks(settings)),
+          piDurableGate === undefined,
+        ),
       ),
       managedProviders.isDriverAllowed,
     );
@@ -1465,6 +1545,7 @@ const make = Effect.gen(function* () {
     patch: ServerSettingsPatch,
     update: (current: ServerSettings) => Effect.Effect<ServerSettings, ServerSettingsError>,
     gateway?: GatewayPresetWrite<E>,
+    mutation?: ProviderInstanceMutation,
   ): Effect.Effect<ServerSettings, ServerSettingsError | E> =>
     writeSemaphore.withPermits(1)(
       Effect.gen(function* () {
@@ -1512,6 +1593,50 @@ const make = Effect.gen(function* () {
             providerLabel: vettedProviders.label,
             managedBy: managedPolicy?.organization,
           });
+        }
+        if (piDurableGate !== undefined) {
+          const refused = refusedPiDurableWrite(
+            current,
+            vettedProviders.settings,
+            piDurableGate,
+            settingsPath,
+            patch,
+            mutation,
+          );
+          if (refused !== undefined) return yield* refused;
+        }
+        if (supportsHost) {
+          const retired = Object.entries(current.providerInstances).filter(
+            ([id, instance]) =>
+              instance.driver === "piDurable" &&
+              vettedProviders.settings.providerInstances[id as ProviderInstanceId]?.driver !==
+                "piDurable",
+          );
+          if (
+            retired.length > 0 &&
+            (yield* fs
+              .exists(pathService.join(config.stateDir, PI_DURABLE_CONTROL_DIRECTORY))
+              .pipe(Effect.orElseSucceed(() => true)))
+          ) {
+            for (const [id] of retired) {
+              const hostMayExist = yield* Effect.try({
+                try: () => hasHostRecord(config, ProviderInstanceId.make(id)),
+                catch: () =>
+                  new ServerSettingsError({
+                    settingsPath,
+                    operation: "read-file",
+                    providerInstanceId: id,
+                  }),
+              }).pipe(Effect.orElseSucceed(() => true));
+              if (hostMayExist)
+                return yield* new ServerSettingsError({
+                  settingsPath,
+                  operation: "write-file",
+                  providerInstanceId: id,
+                  managedHostReason: "instance-host-must-stop",
+                });
+            }
+          }
         }
         // After vetting, which can keep stored variables a policy hides from clients.
         const persisted = yield* persistSettingsSecrets(
@@ -1717,16 +1842,20 @@ const make = Effect.gen(function* () {
         ),
       ),
     updateProviderInstance: (mutation, patch = {}) =>
-      updateAndPersistSettings(patch, (current) =>
-        Effect.gen(function* () {
-          yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
-          yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
-          const patched = applyServerSettingsPatch(current, patch);
-          return applyProviderInstanceMutation(
-            patched,
-            yield* updateProviderEndpoint(mutation, current, settingsPath),
-          );
-        }),
+      updateAndPersistSettings(
+        patch,
+        (current) =>
+          Effect.gen(function* () {
+            yield* ensureSecretProviderWritesAllowed(patch, settingsPath);
+            yield* ensureProviderInstanceMutationAllowed(current, mutation, settingsPath);
+            const patched = applyServerSettingsPatch(current, patch);
+            return applyProviderInstanceMutation(
+              patched,
+              yield* updateProviderEndpoint(mutation, current, settingsPath),
+            );
+          }),
+        undefined,
+        mutation,
       ),
     updateGatewayPreset: (instanceId, mutation, gateway) =>
       updateAndPersistSettings(

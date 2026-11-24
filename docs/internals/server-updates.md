@@ -52,6 +52,18 @@ write of the task file registers it, including an install that defers its restar
 disables the task under the unit lease, and a registration under that lease keeps a disabled
 task disabled, so the repeating trigger cannot restart a service the CLI is holding stopped.
 
+Pi Durable host pins live in `<T3 home>/runtime/pi-durable/versions`. The
+[stager](../../apps/server/src/provider/pinnedPiDurableRuntime.ts) copies the whole
+authenticated runtime, including files a worker may load later. An installed CLI
+directory can be pruned and an AppImage can be unmounted while the staged helper
+still has work. A server rollback selects its own preferred resource and leaves
+previously staged pins in place. Future collection must account for live and
+uncertain host leases and the writer pin on native storage.
+
+Clean shutdown still stops Pi Durable hosts in D1, including server update and
+Desktop Quit. A replacement server cannot recover live work until the adoption
+and cursor handling in D2 is available.
+
 ## Commit boundary
 
 The launcher durably records the pending update before acknowledging it, then
@@ -103,6 +115,12 @@ prepared version after reconnecting. If installation fails, desktop restarts the
 stopped backends and replays the failure for the same token.
 
 ## Recovering interrupted threads
+
+The Pi Durable host owns its SQLite lease outside the server process. During D1 the server
+stops reachable hosts on clean shutdown, including update handoffs. After an unclean exit,
+the replacement server can read status and stop a host through management v1. It cannot
+adopt the host's in-flight work. Drain and stop any remaining hosts before downgrading to
+a server that predates their management protocol.
 
 Restart continuation is an environment-owned preference, on by default. A
 `settings.json` that fails to decode turns it off, since the file may hold an

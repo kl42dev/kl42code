@@ -339,11 +339,17 @@ export const DesktopShellEnvironmentSnapshot = Schema.Struct({
 });
 export type DesktopShellEnvironmentSnapshot = typeof DesktopShellEnvironmentSnapshot.Type;
 
+const DesktopHostQuit = Schema.Struct({
+  version: Schema.Literal(1),
+  type: Schema.Literal("desktopQuit"),
+});
+
 export const DesktopHostTelemetryMessage = Schema.Union([
   DesktopHostTelemetryHello,
   DesktopShellEnvironmentSnapshot,
   DesktopHostTelemetrySnapshot,
   DesktopUpdateStatusReport,
+  DesktopHostQuit,
 ]);
 export type DesktopHostTelemetryMessage = typeof DesktopHostTelemetryMessage.Type;
 
@@ -392,11 +398,18 @@ export type DesktopTelemetryCancelDesktopUpdate = typeof DesktopTelemetryCancelD
 export const DesktopTelemetryServerReady = Schema.Struct({
   version: Schema.Literal(1),
   type: Schema.Literal("serverReady"),
+  supportsDesktopQuit: Schema.optionalKey(Schema.Boolean),
 });
 export type DesktopTelemetryServerReady = typeof DesktopTelemetryServerReady.Type;
 
+const DesktopTelemetryQuitRecorded = Schema.Struct({
+  version: Schema.Literal(1),
+  type: Schema.Literal("desktopQuitRecorded"),
+});
+
 export const DesktopTelemetryControlMessage = Schema.Union([
   DesktopTelemetryServerReady,
+  DesktopTelemetryQuitRecorded,
   DesktopTelemetrySetDiagnosticsDemand,
   DesktopTelemetrySetHostPowerIntervals,
   DesktopTelemetryRequestDesktopUpdate,

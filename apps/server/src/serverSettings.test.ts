@@ -46,10 +46,14 @@ import { sourceControlHostSecretName } from "./sourceControl/sourceControlHostSe
 import * as ServerConfig from "./config.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerSettingsModule from "./serverSettings.ts";
 import { SECRET_REDACTED } from "./settingsSecrets.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { resolveProviderInstanceTerminalEnvironment } from "./terminal/Manager.ts";
+import { hostSupported } from "@t3tools/provider-pi-durable/server";
+import { serveHost } from "../../../packages/provider-pi-durable/src/host/main.ts";
+import { nativeHome } from "../../../packages/provider-pi-durable/src/testkit/nativeFixture.ts";
 
 const decodeServerSettings = Schema.decodeUnknownEffect(ServerSettings);
 const decodeServerSettingsJson = Schema.decodeUnknownEffect(Schema.fromJsonString(ServerSettings));
@@ -57,16 +61,21 @@ const decodeServerSettingsPatch = Schema.decodeUnknownEffect(ServerSettingsPatch
 const encodeServerSettingsJson = Schema.encodeEffect(Schema.fromJsonString(ServerSettings));
 const encodeServerSettingsError = Schema.encodeEffect(Schema.fromJsonString(ServerSettingsError));
 
-const layerServerSettings = (policy?: ManagedPolicyDocument) =>
+const layerServerSettings = (policy?: ManagedPolicyDocument, devEnablePiDurable = false) =>
   ServerSettingsModule.layer.pipe(
     Layer.provide(ServerSecretStore.layer),
     Layer.provide(ManagedPolicy.layerTest(policy)),
     Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory)),
     Layer.provideMerge(
       Layer.fresh(
-        ServerConfig.layerTest(process.cwd(), {
-          prefix: "t3code-server-settings-test-",
-        }),
+        Layer.effect(
+          ServerConfig.ServerConfig,
+          Effect.map(ServerConfig.ServerConfig, (config) => ({ ...config, devEnablePiDurable })),
+        ).pipe(
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3code-server-settings-test-" }),
+          ),
+        ),
       ),
     ),
   );
@@ -793,6 +802,123 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
+  it.effect.each([
+    ["darwin", "arm64", "development-disabled"],
+    ["linux", "x64", "development-disabled"],
+    ["darwin", "x64", "unsupported-platform"],
+    ["linux", "arm64", "unsupported-platform"],
+    ["win32", "x64", "unsupported-platform"],
+  ] as const)(
+    "keeps Pi Durable closed through every settings write path on %s %s",
+    ([platform, arch, reason]) =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const instanceId = ProviderInstanceId.make("durable-work");
+        const driver = ProviderDriverKind.make("piDurable");
+        const instance = { driver, enabled: false };
+        const projectId = ProjectId.make("durable-project");
+
+        for (const write of [
+          service.updateProviderInstance({ operation: "create", instanceId, instance }),
+          service.updateProviderInstance({ operation: "upsert", instanceId, instance }),
+          service.updateSettings({ providerInstances: { [instanceId]: instance } }),
+        ]) {
+          const error = yield* Effect.flip(write);
+          assert.equal(error.managedHostReason, reason);
+        }
+        assert.isUndefined((yield* service.getSettings).providerInstances[instanceId]);
+        assert.notInclude(
+          Object.values(deriveProviderInstanceConfigMap(yield* service.getSettings, false)).map(
+            (entry) => entry.driver,
+          ),
+          driver,
+        );
+
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({
+            providerInstances: { [instanceId]: { ...instance, config: { future: "keep" } } },
+          }),
+        );
+        for (const write of [
+          service.updateProviderInstance({
+            operation: "upsert",
+            instanceId,
+            instance: { driver, enabled: true },
+          }),
+          service.updateSettings({
+            providerInstances: { [instanceId]: { driver, config: { enabled: true } } },
+          }),
+          service.updateSettings({
+            projectSettingsOverrides: {
+              [projectId]: { providerInstances: { [instanceId]: { enabled: true } } },
+            },
+          }),
+        ]) {
+          const error = yield* Effect.flip(write);
+          assert.equal(error.managedHostReason, reason);
+        }
+        const saved = yield* service.updateSettings({ responseStreamingMode: "turn" });
+        assert.deepEqual(saved.providerInstances[instanceId], {
+          ...instance,
+          config: { future: "keep" },
+        });
+        assert.isFalse(resolveProviderInstanceEnabled(saved.providerInstances[instanceId]!));
+        assert.isUndefined(deriveProviderInstanceConfigMap(saved, false)[instanceId]);
+
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({
+            providerInstances: { [instanceId]: { driver, enabled: true } },
+            projectSettingsOverrides: {
+              [projectId]: { providerInstances: { [instanceId]: { enabled: true } } },
+            },
+          }),
+        );
+        const unrelated = yield* service.updateSettings({ responseStreamingMode: "turn" });
+        assert.isFalse(unrelated.providerInstances[instanceId]?.enabled);
+        for (const write of [
+          service.updateProviderInstance({
+            operation: "upsert",
+            instanceId,
+            instance: { driver, enabled: true, displayName: "Edited while development is off" },
+          }),
+          service.updateSettings({
+            providerInstances: {
+              [instanceId]: { driver, enabled: true, displayName: "Also edited" },
+            },
+          }),
+          service.updateSettings({
+            projectSettingsOverrides: {
+              [projectId]: {
+                defaultAutoPull: true,
+                providerInstances: { [instanceId]: { enabled: true } },
+              },
+            },
+          }),
+        ]) {
+          const result = yield* Effect.result(write);
+          assert.equal(result._tag, "Failure");
+          if (result._tag === "Failure") assert.equal(result.failure.managedHostReason, reason);
+        }
+        const stored = yield* fs
+          .readFileString(config.settingsPath)
+          .pipe(Effect.flatMap(decodeServerSettingsJson));
+        assert.isTrue(stored.providerInstances[instanceId]?.enabled);
+        assert.isUndefined(stored.providerInstances[instanceId]?.displayName);
+        assert.isFalse(
+          (yield* service.updateProviderInstance({ operation: "upsert", instanceId, instance }))
+            .providerInstances[instanceId]?.enabled,
+        );
+      }).pipe(
+        Effect.provide(layerServerSettings()),
+        Effect.provideService(HostProcess.Platform, platform),
+        Effect.provideService(HostProcess.Architecture, arch),
+      ),
+  );
+
   it.effect("creates provider instances atomically without overwriting a concurrent add", () =>
     Effect.gen(function* () {
       const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
@@ -1126,6 +1252,31 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       assert.equal(next.textGenerationModelSelection.instanceId, "claudeAgent");
       assert.equal(next.textGenerationModelSelection.model, "claude-haiku-5-5");
     }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("skips enabled Pi Durable instances when selecting text generation", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const driver = ProviderDriverKind.make("piDurable");
+      const instance = { driver, enabled: true };
+      const instanceId = ProviderInstanceId.make("durable-writer");
+      const codexId = ProviderInstanceId.make("codex");
+      const settings = yield* service.updateSettings({
+        providerInstances: { [instanceId]: instance },
+        textGenerationModelSelection: { instanceId, model: "example-model" },
+      });
+      assert.isTrue(settings.providerInstances[instanceId]?.enabled);
+      assert.equal(settings.textGenerationModelSelection.instanceId, codexId);
+
+      const fallback = yield* service.updateSettings({
+        providerInstances: { [codexId]: instance },
+      });
+      assert.equal(fallback.textGenerationModelSelection.instanceId, "claudeAgent");
+    }).pipe(
+      Effect.provide(layerServerSettings(undefined, true)),
+      Effect.provideService(HostProcess.Platform, "darwin"),
+      Effect.provideService(HostProcess.Architecture, "arm64"),
+    ),
   );
 
   // A backend behind a custom model may refuse the built-in default.
@@ -3536,6 +3687,64 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
       }).pipe(Effect.provide(layerServerSettings(policy))),
     );
   },
+);
+
+it.live.skipIf(!hostSupported)(
+  "lets a busy Pi Durable instance drain and requires Stop before removal",
+  () =>
+    Effect.gen(function* () {
+      const { input } = yield* Effect.acquireDisposable(Effect.sync(nativeHome));
+      const { instanceId } = input;
+      const driver = ProviderDriverKind.make("piDurable");
+      const configuration = Layer.effect(
+        ServerConfig.ServerConfig,
+        Effect.map(ServerConfig.ServerConfig, (config) => ({
+          ...config,
+          devEnablePiDurable: true,
+        })),
+      ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), input.paths.baseDir)));
+      const settingsLayer = ServerSettingsModule.layer.pipe(
+        Layer.provide(ServerSecretStore.layer),
+        Layer.provide(ManagedPolicy.layerTest()),
+        Layer.provide(SqlitePersistence.layerMemory),
+        Layer.provide(configuration),
+      );
+      const host = yield* Effect.acquireRelease(
+        Effect.promise(() =>
+          serveHost(input, {
+            work: {
+              counts: () => ({ active: 1, background: 0, parked: 0 }),
+              subscribe: () => () => {},
+              interruptAndClose: () => Promise.resolve(),
+            },
+          }),
+        ),
+        (host) =>
+          Effect.promise(async () => {
+            host.stop();
+            await host.finished;
+          }),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        yield* service.updateProviderInstance({
+          operation: "create",
+          instanceId,
+          instance: { driver, enabled: true },
+        });
+        const disabled = yield* service.updateProviderInstance({
+          operation: "upsert",
+          instanceId,
+          instance: { driver, enabled: false },
+        });
+        assert.isFalse(resolveProviderInstanceEnabled(disabled.providerInstances[instanceId]!));
+        const remove = service.updateProviderInstance({ operation: "remove", instanceId });
+        assert.equal((yield* Effect.flip(remove)).managedHostReason, "instance-host-must-stop");
+        host.stop();
+        yield* Effect.promise(() => host.finished);
+        assert.isUndefined((yield* remove).providerInstances[instanceId]);
+      }).pipe(Effect.provide(settingsLayer));
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
 it.live("reloads a symlinked settings file after its target directory is replaced", () =>

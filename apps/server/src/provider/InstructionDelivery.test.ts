@@ -15,6 +15,7 @@ import {
   buildOpenCodePromptSystem,
 } from "@t3tools/provider-opencode/server";
 import { buildOpenCode2Instructions } from "@t3tools/provider-opencode/server/v2/adapter";
+import { PI_DURABLE_DRIVER } from "@t3tools/provider-pi-durable/server";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
@@ -30,6 +31,7 @@ import {
 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import { antigravitySessionMeta } from "./acp/AntigravityAcpSupport.ts";
 import { BUILT_IN_DRIVERS } from "./builtInDrivers.ts";
+import { assemblePiDurableInstructions } from "./piDurableInstructions.ts";
 
 const prompt = "Check the workspace.";
 const activePrompts = "Fixture active prompts.";
@@ -251,6 +253,19 @@ const cases = [
       render: Effect.sync(() => t3ExtensionSystemPrompt(driver, linked)),
     })),
   ),
+  {
+    driver: PI_DURABLE_DRIVER,
+    name: "coding-only",
+    render: Effect.sync(() =>
+      assemblePiDurableInstructions({
+        date: "2026-11-23",
+        cwd: runtimePolicy.cwd,
+        policy: runtimePolicy,
+        model: "openai-compatible/synthetic",
+        activePrompts,
+      }),
+    ),
+  },
 ];
 
 const expected: Readonly<Record<string, string>> = {
@@ -288,6 +303,7 @@ const expected: Readonly<Record<string, string>> = {
   "omp/linked": "8bda8b68ce98795231ed4ce92f6b1cd298e012999473263db4c602339ad42df9",
   "pi/local": "4a61d48d8e404c2016606c8a0203c8df28582bda35d2ca7dbd9f525d1c9cc20f",
   "pi/linked": "cc7b7e496a6e79ebcbfec5747e24cbe3e2835506260a7b32407bcb4003fe0f73",
+  "piDurable/coding-only": "2e781774b944061f81a95f02d9d5d077f8fdb442d25b324c378d1a9ddc6bc7ef",
 };
 
 it("pins every registered production driver", () => {

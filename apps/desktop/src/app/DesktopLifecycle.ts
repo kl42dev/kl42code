@@ -93,13 +93,14 @@ function addScopedListener<Args extends ReadonlyArray<unknown>>(
 
 const requestDesktopShutdownAndWait = Effect.fn("desktop.lifecycle.requestShutdownAndWait")(
   function* (
+    intent: DesktopShutdown.DesktopShutdownIntent = "detach",
     afterBoundsFlush: Effect.Effect<void> = Effect.void,
   ): Effect.fn.Return<void, never, DesktopShutdown.DesktopShutdown | DesktopWindow.DesktopWindow> {
     const shutdown = yield* DesktopShutdown.DesktopShutdown;
     const desktopWindow = yield* DesktopWindow.DesktopWindow;
     yield* desktopWindow.flushMainWindowBounds;
     yield* afterBoundsFlush;
-    yield* shutdown.request;
+    yield* shutdown.request(intent);
     yield* shutdown.awaitComplete;
   },
 );
@@ -171,6 +172,7 @@ function handleBeforeQuit(
       yield* Ref.set(state.quitting, true);
       yield* logLifecycleInfo("before-quit received");
       yield* requestDesktopShutdownAndWait(
+        "quit",
         electronWindow.destroyAll.pipe(
           Effect.catchCause((cause) =>
             logLifecycleError("failed to destroy windows before shutdown", { cause }),

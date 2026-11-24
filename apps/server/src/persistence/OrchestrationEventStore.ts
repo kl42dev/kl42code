@@ -10,11 +10,13 @@ import {
   OrchestrationV2DomainEventJson,
   OrchestrationV2StoredEvent,
   ProjectId,
+  type ProviderInstanceId,
   StoredProjectIcon,
   ThreadId,
   type OrchestrationV2DomainEvent,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlSchema from "effect/sql/SqlSchema";
@@ -54,6 +56,12 @@ export class OrchestrationEventStore extends Context.Service<
       readonly commandId?: CommandId;
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, OrchestrationEventStoreError>;
+
+    readonly appendProviderHostQueueHold: (input: {
+      readonly instanceId: ProviderInstanceId;
+      readonly held: boolean;
+      readonly occurredAt: DateTime.Utc;
+    }) => Effect.Effect<number, OrchestrationEventStoreError>;
 
     /** Unknown event types fail unless skipUnknownEventTypes logs and drops them; only client replay may opt in. */
     readonly readAgentEvents: (input?: {
@@ -547,6 +555,37 @@ const makeEventStore = Effect.gen(function* () {
       ),
     );
 
+  // A separate aggregate keeps host controls out of thread replay, including on older servers.
+  const appendProviderHostQueueHold = Effect.fn(
+    "OrchestrationEventStore.appendProviderHostQueueHold",
+  )(
+    function* ({
+      instanceId,
+      held,
+      occurredAt,
+    }: Parameters<OrchestrationEventStore["Service"]["appendProviderHostQueueHold"]>[0]) {
+      const rows = yield* sql<{ readonly sequence: number }>`
+        INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at,
+          actor_kind, payload_json, metadata_json, application_event_version
+        )
+        SELECT
+          ${`event:provider-host:${instanceId}:`} || version,
+          'provider-host', ${instanceId}, version, 'provider-host.queue-hold.updated',
+          ${DateTime.formatIso(occurredAt)}, 'server',
+          json_object('held', json(${held ? "true" : "false"})), '{}', 2
+        FROM (
+          SELECT COALESCE(MAX(stream_version) + 1, 0) AS version
+          FROM orchestration_events
+          WHERE aggregate_kind = 'provider-host' AND stream_id = ${instanceId}
+        )
+        RETURNING sequence
+      `;
+      return rows[0]!.sequence;
+    },
+    Effect.mapError(toPersistenceSqlError("OrchestrationEventStore.appendProviderHostQueueHold")),
+  );
+
   const readAgentEvents: OrchestrationEventStore["Service"]["readAgentEvents"] = (input) => {
     const totalLimit =
       input?.limit === undefined ? Number.MAX_SAFE_INTEGER : Math.max(0, Math.floor(input.limit));
@@ -763,6 +802,7 @@ const makeEventStore = Effect.gen(function* () {
   return {
     appendProjectEvent,
     appendAgentEvents,
+    appendProviderHostQueueHold,
     readAgentEvents,
     getAgentReplayStats,
     getReplayStats,

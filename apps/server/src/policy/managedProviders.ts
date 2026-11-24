@@ -29,6 +29,7 @@ import { museClient } from "@t3tools/provider-muse/client";
 import { openCodeClient } from "@t3tools/provider-opencode/client";
 import { ompClient } from "@t3tools/provider-omp/client";
 import { piClient } from "@t3tools/provider-pi/client";
+import { piDurableClient } from "@t3tools/provider-pi-durable/client";
 import type { ProviderClientDefinition } from "@t3tools/provider-core/client";
 
 interface KnownDriver {
@@ -57,6 +58,7 @@ const PACKAGED_CLIENTS: ReadonlyArray<ProviderClientDefinition> = [
   openCodeClient,
   ompClient,
   piClient,
+  piDurableClient,
   acpRegistryClient,
 ];
 

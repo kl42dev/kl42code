@@ -46,6 +46,7 @@ import { OmpProviderSettings } from "./OmpProviderSettings";
 import { ProviderEndpointSettings } from "./ProviderEndpointSettings";
 import { AgentConfigFolderSettings } from "./AgentConfigFolderSettings";
 import { ModelGatewayPresetSettings } from "./ModelGatewayPresetSettings";
+import { PiDurableProviderSettings } from "./PiDurableProviderSettings";
 
 export function SettingsProviderAccountsRouteScreen() {
   const gt = useGT();
@@ -108,6 +109,10 @@ export function SettingsProviderAccountsRouteScreen() {
                 editorActive={focused && gatewayEditorEnvironment === environment.environmentId}
                 onOpenEditor={() => setGatewayEditorEnvironment(environment.environmentId)}
                 onRevealPreset={revealGatewayPreset}
+              />
+              <PiDurableProviderSettings
+                environment={environment}
+                providers={managedProviders(environment, providersByEnvironment)}
               />
             </SettingsSection>
           ))

@@ -57,14 +57,21 @@ Ordinary coding tasks need no T3 tools.
 - In your reply, mention a thread by its \`link\`, verbatim, never a plain title or bare id.
 - A login, token, PIN, pairing code or sudo password only the user can give: call \`request_secret\`, not a chat ask or a handoff. Not for access you have. Sudo: if \`sudo -n <cmd>\` needs a password, use \`delivery: "file"\` and run \`sudo -S -p '' <cmd> < "$file"\`; the password takes stdin, so give other input as a file argument. Asked only to schedule: \`schedule_task\` without running its prompt.
 - T3 tools may load late. Try the name once before you call it absent.`,
-  `### Visuals and preview
-
-- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to \`html_preview\`, then \`html_render\`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a \`.png\` file and its path, never \`html_render\`.
-- Never use \`preview_*\` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.`,
 ] as const;
 
-const t3OrchestrationSections = (linkedEnvironmentsEnabled = false): ReadonlyArray<string> =>
-  T3_CODE_ORCHESTRATION_SECTIONS.map((section) =>
+const T3_CODE_VISUALS_AND_PREVIEW = `### Visuals and preview
+
+- Answer data with a trend or comparison with a chart and show any visual the user asks for here: pass an HTML file path or inline HTML to \`html_preview\`, then \`html_render\`. A screenshot on disk or a text description doesn't show it. Never start a server for it. Page tools write only on user request. Never use them to show results. Asked for an image to post, send or use elsewhere: a \`.png\` file and its path, never \`html_render\`.
+- Never use \`preview_*\` unasked to verify or show your own edit. Use them when the current request asks for browser work, including recording edits, or names a page or tab. Don't repeat preview calls from an earlier turn. Public pages: web fetch or search unless browser work was asked; then preview tools only, no web fetch. Close a tab you opened before you reply, unless the user asked for it or uses it.`;
+
+const t3OrchestrationSections = (
+  linkedEnvironmentsEnabled = false,
+  hasBrowserTools = true,
+): ReadonlyArray<string> =>
+  (hasBrowserTools
+    ? [...T3_CODE_ORCHESTRATION_SECTIONS, T3_CODE_VISUALS_AND_PREVIEW]
+    : T3_CODE_ORCHESTRATION_SECTIONS
+  ).map((section) =>
     linkedEnvironmentsEnabled
       ? section
       : section
@@ -73,12 +80,17 @@ const t3OrchestrationSections = (linkedEnvironmentsEnabled = false): ReadonlyArr
           .join("\n"),
   );
 
+export const t3OrchestrationInstructions = (
+  linkedEnvironmentsEnabled = false,
+  hasBrowserTools = true,
+) => `\n\n${t3OrchestrationSections(linkedEnvironmentsEnabled, hasBrowserTools).join("\n\n")}\n`;
+
 export const T3_CODE_ORCHESTRATION_INSTRUCTIONS = `
 
 ${t3OrchestrationSections().join("\n\n")}
 `;
 
-const T3_CODE_BROWSER_TOOL_INSTRUCTIONS = `
+export const T3_CODE_BROWSER_TOOL_INSTRUCTIONS = `
 
 ## T3 Code browser
 
@@ -108,7 +120,7 @@ export const T3_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH = deviceToolInstr
 // its tools, so they need the terminal transport other harnesses never use.
 const T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS = `ACP fallback: if the T3 tools are absent and \`T3_ACP_MCP_NODE\` is present, call them through the terminal: \`ELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" \${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call orchestrator_capabilities '{}'\` (\`T3_ACP_MCP_ENTRYPOINT\` is unset for a standalone executable). Delegate with \`acp-mcp-call delegate_task '{"task":"...","target":{"providerInstanceId":"...","model":"..."},"mode":"async","clientRequestId":"..."}'\`. On Windows, run \`T3_ACP_MCP_CALL\` instead and pipe the JSON to stdin, as in PowerShell \`'{}' | & $env:T3_ACP_MCP_CALL orchestrator_capabilities -\`, writing non-ASCII characters as \`\\uXXXX\` escapes.`;
 
-const T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS = `## T3 Code interaction mode: Default
+export const T3_CODE_DEFAULT_MODE_INSTRUCTIONS = `## T3 Code interaction mode: Default
 
 Prefer making reasonable assumptions and carrying out the user's request. Ask a concise question only when a missing user decision would materially change the result. Treat this mode as active until T3 Code supplies a different interaction-mode instruction.`;
 
@@ -353,7 +365,7 @@ export function t3InstructionSections(
     add(
       "acp.interaction-mode",
       channel,
-      plan ? T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS : T3_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
+      plan ? T3_CODE_ACP_PLAN_MODE_INSTRUCTIONS : T3_CODE_DEFAULT_MODE_INSTRUCTIONS,
       "provider",
       plan ? "interaction-mode.plan" : "interaction-mode.default",
     );

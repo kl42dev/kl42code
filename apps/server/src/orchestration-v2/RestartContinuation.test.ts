@@ -1152,6 +1152,27 @@ it("backs off twice from a continuation the provider never took, then lets it fa
   );
 });
 
+it.effect("excludes Pi Durable from discovery and from an already queued continuation effect", () =>
+  Effect.gen(function* () {
+    const driver = ProviderDriverKind.make("piDurable");
+    const persisted = makeProjection();
+    const durable = {
+      ...persisted,
+      providerThreads: persisted.providerThreads.map((thread) => ({
+        ...thread,
+        driver,
+        nativeThreadRef: { driver, nativeId: "fixture-binding", strength: "strong" as const },
+      })),
+      providerSessions: persisted.providerSessions.map((session) => ({ ...session, driver })),
+    };
+    assert.isUndefined(restartContinuationRun(durable, now));
+    const cut = cutMidTurn();
+    assert.isEmpty(
+      yield* continuationDispatches({ ...cut, providerThreads: durable.providerThreads }),
+    );
+  }),
+);
+
 it.effect("continues again after a continuation fails before its prompt", () =>
   Effect.gen(function* () {
     const cut = cutMidTurn();

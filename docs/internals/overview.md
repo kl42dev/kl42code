@@ -13,6 +13,10 @@ Keeping that logic shared prevents reconnect and multi-environment behavior from
 web and mobile. See [connection runtime](./connection-runtime.md) and
 [remote environments](./remote.md).
 
+Pi Durable's per-instance host owns native sessions and their SQLite files. The server
+authenticates to its local management socket, owns the T3 queue, and holds that queue before
+requesting a whole-host Stop. Clients reach the destination server through the usual RPC.
+
 The [RPC contract](../../packages/contracts/src/rpc.ts) is the boundary between independently
 versioned clients and servers. Subscriptions send the state a client needs, so a client viewing one
 thread does not pay for every thread's history. Authentication of a socket does not authorize every

@@ -10,6 +10,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import { supportsPiDurableHost } from "@t3tools/provider-pi-durable/server";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
@@ -221,6 +222,10 @@ export const make = Effect.gen(function* () {
     orchestrationProtocolVersion: ORCHESTRATION_PROTOCOL_VERSION,
     ...(databaseMigration === undefined ? {} : { databaseMigration }),
     capabilities: {
+      ...(serverConfig.devEnablePiDurable === true &&
+      supportsPiDurableHost(hostPlatform, hostArchitecture)
+        ? { piDurableDevelopment: true }
+        : {}),
       repositoryIdentity: true,
       connectionProbe: true,
       attachmentUploads: true,

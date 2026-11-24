@@ -101,6 +101,9 @@ function canonicalSelectionsToLegacyObject(
 
 export const ModelCapabilities = Schema.Struct({
   optionDescriptors: Schema.optional(Schema.Array(ProviderOptionDescriptor)),
+  supportsImages: Schema.optionalKey(Schema.Boolean),
+  contextWindow: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThan(0))),
+  thinkingLevels: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
 });
 export type ModelCapabilities = typeof ModelCapabilities.Type;
 
