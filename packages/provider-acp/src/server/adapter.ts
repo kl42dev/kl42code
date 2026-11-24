@@ -2467,11 +2467,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               (current): [boolean, Set<string>] =>
                 current.has(key) ? [true, current] : [false, new Set(current).add(key)],
             );
-            if (alreadyMarked) return;
+            if (alreadyMarked) return false;
           }
           yield* Ref.update(compactionMarkers, (current) =>
             new Map(current).set(sessionId, Symbol()),
           );
+          return true;
         });
         const advertisedCommandNames = yield* SubscriptionRef.make(
           new Map<string, { readonly generation: number; readonly names: ReadonlySet<string> }>(),
@@ -7597,8 +7598,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 normalized.update.sessionUpdate === "compaction_update" &&
                 normalized.update.status === "completed"
               ) {
-                yield* markSessionCompacted(normalized.sessionId, normalized.update.compactionId);
-                if ((yield* Ref.get(activeTurn)) === null) {
+                const newlyMarked = yield* markSessionCompacted(
+                  normalized.sessionId,
+                  normalized.update.compactionId,
+                );
+                if (
+                  negotiatesContextPolicy &&
+                  newlyMarked &&
+                  (yield* Ref.get(activeTurn)) === null
+                ) {
                   yield* invalidateIdleContextUsage(normalized.sessionId);
                 }
               }
