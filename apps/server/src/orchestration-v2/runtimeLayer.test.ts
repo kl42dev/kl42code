@@ -1,3 +1,4 @@
+import { AgentScope } from "@t3tools/shared/AgentScope";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { PullRequestUnavailableError, SourceControlProviderKind } from "@t3tools/contracts";
 import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
@@ -88,6 +89,8 @@ import { ROLLBACK_FAILED_MESSAGE } from "./CheckpointRollbackService.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
+import { contextRescueJsonDigest } from "./ContextRescueRecord.ts";
+import * as ContextRescueService from "./ContextRescueService.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionReplay from "./testkit/ProjectionReplay.ts";
@@ -160,6 +163,23 @@ const orchestrationAdapter = {
   instanceId: modelSelection.instanceId,
   driver,
   getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  contextRescue: {
+    inspect: ({ providerThread }) =>
+      Effect.succeed({
+        idle: true,
+        routeKey: "runtime-layer-fixture",
+        historyHead: providerThread.nativeThreadRef?.nativeId ?? "missing",
+        diagnosis: "unknown",
+      }),
+    fresh: {
+      prepare: () =>
+        Effect.succeed({
+          type: "accepted",
+          value: { kind: "confirmed", nativeThreadId: "fresh-runtime-fixture" },
+        }),
+      checkReplayBudget: () => Effect.succeed(true),
+    },
+  },
   threadContextPolicy: Effect.succeed({
     mode: "native",
     scope: "request",
@@ -394,6 +414,143 @@ const layerTest = Layer.mergeAll(
   Layer.provide(layerGitWorkflowTest),
   Layer.provide(layerProjectServiceTest),
   Layer.provide(layerPlatformTest),
+);
+
+it.effect.each(["reserved", "prepared", "successor"] as const)(
+  "production Force Stop acts on the idle rescue it sees (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const agentScope = yield* AgentScope;
+      const killEntered = yield* Deferred.make<void>();
+      const finishKill = yield* Deferred.make<void>();
+      const methods = Layer.succeed(ContextRescueService.ContextRescueMethods, {
+        plan: () => Effect.succeed([{ candidate: { method: "shake", disposition: "available" } }]),
+        prepare: () =>
+          Effect.succeed({
+            type: "accepted",
+            value: {
+              method: "shake",
+              format: "text",
+              payload: "seed",
+              digest: contextRescueJsonDigest("seed"),
+            },
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const rescue = yield* ContextRescueService.ContextRescueService;
+        const threads = yield* ThreadManagementService.ThreadManagementService;
+        const sink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make("production-force-stop-rescue");
+        const access = {
+          principal: { kind: "human", key: "force-stop-test" },
+          authorize: () => Effect.succeed(true),
+        } satisfies ContextRescueService.ContextRescueAccess;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-rescue-thread"),
+          createdBy: "user",
+          creationSource: "web",
+          threadId,
+          projectId: ProjectId.make("production-force-stop-project"),
+          title: "Force Stop rescue fixture",
+          modelSelection,
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        const now = yield* DateTime.now;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("force-stop-source-binding"),
+              type: "provider-thread.updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                id: ProviderThreadId.make("force-stop-source-binding"),
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                providerSessionId: null,
+                appThreadId: threadId,
+                ownerNodeId: null,
+                nativeThreadRef: {
+                  driver,
+                  nativeId: "force-stop-source-native",
+                  strength: "strong",
+                },
+                nativeConversationHeadRef: null,
+                status: "idle",
+                firstRunOrdinal: null,
+                lastRunOrdinal: null,
+                handoffIds: [],
+                forkedFrom: null,
+                createdAt: now,
+                updatedAt: now,
+              },
+            },
+          ],
+        });
+        const preflight = yield* rescue.preflight({ threadId, route: "fresh" }, access);
+        assert.isDefined(preflight.cut);
+        const original = yield* rescue.start(
+          { threadId, cut: preflight.cut!, requestId: CommandId.make("force-stop-original") },
+          access,
+        );
+        if (scenario === "prepared") {
+          assert.isTrue(yield* rescue.runOne());
+          assert.equal((yield* rescue.status({ threadId }, access))?.phase, "prepared");
+        }
+        if (scenario !== "successor") {
+          yield* threads.forceStopThread({ threadId });
+          assert.equal(
+            (yield* rescue.status({ threadId, receiptId: original.id }, access))?.phase,
+            scenario === "prepared" ? "discarded" : "stopped",
+          );
+          return;
+        }
+
+        const forceStop = yield* threads.forceStopThread({ threadId }).pipe(Effect.forkScoped);
+        yield* Deferred.await(killEntered);
+        const nextCut = yield* rescue.preflight({ threadId, route: "fresh" }, access);
+        assert.isDefined(nextCut.cut);
+        const startEntered = yield* Deferred.make<void>();
+        const start = yield* rescue
+          .start(
+            { threadId, cut: nextCut.cut!, requestId: CommandId.make("force-stop-successor") },
+            {
+              ...access,
+              authorize: () => Deferred.succeed(startEntered, undefined).pipe(Effect.as(true)),
+            },
+          )
+          .pipe(Effect.forkScoped);
+        yield* Deferred.await(startEntered);
+        yield* Deferred.succeed(finishKill, undefined);
+        const replacement = yield* Fiber.join(start);
+        yield* Fiber.join(forceStop);
+        assert.equal(
+          (yield* rescue.status({ threadId, receiptId: original.id }, access))?.phase,
+          "stopped",
+        );
+        const current = yield* rescue.status({ threadId }, access);
+        assert.equal(current?.id, replacement.id);
+        assert.equal(current?.phase, "reserved");
+      }).pipe(
+        Effect.provide(layerTest.pipe(Layer.provide(methods))),
+        Effect.provideService(AgentScope, {
+          ...agentScope,
+          kill:
+            scenario !== "successor"
+              ? agentScope.kill
+              : () =>
+                  Deferred.succeed(killEntered, undefined).pipe(
+                    Effect.andThen(Deferred.await(finishKill)),
+                    Effect.as(false),
+                  ),
+        }),
+      );
+    }),
 );
 
 it.effect("commits thread context policy as quiet metadata and replays saves and resets", () =>

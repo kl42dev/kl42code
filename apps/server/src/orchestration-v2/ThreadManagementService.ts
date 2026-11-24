@@ -12,6 +12,7 @@ import type {
 import {
   type ChatAttachment,
   CommandId,
+  ContextRescueError,
   isDelegatedAppThread,
   isListedThreadLineage,
   MessageId,
@@ -62,6 +63,7 @@ import * as Stream from "effect/Stream";
 
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as ContextRescueStore from "./ContextRescueStore.ts";
+import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
@@ -636,6 +638,7 @@ const SETTLE_AFTER_RUN_WAIT_MS = 24 * 60 * 60 * 1_000;
 const FORCE_STOP_REASON = "Force stopped by user";
 const FORCE_STOP_RELEASE_WAIT = "10 seconds";
 const isForceStopThreadError = Schema.is(OrchestrationV2ForceStopThreadError);
+const isContextRescueError = Schema.is(ContextRescueError);
 
 const make = Effect.gen(function* () {
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
@@ -650,6 +653,7 @@ const make = Effect.gen(function* () {
   const rescueStore = Option.getOrUndefined(
     yield* Effect.serviceOption(ContextRescueStore.ContextRescueStore),
   );
+  const rescueSink = Option.getOrUndefined(yield* Effect.serviceOption(EventSink.EventSinkV2));
 
   const assertProviderInstanceEnabled: ThreadManagementServiceShape["assertProviderInstanceEnabled"] =
     (input) =>
@@ -1425,6 +1429,39 @@ const make = Effect.gen(function* () {
               reason: "superseded",
             });
           }
+          if (rescueStore !== undefined && rescueSink !== undefined) {
+            const observed = yield* rescueStore.readTrackedThread(input.threadId);
+            const phase = observed.phase;
+            if (
+              phase === "reserved" ||
+              phase === "preparing" ||
+              phase === "issuing" ||
+              phase === "prepared" ||
+              phase === "claimed" ||
+              phase === "delivering"
+            ) {
+              yield* rescueSink
+                .commitCommand({
+                  commandId: CommandId.make(
+                    `server:force-stop:rescue:${observed.receiptId}:${observed.receiptRevision}`,
+                  ),
+                  threadId: input.threadId,
+                  commandType: "context-rescue.force-stop",
+                  acceptedAt: yield* DateTime.now,
+                  expectedRescueStop: observed,
+                  events: [],
+                  effects: [],
+                })
+                .pipe(
+                  Effect.catchTags({
+                    EventSinkWriteError: (error) =>
+                      isContextRescueError(error.cause) && error.cause.reason === "stale-cut"
+                        ? Effect.void
+                        : Effect.fail(error),
+                  }),
+                );
+            }
+          }
           // Shared scopes are never tracked per thread, so this only kills the thread's own agent.
           const killed = yield* agentScope.kill(input.threadId);
           return { records, target, killed };
@@ -1466,28 +1503,6 @@ const make = Effect.gen(function* () {
                 providerTurnId: providerTurn.id,
                 reason: FORCE_STOP_REASON,
               });
-      }
-      if (rescueStore !== undefined) {
-        const rescue = yield* rescueStore
-          .readThread(input.threadId)
-          .pipe(Effect.orElseSucceed(() => undefined));
-        if (
-          rescue?.phase === "reserved" ||
-          rescue?.phase === "preparing" ||
-          rescue?.phase === "issuing" ||
-          rescue?.phase === "prepared" ||
-          rescue?.phase === "claimed" ||
-          rescue?.phase === "delivering"
-        ) {
-          yield* orchestrator.dispatch({
-            type: "thread.stop",
-            commandId: CommandId.make(
-              `server:force-stop:rescue:${input.threadId}:${yield* Clock.currentTimeMillis}`,
-            ),
-            threadId: input.threadId,
-            reason: FORCE_STOP_REASON,
-          });
-        }
       }
       const ownProviderThreadIds = records.providerThreads.flatMap((providerThread) =>
         providerThread.appThreadId === input.threadId ? [providerThread.id] : [],
