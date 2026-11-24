@@ -3,9 +3,9 @@ import { isActiveSubagentStatus } from "@t3tools/client-runtime/state/subagentRu
 import {
   classifyThreadTaskStopSummary,
   resolveExactSubagentTaskAction,
+  subagentTaskTargetSubtype,
   threadTaskSelectionPendingKey,
   type ThreadTasksState,
-  type ThreadTaskSubagentTargetSubtype,
 } from "@t3tools/client-runtime/state/thread-tasks";
 import {
   AuthOrchestrationOperateScope,
@@ -39,21 +39,6 @@ import {
   threadTaskFeedbackMessage,
   threadTaskReceiptSummaryLabel,
 } from "./threadTasksPresentation";
-
-function subagentTargetSubtype(
-  subagent: Pick<OrchestrationV2Subagent, "origin" | "remoteChild" | "workflow">,
-): ThreadTaskSubagentTargetSubtype {
-  if (subagent.origin === "app_owned") {
-    return {
-      kind: "delegate",
-      ownership: subagent.remoteChild !== undefined ? "remote" : "local",
-    };
-  }
-  return {
-    kind: "native",
-    work: subagent.workflow !== undefined ? "workflow" : "subagent",
-  };
-}
 
 function exactActionAccessibilityLabel(
   action: ThreadTaskAction,
@@ -112,8 +97,11 @@ export function SubagentStopButton(props: {
           environmentId: props.environmentId,
           threadId: props.subagent.threadId,
           taskId: props.subagent.id,
-          subtype: subagentTargetSubtype(props.subagent),
+          subtype: subagentTaskTargetSubtype(props.subagent),
           provenGeneration: props.provenGeneration,
+          status: props.subagent.status,
+          runId: props.subagent.runId,
+          driver: props.subagent.driver,
         })
       : null;
   const taskSelection = taskAction?.selection ?? null;

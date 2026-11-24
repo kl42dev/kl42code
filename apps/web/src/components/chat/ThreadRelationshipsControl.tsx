@@ -32,6 +32,7 @@ import {
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
   type EnvironmentId,
+  type NodeId,
   type OrchestrationV2DelegatedFrom,
   type OrchestrationV2RemoteTaskChild,
   type OrchestrationV2Subagent,
@@ -40,10 +41,18 @@ import {
   type ScopedThreadRef,
   type ServerProvider,
   type ThreadId,
+  type ThreadTaskGeneration,
   type ThreadTaskLocator,
   type ThreadTaskRowSelectionV1,
 } from "@t3tools/contracts";
-import type { ThreadTasksState } from "@t3tools/client-runtime/state/thread-tasks";
+import {
+  receiptNeedsTargetDetail,
+  resolveExactSubagentTaskAction,
+  selectVisibleThreadTaskLocators,
+  subagentTaskTargetSubtype,
+  type ThreadTasksState,
+  type ThreadTaskSubagentTargetSubtype,
+} from "@t3tools/client-runtime/state/thread-tasks";
 import type { SubagentWorkflowGroup } from "@t3tools/client-runtime/state/subagentRuntime";
 import type { ThreadRelationshipGraph } from "@t3tools/client-runtime/state/thread-relationships";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
@@ -103,10 +112,8 @@ import { AgentElapsed } from "./AgentElapsed";
 import {
   isLegacyLineageSubagentStopEligible,
   isLegacyLineageWorkflowStopEligible,
+  presentThreadTaskActionLabel,
   presentThreadTaskStopSummary,
-  receiptNeedsTargetDetail,
-  resolveLineageStopEligibility,
-  selectLineageTargetedTaskLocators,
 } from "./agentTasks.logic";
 import { ThreadRelationshipIcon, threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
 import { ThreadLineageWorkflowRow } from "./ThreadLineageWorkflowRow";
@@ -314,6 +321,7 @@ function RemoteSubagentRow(props: {
   /** The thread that delegated the task; its environment holds the link and its panel shows the read. */
   readonly parentRef: ScopedThreadRef;
   readonly supportsExactActions: boolean;
+  readonly provenGeneration: ThreadTaskGeneration | null;
   readonly tasksState: ThreadTasksState;
   readonly provider: ServerProvider | undefined;
   readonly anyInstanceBadge: boolean;
@@ -329,31 +337,34 @@ function RemoteSubagentRow(props: {
   });
   const opener = useLinkedThreadOpener(props.parentRef, remoteChild, title);
   const trigger = useSideThreadTrigger();
-  const stopResolution = props.supportsExactActions
-    ? resolveLineageStopEligibility({
-        state: props.tasksState,
-        subject: {
-          id: props.agent.id,
-          origin: props.agent.origin,
-          status: props.agent.status,
-          runId: props.agent.runId,
-          driver: props.provider?.driver,
-          isWorkflow: false,
-          isRemote: true,
-        },
+  // Exact Stop requires same-observation generation proof; without it, remote rows keep base behavior (no Stop).
+  const useExactStop = props.supportsExactActions && props.provenGeneration != null;
+  const taskAction = useExactStop
+    ? resolveExactSubagentTaskAction(props.tasksState, {
+        environmentId: props.parentRef.environmentId,
+        threadId: props.parentRef.threadId,
+        taskId: props.agent.id,
+        subtype: subagentTaskTargetSubtype(props.agent),
+        provenGeneration: props.provenGeneration,
+        status: props.agent.status,
+        runId: props.agent.runId,
+        driver: props.provider?.driver,
       })
-    : { row: null, selection: null, disposesNestedWork: false };
+    : null;
+  const selection = taskAction?.selection ?? null;
   const stopAllowed = useThreadTaskActionPermission(
     props.parentRef.environmentId,
-    props.supportsExactActions ? stopResolution.selection : null,
+    useExactStop ? selection : null,
   );
   const stopPending = useIsThreadTaskActionPending(
     props.parentRef.environmentId,
-    props.supportsExactActions ? stopResolution.selection : null,
+    useExactStop ? selection : null,
   );
   const dispatchTaskAction = useDispatchThreadTaskAction();
   const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
-  const canStop = props.supportsExactActions && stopResolution.selection !== null && stopAllowed;
+  const canStop = useExactStop && selection !== null && stopAllowed;
+  const exactActionLabel =
+    selection !== null ? presentThreadTaskActionLabel(selection.action, m) : null;
   const trailingVisibilityClass = canStop
     ? "group-hover:opacity-0 group-focus-within:opacity-0 pointer-coarse:opacity-0 [@media(hover:none)]:opacity-0"
     : "";
@@ -378,7 +389,7 @@ function RemoteSubagentRow(props: {
         environmentId: props.parentRef.environmentId,
         threadId: props.parentRef.threadId,
         receipt: result.receipt,
-        row: stopResolution.row,
+        row: taskAction?.row ?? null,
         selection: capturedSelection,
         sourceLabel: remoteChild.label,
         resolve: m,
@@ -439,7 +450,7 @@ function RemoteSubagentRow(props: {
           />
         </TooltipPopup>
       </Tooltip>
-      {canStop && stopResolution.selection !== null ? (
+      {canStop && selection !== null && exactActionLabel !== null ? (
         <div className="pointer-events-none absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
           <Tooltip>
             <TooltipTrigger
@@ -449,9 +460,9 @@ function RemoteSubagentRow(props: {
                   variant="ghost"
                   part="icon"
                   tone="destructive"
-                  aria-label={gt("Stop subagent {threadTitle}", { threadTitle: title })}
+                  aria-label={`${exactActionLabel} ${title}`}
                   disabled={stopPending}
-                  onClick={() => void handleStop(stopResolution.selection!)}
+                  onClick={() => void handleStop(selection)}
                 />
               }
             >
@@ -461,9 +472,7 @@ function RemoteSubagentRow(props: {
                 <SquareIcon aria-hidden className="size-3 fill-current" />
               )}
             </TooltipTrigger>
-            <TooltipPopup side="left">
-              <T>Stop subagent</T>
-            </TooltipPopup>
+            <TooltipPopup side="left">{exactActionLabel}</TooltipPopup>
           </Tooltip>
         </div>
       ) : null}
@@ -586,6 +595,8 @@ type LineageProjectedSubagent = RuntimeSubagent & {
   readonly providerInstanceId: OrchestrationV2Subagent["providerInstanceId"];
   readonly origin: OrchestrationV2Subagent["origin"];
   readonly modelSelection: OrchestrationV2Subagent["modelSelection"];
+  readonly remoteChild: OrchestrationV2Subagent["remoteChild"];
+  readonly workflow: OrchestrationV2Subagent["workflow"];
 };
 
 function ThreadRelationshipListRow(props: {
@@ -609,6 +620,7 @@ function ThreadRelationshipListRow(props: {
   readonly hasLatestMergeBackRun: boolean;
   readonly busyAction: "merge" | "detach" | null;
   readonly supportsExactActions: boolean;
+  readonly provenGenerations: ReadonlyMap<NodeId, ThreadTaskGeneration> | undefined;
   readonly canOperateLegacy: boolean;
   readonly tasksState: ThreadTasksState;
   readonly onOpenThread: (threadId: ThreadId) => void;
@@ -657,28 +669,37 @@ function ThreadRelationshipListRow(props: {
     (entry) => entry.instanceId === (agent?.providerInstanceId ?? node?.thread?.providerInstanceId),
   );
   const providerDriver = agent?.driver ?? provider?.driver;
-  const stopResolution =
-    props.supportsExactActions && agent
-      ? resolveLineageStopEligibility({
-          state: props.tasksState,
-          subject: {
-            id: agent.id,
-            origin: agent.origin,
-            status: workflowGroup?.workflow.status === "running" ? "running" : agent.nativeStatus,
-            runId: agent.runId,
-            driver: providerDriver,
-            isWorkflow: workflowGroup !== undefined,
-            isRemote: false,
-          },
+  const provenGeneration =
+    agent !== undefined ? (props.provenGenerations?.get(agent.id) ?? null) : null;
+  // Exact Stop requires same-observation generation proof from the subagent projection.
+  const useExactStop = props.supportsExactActions && provenGeneration != null;
+  const targetSubtype: ThreadTaskSubagentTargetSubtype | null =
+    agent === undefined
+      ? null
+      : workflowGroup !== undefined
+        ? { kind: "native", work: "workflow" }
+        : subagentTaskTargetSubtype(agent);
+  const taskAction =
+    useExactStop && agent !== undefined && targetSubtype !== null
+      ? resolveExactSubagentTaskAction(props.tasksState, {
+          environmentId: props.environmentId,
+          threadId: props.currentThreadId,
+          taskId: agent.id,
+          subtype: targetSubtype,
+          provenGeneration,
+          status: workflowGroup?.workflow.status === "running" ? "running" : agent.nativeStatus,
+          runId: agent.runId,
+          driver: providerDriver,
         })
-      : { row: null, selection: null, disposesNestedWork: false };
+      : null;
+  const taskSelection = taskAction?.selection ?? null;
   const stopAllowed = useThreadTaskActionPermission(
     props.environmentId,
-    props.supportsExactActions ? stopResolution.selection : null,
+    useExactStop ? taskSelection : null,
   );
   const exactStopPending = useIsThreadTaskActionPending(
     props.environmentId,
-    props.supportsExactActions ? stopResolution.selection : null,
+    useExactStop ? taskSelection : null,
   );
   const dispatchTaskAction = useDispatchThreadTaskAction();
   const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
@@ -686,10 +707,9 @@ function ThreadRelationshipListRow(props: {
   const stopWorkflowCommand = useAtomCommand(orchestrationEnvironment.stopWorkflow);
   const [legacyStopping, setLegacyStopping] = useState(false);
 
-  const canStopExact =
-    props.supportsExactActions && stopResolution.selection !== null && stopAllowed;
+  const canStopExact = useExactStop && taskSelection !== null && stopAllowed;
   const canStopWorkflowLegacy =
-    !props.supportsExactActions &&
+    !useExactStop &&
     agent !== undefined &&
     workflowGroup !== undefined &&
     isLegacyLineageWorkflowStopEligible({
@@ -699,7 +719,7 @@ function ThreadRelationshipListRow(props: {
       driver: providerDriver,
     });
   const canStopSubagentLegacy =
-    !props.supportsExactActions &&
+    !useExactStop &&
     agent !== undefined &&
     workflowGroup === undefined &&
     isLegacyLineageSubagentStopEligible({
@@ -712,13 +732,13 @@ function ThreadRelationshipListRow(props: {
       status: agent.status,
       startedAt: agent.startedAt,
     });
-  const canStopWorkflow = props.supportsExactActions
+  const canStopWorkflow = useExactStop
     ? workflowGroup !== undefined && canStopExact
     : canStopWorkflowLegacy;
-  const canStop = props.supportsExactActions
+  const canStop = useExactStop
     ? workflowGroup === undefined && canStopExact
     : canStopSubagentLegacy;
-  const stopPending = props.supportsExactActions ? exactStopPending : legacyStopping;
+  const stopPending = useExactStop ? exactStopPending : legacyStopping;
   const trailingVisibilityClass = (workflowGroup ? canStopWorkflow : canStop)
     ? "group-hover:opacity-0 group-focus-within:opacity-0 pointer-coarse:opacity-0 [@media(hover:none)]:opacity-0"
     : "";
@@ -744,7 +764,7 @@ function ThreadRelationshipListRow(props: {
         environmentId: props.environmentId,
         threadId: props.currentThreadId,
         receipt: result.receipt,
-        row: stopResolution.row,
+        row: taskAction?.row ?? null,
         selection: capturedSelection,
         resolve: m,
       });
@@ -869,7 +889,7 @@ function ThreadRelationshipListRow(props: {
     </Tooltip>
   );
   if (workflowGroup && agent) {
-    const workflowSelection = stopResolution.selection;
+    const workflowSelection = taskSelection;
     return (
       <ThreadLineageWorkflowRow
         group={workflowGroup}
@@ -883,7 +903,7 @@ function ThreadRelationshipListRow(props: {
         }
         onStop={
           canStopWorkflow
-            ? props.supportsExactActions
+            ? useExactStop
               ? workflowSelection !== null
                 ? () => void handleStop(workflowSelection, true)
                 : undefined
@@ -896,7 +916,11 @@ function ThreadRelationshipListRow(props: {
       />
     );
   }
-  const subagentSelection = stopResolution.selection;
+  const subagentSelection = taskSelection;
+  const subagentActionLabel =
+    useExactStop && subagentSelection !== null && subagentSelection.action !== "stopNativeChild"
+      ? presentThreadTaskActionLabel(subagentSelection.action, m)
+      : null;
   return (
     <li className="group relative flex h-8 items-center rounded-lg">
       {isMergeTarget ? (
@@ -959,7 +983,7 @@ function ThreadRelationshipListRow(props: {
       ) : (
         relationshipLink
       )}
-      {canStop && agent && (!props.supportsExactActions || subagentSelection !== null) ? (
+      {canStop && agent && (!useExactStop || subagentSelection !== null) ? (
         <div className="pointer-events-none absolute right-1 top-1/2 -translate-y-1/2 opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
           <Tooltip>
             <TooltipTrigger
@@ -969,12 +993,16 @@ function ThreadRelationshipListRow(props: {
                   variant="ghost"
                   part="icon"
                   tone="destructive"
-                  aria-label={gt("Stop subagent {threadTitle}", { threadTitle })}
+                  aria-label={
+                    subagentActionLabel !== null
+                      ? `${subagentActionLabel} ${threadTitle}`
+                      : gt("Stop subagent {threadTitle}", { threadTitle })
+                  }
                   disabled={stopPending}
                   onClick={() => {
-                    if (props.supportsExactActions && subagentSelection !== null) {
+                    if (useExactStop && subagentSelection !== null) {
                       void handleStop(subagentSelection, false);
-                    } else if (!props.supportsExactActions) {
+                    } else if (!useExactStop) {
                       void handleLegacyStopSubagent(agent);
                     }
                   }}
@@ -988,8 +1016,10 @@ function ThreadRelationshipListRow(props: {
               )}
             </TooltipTrigger>
             <TooltipPopup side="left">
-              {stopResolution.disposesNestedWork ? (
+              {taskAction?.disposesNestedWork === true ? (
                 <T>Stop subagent and nested subagents</T>
+              ) : subagentActionLabel !== null ? (
+                subagentActionLabel
               ) : (
                 <T>Stop subagent</T>
               )}
@@ -1006,6 +1036,8 @@ export function ThreadRelationshipsPanel(props: {
   readonly threadId: ThreadId;
   readonly showLineage: boolean;
   readonly showSideChats: boolean;
+  /** Same-observation generations proved by the subagent projection; absent until WP1b/WP2b. */
+  readonly provenGenerations?: ReadonlyMap<NodeId, ThreadTaskGeneration>;
 }) {
   const gt = useGT();
   const m = useMessages();
@@ -1077,6 +1109,8 @@ export function ThreadRelationshipsPanel(props: {
           providerInstanceId: subagent.providerInstanceId,
           origin: subagent.origin,
           modelSelection: subagent.modelSelection,
+          remoteChild: subagent.remoteChild,
+          workflow: subagent.workflow,
         },
       ]),
   );
@@ -1170,19 +1204,30 @@ export function ThreadRelationshipsPanel(props: {
     }),
     ...remoteActive.map(({ remote }) => remote.id),
   ];
-  const activeSubagentTargets: ReadonlyArray<ThreadTaskLocator> = selectLineageTargetedTaskLocators(
-    { visibleActiveSubagentIds },
-  );
   const supportsExactActions = useSupportsThreadTaskActions(props.environmentId);
+  const provenGenerations = props.provenGenerations;
+  const activeSubagentTargets: ReadonlyArray<ThreadTaskLocator> =
+    supportsExactActions &&
+    props.showLineage &&
+    provenGenerations !== undefined &&
+    provenGenerations.size > 0
+      ? selectVisibleThreadTaskLocators(
+          visibleActiveSubagentIds,
+          null,
+          (id) => id,
+          (id) => (provenGenerations.get(id) != null ? { kind: "subagent", taskId: id } : null),
+          16,
+        )
+      : [];
   const canOperateLegacy =
     useAtomValue(orchestrationEnvironment.stopWorkflow.permissionAtom(props.environmentId)) ===
     true;
-  // Reuses an open full Tasks cut when present; otherwise mounts a narrow targeted stream only for displayed active Lineage subagents.
+  // Reuses an open full Tasks cut when present; otherwise mounts a narrow targeted stream only for displayed active Lineage subagents with generation proof.
   const tasksState = useTargetedThreadTasks({
     environmentId: props.environmentId,
     threadId: props.threadId,
     targets: activeSubagentTargets,
-    enabled: supportsExactActions && props.showLineage && activeSubagentTargets.length > 0,
+    enabled: activeSubagentTargets.length > 0,
   });
   const groups: ReadonlyArray<{
     id: string;
@@ -1328,6 +1373,7 @@ export function ThreadRelationshipsPanel(props: {
       hasLatestMergeBackRun={latestMergeBackRun !== null}
       busyAction={busyAction}
       supportsExactActions={supportsExactActions}
+      provenGenerations={provenGenerations}
       canOperateLegacy={canOperateLegacy}
       tasksState={tasksState}
       onOpenThread={openThread}
@@ -1401,6 +1447,7 @@ export function ThreadRelationshipsPanel(props: {
                       agent={row.remote}
                       parentRef={ref}
                       supportsExactActions={supportsExactActions}
+                      provenGeneration={provenGenerations?.get(row.remote.id) ?? null}
                       tasksState={tasksState}
                       // Its provider instance belongs to the environment it runs in.
                       provider={providersByEnvironment

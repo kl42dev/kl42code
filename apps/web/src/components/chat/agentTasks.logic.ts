@@ -1,19 +1,13 @@
 import type { MessageResolver } from "~/i18n/messages";
-import type { ThreadTasksState } from "@t3tools/client-runtime/state/thread-tasks";
-import {
-  selectThreadTaskAction,
-  selectThreadTasks,
-} from "@t3tools/client-runtime/state/thread-tasks";
+import type { ThreadTasksView } from "@t3tools/client-runtime/state/thread-tasks";
 import type {
   EnvironmentId,
-  NodeId,
   OrchestrationV2Subagent,
   ProviderDriverKind,
   RunId,
   ThreadTaskAction,
   ThreadTaskKey,
   ThreadTaskOutcomeV1,
-  ThreadTaskRowSelectionV1,
   ThreadTaskSelectionV1,
   ThreadTaskStopSummaryV1,
   ThreadTaskStopTargetV1,
@@ -64,7 +58,7 @@ export function isLegacyLineageSubagentStopEligible(input: {
 }
 
 /**
- * Legacy Lineage workflow Stop eligibility used only when `threadTaskActionsV1` is absent.
+ * Legacy Lineage workflow Stop eligibility used only when exact Tasks actions or generation proof are absent.
  */
 export function isLegacyLineageWorkflowStopEligible(input: {
   readonly canOperateWorkflow: boolean;
@@ -76,21 +70,10 @@ export function isLegacyLineageWorkflowStopEligible(input: {
     input.canOperateWorkflow &&
     input.workflowStatus === "running" &&
     input.origin === "provider_native" &&
-    input.driver === "claudeAgent"
+    input.driver !== undefined &&
+    CLAUDE_COMPATIBLE_WORKFLOW_DRIVERS.has(input.driver)
   );
 }
-
-const LOCAL_DELEGATE_ACTIONS: ReadonlySet<ThreadTaskAction> = new Set([
-  "removeQueuedDelegate",
-  "cancelDelegateStart",
-  "interruptDelegatedTurn",
-]);
-
-const REMOTE_DELEGATE_ACTIONS: ReadonlySet<ThreadTaskAction> = new Set([
-  "removeQueuedRemoteDelegate",
-  "cancelRemoteDelegateStart",
-  "interruptRemoteDelegatedTurn",
-]);
 
 export type ThreadTaskPendingKey = string;
 
@@ -101,191 +84,6 @@ export function threadTaskPendingKey(
   return selection.kind === "all"
     ? `${environmentId}:all:${selection.actionSetStamp}`
     : `${environmentId}:${selection.expectedGeneration}:${selection.action}`;
-}
-
-function findTaskRowBySubagentId(
-  state: ThreadTasksState,
-  subagentId: NodeId,
-): ThreadTasksRowV1 | null {
-  const cut = state.cut;
-  if (cut === null) return null;
-  for (const row of cut.rows.values()) {
-    if ((row.kind === "native" || row.kind === "delegate") && row.subagent?.taskId === subagentId) {
-      return row;
-    }
-    if (
-      row.control.kind === "row" &&
-      row.control.locator.kind === "subagent" &&
-      row.control.locator.taskId === subagentId
-    ) {
-      return row;
-    }
-  }
-  return null;
-}
-
-function findForceStopRowByRunId(state: ThreadTasksState, runId: RunId): ThreadTasksRowV1 | null {
-  const cut = state.cut;
-  if (cut === null) return null;
-  for (const row of cut.rows.values()) {
-    if (
-      row.kind === "run" &&
-      row.control.kind === "row" &&
-      row.control.action === "forceStop" &&
-      row.control.locator.kind === "run" &&
-      row.control.locator.runId === runId
-    ) {
-      return row;
-    }
-  }
-  return null;
-}
-
-export interface RetainedStopResolution {
-  readonly row: ThreadTasksRowV1 | null;
-  readonly selection: ThreadTaskRowSelectionV1 | null;
-  readonly disposesNestedWork: boolean;
-}
-
-/**
- * Resolves exact Stop eligibility for a rendered native child work dialog.
- * Never infers an action from absent navigation or a mismatched workflow/child subtype.
- */
-export function resolveNativeChildDialogStop(input: {
-  readonly state: ThreadTasksState;
-  readonly subagentId: NodeId | undefined;
-}): RetainedStopResolution {
-  if (input.subagentId === undefined) {
-    return { row: null, selection: null, disposesNestedWork: false };
-  }
-  const row = findTaskRowBySubagentId(input.state, input.subagentId);
-  if (row === null || row.kind !== "native") {
-    return { row, selection: null, disposesNestedWork: false };
-  }
-  const bound = selectThreadTaskAction(input.state, row.key);
-  if (bound === null) {
-    return { row, selection: null, disposesNestedWork: row.disposesNestedWork === true };
-  }
-  const expectedAction = row.work === "workflow" ? "stopWorkflow" : "stopNativeChild";
-  const selection =
-    bound.selection.action === expectedAction &&
-    bound.selection.locator.kind === "subagent" &&
-    bound.selection.locator.taskId === input.subagentId
-      ? bound.selection
-      : null;
-  return {
-    row,
-    selection,
-    disposesNestedWork: row.disposesNestedWork === true,
-  };
-}
-
-export interface LineageStopSubject {
-  readonly id: NodeId;
-  readonly origin: OrchestrationV2Subagent["origin"];
-  readonly status: OrchestrationV2Subagent["status"];
-  readonly runId: RunId | null;
-  readonly driver: ProviderDriverKind | undefined;
-  readonly isWorkflow: boolean;
-  readonly isRemote: boolean;
-}
-
-/**
- * Resolves exact Stop eligibility for a Lineage subagent or workflow row.
- * Enforces subtype-specific actions (oMLX and Claude workflows vs native child vs delegates)
- * and requires live identity plus a matching complete Tasks cut.
- */
-export function resolveLineageStopEligibility(input: {
-  readonly state: ThreadTasksState;
-  readonly subject: LineageStopSubject;
-}): RetainedStopResolution {
-  const { state, subject } = input;
-  if (!ACTIVE_SUBAGENT_STATUSES.has(subject.status)) {
-    return { row: null, selection: null, disposesNestedWork: false };
-  }
-  if (subject.origin === "provider_native" && subject.runId === null) {
-    return { row: null, selection: null, disposesNestedWork: false };
-  }
-  const row = findTaskRowBySubagentId(state, subject.id);
-  if (row === null) {
-    return { row: null, selection: null, disposesNestedWork: false };
-  }
-  const bound = selectThreadTaskAction(state, row.key);
-  if (
-    bound === null ||
-    bound.selection.locator.kind !== "subagent" ||
-    bound.selection.locator.taskId !== subject.id
-  ) {
-    return {
-      row,
-      selection: null,
-      disposesNestedWork: row.kind === "native" && row.disposesNestedWork === true,
-    };
-  }
-  const action = bound.selection.action;
-  if (subject.isWorkflow) {
-    const eligible =
-      subject.origin === "provider_native" &&
-      subject.driver !== undefined &&
-      CLAUDE_COMPATIBLE_WORKFLOW_DRIVERS.has(subject.driver) &&
-      row.kind === "native" &&
-      row.work === "workflow" &&
-      action === "stopWorkflow";
-    return {
-      row,
-      selection: eligible ? bound.selection : null,
-      disposesNestedWork: row.kind === "native" && row.disposesNestedWork === true,
-    };
-  }
-  if (subject.origin === "provider_native") {
-    const eligible =
-      row.kind === "native" && row.work === "subagent" && action === "stopNativeChild";
-    return {
-      row,
-      selection: eligible ? bound.selection : null,
-      disposesNestedWork: row.kind === "native" && row.disposesNestedWork === true,
-    };
-  }
-  const allowedActions = subject.isRemote ? REMOTE_DELEGATE_ACTIONS : LOCAL_DELEGATE_ACTIONS;
-  const eligible = row.kind === "delegate" && allowedActions.has(action);
-  return {
-    row,
-    selection: eligible ? bound.selection : null,
-    disposesNestedWork: false,
-  };
-}
-
-/**
- * Resolves exact Force stop eligibility from a targeted Tasks cut for a captured unresponsive run.
- * A missing run ID or absent live handle leaves the exact control unavailable.
- */
-export function resolveExactForceStop(input: {
-  readonly state: ThreadTasksState;
-  readonly runId: RunId | null | undefined;
-}): {
-  readonly row: ThreadTasksRowV1 | null;
-  readonly selection: ThreadTaskRowSelectionV1 | null;
-} {
-  if (!input.runId) return { row: null, selection: null };
-  const row = findForceStopRowByRunId(input.state, input.runId);
-  if (row === null) return { row: null, selection: null };
-  const bound = selectThreadTaskAction(input.state, row.key);
-  const selection =
-    bound !== null &&
-    bound.selection.action === "forceStop" &&
-    bound.selection.locator.kind === "run" &&
-    bound.selection.locator.runId === input.runId
-      ? bound.selection
-      : null;
-  return { row, selection };
-}
-
-/**
- * Returns the explicit-ID subagent inspector target ONLY when `navigation.kind === "subagent"`.
- * Never derives inspector availability from `row.subagent` correlation metadata.
- */
-export function nativeChildInspectionTaskId(row: ThreadTasksRowV1): NodeId | null {
-  return row.navigation?.kind === "subagent" ? row.navigation.taskId : null;
 }
 
 /**
@@ -937,47 +735,6 @@ export function presentThreadTaskStopSummary(
   };
 }
 
-export function receiptNeedsTargetDetail(receipt: ThreadTaskStopSummaryV1): boolean {
-  const { totals } = receipt;
-  return (
-    totals.refused > 0 ||
-    totals.ended > 0 ||
-    totals.failed > 0 ||
-    totals.unsupported > 0 ||
-    totals.outstanding > 0
-  );
-}
-
-/**
- * Selects the most relevant target outcome from a direct receipt page for a row action or summary.
- */
-export function selectThreadTaskReceiptTargetOutcome(input: {
-  readonly targets: ReadonlyArray<ThreadTaskStopTargetV1>;
-  readonly selection?: ThreadTaskSelectionV1 | null;
-}): ThreadTaskOutcomeV1 | null {
-  if (input.targets.length === 0) return null;
-  const selection = input.selection;
-  if (selection?.kind === "row") {
-    const exact = input.targets.find(
-      (target) =>
-        target.action === selection.action &&
-        target.expectedGeneration === selection.expectedGeneration,
-    );
-    if (exact !== undefined) return exact.outcome;
-    const byAction = input.targets.find((target) => target.action === selection.action);
-    if (byAction !== undefined) return byAction.outcome;
-  }
-  const notable = input.targets.find(
-    (target) =>
-      target.outcome.state === "refused" ||
-      target.outcome.state === "ended" ||
-      target.outcome.state === "failed" ||
-      target.outcome.state === "unsupported" ||
-      target.outcome.state === "outstanding",
-  );
-  return (notable ?? input.targets[0])?.outcome ?? null;
-}
-
 export function presentThreadTaskStopTarget(
   target: ThreadTaskStopTargetV1,
   resolve: MessageResolver,
@@ -991,66 +748,8 @@ export function presentThreadTaskStopTarget(
   };
 }
 
-export interface FlatThreadTaskRowItem {
-  readonly row: ThreadTasksRowV1;
-  readonly nested: boolean;
-  readonly selection: ThreadTaskRowSelectionV1 | null;
-  readonly sourceLabel: string | undefined;
-}
-
-/**
- * Flattens root and nested Tasks rows into a single windowable list carrying only row-specific
- * inputs so receipt-only revisions do not force unaffected rows to re-render.
- */
-export function flattenThreadTaskRows(
-  state: ThreadTasksState,
-  selected: ReturnType<typeof selectThreadTasks>,
-): ReadonlyArray<FlatThreadTaskRowItem> {
-  const items: FlatThreadTaskRowItem[] = [];
-  for (const row of selected.rows) {
-    items.push({
-      row,
-      nested: false,
-      selection: selectThreadTaskAction(state, row.key)?.selection ?? null,
-      sourceLabel: row.sourceKey ? selected.sources.get(row.sourceKey)?.label : undefined,
-    });
-    const children = selected.childrenByParent.get(row.key);
-    if (children) {
-      for (const child of children) {
-        items.push({
-          row: child,
-          nested: true,
-          selection: selectThreadTaskAction(state, child.key)?.selection ?? null,
-          sourceLabel: child.sourceKey ? selected.sources.get(child.sourceKey)?.label : undefined,
-        });
-      }
-    }
-  }
-  return items;
-}
-
-/**
- * Builds bounded targeted Tasks locators strictly from displayed active Lineage subagents so
- * unrendered provider-native roster entries never displace visible children from the 16-target cap.
- */
-export function selectLineageTargetedTaskLocators(input: {
-  readonly visibleActiveSubagentIds: ReadonlyArray<NodeId>;
-  readonly limit?: number;
-}): ReadonlyArray<{ readonly kind: "subagent"; readonly taskId: NodeId }> {
-  const limit = input.limit ?? 16;
-  const seen = new Set<NodeId>();
-  const locators: Array<{ readonly kind: "subagent"; readonly taskId: NodeId }> = [];
-  for (const taskId of input.visibleActiveSubagentIds) {
-    if (seen.has(taskId)) continue;
-    seen.add(taskId);
-    locators.push({ kind: "subagent", taskId });
-    if (locators.length >= limit) break;
-  }
-  return locators;
-}
-
 export function selectedTasksEmptyState(
-  selected: ReturnType<typeof selectThreadTasks>,
+  selected: ThreadTasksView,
 ): "empty" | "incomplete-empty" | "non-empty" {
   if (selected.rowCount > 0) return "non-empty";
   return selected.complete ? "empty" : "incomplete-empty";
@@ -1062,7 +761,7 @@ export function selectedTasksEmptyState(
  * `provenance_mismatch`, `unsupported`).
  */
 export function selectThreadTasksUnavailableReason(
-  selected: ReturnType<typeof selectThreadTasks>,
+  selected: ThreadTasksView,
 ): Exclude<ThreadTasksAvailability, "complete"> | null {
   if (selected.status === "unavailable" && selected.reason !== null) {
     return selected.reason;
@@ -1084,7 +783,7 @@ export function selectThreadTasksUnavailableReason(
 export function canShowRecentStopsControl(input: {
   readonly mode: "direct" | "linked" | "targeted";
   readonly readAccessReadable: boolean;
-  readonly selected: ReturnType<typeof selectThreadTasks>;
+  readonly selected: ThreadTasksView;
   readonly receiptCount: number;
 }): boolean {
   const { mode, readAccessReadable, selected, receiptCount } = input;

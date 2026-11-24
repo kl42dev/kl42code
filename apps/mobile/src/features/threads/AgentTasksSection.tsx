@@ -4,9 +4,9 @@ import { StackActions, useNavigation } from "@react-navigation/native";
 import {
   canPageThreadTaskReceipts,
   classifyThreadTaskStopSummary,
+  flattenThreadTaskRows,
   resolveLatestThreadTaskReceipt,
   resolveThreadTaskRetryAction,
-  selectThreadTaskAction,
   threadTasksReadAuthorityKey,
   threadTaskSelectionPendingKey,
 } from "@t3tools/client-runtime/state/thread-tasks";
@@ -98,12 +98,6 @@ export type AgentTasksSectionProps =
       readonly threadId: ThreadId;
       readonly environmentLabel: string;
     };
-
-interface FlatTaskListItem {
-  readonly row: ThreadTasksRowV1;
-  readonly nested: boolean;
-  readonly selection: ThreadTaskRowSelectionV1 | null;
-}
 
 function resolveTasksFocusFallback(input: {
   readonly previousKeys: ReadonlyArray<ThreadTaskKey>;
@@ -315,33 +309,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     stopAllAction !== null &&
     canStopAll &&
     view.status === "ready";
-  const taskListItems = (() => {
-    const items: Array<FlatTaskListItem> = [];
-    for (const row of view.rows) {
-      items.push({
-        row,
-        nested: false,
-        selection:
-          props.mode === "direct"
-            ? (selectThreadTaskAction(state, row.key)?.selection ?? null)
-            : null,
-      });
-      const nested = view.childrenByParent.get(row.key);
-      if (nested !== undefined) {
-        for (const child of nested) {
-          items.push({
-            row: child,
-            nested: true,
-            selection:
-              props.mode === "direct"
-                ? (selectThreadTaskAction(state, child.key)?.selection ?? null)
-                : null,
-          });
-        }
-      }
-    }
-    return items;
-  })();
+  const taskListItems = flattenThreadTaskRows(state, view);
   const inspectSubagent =
     props.mode === "direct" ? (id: NodeId) => setInspectSubagentId(id) : undefined;
   const activeLastRowAction =

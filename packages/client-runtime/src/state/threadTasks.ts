@@ -14,12 +14,15 @@ import {
   type AuthSessionState,
   type GetThreadTaskStopInputV1,
   type NodeId,
+  type OrchestrationV2Subagent,
+  type ProviderDriverKind,
   type RunId,
   type ServerConfig,
   type ThreadTaskAction,
   type ThreadTaskGeneration,
   type ThreadTaskKey,
   type ThreadTaskLocator,
+  type ThreadTaskOutcomeV1,
   type ThreadTaskRequestId,
   type ThreadTaskRowSelectionV1,
   type ThreadTaskSelectionV1,
@@ -30,6 +33,7 @@ import {
   type ThreadTasksStopAllV1,
   type ThreadTaskStopPageV1,
   type ThreadTaskStopSummaryV1,
+  type ThreadTaskStopTargetV1,
 } from "@t3tools/contracts";
 import { teamHostProfileForPermissions } from "@t3tools/contracts/teamHostAccess";
 import { queuedRunsInDeliveryOrder } from "@t3tools/shared/queuedRunOrder";
@@ -54,6 +58,7 @@ import {
 } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { followStreamInEnvironment } from "./environmentStreams.ts";
+import { isActiveSubagentStatus } from "./subagentRuntime.ts";
 import {
   createEnvironmentQueryAtomFamily,
   createThreadTaskActionCommand,
@@ -763,10 +768,115 @@ function allViewRows(
   return rows;
 }
 
+const CLAUDE_COMPATIBLE_WORKFLOW_DRIVERS: ReadonlySet<string> = new Set(["claudeAgent", "omlx"]);
+
 /** @public Subtype and ownership classification for correlating retained subagent controls. */
 export type ThreadTaskSubagentTargetSubtype =
   | { readonly kind: "native"; readonly work: "subagent" | "workflow" }
   | { readonly kind: "delegate"; readonly ownership: "local" | "remote" };
+
+/** @public Maps a projected subagent onto its Tasks correlation subtype and ownership. */
+export function subagentTaskTargetSubtype(
+  subagent: Pick<OrchestrationV2Subagent, "origin" | "remoteChild" | "workflow">,
+): ThreadTaskSubagentTargetSubtype {
+  if (subagent.origin === "app_owned") {
+    return {
+      kind: "delegate",
+      ownership: subagent.remoteChild !== undefined ? "remote" : "local",
+    };
+  }
+  return {
+    kind: "native",
+    work: subagent.workflow !== undefined ? "workflow" : "subagent",
+  };
+}
+
+/**
+ * @public Returns the explicit-ID native child inspector target ONLY when `navigation.kind === "subagent"`.
+ * Never derives inspector availability from `row.subagent` correlation metadata.
+ */
+export function nativeChildInspectionTaskId(row: ThreadTasksRowV1): NodeId | null {
+  return row.navigation?.kind === "subagent" ? row.navigation.taskId : null;
+}
+
+/** @public Whether a receipt summary carries non-happy outcomes worth expanding via target paging. */
+export function receiptNeedsTargetDetail(receipt: ThreadTaskStopSummaryV1): boolean {
+  const { totals } = receipt;
+  return (
+    totals.refused > 0 ||
+    totals.ended > 0 ||
+    totals.failed > 0 ||
+    totals.unsupported > 0 ||
+    totals.outstanding > 0
+  );
+}
+
+/** @public Selects the most relevant target outcome from a direct receipt page for a row action or summary. */
+export function selectThreadTaskReceiptTargetOutcome(input: {
+  readonly targets: ReadonlyArray<ThreadTaskStopTargetV1>;
+  readonly selection?: ThreadTaskSelectionV1 | null;
+}): ThreadTaskOutcomeV1 | null {
+  if (input.targets.length === 0) return null;
+  const selection = input.selection;
+  if (selection?.kind === "row") {
+    const exact = input.targets.find(
+      (target) =>
+        target.action === selection.action &&
+        target.expectedGeneration === selection.expectedGeneration,
+    );
+    if (exact !== undefined) return exact.outcome;
+    const byAction = input.targets.find((target) => target.action === selection.action);
+    if (byAction !== undefined) return byAction.outcome;
+  }
+  const notable = input.targets.find(
+    (target) =>
+      target.outcome.state === "refused" ||
+      target.outcome.state === "ended" ||
+      target.outcome.state === "failed" ||
+      target.outcome.state === "unsupported" ||
+      target.outcome.state === "outstanding",
+  );
+  return (notable ?? input.targets[0])?.outcome ?? null;
+}
+
+/** @public Row-local item produced by flattening root and nested Tasks rows for windowed lists. */
+export interface FlatThreadTaskRowItem {
+  readonly row: ThreadTasksRowV1;
+  readonly nested: boolean;
+  readonly selection: ThreadTaskRowSelectionV1 | null;
+  readonly sourceLabel: string | undefined;
+}
+
+/**
+ * @public Flattens root and nested Tasks rows into a single windowable list carrying only row-specific
+ * inputs so receipt-only revisions do not force unaffected rows to re-render.
+ */
+export function flattenThreadTaskRows(
+  state: ThreadTasksState,
+  selected: ThreadTasksView,
+): ReadonlyArray<FlatThreadTaskRowItem> {
+  const items: FlatThreadTaskRowItem[] = [];
+  for (const row of selected.rows) {
+    items.push({
+      row,
+      nested: false,
+      selection: selectThreadTaskAction(state, row.key)?.selection ?? null,
+      sourceLabel: row.sourceKey ? selected.sources.get(row.sourceKey)?.label : undefined,
+    });
+    const children = selected.childrenByParent.get(row.key);
+    if (children !== undefined) {
+      for (const child of children) {
+        items.push({
+          row: child,
+          nested: true,
+          selection: selectThreadTaskAction(state, child.key)?.selection ?? null,
+          sourceLabel: child.sourceKey ? selected.sources.get(child.sourceKey)?.label : undefined,
+        });
+      }
+    }
+  }
+  return items;
+}
 
 function matchesSubagentSubtype(
   row: ThreadTasksRowV1,
@@ -828,9 +938,9 @@ export function findThreadTaskRowForSubagent(
 /** @public Correlates an unresponsive Force banner to its captured `forceStop` row for an explicit run ID. */
 export function findThreadTaskRowForForceStop(
   view: Pick<ThreadTasksView, "rows" | "childrenByParent">,
-  runId: RunId | undefined,
+  runId: RunId | null | undefined,
 ): ThreadTasksRowV1 | null {
-  if (runId === undefined) return null;
+  if (runId == null) return null;
   return (
     allViewRows(view).find(
       (row) =>
@@ -847,11 +957,13 @@ export function findThreadTaskRowForForceStop(
 export type ThreadTaskExactActionResolution = Owner & {
   readonly row: ThreadTasksRowV1;
   readonly selection: ThreadTaskRowSelectionV1;
+  readonly disposesNestedWork: boolean;
 };
 
 /**
  * @public Resolves an exact retained subagent/workflow action only when owner, subtype,
- * and same-observation `expectedGeneration` all match the live Tasks cut.
+ * active status, provider-native run/driver eligibility, and same-observation `expectedGeneration`
+ * all match the live Tasks cut.
  */
 export function resolveExactSubagentTaskAction(
   state: ThreadTasksState,
@@ -861,9 +973,22 @@ export function resolveExactSubagentTaskAction(
     readonly taskId: NodeId;
     readonly subtype: ThreadTaskSubagentTargetSubtype;
     readonly provenGeneration: ThreadTaskGeneration | null | undefined;
+    readonly status?: OrchestrationV2Subagent["status"] | undefined;
+    readonly runId?: RunId | null | undefined;
+    readonly driver?: ProviderDriverKind | undefined;
   },
 ): ThreadTaskExactActionResolution | null {
   if (input.provenGeneration == null) return null;
+  if (input.status !== undefined && !isActiveSubagentStatus(input.status)) return null;
+  if (input.subtype.kind === "native" && "runId" in input && input.runId === null) return null;
+  if (
+    input.subtype.kind === "native" &&
+    input.subtype.work === "workflow" &&
+    "driver" in input &&
+    (input.driver === undefined || !CLAUDE_COMPATIBLE_WORKFLOW_DRIVERS.has(input.driver))
+  ) {
+    return null;
+  }
   if (
     state.owner === null ||
     state.owner.environmentId !== input.environmentId ||
@@ -883,7 +1008,11 @@ export function resolveExactSubagentTaskAction(
   }
   if (!matchesSubagentAction(selected.selection.action, input.subtype)) return null;
   if (selected.selection.expectedGeneration !== input.provenGeneration) return null;
-  return { ...selected, row };
+  return {
+    ...selected,
+    row,
+    disposesNestedWork: row.kind === "native" && row.disposesNestedWork === true,
+  };
 }
 
 /**
@@ -895,11 +1024,11 @@ export function resolveExactForceStopTaskAction(
   input: {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
-    readonly runId: RunId | undefined;
+    readonly runId: RunId | null | undefined;
     readonly provenGeneration: ThreadTaskGeneration | null | undefined;
   },
 ): ThreadTaskExactActionResolution | null {
-  if (input.runId === undefined || input.provenGeneration == null) return null;
+  if (input.runId == null || input.provenGeneration == null) return null;
   if (
     state.owner === null ||
     state.owner.environmentId !== input.environmentId ||
@@ -919,7 +1048,7 @@ export function resolveExactForceStopTaskAction(
     return null;
   }
   if (selected.selection.expectedGeneration !== input.provenGeneration) return null;
-  return { ...selected, row };
+  return { ...selected, row, disposesNestedWork: false };
 }
 
 /** @public */
@@ -999,11 +1128,16 @@ export function selectVisibleThreadTaskLocators<T>(
 ): ReadonlyArray<ThreadTaskLocator> {
   const cap = Math.max(0, Math.min(16, limit));
   if (cap === 0) return [];
+  const seen = new Set<string>();
   const locators: Array<ThreadTaskLocator> = [];
   for (const item of items) {
     if (visibleIds !== null && !visibleIds.has(getId(item))) continue;
     const locator = toLocator(item);
-    if (locator !== null) locators.push(locator);
+    if (locator === null) continue;
+    const key = JSON.stringify(locator);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    locators.push(locator);
     if (visibleIds === null && locators.length >= cap) break;
   }
   return canonicalThreadTaskTargets(locators).slice(0, cap);

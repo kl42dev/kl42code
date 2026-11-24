@@ -22,6 +22,7 @@ import {
   NodeId,
   ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2GetNativeChildWorkInput,
+  ProviderDriverKind,
   RunId,
   SubscribeThreadTasksInputV1,
   ThreadId,
@@ -54,8 +55,11 @@ import {
   createThreadTasksEnvironmentAtoms,
   findThreadTaskRowForForceStop,
   findThreadTaskRowForSubagent,
+  flattenThreadTaskRows,
   hasThreadTasksReadAccess,
   initialThreadTasksState,
+  nativeChildInspectionTaskId,
+  receiptNeedsTargetDetail,
   reduceThreadTasks,
   reduceThreadTasksFixture,
   resolveExactForceStopTaskAction,
@@ -63,8 +67,10 @@ import {
   resolveLatestThreadTaskReceipt,
   resolveThreadTaskRetryAction,
   selectThreadTaskAction,
+  selectThreadTaskReceiptTargetOutcome,
   selectThreadTasks,
   selectVisibleThreadTaskLocators,
+  subagentTaskTargetSubtype,
   threadTaskRowPendingKey,
   threadTasksReadAuthorityKey,
   threadTaskSelectionPendingKey,
@@ -649,6 +655,236 @@ describe("Thread Tasks cuts", () => {
         provenGeneration: genA,
       })?.selection.action,
     ).toBe("forceStop");
+
+    // Provider-native runId, terminal status, workflow driver allowlist, and disposesNestedWork.
+    for (const driver of ["omlx", "claudeAgent"] as const) {
+      expect(
+        resolveExactSubagentTaskAction(wfState, {
+          environmentId: envId,
+          threadId,
+          taskId,
+          subtype: { kind: "native", work: "workflow" },
+          provenGeneration: genA,
+          status: "running",
+          runId: RunId.make("run-1"),
+          driver: ProviderDriverKind.make(driver),
+        })?.selection.action,
+      ).toBe("stopWorkflow");
+    }
+    expect(
+      resolveExactSubagentTaskAction(wfState, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "workflow" },
+        provenGeneration: genA,
+        status: "running",
+        runId: RunId.make("run-1"),
+        driver: ProviderDriverKind.make("codex"),
+      }),
+    ).toBeNull();
+    expect(
+      resolveExactSubagentTaskAction(wfState, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "workflow" },
+        provenGeneration: genA,
+        status: "running",
+        runId: RunId.make("run-1"),
+        driver: undefined,
+      }),
+    ).toBeNull();
+    expect(
+      resolveExactSubagentTaskAction(wfState, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "workflow" },
+        provenGeneration: genA,
+        status: "running",
+        runId: null,
+        driver: ProviderDriverKind.make("omlx"),
+      }),
+    ).toBeNull();
+    expect(
+      resolveExactSubagentTaskAction(stateA, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "subagent" },
+        provenGeneration: genA,
+        status: "running",
+        runId: null,
+      }),
+    ).toBeNull();
+    expect(
+      resolveExactSubagentTaskAction(stateA, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "subagent" },
+        provenGeneration: genA,
+        status: "completed",
+        runId: RunId.make("run-1"),
+      }),
+    ).toBeNull();
+    // Delegate ignores null runId.
+    expect(
+      resolveExactSubagentTaskAction(localDelegateState, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "delegate", ownership: "local" },
+        provenGeneration: genA,
+        status: "pending",
+        runId: null,
+      })?.selection.action,
+    ).toBe("removeQueuedDelegate");
+    // disposesNestedWork propagates from matching native child rows.
+    const localState = reduceThreadTasksFixture(local);
+    const ompGen = (103).toString(16).padStart(64, "0");
+    const ompResolved = resolveExactSubagentTaskAction(localState, {
+      environmentId: local.owner.environmentId,
+      threadId: local.owner.threadId,
+      taskId: NodeId.make("omp-native-child"),
+      subtype: { kind: "native", work: "subagent" },
+      provenGeneration: ompGen,
+    });
+    expect(ompResolved?.disposesNestedWork).toBe(true);
+    expect(
+      subagentTaskTargetSubtype({
+        origin: "provider_native",
+        remoteChild: undefined,
+        workflow: undefined,
+      }),
+    ).toEqual({ kind: "native", work: "subagent" });
+    expect(
+      subagentTaskTargetSubtype({
+        origin: "provider_native",
+        remoteChild: undefined,
+        workflow: { name: "WF", phases: [], agents: [] },
+      }),
+    ).toEqual({ kind: "native", work: "workflow" });
+    expect(
+      subagentTaskTargetSubtype({
+        origin: "app_owned",
+        remoteChild: undefined,
+        workflow: undefined,
+      }),
+    ).toEqual({ kind: "delegate", ownership: "local" });
+    expect(
+      subagentTaskTargetSubtype({
+        origin: "app_owned",
+        remoteChild: {
+          environmentId: otherEnvId,
+          threadId: ThreadId.make("remote-child"),
+          label: "Studio",
+        },
+        workflow: undefined,
+      }),
+    ).toEqual({ kind: "delegate", ownership: "remote" });
+  });
+
+  it("exposes explicit native inspection targets, flattens nested rows, deduplicates visible locators, and resolves receipt target outcomes", () => {
+    const localState = reduceThreadTasksFixture(local);
+    expect(nativeChildInspectionTaskId(localState.cut!.rows.get(keys.nativeChild)!)).toBeNull();
+    expect(
+      nativeChildInspectionTaskId(localState.cut!.rows.get(keys.ompReadOnlyNativeChild)!),
+    ).toBe(NodeId.make("omp-read-only-child"));
+    expect(nativeChildInspectionTaskId(localState.cut!.rows.get(keys.ompNativeChild)!)).toBe(
+      NodeId.make("omp-native-child"),
+    );
+    for (const readOnlyFixture of [fixtures.linked, fixtures.teamHostViewer]) {
+      const state = reduceThreadTasksFixture(readOnlyFixture);
+      const row = state.cut!.rows.get(keys.ompReadOnlyNativeChild);
+      if (row) expect(nativeChildInspectionTaskId(row)).toBeNull();
+    }
+
+    const flat = flattenThreadTaskRows(localState, selectThreadTasks(localState));
+    expect(flat.length).toBe(localState.cut!.rows.size);
+    expect(flat.some((item) => item.nested)).toBe(true);
+    expect(flat.some((item) => !item.nested)).toBe(true);
+
+    // Duplicate visible IDs do not steal slots from the 16-target cap.
+    const visibleIds = Array.from({ length: 20 }, (_, i) => NodeId.make(`visible-${i}`));
+    const targets = selectVisibleThreadTaskLocators(
+      [visibleIds[0]!, visibleIds[0]!, ...visibleIds.slice(1)],
+      null,
+      (id) => id,
+      (id) => ({ kind: "subagent", taskId: id }),
+    );
+    expect(targets).toHaveLength(16);
+    expect(targets).toContainEqual({ kind: "subagent", taskId: visibleIds[15] });
+
+    const baseReceipt = threadTaskStopReceiptFixtures.history.receipts[0];
+    expect(
+      receiptNeedsTargetDetail({
+        ...baseReceipt,
+        totals: {
+          accepted: 0,
+          outstanding: 0,
+          confirmed: 1,
+          ended: 0,
+          refused: 0,
+          unsupported: 0,
+          failed: 0,
+        },
+      }),
+    ).toBe(false);
+    expect(
+      receiptNeedsTargetDetail({
+        ...baseReceipt,
+        totals: {
+          accepted: 0,
+          outstanding: 0,
+          confirmed: 0,
+          ended: 0,
+          refused: 1,
+          unsupported: 0,
+          failed: 0,
+        },
+      }),
+    ).toBe(true);
+
+    const exactOutcome = selectThreadTaskReceiptTargetOutcome({
+      targets: [
+        {
+          ordinal: 0,
+          rowKey: "1".repeat(64),
+          action: "stopNativeChild",
+          expectedGeneration: "a".repeat(64),
+          outcome: { state: "refused", reason: "stale_generation" },
+        },
+        {
+          ordinal: 1,
+          rowKey: "2".repeat(64),
+          action: "stopNativeChild",
+          expectedGeneration: "b".repeat(64),
+          outcome: { state: "confirmed", disposition: "disposed" },
+        },
+      ],
+      selection: {
+        kind: "row",
+        action: "stopNativeChild",
+        locator: { kind: "subagent", taskId: NodeId.make("omp-native-child") },
+        expectedGeneration: "a".repeat(64),
+      },
+    });
+    expect(exactOutcome).toEqual({ state: "refused", reason: "stale_generation" });
+    expect(
+      selectThreadTaskReceiptTargetOutcome({
+        targets: [
+          {
+            ordinal: 0,
+            rowKey: "1".repeat(64),
+            action: "forceStop",
+            expectedGeneration: "c".repeat(64),
+            outcome: { state: "ended" },
+          },
+        ],
+      }),
+    ).toEqual({ state: "ended" });
   });
 
   it("scopes pending state and feedback to destination, row generation and action", () => {

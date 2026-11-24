@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { resolveExactSubagentTaskAction } from "@t3tools/client-runtime/state/thread-tasks";
 import type {
   EnvironmentId,
   NodeId,
@@ -6,6 +7,7 @@ import type {
   OrchestrationV2NativeChildStep,
   OrchestrationV2NativeChildWork,
   ThreadId,
+  ThreadTaskGeneration,
   ThreadTaskRowSelectionV1,
   ThreadTaskStopSummaryV1,
   ThreadTasksRowV1,
@@ -43,7 +45,6 @@ import {
   presentThreadTaskActionLabel,
   presentThreadTaskOutcome,
   presentThreadTaskStopSummary,
-  resolveNativeChildDialogStop,
 } from "./agentTasks.logic";
 
 const stepLabel = (type: string) => {
@@ -56,6 +57,8 @@ export function NativeChildWorkDialog(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly subagentId?: NodeId;
+  /** Same-observation generation proved by the transcript query; absent until WP1b/WP2b. */
+  readonly provenGeneration?: ThreadTaskGeneration | null;
   readonly open?: boolean;
   readonly onOpenChange?: (open: boolean) => void;
   readonly trigger?: ReactNode;
@@ -92,6 +95,9 @@ export function NativeChildWorkDialog(props: {
             environmentId={props.environmentId}
             threadId={props.threadId}
             {...(props.subagentId === undefined ? {} : { subagentId: props.subagentId })}
+            {...(props.provenGeneration === undefined
+              ? {}
+              : { provenGeneration: props.provenGeneration })}
           />
         ) : null}
       </DialogPopup>
@@ -103,6 +109,7 @@ function NativeChildWorkContent(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly subagentId?: NodeId;
+  readonly provenGeneration?: ThreadTaskGeneration | null;
 }) {
   const query = useEnvironmentQuery<OrchestrationV2GetNativeChildWorkResult, unknown>(
     orchestrationEnvironment.nativeChildWork({
@@ -114,21 +121,28 @@ function NativeChildWorkContent(props: {
     }),
   );
   const supportsExactActions = useSupportsThreadTaskActions(props.environmentId);
-  // Mounts narrow targeted Tasks only while the dialog is open for an explicit subagent on servers advertising exact Tasks actions.
+  // Exact Stop requires same-observation generation proof from the transcript query.
+  const useExactStop =
+    supportsExactActions && props.subagentId !== undefined && props.provenGeneration != null;
+  // Mounts narrow targeted Tasks only while the dialog is open with generation proof.
   const tasksState = useTargetedThreadTasks({
     environmentId: props.environmentId,
     threadId: props.threadId,
     targets: props.subagentId === undefined ? [] : [{ kind: "subagent", taskId: props.subagentId }],
-    enabled: supportsExactActions && props.subagentId !== undefined,
+    enabled: useExactStop,
   });
-  const stopResolution = supportsExactActions
-    ? resolveNativeChildDialogStop({
-        state: tasksState,
-        subagentId: props.subagentId,
-      })
-    : { row: null, selection: null, disposesNestedWork: false };
-  const sourceLabel = stopResolution.row?.sourceKey
-    ? tasksState.cut?.sources.get(stopResolution.row.sourceKey)?.label
+  const taskAction =
+    useExactStop && props.subagentId !== undefined
+      ? resolveExactSubagentTaskAction(tasksState, {
+          environmentId: props.environmentId,
+          threadId: props.threadId,
+          taskId: props.subagentId,
+          subtype: { kind: "native", work: "subagent" },
+          provenGeneration: props.provenGeneration,
+        })
+      : null;
+  const sourceLabel = taskAction?.row.sourceKey
+    ? tasksState.cut?.sources.get(taskAction.row.sourceKey)?.label
     : undefined;
   const children = query.data?.children;
   const hasSteerableChild = children?.some((child) => child.canSteer) === true;
@@ -158,14 +172,14 @@ function NativeChildWorkContent(props: {
         />
       ) : null}
       {props.subagentId !== undefined ? (
-        supportsExactActions ? (
+        useExactStop ? (
           <NativeChildStopControl
             environmentId={props.environmentId}
             threadId={props.threadId}
             tasksState={tasksState}
-            row={stopResolution.row}
-            selection={stopResolution.selection}
-            disposesNestedWork={stopResolution.disposesNestedWork}
+            row={taskAction?.row ?? null}
+            selection={taskAction?.selection ?? null}
+            disposesNestedWork={taskAction?.disposesNestedWork === true}
             sourceLabel={sourceLabel}
             onStopped={query.refresh}
           />

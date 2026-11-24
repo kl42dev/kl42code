@@ -18,6 +18,7 @@ import {
   RunId,
   ThreadId,
   type ServerConfig,
+  type ThreadTaskGeneration,
   type ThreadTaskSelectionV1,
   type ThreadTasksFrameV1,
 } from "@t3tools/contracts";
@@ -162,6 +163,7 @@ function RestoreBranchHarness(props: {
   readonly refreshGitStatus: () => void;
   readonly focusComposer: () => void;
   readonly serverConfig?: ServerConfig | null;
+  readonly forceStopProvenGeneration?: ThreadTaskGeneration | null;
 }) {
   const lifecycle = useThreadLifecycle({
     ...props.thread,
@@ -194,6 +196,9 @@ function RestoreBranchHarness(props: {
     scrollToEnd: () => undefined,
     persistThreadSettingsForNextTurn: async () => ({ _tag: "Success", value: undefined }) as never,
     releaseSentInteractionMode: () => {},
+    ...(props.forceStopProvenGeneration === undefined
+      ? {}
+      : { forceStopProvenGeneration: props.forceStopProvenGeneration }),
   });
   return (
     <>
@@ -438,8 +443,9 @@ it("dispatches exact Force stop from the unresponsive run banner, surfaces stale
     };
   });
 
+  const getTargetedState = vi.fn((tasksState: ThreadTasksState) => tasksState);
   const makeOverride = (tasksState: ThreadTasksState): ThreadTasksOverride => ({
-    getTargetedState: () => tasksState,
+    getTargetedState: () => getTargetedState(tasksState),
     isActionAllowed: () => true,
     dispatchAction: async (input) => {
       dispatchedExact.push(input.selection);
@@ -489,7 +495,11 @@ it("dispatches exact Force stop from the unresponsive run banner, surfaces stale
         : { _tag: "Success", value: threadTaskStopReceiptFixtures.history },
   });
 
-  const renderBanner = (serverConfig: ServerConfig, tasksState: ThreadTasksState) => (
+  const renderBanner = (
+    serverConfig: ServerConfig,
+    tasksState: ThreadTasksState,
+    forceStopProvenGeneration?: ThreadTaskGeneration | null,
+  ) => (
     <ToastProvider timeout={0}>
       <ThreadTasksOverrideProvider value={makeOverride(tasksState)}>
         <RestoreBranchHarness
@@ -498,13 +508,25 @@ it("dispatches exact Force stop from the unresponsive run banner, surfaces stale
           refreshGitStatus={() => undefined}
           focusComposer={() => undefined}
           serverConfig={serverConfig}
+          {...(forceStopProvenGeneration === undefined ? {} : { forceStopProvenGeneration })}
         />
       </ThreadTasksOverrideProvider>
     </ToastProvider>
   );
 
+  // Without a same-observation generation proof, even an exact-capable server mounts no targeted Tasks stream and keeps legacy Force stop.
   await using screen = await render(renderBanner(exactConfig, forceTasksState));
   await expect.element(screen.getByText("Agent not responding to Stop")).toBeVisible();
+  expect(getTargetedState).not.toHaveBeenCalled();
+  await screen.getByRole("button", { name: "Force stop", exact: true }).click();
+  expect(dispatchedExact).toHaveLength(0);
+  expect(legacyCalls).toHaveLength(1);
+  legacyCalls.length = 0;
+
+  // With a matching generation proof, dispatches exact Force stop immediately without confirmation.
+  await screen.rerender(
+    renderBanner(exactConfig, forceTasksState, key(901) as ThreadTaskGeneration),
+  );
   const forceButton = screen.getByRole("button", { name: "Force stop", exact: true });
   await expect.element(forceButton).toBeVisible();
   await forceButton.click();
@@ -523,8 +545,16 @@ it("dispatches exact Force stop from the unresponsive run banner, surfaces stale
     .element(page.getByText("Task changed before stopping. Refresh and try again."))
     .toBeVisible();
 
-  // Enabled server with no matching exact forceStop handle MUST hide Force stop (no legacy fallback).
-  await screen.rerender(renderBanner(exactConfig, idleTasksState));
+  // Mismatched A->B generation proof MUST hide Force stop (no legacy fallback).
+  await screen.rerender(
+    renderBanner(exactConfig, forceTasksState, key(902) as ThreadTaskGeneration),
+  );
+  expect(screen.getByRole("button", { name: "Force stop", exact: true }).query()).toBeNull();
+
+  // Enabled server with generation proof and no matching exact forceStop handle MUST hide Force stop (no legacy fallback).
+  await screen.rerender(
+    renderBanner(exactConfig, idleTasksState, key(901) as ThreadTaskGeneration),
+  );
   expect(screen.getByRole("button", { name: "Force stop", exact: true }).query()).toBeNull();
 
   // Absent threadTaskActionsV1 preserves the legacy run-bound forceStopThread path.

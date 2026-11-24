@@ -16,8 +16,10 @@ import {
   RunId,
   ThreadId,
   ThreadTasksError,
+  type ThreadTaskGeneration,
   type ThreadTaskSelectionV1,
   type ThreadTasksFrameV1,
+  type ThreadTasksRowV1,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
@@ -670,6 +672,9 @@ it("dispatches NativeChildWorkDialog Stop immediately without confirmation, stay
     },
   };
 
+  const ompGen = (103).toString(16).padStart(64, "0") as ThreadTaskGeneration;
+  const mismatchedGen = (104).toString(16).padStart(64, "0") as ThreadTaskGeneration;
+
   // Closed dialog mounts no targeted Tasks subscription.
   await using screen = await render(
     <ThreadTasksOverrideProvider value={override}>
@@ -677,6 +682,7 @@ it("dispatches NativeChildWorkDialog Stop immediately without confirmation, stay
         environmentId={localEnv}
         threadId={localThread}
         subagentId={subagentId}
+        provenGeneration={ompGen}
         open={false}
         trigger={null}
       />
@@ -684,12 +690,48 @@ it("dispatches NativeChildWorkDialog Stop immediately without confirmation, stay
   );
   expect(getTargetedState).not.toHaveBeenCalled();
 
+  // Open without generation proof mounts no targeted Tasks subscription and hides OMP disposal scope.
   await screen.rerender(
     <ThreadTasksOverrideProvider value={override}>
       <NativeChildWorkDialog
         environmentId={localEnv}
         threadId={localThread}
         subagentId={subagentId}
+        open
+        trigger={null}
+      />
+    </ThreadTasksOverrideProvider>,
+  );
+  expect(getTargetedState).not.toHaveBeenCalled();
+  expect(
+    page.getByText("Stopping this subagent also disposes nested subagents it started.").query(),
+  ).toBeNull();
+
+  // Open with mismatched generation (A->B) hides exact Stop and OMP disposal note with no legacy fallback.
+  await screen.rerender(
+    <ThreadTasksOverrideProvider value={override}>
+      <NativeChildWorkDialog
+        environmentId={localEnv}
+        threadId={localThread}
+        subagentId={subagentId}
+        provenGeneration={mismatchedGen}
+        open
+        trigger={null}
+      />
+    </ThreadTasksOverrideProvider>,
+  );
+  expect(page.getByRole("button", { name: "Stop subagent" }).query()).toBeNull();
+  expect(
+    page.getByText("Stopping this subagent also disposes nested subagents it started.").query(),
+  ).toBeNull();
+
+  await screen.rerender(
+    <ThreadTasksOverrideProvider value={override}>
+      <NativeChildWorkDialog
+        environmentId={localEnv}
+        threadId={localThread}
+        subagentId={subagentId}
+        provenGeneration={ompGen}
         open
         trigger={null}
       />
@@ -861,9 +903,88 @@ it("routes Lineage oMLX workflow Stop through exact Tasks actions and hides Stop
     ],
   });
 
+  const remoteDelegateId = NodeId.make("remote-queued-delegate");
+  const provenGenerations = new Map<NodeId, ThreadTaskGeneration>([
+    [workflowId, key(501) as ThreadTaskGeneration],
+    [missingRunChildId, key(502) as ThreadTaskGeneration],
+    [remoteDelegateId, key(503) as ThreadTaskGeneration],
+  ]);
+  state.projection = {
+    ...(state.projection as Record<string, unknown>),
+    subagents: [
+      ...(state.projection as { subagents: unknown[] }).subagents,
+      {
+        id: remoteDelegateId,
+        threadId: projection.thread.id,
+        runId: null,
+        parentNodeId: NodeId.make("parent"),
+        origin: "app_owned",
+        createdBy: "agent",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: projection.thread.providerInstanceId,
+        providerThreadId: null,
+        childThreadId: null,
+        nativeTaskRef: null,
+        prompt: "Remote queued task",
+        title: "Remote worker",
+        model: null,
+        status: "pending",
+        result: null,
+        startedAt: null,
+        completedAt: null,
+        updatedAt: now,
+        remoteChild: {
+          environmentId: EnvironmentId.make("remote-env"),
+          threadId: ThreadId.make("remote-thread"),
+          label: "Studio",
+        },
+      },
+    ],
+  };
+
+  const remoteDelegateRow: ThreadTasksRowV1 = {
+    key: key(3),
+    kind: "delegate",
+    status: "queued",
+    subagent: { kind: "subagent", taskId: remoteDelegateId },
+    control: {
+      kind: "row",
+      action: "removeQueuedRemoteDelegate",
+      locator: { kind: "subagent", taskId: remoteDelegateId },
+      expectedGeneration: key(503),
+    },
+  };
+  const tasksStateWithRemote = buildTasksFixtureState({
+    owner: { environmentId, threadId: projection.thread.id },
+    mode: "targeted",
+    frames: [
+      {
+        version: 1,
+        epoch,
+        revision: 1,
+        kind: "reset",
+        ownerAvailability: "complete",
+        totalCount: 3,
+      },
+      {
+        version: 1,
+        epoch,
+        revision: 1,
+        kind: "rows",
+        index: 0,
+        entries: [...tasksState.cut!.rows.values(), remoteDelegateRow].map((row) => ({
+          kind: "row" as const,
+          row,
+        })),
+      },
+      { version: 1, epoch, revision: 1, kind: "ready", totalCount: 3, finalChunkIndex: 0 },
+    ],
+  });
+
   const dispatched: Array<ThreadTaskSelectionV1> = [];
+  const getTargetedState = vi.fn(() => tasksStateWithRemote);
   const override: ThreadTasksOverride = {
-    getTargetedState: () => tasksState,
+    getTargetedState,
     isActionAllowed: () => true,
     dispatchAction: async (input) => {
       dispatched.push(input.selection);
@@ -889,6 +1010,7 @@ it("routes Lineage oMLX workflow Stop through exact Tasks actions and hides Stop
     },
   };
 
+  // Without generation proof, remote delegate row has no Stop and zero targeted Tasks streams mount.
   await using screen = await render(
     <ToastProvider timeout={0}>
       <ThreadTasksOverrideProvider value={override}>
@@ -897,6 +1019,25 @@ it("routes Lineage oMLX workflow Stop through exact Tasks actions and hides Stop
           threadId={projection.thread.id}
           showLineage
           showSideChats={false}
+        />
+      </ThreadTasksOverrideProvider>
+    </ToastProvider>,
+  );
+  expect(getTargetedState).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: /Remote worker/ }).query()).not.toBeNull();
+  expect(
+    screen.getByRole("button", { name: /Remove queued delegate Remote worker/ }).query(),
+  ).toBeNull();
+
+  await screen.rerender(
+    <ToastProvider timeout={0}>
+      <ThreadTasksOverrideProvider value={override}>
+        <ThreadRelationshipsPanel
+          environmentId={environmentId}
+          threadId={projection.thread.id}
+          showLineage
+          showSideChats={false}
+          provenGenerations={provenGenerations}
         />
       </ThreadTasksOverrideProvider>
     </ToastProvider>,
@@ -911,10 +1052,20 @@ it("routes Lineage oMLX workflow Stop through exact Tasks actions and hides Stop
     screen.getByRole("button", { name: "Stop subagent Missing run child" }).query(),
   ).toBeNull();
 
+  // Remote queued delegate shows its exact action label rather than generic "Stop subagent".
+  await screen.getByText("Remote worker").hover();
+  await screen.getByRole("button", { name: "Remove queued delegate Remote worker" }).click();
+
   // oMLX workflow Stop dispatches exact stopWorkflow with captured expectedGeneration.
   await screen.getByText("oMLX workflow").hover();
   await screen.getByRole("button", { name: "Stop workflow oMLX workflow" }).click();
   expect(dispatched).toEqual([
+    {
+      kind: "row",
+      action: "removeQueuedRemoteDelegate",
+      locator: { kind: "subagent", taskId: remoteDelegateId },
+      expectedGeneration: key(503),
+    },
     {
       kind: "row",
       action: "stopWorkflow",
@@ -1148,8 +1299,13 @@ it.each([
       },
     ]);
 
-    // Once exact actions are advertised, missing exact rows MUST stay unavailable (no legacy fallback).
+    // Once exact actions are advertised AND generations are proved, missing exact rows MUST stay unavailable (no legacy fallback).
     currentCapabilities = { threadTasksV1: true, threadTaskActionsV1: true };
+    const provenGenerations = new Map<NodeId, ThreadTaskGeneration>([
+      [appChildId, "a".repeat(64) as ThreadTaskGeneration],
+      [nativeChildId, "b".repeat(64) as ThreadTaskGeneration],
+      [wfId, "c".repeat(64) as ThreadTaskGeneration],
+    ]);
     await screen.rerender(
       <ToastProvider timeout={0}>
         <ThreadTasksOverrideProvider
@@ -1160,6 +1316,7 @@ it.each([
             threadId={projection.thread.id}
             showLineage
             showSideChats={false}
+            provenGenerations={provenGenerations}
           />
         </ThreadTasksOverrideProvider>
       </ToastProvider>,
@@ -1287,6 +1444,7 @@ it("replays the same requestId after a lost reply, uses a new requestId after a 
         environmentId={localEnv}
         threadId={localThread}
         subagentId={subagentId}
+        provenGeneration={(103).toString(16).padStart(64, "0") as ThreadTaskGeneration}
         open
         trigger={null}
       />
@@ -1372,6 +1530,14 @@ it("prioritizes displayed Lineage children ahead of unrendered provider-native r
     ],
   };
 
+  const provenGenerations = new Map<NodeId, ThreadTaskGeneration>([
+    ...unrenderedRoster.map(
+      (entry, index) =>
+        [entry.id, (index + 1).toString(16).padStart(64, "0") as ThreadTaskGeneration] as const,
+    ),
+    [visibleChildId, (99).toString(16).padStart(64, "0") as ThreadTaskGeneration],
+  ]);
+
   let requestedTargets: ReadonlyArray<unknown> = [];
   const idleTasks = buildTasksFixtureState(threadTasksFixtures.idle);
   await using screen = await render(
@@ -1390,6 +1556,7 @@ it("prioritizes displayed Lineage children ahead of unrendered provider-native r
         threadId={projection.thread.id}
         showLineage
         showSideChats={false}
+        provenGenerations={provenGenerations}
       />
     </ThreadTasksOverrideProvider>,
   );

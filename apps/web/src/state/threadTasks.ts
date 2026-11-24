@@ -8,6 +8,8 @@ import {
   canonicalThreadTaskTargets,
   createThreadTasksEnvironmentAtoms,
   initialThreadTasksState,
+  receiptNeedsTargetDetail,
+  selectThreadTaskReceiptTargetOutcome,
   type ThreadTasksReadAccess,
   type ThreadTasksState,
 } from "@t3tools/client-runtime/state/thread-tasks";
@@ -35,8 +37,6 @@ import { serverEnvironment } from "./server";
 import { useAtomCommand } from "./use-atom-command";
 import {
   presentThreadTaskOutcome,
-  receiptNeedsTargetDetail,
-  selectThreadTaskReceiptTargetOutcome,
   threadTaskPendingKey,
   type ThreadTaskPendingKey,
 } from "../components/chat/agentTasks.logic";

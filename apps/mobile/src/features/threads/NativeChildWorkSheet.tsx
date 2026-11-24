@@ -154,6 +154,7 @@ export function NativeChildWorkSheet(props: {
             receipts={tasks.view.receipts}
             taskRow={taskRow}
             taskSelection={taskAction?.selection ?? null}
+            disposesNestedWork={taskAction?.disposesNestedWork === true}
             legacyStoppable={canSteerAny}
             onRefreshTranscript={query.refresh}
           />
@@ -285,6 +286,7 @@ function NativeChildStopControl(props: {
   readonly receipts: ReadonlyMap<ThreadTaskRequestId, ThreadTaskStopSummaryV1>;
   readonly taskRow: ThreadTasksRowV1 | null;
   readonly taskSelection: ThreadTaskRowSelectionV1 | null;
+  readonly disposesNestedWork: boolean;
   readonly legacyStoppable: boolean;
   readonly onRefreshTranscript: () => void;
 }) {
@@ -333,8 +335,7 @@ function NativeChildStopControl(props: {
   const [legacyStopping, setLegacyStopping] = useState(false);
   const [legacyError, setLegacyError] = useState<string | null>(null);
 
-  const disposesNestedWork =
-    props.taskRow?.kind === "native" && props.taskRow.disposesNestedWork === true;
+  const disposesNestedWork = props.disposesNestedWork;
   const showTaskStopButton =
     props.supportsTaskActions && props.taskSelection !== null && canApplyTaskAction;
   const showLegacyStopButton =

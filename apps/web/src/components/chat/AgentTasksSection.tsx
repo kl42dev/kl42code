@@ -2,7 +2,10 @@ import { useAtomValue } from "@effect/atom-react";
 import { LegendList } from "@legendapp/list/react";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
+  flattenThreadTaskRows,
+  nativeChildInspectionTaskId,
   selectThreadTasks,
+  type FlatThreadTaskRowItem,
   type ThreadTasksReadAccess,
   type ThreadTasksState,
 } from "@t3tools/client-runtime/state/thread-tasks";
@@ -43,8 +46,6 @@ import { Button } from "../ui/button";
 import { AgentElapsed } from "./AgentElapsed";
 import {
   canShowRecentStopsControl,
-  flattenThreadTaskRows,
-  nativeChildInspectionTaskId,
   presentThreadTaskActionLabel,
   presentThreadTaskOutcome,
   presentThreadTaskReadOnlyReason,
@@ -58,7 +59,6 @@ import {
   selectedTasksEmptyState,
   selectThreadTasksUnavailableReason,
   taskRowElapsedAgent,
-  type FlatThreadTaskRowItem,
 } from "./agentTasks.logic";
 import { NativeChildWorkDialog } from "./NativeChildWorkDialog";
 import { scheduledTasksSettingsSearch } from "./ThreadAutomationsPanel";
