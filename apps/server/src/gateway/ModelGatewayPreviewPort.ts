@@ -22,9 +22,12 @@ export function previewPortRefusal(
   target: number | string,
 ): PreviewTunnelPortRefusedError | undefined {
   const port = gateway.boundPort();
-  if (port === undefined) return undefined;
-  if (port === (typeof target === "number" ? target : loopbackPort(target))) {
-    return new PreviewTunnelPortRefusedError({ port });
+  const callbackPorts = gateway.reservedCallbackPorts();
+  if (port === undefined && callbackPorts.size === 0) return undefined;
+  const targetPort = typeof target === "number" ? target : loopbackPort(target);
+  if (targetPort === undefined) return undefined;
+  if (port === targetPort || callbackPorts.has(targetPort)) {
+    return new PreviewTunnelPortRefusedError({ port: targetPort });
   }
   return undefined;
 }

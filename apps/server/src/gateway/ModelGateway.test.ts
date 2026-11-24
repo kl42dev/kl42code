@@ -273,6 +273,7 @@ it.live("closes a preview dial when first use reserves its port during connectio
         Layer.provide(
           Layer.mock(ModelGateway.ModelGateway, {
             boundPort: () => (reserved ? address.port : undefined),
+            reservedCallbackPorts: () => new Set(),
           }),
         ),
       ),
@@ -1023,5 +1024,98 @@ it.live(
 
       expect(child.pid).toBeGreaterThan(0);
       expect(yield* Effect.promise(() => child.closed)).toEqual({ code: 0, signal: null });
+    }),
+);
+
+it.live(
+  "reserves callback ports exclusively with lease ownership and blocks preview forwarding until release",
+  () =>
+    Effect.gen(function* () {
+      const ordinary = yield* listenFixture((socket) => socket.end("callback fixture"));
+      const address = ordinary.address();
+      if (!address || typeof address === "string") throw new Error("Fixture has no TCP port.");
+      const callbackPort = address.port;
+
+      const context = yield* Layer.build(previewLayer().pipe(Layer.provideMerge(fixtureLayer())));
+      const gateway = Context.get(context, ModelGateway.ModelGateway);
+      const tunnel = Context.get(context, PreviewTunnel.PreviewTunnel);
+
+      expect(gateway.boundPort()).toBeUndefined();
+      expect(gateway.reservedCallbackPorts().size).toBe(0);
+
+      expect(yield* Effect.result(gateway.reserveCallbackPort(0))).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "ModelGatewayCallbackPortError", reason: "invalid-port" },
+      });
+
+      const closedScope = yield* Scope.make();
+      yield* Scope.close(closedScope, Exit.void);
+      expect(
+        yield* gateway
+          .reserveCallbackPort(callbackPort)
+          .pipe(Scope.provide(closedScope), Effect.result),
+      ).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "ModelGatewayCallbackPortError", reason: "closed" },
+      });
+
+      const firstScope = yield* Scope.make();
+      const first = yield* gateway
+        .reserveCallbackPort(callbackPort)
+        .pipe(Scope.provide(firstScope));
+      expect(gateway.boundPort()).toBeUndefined();
+      expect(gateway.reservedCallbackPorts().has(callbackPort)).toBe(true);
+
+      // Concurrent reservation on the same port fails while the first lease is active.
+      expect(yield* Effect.result(gateway.reserveCallbackPort(callbackPort))).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "ModelGatewayCallbackPortError", reason: "already-reserved" },
+      });
+
+      // Preview tunnel refuses the reserved callback port while active.
+      expect(
+        yield* Effect.result(tunnel.connect({ port: callbackPort, servedPort: undefined })),
+      ).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "PreviewTunnelPortRefusedError", port: callbackPort },
+      });
+
+      // Releasing the first lease frees the port; a newer flow takes a fresh lease.
+      yield* first.release;
+      expect(gateway.reservedCallbackPorts().has(callbackPort)).toBe(false);
+
+      const secondScope = yield* Scope.make();
+      const second = yield* gateway
+        .reserveCallbackPort(callbackPort)
+        .pipe(Scope.provide(secondScope));
+      expect(gateway.reservedCallbackPorts().has(callbackPort)).toBe(true);
+
+      // Stale cleanup of the first flow (explicit or scope close) cannot clear the newer lease.
+      yield* first.release;
+      yield* Scope.close(firstScope, Exit.void);
+      expect(gateway.reservedCallbackPorts().has(callbackPort)).toBe(true);
+
+      // Closing the second flow's scope releases the reservation and restores preview forwarding.
+      yield* Scope.close(secondScope, Exit.void);
+      expect(gateway.reservedCallbackPorts().has(callbackPort)).toBe(false);
+      yield* second.release;
+
+      const bytes = yield* Effect.scoped(
+        tunnel
+          .connect({ port: callbackPort, servedPort: undefined })
+          .pipe(Effect.flatMap(({ reader }) => reader.pull)),
+      );
+      expect(Buffer.concat(bytes.map((chunk) => Buffer.from(chunk))).toString()).toBe(
+        "callback fixture",
+      );
+
+      // Reservation also refuses collision with the live Codex-facing listener port.
+      yield* gateway.acquireGrant(codexGrant);
+      const livePort = gateway.boundPort();
+      expect(livePort).toBeTypeOf("number");
+      expect(yield* Effect.result(gateway.reserveCallbackPort(livePort!))).toMatchObject({
+        _tag: "Failure",
+        failure: { _tag: "ModelGatewayCallbackPortError", reason: "already-reserved" },
+      });
     }),
 );

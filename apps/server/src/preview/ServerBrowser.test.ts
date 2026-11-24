@@ -675,6 +675,31 @@ it.live.each([false, true])("preview_open refuses a reserved port with tab reuse
     });
     expect(contexts).toHaveLength(1);
     expect(contexts[0]!.page.goto).not.toHaveBeenCalled();
+
+    const gateway = yield* ModelGateway.ModelGateway;
+    const callbackPort = 54_545;
+    const reservation = yield* gateway.reserveCallbackPort(callbackPort);
+    const callbackResult = yield* broker
+      .invoke<PreviewAutomationStatus>({
+        scope,
+        ...(reuse ? { tabId } : {}),
+        operation: "open",
+        input: {
+          url: `http://localhost:${callbackPort}/callback`,
+          reuseExistingTab: reuse,
+          show: false,
+        },
+      })
+      .pipe(Effect.result);
+    expect(callbackResult).toMatchObject({
+      _tag: "Failure",
+      failure: {
+        _tag: "PreviewAutomationExecutionError",
+        reason: `Port ${callbackPort} is this T3 Code server's own port.`,
+      },
+    });
+    expect(contexts[0]!.page.goto).not.toHaveBeenCalled();
+    yield* reservation.release;
   }).pipe(Effect.provide(layer)),
 );
 

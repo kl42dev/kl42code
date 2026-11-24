@@ -29,7 +29,7 @@ import {
 } from "../serverRuntimeState.ts";
 import * as EnvironmentBackup from "./EnvironmentBackup.ts";
 import { writeBackupArchive } from "./backupCrypto.ts";
-import { BACKUP_DATABASE, BACKUP_IDENTITY } from "./backupLayout.ts";
+import { BACKUP_DATABASE, BACKUP_IDENTITY, isBackupMemberName } from "./backupLayout.ts";
 import { packBackupTar } from "./backupTar.ts";
 
 const fixtureIdentity = "fixture-environment";
@@ -164,6 +164,11 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
           "userdata/server-browser/fixture",
           "userdata/secrets/fixture.bin.tmp",
           "userdata/attachments/upload.part",
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite",
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite-wal",
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite-shm",
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite-journal",
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite.lock",
           "runtime/fixture",
           "tools/fixture",
           "worktrees/fixture",
@@ -756,6 +761,99 @@ it.layer(fixtureLayer)("EnvironmentBackup", (it) => {
 
         assert.propertyVal(error, "reason", "publish");
         assert.deepEqual(yield* snapshotHome(fixture.target), before);
+      }),
+  );
+
+  it.effect(
+    "rejects forged backups containing managed OMP gateway profile databases or sidecars",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const backup = yield* EnvironmentBackup.EnvironmentBackup;
+        const fixture = yield* setup();
+        const privateMembers = [
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite",
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite-wal",
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite-shm",
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite-journal",
+          "userdata/model-gateway-private/claude-omp/preset-1/auth.sqlite.lock",
+        ] as const;
+        for (const member of privateMembers) {
+          assert.isFalse(isBackupMemberName(member));
+        }
+
+        const forgedPath = path.join(fixture.baseDir, privateMembers[0]);
+        yield* writeFixture(fixture.baseDir, privateMembers[0], "synthetic-private-auth-db");
+        const { archivePath, passphrase } = fixture;
+        const packReason = yield* Effect.tryPromise({
+          try: () =>
+            writeBackupArchive(
+              archivePath,
+              passphrase,
+              packBackupTar(
+                [
+                  { name: BACKUP_DATABASE, path: fixture.dbPath },
+                  { name: BACKUP_IDENTITY, path: path.join(fixture.baseDir, BACKUP_IDENTITY) },
+                  { name: privateMembers[0], path: forgedPath },
+                ],
+                {
+                  formatVersion: 1,
+                  serverVersion: "test",
+                  environmentId: fixtureIdentity,
+                  maxMigrationId: BUILD_MIGRATION_HEAD,
+                  migrations: [],
+                },
+              ),
+            ),
+          catch: (cause) =>
+            typeof cause === "object" && cause !== null && "reason" in cause
+              ? String(cause.reason)
+              : String(cause),
+        }).pipe(Effect.flip);
+        assert.strictEqual(packReason, "entry");
+
+        const makeRawTarMember = (name: string, body: Buffer) => {
+          const header = Buffer.alloc(512);
+          header.write(name);
+          header.write("0000600\0", 100);
+          header.write(body.length.toString(8).padStart(11, "0") + "\0", 124);
+          header.fill(32, 148, 156);
+          header.write("0", 156);
+          header.write("ustar\x0000", 257);
+          const checksum = header.reduce((sum, byte) => sum + byte, 0);
+          header.write(checksum.toString(8).padStart(6, "0") + "\0 ", 148);
+          return [header, body, Buffer.alloc((512 - (body.length % 512)) % 512)];
+        };
+        async function* forgedTar() {
+          for (const chunk of makeRawTarMember(
+            privateMembers[0],
+            Buffer.from("synthetic-private-auth-db"),
+          )) {
+            yield chunk;
+          }
+          yield Buffer.alloc(1024);
+        }
+        const forgedArchivePath = path.join(fixture.root, "forged.t3backup");
+        yield* Effect.promise(() => writeBackupArchive(forgedArchivePath, passphrase, forgedTar()));
+
+        assert.propertyVal(
+          yield* Effect.flip(backup.verify({ archivePath: forgedArchivePath, passphrase })),
+          "reason",
+          "entry",
+        );
+        assert.propertyVal(
+          yield* Effect.flip(
+            backup.restore({
+              archivePath: forgedArchivePath,
+              passphrase,
+              baseDir: fixture.target,
+              replace: false,
+              newIdentity: false,
+            }),
+          ),
+          "reason",
+          "entry",
+        );
       }),
   );
 });
