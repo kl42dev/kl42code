@@ -1300,9 +1300,16 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             const published = yield* Ref.get(publishedProviderThread);
             if (published?.id !== providerThreadId) return;
             const turn = yield* Ref.get(activeTurn);
+            const displayContextUsage = stripPolicyMeasurement(published.contextUsage);
             // No run reads this stream between turns, so the session stores the snapshot itself.
             yield* emitProviderThread(
-              { ...published, updatedAt: yield* DateTime.now },
+              {
+                ...published,
+                ...(displayContextUsage === published.contextUsage
+                  ? {}
+                  : { contextUsage: displayContextUsage }),
+                updatedAt: yield* DateTime.now,
+              },
               turn === null || turn.finalized,
             );
           },
@@ -3944,9 +3951,15 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                   ];
                 },
               );
+              const displayContextUsage = stripPolicyMeasurement(
+                snapshotInput.providerThread.contextUsage,
+              );
               return {
                 providerThread: {
                   ...snapshotInput.providerThread,
+                  ...(displayContextUsage === snapshotInput.providerThread.contextUsage
+                    ? {}
+                    : { contextUsage: displayContextUsage }),
                   providerSessionId: input.providerSessionId,
                   status: "idle" as const,
                   updatedAt: now,
@@ -4034,16 +4047,18 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 const clearedRollbackUsage = stripPolicyMeasurement(
                   rollbackInput.providerThread.contextUsage,
                 );
+                const rolledBackThread: OrchestrationV2ProviderThread = {
+                  ...rollbackInput.providerThread,
+                  ...(clearedRollbackUsage === rollbackInput.providerThread.contextUsage
+                    ? {}
+                    : { contextUsage: clearedRollbackUsage }),
+                  providerSessionId: input.providerSessionId,
+                  status: "idle" as const,
+                  updatedAt: now,
+                };
+                yield* Ref.set(publishedProviderThread, rolledBackThread);
                 return {
-                  providerThread: {
-                    ...rollbackInput.providerThread,
-                    ...(clearedRollbackUsage === undefined
-                      ? {}
-                      : { contextUsage: clearedRollbackUsage }),
-                    providerSessionId: input.providerSessionId,
-                    status: "idle" as const,
-                    updatedAt: now,
-                  },
+                  providerThread: rolledBackThread,
                   providerTurns: [],
                   messages: [],
                   runtimeRequests: [],
@@ -4057,26 +4072,28 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 runtimePolicy: input.runtimePolicy,
               });
               yield* forgetConversation(opened.nativeThreadId);
-              return {
-                providerThread: {
-                  ...rollbackInput.providerThread,
-                  ...(rollbackInput.providerThread.contextUsage === undefined
-                    ? {}
-                    : { contextUsage: null }),
-                  providerSessionId: input.providerSessionId,
-                  nativeThreadRef: {
-                    driver: CursorAgentSdk.CURSOR_PROVIDER,
-                    nativeId: opened.nativeThreadId,
-                    strength: "strong" as const,
-                  },
-                  nativeConversationHeadRef: null,
-                  nativeMetadata: {
-                    ...rollbackInput.providerThread.nativeMetadata,
-                    cursorStoreCwd: opened.storeCwd,
-                  },
-                  status: "idle" as const,
-                  updatedAt: now,
+              const resetThread: OrchestrationV2ProviderThread = {
+                ...rollbackInput.providerThread,
+                ...(rollbackInput.providerThread.contextUsage === undefined
+                  ? {}
+                  : { contextUsage: null }),
+                providerSessionId: input.providerSessionId,
+                nativeThreadRef: {
+                  driver: CursorAgentSdk.CURSOR_PROVIDER,
+                  nativeId: opened.nativeThreadId,
+                  strength: "strong" as const,
                 },
+                nativeConversationHeadRef: null,
+                nativeMetadata: {
+                  ...rollbackInput.providerThread.nativeMetadata,
+                  cursorStoreCwd: opened.storeCwd,
+                },
+                status: "idle" as const,
+                updatedAt: now,
+              };
+              yield* Ref.set(publishedProviderThread, resetThread);
+              return {
+                providerThread: resetThread,
                 providerTurns: [],
                 messages: [],
                 runtimeRequests: [],

@@ -1204,6 +1204,134 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       }),
   );
 
+  it.effect(
+    "retires OpenCode 2.x policy evidence across passive snapshots, same-session rollback, and metadata updates",
+    () =>
+      Effect.gen(function* () {
+        const attachment = {
+          providerSessionId: ProviderSessionId.make("provider-session:opencode2-adapter"),
+          providerThreadId: ProviderThreadId.make("provider-thread:opencode2-adapter:p2-2"),
+          nativeThreadId: SESSION,
+          generation: "gen-oc2-p2-2",
+        };
+        const gate = makeProviderReplayGate(["after-rollback"]);
+        const turnPrompt = `msg_t3_turn_${SESSION}:attempt:oc2-p2-2-1`;
+        const { runtime, thread: initialThread } = yield* resumed(
+          [
+            // Turn 1: settle a qualified policyMeasurement
+            out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+            promptAccepted,
+            event("session.step.started", {
+              sessionID: SESSION,
+              assistantMessageID: "msg_p2_2_asst",
+              agent: "build",
+              model: { id: "big-pickle", providerID: "opencode", variant: "default" },
+              started: 1,
+            }),
+            event("session.step.ended", {
+              sessionID: SESSION,
+              assistantMessageID: "msg_p2_2_asst",
+              finish: "stop",
+              cost: 0,
+              tokens: { input: 98_000, output: 2_000, reasoning: 0, cache: { read: 0, write: 0 } },
+            }),
+            event("session.execution.succeeded", { sessionID: SESSION }),
+            // Passive readThreadSnapshot
+            out("message.list", "<any>"),
+            reply("message.list", {
+              data: [{ id: turnPrompt, time: { created: 1 }, text: "hello", type: "user" }],
+              cursor: {},
+            }),
+            // Same-session rollback to thread_start
+            out("message.list", "<any>"),
+            reply("message.list", {
+              data: [{ id: turnPrompt, time: { created: 1 }, text: "hello", type: "user" }],
+              cursor: {},
+            }),
+            out("session.revert.stage", {
+              sessionID: SESSION,
+              messageID: turnPrompt,
+              files: false,
+            }),
+            replyData("session.revert.stage", { messageID: turnPrompt, files: [] }),
+            out("session.revert.commit", { sessionID: SESSION }),
+            reply("session.revert.commit", null),
+            out("message.list", "<any>"),
+            reply("message.list", { data: [], cursor: {} }),
+            // Post-rollback model selection metadata event must not republish cached policyMeasurement
+            event(
+              "session.model.selected",
+              {
+                sessionID: SESSION,
+                model: { id: "different-model", providerID: "opencode", variant: "default" },
+              },
+              "after-rollback",
+            ),
+          ],
+          { replayGate: gate },
+        );
+
+        const collected = yield* runtime.events.pipe(
+          Stream.takeUntil((e) => e.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn({
+          ...turnInput(initialThread),
+          runId: RunId.make("run:oc2-p2-2-1"),
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: RunAttemptId.make("attempt:oc2-p2-2-1"),
+          rootNodeId: NodeId.make("node:oc2-p2-2-1"),
+          contextPolicy: {
+            key: { source: "thread", revision: CommandId.make("cmd-oc2-p2-2") },
+            policy: { mode: "threshold", at: { unit: "tokens", value: 90_000 } },
+            basis: { modelSelection: bigPickle },
+            resolution: { status: "pending", reason: "unknownWindow" },
+          } satisfies ContextPolicySnapshot,
+          contextPolicyAttachment: { ...attachment, providerThreadId: initialThread.id },
+        });
+        const turnEvents = Array.from(yield* Fiber.join(collected));
+        const settledThread = turnEvents.findLast((e) => e.type === "provider_thread.updated");
+        const settledTurn = turnEvents.findLast(
+          (e) => e.type === "provider_turn.updated" && e.providerTurn.completedAt !== null,
+        );
+        assert(settledThread?.type === "provider_thread.updated");
+        assert(settledTurn?.type === "provider_turn.updated");
+        assert.isDefined(settledThread.providerThread.contextUsage?.policyMeasurement);
+
+        // 1. Passive readThreadSnapshot strips policyMeasurement while preserving display usage.
+        const snap = yield* runtime.readThreadSnapshot({
+          providerThread: settledThread.providerThread,
+        });
+        assert.equal(snap.providerThread.contextUsage?.usedTokens, 100_000);
+        assert.isUndefined(snap.providerThread.contextUsage?.policyMeasurement);
+
+        // 2. Same-session rollback retires cached policyMeasurement on loaded.providerThread.
+        const rolledBack = yield* runtime.rollbackThread({
+          providerThread: settledThread.providerThread,
+          target: {
+            type: "thread_start",
+            checkpointId: CheckpointId.make("checkpoint:oc2-p2-2"),
+            appRunOrdinal: 0,
+          },
+          providerThreadTurns: [settledTurn.providerTurn],
+        });
+        assert.isUndefined(rolledBack.providerThread.contextUsage?.policyMeasurement);
+
+        const modelEventFiber = yield* runtime.events.pipe(
+          Stream.filter((e) => e.type === "provider_thread.updated"),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        gate.release("after-rollback");
+        const modelEvents = Array.from(yield* Fiber.join(modelEventFiber));
+        assert(modelEvents[0]?.type === "provider_thread.updated");
+        assert.isUndefined(modelEvents[0].providerThread.contextUsage?.policyMeasurement);
+      }),
+  );
+
   it.effect("never sends a saved variant the catalog model does not list", () =>
     Effect.gen(function* () {
       const { runtime, thread } = yield* resumed([

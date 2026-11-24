@@ -1167,8 +1167,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       state.goalRevision += 1;
       state.goalFresh = true;
       state.goalRefreshing = false;
+      const clearedUsage = stripPolicyMeasurement(state.providerThread.contextUsage);
       state.providerThread = {
         ...state.providerThread,
+        ...(clearedUsage === state.providerThread.contextUsage
+          ? {}
+          : { contextUsage: clearedUsage }),
         goal:
           goal === null
             ? null
@@ -1957,8 +1961,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       ) {
         return;
       }
+      const clearedUsage = stripPolicyMeasurement(state.providerThread.contextUsage);
       state.providerThread = {
         ...state.providerThread,
+        ...(clearedUsage === state.providerThread.contextUsage
+          ? {}
+          : { contextUsage: clearedUsage }),
         pendingBackgroundTasks: allTasks,
         updatedAt: yield* DateTime.now,
       };
@@ -3382,6 +3390,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         ended: new Map(),
       };
       state.wakes.push(wake);
+      const clearedWakeUsage = stripPolicyMeasurement(state.providerThread.contextUsage);
+      if (clearedWakeUsage !== state.providerThread.contextUsage) {
+        state.providerThread = { ...state.providerThread, contextUsage: clearedWakeUsage };
+      }
       yield* Effect.logInfo("OpenCode started a turn on its own; asking for a continuation.", {
         providerThreadId: state.providerThread.id,
       });
@@ -3814,7 +3826,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         if (event.type === "session.model.selected") state.model = event.data.model;
         const providerThread = withReportedModel(state.providerThread, event.data.model);
         if (providerThread !== state.providerThread) {
-          state.providerThread = { ...providerThread, updatedAt: yield* DateTime.now };
+          const clearedUsage = stripPolicyMeasurement(providerThread.contextUsage);
+          state.providerThread = {
+            ...providerThread,
+            ...(clearedUsage === providerThread.contextUsage ? {} : { contextUsage: clearedUsage }),
+            updatedAt: yield* DateTime.now,
+          };
           yield* emitProviderThread(state);
         }
       }
@@ -4460,9 +4477,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       directory: string,
     ) => {
       providerThread = withReportedModel(providerThread, native.model);
+      const clearedRegisteredUsage = stripPolicyMeasurement(providerThread.contextUsage);
+      const sanitizedProviderThread =
+        clearedRegisteredUsage === providerThread.contextUsage
+          ? providerThread
+          : { ...providerThread, contextUsage: clearedRegisteredUsage };
       const existing = threads.get(native.id);
       if (existing !== undefined) {
-        existing.providerThread = providerThread;
+        existing.providerThread = sanitizedProviderThread;
         existing.model = native.model;
         existing.directory = directory;
         existing.agent = native.agent ?? existing.agent;
@@ -4470,7 +4492,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         existing.rules = native.permissions;
         return existing;
       }
-      const state = newThreadState(native.id, providerThread, directory, undefined);
+      const state = newThreadState(native.id, sanitizedProviderThread, directory, undefined);
       state.model = native.model;
       state.agent = native.agent ?? state.agent;
       state.title = native.title;
@@ -4637,9 +4659,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       });
       const lastUser = history.findLast((message) => message.type === "user")?.id;
       const state = threads.get(sessionId);
+      const displayContextUsage = stripPolicyMeasurement(providerThread.contextUsage);
       return {
         providerThread: {
           ...providerThread,
+          ...(displayContextUsage === providerThread.contextUsage
+            ? {}
+            : { contextUsage: displayContextUsage }),
           providerSessionId: input.providerSessionId,
           nativeConversationHeadRef: lastUser === undefined ? null : ref(lastUser, "weak"),
           status: "idle" as const,
@@ -5803,6 +5829,17 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             if (turn.ordinal > keptOrdinal) loaded?.providerTurns.delete(id);
           }
           const snapshot = yield* snapshotOf(providerThread, sessionId);
+          if (loaded !== undefined) {
+            const clearedUsage = stripPolicyMeasurement(loaded.providerThread.contextUsage);
+            loaded.providerThread = {
+              ...loaded.providerThread,
+              ...(clearedUsage === loaded.providerThread.contextUsage
+                ? {}
+                : { contextUsage: clearedUsage }),
+              nativeConversationHeadRef: snapshot.providerThread.nativeConversationHeadRef,
+              updatedAt: snapshot.providerThread.updatedAt,
+            };
+          }
           const kept = new Map(
             rollbackInput.providerThreadTurns
               .filter(

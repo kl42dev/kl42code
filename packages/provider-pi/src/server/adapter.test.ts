@@ -7142,6 +7142,137 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect("retires Pi policy evidence across passive snapshots and forked rollback", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      fake.queueState({
+        model: { provider: "anthropic", id: "claude-sonnet", contextWindow: 200_000 },
+      });
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("anthropic/claude-sonnet"),
+        runtimePolicy,
+      });
+      const attachment = {
+        providerSessionId: SESSION_ID,
+        providerThreadId: providerThread.id,
+        nativeThreadId: providerThread.nativeThreadRef!.nativeId!,
+        generation: "gen-pi-p2-2",
+      };
+      const contextPolicy: ContextPolicySnapshot = {
+        key: { source: "thread", revision: CommandId.make("cmd-pi-p2-2") },
+        policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+        basis: { modelSelection: modelSelection("anthropic/claude-sonnet") },
+        resolution: { status: "pending", reason: "unknownWindow" },
+      };
+      const appThread = yield* makeAppThread("anthropic/claude-sonnet", THREAD_ID);
+
+      fake.queueEntries({
+        entries: [
+          sessionMessage("p2-u1", null, "user", 10),
+          sessionMessage("p2-a1", "p2-u1", "assistant", 20),
+        ],
+        leafId: "p2-a1",
+      });
+      fake.queueStats({
+        sessionFile: FAKE_SESSION_FILE,
+        contextUsage: { tokens: 120_000, contextWindow: 200_000 },
+      });
+      const runId = RunId.make(`run:${THREAD_ID}:p2-2:1`);
+      yield* runtime.startTurn({
+        appThread,
+        threadId: THREAD_ID,
+        runId,
+        runOrdinal: 1,
+        providerTurnOrdinal: 1,
+        attemptId: RunAttemptId.make(`run-attempt:${runId}:1`),
+        rootNodeId: NodeId.make(`node:${runId}:root`),
+        providerThread,
+        contextPolicy,
+        contextPolicyAttachment: attachment,
+        message: {
+          messageId: MessageId.make(`message:${THREAD_ID}:p2-2:1`),
+          text: "Measure turn",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+        modelSelection: modelSelection("anthropic/claude-sonnet"),
+        runtimePolicy,
+      });
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({ type: "agent_start" });
+      yield* fake.emit({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          model: "claude-sonnet",
+          stopReason: "stop",
+        },
+      });
+      fake.queueState({
+        model: { provider: "anthropic", id: "claude-sonnet", contextWindow: 200_000 },
+      });
+      yield* fake.emit({ type: "agent_settled" });
+      const turn1 = yield* takeEvent(
+        (e) => e.type === "provider_turn.updated" && e.providerTurn.completedAt !== null,
+      );
+      const thread1 = yield* takeEvent(
+        (e) => e.type === "provider_thread.updated" && e.providerThread.status === "idle",
+      );
+      yield* takeEvent((e) => e.type === "turn.terminal");
+      assert(turn1.type === "provider_turn.updated");
+      assert(thread1.type === "provider_thread.updated");
+      assert.isDefined(thread1.providerThread.contextUsage?.policyMeasurement);
+
+      // 1. Passive readThreadSnapshot strips policyMeasurement while preserving display usage.
+      const directSnap = yield* runtime.readThreadSnapshot({
+        providerThread: thread1.providerThread,
+      });
+      assert.equal(directSnap.providerThread.contextUsage?.usedTokens, 120_000);
+      assert.isUndefined(directSnap.providerThread.contextUsage?.policyMeasurement);
+
+      // 2. Rollback to a forked session file clears stale policyMeasurement in event, return, and later snapshot.
+      const forkFile = "/tmp/pi-p2-2-fork.jsonl";
+      fake.queueEntries({
+        entries: [
+          sessionMessage("p2-u1", null, "user", 10),
+          sessionMessage("p2-a1", "p2-u1", "assistant", 20),
+        ],
+        leafId: "p2-a1",
+      });
+      fake.queueState({
+        sessionFile: forkFile,
+        model: { provider: "anthropic", id: "claude-sonnet", contextWindow: 200_000 },
+      });
+      fake.queueEntries({ entries: [], leafId: null });
+      const rolledBack = yield* runtime.rollbackThread({
+        providerThread: thread1.providerThread,
+        target: {
+          type: "thread_start",
+          checkpointId: CheckpointId.make("checkpoint-pi-p2-2"),
+          appRunOrdinal: 0,
+        },
+        providerThreadTurns: [turn1.providerTurn],
+      });
+      const rollbackEvent = yield* takeEvent(
+        (e) =>
+          e.type === "provider_thread.updated" &&
+          e.providerThread.nativeThreadRef?.nativeId === forkFile,
+      );
+      assert(rollbackEvent.type === "provider_thread.updated");
+      assert.isUndefined(rollbackEvent.providerThread.contextUsage?.policyMeasurement);
+      assert.isUndefined(rolledBack.providerThread.contextUsage?.policyMeasurement);
+
+      const postRollbackSnap = yield* runtime.readThreadSnapshot({
+        providerThread: rolledBack.providerThread,
+      });
+      assert.isUndefined(postRollbackSnap.providerThread.contextUsage?.policyMeasurement);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("uses distinct compaction IDs for first turns in separate threads", () =>
     Effect.gen(function* () {
       const firstFake = yield* makeFakePi;

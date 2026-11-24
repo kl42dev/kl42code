@@ -3072,4 +3072,135 @@ describe("MuseAdapterV2", () => {
       assert.equal(thread2Done.providerThread.contextUsage?.usedTokens, 96_000);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
+
+  it.effect(
+    "retires Muse policy evidence across passive snapshots, host relaunch, and idle native wakes",
+    () =>
+      Effect.gen(function* () {
+        const fake1 = yield* makeFakeMuse("p2-2-host-1");
+        const fake2 = yield* makeFakeMuse("p2-2-host-2");
+        const harness = yield* makeHarness(fake1, INSTANCE_ID, "saved-p2-2-session", fake2);
+        const providerThread = harness.providerThread;
+        const nativeSessionId = providerThread.nativeThreadRef!.nativeId!;
+        const attachment = {
+          providerSessionId: ProviderSessionId.make(`session-${INSTANCE_ID}`),
+          providerThreadId: providerThread.id,
+          nativeThreadId: nativeSessionId,
+          generation: "gen-muse-p2-2",
+        };
+        const sourceRange = (streamId: string, sequence: number) => ({
+          first: { id: `evt-${streamId}-${sequence}`, sequence },
+          last: { id: `evt-${streamId}-${sequence}`, sequence },
+          stream: { kind: "run", id: streamId },
+        });
+        const base1 = yield* turnInput(providerThread, 1, harness.policy);
+        yield* harness.runtime.startTurn({
+          ...base1,
+          contextPolicy: {
+            key: { source: "thread", revision: CommandId.make("cmd-muse-p2-2") },
+            policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+            basis: { modelSelection: base1.modelSelection },
+            resolution: { status: "pending", reason: "unknownWindow" },
+          } satisfies ContextPolicySnapshot,
+          contextPolicyAttachment: attachment,
+        });
+        const started1 = yield* fake1.takeCall("turn/start");
+        const nativeId1 = started1.commandId!;
+        yield* fake1.emit("session/tokenUsage", {
+          turnId: nativeId1,
+          modelId: base1.modelSelection.model,
+          promptTokens: 80_000,
+          usage: { inputTokens: 80_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(nativeId1, 10),
+        });
+        yield* fake1.emit("session/contextUsage", {
+          usedTokens: 81_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(nativeId1, 10),
+        });
+        yield* fake1.emit("turn/completed", { turnId: nativeId1, terminal: "completed" });
+        const settledThread = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.status === "idle" && e.providerThread.lastRunOrdinal === 1,
+        );
+        yield* harness.takeEvent("turn.terminal");
+        assert.isDefined(settledThread.providerThread.contextUsage?.policyMeasurement);
+
+        // 1. Passive readThreadSnapshot strips policyMeasurement while preserving display usage.
+        const snap = yield* harness.runtime.readThreadSnapshot({
+          providerThread: settledThread.providerThread,
+        });
+        assert.equal(snap.providerThread.contextUsage?.usedTokens, 81_000);
+        assert.isUndefined(snap.providerThread.contextUsage?.policyMeasurement);
+
+        // 2. Idle host failure + relaunch on same native session ID retires lastCompletedBoundary.
+        yield* fake1.disconnect();
+        yield* harness.takeEvent(
+          "provider_session.updated",
+          (e) => e.providerSession.status === "error",
+        );
+        const reEnsured = yield* harness.runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection(),
+          runtimePolicy: harness.policy,
+          existingProviderThread: settledThread.providerThread,
+        });
+        assert.isUndefined(reEnsured.contextUsage?.policyMeasurement);
+        yield* fake2.emit("session/tokenUsage", {
+          turnId: nativeId1,
+          modelId: base1.modelSelection.model,
+          promptTokens: 90_000,
+          usage: { inputTokens: 90_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(nativeId1, 11),
+        });
+        yield* fake2.emit("session/contextUsage", {
+          usedTokens: 91_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(nativeId1, 11),
+        });
+        const replayedThread = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 91_000,
+        );
+        assert.isUndefined(replayedThread.providerThread.contextUsage?.policyMeasurement);
+        assert.isUndefined(replayedThread.sessionScoped);
+
+        // 3. A new native wake starting while idle disarms the previous late boundary.
+        const base2 = yield* turnInput(reEnsured, 2, harness.policy);
+        yield* harness.runtime.startTurn({
+          ...base2,
+          contextPolicy: {
+            key: { source: "thread", revision: CommandId.make("cmd-muse-p2-2-b") },
+            policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+            basis: { modelSelection: base2.modelSelection },
+            resolution: { status: "pending", reason: "unknownWindow" },
+          } satisfies ContextPolicySnapshot,
+          contextPolicyAttachment: attachment,
+        });
+        const started2 = yield* fake2.takeCall("turn/start");
+        const nativeId2 = started2.commandId!;
+        yield* fake2.emit("turn/completed", { turnId: nativeId2, terminal: "completed" });
+        yield* harness.takeEvent("turn.terminal");
+
+        yield* fake2.emit("turn/started", { turnId: "native-wake-turn-3" });
+        yield* fake2.emit("session/tokenUsage", {
+          turnId: nativeId2,
+          modelId: base2.modelSelection.model,
+          promptTokens: 95_000,
+          usage: { inputTokens: 95_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+          sourceRange: sourceRange(nativeId2, 20),
+        });
+        yield* fake2.emit("session/contextUsage", {
+          usedTokens: 96_000,
+          windowTokens: 200_000,
+          sourceRange: sourceRange(nativeId2, 20),
+        });
+        const wakeLateThread = yield* harness.takeEvent(
+          "provider_thread.updated",
+          (e) => e.providerThread.contextUsage?.usedTokens === 96_000,
+        );
+        assert.isUndefined(wakeLateThread.providerThread.contextUsage?.policyMeasurement);
+        assert.isUndefined(wakeLateThread.sessionScoped);
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 });

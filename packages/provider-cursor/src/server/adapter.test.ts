@@ -27,6 +27,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as ChildProcess from "effect/process/ChildProcess";
 import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -1479,6 +1480,186 @@ describe("CursorAdapterV2", () => {
         Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
       ),
     ),
+  );
+
+  it.effect(
+    "retires Cursor policy evidence across background shell updates and passive snapshots",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "cursor-v2-p2-2-",
+        });
+        const instanceId = ProviderInstanceId.make("cursor");
+        const threadId = ThreadId.make("cursor-p2-2-thread");
+        const providerSessionId = ProviderSessionId.make("cursor-p2-2-session");
+        const modelSelection: ModelSelection = { instanceId, model: "composer-2.5" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+        });
+        let reportShell:
+          | ((shell: CursorAgentSdk.CursorBackgroundShellEvent) => Effect.Effect<void>)
+          | undefined;
+
+        const adapter = yield* makeCursorAdapterV2({
+          instanceId,
+          environment: { HOME: workspace },
+        }).pipe(
+          Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
+            assertComplete: Effect.void,
+            open: () =>
+              Effect.succeed({
+                agentId: "native-cursor-p2-2",
+                listMessages: Effect.succeed([]),
+                readContextUsage: Effect.succeed({
+                  usedTokens: 110_000,
+                  maxTokens: 200_000,
+                  checkpointId: "cp-p2-2-1",
+                  runId: "native-cursor-p2-2-run-1",
+                  model: { id: "composer-2.5" },
+                }),
+                close: Effect.void,
+                send: (sendInput) =>
+                  Effect.gen(function* () {
+                    reportShell = sendInput.onBackgroundShell;
+                    yield* sendInput.onBackgroundShell!({
+                      type: "started",
+                      id: "shell-1",
+                      pid: 4242,
+                      command: "echo hi",
+                      stop: () => {},
+                    });
+                    return {
+                      agentId: "native-cursor-p2-2",
+                      runId: "native-cursor-p2-2-run-1",
+                      wait: Effect.succeed({
+                        id: "native-cursor-p2-2-run-1",
+                        requestId: "req-p2-2-1",
+                        status: "finished" as const,
+                        model: { id: "composer-2.5" },
+                        durationMs: 1,
+                      }),
+                      cancel: Effect.void,
+                    };
+                  }),
+              }),
+          }),
+          Effect.provide(TestProviderHost.layer({ cwd: workspace })),
+        );
+
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const attachment = {
+          providerSessionId,
+          providerThreadId: providerThread.id,
+          nativeThreadId: providerThread.nativeThreadRef!.nativeId!,
+          generation: "gen-cursor-p2-2",
+        };
+        const contextPolicy: ContextPolicySnapshot = {
+          key: { source: "thread", revision: CommandId.make("cmd-cursor-p2-2") },
+          policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+          basis: { modelSelection },
+          resolution: { status: "pending", reason: "unknownWindow" },
+        };
+
+        yield* runtime.startTurn({
+          threadId,
+          providerThread,
+          modelSelection,
+          runtimePolicy,
+          runId: RunId.make("cursor-p2-2-run-1"),
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: RunAttemptId.make("cursor-p2-2-attempt-1"),
+          rootNodeId: NodeId.make("cursor-p2-2-root-1"),
+          appThread: {
+            id: threadId,
+            projectId: ProjectId.make("cursor-p2-2-project"),
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            title: "Cursor P2-2",
+            providerInstanceId: instanceId,
+            modelSelection,
+            runtimeMode: "full-access" as const,
+            interactionMode: "default" as const,
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: providerThread.id,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+          contextPolicy,
+          contextPolicyAttachment: attachment,
+          message: {
+            messageId: MessageId.make("cursor-p2-2-msg-1"),
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            text: "Start background shell",
+            attachments: [],
+          },
+        });
+        const turnEvents = yield* runtime.events.pipe(
+          Stream.takeUntil((e) => e.type === "turn.terminal"),
+          Stream.runCollect,
+        );
+        const settledThread = turnEvents.findLast((e) => e.type === "provider_thread.updated");
+        assert(settledThread?.type === "provider_thread.updated");
+        assert.isDefined(settledThread.providerThread.contextUsage?.policyMeasurement);
+
+        // 1. Background shell completion must not republish the settled policyMeasurement.
+        const shellUpdateFiber = yield* runtime.events.pipe(
+          Stream.filter((e) => e.type === "provider_thread.updated"),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        assert(reportShell !== undefined);
+        yield* reportShell({
+          type: "ended",
+          id: "shell-1",
+          pid: 4242,
+          command: "echo hi",
+          exitCode: 0,
+          stopped: false,
+          outputPath: undefined,
+        });
+        const shellEvents = Array.from(yield* Fiber.join(shellUpdateFiber));
+        const shellThreadEvent = shellEvents[0];
+        assert(shellThreadEvent?.type === "provider_thread.updated");
+        assert.equal(shellThreadEvent.providerThread.contextUsage?.usedTokens, 110_000);
+        assert.isUndefined(shellThreadEvent.providerThread.contextUsage?.policyMeasurement);
+
+        // 2. Passive readThreadSnapshot must strip policyMeasurement while preserving display usage.
+        const snapshot = yield* runtime.readThreadSnapshot({
+          providerThread: settledThread.providerThread,
+        });
+        assert.equal(snapshot.providerThread.contextUsage?.usedTokens, 110_000);
+        assert.isUndefined(snapshot.providerThread.contextUsage?.policyMeasurement);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+        ),
+      ),
   );
 
   it.effect("sends T3 instructions to each Cursor conversation that lacks them", () =>

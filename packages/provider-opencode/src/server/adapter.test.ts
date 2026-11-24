@@ -2056,6 +2056,222 @@ describe("OpenCodeAdapterV2", () => {
       }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 
+  it.effect(
+    "retires OpenCode 1.x policy evidence across passive snapshots and rollback forks",
+    () =>
+      Effect.gen(function* () {
+        const nativeEvents = asyncEventStream();
+        let promptId = "user-p2-2-v1";
+        const forkId = "fork-p2-2-v1";
+        const modelSelection = {
+          instanceId: ProviderInstanceId.make("opencode"),
+          model: "anthropic/claude-sonnet",
+          options: [] as const,
+        };
+        const status = (type: "busy" | "idle", sessionID = "root-p2-2-v1") => ({
+          type: "session.status" as const,
+          properties: { sessionID, status: { type } },
+        });
+        const harness = yield* makeOpenCodeRuntimeHarness("p2-2-v1", "root-p2-2-v1", {
+          event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
+          provider: {
+            list: async () => ({
+              data: {
+                all: [
+                  {
+                    id: "anthropic",
+                    models: { "claude-sonnet": { limit: { context: 200_000, output: 8_000 } } },
+                  },
+                ],
+              },
+            }),
+          },
+          session: {
+            create: async () => ({
+              data: { id: "root-p2-2-v1", time: { created: 1, updated: 1 } },
+            }),
+            get: async ({ sessionID }: { sessionID: string }) => ({
+              data: { id: sessionID, time: { created: 1, updated: 2 } },
+            }),
+            promptAsync: async (req: { readonly messageID?: string }) => {
+              if (req.messageID) promptId = req.messageID;
+              return { data: {} };
+            },
+            messages: async ({ sessionID }: { sessionID: string }) => ({
+              data:
+                sessionID === "root-p2-2-v1"
+                  ? [
+                      {
+                        info: {
+                          id: promptId,
+                          sessionID,
+                          role: "user",
+                          time: { created: 1 },
+                        },
+                        parts: [{ id: "part-u1", type: "text", text: "Measure" }],
+                      },
+                    ]
+                  : [],
+            }),
+            fork: async () => ({ data: { id: forkId, time: { created: 1, updated: 2 } } }),
+            update: async () => ({ data: {} }),
+          },
+        });
+        const providerThread = harness.providerThread;
+        const attachment = {
+          providerSessionId: ProviderSessionId.make("session-opencode-p2-2-v1"),
+          providerThreadId: providerThread.id,
+          nativeThreadId: "root-p2-2-v1",
+          generation: "gen-oc1-p2-2",
+        };
+        const contextPolicy: ContextPolicySnapshot = {
+          key: { source: "thread", revision: CommandId.make("cmd-oc1-p2-2") },
+          policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+          basis: { modelSelection },
+          resolution: { status: "pending", reason: "unknownWindow" },
+        };
+        const collected = yield* harness.runtime.events.pipe(
+          Stream.takeUntil((e) => e.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* harness.runtime.startTurn({
+          appThread: {
+            id: harness.threadId,
+            projectId: ProjectId.make("project-opencode-p2-2-v1"),
+            title: "p2-2-v1",
+            providerInstanceId: modelSelection.instanceId,
+            modelSelection,
+            runtimeMode: "full-access" as const,
+            interactionMode: "default" as const,
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: providerThread.id,
+            lineage: {
+              parentThreadId: null,
+              relationshipToParent: null,
+              rootThreadId: harness.threadId,
+            },
+            forkedFrom: null,
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            createdAt: harness.now,
+            updatedAt: harness.now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+          threadId: harness.threadId,
+          runId: RunId.make("run-oc1-p2-2-1"),
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: RunAttemptId.make("attempt-oc1-p2-2-1"),
+          rootNodeId: NodeId.make("node-oc1-p2-2-1"),
+          providerThread,
+          contextPolicy,
+          contextPolicyAttachment: attachment,
+          message: {
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            messageId: MessageId.make("msg-oc1-p2-2-1"),
+            text: "Measure",
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy: harness.policy,
+        });
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-p2-2-v1",
+              info: { id: promptId, role: "user", time: { created: 1 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy")));
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-p2-2-v1",
+              info: {
+                id: "asst-p2-2-1",
+                role: "assistant",
+                time: { created: 2 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-p2-2-1",
+                sessionID: "root-p2-2-v1",
+                messageID: "asst-p2-2-1",
+                reason: "stop",
+                cost: 0,
+                tokens: {
+                  input: 108_000,
+                  output: 2_000,
+                  reasoning: 0,
+                  cache: { read: 0, write: 0 },
+                },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("idle")));
+        const turnEvents = Array.from(yield* Fiber.join(collected));
+        const settledThread = turnEvents.findLast((e) => e.type === "provider_thread.updated");
+        assert(settledThread?.type === "provider_thread.updated");
+        assert.isDefined(settledThread.providerThread.contextUsage?.policyMeasurement);
+
+        // 1. Passive readThreadSnapshot strips policyMeasurement.
+        const snap = yield* harness.runtime.readThreadSnapshot({
+          providerThread: settledThread.providerThread,
+        });
+        assert.equal(snap.providerThread.contextUsage?.usedTokens, 110_000);
+        assert.isUndefined(snap.providerThread.contextUsage?.policyMeasurement);
+
+        // 2. Rollback fork strips policyMeasurement from returned snapshot and registered fork state.
+        const rolledBack = yield* harness.runtime.rollbackThread({
+          providerThread: settledThread.providerThread,
+          target: {
+            type: "thread_start",
+            checkpointId: CheckpointId.make("cp-oc1-p2-2"),
+            appRunOrdinal: 0,
+          },
+          providerThreadTurns: [],
+        });
+        assert.equal(rolledBack.providerThread.nativeThreadRef?.nativeId, forkId);
+        assert.isUndefined(rolledBack.providerThread.contextUsage?.policyMeasurement);
+
+        const forkStatusFiber = yield* harness.runtime.events.pipe(
+          Stream.filter(
+            (e) =>
+              e.type === "provider_thread.updated" &&
+              e.providerThread.nativeThreadRef?.nativeId === forkId,
+          ),
+          Stream.take(1),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy", forkId)));
+        const forkStatusEvents = Array.from(yield* Fiber.join(forkStatusFiber));
+        assert(forkStatusEvents[0]?.type === "provider_thread.updated");
+        assert.isUndefined(forkStatusEvents[0].providerThread.contextUsage?.policyMeasurement);
+      }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
+  );
+
   it.effect("fails an explicit compaction that OpenCode reports as a context overflow", () =>
     Effect.gen(function* () {
       const nativeEvents = asyncEventStream();

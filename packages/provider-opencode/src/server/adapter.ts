@@ -3403,7 +3403,16 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 state.activeTurn.admissionStatusSequence++;
               }
               if (event.properties.status.type === "busy") {
-                yield* updateProviderThread(state, { status: "active" });
+                const clearedUsage =
+                  state.activeTurn === null
+                    ? stripPolicyMeasurement(state.providerThread.contextUsage)
+                    : state.providerThread.contextUsage;
+                yield* updateProviderThread(state, {
+                  status: "active",
+                  ...(clearedUsage === state.providerThread.contextUsage
+                    ? {}
+                    : { contextUsage: clearedUsage }),
+                });
                 return;
               }
               if (event.properties.status.type === "idle" && state.activeTurn !== null) {
@@ -3632,9 +3641,14 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           providerThread: OrchestrationV2ProviderThread,
           appThread: OrchestrationV2AppThread | null,
         ): OpenCodeThreadState => {
+          const clearedUsage = stripPolicyMeasurement(providerThread.contextUsage);
+          const sanitizedThread =
+            clearedUsage === providerThread.contextUsage
+              ? providerThread
+              : { ...providerThread, contextUsage: clearedUsage };
           const existing = threads.get(nativeSession.id);
           if (existing !== undefined) {
-            existing.providerThread = providerThread;
+            existing.providerThread = sanitizedThread;
             if (appThread !== null) existing.appThread = appThread;
             if (nativeSession.permission !== undefined)
               existing.permission = nativeSession.permission;
@@ -3643,7 +3657,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           const parentSubagent = subagentsByChildSessionId.get(nativeSession.id) ?? null;
           const state: OpenCodeThreadState = {
             nativeSessionId: nativeSession.id,
-            providerThread,
+            providerThread: sanitizedThread,
             appThread,
             activeTurn: null,
             providerTurns: new Map(),
@@ -3767,9 +3781,13 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             },
           );
           const lastUser = nativeMessages.findLast(({ info }) => info.role === "user")?.info.id;
+          const displayContextUsage = stripPolicyMeasurement(providerThread.contextUsage);
           return {
             providerThread: {
               ...providerThread,
+              ...(displayContextUsage === providerThread.contextUsage
+                ? {}
+                : { contextUsage: displayContextUsage }),
               providerSessionId: input.providerSessionId,
               nativeConversationHeadRef:
                 lastUser === undefined ? null : providerRef(lastUser, "weak"),
@@ -4720,11 +4738,25 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                     permission: openCodePermissionRules(input.runtimePolicy),
                   }),
                 );
+                const clearedRollbackUsage = stripPolicyMeasurement(
+                  rollbackInput.providerThread.contextUsage,
+                );
                 retainedThread = {
                   ...rollbackInput.providerThread,
+                  ...(clearedRollbackUsage === rollbackInput.providerThread.contextUsage
+                    ? {}
+                    : { contextUsage: clearedRollbackUsage }),
                   nativeThreadRef: providerRef(fork.id),
                 };
                 registerThread(fork, retainedThread, state?.appThread ?? null);
+              } else if (state !== undefined) {
+                const clearedStateUsage = stripPolicyMeasurement(state.providerThread.contextUsage);
+                if (clearedStateUsage !== state.providerThread.contextUsage) {
+                  state.providerThread = {
+                    ...state.providerThread,
+                    contextUsage: clearedStateUsage,
+                  };
+                }
               }
               const snapshot = yield* readSnapshot(retainedThread);
               return {

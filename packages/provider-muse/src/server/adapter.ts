@@ -1365,6 +1365,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         broken = true;
         relaunchable = !turn;
         wake = undefined;
+        lastCompletedBoundary = undefined;
         const rootCause = Cause.isCause(cause) ? Cause.squash(cause) : cause;
         const failure = isOpenSessionError(rootCause) ? rootCause.cause : rootCause;
         const detail = isProtocolError(failure)
@@ -1374,7 +1375,11 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             : "Muse transport failed.";
         if (turn) yield* finish(turn, "failed", detail, "broken");
         else {
-          yield* updateThread({ status: "error" });
+          const clearedUsage = stripUsagePolicyMeasurement(thread?.contextUsage);
+          yield* updateThread({
+            status: "error",
+            ...(clearedUsage === thread?.contextUsage ? {} : { contextUsage: clearedUsage }),
+          });
           yield* updateSession("error", detail);
         }
         yield* settleObservedChildren("failed");
@@ -1816,6 +1821,12 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         ) {
           if (active && !active.compact) active.joined.add(params.turnId);
           else if (!active && !wake) {
+            lastCompletedBoundary = undefined;
+            if (thread?.contextUsage?.policyMeasurement !== undefined) {
+              yield* updateThread({
+                contextUsage: stripUsagePolicyMeasurement(thread.contextUsage),
+              });
+            }
             const held = { nativeId: params.turnId, events: [] };
             wake = held;
             const notification = backgroundWorkNotification(finishedBackground.splice(0));
@@ -2397,6 +2408,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           yield* launchHost();
           broken = false;
           relaunchable = false;
+          lastCompletedBoundary = undefined;
           thread = undefined;
           nativeSessionId = undefined;
           yield* updateSession("ready", null);
@@ -2474,10 +2486,15 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             yield* request("session/setApprovalMode", {
               mode: museApprovalMode(args.runtimePolicy.runtimeMode),
             });
+          lastCompletedBoundary = undefined;
           const createdAt = yield* DateTime.now;
+          const clearedExistingUsage = stripUsagePolicyMeasurement(existing?.contextUsage);
           thread = existing
             ? {
                 ...existing,
+                ...(clearedExistingUsage === existing.contextUsage
+                  ? {}
+                  : { contextUsage: clearedExistingUsage }),
                 providerSessionId: input.providerSessionId,
                 nativeThreadRef: nativeRef(result.session.sessionId),
                 status: "idle",
@@ -2735,8 +2752,12 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           return yield* protocolError("Muse snapshot belongs to a different session");
         const items = result.history?.items ?? result.history?.snapshot?.state.items ?? [];
         const now = yield* DateTime.now;
+        const displayContextUsage = stripUsagePolicyMeasurement(current.contextUsage);
         return {
-          providerThread: current,
+          providerThread:
+            displayContextUsage === current.contextUsage
+              ? current
+              : { ...current, contextUsage: displayContextUsage },
           providerTurns: [],
           messages: items.flatMap((item): OrchestrationV2ConversationMessage[] =>
             item.kind === "agentMessage" || item.kind === "userMessage"

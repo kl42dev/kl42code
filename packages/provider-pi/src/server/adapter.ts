@@ -2541,8 +2541,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         lastQualifiedLeafId = null;
         if (previousFile != null) state.supersededSessionFiles.add(previousFile);
         state.supersededSessionFiles.delete(sessionFile);
+        const clearedUsage = stripPolicyMeasurement(state.providerThread.contextUsage);
         state.providerThread = {
           ...state.providerThread,
+          ...(clearedUsage === state.providerThread.contextUsage
+            ? {}
+            : { contextUsage: clearedUsage }),
           nativeThreadRef: providerRef(sessionFile),
         };
         lastNativeThreadId = sessionFile;
@@ -3538,6 +3542,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             return yield* protocolError("Pi did not create a distinct session file");
           }
           const createdAt = yield* DateTime.now;
+          const existingClearedUsage = stripPolicyMeasurement(existing?.contextUsage);
           const providerThread: OrchestrationV2ProviderThread =
             existing !== undefined
               ? {
@@ -3547,7 +3552,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                   nativeThreadRef: providerRef(nativeId),
                   ...(needsNewSession
                     ? { nativeConversationHeadRef: null, contextUsage: null }
-                    : {}),
+                    : existingClearedUsage === existing.contextUsage
+                      ? {}
+                      : { contextUsage: existingClearedUsage }),
                   status: "idle",
                   updatedAt: createdAt,
                 }
@@ -4285,8 +4292,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 ];
               },
             );
+            const displayContextUsage = stripPolicyMeasurement(state.providerThread.contextUsage);
             return {
-              providerThread: state.providerThread,
+              providerThread:
+                displayContextUsage === state.providerThread.contextUsage
+                  ? state.providerThread
+                  : { ...state.providerThread, contextUsage: displayContextUsage },
               providerTurns: [],
               messages,
               runtimeRequests: [],
@@ -4343,7 +4354,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             if (boundary.type === "nothing") {
               if (approvalSession !== null)
                 approvalSession = { ...approvalSession, grants: new Map() };
-              return piThreadSnapshot(state.providerThread);
+              const displayUsage = stripPolicyMeasurement(state.providerThread.contextUsage);
+              return piThreadSnapshot(
+                displayUsage === state.providerThread.contextUsage
+                  ? state.providerThread
+                  : { ...state.providerThread, contextUsage: displayUsage },
+              );
             }
             const forkEntryId = yield* piForkEntry(
               boundary,
@@ -4432,6 +4448,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                       yield* updateProviderThread(state, {
                         nativeThreadRef: providerRef(forkSessionFile),
                         nativeConversationHeadRef: leafId === null ? null : providerRef(leafId),
+                        ...(state.providerThread.contextUsage === undefined
+                          ? {}
+                          : { contextUsage: null }),
                       });
                       rollbackBarrier = null;
                       return piThreadSnapshot(state.providerThread);
