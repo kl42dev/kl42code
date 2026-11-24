@@ -4725,6 +4725,22 @@ describe("AcpAdapterV2", () => {
                     rawInput: { path: "a.txt" },
                     _meta: { "github.com/copilot": { agentId: "agent-a" } },
                   });
+                  yield* update({
+                    sessionUpdate: "tool_call",
+                    toolCallId: "fetch-a",
+                    title: "Fetch the guide",
+                    kind: "fetch",
+                    status: "pending",
+                    rawInput: { url: "https://example.test/guide" },
+                    _meta: { "github.com/copilot": { agentId: "agent-a" } },
+                  });
+                  yield* update({
+                    sessionUpdate: "tool_call_update",
+                    toolCallId: "fetch-a",
+                    status: "completed",
+                    rawOutput: { content: "Guide data:image/png;base64," + "A".repeat(9_000) },
+                    _meta: { "github.com/copilot": { agentId: "agent-a" } },
+                  });
                   yield* chunk("`a.txt` says", "task-a");
                   yield* agentChunk("`b.txt` has", "agent-b");
                   yield* chunk(" hello.", "task-a");
@@ -4824,6 +4840,15 @@ describe("AcpAdapterV2", () => {
       assert.isFalse(
         items.some((item) => item.threadId === threadId && item.type === "dynamic_tool"),
       );
+      const fetch = items.find(
+        (item) =>
+          item.threadId === tasks.get("task-a")?.childThreadId &&
+          item.type === "web_search" &&
+          item.status === "completed",
+      );
+      assert.deepEqual(fetch?.type === "web_search" ? fetch.results : undefined, [
+        { url: "https://example.test/guide", snippet: "Guide [image omitted]" },
+      ]);
     }).pipe(Effect.provide(layerTest)),
   );
 
@@ -5164,6 +5189,17 @@ describe("AcpAdapterV2", () => {
         pattern: "src",
         results: [{ fileName: "src", preview: "Search failed: [image omitted]" }],
       });
+      const failedDiff = (nativeId: string) =>
+        items
+          .filter((item) => item.type === "file_change")
+          .find(
+            (item) => item.status === "failed" && item.nativeItemRef?.nativeId?.endsWith(nativeId),
+          )?.diffStr;
+      assert.equal(failedDiff("failed-edit"), "Edit denied: [image omitted]");
+      assert.equal(
+        failedDiff("failed-edit-patch"),
+        "--- a/src/icon.ts\n+++ b/src/icon.ts\n@@ -1 +1 @@\n-old\n+data:image/png;base64,UEFUQ0g=\n",
+      );
       const toolDisplay = events.find(
         (event) =>
           event.type === "turn_item.updated" &&
@@ -5206,6 +5242,11 @@ describe("AcpAdapterV2", () => {
           },
         ],
       });
+      assert.deepEqual(webItem("antigravity-web-search-xmlns", "completed"), {
+        title: "Web search: SVG size",
+        patterns: ["SVG size"],
+        results: [{ url: "https://docs.example.invalid/result" }],
+      });
       assert.deepEqual(webItem("antigravity-run-search-web", "completed"), {
         title: "Web search: top story on Hacker News today",
         patterns: ["top story on Hacker News today"],
@@ -5217,7 +5258,10 @@ describe("AcpAdapterV2", () => {
         results: [{ url: "https://example.com/streamed_(detail)" }],
       });
       assert.deepEqual(webItem("grok-web-fetch", "completed")?.results, [
-        { url: "https://t3.codes", snippet: "T3 Code page [image omitted]" },
+        {
+          url: "https://t3.codes",
+          snippet: `T3 Code page [image omitted] ${"x".repeat(7943)}\n[data omitted] (8048 bytes)`,
+        },
       ]);
       const completedCompaction = items.find(
         (item) =>

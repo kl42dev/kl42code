@@ -55,6 +55,7 @@ import {
   readProviderImageAttachments,
 } from "@t3tools/provider-core/server/attachmentPrompt";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
+import { stripProviderMediaText } from "@t3tools/provider-core/server/providerMediaText";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { parsePiCompactCommand, type PiCompactCommand } from "./commands.ts";
 import {
@@ -1516,7 +1517,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           if (fileName !== undefined) {
             const diffStr =
               recordString(recordField(resultRecord, "details"), "patch") ??
-              (isError && outputText.trim().length > 0 ? outputText : undefined);
+              (isError && outputText.trim().length > 0
+                ? stripProviderMediaText(outputText)
+                : undefined);
             const newStr = toolName === "write" ? recordString(args, "content") : undefined;
             yield* emit({
               type: "turn_item.updated",

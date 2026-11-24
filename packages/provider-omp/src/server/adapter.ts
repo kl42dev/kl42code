@@ -63,6 +63,7 @@ import {
   readProviderImageAttachments,
 } from "@t3tools/provider-core/server/attachmentPrompt";
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
+import { stripProviderMediaText } from "@t3tools/provider-core/server/providerMediaText";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { parseOmpCompactCommand, type OmpCompactCommand } from "./commands.ts";
 import {
@@ -1553,7 +1554,9 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           if (fileName !== undefined) {
             const diffStr =
               recordString(recordField(resultRecord, "details"), "patch") ??
-              (isError && outputText.trim().length > 0 ? outputText : undefined);
+              (isError && outputText.trim().length > 0
+                ? stripProviderMediaText(outputText)
+                : undefined);
             const newStr = toolName === "write" ? recordString(args, "content") : undefined;
             yield* emit({
               type: "turn_item.updated",
@@ -3559,7 +3562,16 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               nativeThreadId: resumeId,
             });
             const legacyCopy = `${sessionDir}/${encodeURIComponent(threadInput.threadId)}-${encodeURIComponent(sourceIdentity)}.jsonl`;
-            if (yield* fileSystem.exists(legacyCopy)) resumeId = legacyCopy;
+            const hasLegacyCopy = yield* fileSystem.exists(legacyCopy).pipe(
+              Effect.catchIf(
+                (error) =>
+                  error.cause instanceof Error &&
+                  "code" in error.cause &&
+                  error.cause.code === "ENAMETOOLONG",
+                () => Effect.succeed(false),
+              ),
+            );
+            if (hasLegacyCopy) resumeId = legacyCopy;
           }
           resumeId = yield* fileSystem
             .realPath(resumeId)

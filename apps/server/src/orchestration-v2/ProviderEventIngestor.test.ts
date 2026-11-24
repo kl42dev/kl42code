@@ -197,7 +197,7 @@ it("accounts for media handling on every adapter event kind", () => {
     "provider_turn.updated": "native identifiers and turn metadata",
     "runtime_request.updated": "scrub the provider reason, keep the submitted response",
     "steer.updated": "keep the recorded user message on status change",
-    "subagent.updated": "conversation and native metadata",
+    "subagent.updated": "display progress, with conversation and native metadata preserved",
     "turn_item.updated": "scrub provider tool content and display fields by producer",
     "turn.terminal": "scrub provider failure or stop reason",
   } satisfies Record<ProviderAdapter.ProviderAdapterV2Event["type"], string>;
@@ -3149,6 +3149,7 @@ layer("ProviderEventIngestorV2", (it) => {
           title: "review design",
           model: "gpt-6.1-sol",
           status: "running",
+          progress: "Reviewing data:image/png;base64,UFJPR1JFU1M=",
           result: null,
           startedAt: now,
           completedAt: null,
@@ -3159,6 +3160,11 @@ layer("ProviderEventIngestorV2", (it) => {
       const first = yield* ingest(subagentUpdated);
       const repeated = yield* ingest(subagentUpdated);
       const childThread = yield* projectionStore.getThread(childThreadId);
+      const committed = first.find((stored) => stored.event.type === "subagent.updated")?.event;
+      assert.equal(
+        committed?.type === "subagent.updated" ? committed.payload.progress : undefined,
+        "Reviewing [image omitted]",
+      );
 
       assert.deepEqual(
         first.map((stored) => [stored.event.type, stored.event.threadId]),

@@ -78,7 +78,9 @@ import { makeAcpMcpOverAcpBridge, type AcpMcpOverAcpBridge } from "./mcpOverAcpB
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
 import {
   providerMediaTextBudget,
+  scanProviderMediaText,
   stripProviderMediaText,
+  stripProviderWebDisplay,
   type ProviderMediaTextBudget,
 } from "@t3tools/provider-core/server/providerMediaText";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -1504,6 +1506,13 @@ function pathFromToolCall(toolCall: AcpToolCallState): string | undefined {
   return resolvedPathInfo(toolCall)?.path;
 }
 
+function acpFileChangeText(content: unknown, rawOutput: unknown, failed: boolean) {
+  const patch = acpToolCallDiffPatch(content);
+  if (patch !== undefined) return patch;
+  const fallback = textFromUnknown(rawOutput);
+  return failed && fallback !== undefined ? stripProviderMediaText(fallback) : fallback;
+}
+
 function acpBackendWebSearch(
   rawInput: Record<string, unknown> | undefined,
   rawOutput: unknown,
@@ -1556,18 +1565,26 @@ function acpBackendWebSearch(
     const url = unknownRecord(source)?.url;
     if (typeof url !== "string") continue;
     const trimmed = url.trim();
-    if (trimmed && stripProviderMediaText(trimmed, budget) === trimmed) urls.add(trimmed);
+    if (trimmed) urls.add(trimmed);
   }
   if (urls.size === 0) {
-    for (const match of textFromUnknown(rawOutput)?.matchAll(/https?:\/\/[^\s<>"]+/gu) ?? []) {
-      urls.add(trimCitationUrl(match[0]));
+    const text = textFromUnknown(rawOutput);
+    const citations = text === undefined ? undefined : scanProviderMediaText(text, budget);
+    if (citations !== undefined) {
+      for (const match of citations.matchAll(/https?:\/\/[^\s<>"]+/gu)) {
+        const prefix = citations.slice(Math.max(0, match.index - 96), match.index);
+        if (XMLNS_ATTRIBUTE_PREFIX.test(prefix)) continue;
+        urls.add(trimCitationUrl(match[0]));
+      }
     }
   }
   return {
-    query: query === undefined ? undefined : stripProviderMediaText(query, budget),
+    query,
     results: [...urls].map((url) => ({ url })),
   };
 }
+
+const XMLNS_ATTRIBUTE_PREFIX = /(?:^|[\s<])xmlns(?::[a-z_][\w.-]{0,63})?\s*=\s*\\?["']\s*$/iu;
 
 // Prose citations end in punctuation or a closing bracket that is not part of the URL.
 function trimCitationUrl(raw: string): string {
@@ -1584,6 +1601,59 @@ function trimCitationUrl(raw: string): string {
       url = trimmed;
     }
   }
+}
+
+function acpFetchDisplay(toolCall: AcpToolCallState, path = pathFromToolCall(toolCall)) {
+  // Grok's raw wrapper omits the normal text fields while its content blocks carry the page.
+  const snippet =
+    textFromUnknown(toolCall.data.content) ?? textFromUnknown(toolCall.data.rawOutput);
+  return {
+    type: "web_search" as const,
+    ...stripProviderWebDisplay({
+      title: toolCall.title ?? null,
+      ...(path === undefined ? {} : { patterns: [path] }),
+      ...(path === undefined && snippet === undefined
+        ? {}
+        : {
+            results: [
+              {
+                ...(path === undefined ? {} : { url: path }),
+                ...(snippet === undefined ? {} : { snippet }),
+              },
+            ],
+          }),
+    }),
+  };
+}
+
+function acpWebSearchDisplay(toolCall: AcpToolCallState) {
+  const budget = providerMediaTextBudget();
+  const rawTitle = toolCall.data.title;
+  const backendSearch = acpBackendWebSearch(
+    unknownRecord(toolCall.data.rawInput),
+    toolCall.data.rawOutput ?? toolCall.data.content,
+    budget,
+    typeof rawTitle === "string" ? rawTitle : toolCall.title,
+  );
+  if (backendSearch === undefined) return undefined;
+  const label = nonEmptyText(rawTitle, toolCall.title ?? "Web search")
+    .replace(/:\s*$/u, "")
+    // Antigravity titles the call "Running search_web".
+    .replace(/^\s*(?:run(?:ning)?\s+)?(?:web_search|search_web)\s*$/iu, "Web search");
+  const display = stripProviderWebDisplay(
+    {
+      title: label,
+      ...(backendSearch.query === undefined ? {} : { patterns: [backendSearch.query] }),
+      results: backendSearch.results,
+    },
+    budget,
+  );
+  const query = display.patterns?.[0];
+  return {
+    ...display,
+    title: query === undefined ? display.title : `${display.title}: ${query}`,
+    type: "web_search" as const,
+  };
 }
 
 function providerRequestKind(kind: string | "unknown"): ProviderRequestKind {
@@ -3701,6 +3771,31 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
         });
 
+        const subagentToolKey = (
+          subagent: ActiveAcpSubagent,
+          sessionId: string,
+          toolCallId: string,
+        ) => {
+          const taskId = subagent.task.nativeTaskRef?.nativeId ?? String(subagent.task.id);
+          return sessionId === subagent.childSessionId
+            ? `${taskId}:tool:${toolCallId}`
+            : `${taskId}:session:${sessionId}:tool:${toolCallId}`;
+        };
+
+        const parseSubagentToolUpdate = (
+          subagent: ActiveAcpSubagent,
+          notification: EffectAcpSchema.SessionNotification,
+        ) => {
+          const { update, sessionId } = notification;
+          const trackedKind =
+            update.sessionUpdate === "tool_call_update" && update.kind === undefined
+              ? subagent.toolState.tools.get(
+                  subagentToolKey(subagent, sessionId, update.toolCallId),
+                )?.kind
+              : undefined;
+          return parseSessionUpdateEvent(notification, trackedKind);
+        };
+
         const projectSubagentTool = Effect.fnUntraced(function* (
           subagent: ActiveAcpSubagent,
           sessionId: string,
@@ -3710,11 +3805,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           projectedStatus?: ProjectedToolStatus,
           owner?: ActiveAcpTurn,
         ) {
-          const nativeTaskId = subagent.task.nativeTaskRef?.nativeId ?? String(subagent.task.id);
-          const key =
-            sessionId === subagent.childSessionId
-              ? `${nativeTaskId}:tool:${toolCall.toolCallId}`
-              : `${nativeTaskId}:session:${sessionId}:tool:${toolCall.toolCallId}`;
+          const key = subagentToolKey(subagent, sessionId, toolCall.toolCallId);
           const context = subagent.toolState;
           const rootSessionId = yield* Ref.get(activeSessionId);
           subagent.toolSessionIds.set(key, sessionId);
@@ -3753,10 +3844,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const startedAt = context.toolStartedAt.get(key) ?? now;
           context.toolStartedAt.set(key, startedAt);
           const ordinal = resolveSubagentChildOrdinal(subagent, key);
+          const webDisplay =
+            mcpIdentity !== undefined
+              ? undefined
+              : merged.kind === "fetch"
+                ? acpFetchDisplay(merged)
+                : merged.kind === "search"
+                  ? acpWebSearchDisplay(merged)
+                  : undefined;
           yield* emitProviderEvent({
             type: "turn_item.updated",
             driver,
-            ...(mcpIdentity === undefined && merged.title != null
+            ...(webDisplay === undefined && mcpIdentity === undefined && merged.title != null
               ? { toolNameMirrorsTitle: true }
               : {}),
             turnItem: {
@@ -3774,25 +3873,27 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               startedAt,
               completedAt: completedAtForStatus(status, now),
               updatedAt: now,
-              type: "dynamic_tool",
-              ...(mcpIdentity === undefined
-                ? {}
-                : mcpToolPresentation({
-                    serverName: mcpIdentity.server,
-                    toolName: mcpIdentity.tool,
-                    source: unknownRecord(
-                      (
-                        unknownRecord(unknownRecord(merged.data.rawOutput)?.result) ??
-                        unknownRecord(merged.data.rawOutput)
-                      )?._meta,
-                    )?.source,
-                  })),
-              toolName:
-                mcpIdentity === undefined
-                  ? (merged.title ?? merged.kind ?? "Tool")
-                  : `${mcpIdentity.server}.${mcpIdentity.tool}`,
-              input: merged.data.rawInput ?? null,
-              output: merged.data.rawOutput ?? merged.data.content ?? null,
+              ...(webDisplay ?? {
+                type: "dynamic_tool",
+                ...(mcpIdentity === undefined
+                  ? {}
+                  : mcpToolPresentation({
+                      serverName: mcpIdentity.server,
+                      toolName: mcpIdentity.tool,
+                      source: unknownRecord(
+                        (
+                          unknownRecord(unknownRecord(merged.data.rawOutput)?.result) ??
+                          unknownRecord(merged.data.rawOutput)
+                        )?._meta,
+                      )?.source,
+                    })),
+                toolName:
+                  mcpIdentity === undefined
+                    ? (merged.title ?? merged.kind ?? "Tool")
+                    : `${mcpIdentity.server}.${mcpIdentity.tool}`,
+                input: merged.data.rawInput ?? null,
+                output: merged.data.rawOutput ?? merged.data.content ?? null,
+              }),
             },
           });
         });
@@ -4334,7 +4435,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
           const update = notification.update;
           if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
-            for (const event of parseSessionUpdateEvent(notification).events) {
+            for (const event of parseSubagentToolUpdate(subagent, notification).events) {
               if (event._tag === "ToolCallUpdated") {
                 const tool = flavor.normalizeToolCall?.(event.toolCall) ?? event.toolCall;
                 yield* projectSubagentTool(
@@ -4853,8 +4954,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const rawOutput = toolCall.data.rawOutput ?? toolCall.data.content;
           const changes = structuredFileChanges(toolCall);
           const path = changes[0]?.path ?? pathFromToolCall(toolCall);
-          const diffText =
-            acpToolCallDiffPatch(toolCall.data.content) ?? textFromUnknown(rawOutput);
           const rawInputRecord = unknownRecord(rawInput);
           const inputVariant =
             typeof rawInputRecord?.variant === "string"
@@ -4970,6 +5069,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* rearmDeferredFinalize(context);
             return;
           } else if (changes.length > 0) {
+            const diffText = acpFileChangeText(
+              toolCall.data.content,
+              rawOutput,
+              status === "failed",
+            );
             turnItem = {
               ...base,
               type: "file_change",
@@ -5000,38 +5104,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 };
                 break;
               case "search": {
-                const budget = providerMediaTextBudget();
-                const backendSearch = acpBackendWebSearch(
-                  rawInputRecord,
-                  rawOutput,
-                  budget,
-                  typeof toolCall.data.title === "string" ? toolCall.data.title : title,
-                );
-                if (backendSearch !== undefined) {
-                  const label = stripProviderMediaText(
-                    nonEmptyText(toolCall.data.title, title ?? "Web search")
-                      .replace(/:\s*$/u, "")
-                      // Antigravity titles the call "Running search_web".
-                      .replace(
-                        /^\s*(?:run(?:ning)?\s+)?(?:web_search|search_web)\s*$/iu,
-                        "Web search",
-                      ),
-                    budget,
-                  );
-                  turnItem = {
-                    ...base,
-                    title:
-                      backendSearch.query === undefined
-                        ? label
-                        : `${label}: ${backendSearch.query}`,
-                    type: "web_search",
-                    ...(backendSearch.query === undefined
-                      ? {}
-                      : { patterns: [backendSearch.query] }),
-                    ...(backendSearch.results.length === 0
-                      ? {}
-                      : { results: backendSearch.results }),
-                  };
+                const webDisplay = acpWebSearchDisplay(toolCall);
+                if (webDisplay !== undefined) {
+                  turnItem = { ...base, ...webDisplay };
                   break;
                 }
                 const pathIsQuery = resolvedPathInfo(toolCall)?.fromQuery === true;
@@ -5039,7 +5114,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 const preview =
                   searchText === undefined || status !== "failed"
                     ? searchText
-                    : stripProviderMediaText(searchText, budget);
+                    : stripProviderMediaText(searchText);
                 turnItem = {
                   ...base,
                   title:
@@ -5081,42 +5156,21 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               case "move": {
                 const snippet = acpToolCallSnippetEdit(toolCall.data.content);
                 const unpreviewable = acpToolCallDiffUnpreviewable(toolCall.data.content);
+                const diffText =
+                  snippet === undefined && !unpreviewable
+                    ? acpFileChangeText(toolCall.data.content, rawOutput, status === "failed")
+                    : undefined;
                 turnItem = {
                   ...base,
                   type: "file_change",
                   fileName: path ?? toolCall.title ?? "File change",
-                  ...(snippet ??
-                    (unpreviewable || diffText === undefined ? {} : { diffStr: diffText })),
+                  ...(snippet ?? (diffText === undefined ? {} : { diffStr: diffText })),
                 };
                 break;
               }
-              case "fetch": {
-                // Grok rawOutput.Content is unreadable by textFromUnknown; bounded content blocks duplicate it.
-                const outputText =
-                  textFromUnknown(toolCall.data.content) ?? textFromUnknown(rawOutput);
-                const budget = providerMediaTextBudget();
-                const pattern =
-                  path === undefined ? undefined : stripProviderMediaText(path, budget);
-                const snippet =
-                  outputText === undefined ? undefined : stripProviderMediaText(outputText, budget);
-                turnItem = {
-                  ...base,
-                  title: title === null ? null : stripProviderMediaText(title, budget),
-                  type: "web_search",
-                  ...(pattern === undefined ? {} : { patterns: [pattern] }),
-                  ...(path === undefined || (path !== pattern && snippet === undefined)
-                    ? {}
-                    : {
-                        results: [
-                          {
-                            ...(path === pattern ? { url: path } : {}),
-                            ...(snippet === undefined ? {} : { snippet }),
-                          },
-                        ],
-                      }),
-                };
+              case "fetch":
+                turnItem = { ...base, ...acpFetchDisplay(toolCall, path) };
                 break;
-              }
               default:
                 if (projectAsCommandExecution) {
                   const exitCode = acpProjectedCommandExitCode(status, rawOutput);
@@ -6385,7 +6439,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               if (subagent === undefined) return;
               const nativeTaskId =
                 subagent.task.nativeTaskRef?.nativeId ?? String(subagent.task.id);
-              for (const event of parseSessionUpdateEvent(notification).events) {
+              for (const event of parseSubagentToolUpdate(subagent, notification).events) {
                 if (event._tag !== "ToolCallUpdated") continue;
                 const toolCall = flavor.normalizeToolCall?.(event.toolCall) ?? event.toolCall;
                 const subagentUpdate = extractSubagentUpdate(toolCall);
@@ -6669,7 +6723,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               break;
             }
             default: {
-              const parsed = parseSessionUpdateEvent(notification);
+              const parsed = parseSessionUpdateEvent(
+                notification,
+                update.sessionUpdate === "tool_call_update" && update.kind === undefined
+                  ? context.tools.get(update.toolCallId)?.kind
+                  : undefined,
+              );
               for (const event of parsed.events) {
                 if (event._tag === "ToolCallUpdated") {
                   yield* emitTool(context, event.toolCall, undefined, event.rawPayload);

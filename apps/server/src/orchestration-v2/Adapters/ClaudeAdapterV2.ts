@@ -23,6 +23,7 @@ import {
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
+import { stripUnservedProviderToolPayload } from "../toolOutputImageBytes.ts";
 import { claudeTaskOutputRoot, tailClaudeTaskOutput } from "./ClaudeTaskOutputTail.ts";
 import {
   dynamicToolTitle,
@@ -257,6 +258,10 @@ import {
   mcpToolPresentation,
   normalizeMcpText,
 } from "@t3tools/provider-core/server/mcpToolPresentation";
+import {
+  stripProviderMediaText,
+  stripProviderWebDisplay,
+} from "@t3tools/provider-core/server/providerMediaText";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -4354,12 +4359,15 @@ const decodeClaudeFileEditResult = Schema.decodeUnknownOption(
   }),
 );
 
-function claudeFileChangeText(output: ClaudeNativeToolOutput): string {
+function claudeFileChangeText(output: ClaudeNativeToolOutput, failed: boolean): string {
   const result =
     output.type === "structured_tool_use_result"
       ? Option.getOrUndefined(decodeClaudeFileEditResult(output.value))
       : undefined;
-  if (result === undefined) return claudeNativeToolOutputText(output);
+  if (result === undefined) {
+    const text = claudeNativeToolOutputText(output);
+    return failed ? stripProviderMediaText(text) : text;
+  }
   const patch =
     result.structuredPatch.length === 0 && result.type === "create" && result.content !== undefined
       ? structuredPatch("/dev/null", result.filePath, "", result.content)
@@ -4494,35 +4502,47 @@ function claudeWakeBufferDetail(messages: ReadonlyArray<SDKMessage>): string | n
   );
 }
 
-const WEB_FETCH_SNIPPET_MAX_CHARS = 8_000;
+const decodeClaudeWebFetchPreview = Schema.decodeUnknownOption(
+  Schema.Struct({ result: Schema.String, url: Schema.optional(Schema.String) }),
+);
 
-function webSearchPatternsFromClaudeTool(input: {
-  readonly toolInput: ClaudeNativeToolInput;
-  readonly output: ClaudeNativeToolOutput;
-}): ReadonlyArray<string> {
-  const output = claudeNativeToolOutputValue(input.output);
+function claudeWebDisplay(
+  title: string | null,
+  toolInput: ClaudeNativeToolInput,
+  output: unknown,
+  normalizedName: string,
+) {
+  const isFetch = normalizedName === "webfetch";
+  const fetch = isFetch ? Option.getOrUndefined(decodeClaudeWebFetchPreview(output)) : undefined;
+  const url = firstStringInputField(toolInput, ["url"]) ?? fetch?.url?.trim();
+  const search = isClaudeWebSearchOutput(output) ? output : undefined;
   const pattern =
-    firstStringInputField(input.toolInput, ["query", "url", "pattern"]) ??
-    (isClaudeWebSearchOutput(output) ? output.query : undefined);
-  return pattern === undefined || pattern.trim().length === 0 ? [] : [pattern];
-}
-
-function webSearchResultsFromClaudeOutput(
-  output: ClaudeNativeToolOutput,
-): ReadonlyArray<OrchestrationV2WebSearchResult> {
-  const value = claudeNativeToolOutputValue(output);
-  if (!isClaudeWebSearchOutput(value)) {
-    return [];
-  }
-
-  return value.results.flatMap((result) => {
-    if (typeof result === "string") {
-      return [];
-    }
-    return result.content.map((content) => ({
-      title: content.title,
-      url: content.url,
-    }));
+    firstStringInputField(toolInput, ["query", "url", "pattern"]) ?? url ?? search?.query;
+  const snippet =
+    isFetch && output !== undefined
+      ? (fetch?.result ??
+        (typeof output === "string"
+          ? output
+          : jsonStringifyForTool(stripUnservedProviderToolPayload(output))))
+      : "";
+  const results: ReadonlyArray<OrchestrationV2WebSearchResult> =
+    search !== undefined
+      ? search.results.flatMap((result) =>
+          typeof result === "string"
+            ? []
+            : result.content.map(({ title, url, snippet }) => ({
+                title,
+                url,
+                ...(snippet === undefined ? {} : { snippet }),
+              })),
+        )
+      : snippet.trim().length > 0
+        ? [{ ...(url ? { url } : {}), snippet }]
+        : [];
+  return stripProviderWebDisplay({
+    title,
+    ...(pattern?.trim() ? { patterns: [pattern] } : {}),
+    ...(results.length > 0 ? { results } : {}),
   });
 }
 
@@ -7755,19 +7775,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ? readPath
               : undefined;
           const itemType = input.classification.itemType;
-          const webSearchPatterns = webSearchPatternsFromClaudeTool({
-            toolInput: input.toolInput,
-            output: input.output,
-          });
-          const webSearchResults = webSearchResultsFromClaudeOutput(input.output);
-          const webFetchUrl = firstStringInputField(input.toolInput, ["url"])?.trim();
           const outputValue = claudeNativeToolOutputValue(input.output);
           const outputText =
             itemType === "command_execution"
               ? claudeCommandOutputText(input.output)
               : itemType === "file_change"
-                ? claudeFileChangeText(input.output)
-                : claudeNativeToolOutputText(input.output);
+                ? claudeFileChangeText(input.output, input.status === "failed")
+                : "";
           const turnItem: OrchestrationV2TurnItem =
             itemType === "command_execution"
               ? {
@@ -7787,24 +7801,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   ? {
                       ...itemBase,
                       type: "web_search",
-                      ...(webSearchPatterns.length === 0
-                        ? {}
-                        : { patterns: [...webSearchPatterns] }),
-                      ...(webSearchResults.length > 0
-                        ? { results: [...webSearchResults] }
-                        : input.classification.normalizedName === "webfetch" &&
-                            outputText.trim().length > 0
-                          ? {
-                              results: [
-                                {
-                                  ...(webFetchUrl === undefined ? {} : { url: webFetchUrl }),
-                                  snippet: withoutTrailingHighSurrogate(
-                                    outputText.slice(0, WEB_FETCH_SNIPPET_MAX_CHARS),
-                                  ),
-                                },
-                              ],
-                            }
-                          : {}),
+                      ...claudeWebDisplay(
+                        itemBase.title,
+                        input.toolInput,
+                        outputValue,
+                        input.classification.normalizedName,
+                      ),
                     }
                   : {
                       ...itemBase,

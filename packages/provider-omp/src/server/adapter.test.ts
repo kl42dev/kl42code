@@ -1714,6 +1714,123 @@ describe("OmpAdapterV2", () => {
         assert.deepEqual(steered["images"], expectedImages);
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
+  it.effect("resumes a pre-existing legacy session copy for a long OMP session path", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const host = yield* ProviderHost.ProviderHost;
+      const sourcePath =
+        "/Users/klukacin/.omp/agent/sessions/--Users-klukacin-projects-t3code-project-repo--/2026-11-24T15-00-00-000Z_550e8400-e29b-41d4-a716-446655440000.jsonl";
+      const legacyIdentity = `provider-thread:provider:omp:native-thread:${encodeURIComponent(sourcePath)}`;
+      const sessionDir = `${host.paths.stateDir}/omp-sessions`;
+      const legacyCopy = `${sessionDir}/${encodeURIComponent(THREAD_ID)}-${encodeURIComponent(legacyIdentity)}.jsonl`;
+      yield* fs.makeDirectory(sessionDir, { recursive: true });
+      yield* fs.writeFileString(legacyCopy, '{"type":"session","id":"fixture-session"}\n');
+      const canonicalCopy = yield* fs.realPath(legacyCopy);
+      const fake = yield* makeFakeOmp;
+      fake.setNativeSession("fixture-session", canonicalCopy);
+      fake.claimSessionOnTitle();
+      const { runtime } = yield* openRuntime(fake);
+      const original = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const resumed = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+        existingProviderThread: {
+          ...original,
+          nativeThreadRef: { ...original.nativeThreadRef!, nativeId: sourcePath },
+        },
+      });
+      assert.equal(resumed.nativeThreadRef?.nativeId, canonicalCopy);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+  it.effect(
+    "resumes an original OMP session when the legacy copy filename exceeds filesystem limits",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const host = yield* ProviderHost.ProviderHost;
+        const originalDirectory = [
+          host.paths.baseDir,
+          "omp-overlong-source",
+          `--${"workspace-".repeat(9)}--`,
+        ].join("/");
+        const sourcePath = `${originalDirectory}/2026-11-24T15-00-00-000Z_fixture-session.jsonl`;
+        yield* fs.makeDirectory(originalDirectory, { recursive: true });
+        yield* fs.writeFileString(sourcePath, '{"type":"session","id":"fixture-session"}\n');
+        yield* fs.makeDirectory(`${host.paths.stateDir}/omp-sessions`, { recursive: true });
+        const canonicalSource = yield* fs.realPath(sourcePath);
+        const legacyIdentity = `provider-thread:provider:omp:native-thread:${encodeURIComponent(canonicalSource)}`;
+        const legacyBasename = `${encodeURIComponent(THREAD_ID)}-${encodeURIComponent(legacyIdentity)}.jsonl`;
+        assert.isAbove(Buffer.byteLength(legacyBasename), 255);
+        const fake = yield* makeFakeOmp;
+        fake.setNativeSession("fixture-session", canonicalSource);
+        fake.claimSessionOnTitle();
+        const { runtime } = yield* openRuntime(fake);
+        const original = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        const resumed = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+          existingProviderThread: original,
+        });
+        assert.equal(resumed.nativeThreadRef?.nativeId, canonicalSource);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+  it.effect.each([
+    { patch: undefined, expected: "Edit rejected: [image omitted]" },
+    {
+      patch: "--- a.ts\n+++ a.ts\n@@ -1 +1 @@\n-old\n+data:image/png;base64,UEFUQ0g=\n",
+      expected: "--- a.ts\n+++ a.ts\n@@ -1 +1 @@\n-old\n+data:image/png;base64,UEFUQ0g=\n",
+    },
+  ])("scrubs failed edit output only when no native patch exists ($patch)", ({ patch, expected }) =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.emit({
+        type: "tool_execution_start",
+        toolName: "edit",
+        toolCallId: "edit-1",
+        args: { path: "a.ts" },
+      });
+      yield* fake.emit({
+        type: "tool_execution_end",
+        toolName: "edit",
+        toolCallId: "edit-1",
+        isError: true,
+        result: {
+          content: [{ type: "text", text: "Edit rejected: data:image/png;base64,T01QX0VESVQ=" }],
+          ...(patch === undefined ? {} : { details: { patch } }),
+        },
+      });
+
+      const event = yield* takeEvent(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "file_change" &&
+          event.turnItem.status === "failed",
+      );
+      assert.equal(
+        event.type === "turn_item.updated" && event.turnItem.type === "file_change"
+          ? event.turnItem.diffStr
+          : undefined,
+        expected,
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
 
   it.effect("translates only committed native todo snapshots and clears the same list", () =>
     Effect.gen(function* () {

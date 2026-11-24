@@ -1370,6 +1370,34 @@ const program = Effect.gen(function* () {
             status: "completed",
             rawOutput: "Done",
           },
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "failed-edit",
+            title: "Edit",
+            kind: "edit",
+            status: "failed",
+            rawInput: { path: "src/icon.ts" },
+            rawOutput: "Edit denied: data:image/png;base64,QUNQX0VESVQ=",
+          },
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "failed-edit-patch",
+            title: "Edit",
+            kind: "edit",
+            status: "failed",
+            rawInput: { path: "src/icon.ts" },
+            rawOutput: "Edit denied: data:image/png;base64,QUNQX0VESVQ=",
+            content: [
+              {
+                type: "diff",
+                changes: [{ operation: "modify", path: "src/icon.ts" }],
+                patch: {
+                  format: "git_patch",
+                  text: "--- a/src/icon.ts\n+++ b/src/icon.ts\n@@ -1 +1 @@\n-old\n+data:image/png;base64,UEFUQ0g=\n",
+                },
+              },
+            ],
+          },
           // Grok backend searches: the query only arrives in the completed rawOutput.
           {
             sessionUpdate: "tool_call_update",
@@ -1417,8 +1445,13 @@ const program = Effect.gen(function* () {
             toolCallId: "grok-web-fetch",
             title: "Fetch: https://t3.codes",
             kind: "fetch",
-            status: "completed",
+            status: "in_progress",
             rawInput: { variant: "WebFetch", url: "https://t3.codes" },
+          },
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "grok-web-fetch",
+            status: "completed",
             rawOutput: {
               type: "WebFetch",
               Content: { url: "https://t3.codes", content: "T3 Code page" },
@@ -1426,7 +1459,10 @@ const program = Effect.gen(function* () {
             content: [
               {
                 type: "content",
-                content: { type: "text", text: "T3 Code page data:image/png;base64,QUNQRkVUQ0g=" },
+                content: {
+                  type: "text",
+                  text: `T3 Code page data:image/png;base64,QUNQRkVUQ0g= ${"x".repeat(8_000)}`,
+                },
               },
             ],
           },
@@ -1448,6 +1484,16 @@ const program = Effect.gen(function* () {
             rawInput: { query: "  top story on Hacker News today  " },
             rawOutput:
               "Sources:\n<https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQGYNzfz>.",
+          },
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "antigravity-web-search-xmlns",
+            title: "Web search",
+            kind: "search",
+            status: "completed",
+            rawInput: { query: "SVG size" },
+            rawOutput:
+              "data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink='http://www.w3.org/1999/xlink'><rect/></svg>\nSee https://docs.example.invalid/result",
           },
           {
             sessionUpdate: "tool_call_update",

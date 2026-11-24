@@ -19,10 +19,14 @@ import {
   MAX_TOOL_OUTPUT_IMAGES,
   toolOutputImages,
 } from "@t3tools/shared/toolOutput";
-import { stripProviderMediaText } from "@t3tools/provider-core/server/providerMediaText";
+import {
+  boundProviderWebSnippet,
+  stripProviderMediaText,
+  stripProviderWebDisplay,
+} from "@t3tools/provider-core/server/providerMediaText";
 import { validateUserInputForm } from "@t3tools/provider-core/server/validateUserInputForm";
 import * as DateTime from "effect/DateTime";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import {
@@ -35,6 +39,24 @@ const PNG_BASE64 = Buffer.alloc(PNG_BYTES, 7).toString("base64");
 const PADDED_BASE64 = Buffer.alloc(PNG_BYTES + 1, 9).toString("base64");
 const PNG_FIXTURE =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNg+A8AAQIBAEK+vGgAAAAASUVORK5CYII=";
+const JPEG_HEADER = Buffer.from("ffd8ffe000104a46494600010100", "hex");
+const BMP_FIXTURE = Buffer.from(
+  "424d3a000000000000003600000028000000010000000100000001001800000000000400000000000000000000000000000000000000ff000000",
+  "hex",
+);
+const AVIF_FIXTURE = Buffer.from(
+  "00000018667479706d696631000000006d69663161766966000000086d646174",
+  "hex",
+);
+const HEIC_FIXTURE = Buffer.from(
+  "000000186674797068656963000000006d69663168656963000000086d646174",
+  "hex",
+);
+const ICO_FIXTURE = Buffer.concat([
+  Buffer.from("00000100010001010000010020004400000016000000", "hex"),
+  Buffer.from(PNG_FIXTURE, "base64"),
+]);
+const TIFF_FIXTURE = Buffer.from("4d4d002a00000008000101000003000000010001000000000000", "hex");
 
 const now = DateTime.makeUnsafe("2026-10-06T00:00:00.000Z");
 
@@ -295,6 +317,14 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
         .join("\r\n"),
     ],
     ["an object in image data", { width: 8, height: 8 }],
+    ["a long ordinary identifier", "asset_42_" + "k8Nz".repeat(80)],
+    ["an image filename", "workspace/assets/diagram.svg"],
+    [
+      "a generic MP4 file type box",
+      Buffer.from("000000106674797069736f6d00000000", "hex").toString("base64"),
+    ],
+    ["a BMP prefix without its declared body", BMP_FIXTURE.subarray(0, 24).toString("base64")],
+    ["an ordinary numeric array", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]],
   ])("preserves %s in a record named image", (_name, data) => {
     const item = toolItem({ image: { data } });
     expect(stripUnservedProviderTurnItemImageBytes(item)).toBe(item);
@@ -311,11 +341,30 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     expect(stripUnservedProviderTurnItemImageBytes(item)).toBe(item);
   });
 
-  it.each(["base64", "base64url"] as const)("strips a MIME-less JPEG encoded as %s", (encoding) => {
-    const data = Buffer.from("ffd8ffe000104a46494600010100", "hex").toString(encoding);
+  it.each([
+    ["a standard base64 JPEG", JPEG_HEADER.toString("base64"), JPEG_HEADER.length],
+    ["a URL-safe base64 JPEG", JPEG_HEADER.toString("base64url"), JPEG_HEADER.length],
+    ["a base64 BMP", BMP_FIXTURE.toString("base64"), BMP_FIXTURE.length],
+    [
+      "an AVIF compatible brand in a wrapped base64 image",
+      AVIF_FIXTURE.toString("base64")
+        .match(/.{1,8}/g)!
+        .join("\r\n"),
+      AVIF_FIXTURE.length,
+    ],
+    ["a big-endian TIFF", TIFF_FIXTURE.toString("base64"), TIFF_FIXTURE.length],
+    ["a HEIC file type box", HEIC_FIXTURE.toString("base64"), HEIC_FIXTURE.length],
+    ["an ICO container", ICO_FIXTURE.toString("base64"), ICO_FIXTURE.length],
+    ["an image byte array", [...BMP_FIXTURE], BMP_FIXTURE.length],
+    [
+      "an image byte array beyond the node budget",
+      [...Buffer.from(PNG_FIXTURE, "base64"), ...Array<number>(9_000).fill(0)],
+      9_068,
+    ],
+  ])("strips %s without a MIME type", (_name, data, sizeBytes) => {
     const item = toolItem({ image: { data } });
     expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
-      image: { sizeBytes: 14 },
+      image: { sizeBytes },
     });
   });
 
@@ -376,29 +425,29 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       "prefix\\u000a[image omitted]",
     ],
     [
-      "unencoded inline SVG data URL",
+      "base64 SVG data URL",
+      "icon=data:image/svg+xml;base64,PHN2Zy8+ done",
+      "icon=[image omitted] done",
+    ],
+    [
+      "unencoded SVG data URL stays unchanged in free text",
       'img=data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>',
       'img=data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>',
     ],
     [
-      "unencoded SVG data URL with charset and trailing text",
-      "before data:image/svg+xml;utf8,<svg><circle/></svg> after",
-      "before data:image/svg+xml;utf8,<svg><circle/></svg> after",
+      "long-prefix concat in SVG text",
+      `const icon = "${"x".repeat(150)} data:image/svg+xml,<svg><text>" + label + "</text></svg>";`,
+      `const icon = "${"x".repeat(150)} data:image/svg+xml,<svg><text>" + label + "</text></svg>";`,
     ],
     [
-      "multi-line unencoded SVG data URL with XML preamble",
-      'img=data:image/svg+xml,<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg">\n  <rect/>\n</svg> done',
-      'img=data:image/svg+xml,<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg">\n  <rect/>\n</svg> done',
+      "short-prefix concat in SVG text",
+      'const icon = "prefix data:image/svg+xml,<svg><text>" + label + "</text></svg>";',
+      'const icon = "prefix data:image/svg+xml,<svg><text>" + label + "</text></svg>";',
     ],
     [
-      "truncated unencoded SVG data URL",
-      'err: data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg">\n<rect',
-      'err: data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg">\n<rect',
-    ],
-    [
-      "truncated SVG before a quote and an unrelated closing tag",
-      'const img="data:image/svg+xml,<svg>";const example="</svg>";',
-      'const img="data:image/svg+xml,<svg>";const example="</svg>";',
+      "immediately quoted concat in SVG text",
+      'const icon = "data:image/svg+xml,<svg><text>" + label + "</text></svg>";',
+      'const icon = "data:image/svg+xml,<svg><text>" + label + "</text></svg>";',
     ],
     [
       "a self-closing SVG inside minified code",
@@ -406,24 +455,39 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       'const img="data:image/svg+xml,<svg/>";console.log("keep me");',
     ],
     [
-      "separate SVGs with unrelated text between them",
-      "first data:image/svg+xml,<svg/> normal text second data:image/svg+xml,<svg><circle/></svg> done",
-      "first data:image/svg+xml,<svg/> normal text second data:image/svg+xml,<svg><circle/></svg> done",
+      "template interpolation in an attribute",
+      'const icon = `data:image/svg+xml,<svg fill="${color}"/>`;',
+      'const icon = `data:image/svg+xml,<svg fill="${color}"/>`;',
     ],
     [
-      "nested SVG, quoted delimiters and a comment",
-      'before data:image/svg+xml,<svg aria-label="a > b"><!-- </svg> --><svg/><svg><circle/></svg><desc>Icon</desc></svg > after',
-      'before data:image/svg+xml,<svg aria-label="a > b"><!-- </svg> --><svg/><svg><circle/></svg><desc>Icon</desc></svg > after',
+      "template interpolation in text",
+      "const icon = `data:image/svg+xml,<svg><text>${label}</text></svg>`;",
+      "const icon = `data:image/svg+xml,<svg><text>${label}</text></svg>`;",
     ],
     [
-      "non-SVG XML with an SVG child",
-      "example data:image/svg+xml,<?xml version='1.0'?><text><svg/></text> after",
-      "example data:image/svg+xml,<?xml version='1.0'?><text><svg/></text> after",
+      "multi-line template interpolation",
+      "const icon = `\n  data:image/svg+xml,<svg>\n    <text>${label}</text>\n  </svg>\n`;",
+      "const icon = `\n  data:image/svg+xml,<svg>\n    <text>${label}</text>\n  </svg>\n`;",
     ],
     [
-      "an SVG whose root ends past the lookahead limit",
-      `before data:image/svg+xml,<svg><desc>${"x".repeat(65_536)}</desc></svg> after`,
-      `before data:image/svg+xml,<svg><desc>${"x".repeat(65_536)}</desc></svg> after`,
+      "regex quote before concatenated raw SVG data URL",
+      'var r=/"/,b="data:image/svg+xml,<svg fill=\'"+x+"\'/>",c=1+2;',
+      'var r=/"/,b="data:image/svg+xml,<svg fill=\'"+x+"\'/>",c=1+2;',
+    ],
+    [
+      "block-comment apostrophe before single-quoted concatenation",
+      "/* Don't break */ const icon = 'data:image/svg+xml,<svg fill=\"' + color + '\"/>';",
+      "/* Don't break */ const icon = 'data:image/svg+xml,<svg fill=\"' + color + '\"/>';",
+    ],
+    [
+      "earlier stray backtick before concatenated raw SVG data URL",
+      '// Press ` to toggle\nconst icon = "data:image/svg+xml,<svg fill=\'" + color + "\'/>";',
+      '// Press ` to toggle\nconst icon = "data:image/svg+xml,<svg fill=\'" + color + "\'/>";',
+    ],
+    [
+      "concatenation after a long string prefix",
+      'const icon = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx data:image/svg+xml,<svg fill=\'" + color + "\'/>";',
+      'const icon = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx data:image/svg+xml,<svg fill=\'" + color + "\'/>";',
     ],
     [
       "concatenated attribute",
@@ -431,39 +495,9 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       'const icon = "data:image/svg+xml,<svg fill=\'" + color + "\'/>";',
     ],
     [
-      "concatenated nested attribute",
-      'const icon = "data:image/svg+xml,<svg><path d=\'" + path + "\'/></svg>";',
-      'const icon = "data:image/svg+xml,<svg><path d=\'" + path + "\'/></svg>";',
-    ],
-    [
-      "concatenated comment",
-      'const a = "data:image/svg+xml,<svg><!-- " + note + " --></svg>";',
-      'const a = "data:image/svg+xml,<svg><!-- " + note + " --></svg>";',
-    ],
-    [
       "concatenated single-quoted string",
       "const a = 'data:image/svg+xml,<svg fill=\"' + color + '\"/>';",
       "const a = 'data:image/svg+xml,<svg fill=\"' + color + '\"/>';",
-    ],
-    [
-      "attribute crossing string literals",
-      'const a = "data:image/svg+xml,<svg x=\'unclosed"; const b = "\'/>";',
-      'const a = "data:image/svg+xml,<svg x=\'unclosed"; const b = "\'/>";',
-    ],
-    [
-      "comment crossing string literals",
-      'const a = "data:image/svg+xml,<svg><!-- "; const b = " --></svg>";',
-      'const a = "data:image/svg+xml,<svg><!-- "; const b = " --></svg>";',
-    ],
-    [
-      "CDATA crossing string literals",
-      'const a = "data:image/svg+xml,<svg><![CDATA[ "; const b = " ]]></svg>";',
-      'const a = "data:image/svg+xml,<svg><![CDATA[ "; const b = " ]]></svg>";',
-    ],
-    [
-      "processing instruction crossing string literals",
-      'const a = "data:image/svg+xml,<?xml "; const b = " ?><svg/>";',
-      'const a = "data:image/svg+xml,<?xml "; const b = " ?><svg/>";',
     ],
     [
       "broken SVG followed by PNG",
@@ -471,15 +505,21 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       "data:image/svg+xml,<svg>broken\nnext: [image omitted]",
     ],
     [
-      "broken SVG followed by another raw SVG",
-      "data:image/svg+xml,<svg>broken\nnext: data:image/svg+xml,<svg/>",
-      "data:image/svg+xml,<svg>broken\nnext: data:image/svg+xml,<svg/>",
-    ],
-    [
       "broken SVG followed by a base64 SVG",
       "data:image/svg+xml,<svg>broken\nnext: data:image/svg+xml;base64,PHN2Zy8+",
       "data:image/svg+xml,<svg>broken\nnext: [image omitted]",
     ],
+    [
+      "an empty image header immediately followed by a valid URL",
+      "data:image/svg+xml,data:image/png;base64," + PNG_FIXTURE,
+      "data:image/svg+xml,[image omitted]",
+    ],
+    [
+      "ordinary XML from a code answer",
+      'Use the markup <svg aria-label="Keep this sample"><rect/></svg> in your component.',
+      'Use the markup <svg aria-label="Keep this sample"><rect/></svg> in your component.',
+    ],
+    ["a path with an SVG suffix", "/workspace/images/icon.svg", "/workspace/images/icon.svg"],
     ["shortest data URL stays within length", "data:image/a,b", "[image]"],
     [
       "non-boundary identifier prefix stays intact",
@@ -489,6 +529,135 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
   ])("handles %s in stripProviderMediaText", (_label, input, expected) => {
     expect(stripProviderMediaText(input) === expected).toBe(true);
   });
+
+  it.each([
+    [
+      "split SVG string literals across lines",
+      '```js\nconst start = "data:image/svg+xml,<svg>";\nconst end = "</svg>";\n```',
+      '```js\nconst start = "data:image/svg+xml,<svg>";\nconst end = "</svg>";\n```',
+    ],
+    [
+      "inline SVG in fetched HTML",
+      "<html><body><svg><rect/></svg><p>Keep</p></body></html>",
+      "<html><body><svg><rect/></svg><p>Keep</p></body></html>",
+    ],
+    [
+      "inline SVG alongside an encoded data URL in fetched HTML",
+      `<html><svg><rect/></svg><img src="data:image/png;base64,${PNG_FIXTURE}"></html>`,
+      '<html><svg><rect/></svg><img src="[image omitted]"></html>',
+    ],
+    [
+      "percent-encoded SVG data URL in a fetched page",
+      "Icon: data:image/svg+xml,%3Csvg%2F%3E",
+      "Icon: [image omitted]",
+    ],
+    [
+      "unencoded SVG data URL in a fetched page",
+      'See <img src="data:image/svg+xml,<svg><rect/></svg>"> for details.',
+      'See <img src="data:image/svg+xml,<svg><rect/></svg>"> for details.',
+    ],
+  ])("handles %s in boundProviderWebSnippet", (_label, input, expected) => {
+    expect(boundProviderWebSnippet(input)).toBe(expected);
+  });
+
+  it("keeps unencoded SVG in web displays while bounding oversized pages and stripping encoded data URLs", () => {
+    const encodedPng = `data:image/png;base64,${PNG_FIXTURE}`;
+    const encodedSvg = "data:image/svg+xml,%3Csvg%2F%3E";
+    const literalQuery = "<svg><rect/></svg> viewBox example";
+    const hugeInlineSvgPage = `<html><svg><path d="${"M0 0".repeat(3_000)}"/></svg></html>`;
+    const display = stripProviderWebDisplay({
+      title: `Search ${literalQuery} ${encodedPng}`,
+      patterns: [literalQuery, `find ${encodedSvg}`],
+      results: [
+        {
+          url: encodedPng,
+          title: `Hit ${encodedSvg}`,
+          snippet: `Body ${encodedPng}`,
+        },
+        {
+          url: "https://example.test/svg",
+          title: `Guide ${literalQuery}`,
+          snippet: hugeInlineSvgPage,
+        },
+      ],
+    });
+    expect(display.title).toBe(`Search ${literalQuery} [image omitted]`);
+    expect(display.patterns).toEqual([literalQuery, "find [image omitted]"]);
+    expect(display.results?.[0]).toEqual({
+      title: "Hit [image omitted]",
+      snippet: "Body [image omitted]",
+    });
+    expect(display.results?.[1]?.url).toBe("https://example.test/svg");
+    expect(display.results?.[1]?.title).toBe(`Guide ${literalQuery}`);
+    expect(display.results?.[1]?.snippet?.startsWith('<html><svg><path d="M0 0')).toBe(true);
+    expect(display.results?.[1]?.snippet?.length).toBeLessThanOrEqual(8_000);
+    expect(display.results?.[1]?.snippet).toContain(
+      `\n[data omitted] (${Buffer.byteLength(hugeInlineSvgPage)} bytes)`,
+    );
+  });
+
+  it.each([
+    ["a combining mark", "e\u0301", 7_971],
+    ["a regional indicator pair", "🇺🇸", 7_970],
+    ["a joined emoji", "👨‍👩‍👧‍👦", 7_969],
+  ] as const)("clips a web snippet before %s", (_label, grapheme, start) => {
+    const prefix = "a".repeat(start);
+    const text = prefix + grapheme + "z".repeat(300);
+    expect(boundProviderWebSnippet(text)).toBe(
+      prefix + "\n[data omitted] (" + Buffer.byteLength(text) + " bytes)",
+    );
+  });
+
+  it.each([
+    ["Japanese text", "日本語のテキスト".repeat(1_200), undefined],
+    ["regional indicator flags", "🇺🇸".repeat(2_500), undefined],
+    ["odd-offset regional indicator flags", "a" + "🇺🇸".repeat(2_500), undefined],
+    [
+      "long combining cluster",
+      "a".repeat(7_940) + "e" + "\u0301".repeat(40) + "b".repeat(1_020),
+      7_940,
+    ],
+    [
+      "over-window combining run",
+      "a".repeat(7_900) + "e" + "\u0301".repeat(100) + "b".repeat(999),
+      7_900,
+    ],
+    [
+      "over-window emoji ZWJ cluster",
+      "a".repeat(7_890) + "👩" + "\u0301".repeat(79) + "\u200d💻" + "b".repeat(1_026),
+      7_890,
+    ],
+    [
+      "over-window Indic conjunct",
+      "a".repeat(7_890) + "क्".repeat(50) + "ष" + "b".repeat(1_009),
+      7_890,
+    ],
+  ] as const)(
+    "clips %s using a small bounded grapheme window",
+    (label, text, expectedPrefixLen) => {
+      using segmentSpy = vi.spyOn(Intl.Segmenter.prototype, "segment");
+      const clipped = boundProviderWebSnippet(text);
+      const noteIndex = clipped.indexOf("\n[data omitted]");
+      expect(noteIndex).toBeGreaterThan(0);
+      expect(clipped.length).toBeLessThanOrEqual(8_000);
+      expect(segmentSpy.mock.calls.length).toBeGreaterThan(0);
+      for (const [segmented] of segmentSpy.mock.calls) {
+        expect(segmented.length).toBeLessThanOrEqual(128);
+      }
+      if (!label.startsWith("over-window")) {
+        expect(segmentSpy).toHaveBeenCalledTimes(1);
+      }
+      const prefix = clipped.slice(0, noteIndex);
+      if (label.includes("flags")) {
+        const flagPrefix = label.startsWith("odd-offset") ? prefix.slice(1) : prefix;
+        expect(flagPrefix.length % 4).toBe(0);
+        expect(flagPrefix.endsWith("🇺🇸")).toBe(true);
+      }
+      if (expectedPrefixLen !== undefined) {
+        expect(prefix).toBe("a".repeat(expectedPrefixLen));
+      }
+    },
+  );
 
   it("shares the text budget across approval labels", () => {
     const label = "label-text".repeat(262_144);
@@ -505,7 +674,13 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     } satisfies OrchestrationV2TurnItem;
     const result = stripUnservedProviderTurnItemImageBytes(approval);
 
-    expect(result === approval).toBe(true);
+    expect(result.type === "approval_request" && result.options?.length === 8).toBe(true);
+    if (result.type !== "approval_request") return;
+    expect(result.options?.slice(0, 6).every((option) => option.label === label)).toBe(true);
+    expect(result.options?.slice(6).map((option) => option.label)).toEqual([
+      "[data omitted]",
+      "[data omitted]",
+    ]);
   });
 
   it("shares one text budget across tool input and output", () => {
@@ -518,14 +693,89 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
 
   it("drops typed byte arrays and raw SVG bodies with their media metadata intact", () => {
     const svg = "<svg xmlns='http://www.w3.org/2000/svg'/>";
+    const quotedSvg = '<svg aria-label="What\'s new"><rect transform="rotate(45)"/></svg>';
+    const doctypeSvg =
+      '<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg><rect/></svg>';
+    const ipv6DoctypeSvg = '<!DOCTYPE svg SYSTEM "http://[::1]/svg.dtd"><svg><rect/></svg>';
+    const ipv6DoctypeDataUrl = `data:image/svg+xml,${ipv6DoctypeSvg}`;
+    const commentSvg = "<!-- icon --><svg><rect/></svg>";
+    const svgDataUrl = `data:image/svg+xml,${svg}`;
+    const rectDataUrl = "data:image/svg+xml,<svg><rect/></svg>";
+    const doctypeDataUrl = `data:image/svg+xml;charset=utf-8,${doctypeSvg}`;
     const item = toolItem({
       bitmap: { type: "image", mimeType: "image/png", blob: [137, 80, 78, 71] },
       vector: { mimeType: "image/svg+xml", data: svg },
+      vectorDataUrl: { mimeType: "image/svg+xml", data: svgDataUrl },
+      vectorWithoutMime: { type: "image", data: " \n" + svg },
+      vectorDataUrlWithoutMime: { type: "image", data: rectDataUrl },
+      vectorDataUrlWithParamsAndPreamble: { type: "image", data: doctypeDataUrl },
+      quotedVectorWithoutMime: { type: "image", data: quotedSvg },
+      doctypeVectorWithoutMime: { type: "image", data: doctypeSvg },
+      ipv6DoctypeVectorWithoutMime: { type: "image", data: ipv6DoctypeSvg },
+      ipv6DoctypeDataUrlWithoutMime: { type: "image", data: ipv6DoctypeDataUrl },
+      commentVectorWithoutMime: { type: "image", data: commentSvg },
+      markupExample: { type: "image", data: "<example><svg/></example>" },
+      commentMarkupExample: { type: "image", data: "<!-- note --><example><svg/></example>" },
+      nonSvgRootDataUrl: { type: "image", data: "data:image/svg+xml,<example><svg/></example>" },
+      unclosedVectorDataUrl: { type: "image", data: "data:image/svg+xml,<svg><rect/>" },
+      trailingVectorDataUrl: {
+        type: "image",
+        data: "data:image/svg+xml,<svg><rect/></svg> trailing",
+      },
+      doctypeExternalAndInternalSubset: {
+        type: "image",
+        data: '<!DOCTYPE svg SYSTEM "http://[::1]/svg.dtd" [<!ENTITY a "b">]><svg/>',
+      },
+      doctypeInternalSubset: {
+        type: "image",
+        data: '<!DOCTYPE svg [<!ENTITY label "Hello">]><svg><text>&label;</text></svg>',
+      },
+      doctypeInternalSubsetDataUrl: {
+        type: "image",
+        data: 'data:image/svg+xml,<!DOCTYPE svg [<!ENTITY label "Hello">]><svg><text>&label;</text></svg>',
+      },
+      doctypeEmptyInternalSubset: {
+        type: "image",
+        data: "<!DOCTYPE svg []><svg><rect/></svg>",
+      },
     });
 
     expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
       bitmap: { type: "image", mimeType: "image/png" },
       vector: { mimeType: "image/svg+xml", sizeBytes: svg.length },
+      vectorDataUrl: { mimeType: "image/svg+xml", sizeBytes: svgDataUrl.length },
+      vectorWithoutMime: { type: "image", sizeBytes: svg.length + 2 },
+      vectorDataUrlWithoutMime: { type: "image", sizeBytes: rectDataUrl.length },
+      vectorDataUrlWithParamsAndPreamble: { type: "image", sizeBytes: doctypeDataUrl.length },
+      quotedVectorWithoutMime: { type: "image", sizeBytes: quotedSvg.length },
+      doctypeVectorWithoutMime: { type: "image", sizeBytes: doctypeSvg.length },
+      ipv6DoctypeVectorWithoutMime: { type: "image", sizeBytes: ipv6DoctypeSvg.length },
+      ipv6DoctypeDataUrlWithoutMime: { type: "image", sizeBytes: ipv6DoctypeDataUrl.length },
+      commentVectorWithoutMime: { type: "image", sizeBytes: commentSvg.length },
+      markupExample: { type: "image", data: "<example><svg/></example>" },
+      commentMarkupExample: { type: "image", data: "<!-- note --><example><svg/></example>" },
+      nonSvgRootDataUrl: { type: "image", data: "data:image/svg+xml,<example><svg/></example>" },
+      unclosedVectorDataUrl: { type: "image", data: "data:image/svg+xml,<svg><rect/>" },
+      trailingVectorDataUrl: {
+        type: "image",
+        data: "data:image/svg+xml,<svg><rect/></svg> trailing",
+      },
+      doctypeExternalAndInternalSubset: {
+        type: "image",
+        data: '<!DOCTYPE svg SYSTEM "http://[::1]/svg.dtd" [<!ENTITY a "b">]><svg/>',
+      },
+      doctypeInternalSubset: {
+        type: "image",
+        data: '<!DOCTYPE svg [<!ENTITY label "Hello">]><svg><text>&label;</text></svg>',
+      },
+      doctypeInternalSubsetDataUrl: {
+        type: "image",
+        data: 'data:image/svg+xml,<!DOCTYPE svg [<!ENTITY label "Hello">]><svg><text>&label;</text></svg>',
+      },
+      doctypeEmptyInternalSubset: {
+        type: "image",
+        data: "<!DOCTYPE svg []><svg><rect/></svg>",
+      },
     });
   });
 
@@ -804,7 +1054,7 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
         providerInstanceId,
         childThreadId: null,
         prompt: literal,
-        progress: literal,
+        progress: "Reviewing",
         result: literal,
       },
     ];
@@ -812,6 +1062,12 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     for (const item of untouched) {
       expect(stripUnservedProviderTurnItemImageBytes(item)).toBe(item);
     }
+    const subagent = untouched.find((item) => item.type === "subagent")!;
+    const progressUpdate = { ...subagent, progress: literal };
+    expect(stripUnservedProviderTurnItemImageBytes(progressUpdate)).toEqual({
+      ...progressUpdate,
+      progress: "Example: [image omitted]",
+    });
   });
 
   it("removes a body copied into other fields of a preview block or nested output", () => {
@@ -906,6 +1162,23 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     expect(stripped.result[0]).toBe(untouched);
   });
 
+  it.each([
+    ["mcp:weather", "mcp:weather"],
+    [
+      "mcp:data:image/png;base64,QUJD",
+      "sha256:8d192b14ab53526b16492e2a9328227a99fb6e33d638f246d2555d6ed07138fa",
+    ],
+  ])("preserves or hashes a provider tool grouping key: %s", (key, expected) => {
+    const item = {
+      ...toolItem("Done"),
+      toolSource: { key, name: "Weather", kind: "integration" as const },
+    };
+    const stripped = stripUnservedProviderTurnItemImageBytes(item);
+    expect(stripped.toolSource).toEqual({ ...item.toolSource, key: expected });
+    expect(item.toolSource.key).toBe(key);
+    expect(stripUnservedProviderTurnItemImageBytes(stripped)).toBe(stripped);
+  });
+
   it("strips image data URLs from provider session lastError and extensionStatuses", () => {
     const cleanStatus = { key: "ext:clean", text: "Ready" };
     const session: OrchestrationV2ProviderSession = {
@@ -918,7 +1191,10 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       capabilities: CodexProviderCapabilitiesV2,
       extensionStatuses: [
         cleanStatus,
-        { key: "ext:1", text: "Status data:image/png;base64,RVhUQ0FOQVJZ==" },
+        {
+          key: "ext:data:image/png;base64,QUJD",
+          text: "Status data:image/png;base64,RVhUQ0FOQVJZ==",
+        },
       ],
       createdAt: now,
       updatedAt: now,
@@ -929,7 +1205,10 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     expect(stripped.lastError).toBe("Err [image omitted]");
     expect(stripped.extensionStatuses).toEqual([
       cleanStatus,
-      { key: "ext:1", text: "Status [image omitted]" },
+      {
+        key: "sha256:2423151edb355bc565579846cdeeddffbd2482ac992bf9a4bc7c4857b53fab89",
+        text: "Status [image omitted]",
+      },
     ]);
     expect(stripped.extensionStatuses?.[0]).toBe(cleanStatus);
 
@@ -940,7 +1219,10 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     const strippedStatusOnly = stripProviderSessionImageBytes(statusOnlySession);
     expect(strippedStatusOnly.extensionStatuses).toEqual([
       cleanStatus,
-      { key: "ext:1", text: "Status [image omitted]" },
+      {
+        key: "sha256:2423151edb355bc565579846cdeeddffbd2482ac992bf9a4bc7c4857b53fab89",
+        text: "Status [image omitted]",
+      },
     ]);
     expect(stripProviderSessionImageBytes(strippedStatusOnly)).toBe(strippedStatusOnly);
   });

@@ -12508,7 +12508,101 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
-  it.effect("keeps a WebFetch snippet valid Unicode when cut", () =>
+  const webDisplayImageUrl = "data:image/png;base64,Q0xBVURFX1BBR0U=";
+  it.effect.each([
+    {
+      name: "WebFetch keeps the source and the text around an image",
+      tool: "WebFetch",
+      toolInput: { url: "https://acme.test/page", prompt: "Summarize" },
+      output: `Page intro ${webDisplayImageUrl} installation guide`,
+      patterns: ["https://acme.test/page"],
+      results: [
+        { url: "https://acme.test/page", snippet: "Page intro [image omitted] installation guide" },
+      ],
+    },
+    {
+      name: "WebFetch omits an image-valued link",
+      tool: "WebFetch",
+      toolInput: { url: webDisplayImageUrl },
+      output: "Ordinary page text",
+      patterns: ["[image omitted]"],
+      results: [{ snippet: "Ordinary page text" }],
+    },
+    {
+      name: "WebFetch scrubs before clipping and keeps the excerpt valid Unicode",
+      tool: "WebFetch",
+      toolInput: { url: "https://acme.test/page" },
+      output: `${"x".repeat(7955)} ${webDisplayImageUrl}🚀 page body extra page text carried beyond limit`,
+      patterns: ["https://acme.test/page"],
+      results: [
+        {
+          url: "https://acme.test/page",
+          snippet: `${"x".repeat(7955)} [image omitted]\n[data omitted] (8045 bytes)`,
+        },
+      ],
+    },
+    {
+      name: "WebFetch selects readable native result text",
+      tool: "WebFetch",
+      toolInput: { url: "https://acme.test/page" },
+      output: "Fetch completed",
+      structured: {
+        bytes: 84,
+        code: 200,
+        codeText: "OK",
+        result: `Native page ${webDisplayImageUrl} details`,
+        durationMs: 1,
+        url: "https://acme.test/page",
+      },
+      patterns: ["https://acme.test/page"],
+      results: [{ url: "https://acme.test/page", snippet: "Native page [image omitted] details" }],
+    },
+    {
+      name: "WebFetch strips binary parts before formatting a tool result",
+      tool: "WebFetch",
+      toolInput: { url: "https://acme.test/page" },
+      output: [
+        { type: "text", text: "Page text" },
+        { type: "image", source: { type: "base64", media_type: "image/png", data: "AQID" } },
+      ],
+      patterns: ["https://acme.test/page"],
+      results: [
+        {
+          url: "https://acme.test/page",
+          snippet:
+            '[{"type":"text","text":"Page text"},{"type":"image","source":{"type":"base64","media_type":"image/png","sizeBytes":3}}]',
+        },
+      ],
+    },
+    {
+      name: "WebSearch cleans the query and results",
+      tool: "WebSearch",
+      toolInput: { query: `images ${webDisplayImageUrl}` },
+      output: "Search completed",
+      structured: {
+        query: "images",
+        durationSeconds: 1,
+        results: [
+          {
+            tool_use_id: "search-native",
+            content: [
+              {
+                title: `An icon ${webDisplayImageUrl}`,
+                url: webDisplayImageUrl,
+                snippet: `Hit text ${webDisplayImageUrl}`,
+              },
+              { title: "A source", url: "https://acme.test/source" },
+            ],
+          },
+        ],
+      },
+      patterns: ["images [image omitted]"],
+      results: [
+        { title: "An icon [image omitted]", snippet: "Hit text [image omitted]" },
+        { title: "A source", url: "https://acme.test/source" },
+      ],
+    },
+  ])("normalizes the web display when $name", (testCase) =>
     Effect.gen(function* () {
       const harness = yield* makeWakeHarness;
       yield* harness.runtime.startTurn(
@@ -12537,8 +12631,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               {
                 type: "tool_use",
                 id: "fetch1",
-                name: "WebFetch",
-                input: { url: "https://acme.test/page", prompt: "Summarize" },
+                name: testCase.tool,
+                input: testCase.toolInput,
               },
             ],
             stop_reason: "tool_use",
@@ -12552,7 +12646,6 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           },
         }),
       );
-      // The 8,000-unit snippet cut lands between the rocket's two surrogates.
       yield* Queue.offer(
         harness.sdkMessages,
         claudeSdkFrame({
@@ -12566,10 +12659,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               {
                 type: "tool_result",
                 tool_use_id: "fetch1",
-                content: `${"x".repeat(7999)}\u{1F680} page body`,
+                content: testCase.output,
               },
             ],
           },
+          ...(testCase.structured === undefined ? {} : { tool_use_result: testCase.structured }),
         }),
       );
       yield* Queue.offer(
@@ -12586,9 +12680,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         .at(-1);
       assert.equal(item?.type, "web_search");
       if (item?.type !== "web_search") return;
-      assert.deepEqual(item.results, [
-        { url: "https://acme.test/page", snippet: "x".repeat(7999) },
-      ]);
+      assert.deepEqual(item.patterns, testCase.patterns);
+      assert.deepEqual(item.results, testCase.results);
     }).pipe(
       Effect.scoped,
       Effect.provide(
@@ -16750,6 +16843,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       },
       diffStr: undefined,
     },
+    {
+      case: "a failed Edit without a structured patch",
+      toolName: "Edit",
+      toolInput: { file_path: "/workspace/icon.svg", old_string: "old", new_string: "new" },
+      error: "Edit failed: data:image/png;base64,Q0xBVURFX0VESVQ=",
+      diffStr: "Edit failed: [image omitted]",
+    },
   ])("stores the diff panel patch for $case", (testCase) =>
     Effect.gen(function* () {
       const harness = yield* makeWakeHarness;
@@ -16798,14 +16898,19 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               {
                 type: "tool_result",
                 tool_use_id: toolUseId,
-                content: `The file ${testCase.toolInput.file_path} has been updated successfully.`,
+                content:
+                  testCase.error ??
+                  `The file ${testCase.toolInput.file_path} has been updated successfully.`,
+                ...(testCase.error === undefined ? {} : { is_error: true }),
               },
             ],
           },
           parent_tool_use_id: null,
           uuid: "00000000-0000-4000-8000-000000000794",
           session_id: WAKE_NATIVE_SESSION,
-          tool_use_result: testCase.toolUseResult,
+          ...(testCase.toolUseResult === undefined
+            ? {}
+            : { tool_use_result: testCase.toolUseResult }),
         }),
       );
       yield* Queue.offer(
@@ -16821,9 +16926,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       );
       assert.deepEqual(
         fileChange?.type === "turn_item.updated" && fileChange.turnItem.type === "file_change"
-          ? { diffStr: fileChange.turnItem.diffStr }
+          ? { diffStr: fileChange.turnItem.diffStr, status: fileChange.turnItem.status }
           : undefined,
-        { diffStr: testCase.diffStr },
+        {
+          diffStr: testCase.diffStr,
+          status: testCase.error === undefined ? "completed" : "failed",
+        },
       );
     }).pipe(
       Effect.provide(

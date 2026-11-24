@@ -76,6 +76,33 @@ describe("openCodeToolTurnItem", () => {
       results: [{ snippet: "Image: [image omitted]" }],
     });
     expect(item).not.toHaveProperty("results.0.url");
+
+    const longPage = "Page " + "p".repeat(8_000);
+    expect(
+      openCodeToolTurnItem(base, {
+        name: "webfetch",
+        input: { url: "https://example.test/page" },
+        output: longPage,
+        completedMetadata: undefined,
+      }),
+    ).toMatchObject({
+      results: [
+        {
+          url: "https://example.test/page",
+          snippet: `${longPage.slice(0, 7_972)}\n[data omitted] (8005 bytes)`,
+        },
+      ],
+    });
+
+    const code = `const image = "${url}";`;
+    expect(
+      openCodeToolTurnItem(base, {
+        name: "codesearch",
+        input: { query: "image" },
+        output: code,
+        completedMetadata: undefined,
+      }),
+    ).toMatchObject({ patterns: ["image"], results: [{ snippet: code }] });
   });
 
   it.each(["grep", "edit"])("omits failed %s output while keeping source previews", (name) => {
