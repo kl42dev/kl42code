@@ -1,6 +1,7 @@
 // Context tags are runtime singletons; drivers need multiple instances.
 import type {
   ActivePromptManagedSkillKind,
+  ContextPolicyCapability,
   ProviderConsumeResetCreditOutcome,
   AcpRegistryListSessionsResult,
   AcpRegistryListProvidersResult,
@@ -185,6 +186,11 @@ export interface ProviderDriver<Config, R = never, UsageR = never> {
   readonly defaultConfig: () => Config;
   /** Static declarations only. Config is absent when the registry cannot resolve it. */
   readonly getStaticCapabilities?: (config: Config | undefined) => ServerProviderCapabilities;
+  /** Qualifies or narrows a version-gated native claim using cached instance evidence. */
+  readonly assessNativeThreadContextPolicy?: (input: {
+    readonly snapshot: ServerProvider;
+    readonly declaration: Exclude<ContextPolicyCapability, { mode: "none" }>;
+  }) => typeof input.declaration | undefined;
   /** Failures become unavailable snapshots; never throw defects. */
   readonly create: (
     input: ProviderDriverCreateInput<Config>,

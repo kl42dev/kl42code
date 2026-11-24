@@ -66,7 +66,17 @@ describe("ServerProvider", () => {
           context: {
             usageReporting: "live",
             manualCompaction: true,
-            autoCompaction: { mode: "native", scope: "instance" },
+            autoCompaction: {
+              mode: "native",
+              scope: "instance",
+              threadPolicy: {
+                mode: "native",
+                thresholds: 2,
+                canDisableRoutine: true,
+                scope: "request",
+                applies: "nextRequest",
+              },
+            },
           },
           usage: {
             tokens: {
@@ -281,6 +291,22 @@ describe("resolveEnvironmentMachineKind", () => {
       resolveEnvironmentMachineKind({ environment: parsed, settings: decodeSettings({}) }),
     ).toBe("server");
   });
+});
+
+it("negotiates thread policy only when the owning environment advertises it", () => {
+  const decode = Schema.decodeUnknownSync(ExecutionEnvironmentDescriptor);
+  const descriptor = {
+    environmentId: "env-1",
+    label: "Box",
+    platform: { os: "linux", arch: "x64" },
+    serverVersion: "1.0.0",
+  } as const;
+  expect(decode({ ...descriptor, capabilities: {} }).capabilities).not.toHaveProperty(
+    "threadContextPolicy",
+  );
+  expect(
+    decode({ ...descriptor, capabilities: { threadContextPolicy: true } }).capabilities,
+  ).toHaveProperty("threadContextPolicy", true);
 });
 
 describe("OtlpEndpointCheckInput", () => {

@@ -3,6 +3,9 @@ import type { OrchestrationV2NativeChildWork } from "@t3tools/contracts";
 import type { OrchestrationV2HistoricalMessage } from "@t3tools/contracts";
 import {
   ChatAttachment,
+  type ContextPolicyAttachment,
+  type ContextPolicyCapability,
+  type ContextPolicySnapshot,
   CheckpointId,
   MessageId,
   ModelSelection,
@@ -640,7 +643,11 @@ export const ProviderAdapterV2Error = Schema.Union([
 ]);
 export type ProviderAdapterV2Error = typeof ProviderAdapterV2Error.Type;
 
-export interface ProviderAdapterV2OpenSessionInput {
+interface ProviderAdapterV2ContextPolicyInput {
+  readonly contextPolicy?: ContextPolicySnapshot;
+}
+
+export interface ProviderAdapterV2OpenSessionInput extends ProviderAdapterV2ContextPolicyInput {
   readonly continuationGeneration?: string;
   readonly threadId: ThreadId;
   readonly providerSessionId: ProviderSessionId;
@@ -659,7 +666,7 @@ export interface ProviderAdapterV2OpenSessionInput {
   ) => Effect.Effect<ProviderAdapterThreadAdmission | undefined, ProviderAdapterProtocolError>;
 }
 
-export interface ProviderAdapterV2EnsureThreadInput {
+export interface ProviderAdapterV2EnsureThreadInput extends ProviderAdapterV2ContextPolicyInput {
   readonly threadId: ThreadId;
   readonly title?: string;
   readonly modelSelection: ModelSelection;
@@ -669,7 +676,8 @@ export interface ProviderAdapterV2EnsureThreadInput {
   readonly forceNewNativeThread?: boolean;
 }
 
-export interface ProviderAdapterV2TurnInput {
+export interface ProviderAdapterV2TurnInput extends ProviderAdapterV2ContextPolicyInput {
+  readonly contextPolicyAttachment?: ContextPolicyAttachment;
   readonly appThread: OrchestrationV2AppThread;
   readonly threadId: ThreadId;
   readonly runId: RunId;
@@ -772,7 +780,7 @@ export interface ProviderAdapterV2RollbackThreadInput {
   readonly providerThreadTurns: ReadonlyArray<OrchestrationV2ProviderTurn>;
 }
 
-export interface ProviderAdapterV2ForkThreadInput {
+export interface ProviderAdapterV2ForkThreadInput extends ProviderAdapterV2ContextPolicyInput {
   readonly sourceProviderThread: OrchestrationV2ProviderThread;
   readonly sourceProviderTurns?: ReadonlyArray<OrchestrationV2ProviderTurn>;
   readonly providerTurnId?: ProviderTurnId;
@@ -856,6 +864,18 @@ type ReadInstructionOverrides = (
   threadId: ThreadId,
 ) => Effect.Effect<T3InstructionOverrides>;
 
+export interface ProviderAdapterV2ContextPolicyReopen {
+  /** Actual settings used at process open. Omit the key for native defaults. */
+  readonly launchKey: string | undefined;
+  /** Pure comparison of the settings the adapter would launch for this ordinary admission. */
+  readonly launchKeyFor: (input: {
+    readonly modelSelection: ModelSelection;
+    readonly contextPolicy?: ContextPolicySnapshot;
+  }) => string | undefined;
+  /** Positive native proof. Include independent background work and pending native requests. */
+  readonly isIdle: Effect.Effect<boolean, ProviderAdapterV2Error>;
+}
+
 export interface ProviderAdapterV2SessionRuntime {
   readonly readInstructionOverrides?: ReadInstructionOverrides;
   readonly instanceId: ProviderInstanceId;
@@ -864,6 +884,10 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly providerSession: OrchestrationV2ProviderSession;
   /** False keeps conversations alive when the provider cannot restore them after a restart. */
   readonly canResumeAfterRestart?: boolean;
+  /** Only an exclusively owned runtime can opt in to policy-triggered process reopens. */
+  readonly contextPolicyReopen?: ProviderAdapterV2ContextPolicyReopen;
+  /** Set by the session manager for the live process generation. */
+  readonly contextPolicyGeneration?: string;
   readonly events: Stream.Stream<ProviderAdapterV2Event, ProviderAdapterV2Error>;
   /** Manager runtimes broadcast independent subscriptions; adapters may expose only a single-consumer stream. */
   readonly subscribeEvents?: Effect.Effect<ProviderAdapterV2EventSubscription>;
@@ -889,14 +913,16 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly ensureThread: (
     input: ProviderAdapterV2EnsureThreadInput,
   ) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;
-  readonly resumeThread: (input: {
-    readonly providerThread: OrchestrationV2ProviderThread;
-    readonly threadId?: ThreadId;
-    readonly modelSelection?: ModelSelection;
-    readonly runtimePolicy?: ProviderAdapterV2RuntimePolicy;
-    /** The native session is the only copy of the thread's imported history: fail when it is gone. */
-    readonly importedNativeSession?: boolean;
-  }) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;
+  readonly resumeThread: (
+    input: ProviderAdapterV2ContextPolicyInput & {
+      readonly providerThread: OrchestrationV2ProviderThread;
+      readonly threadId?: ThreadId;
+      readonly modelSelection?: ModelSelection;
+      readonly runtimePolicy?: ProviderAdapterV2RuntimePolicy;
+      /** The native session is the only copy of the thread's imported history: fail when it is gone. */
+      readonly importedNativeSession?: boolean;
+    },
+  ) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;
   /** False means the native protocol explicitly does not support history injection. */
   readonly injectHistory?: (
     input: ProviderAdapterV2HistoricalContext & {
@@ -1006,6 +1032,8 @@ export class ProviderAdapterV2 extends Context.Service<
       OrchestrationV2ProviderCapabilities,
       ProviderAdapterV2Error
     >;
+    /** The same cached thread-policy declaration advertised in the instance snapshot. */
+    readonly threadContextPolicy?: Effect.Effect<ContextPolicyCapability | undefined>;
     readonly planSelectionTransition: (
       input: ProviderSelectionTransitionInput,
     ) => Effect.Effect<ProviderSelectionTransitionPlan, ProviderAdapterV2Error>;
