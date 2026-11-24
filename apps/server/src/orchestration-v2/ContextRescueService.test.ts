@@ -3582,3 +3582,124 @@ effectIt.effect(
       );
     }),
 );
+
+effectIt.effect(
+  "prepared-run.retry preserves rescue queue hold and details({ cut }) returns non-Soft inputText",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const service = yield* ContextRescue.ContextRescueService;
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+      const { threadId, events } = yield* makeThread("p3-2-retry-and-details", "promotion");
+      yield* sink.write({ events });
+
+      // 1. Pre-start details({ cut }) returns Promotion's preview inputText when Soft is unavailable,
+      //    and details({ cut, method }) selects a specific candidate method explicitly.
+      const preflight = yield* service.preflight({ threadId, route: "fresh" }, human);
+      const cut = requiredCut(preflight);
+      const cutDetails = yield* service.details({ threadId, cut }, human);
+      expect(yield* service.details({ threadId, cut, method: "promotion" }, human)).toEqual({
+        inputText: "Promotion replay preview",
+      });
+      expect(yield* service.details({ threadId, cut, method: "soft" }, human)).toEqual({});
+
+      // 2. prepared-run.retry must not clear queueHeld on queued runs while a rescue holds the queue.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("p3-2-defer-start"),
+        threadId,
+        messageId: MessageId.make("p3-2-defer-msg"),
+        text: "Deferred workspace preparation run",
+        attachments: [],
+        dispatchMode: { type: "defer_start", workspaceStrategy: { type: "root" } },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const preparedRun = (yield* projections.getThreadRecords(threadId, ["runs"])).runs.find(
+        (run) => run.userMessageId === MessageId.make("p3-2-defer-msg"),
+      )!;
+      expect(preparedRun.status).toBe("preparing");
+
+      yield* orchestrator.dispatch({
+        type: "prepared-run.fail",
+        commandId: CommandId.make("p3-2-defer-fail"),
+        threadId,
+        runId: preparedRun.id,
+        failure: {
+          class: "validation_error",
+          message: "Worktree setup failed",
+          code: null,
+          retryable: true,
+        },
+      });
+
+      // Start rescue so rescueStore holds the queue (latestExecutedRun is still preparedRun).
+      const rescueCut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+      yield* service.start(
+        { threadId, cut: rescueCut, requestId: CommandId.make("p3-2-rescue-start") },
+        human,
+      );
+      expect(yield* service.runOne()).toBe(true);
+      expect((yield* service.status({ threadId }, human))?.queueHeld).toBe(true);
+
+      // Queue a follow-up message while rescue holds the queue.
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("p3-2-queue-msg-cmd"),
+        threadId,
+        messageId: MessageId.make("p3-2-queue-msg"),
+        text: "Queued behind rescue hold",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const queuedBeforeRetry = (yield* projections.getThreadRecords(threadId, ["runs"])).runs.find(
+        (run) => run.userMessageId === MessageId.make("p3-2-queue-msg"),
+      )!;
+      expect(queuedBeforeRetry.status).toBe("queued");
+      expect(queuedBeforeRetry.queueHeld).toBe(true);
+
+      // Retry the failed workspace preparation: queued run must remain queueHeld: true!
+      yield* orchestrator.dispatch({
+        type: "prepared-run.retry",
+        commandId: CommandId.make("p3-2-defer-retry"),
+        threadId,
+        runId: preparedRun.id,
+      });
+      const queuedAfterRetry = (yield* projections.getThreadRecords(threadId, ["runs"])).runs.find(
+        (run) => run.id === queuedBeforeRetry.id,
+      )!;
+      const receiptId = (yield* service.status({ threadId }, human))!.id;
+      expect(yield* service.details({ threadId, receiptId, method: "promotion" }, human)).toEqual({
+        receiptId,
+        inputText: "Promotion replay preview",
+        seedText: "Fixture seed.",
+      });
+      expect({
+        cutDetails,
+        queueHeldAfterRetry: queuedAfterRetry.queueHeld,
+      }).toEqual({
+        cutDetails: { inputText: "Promotion replay preview" },
+        queueHeldAfterRetry: true,
+      });
+    }).pipe(
+      Effect.provide(
+        layerOrchestratorFixture({
+          plan: ({ order }) =>
+            Effect.succeed(
+              order.map((method) => ({
+                candidate: {
+                  method,
+                  disposition: method === "promotion" ? "available" : "unavailable",
+                  ...(method === "promotion" ? { targetSelection: selection } : {}),
+                },
+                ...(method === "promotion" ? { inputText: "Promotion replay preview" } : {}),
+              })),
+            ),
+        }),
+      ),
+    ),
+);

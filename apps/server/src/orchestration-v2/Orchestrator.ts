@@ -13541,8 +13541,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       payload: { ...state.run, status: "preparing", completedAt: null },
     });
     // Messages held when this preparation failed follow the run again. A hold
-    // from a later run (a stop, say) is not this failure's to release.
-    const failureOwnsQueue = latestExecutedRun(projection.runs)?.id === state.run.id;
+    // from a later run (a stop, say) or an active context rescue is not this
+    // failure's to release.
+    const rescueHeld = (yield* rescueStore
+      .readThread(command.threadId)
+      .pipe(mapDispatchError(command))).queueHeld;
+    const failureOwnsQueue = !rescueHeld && latestExecutedRun(projection.runs)?.id === state.run.id;
     for (const run of projection.runs) {
       if (!failureOwnsQueue || run.status !== "queued" || run.queueHeld !== true) continue;
       yield* emitEvent({

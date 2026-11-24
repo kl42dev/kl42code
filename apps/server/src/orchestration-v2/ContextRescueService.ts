@@ -1081,7 +1081,14 @@ const make = Effect.gen(function* () {
           cut.expiresAt <= DateTime.toEpochMillis(yield* DateTime.now)
         )
           return null;
-        const inputText = cut.plans.find(({ candidate }) => candidate.method === "soft")?.inputText;
+        const plan =
+          input.method !== undefined
+            ? cut.plans.find(({ candidate }) => candidate.method === input.method)
+            : (cut.plans.find(
+                ({ candidate, inputText }) =>
+                  candidate.disposition === "available" && inputText !== undefined,
+              ) ?? cut.plans.find(({ inputText }) => inputText !== undefined));
+        const inputText = plan?.inputText;
         return inputText === undefined ? {} : { inputText };
       }
       const current =
@@ -1090,9 +1097,15 @@ const make = Effect.gen(function* () {
           : yield* store.get(input.receiptId);
       const record = current?.record;
       if (record === undefined || record.receipt.threadId !== input.threadId) return null;
-      const inputText = record.plans.find(
-        ({ candidate }) => candidate.method === record.receipt.method,
-      )?.inputText;
+      const targetMethod = input.method ?? record.receipt.method;
+      const inputText =
+        targetMethod !== undefined
+          ? record.plans.find(({ candidate }) => candidate.method === targetMethod)?.inputText
+          : (record.plans.find(
+              ({ candidate, inputText }) =>
+                candidate.disposition === "available" && inputText !== undefined,
+            )?.inputText ??
+            record.plans.find(({ inputText }) => inputText !== undefined)?.inputText);
       const seedText =
         record.seed?.format === "text" && typeof record.seed.payload === "string"
           ? record.seed.payload
