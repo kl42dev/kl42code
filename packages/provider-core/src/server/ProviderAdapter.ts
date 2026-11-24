@@ -658,9 +658,15 @@ export interface ProviderThreadToolsObservation {
   readonly facts: ProviderThreadToolsFacts | undefined;
 }
 
+export type ReadWarmThreadTools = () => ProviderThreadToolsFacts | undefined;
+
 export interface ProviderAdapterV2OpenSessionInput {
   readonly continuationGeneration?: string;
   readonly observeThreadTools?: (sample: ProviderThreadToolsObservation) => void;
+  readonly observeConfiguredThreadTools?: (sample: {
+    readonly cwd: string;
+    readonly facts: ProviderThreadToolsFacts;
+  }) => ReadWarmThreadTools;
   readonly threadId: ThreadId;
   readonly providerSessionId: ProviderSessionId;
   readonly modelSelection: ModelSelection;

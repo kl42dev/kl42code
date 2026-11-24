@@ -6324,7 +6324,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
       inventory: ProviderCapabilityInventory;
       tools?: {
         readonly threadId: ThreadId;
-        readonly facts: ReturnType<typeof configuredThreadToolFacts>;
+        readonly read: ProviderAdapter.ReadWarmThreadTools;
       };
     }
   >();
@@ -6346,7 +6346,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
       const identity = yield* adapterOptions.inventoryIdentity ?? Effect.succeed("");
       const entry = inventories.get(cwd);
       return entry?.identity === identity && entry.tools?.threadId === threadId
-        ? entry.tools?.facts
+        ? entry.tools?.read()
         : undefined;
     }),
     publishedBackgroundWait: ClaudeProviderCapabilitiesV2.tools.supportsBackgroundWait === true,
@@ -14181,6 +14181,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                           };
                           const configuredFacts = configuredThreadToolFacts(trusted);
                           if (observationCwd !== null) {
+                            const read = input.observeConfiguredThreadTools?.({
+                              cwd: observationCwd,
+                              facts: configuredFacts,
+                            });
                             const cached = inventories.get(observationCwd);
                             inventories.delete(observationCwd);
                             inventories.set(observationCwd, {
@@ -14189,7 +14193,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                                 cached?.identity === inventoryIdentity
                                   ? cached.inventory
                                   : unknownCapabilityInventory(),
-                              tools: { threadId: turnInput.threadId, facts: configuredFacts },
+                              ...(read === undefined
+                                ? {}
+                                : { tools: { threadId: turnInput.threadId, read } }),
                             });
                             if (inventories.size > 32)
                               inventories.delete(inventories.keys().next().value!);

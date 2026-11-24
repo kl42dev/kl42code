@@ -2098,19 +2098,25 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
     {
       identity: string;
       inventory: ProviderCapabilityInventory;
-      tools: ReturnType<typeof codexThreadToolFacts>;
+      readTools?: ProviderAdapter.ReadWarmThreadTools;
     }
   >();
   const observeConfig = Effect.fn("CodexAdapterV2.observeConfig")(function* (
     cwd: string | null | undefined,
     config: unknown,
     identity: string,
+    observeTools: ProviderAdapter.ProviderAdapterV2OpenSessionInput["observeConfiguredThreadTools"],
   ) {
     if (!cwd) return;
     const checkedAt = DateTime.formatIso(yield* DateTime.now);
     inventories.delete(cwd);
     const inventory = codexConfigInventory(config, checkedAt);
-    inventories.set(cwd, { identity, inventory, tools: codexThreadToolFacts(config, checkedAt) });
+    const readTools = observeTools?.({ cwd, facts: codexThreadToolFacts(config, checkedAt) });
+    inventories.set(cwd, {
+      identity,
+      inventory,
+      ...(readTools === undefined ? {} : { readTools }),
+    });
     if (inventories.size > 32) inventories.delete(inventories.keys().next().value!);
   });
   const appServerAdapter = {
@@ -2129,7 +2135,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
     ) {
       const identity = yield* adapterOptions.inventoryIdentity ?? Effect.succeed("");
       const entry = inventories.get(cwd);
-      return entry?.identity === identity ? entry.tools : undefined;
+      return entry?.identity === identity ? entry.readTools?.() : undefined;
     }),
     publishedBackgroundWait: false,
     getCapabilities: Effect.fn("CodexAdapterV2.getCapabilities")(function () {
@@ -2331,7 +2337,16 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ...(cwd === null ? {} : { cwd }),
               includeLayers: false,
             })
-            .pipe(Effect.tap((response) => observeConfig(cwd, response.config, inventoryIdentity)));
+            .pipe(
+              Effect.tap((response) =>
+                observeConfig(
+                  cwd,
+                  response.config,
+                  inventoryIdentity,
+                  input.observeConfiguredThreadTools,
+                ),
+              ),
+            );
           const libraryServers = library?.threadMcpServers ?? [];
           const configured = yield* libraryServers.length > 0
             ? config
@@ -7883,7 +7898,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               .request("config/read", { cwd: turnInput.runtimePolicy.cwd, includeLayers: false })
               .pipe(
                 Effect.tap((response) =>
-                  observeConfig(turnInput.runtimePolicy.cwd, response.config, inventoryIdentity),
+                  observeConfig(
+                    turnInput.runtimePolicy.cwd,
+                    response.config,
+                    inventoryIdentity,
+                    input.observeConfiguredThreadTools,
+                  ),
                 ),
                 Effect.map((response) => response.config.model_reasoning_summary ?? undefined),
                 Effect.catch(() =>

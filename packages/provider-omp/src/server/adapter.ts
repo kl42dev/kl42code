@@ -541,7 +541,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
     {
       readonly threadId: ThreadId;
       readonly inventory: ProviderCapabilityInventory;
-      readonly tools: ReturnType<typeof configuredThreadToolFacts>;
+      readonly readTools?: ProviderAdapter.ReadWarmThreadTools;
     }
   >();
   return ProviderAdapter.ProviderAdapterV2.of({
@@ -554,7 +554,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       (cwd: string, threadId?: ThreadId) =>
         Effect.sync(() => {
           const sample = inventories.get(cwd);
-          return sample?.threadId === threadId ? sample?.tools : undefined;
+          return sample?.threadId === threadId ? sample?.readTools?.() : undefined;
         }),
     ),
     publishedBackgroundWait: false,
@@ -616,11 +616,12 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           ? undefined
           : configuredThreadToolFacts(projectedInventory);
       if (projectedInventory !== undefined && configuredTools !== undefined) {
+        const readTools = input.observeConfiguredThreadTools?.({ cwd, facts: configuredTools });
         inventories.delete(cwd);
         inventories.set(cwd, {
           threadId: input.threadId,
           inventory: projectedInventory,
-          tools: configuredTools,
+          ...(readTools === undefined ? {} : { readTools }),
         });
         if (inventories.size > 32) inventories.delete(inventories.keys().next().value!);
       }

@@ -2510,6 +2510,7 @@ it.effect(
       const facts = {
         mcp: { coverage: "observed", servers: [{ ordinal: 1, state: "ready", name: "Trusted" }] },
       } as const;
+      let observeConfigured: ProviderAdapter.ProviderAdapterV2OpenSessionInput["observeConfiguredThreadTools"];
       yield* Effect.gen(function* () {
         const eventSink = yield* EventSink.EventSinkV2;
         const idAllocator = yield* IdAllocator.IdAllocatorV2;
@@ -2551,6 +2552,19 @@ it.effect(
             instanceId: ProviderInstanceId.make("different-instance"),
           }),
         );
+        assert.isDefined(observeConfigured);
+        const firstConfigured = observeConfigured!({ cwd: policy.cwd, facts });
+        assert.deepEqual(firstConfigured(), facts);
+        const currentConfigured = observeConfigured!({ cwd: policy.cwd, facts });
+        assert.isUndefined(firstConfigured());
+        assert.deepEqual(currentConfigured(), facts);
+        for (let index = 0; index < 256; index += 1) {
+          observeConfigured!({ cwd: `/other-checkout/${index}`, facts });
+        }
+        assert.isUndefined(currentConfigured());
+        const evicted = yield* manager.peekThreadToolsAttachment(input);
+        assert.equal(evicted?.incarnation, first?.incarnation);
+        assert.isUndefined(evicted?.facts);
         yield* manager.close(providerSessionId);
         assert.isUndefined(yield* manager.peekThreadToolsAttachment(input));
         yield* manager.open(open);
@@ -2562,14 +2576,15 @@ it.effect(
             state,
             idleTimeoutMs: 1_000,
             beforeOpen: (input) =>
-              Effect.sync(() =>
+              Effect.sync(() => {
+                observeConfigured = input.observeConfiguredThreadTools;
                 input.observeThreadTools?.({
                   threadId,
                   providerThreadId: native,
                   cwd: policy.cwd,
                   facts,
-                }),
-              ),
+                });
+              }),
           }),
         ),
       );

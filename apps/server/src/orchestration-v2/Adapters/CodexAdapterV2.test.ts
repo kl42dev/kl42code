@@ -565,6 +565,10 @@ describe("CodexAdapterV2 Library projection", () => {
         providerSessionId: ProviderSessionId.make("provider-session-library"),
         modelSelection: CODEX_TEST_MODEL_SELECTION,
         runtimePolicy: libraryPolicy("k1"),
+        observeConfiguredThreadTools:
+          ({ facts }) =>
+          () =>
+            facts,
       });
       yield* runtime.ensureThread({
         threadId: libraryThread,

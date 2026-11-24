@@ -257,6 +257,14 @@ interface InstructionSessionContext {
   readonly overrides?: T3InstructionOverrides;
 }
 
+type ToolsObservation =
+  | { readonly kind: "live"; readonly sample: ProviderAdapter.ProviderThreadToolsObservation }
+  | {
+      readonly kind: "configured";
+      readonly version: symbol;
+      readonly facts: ProviderAdapter.ProviderThreadToolsFacts;
+    };
+
 interface ToolsAttachmentIncarnation {
   readonly incarnation: number;
   readonly loadedKey?: string;
@@ -657,18 +665,40 @@ export const layerWithOptions = (
       const sessions = yield* Ref.make(new Map<string, LiveSessionEntry>());
       const reusedCredentials = new WeakSet<McpProviderSessionConfig>();
       let toolsIncarnation = 0;
-      const threadToolFacts = new Map<string, ProviderAdapter.ProviderThreadToolsObservation>();
-      const toolFactsKey = (generation: string, threadId: ThreadId) => `${generation}\0${threadId}`;
+      const threadToolFacts = new Map<string, ToolsObservation>();
+      const toolFactsKey = (generation: string, threadId: ThreadId) =>
+        `live\0${generation}\0${threadId}`;
+      const rememberToolFacts = (key: string, value: ToolsObservation) => {
+        threadToolFacts.delete(key);
+        threadToolFacts.set(key, value);
+        const oldest = threadToolFacts.keys().next();
+        if (threadToolFacts.size > 256 && !oldest.done) threadToolFacts.delete(oldest.value);
+      };
       const observeThreadTools = (
         generation: string,
         sample: ProviderAdapter.ProviderThreadToolsObservation,
       ) => {
         const key = toolFactsKey(generation, sample.threadId);
-        threadToolFacts.delete(key);
-        if (sample.facts === undefined) return;
-        threadToolFacts.set(key, sample);
-        const oldest = threadToolFacts.keys().next();
-        if (threadToolFacts.size > 256 && !oldest.done) threadToolFacts.delete(oldest.value);
+        if (sample.facts === undefined) threadToolFacts.delete(key);
+        else rememberToolFacts(key, { kind: "live", sample });
+      };
+      const configuredToolsReader =
+        (key: string, version: symbol): ProviderAdapter.ReadWarmThreadTools =>
+        () => {
+          const current = threadToolFacts.get(key);
+          if (current?.kind !== "configured" || current.version !== version) return undefined;
+          rememberToolFacts(key, current);
+          return current.facts;
+        };
+      const observeConfiguredThreadTools = (
+        instanceId: ProviderInstanceId,
+        cwd: string,
+        facts: ProviderAdapter.ProviderThreadToolsFacts,
+      ) => {
+        const key = `configured\0${instanceId}\0${cwd}`;
+        const version = Symbol();
+        rememberToolFacts(key, { kind: "configured", version, facts });
+        return configuredToolsReader(key, version);
       };
       // Retry per released entry; reusing ids must not lose cleanup for earlier threads.
       const releaseRecordRetries = yield* FiberSet.make();
@@ -3450,7 +3480,14 @@ export const layerWithOptions = (
             config?.providerSessionId === current.mcpCredentialIdByThread.get(threadId)
               ? config
               : undefined;
-          const facts = threadToolFacts.get(toolFactsKey(entry.continuationGeneration, threadId));
+          const observationKey = toolFactsKey(entry.continuationGeneration, threadId);
+          const observation = threadToolFacts.get(observationKey);
+          const sample = observation?.kind === "live" ? observation.sample : undefined;
+          const matched =
+            cwd !== null &&
+            sample?.cwd === cwd &&
+            (sample.providerThreadId === undefined || sample.providerThreadId === providerThreadId);
+          if (matched && observation !== undefined) rememberToolFacts(observationKey, observation);
           return {
             incarnation: attachment.incarnation,
             driver: entry.runtime.driver,
@@ -3461,12 +3498,7 @@ export const layerWithOptions = (
                 ? ownConfig.providerSessionId
                 : undefined,
             capabilities: ownConfig?.capabilities,
-            facts:
-              cwd !== null &&
-              facts?.cwd === cwd &&
-              (facts.providerThreadId === undefined || facts.providerThreadId === providerThreadId)
-                ? facts.facts
-                : undefined,
+            facts: matched ? sample?.facts : undefined,
           };
         });
 
@@ -3600,6 +3632,8 @@ export const layerWithOptions = (
                     continuationGeneration,
                     observeThreadTools: (sample) =>
                       observeThreadTools(continuationGeneration, sample),
+                    observeConfiguredThreadTools: ({ cwd, facts }) =>
+                      observeConfiguredThreadTools(input.modelSelection.instanceId, cwd, facts),
                     threadId: input.threadId,
                     providerSessionId: input.providerSessionId,
                     modelSelection: input.modelSelection,
