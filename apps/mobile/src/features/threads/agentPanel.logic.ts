@@ -51,6 +51,19 @@ const mobileThreadTools = createEnvironmentThreadToolsAtoms(connectionAtomRuntim
       (entry) => entry?.projection ?? null,
     ).pipe(Atom.setIdleTTL(0)),
   threadShellAtom: environmentThreadShells.quietThreadShellAtom,
+  peekWarmThreadStructure: (ref, registry) => {
+    const stateAtom = environmentThreads.stateAtom(ref.environmentId, ref.threadId);
+    if (!registry.getNodes().has(stateAtom)) return null;
+    return registry.get(environmentThreadDetails.quietThreadAtom(ref))?.projection ?? null;
+  },
+  archivedThreadRowAtom: (ref) =>
+    Atom.map(
+      environmentShell.stateValueAtom(ref.environmentId),
+      (state) =>
+        Option.getOrNull(state.snapshot)?.archivedThreads.find(
+          (candidate) => candidate.id === ref.threadId,
+        ) ?? null,
+    ).pipe(Atom.setIdleTTL(0)),
   threadSequenceAtom: environmentThreadDetails.sequenceAtom,
   shellSequenceAtom: (environmentId) =>
     Atom.map(

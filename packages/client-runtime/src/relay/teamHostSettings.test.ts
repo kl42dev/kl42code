@@ -1,5 +1,6 @@
 import {
   AuthOrchestrationReadScope,
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   EventId,
   MessageId,
@@ -15,12 +16,15 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ThreadStreamItem,
+  type ServerConfig,
+  type ServerConfigStreamEvent,
   type ThreadToolsReadInput,
   type ThreadToolsSnapshot,
   type ToolkitPolicySummary,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Equal from "effect/Equal";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -572,9 +576,14 @@ describe("team host settings", () => {
           typeof AuthOrchestrationReadScope | "orchestration:operate"
         >;
         readonly capabilities: Record<string, unknown>;
+        readonly settings?: ServerConfig["settings"];
         readonly expiresAtEpochMs: number;
         readonly shellItems?: Queue.Queue<OrchestrationV2ShellStreamItem>;
         readonly threadItems?: Queue.Queue<OrchestrationV2ThreadStreamItem>;
+        readonly configEvents?: Queue.Queue<ServerConfigStreamEvent>;
+        readonly onSubscribeShell?: () => void;
+        readonly onSubscribeThread?: (input: { readonly threadId: ThreadId }) => void;
+        readonly onSubscribeServerConfig?: (input: unknown) => void;
         readonly leaseEnded: Deferred.Deferred<never, ConnectionTransientError>;
         readonly opened: Deferred.Deferred<{
           readonly session: RpcSession;
@@ -588,9 +597,14 @@ describe("team host settings", () => {
           typeof AuthOrchestrationReadScope | "orchestration:operate"
         >;
         readonly capabilities?: Record<string, unknown>;
+        readonly settings?: ServerConfig["settings"];
         readonly expiresAtEpochMs?: number;
         readonly shellItems?: Queue.Queue<OrchestrationV2ShellStreamItem>;
         readonly threadItems?: Queue.Queue<OrchestrationV2ThreadStreamItem>;
+        readonly configEvents?: Queue.Queue<ServerConfigStreamEvent>;
+        readonly onSubscribeShell?: () => void;
+        readonly onSubscribeThread?: (input: { readonly threadId: ThreadId }) => void;
+        readonly onSubscribeServerConfig?: (input: unknown) => void;
       }) {
         const leaseEnded = yield* Deferred.make<never, ConnectionTransientError>();
         const opened = yield* Deferred.make<{
@@ -601,9 +615,20 @@ describe("team host settings", () => {
         yield* Queue.offer(nextLeases, {
           permissions: config.permissions,
           capabilities: config.capabilities ?? { threadToolsReadVersion: 1 },
+          ...(config.settings === undefined ? {} : { settings: config.settings }),
           expiresAtEpochMs: config.expiresAtEpochMs ?? 60_000,
           ...(config.shellItems === undefined ? {} : { shellItems: config.shellItems }),
           ...(config.threadItems === undefined ? {} : { threadItems: config.threadItems }),
+          ...(config.configEvents === undefined ? {} : { configEvents: config.configEvents }),
+          ...(config.onSubscribeShell === undefined
+            ? {}
+            : { onSubscribeShell: config.onSubscribeShell }),
+          ...(config.onSubscribeThread === undefined
+            ? {}
+            : { onSubscribeThread: config.onSubscribeThread }),
+          ...(config.onSubscribeServerConfig === undefined
+            ? {}
+            : { onSubscribeServerConfig: config.onSubscribeServerConfig }),
           leaseEnded,
           opened,
         });
@@ -683,22 +708,34 @@ describe("team host settings", () => {
               };
               const session: RpcSession = {
                 client: {
-                  [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: () =>
-                    queued.shellItems === undefined
+                  [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: () => {
+                    queued.onSubscribeShell?.();
+                    return queued.shellItems === undefined
                       ? Stream.never
-                      : Stream.fromQueue(queued.shellItems),
-                  [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: () =>
-                    queued.threadItems === undefined
+                      : Stream.fromQueue(queued.shellItems);
+                  },
+                  [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: (input: {
+                    readonly threadId: ThreadId;
+                  }) => {
+                    queued.onSubscribeThread?.(input);
+                    return queued.threadItems === undefined
                       ? Stream.never
-                      : Stream.fromQueue(queued.threadItems),
+                      : Stream.fromQueue(queued.threadItems);
+                  },
                   ...(options?.rpcReadThreadTools === undefined
                     ? {}
                     : { [THREAD_TOOLS_READ_METHOD]: options.rpcReadThreadTools }),
                 } as unknown as RpcSession["client"],
                 initialConfig: Effect.succeed({
                   environment: { capabilities: queued.capabilities },
+                  ...(queued.settings === undefined ? {} : { settings: queued.settings }),
                 } as never),
-                subscribeServerConfig: () => Stream.never,
+                subscribeServerConfig: (input?: unknown) => {
+                  queued.onSubscribeServerConfig?.(input);
+                  return queued.configEvents === undefined
+                    ? Stream.never
+                    : Stream.fromQueue(queued.configEvents);
+                },
                 ready: Effect.void,
                 probe: Effect.void,
                 inboundFrames: Effect.succeed(0),
@@ -1911,6 +1948,165 @@ describe("team host settings", () => {
         );
         expect(settled._tag).toBe("Some");
         expect(reads).toBe(3);
+      }),
+  );
+
+  it.effect(
+    "reuses the session config stream and warm shell lineage on Team Host expansion with zero extra durable subscriptions",
+    () =>
+      Effect.gen(function* () {
+        const ownerId = v2ThreadId;
+        const intermediateId = ThreadId.make("team-cost-intermediate");
+        const grandchildId = ThreadId.make("team-cost-grandchild");
+        const sessionServerConfigInput = {
+          environmentThemes: true,
+          usageLimitSources: true,
+          providerCatalogsOnDemand: true,
+        };
+
+        const shellItems = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
+        const threadItems = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+        const configEvents = yield* Queue.unbounded<ServerConfigStreamEvent>();
+
+        let subscribeShellCount = 0;
+        const subscribeThreadIds: Array<ThreadId> = [];
+        const subscribeServerConfigInputs: Array<unknown> = [];
+        let extraUpstreamConfigSubscriptions = 0;
+        const toolsReadThreadIds: Array<ThreadId> = [];
+
+        const { registry, settings, queueLease, when } = yield* setupRealTeamHostTools({
+          readThreadTools: ({ threadId }) =>
+            Effect.sync(() => {
+              toolsReadThreadIds.push(threadId);
+              return {
+                status: "ready" as const,
+                snapshot: {
+                  ...threadToolsReadFixtures.teamViewer.state.snapshot,
+                  threadId,
+                  sampledAt: 1_700_000_400_000 + toolsReadThreadIds.length * 1_000,
+                },
+              };
+            }),
+        });
+        yield* queueLease({
+          permissions: viewerAccess.permissions,
+          capabilities: { threadToolsReadVersion: 1, issues: true, pullRequests: true },
+          settings: DEFAULT_SERVER_SETTINGS,
+          shellItems,
+          threadItems,
+          configEvents,
+          onSubscribeShell: () => {
+            subscribeShellCount += 1;
+          },
+          onSubscribeThread: ({ threadId }) => {
+            subscribeThreadIds.push(threadId);
+          },
+          onSubscribeServerConfig: (input) => {
+            subscribeServerConfigInputs.push(input);
+            // Matches RpcSession.subscribeServerConfig(input = serverConfigInput):
+            // only omitted input or an exact match reuses the existing multicast stream.
+            if (input !== undefined && !Equal.equals(input, sessionServerConfigInput)) {
+              extraUpstreamConfigSubscriptions += 1;
+            }
+          },
+        });
+
+        const listed = (yield* when((view) => view.status === "ready" && view.rows.length === 1))
+          .rows[0]!;
+        yield* Effect.promise(() => settings.connect(registry, listed.target));
+        const row = (yield* when((view) => view.rows[0]?.phase === "connected")).rows[0]!;
+        const workspace = settings.workspace(registry, row)!;
+
+        const intermediateShell = {
+          ...v2ThreadShell,
+          id: intermediateId,
+          title: "Cold intermediate native child",
+          creationSource: "provider" as const,
+          lineage: {
+            rootThreadId: ownerId,
+            parentThreadId: ownerId,
+            relationshipToParent: "subagent" as const,
+          },
+        };
+        const grandchildShell = {
+          ...v2ThreadShell,
+          id: grandchildId,
+          title: "Open native grandchild",
+          creationSource: "provider" as const,
+          lineage: {
+            rootThreadId: ownerId,
+            parentThreadId: intermediateId,
+            relationshipToParent: "subagent" as const,
+          },
+        };
+
+        yield* Queue.offer(shellItems, {
+          kind: "snapshot",
+          snapshot: {
+            ...v2ShellSnapshot,
+            snapshotSequence: 10,
+            threads: [v2ThreadShell, intermediateShell, grandchildShell],
+          },
+        });
+        yield* Queue.offer(threadItems, {
+          kind: "snapshot",
+          snapshotSequence: 10,
+          projection: {
+            ...v2Projection,
+            thread: {
+              ...v2Projection.thread,
+              id: grandchildId,
+              title: grandchildShell.title,
+              creationSource: "provider",
+              lineage: grandchildShell.lineage,
+            },
+          },
+        });
+
+        yield* AtomRegistry.mount(registry, workspace.shell);
+        yield* AtomRegistry.mount(registry, workspace.thread(grandchildId));
+        yield* AtomRegistry.toStream(registry, workspace.shell).pipe(
+          Stream.filter(
+            (result) => result._tag === "Success" && (result.value?.threads.length ?? 0) === 3,
+          ),
+          Stream.runHead,
+        );
+        expect(subscribeShellCount).toBe(1);
+        expect(subscribeThreadIds).toEqual([grandchildId]);
+
+        // Expanding Tools on the native grandchild must issue 1 read for ownerId and 0 new durable subscriptions.
+        const toolsAtom = workspace.tools(grandchildId, true);
+        yield* AtomRegistry.mount(registry, toolsAtom);
+        yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+          Stream.filter((state) => state.status === "ready"),
+          Stream.runHead,
+        );
+        expect(toolsReadThreadIds).toEqual([ownerId]);
+        expect(subscribeShellCount).toBe(1);
+        expect(subscribeThreadIds).toEqual([grandchildId]);
+        expect(subscribeServerConfigInputs).toEqual([undefined]);
+        expect(extraUpstreamConfigSubscriptions).toBe(0);
+
+        // Live settings change on the reused session config stream invalidates and refetches Tools.
+        yield* Queue.offer(configEvents, {
+          version: 1,
+          type: "settingsUpdated",
+          payload: {
+            settings: {
+              ...DEFAULT_SERVER_SETTINGS,
+              enableAgentBrowserAccess: !DEFAULT_SERVER_SETTINGS.enableAgentBrowserAccess,
+            },
+          },
+        });
+        yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+          Stream.filter(
+            (state) => state.status === "ready" && state.snapshot.sampledAt === 1_700_000_402_000,
+          ),
+          Stream.runHead,
+        );
+        expect(toolsReadThreadIds).toEqual([ownerId, ownerId]);
+        expect(extraUpstreamConfigSubscriptions).toBe(0);
+        expect(subscribeThreadIds).toEqual([grandchildId]);
       }),
   );
 });

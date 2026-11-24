@@ -24,9 +24,11 @@ import type { TeamHostProfile } from "@t3tools/contracts/teamHostAccess";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -53,6 +55,10 @@ import {
 } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import type { EnvironmentThreadShell, ThreadStructure } from "./models.ts";
+import {
+  applyServerConfigProjection,
+  type ServerConfigProjection,
+} from "./serverConfigProjection.ts";
 import {
   environmentSessionGenerationAtom,
   followStreamInEnvironment,
@@ -551,10 +557,10 @@ type AttachmentProjectionSlice = {
   >;
 };
 
-type AttachmentShellSlice = Pick<
-  EnvironmentThreadShell,
-  "activeProviderThreadId" | "providerInstanceId"
->;
+type AttachmentShellSlice = {
+  readonly activeProviderThreadId: EnvironmentThreadShell["activeProviderThreadId"];
+  readonly providerInstanceId: EnvironmentThreadShell["providerInstanceId"] | null;
+};
 
 function sessionLifecyclePhase(
   status: ThreadStructure["providerSessions"][number]["status"],
@@ -1290,6 +1296,13 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
     ) => Atom.Atom<AsyncResult.AsyncResult<AuthSessionState, unknown>>;
     readonly threadStructureAtom: (ref: ScopedThreadRef) => Atom.Atom<ThreadStructure | null>;
     readonly threadShellAtom: (ref: ScopedThreadRef) => Atom.Atom<EnvironmentThreadShell | null>;
+    readonly peekWarmThreadStructure?: (
+      ref: ScopedThreadRef,
+      registry: AtomRegistry.AtomRegistry,
+    ) => ThreadStructure | null;
+    readonly archivedThreadRowAtom?: (
+      ref: ScopedThreadRef,
+    ) => Atom.Atom<ThreadToolsLineageLookupRow | null>;
     readonly threadSequenceAtom?: (ref: ScopedThreadRef) => Atom.Atom<number>;
     readonly shellSequenceAtom?: (environmentId: EnvironmentId) => Atom.Atom<number>;
     readonly read?: ThreadToolsReadFn;
@@ -1385,15 +1398,37 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
     Atom.make(0).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tools:receipt:${key}`)),
   );
 
+  const readStructure = (
+    get: { <A>(atom: Atom.Atom<A>): A; readonly registry: AtomRegistry.AtomRegistry },
+    ref: ScopedThreadRef,
+    allowColdDetail: boolean,
+  ): ThreadStructure | null => {
+    if (allowColdDetail) {
+      return get(options.threadStructureAtom(ref));
+    }
+    if (options.peekWarmThreadStructure !== undefined) {
+      return options.peekWarmThreadStructure(ref, get.registry);
+    }
+    const structureAtom = options.threadStructureAtom(ref);
+    return get.registry.getNodes().has(structureAtom) ? get(structureAtom) : null;
+  };
+
   const summaryAtomFamily = Atom.family((key: string) => {
-    const separator = key.indexOf("\u0000");
-    const environmentId = key.slice(0, separator) as EnvironmentId;
-    const threadId = key.slice(separator + 1) as ThreadId;
+    const firstSep = key.indexOf("\u0000");
+    const lastSep = key.lastIndexOf("\u0000");
+    const environmentId = key.slice(0, firstSep) as EnvironmentId;
+    const threadId = key.slice(firstSep + 1, lastSep) as ThreadId;
+    const allowColdDetail = key.slice(lastSep + 1) === "self";
     const ref: ScopedThreadRef = { environmentId, threadId };
     let tracker = INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER;
     return Atom.make((get): ToolkitPolicySummaryObservation => {
-      const projection = get(options.threadStructureAtom(ref));
+      const projection = readStructure(get, ref, allowColdDetail);
       const shell = get(options.threadShellAtom(ref));
+      const archivedRow =
+        shell === null && options.archivedThreadRowAtom !== undefined
+          ? get(options.archivedThreadRowAtom(ref))
+          : null;
+      const shellSource = shell?.source ?? archivedRow;
       // Read sequences non-reactively via `get.once` so streaming ticks never churn the observer.
       const detailSequence =
         projection === null
@@ -1402,15 +1437,17 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
               ? get.once(options.threadSequenceAtom(ref))
               : undefined) ?? (projection as { readonly sequence?: number }).sequence);
       const shellSequence =
-        shell === null
+        shellSource === null
           ? undefined
           : ((options.shellSequenceAtom !== undefined
               ? get.once(options.shellSequenceAtom(environmentId))
-              : undefined) ?? (shell as { readonly sequence?: number }).sequence);
+              : undefined) ??
+            (shell as { readonly sequence?: number } | null)?.sequence ??
+            (archivedRow as { readonly sequence?: number } | null)?.sequence);
       tracker = advanceToolkitPolicySummaryTracker(tracker, {
         detail:
           projection === null ? null : { source: projection.thread, sequence: detailSequence },
-        shell: shell === null ? null : { source: shell.source, sequence: shellSequence },
+        shell: shellSource === null ? null : { source: shellSource, sequence: shellSequence },
       });
       return tracker.observation;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tools:summary:${key}`));
@@ -1429,42 +1466,79 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
       const transport = AsyncResult.getOrElse(get(transportAtom), () => "unknown" as const);
       const lookupRow = (id: ThreadId) => {
         const ref: ScopedThreadRef = { environmentId, threadId: id };
-        const structure = get(options.threadStructureAtom(ref));
+        const structure = readStructure(get, ref, id === threadId);
         const shell = get(options.threadShellAtom(ref));
-        return structure?.thread ?? shell?.source ?? null;
+        const archived =
+          shell === null && options.archivedThreadRowAtom !== undefined
+            ? get(options.archivedThreadRowAtom(ref))
+            : null;
+        return structure?.thread ?? shell?.source ?? archived ?? null;
       };
       const target = resolveThreadToolsTarget(threadId, lookupRow);
       const targetThreadId = target.kind === "owning_thread" ? target.targetThreadId : threadId;
       const targetRef: ScopedThreadRef = { environmentId, threadId: targetThreadId };
+      const targetIsSelf = targetThreadId === threadId;
       const projection =
-        target.kind === "unattributable" ? null : get(options.threadStructureAtom(targetRef));
+        target.kind === "unattributable" ? null : readStructure(get, targetRef, targetIsSelf);
       const shell =
         target.kind === "unattributable" ? null : get(options.threadShellAtom(targetRef));
+      const archivedTarget =
+        target.kind === "unattributable" ||
+        shell !== null ||
+        options.archivedThreadRowAtom === undefined
+          ? null
+          : get(options.archivedThreadRowAtom(targetRef));
       const policyReceiptGeneration = get(
         receiptGenerationAtom(`${environmentId}\u0000${targetThreadId}`),
       );
       const summaryObservation =
         target.kind === "unattributable"
           ? EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION
-          : get(summaryAtomFamily(`${environmentId}\u0000${targetThreadId}`));
+          : get(
+              summaryAtomFamily(
+                `${environmentId}\u0000${targetThreadId}\u0000${targetIsSelf ? "self" : "warm"}`,
+              ),
+            );
       const capability: ThreadToolsDirectContext["capability"] =
         serverConfig === null
           ? "unknown"
           : supportsThreadToolsRead(serverConfig.environment.capabilities)
             ? "supported"
             : "unsupported";
-      const projectId = projection?.thread.projectId ?? shell?.projectId ?? null;
+      const projectId =
+        projection?.thread.projectId ??
+        shell?.projectId ??
+        (archivedTarget as { readonly projectId?: ProjectId } | null)?.projectId ??
+        null;
       const attachmentGeneration = selectThreadAttachmentGeneration(
         projection?.thread,
-        shell?.source,
+        shell?.source ?? archivedTarget,
       );
+      const shellAttachment =
+        shell ??
+        (archivedTarget === null
+          ? null
+          : {
+              activeProviderThreadId:
+                (
+                  archivedTarget as {
+                    readonly activeProviderThreadId?: EnvironmentThreadShell["activeProviderThreadId"];
+                  }
+                ).activeProviderThreadId ?? null,
+              providerInstanceId:
+                (
+                  archivedTarget as {
+                    readonly providerInstanceId?: EnvironmentThreadShell["providerInstanceId"];
+                  }
+                ).providerInstanceId ?? null,
+            });
       return {
         capability,
         grant,
         grantGeneration,
         transportConnected: transport !== "disconnected",
         target,
-        attachmentSignature: deriveThreadToolsAttachmentSignature(projection, shell),
+        attachmentSignature: deriveThreadToolsAttachmentSignature(projection, shellAttachment),
         ...(attachmentGeneration === undefined ? {} : { attachmentGeneration }),
         summary: summaryObservation.summary,
         summaryVersionKey: summaryObservation.versionKey,
@@ -1501,7 +1575,7 @@ export function createEnvironmentThreadToolsAtoms<R, E>(
   return {
     directAtom: atoms.directAtom,
     summaryAtom: (ref: ScopedThreadRef): Atom.Atom<ToolkitPolicySummaryObservation> =>
-      summaryAtomFamily(`${ref.environmentId}\u0000${ref.threadId}`),
+      summaryAtomFamily(`${ref.environmentId}\u0000${ref.threadId}\u0000self`),
     /** Hook for Package E.1: invalidate an expanded Tools read after a Set/Reset receipt commits. */
     invalidateThread: (registry: AtomRegistry.AtomRegistry, ref: ScopedThreadRef) => {
       registry.update(
@@ -1700,24 +1774,63 @@ export function createTeamHostThreadToolsAtoms<R, E>(
               return Stream.succeed<TeamHostLeaseSessionInfo>({ kind: "unavailable" });
             }
             const config = configRace.value.value;
-            const capabilities: ThreadToolsReadCapabilities = Option.getOrElse(
-              decodeReadCapabilities(config.environment.capabilities),
-              (): ThreadToolsReadCapabilities => ({}),
+            const initialProjection: ServerConfigProjection = {
+              config,
+              latestEvent: { version: 1, type: "snapshot", config },
+              source: "live",
+            };
+            // Omit input so RpcSession reuses the connection layer's existing config stream.
+            const liveConfigUpdates = session.subscribeServerConfig().pipe(
+              Stream.scan(
+                (): Option.Option<ServerConfigProjection> => Option.some(initialProjection),
+                (current, event) => applyServerConfigProjection(current, event),
+              ),
+              Stream.filterMap((projection) =>
+                Option.isSome(projection)
+                  ? Result.succeed(projection.value.config)
+                  : Result.failVoid,
+              ),
+              Stream.catchCause(() => Stream.empty),
             );
-            return Stream.concat(
-              Stream.succeed<TeamHostLeaseSessionInfo>({
+            const readyStream = Stream.concat(
+              Stream.succeed(config),
+              Stream.concat(liveConfigUpdates, Stream.never),
+            ).pipe(
+              Stream.changesWith((left, right) => {
+                const leftCaps = Option.getOrElse(
+                  decodeReadCapabilities(left.environment.capabilities),
+                  (): ThreadToolsReadCapabilities => ({}),
+                );
+                const rightCaps = Option.getOrElse(
+                  decodeReadCapabilities(right.environment.capabilities),
+                  (): ThreadToolsReadCapabilities => ({}),
+                );
+                return (
+                  supportsThreadToolsRead(leftCaps) === supportsThreadToolsRead(rightCaps) &&
+                  left.environment.capabilities.issues === right.environment.capabilities.issues &&
+                  left.environment.capabilities.pullRequests ===
+                    right.environment.capabilities.pullRequests &&
+                  Equal.equals(left.settings, right.settings)
+                );
+              }),
+              Stream.map((liveConfig): TeamHostLeaseSessionInfo => ({
                 kind: "ready",
                 session,
                 prepared,
                 authorization: access,
-                capabilities,
-                config,
+                capabilities: Option.getOrElse(
+                  decodeReadCapabilities(liveConfig.environment.capabilities),
+                  (): ThreadToolsReadCapabilities => ({}),
+                ),
+                config: liveConfig,
                 leaseEnded,
                 isCurrentLease,
-              }),
-              Stream.fromEffect(leaseEnded).pipe(
-                Stream.as<TeamHostLeaseSessionInfo>({ kind: "ended" }),
-              ),
+              })),
+              Stream.interruptWhen(leaseEnded),
+            );
+            return Stream.concat(
+              readyStream,
+              Stream.succeed<TeamHostLeaseSessionInfo>({ kind: "ended" }),
             );
           }),
         ),

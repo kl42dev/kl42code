@@ -22,7 +22,11 @@ import { peerLinkEnvironment } from "../../state/peerLinks";
 import { serverEnvironment } from "../../state/server";
 import { environmentSession } from "../../state/session";
 import { environmentShell } from "../../state/shell";
-import { environmentThreadDetails, environmentThreadShells } from "../../state/threads";
+import {
+  environmentThreadDetails,
+  environmentThreads,
+  environmentThreadShells,
+} from "../../state/threads";
 
 const EMPTY_LINKED_PROJECTION_ATOM = Atom.make(null).pipe(
   Atom.withLabel("web-agent-tools:linked-collapsed"),
@@ -37,6 +41,19 @@ const webThreadTools = createEnvironmentThreadToolsAtoms(connectionAtomRuntime, 
       (entry) => entry?.projection ?? null,
     ).pipe(Atom.setIdleTTL(0)),
   threadShellAtom: environmentThreadShells.quietThreadShellAtom,
+  peekWarmThreadStructure: (ref, registry) => {
+    const stateAtom = environmentThreads.stateAtom(ref.environmentId, ref.threadId);
+    if (!registry.getNodes().has(stateAtom)) return null;
+    return registry.get(environmentThreadDetails.quietThreadAtom(ref))?.projection ?? null;
+  },
+  archivedThreadRowAtom: (ref) =>
+    Atom.map(
+      environmentShell.stateValueAtom(ref.environmentId),
+      (state) =>
+        Option.getOrNull(state.snapshot)?.archivedThreads.find(
+          (candidate) => candidate.id === ref.threadId,
+        ) ?? null,
+    ).pipe(Atom.setIdleTTL(0)),
   threadSequenceAtom: environmentThreadDetails.sequenceAtom,
   shellSequenceAtom: (environmentId) =>
     Atom.map(

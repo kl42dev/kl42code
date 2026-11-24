@@ -1652,6 +1652,8 @@ describe("threadTools state", () => {
         });
 
         // 1. Nested provider-native grandchild queries the owning ancestor thread and attributes it.
+        const unmountOwner = registry.mount(ownerRowAtom);
+        const unmountNativeChild = registry.mount(rowsById.get(nativeChildId)!);
         const grandchildAtom = tools.directAtom({
           environmentId: ENV_A,
           threadId: nativeGrandchildId,
@@ -1692,6 +1694,8 @@ describe("threadTools state", () => {
         expect(requestedThreadIds.length).toBeGreaterThanOrEqual(2);
         expect(requestedThreadIds.every((id) => id === ownerThreadId)).toBe(true);
         unmountGrandchild();
+        unmountNativeChild();
+        unmountOwner();
 
         // 2. Delegated child (non-provider creationSource) still reads its own threadId without owning_thread attribution.
         const delegatedAtom = tools.directAtom({
@@ -2130,6 +2134,231 @@ describe("threadTools state", () => {
           );
           unmount();
         }
+      }),
+  );
+
+  it.effect(
+    "resolves direct native-child lineage from warm shell without mounting cold ancestor or owner detail streams",
+    () =>
+      Effect.gen(function* () {
+        const registry = yield* makeRegistry;
+        const ownerId = ThreadId.make("warm-lineage-owner");
+        const intermediateId = ThreadId.make("warm-lineage-intermediate");
+        const grandchildId = ThreadId.make("warm-lineage-grandchild");
+        const missingAncestorId = ThreadId.make("warm-lineage-missing");
+        const strandedChildId = ThreadId.make("warm-lineage-stranded");
+
+        const supportedConfig = {
+          environment: { capabilities: { threadToolsReadVersion: 1 } },
+          settings: DEFAULT_SERVER_SETTINGS,
+        } as unknown as ServerConfig;
+        const allowedSession = AsyncResult.success({
+          authenticated: true,
+          sessionMethod: "bearer",
+          permissions: AuthStandardClientScopes,
+        } as unknown as AuthSessionState);
+        const runtime = Atom.runtime(
+          Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, {
+            run: () => Effect.die("unexpected run"),
+            followStream: () => Stream.empty,
+          } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]),
+        );
+
+        const makeShell = (input: {
+          readonly id: ThreadId;
+          readonly title: string;
+          readonly creationSource: "web" | "provider";
+          readonly relationshipToParent: "root" | "subagent";
+          readonly parentThreadId: ThreadId | null;
+          readonly summary?: ToolkitPolicySummary;
+        }) =>
+          ({
+            id: input.id,
+            title: input.title,
+            projectId: ProjectId.make("proj-1"),
+            activeProviderThreadId: null,
+            providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+            source: {
+              id: input.id,
+              title: input.title,
+              creationSource: input.creationSource,
+              lineage: {
+                rootThreadId: ownerId,
+                relationshipToParent: input.relationshipToParent,
+                parentThreadId: input.parentThreadId,
+              },
+              ...(input.summary === undefined ? {} : { toolkitPolicySummary: input.summary }),
+            },
+          }) as unknown as EnvironmentThreadShell;
+
+        const ownerShellAtom = Atom.make<EnvironmentThreadShell | null>(
+          makeShell({
+            id: ownerId,
+            title: "Cold owning thread",
+            creationSource: "web",
+            relationshipToParent: "root",
+            parentThreadId: null,
+          }),
+        );
+        const shellById = new Map<ThreadId, Atom.Atom<EnvironmentThreadShell | null>>([
+          [ownerId, ownerShellAtom],
+          [
+            intermediateId,
+            Atom.make<EnvironmentThreadShell | null>(
+              makeShell({
+                id: intermediateId,
+                title: "Cold intermediate native child",
+                creationSource: "provider",
+                relationshipToParent: "subagent",
+                parentThreadId: ownerId,
+              }),
+            ),
+          ],
+          [
+            grandchildId,
+            Atom.make<EnvironmentThreadShell | null>(
+              makeShell({
+                id: grandchildId,
+                title: "Open native grandchild",
+                creationSource: "provider",
+                relationshipToParent: "subagent",
+                parentThreadId: intermediateId,
+              }),
+            ),
+          ],
+          [
+            strandedChildId,
+            Atom.make<EnvironmentThreadShell | null>(
+              makeShell({
+                id: strandedChildId,
+                title: "Stranded native child",
+                creationSource: "provider",
+                relationshipToParent: "subagent",
+                parentThreadId: missingAncestorId,
+              }),
+            ),
+          ],
+        ]);
+
+        const mountedDetailThreadIds: Array<ThreadId> = [];
+        const detailAtomFamily = Atom.family((id: ThreadId) =>
+          Atom.make((get): ThreadStructure | null => {
+            mountedDetailThreadIds.push(id);
+            get.addFinalizer(() => {});
+            const shell = get(shellById.get(id) ?? Atom.make(null));
+            return shell === null
+              ? null
+              : ({
+                  thread: {
+                    ...shell.source,
+                    projectId: shell.projectId,
+                    activeProviderThreadId: shell.activeProviderThreadId,
+                    providerInstanceId: shell.providerInstanceId,
+                  },
+                  providerThreads: [],
+                  providerSessions: [],
+                } as unknown as ThreadStructure);
+          }).pipe(Atom.setIdleTTL(0)),
+        );
+
+        // Simulate the open chat view: only the selected grandchild's detail stream is mounted.
+        const unmountSelectedDetail = registry.mount(detailAtomFamily(grandchildId));
+        expect(mountedDetailThreadIds).toEqual([grandchildId]);
+
+        const requestedToolsThreadIds: Array<ThreadId> = [];
+        let ownerPolicyRevision = 0;
+        const tools = createEnvironmentThreadToolsAtoms(runtime, {
+          serverConfigAtom: () => Atom.make<ServerConfig | null>(supportedConfig),
+          sessionStateAtom: () => Atom.make(allowedSession),
+          threadStructureAtom: (ref) => detailAtomFamily(ref.threadId),
+          threadShellAtom: (ref) => shellById.get(ref.threadId) ?? Atom.make(null),
+          read: ({ input }) => {
+            requestedToolsThreadIds.push(input.threadId);
+            return Effect.succeed({
+              ...ownerWarmSnapshot,
+              threadId: input.threadId,
+              sampledAt: ownerWarmSnapshot.sampledAt + requestedToolsThreadIds.length * 1_000,
+              policy: {
+                ...ownerWarmSnapshot.policy,
+                revision: ownerPolicyRevision,
+                off: ownerPolicyRevision === 1 ? ["browser"] : [],
+              },
+            });
+          },
+        });
+
+        // Collapsed view mounts no detail stream and issues zero Tools reads.
+        const collapsedAtom = tools.directAtom({
+          environmentId: ENV_A,
+          threadId: grandchildId,
+          expanded: false,
+        });
+        expect(registry.get(collapsedAtom)).toEqual({ status: "collapsed" });
+        expect(mountedDetailThreadIds).toEqual([grandchildId]);
+        expect(requestedToolsThreadIds).toEqual([]);
+
+        // Expanding Tools resolves lineage from warm shell and issues 1 read for owner, 0 cold detail mounts.
+        const expandedAtom = tools.directAtom({
+          environmentId: ENV_A,
+          threadId: grandchildId,
+          expanded: true,
+        });
+        const unmountExpanded = registry.mount(expandedAtom);
+        expect(yield* awaitStatus(registry, expandedAtom, "ready")).toEqual(
+          Option.some({
+            status: "ready",
+            snapshot: {
+              ...ownerWarmSnapshot,
+              threadId: ownerId,
+              sampledAt: ownerWarmSnapshot.sampledAt + 1_000,
+            },
+            attribution: {
+              kind: "owning_thread",
+              ownerThreadId: ownerId,
+              ownerTitle: "Cold owning thread",
+            },
+          }),
+        );
+        expect(requestedToolsThreadIds).toEqual([ownerId]);
+        expect(mountedDetailThreadIds).toEqual([grandchildId]);
+
+        // Owner shell policy update invalidates the open child view without mounting owner detail.
+        ownerPolicyRevision = 1;
+        registry.set(
+          ownerShellAtom,
+          makeShell({
+            id: ownerId,
+            title: "Cold owning thread",
+            creationSource: "web",
+            relationshipToParent: "root",
+            parentThreadId: null,
+            summary: {
+              version: 1,
+              revision: 1,
+              off: ["browser"],
+              unknownOffCount: 0,
+              restrictedWork: "inactive",
+            },
+          }),
+        );
+        expect(requestedToolsThreadIds).toEqual([ownerId, ownerId]);
+        expect(mountedDetailThreadIds).toEqual([grandchildId]);
+        unmountExpanded();
+        unmountSelectedDetail();
+
+        // Missing ancestor stays unattributable with 0 detail mounts for the missing ID and 0 reads.
+        const unmountStrandedDetail = registry.mount(detailAtomFamily(strandedChildId));
+        const strandedToolsAtom = tools.directAtom({
+          environmentId: ENV_A,
+          threadId: strandedChildId,
+          expanded: true,
+        });
+        const unmountStrandedTools = registry.mount(strandedToolsAtom);
+        expect(registry.get(strandedToolsAtom)).toEqual({ status: "unattributable" });
+        expect(mountedDetailThreadIds).toEqual([grandchildId, strandedChildId]);
+        expect(requestedToolsThreadIds).toEqual([ownerId, ownerId]);
+        unmountStrandedTools();
+        unmountStrandedDetail();
       }),
   );
 
