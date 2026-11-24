@@ -304,6 +304,14 @@ describe("projectSettingsOverrides patches", () => {
     };
     expect(hasProjectSettingsOverrides(revisionOnly)).toBe(false);
 
+    const unstamped = {
+      contextPolicy: { mode: "off" },
+      contextRescueOrder: ["soft", "shake", "handoff", "snapcompact", "promotion"],
+    } as const;
+    expect(
+      hasProjectSettingsOverrides({ projectSettingsOverrides: { [projectId]: unstamped } }),
+    ).toBe(false);
+
     const override = { ...revisions, contextPolicy: { mode: "off" } as const };
     const settings = { ...revisionOnly, projectSettingsOverrides: { [projectId]: override } };
     expect(hasProjectSettingsOverrides(settings)).toBe(true);

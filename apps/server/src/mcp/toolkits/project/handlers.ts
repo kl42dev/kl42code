@@ -36,6 +36,7 @@ import { resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
 import {
   resolveProjectFileBackedSetting,
   resolveProjectSettings,
+  withoutIncompleteProjectContextDefaults,
 } from "@t3tools/shared/projectSettings";
 import { resolveProjectScripts } from "@t3tools/shared/projectScripts";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
@@ -210,7 +211,7 @@ const withSavedProjectSettings = Effect.fn("mcp.withSavedProjectSettings")(funct
           : null,
       scripts: resolveProjectScripts(settings, project),
       ...(includeContextDefaults && overrides !== undefined
-        ? Struct.pick(overrides, projectContextDefaultKeys)
+        ? Struct.pick(withoutIncompleteProjectContextDefaults(overrides), projectContextDefaultKeys)
         : {}),
     };
   };

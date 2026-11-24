@@ -53,6 +53,7 @@ import { normalizeWsConnectUrl } from "@t3tools/shared/relayUrl";
 import type { WsConnectClientConfig } from "@t3tools/contracts/wsConnectAuth";
 import * as ServerConfig from "./config.ts";
 import { type DeepPartial, deepMerge } from "@t3tools/shared/Struct";
+import { withoutIncompleteProjectContextDefaults } from "@t3tools/shared/projectSettings";
 import { fromJsonStringPretty, fromLenientJson } from "@t3tools/shared/schemaJson";
 import {
   applyServerSettingsPatch,
@@ -94,23 +95,13 @@ function normalizeProjectContextDefaults(settings: ServerSettings): ServerSettin
   const entries = new Map(Object.entries(settings.projectSettingsOverrides));
   let changed = false;
   for (const [projectId, entry] of entries) {
-    const next = { ...entry };
-    if (next.contextPolicy === undefined && Object.hasOwn(next, "contextPolicyRevision")) {
-      delete next.contextPolicyRevision;
-      changed = true;
-    }
-    if (
-      next.contextRescueOrder === undefined &&
-      Object.hasOwn(next, "contextRescueOrderRevision")
-    ) {
-      delete next.contextRescueOrderRevision;
-      changed = true;
-    }
+    const next = withoutIncompleteProjectContextDefaults(entry);
     if (Object.values(next).every((value) => value === undefined)) {
       entries.delete(projectId);
       changed = true;
-    } else {
+    } else if (next !== entry) {
       entries.set(projectId, next);
+      changed = true;
     }
   }
   return changed

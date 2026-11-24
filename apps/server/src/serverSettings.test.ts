@@ -324,21 +324,29 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       const service = yield* ServerSettingsModule.ServerSettingsService;
       const projectId = ProjectId.make("project-context");
       const orphanId = ProjectId.make("orphan-revision");
+      const unstampedId = ProjectId.make("unstamped-context");
       const siblings = { defaultAutoPull: true, addedByNewerServer: { setting: true } };
+      const unstamped = {
+        contextPolicy: projectContextPolicy,
+        contextRescueOrder: projectContextRescueOrder,
+      };
       yield* recordContextProject(projectId);
       yield* fs.writeFileString(
         settingsPath,
         JSON.stringify({
           projectSettingsOverrides: {
-            [projectId]: siblings,
+            [projectId]: { ...siblings, ...unstamped },
             [orphanId]: {
               contextPolicyRevision: "orphan-policy",
               contextRescueOrderRevision: "orphan-order",
             },
+            [unstampedId]: unstamped,
           },
         }),
       );
-      assert.isUndefined((yield* service.getSettings).projectSettingsOverrides[orphanId]);
+      assert.deepEqual((yield* service.getSettings).projectSettingsOverrides, {
+        [projectId]: siblings,
+      });
 
       const setPolicy = {
         projectContextDefaults: { [projectId]: { contextPolicy: projectContextPolicy } },
