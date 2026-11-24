@@ -355,6 +355,11 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     ["a HEIC file type box", HEIC_FIXTURE.toString("base64"), HEIC_FIXTURE.length],
     ["an ICO container", ICO_FIXTURE.toString("base64"), ICO_FIXTURE.length],
     ["an image byte array", [...BMP_FIXTURE], BMP_FIXTURE.length],
+    [
+      "an image byte array beyond the node budget",
+      [...Buffer.from(PNG_FIXTURE, "base64"), ...Array<number>(9_000).fill(0)],
+      9_068,
+    ],
   ])("strips %s without a MIME type", (_name, data, sizeBytes) => {
     const item = toolItem({ image: { data } });
     expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({

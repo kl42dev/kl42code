@@ -296,11 +296,12 @@ function strip(
       IMAGE_BODY_KEYS.has(entryKey) &&
       Array.isArray(entry) &&
       entry.length > 0 &&
-      entry.length < budget.remainingNodes &&
+      entry.length <= budget.remainingBytes &&
       (mime !== undefined || hasImageArrayHeader(entry)) &&
       entry.every(isByte)
     ) {
-      budget.remainingNodes -= entry.length + 1;
+      budget.remainingNodes -= 1;
+      budget.remainingBytes -= entry.length;
       if (mime === undefined) sizeBytes = entry.length;
       stripped = DROP_IMAGE_BODY;
     } else if (imageBody && IMAGE_BODY_KEYS.has(entryKey) && typeof entry === "string") {
