@@ -4583,6 +4583,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       yield* emitProviderTurn(state, turn, providerTurn);
       state.providerThread = {
         ...state.providerThread,
+        id: turnInput.providerThread.id,
         status: "active",
         firstRunOrdinal: state.providerThread.firstRunOrdinal ?? turnInput.runOrdinal,
         lastRunOrdinal: turnInput.runOrdinal,
@@ -5585,7 +5586,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           });
           const createdAt = yield* DateTime.now;
           const providerThread: OrchestrationV2ProviderThread = {
-            id: idAllocator.derive.providerThread({ driver, nativeThreadId: forked.id }),
+            id:
+              forkInput.targetProviderThreadId ??
+              idAllocator.derive.providerThread({ driver, nativeThreadId: forked.id }),
             driver,
             providerInstanceId: instanceId,
             providerSessionId: input.providerSessionId,

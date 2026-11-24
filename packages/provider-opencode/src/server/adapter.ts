@@ -33,6 +33,7 @@ import {
   type ProviderInstanceId,
   type ProviderRequestKind,
   type ProviderSessionId,
+  type ProviderThreadId,
   type RuntimeRequestId,
   type ThreadId,
   settingsSecretLiteral,
@@ -910,6 +911,7 @@ function taskSessionId(part: ToolPart): string | null {
 
 function makeProviderThread(input: {
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
+  readonly id?: ProviderThreadId;
   readonly providerInstanceId: ProviderInstanceId;
   readonly providerSessionId: OrchestrationV2ProviderThread["providerSessionId"];
   readonly appThreadId: OrchestrationV2ProviderThread["appThreadId"];
@@ -920,10 +922,12 @@ function makeProviderThread(input: {
 }): OrchestrationV2ProviderThread {
   const createdAt = dateTimeFromEpoch(input.nativeSession.time.created, input.now);
   return {
-    id: input.idAllocator.derive.providerThread({
-      driver: OPENCODE_PROVIDER,
-      nativeThreadId: input.nativeSession.id,
-    }),
+    id:
+      input.id ??
+      input.idAllocator.derive.providerThread({
+        driver: OPENCODE_PROVIDER,
+        nativeThreadId: input.nativeSession.id,
+      }),
     driver: OPENCODE_PROVIDER,
     providerInstanceId: input.providerInstanceId,
     providerSessionId: input.providerSessionId,
@@ -3984,6 +3988,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                       state.providerTurns.set(String(providerTurnId), providerTurn);
                       yield* emitProviderTurn(state, turn, "running", null);
                       yield* updateProviderThread(state, {
+                        id: turnInput.providerThread.id,
                         status: "active",
                         firstRunOrdinal:
                           state.providerThread.firstRunOrdinal ?? turnInput.runOrdinal,
@@ -4562,6 +4567,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               const forkedAt = yield* DateTime.now;
               const providerThread = makeProviderThread({
                 idAllocator,
+                ...(forkInput.targetProviderThreadId === undefined
+                  ? {}
+                  : { id: forkInput.targetProviderThreadId }),
                 providerInstanceId: options.instanceId,
                 providerSessionId: input.providerSessionId,
                 appThreadId: forkInput.targetThreadId,
