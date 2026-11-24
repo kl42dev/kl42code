@@ -30,6 +30,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import type * as EffectAcpSchema from "effect-acp/compat";
 import * as EffectAcpErrors from "effect-acp/errors";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { makeTurnInput } from "./AcpAdapterV2.testkit.ts";
@@ -45,6 +46,7 @@ const layer = Layer.mergeAll(
 
 type Service = AcpSessionRuntime.AcpSessionRuntime["Service"];
 type Permission = Parameters<Service["handleRequestPermission"]>[0];
+type Elicitation = Parameters<Service["handleElicitation"]>[0];
 type Update = Parameters<Service["handleSessionUpdate"]>[0];
 
 const instanceId = ProviderInstanceId.make("route-acp");
@@ -70,19 +72,24 @@ function setup(sessionId: string): AcpSessionRuntime.AcpSessionRuntimeStartResul
 }
 
 const open = Effect.fnUntraced(function* (options?: {
+  readonly initialPolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
   readonly refusePrompt?: () => boolean;
   readonly onLoad?: (sessionId: string) => Effect.Effect<void, EffectAcpErrors.AcpError>;
+  readonly onFork?: (elicit: Elicitation) => Effect.Effect<void, EffectAcpErrors.AcpError>;
   readonly onReadContext?: () => Effect.Effect<void>;
   readonly onSetMode?: (
     sessionId: string,
     permission: Permission,
   ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
   readonly onCommit?: () => void;
+  readonly startReplacementId?: string;
   readonly wakesOnDetachedPermission?: boolean;
 }) {
   let permission!: Permission;
+  let elicit!: Elicitation;
   let update!: Update;
   let activeSid = "sess-a";
+  let starts = 0;
   let acknowledge!: NonNullable<AcpAdapterV2RuntimeInput["onOutgoingResponse"]>;
   const offers: ProviderContinuationRequest[] = [];
   const service: Service = {
@@ -94,7 +101,10 @@ const open = Effect.fnUntraced(function* (options?: {
       Effect.sync(() => {
         update = handler;
       }),
-    handleElicitation: () => Effect.void,
+    handleElicitation: (handler) =>
+      Effect.sync(() => {
+        elicit = handler;
+      }),
     handleElicitationComplete: () => Effect.void,
     handleMcpConnect: () => Effect.void,
     handleMcpMessage: () => Effect.void,
@@ -112,7 +122,13 @@ const open = Effect.fnUntraced(function* (options?: {
     handleUnknownExtRequest: () => Effect.void,
     handleUnknownExtNotification: () => Effect.void,
     initialize: () => Effect.succeed(setup("sess-a").initializeResult),
-    start: () => Effect.succeed(setup("sess-a")),
+    start: () =>
+      Effect.sync(() => {
+        if (starts++ > 0 && options?.startReplacementId !== undefined) {
+          activeSid = options.startReplacementId;
+        }
+        return setup(activeSid);
+      }),
     getEvents: () => Stream.empty,
     drainEvents: Effect.void,
     getConfigOptions: Effect.succeed([]),
@@ -133,10 +149,12 @@ const open = Effect.fnUntraced(function* (options?: {
         }),
       ),
     forkSession: (sid) =>
-      Effect.sync(() => {
-        activeSid = sid + "-fork";
-        return setup(activeSid);
-      }),
+      Effect.suspend(() => options?.onFork?.(elicit) ?? Effect.void).pipe(
+        Effect.map(() => {
+          activeSid = sid + "-fork";
+          return setup(activeSid);
+        }),
+      ),
     listSessions: () => Effect.succeed({ sessions: [] }),
     closeSession: () => Effect.succeed({}),
     deleteSession: () => Effect.succeed({}),
@@ -196,15 +214,31 @@ const open = Effect.fnUntraced(function* (options?: {
         ),
     }),
   );
+  const initialPolicy = options?.initialPolicy ?? runtimePolicy;
   const runtime = yield* adapter.openSession({
     threadId,
     providerSessionId: ProviderSessionId.make("route-acp"),
     modelSelection,
-    runtimePolicy,
+    runtimePolicy: initialPolicy,
   });
-  const thread = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
-  const turnInput = (providerThread: OrchestrationV2ProviderThread, ordinal: number) =>
-    makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now, ordinal });
+  const thread = yield* runtime.ensureThread({
+    threadId,
+    modelSelection,
+    runtimePolicy: initialPolicy,
+  });
+  const turnInput = (
+    providerThread: OrchestrationV2ProviderThread,
+    ordinal: number,
+    policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy = initialPolicy,
+  ) =>
+    makeTurnInput({
+      threadId: providerThread.appThreadId ?? threadId,
+      providerThread,
+      instanceId,
+      runtimePolicy: policy,
+      now,
+      ordinal,
+    });
   const settle = (sessionId: string) =>
     update({
       sessionId,
@@ -244,6 +278,23 @@ const open = Effect.fnUntraced(function* (options?: {
       },
       { requestId: "route-permission", method: "session/request_permission" },
     );
+  const askMcpForm = (
+    key: string,
+    requestedSchema: Extract<
+      EffectAcpSchema.CreateElicitationRequest,
+      { readonly mode: "form" }
+    >["requestedSchema"] = { type: "object", properties: {} },
+  ) =>
+    elicit(
+      {
+        mode: "form",
+        requestId: `route-mcp-${key}`,
+        message: "Approve MCP tool?",
+        requestedSchema,
+        _meta: { codex_approval_kind: "mcp_tool_call" },
+      },
+      { requestId: key, method: "elicitation/create" },
+    );
   return {
     runtime,
     thread,
@@ -252,6 +303,7 @@ const open = Effect.fnUntraced(function* (options?: {
     settle,
     offers,
     requestApproval,
+    askMcpForm,
     update,
     acknowledge,
   };
@@ -749,5 +801,107 @@ it.effect.each(["resume", "snapshot", "fork"] as const)(
         },
         { outcome: { outcome: "cancelled" }, offers: 0 },
       );
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "cancels id-less MCP approval forms with no live attached turn instead of inferring wake policy (P1-1, P2-2)",
+  () =>
+    Effect.gen(function* () {
+      const fullPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: null,
+      });
+
+      // 1. P1-1: During a fork while the old root has a dispatched full-access wake, cancel.
+      const forkReply = yield* Deferred.make<EffectAcpSchema.CreateElicitationResponse>();
+      const fixture1 = yield* open({
+        initialPolicy: fullPolicy,
+        onFork: (elicit) =>
+          elicit(
+            {
+              mode: "form",
+              requestId: "route-fork-idless",
+              message: "Approve MCP tool?",
+              requestedSchema: { type: "object", properties: {} },
+              _meta: { codex_approval_kind: "mcp_tool_call" },
+            },
+            { requestId: "during-fork", method: "elicitation/create" },
+          ).pipe(
+            Effect.tap((reply) => Deferred.succeed(forkReply, reply)),
+            Effect.asVoid,
+          ),
+      });
+      yield* fixture1.update({
+        sessionId: "sess-a",
+        update: { sessionUpdate: "state_update", state: "running" },
+      });
+      assert.ok(Option.isSome(yield* fixture1.offers[0]!.dispatchIfCurrent!(Effect.void)));
+      yield* fixture1.runtime.forkThread!({
+        sourceProviderThread: fixture1.thread,
+        targetThreadId: ThreadId.make("route-fork-p1-1"),
+        runtimePolicy,
+      });
+      assert.deepEqual(yield* Deferred.await(forkReply), { action: "cancel" });
+
+      // 2. P1-1: Offered-only wake with no active turn also cancels.
+      const fixture2 = yield* open({ initialPolicy: fullPolicy });
+      yield* fixture2.update({
+        sessionId: "sess-a",
+        update: { sessionUpdate: "state_update", state: "running" },
+      });
+      assert.deepEqual(yield* fixture2.askMcpForm("offered-only"), { action: "cancel" });
+
+      // 3. P2-2: Detached approval-required wake cancels instead of parking and landing on sess-b.
+      const fixture3 = yield* open();
+      yield* fixture3.update({
+        sessionId: "sess-a",
+        update: { sessionUpdate: "state_update", state: "running" },
+      });
+      assert.ok(Option.isSome(yield* fixture3.offers[0]!.dispatchIfCurrent!(Effect.void)));
+      const detachedForm = yield* fixture3
+        .askMcpForm("detached-ask")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      const detachedPoll = detachedForm.pollUnsafe();
+      assert.ok(detachedPoll !== undefined && Exit.isSuccess(detachedPoll));
+      assert.deepEqual(detachedPoll.value, { action: "cancel" });
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "ignores historical roots from a replaced runtime when checking sole live owner of an id-less MCP form (P3-1)",
+  () =>
+    Effect.gen(function* () {
+      const fullPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: null,
+      });
+      const fixture = yield* open({ initialPolicy: fullPolicy, startReplacementId: "sess-c" });
+      const replacement = yield* fixture.runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy: fullPolicy,
+        forceNewNativeThread: true,
+        existingProviderThread: fixture.thread,
+      });
+      assert.equal(replacement.nativeThreadRef?.nativeId, "sess-c");
+      yield* fixture.runtime.startTurn(fixture.turnInput(replacement, 2, fullPolicy));
+      const request = yield* fixture
+        .askMcpForm("replacement-only")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      const observed = yield* Effect.raceFirst(
+        Fiber.join(request),
+        fixture.runtime.events.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "turn_item.updated" && event.turnItem.type === "user_input_request",
+          ),
+          Stream.runHead,
+          Effect.as("card" as const),
+        ),
+      );
+      assert.deepEqual(observed, { action: "accept", content: {} });
     }).pipe(Effect.provide(layer)),
 );

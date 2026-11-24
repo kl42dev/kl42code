@@ -12899,7 +12899,8 @@ describe("AcpAdapterV2", () => {
             Stream.runHead,
           );
 
-          // 2. Single verified owner with one accepted wake (no active turn yet) uses that wake owner's policy.
+          // 2. No live attached turn (only an accepted wake): id-less MCP approval form cancels
+          //    instead of inferring policy from a wake latch or historical cache.
           yield* updateHandler!({
             sessionId: "sess-1",
             update: { sessionUpdate: "state_update", state: "running" },
@@ -12918,10 +12919,9 @@ describe("AcpAdapterV2", () => {
           );
           assert.deepEqual(
             wakeOwnerReply,
-            { action: "accept", content: {} },
-            "single verified owner with an accepted wake must route to that owner's policy",
+            { action: "cancel" },
+            "id-less MCP approval form with no attached turn must cancel without inferring wake policy",
           );
-          yield* acknowledgeResponse!("mcp_tool_call_approval_wake");
           yield* offers[0]!.clearIfCurrent!();
 
           // Introduce a second known native root (sess-2) under approval-required.
