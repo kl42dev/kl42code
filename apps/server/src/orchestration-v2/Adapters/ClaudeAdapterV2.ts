@@ -14535,15 +14535,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             canReuseSelection(existing, initialSelection)
               ? existing
               : null;
-          let contextPolicyPlan = yield* resolveContextPolicyPlan(
+          const initialContextPolicyPlan = yield* resolveContextPolicyPlan(
             turnInput,
             initialSelection,
             catalog,
             launchArgSettings,
             policyLive,
           );
+          let contextPolicyPlan = initialContextPolicyPlan;
           const reuseQuery = Effect.fn("ClaudeAdapterV2.reuseQuery")(function* (
             live: ClaudeLiveQueryContext,
+            plan: ClaudeContextPolicyPlan | undefined,
           ) {
             if (live.selection.queryIdentity !== initialSelection.queryIdentity) {
               yield* applySelectionLive(live, initialSelection);
@@ -14565,16 +14567,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   }),
                 );
             }
-            if (contextPolicyPlan !== undefined)
-              yield* confirmContextPolicy(live, contextPolicyPlan);
+            if (plan !== undefined) yield* confirmContextPolicy(live, plan);
             return live;
           });
           if (reusable !== null) {
             const policyNeedsReopen =
-              contextPolicyPlan !== undefined &&
-              contextPolicyPlan.launchWindow !== reusable.contextPolicyLaunchWindow;
+              initialContextPolicyPlan !== undefined &&
+              initialContextPolicyPlan.launchWindow !== reusable.contextPolicyLaunchWindow;
             if (!policyNeedsReopen || (yield* hasContextPolicyReopenBlockers(reusable))) {
-              return yield* reuseQuery(reusable);
+              return yield* reuseQuery(reusable, initialContextPolicyPlan);
             }
           }
 
@@ -14593,7 +14594,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (reuseLaunchSettings) {
             const reloaded = yield* readLaunchSettings.pipe(Effect.result);
             if (reloaded._tag === "Failure") {
-              if (reusable !== null) return yield* reuseQuery(reusable);
+              if (reusable !== null) return yield* reuseQuery(reusable, initialContextPolicyPlan);
               return yield* reloaded.failure;
             }
             launchArgSettings = reloaded.success;
@@ -14610,12 +14611,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               launchArgSettings,
               policyLive,
             );
+            // Cancel a policy-only reopen only when the reloaded selection still matches the live process.
             if (
               reusable !== null &&
+              compiledSelection.queryIdentity === initialSelection.queryIdentity &&
               (contextPolicyPlan === undefined ||
                 contextPolicyPlan.launchWindow === reusable.contextPolicyLaunchWindow)
             ) {
-              return yield* reuseQuery(reusable);
+              return yield* reuseQuery(reusable, contextPolicyPlan);
             }
           }
 
@@ -14633,7 +14636,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             { concurrency: "unbounded" },
           ).pipe(Effect.result);
           if (launchInputs._tag === "Failure") {
-            if (reusable !== null) return yield* reuseQuery(reusable);
+            if (reusable !== null) return yield* reuseQuery(reusable, initialContextPolicyPlan);
             return yield* launchInputs.failure;
           }
           const [appendSystemPromptFileText, toolSearchOverride] = launchInputs.success;
@@ -14648,7 +14651,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 return true;
               }),
             );
-            if (!closedForContextPolicy) return yield* reuseQuery(liveToClose);
+            if (!closedForContextPolicy)
+              return yield* reuseQuery(liveToClose, initialContextPolicyPlan);
           } else if (existing !== null) {
             existing.stopping = true;
             yield* invalidateQueryContextPolicyBinding(

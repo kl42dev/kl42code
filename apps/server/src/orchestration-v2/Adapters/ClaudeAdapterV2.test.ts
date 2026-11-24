@@ -6577,6 +6577,145 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             status: "parked",
             reason: "providerDisabled",
           });
+
+          // 3. When a policy-only reload switches the resolved model (QA reload probe:
+          // claude-sonnet-4-6 -> sonnet), complete the planned replacement so the bound plan
+          // matches the process that actually executes instead of binding sonnet's parked plan
+          // onto the unchanged claude-sonnet-4-6 process.
+          const switchSettingsPath = path.join(settingsDir, "switch-model-settings.json");
+          yield* fileSystem.writeFileString(
+            switchSettingsPath,
+            JSON.stringify({ env: { ANTHROPIC_DEFAULT_SONNET_MODEL: model } }),
+          );
+          const switchRoutes = yield* makeClaudeCodeModelRoutes(
+            () => Effect.succeed("switch-key"),
+            settingsDir,
+          );
+          yield* switchRoutes.settle;
+          yield* switchRoutes.record([
+            { value: "sonnet", resolvedModel: "us.anthropic.claude-sonnet-4-6-v1:0" },
+          ]);
+          const switchPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "approval-required",
+            interactionMode: "default",
+            cwd: settingsDir,
+          });
+          const switchHarness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              launchArgs: `--settings ${JSON.stringify(switchSettingsPath)}`,
+            },
+            routeModelCatalog: switchRoutes.route,
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: (opened) => Effect.succeed(enabled(opened.model, 133_000, 100_000)),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          yield* switchHarness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: switchHarness.threadId,
+              providerThread: switchHarness.providerThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-reload-switch-1"),
+              text: "Turn 1 on claude-sonnet-4-6.",
+              attachments: [],
+              providerTurnOrdinal: 1,
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+              runtimePolicy: switchPolicy,
+            }),
+          );
+          yield* result(switchHarness, 1);
+          assert.deepEqual(
+            switchHarness.openedQueries.map((entry) => entry.model),
+            [model],
+          );
+
+          yield* fileSystem.writeFileString(switchSettingsPath, JSON.stringify({}));
+          const switchDesired = policy(1, fixed(100_000), {
+            modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+            windowTokens: 200_000,
+          });
+          yield* switchHarness.runtime.startTurn(
+            turn(switchHarness, now, 2, switchDesired, switchPolicy),
+          );
+          yield* result(switchHarness, 2);
+          assert.deepEqual(
+            switchHarness.openedQueries.map((entry) => entry.model),
+            [model, "sonnet"],
+          );
+          assert.isUndefined(launchWindow(switchHarness.getOpenedOptions()));
+          assert.deepEqual(binding(switchHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          yield* switchHarness.runtime.startTurn(
+            turn(switchHarness, now, 3, switchDesired, switchPolicy),
+          );
+          yield* result(switchHarness, 3);
+          assert.deepEqual(
+            switchHarness.openedQueries.map((entry) => entry.model),
+            [model, "sonnet"],
+          );
+          assert.deepEqual(binding(switchHarness)?.result, {
+            status: "parked",
+            reason: "unsupportedThreshold",
+          });
+
+          // 4. If replacement falls back to retaining the original process after a model-switching
+          // reload (e.g. an unreadable --append-system-prompt-file), bind the retained process's
+          // plan (pending / safeSession for claude-sonnet-4-6), not the reloaded model's plan.
+          const fallbackSettingsPath = path.join(settingsDir, "fallback-model-settings.json");
+          const promptFilePath = path.join(settingsDir, "append-prompt.md");
+          yield* fileSystem.writeFileString(
+            fallbackSettingsPath,
+            JSON.stringify({ env: { ANTHROPIC_DEFAULT_SONNET_MODEL: model } }),
+          );
+          yield* fileSystem.writeFileString(promptFilePath, "Initial prompt.");
+          const fallbackHarness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              launchArgs: `--settings ${JSON.stringify(fallbackSettingsPath)} --append-system-prompt-file ${JSON.stringify(promptFilePath)}`,
+            },
+            routeModelCatalog: switchRoutes.route,
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: (opened) => Effect.succeed(enabled(opened.model, 133_000, 100_000)),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          yield* fallbackHarness.runtime.startTurn(
+            makeClaudeTestTurnInput({
+              threadId: fallbackHarness.threadId,
+              providerThread: fallbackHarness.providerThread,
+              now,
+              attemptId: RunAttemptId.make("attempt-reload-fallback-1"),
+              text: "Turn 1 on retained claude-sonnet-4-6.",
+              attachments: [],
+              providerTurnOrdinal: 1,
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+              runtimePolicy: switchPolicy,
+            }),
+          );
+          yield* result(fallbackHarness, 1);
+          assert.deepEqual(
+            fallbackHarness.openedQueries.map((entry) => entry.model),
+            [model],
+          );
+
+          yield* fileSystem.writeFileString(fallbackSettingsPath, JSON.stringify({}));
+          yield* fileSystem.remove(promptFilePath);
+          yield* fallbackHarness.runtime.startTurn(
+            turn(fallbackHarness, now, 2, switchDesired, switchPolicy),
+          );
+          yield* result(fallbackHarness, 2);
+          assert.deepEqual(
+            fallbackHarness.openedQueries.map((entry) => entry.model),
+            [model],
+          );
+          assert.deepEqual(binding(fallbackHarness)?.result, {
+            status: "pending",
+            reason: "safeSession",
+          });
         }).pipe(Effect.provide(services)),
     );
   });
