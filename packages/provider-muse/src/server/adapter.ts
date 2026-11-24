@@ -4,6 +4,7 @@ import {
   type ContextPolicyAttachment,
   type ContextPolicyCapability,
   type ContextPolicyMeasurement,
+  type ContextPolicySnapshot,
   type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
@@ -265,6 +266,7 @@ interface ActiveTurn {
   flushScheduled: boolean;
   interruptRequested: boolean;
   compact: boolean;
+  readonly policyActive: boolean;
   qualifiedContextUsage?:
     | {
         readonly usedTokens: number;
@@ -318,6 +320,15 @@ function recordMuseFactModel(
     if (oldest !== undefined) map.delete(oldest);
   }
   return next;
+}
+
+function hasAdmittedContextPolicy(contextPolicy: ContextPolicySnapshot | undefined): boolean {
+  return (
+    contextPolicy !== undefined &&
+    contextPolicy.policy?.mode === "threshold" &&
+    (contextPolicy.resolution.status !== "parked" ||
+      contextPolicy.resolution.reason === "pausedAfterAttempt")
+  );
 }
 
 function stripUsagePolicyMeasurement<
@@ -992,8 +1003,12 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             type: "compaction",
             driver: MUSE_PROVIDER,
             summary: text || item.reason,
-            ...(item.tokensBefore === undefined ? {} : { beforeTokenCount: item.tokensBefore }),
-            ...(item.tokensAfter === undefined ? {} : { afterTokenCount: item.tokensAfter }),
+            ...(turn.policyActive && item.tokensBefore !== undefined
+              ? { beforeTokenCount: item.tokensBefore }
+              : {}),
+            ...(turn.policyActive && item.tokensAfter !== undefined
+              ? { afterTokenCount: item.tokensAfter }
+              : {}),
           };
         } else {
           turnItem = { ...base, ...museToolPresentation(item, status) };
@@ -1012,7 +1027,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 ? "assistant_message"
                 : item.kind === "reasoning"
                   ? "reasoning"
-                  : item.kind === "compaction"
+                  : item.kind === "compaction" && turn.policyActive
                     ? "system"
                     : "tool_call",
             status,
@@ -1199,6 +1214,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         let policyMeasurement: ContextPolicyMeasurement | undefined;
         const attachment = turn.input.contextPolicyAttachment;
         if (
+          turn.policyActive &&
           status === "completed" &&
           !turn.compact &&
           !turn.modelChangedAway &&
@@ -1666,6 +1682,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           let policyMeasurement: ContextPolicyMeasurement | undefined;
           if (active) {
             if (
+              active.policyActive &&
               !active.compact &&
               !active.modelChangedAway &&
               !active.unplacedCompactionBarrier &&
@@ -1918,7 +1935,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 lastCompletedBoundary = undefined;
               }
               if (!olderReplay) {
-                if (compactionStatus === "completed") {
+                if (turn.policyActive && compactionStatus === "completed") {
                   const { tokenUsage: _cleared, ...turnWithoutUsage } = turn.providerTurn;
                   turn.providerTurn = turnWithoutUsage;
                   if (thread?.contextUsage !== null) {
@@ -2600,6 +2617,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           flushScheduled: false,
           interruptRequested: false,
           compact,
+          policyActive: hasAdmittedContextPolicy(turnInput.contextPolicy),
           expectedModelId: targetModel,
           tokenUsageModelByFact: new Map(),
           modelChangedAway: false,

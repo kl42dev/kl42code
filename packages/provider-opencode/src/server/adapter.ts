@@ -17,6 +17,7 @@ import {
   type ContextPolicyAttachment,
   type ContextPolicyCapability,
   type ContextPolicyMeasurement,
+  type ContextPolicySnapshot,
   type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
@@ -358,6 +359,15 @@ function accumulateOpenCodeStepUsage(
   }
 }
 
+function hasAdmittedContextPolicy(contextPolicy: ContextPolicySnapshot | undefined): boolean {
+  return (
+    contextPolicy !== undefined &&
+    contextPolicy.policy?.mode === "threshold" &&
+    (contextPolicy.resolution.status !== "parked" ||
+      contextPolicy.resolution.reason === "pausedAfterAttempt")
+  );
+}
+
 function stripPolicyMeasurement(
   contextUsage: OrchestrationV2ProviderThread["contextUsage"],
 ): OrchestrationV2ProviderThread["contextUsage"] {
@@ -398,6 +408,7 @@ interface ActiveOpenCodeTurn {
   readonly threadId: ThreadId;
   readonly runId: ProviderAdapter.ProviderAdapterV2TurnInput["runId"] | null;
   readonly attemptId: ProviderAdapter.ProviderAdapterV2TurnInput["attemptId"] | null;
+  readonly policyActive: boolean;
   readonly contextPolicyAttachment?: ContextPolicyAttachment;
   readonly rootNodeId: ProviderAdapter.ProviderAdapterV2TurnInput["rootNodeId"];
   readonly appThread: OrchestrationV2AppThread;
@@ -2469,6 +2480,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 : undefined;
               let policyMeasurement: ContextPolicyMeasurement | undefined;
               if (
+                turn.policyActive &&
                 turn.isRoot &&
                 status === "completed" &&
                 !turn.usage.compactedInTurn &&
@@ -2508,7 +2520,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               const threadDisposition = terminal?.threadDisposition ?? "reusable";
               const turnTokenUsage = turn.providerTurn.tokenUsage;
               const nextContextUsage =
-                turnTokenUsage !== undefined
+                turn.policyActive && turnTokenUsage !== undefined
                   ? (() => {
                       const { maxTokens, ...rest } = turnTokenUsage;
                       return maxTokens === null || maxTokens === undefined
@@ -2717,6 +2729,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             threadId: state.appThread.id,
             runId: null,
             attemptId: null,
+            policyActive: false,
             rootNodeId,
             appThread: state.appThread,
             modelSelection: state.appThread.modelSelection,
@@ -4056,6 +4069,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 threadId: turnInput.threadId,
                 runId: turnInput.runId,
                 attemptId: turnInput.attemptId,
+                policyActive: hasAdmittedContextPolicy(turnInput.contextPolicy),
                 ...(turnInput.contextPolicyAttachment === undefined
                   ? {}
                   : { contextPolicyAttachment: turnInput.contextPolicyAttachment }),
@@ -4232,7 +4246,11 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                         "data" in response
                           ? response.data
                           : undefined;
-                      if (responseError !== undefined && responseError !== null) {
+                      if (
+                        turn.policyActive &&
+                        responseError !== undefined &&
+                        responseError !== null
+                      ) {
                         return yield* finalizeTurn(
                           state,
                           turn,
@@ -4245,7 +4263,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                           },
                         );
                       }
-                      if (responseData === false && !turn.compactedObserved) {
+                      if (turn.policyActive && responseData === false && !turn.compactedObserved) {
                         return yield* finalizeTurn(
                           state,
                           turn,

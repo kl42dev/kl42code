@@ -7,6 +7,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { MspError } from "@muse-code/sdk";
 import {
   ChatAttachmentId,
+  CommandId,
+  type ContextPolicySnapshot,
   MUSE_DEFAULT_MODEL,
   EnvironmentId,
   MessageId,
@@ -2306,7 +2308,16 @@ describe("MuseAdapterV2", () => {
         });
         const startAttached = Effect.fnUntraced(function* (ordinal: number, compact = false) {
           const base = yield* turnInput(providerThread, ordinal, harness.policy);
-          const input = { ...base, contextPolicyAttachment: attachment };
+          const input = {
+            ...base,
+            contextPolicy: {
+              key: { source: "thread", revision: CommandId.make("cmd-muse-policy") },
+              policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+              basis: { modelSelection: base.modelSelection },
+              resolution: { status: "pending", reason: "unknownWindow" },
+            } satisfies ContextPolicySnapshot,
+            contextPolicyAttachment: attachment,
+          };
           yield* compact ? harness.runtime.compactThread!(input) : harness.runtime.startTurn(input);
           const call = yield* fake.takeCall(compact ? "session/compact" : "turn/start");
           return { nativeId: call.commandId!, input };
@@ -2520,7 +2531,16 @@ describe("MuseAdapterV2", () => {
         });
         const startAttached = Effect.fnUntraced(function* (ordinal: number) {
           const base = yield* turnInput(providerThread, ordinal, harness.policy);
-          const input = { ...base, contextPolicyAttachment: attachment };
+          const input = {
+            ...base,
+            contextPolicy: {
+              key: { source: "thread", revision: CommandId.make("cmd-muse-policy") },
+              policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+              basis: { modelSelection: base.modelSelection },
+              resolution: { status: "pending", reason: "unknownWindow" },
+            } satisfies ContextPolicySnapshot,
+            contextPolicyAttachment: attachment,
+          };
           yield* harness.runtime.startTurn(input);
           const call = yield* fake.takeCall("turn/start");
           return { nativeId: call.commandId!, input };
@@ -2647,7 +2667,16 @@ describe("MuseAdapterV2", () => {
       });
       const startAttached = Effect.fnUntraced(function* (ordinal: number) {
         const base = yield* turnInput(providerThread, ordinal, harness.policy);
-        const input = { ...base, contextPolicyAttachment: attachment };
+        const input = {
+          ...base,
+          contextPolicy: {
+            key: { source: "thread", revision: CommandId.make("cmd-muse-policy") },
+            policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+            basis: { modelSelection: base.modelSelection },
+            resolution: { status: "pending", reason: "unknownWindow" },
+          } satisfies ContextPolicySnapshot,
+          contextPolicyAttachment: attachment,
+        };
         yield* harness.runtime.startTurn(input);
         const call = yield* fake.takeCall("turn/start");
         return { nativeId: call.commandId!, input };
@@ -2783,7 +2812,16 @@ describe("MuseAdapterV2", () => {
         });
         const startAttached = Effect.fnUntraced(function* (ordinal: number) {
           const base = yield* turnInput(providerThread, ordinal, harness.policy);
-          const input = { ...base, contextPolicyAttachment: attachment };
+          const input = {
+            ...base,
+            contextPolicy: {
+              key: { source: "thread", revision: CommandId.make("cmd-muse-policy") },
+              policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+              basis: { modelSelection: base.modelSelection },
+              resolution: { status: "pending", reason: "unknownWindow" },
+            } satisfies ContextPolicySnapshot,
+            contextPolicyAttachment: attachment,
+          };
           yield* harness.runtime.startTurn(input);
           const call = yield* fake.takeCall("turn/start");
           return { nativeId: call.commandId!, input };
@@ -2920,5 +2958,118 @@ describe("MuseAdapterV2", () => {
         assert.isUndefined(turn2Done.providerTurn.tokenUsage?.policyMeasurement);
         assert.isUndefined(thread2Done.providerThread.contextUsage?.policyMeasurement);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("preserves policy-less Muse baseline behavior when contextPolicy is absent", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+      let providerThread = harness.providerThread;
+      const attachment = {
+        providerSessionId: ProviderSessionId.make(`session-${INSTANCE_ID}`),
+        providerThreadId: providerThread.id,
+        nativeThreadId: providerThread.nativeThreadRef!.nativeId!,
+        generation: "gen-muse-policyless",
+      };
+      const sourceRange = (runId: string, sequence: number) => ({
+        stream: { kind: "run" as const, id: runId },
+        first: { id: `${runId}-ev-${sequence}`, sequence },
+        last: { id: `${runId}-ev-${sequence}`, sequence },
+      });
+
+      // 1. Ordinary turn without contextPolicy does not emit policyMeasurement or sessionScoped late update.
+      const base1 = yield* turnInput(providerThread, 1, harness.policy);
+      yield* harness.runtime.startTurn({ ...base1, contextPolicyAttachment: attachment });
+      const started1 = yield* fake.takeCall("turn/start");
+      const nativeId1 = started1.commandId!;
+      yield* fake.emit("session/tokenUsage", {
+        turnId: nativeId1,
+        modelId: base1.modelSelection.model,
+        promptTokens: 89_000,
+        usage: { inputTokens: 89_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+        sourceRange: sourceRange(nativeId1, 10),
+      });
+      yield* fake.emit("session/contextUsage", {
+        usedTokens: 90_000,
+        windowTokens: 200_000,
+        sourceRange: sourceRange(nativeId1, 10),
+      });
+      yield* fake.emit("turn/completed", { turnId: nativeId1, terminal: "completed" });
+      const turn1Done = yield* harness.takeEvent(
+        "provider_turn.updated",
+        (e) => e.providerTurn.completedAt !== null,
+      );
+      const thread1Done = yield* harness.takeEvent(
+        "provider_thread.updated",
+        (e) => e.providerThread.status === "idle",
+      );
+      yield* harness.takeEvent("turn.terminal");
+      assert.equal(turn1Done.providerTurn.tokenUsage?.usedTokens, 90_000);
+      assert.isUndefined(turn1Done.providerTurn.tokenUsage?.policyMeasurement);
+      assert.isUndefined(thread1Done.providerThread.contextUsage?.policyMeasurement);
+
+      // Late idle usage without admitted policy must stay unqualified and non-sessionScoped.
+      yield* fake.emit("session/tokenUsage", {
+        turnId: nativeId1,
+        modelId: base1.modelSelection.model,
+        promptTokens: 95_000,
+        usage: { inputTokens: 95_000, outputTokens: 1_000, cachedTokens: 0, reasoningTokens: 0 },
+        sourceRange: sourceRange(nativeId1, 11),
+      });
+      yield* fake.emit("session/contextUsage", {
+        usedTokens: 96_000,
+        windowTokens: 200_000,
+        sourceRange: sourceRange(nativeId1, 11),
+      });
+      const lateThread = yield* harness.takeEvent(
+        "provider_thread.updated",
+        (e) => e.providerThread.contextUsage?.usedTokens === 96_000,
+      );
+      assert.isUndefined(lateThread.providerThread.contextUsage?.policyMeasurement);
+      assert.isUndefined(lateThread.sessionScoped);
+
+      // 2. Compaction without contextPolicy keeps tool_call node kind, omits counts, and preserves display contextUsage.
+      providerThread = lateThread.providerThread;
+      const base2 = yield* turnInput(providerThread, 2, harness.policy);
+      yield* harness.runtime.startTurn({
+        ...base2,
+        contextPolicyAttachment: attachment,
+      });
+      const started2 = yield* fake.takeCall("turn/start");
+      const nativeId2 = started2.commandId!;
+      yield* fake.emit("item/completed", {
+        item: {
+          itemId: "cmp-pl-1",
+          turnId: nativeId2,
+          kind: "compaction",
+          status: "completed",
+          revision: 1,
+          outcome: "compacted",
+          summary: ["Compacted"],
+          tokensBefore: 120_000,
+          tokensAfter: 20_000,
+        },
+        sourceRange: sourceRange(nativeId2, 20),
+      });
+      const cmpNode = yield* harness.takeEvent(
+        "node.updated",
+        (e) => e.node.nativeItemRef?.nativeId?.includes("cmp-pl-1") === true,
+      );
+      const cmpItem = yield* harness.takeEvent(
+        "turn_item.updated",
+        (e) => e.turnItem.type === "compaction",
+      );
+      assert.equal(cmpNode.node.kind, "tool_call");
+      assert(cmpItem.turnItem.type === "compaction");
+      assert.isUndefined(cmpItem.turnItem.beforeTokenCount);
+      assert.isUndefined(cmpItem.turnItem.afterTokenCount);
+      yield* fake.emit("turn/completed", { turnId: nativeId2, terminal: "completed" });
+      const thread2Done = yield* harness.takeEvent(
+        "provider_thread.updated",
+        (e) => e.providerThread.status === "idle",
+      );
+      yield* harness.takeEvent("turn.terminal");
+      assert.equal(thread2Done.providerThread.contextUsage?.usedTokens, 96_000);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });

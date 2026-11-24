@@ -10,6 +10,8 @@ import type { OpencodeClient, ToolPart } from "@opencode-ai/sdk/v2";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
 import {
   CheckpointId,
+  CommandId,
+  type ContextPolicySnapshot,
   NodeId,
   ProjectId,
   ProviderInstanceId,
@@ -1302,6 +1304,12 @@ describe("OpenCodeAdapterV2", () => {
             attemptId: RunAttemptId.make(`attempt-oc1-${turnNum}`),
             rootNodeId: NodeId.make(`node-oc1-${turnNum}`),
             providerThread,
+            contextPolicy: {
+              key: { source: "thread", revision: CommandId.make("cmd-oc1-policy") },
+              policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+              basis: { modelSelection },
+              resolution: { status: "pending", reason: "unknownWindow" },
+            } satisfies ContextPolicySnapshot,
             contextPolicyAttachment: attachment,
             message: {
               createdBy: "user" as const,
@@ -1846,6 +1854,205 @@ describe("OpenCodeAdapterV2", () => {
         assert.equal(turn10.providerTurn.tokenUsage?.usedTokens, 42_000);
         assert.equal(turn10.providerTurn.turnTokenUsage?.inputTokens, 190_000);
         assert.isDefined(turn10.providerTurn.tokenUsage?.policyMeasurement);
+      }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
+  );
+
+  it.effect(
+    "preserves policy-less OpenCode 1.x baseline behavior when contextPolicy is absent",
+    () =>
+      Effect.gen(function* () {
+        const nativeEvents = asyncEventStream();
+        let promptId = "";
+        const harness = yield* makeOpenCodeRuntimeHarness("policyless-v1", "root-pl-v1", {
+          event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
+          provider: {
+            list: async () => ({
+              data: {
+                all: [
+                  {
+                    id: "anthropic",
+                    models: { "claude-sonnet": { limit: { context: 200_000, output: 8_000 } } },
+                  },
+                ],
+              },
+            }),
+          },
+          session: {
+            create: async () => ({ data: { id: "root-pl-v1", time: { created: 1, updated: 1 } } }),
+            get: async () => ({ data: { id: "root-pl-v1", time: { created: 1, updated: 1 } } }),
+            promptAsync: async (input: { messageID: string }) => {
+              promptId = input.messageID;
+              return { data: true };
+            },
+            summarize: async () => ({ data: false }),
+            abort: async () => ({ data: true }),
+            children: async () => ({ data: [] }),
+          },
+        });
+        let providerThread = harness.providerThread;
+        const attachment = {
+          providerSessionId: ProviderSessionId.make("session-opencode-policyless-v1"),
+          providerThreadId: providerThread.id,
+          nativeThreadId: "root-pl-v1",
+          generation: "gen-oc1-pl",
+        };
+        const modelSelection = {
+          instanceId: providerThread.providerInstanceId,
+          model: "anthropic/claude-sonnet",
+          options: [],
+        };
+        const status = (type: "busy" | "idle") => ({
+          type: "session.status",
+          properties: { sessionID: "root-pl-v1", status: { type } },
+        });
+        let turnNum = 0;
+        const startAttached = Effect.fnUntraced(function* (text: string, compact = false) {
+          turnNum += 1;
+          const turnInput = {
+            appThread: {
+              id: harness.threadId,
+              projectId: ProjectId.make("project-opencode-policyless-v1"),
+              title: "policyless-v1",
+              providerInstanceId: modelSelection.instanceId,
+              modelSelection,
+              runtimeMode: "full-access" as const,
+              interactionMode: "default" as const,
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: providerThread.id,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: harness.threadId,
+              },
+              forkedFrom: null,
+              createdBy: "user" as const,
+              creationSource: "web" as const,
+              createdAt: harness.now,
+              updatedAt: harness.now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+            threadId: harness.threadId,
+            runId: RunId.make(`run-oc1-pl-${turnNum}`),
+            runOrdinal: turnNum,
+            providerTurnOrdinal: turnNum,
+            attemptId: RunAttemptId.make(`attempt-oc1-pl-${turnNum}`),
+            rootNodeId: NodeId.make(`node-oc1-pl-${turnNum}`),
+            providerThread,
+            contextPolicyAttachment: attachment,
+            message: {
+              createdBy: "user" as const,
+              creationSource: "web" as const,
+              messageId: MessageId.make(`msg-oc1-pl-${turnNum}`),
+              text,
+              attachments: [],
+            },
+            modelSelection,
+            runtimePolicy: harness.policy,
+          };
+          const collected = yield* harness.runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+            Effect.forkScoped,
+          );
+          yield* compact
+            ? harness.runtime.compactThread!(turnInput)
+            : harness.runtime.startTurn(turnInput);
+          return collected;
+        });
+
+        const collectTurn = Effect.fnUntraced(function* (
+          fiber: Fiber.Fiber<
+            ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>,
+            ProviderAdapter.ProviderAdapterV2Error
+          >,
+        ) {
+          const events = Array.from(yield* Fiber.join(fiber));
+          const lastThread = events.findLast((e) => e.type === "provider_thread.updated");
+          assert(lastThread?.type === "provider_thread.updated");
+          providerThread = lastThread.providerThread;
+          const lastTurn = events.findLast(
+            (e) => e.type === "provider_turn.updated" && e.providerTurn.completedAt !== null,
+          );
+          assert(lastTurn?.type === "provider_turn.updated");
+          const terminal = events.findLast((e) => e.type === "turn.terminal");
+          assert(terminal?.type === "turn.terminal");
+          const compactions = events.flatMap((e) =>
+            e.type === "turn_item.updated" && e.turnItem.type === "compaction" ? [e.turnItem] : [],
+          );
+          return {
+            providerThread: lastThread.providerThread,
+            providerTurn: lastTurn.providerTurn,
+            terminal,
+            compactions,
+          };
+        });
+
+        // 1. Ordinary turn without contextPolicy does not emit policyMeasurement or populate thread.contextUsage.
+        const fiber1 = yield* startAttached("policy-less turn");
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-pl-v1",
+              info: { id: promptId, role: "user", time: { created: 1 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy")));
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-pl-v1",
+              info: {
+                id: "asst-pl-1",
+                role: "assistant",
+                time: { created: 2 },
+                parentID: promptId,
+                providerID: "anthropic",
+                modelID: "claude-sonnet",
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-pl-1",
+                sessionID: "root-pl-v1",
+                messageID: "asst-pl-1",
+                reason: "stop",
+                cost: 0,
+                tokens: {
+                  input: 98_000,
+                  output: 2_000,
+                  reasoning: 0,
+                  cache: { read: 0, write: 0 },
+                },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("idle")));
+        const turn1 = yield* collectTurn(fiber1);
+        assert.equal(turn1.terminal.status, "completed");
+        assert.equal(turn1.providerTurn.tokenUsage?.usedTokens, 100_000);
+        assert.isUndefined(turn1.providerTurn.tokenUsage?.policyMeasurement);
+        assert.isUndefined(turn1.providerThread.contextUsage);
+
+        // 2. Manual compactThread without contextPolicy preserves baseline completed outcome on { data: false }.
+        const fiber2 = yield* startAttached("ignored", true);
+        const turn2 = yield* collectTurn(fiber2);
+        assert.equal(turn2.terminal.status, "completed");
+        assert.equal(turn2.compactions.length, 1);
       }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 

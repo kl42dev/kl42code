@@ -4,6 +4,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CheckpointId,
   ChatAttachmentId,
+  CommandId,
   EnvironmentId,
   MessageId,
   NodeId,
@@ -15,6 +16,7 @@ import {
   RunId,
   ThreadId,
   type ChatAttachment,
+  type ContextPolicySnapshot,
   type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2ProviderThread,
@@ -6486,8 +6488,15 @@ describe("PiAdapterV2", () => {
           generation: "gen-pi-1",
         };
         const appThread = yield* makeAppThread("default", THREAD_ID);
+        const admittedContextPolicy = (selection: ModelSelection): ContextPolicySnapshot => ({
+          key: { source: "thread", revision: CommandId.make("cmd-pi-policy") },
+          policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+          basis: { modelSelection: selection },
+          resolution: { status: "pending", reason: "unknownWindow" },
+        });
         const runTurn = (runOrdinal: number, text: string, compact = false) => {
           const runId = RunId.make(`run:${THREAD_ID}:policy:${runOrdinal}`);
+          const selection = modelSelection("default");
           const turnInput: ProviderAdapter.ProviderAdapterV2TurnInput = {
             appThread,
             threadId: THREAD_ID,
@@ -6497,6 +6506,7 @@ describe("PiAdapterV2", () => {
             attemptId: RunAttemptId.make(`run-attempt:${runId}:1`),
             rootNodeId: NodeId.make(`node:${runId}:root`),
             providerThread,
+            contextPolicy: admittedContextPolicy(selection),
             contextPolicyAttachment: attachment,
             message: {
               messageId: MessageId.make(`message:${THREAD_ID}:policy:${runOrdinal}`),
@@ -6505,7 +6515,7 @@ describe("PiAdapterV2", () => {
               createdBy: "user",
               creationSource: "web",
             },
-            modelSelection: modelSelection("default"),
+            modelSelection: selection,
             runtimePolicy,
           };
           return compact ? runtime.compactThread!(turnInput) : runtime.startTurn(turnInput);
@@ -6723,6 +6733,12 @@ describe("PiAdapterV2", () => {
             attemptId: RunAttemptId.make(`run-attempt:${runId}:1`),
             rootNodeId: NodeId.make(`node:${runId}:root`),
             providerThread,
+            contextPolicy: {
+              key: { source: "thread", revision: CommandId.make("cmd-pi-p1-1") },
+              policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+              basis: { modelSelection: modelSelection("default") },
+              resolution: { status: "pending", reason: "unknownWindow" },
+            },
             contextPolicyAttachment: attachment,
             message: {
               messageId: MessageId.make(`message:${THREAD_ID}:p1-1:${runOrdinal}`),
@@ -6942,6 +6958,12 @@ describe("PiAdapterV2", () => {
             attemptId: RunAttemptId.make(`run-attempt:${runId}:1`),
             rootNodeId: NodeId.make(`node:${runId}:root`),
             providerThread,
+            contextPolicy: {
+              key: { source: "thread", revision: CommandId.make("cmd-pi-p1-2") },
+              policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+              basis: { modelSelection: selection },
+              resolution: { status: "pending", reason: "unknownWindow" },
+            },
             contextPolicyAttachment: attachment,
             message: {
               messageId: MessageId.make(`message:${THREAD_ID}:p1-2:${runOrdinal}`),
@@ -7036,6 +7058,88 @@ describe("PiAdapterV2", () => {
         assert(turn2.type === "provider_turn.updated");
         assert.isUndefined(turn2.providerTurn.tokenUsage?.policyMeasurement);
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("preserves policy-less Pi baseline behavior when contextPolicy is absent", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      fake.queueState({
+        model: { provider: "anthropic", id: "claude-sonnet", contextWindow: 200_000 },
+      });
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("anthropic/claude-sonnet"),
+        runtimePolicy,
+      });
+      const attachment = {
+        providerSessionId: SESSION_ID,
+        providerThreadId: providerThread.id,
+        nativeThreadId: providerThread.nativeThreadRef!.nativeId!,
+        generation: "gen-pi-policyless",
+      };
+      const appThread = yield* makeAppThread("anthropic/claude-sonnet", THREAD_ID);
+
+      fake.queueEntries({
+        entries: [
+          sessionMessage("pl-u1", null, "user", 10),
+          sessionMessage("pl-a1", "pl-u1", "assistant", 20),
+        ],
+        leafId: "pl-a1",
+      });
+      fake.queueStats({
+        sessionFile: FAKE_SESSION_FILE,
+        contextUsage: { tokens: 120_000, contextWindow: 200_000 },
+      });
+      const runId = RunId.make(`run:${THREAD_ID}:policyless:1`);
+      yield* runtime.startTurn({
+        appThread,
+        threadId: THREAD_ID,
+        runId,
+        runOrdinal: 1,
+        providerTurnOrdinal: 1,
+        attemptId: RunAttemptId.make(`run-attempt:${runId}:1`),
+        rootNodeId: NodeId.make(`node:${runId}:root`),
+        providerThread,
+        contextPolicyAttachment: attachment,
+        message: {
+          messageId: MessageId.make(`message:${THREAD_ID}:policyless:1`),
+          text: "Policy-less turn",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+        modelSelection: modelSelection("anthropic/claude-sonnet"),
+        runtimePolicy,
+      });
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit({ type: "agent_start" });
+      yield* fake.emit({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          provider: "anthropic",
+          model: "claude-sonnet",
+          stopReason: "stop",
+        },
+      });
+      fake.queueState({
+        model: { provider: "anthropic", id: "claude-sonnet", contextWindow: 200_000 },
+      });
+      yield* fake.emit({ type: "agent_settled" });
+      const turn1 = yield* takeEvent(
+        (e) => e.type === "provider_turn.updated" && e.providerTurn.completedAt !== null,
+      );
+      const thread1 = yield* takeEvent(
+        (e) => e.type === "provider_thread.updated" && e.providerThread.status === "idle",
+      );
+      yield* takeEvent((e) => e.type === "turn.terminal");
+      assert(turn1.type === "provider_turn.updated");
+      assert(thread1.type === "provider_thread.updated");
+      assert.equal(turn1.providerTurn.tokenUsage?.usedTokens, 120_000);
+      assert.isUndefined(turn1.providerTurn.tokenUsage?.policyMeasurement);
+      assert.isUndefined(thread1.providerThread.contextUsage);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
   it.effect("uses distinct compaction IDs for first turns in separate threads", () =>

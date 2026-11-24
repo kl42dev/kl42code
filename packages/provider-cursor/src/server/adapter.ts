@@ -17,6 +17,7 @@ import {
   type ChatAttachment,
   type ContextPolicyCapability,
   type ContextPolicyMeasurement,
+  type ContextPolicySnapshot,
   type ModelSelection,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
@@ -1029,6 +1030,7 @@ interface ActiveCursorTurn {
   readonly prompt: string | undefined;
   readonly message: string | SDKUserMessage;
   readonly runtimeInstructions: string | undefined;
+  readonly policyActive: boolean;
   readonly isSummarizeTurn: boolean;
   compacted: boolean;
   compaction: { readonly nativeItemId: string; readonly startedAt: DateTime.Utc } | null;
@@ -1080,6 +1082,15 @@ const addCursorTurnUsage = (
     ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
   };
 };
+
+function hasAdmittedContextPolicy(contextPolicy: ContextPolicySnapshot | undefined): boolean {
+  return (
+    contextPolicy !== undefined &&
+    contextPolicy.policy?.mode === "threshold" &&
+    (contextPolicy.resolution.status !== "parked" ||
+      contextPolicy.resolution.reason === "pausedAfterAttempt")
+  );
+}
 
 function stripPolicyMeasurement(
   contextUsage: OrchestrationV2ProviderThread["contextUsage"],
@@ -2657,6 +2668,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               yield* completeReasoning(context);
               return;
             case "summary-started":
+              if (!context.policyActive) return;
               yield* completeAssistant(context);
               yield* completeReasoning(context);
               if (context.compaction === null) {
@@ -2674,6 +2686,24 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               }
               return;
             case "summary-completed": {
+              if (!context.policyActive) {
+                if (update.failed !== true) {
+                  context.compacted = true;
+                  yield* Ref.set(told, {
+                    agent: context.run.agentId,
+                    orchestration: false,
+                    device: false,
+                    backgroundWait: false,
+                    runtime: undefined,
+                  });
+                  yield* Ref.update(interruptedPrompt, (current) =>
+                    current?.agent === context.run.agentId
+                      ? { ...current, runtimeInstructions: undefined }
+                      : current,
+                  );
+                }
+                return;
+              }
               yield* completeAssistant(context);
               yield* completeReasoning(context);
               const existingCompaction = context.compaction;
@@ -2930,6 +2960,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               : undefined;
           let policyMeasurement: ContextPolicyMeasurement | undefined;
           if (
+            input.context.policyActive &&
             input.status === "completed" &&
             contextUsage !== undefined &&
             contextUsage.maxTokens > 0 &&
@@ -2974,8 +3005,8 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                   updatedAt: completedAtIso,
                   ...(policyMeasurement === undefined ? {} : { policyMeasurement }),
                 };
-          const threadContextUsage =
-            policyMeasurement !== undefined && turnTokenUsage !== undefined
+          const threadContextUsage = input.context.policyActive
+            ? policyMeasurement !== undefined && turnTokenUsage !== undefined
               ? turnTokenUsage
               : input.context.summaryCompleted
                 ? null
@@ -2985,7 +3016,10 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                       maxTokens: contextUsage.maxTokens,
                       updatedAt: completedAtIso,
                     }
-                  : stripPolicyMeasurement(input.context.input.providerThread.contextUsage);
+                  : stripPolicyMeasurement(input.context.input.providerThread.contextUsage)
+            : input.context.input.providerThread.contextUsage?.policyMeasurement !== undefined
+              ? stripPolicyMeasurement(input.context.input.providerThread.contextUsage)
+              : undefined;
           yield* emitProviderEvent({
             type: "provider_turn.updated",
             driver: CursorAgentSdk.CURSOR_PROVIDER,
@@ -3458,6 +3492,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               prompt,
               message,
               runtimeInstructions,
+              policyActive: hasAdmittedContextPolicy(turnInput.contextPolicy),
               isSummarizeTurn: compacted,
               compacted,
               compaction: null,
@@ -3486,7 +3521,9 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             );
             yield* emitProviderThread({
               ...turnInput.providerThread,
-              ...(clearedContextUsage === undefined ? {} : { contextUsage: clearedContextUsage }),
+              ...(clearedContextUsage === turnInput.providerThread.contextUsage
+                ? {}
+                : { contextUsage: clearedContextUsage }),
               providerSessionId: session.id,
               status: "active",
               updatedAt: startedAt,
@@ -3529,7 +3566,10 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                   if (context !== null) {
                     const transportFailure = context.assistantReply.failure;
                     const observedSummaryFailure =
-                      context.isSummarizeTurn && context.summaryFailed && !context.summaryCompleted;
+                      context.policyActive &&
+                      context.isSummarizeTurn &&
+                      context.summaryFailed &&
+                      !context.summaryCompleted;
                     const status =
                       transportFailure !== undefined || observedSummaryFailure
                         ? "failed"
@@ -4020,7 +4060,9 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               return {
                 providerThread: {
                   ...rollbackInput.providerThread,
-                  contextUsage: null,
+                  ...(rollbackInput.providerThread.contextUsage === undefined
+                    ? {}
+                    : { contextUsage: null }),
                   providerSessionId: input.providerSessionId,
                   nativeThreadRef: {
                     driver: CursorAgentSdk.CURSOR_PROVIDER,

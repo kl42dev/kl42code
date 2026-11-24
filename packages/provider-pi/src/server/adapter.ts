@@ -11,6 +11,7 @@ import {
   type ChatAttachment,
   type ContextPolicyCapability,
   type ContextPolicyMeasurement,
+  type ContextPolicySnapshot,
   type ModelSelection,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderCapabilities,
@@ -1106,11 +1107,18 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       let nextPolicySampleOrdinal = 1;
       let lastQualifiedLeafId: string | null = null;
 
+      const hasAdmittedContextPolicy = (
+        contextPolicy: ContextPolicySnapshot | undefined,
+      ): boolean =>
+        contextPolicy !== undefined &&
+        contextPolicy.policy?.mode === "threshold" &&
+        (contextPolicy.resolution.status !== "parked" ||
+          contextPolicy.resolution.reason === "pausedAfterAttempt");
+
       const stripPolicyMeasurement = (
-        usage: ThreadTokenUsageSnapshot | null | undefined,
-      ): ThreadTokenUsageSnapshot | null => {
-        if (usage == null) return null;
-        if (usage.policyMeasurement === undefined) return usage;
+        usage: OrchestrationV2ProviderThread["contextUsage"],
+      ): OrchestrationV2ProviderThread["contextUsage"] => {
+        if (usage == null || usage.policyMeasurement === undefined) return usage;
         const { policyMeasurement: _measurement, ...displayUsage } = usage;
         return displayUsage;
       };
@@ -2365,7 +2373,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             ? provedModelWindow === statsUsage.tokenUsage.maxTokens
             : turn.settledModelContextWindow === undefined ||
               turn.settledModelContextWindow === statsUsage.tokenUsage.maxTokens);
+        const policyActive = hasAdmittedContextPolicy(turn.turnInput.contextPolicy);
         const policyMeasurement: ContextPolicyMeasurement | undefined =
+          policyActive &&
           status === "completed" &&
           !turn.isContinuation &&
           !turn.isCompactCommand &&
@@ -2407,8 +2417,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             : policyMeasurement === undefined
               ? statsUsage.tokenUsage
               : { ...statsUsage.tokenUsage, policyMeasurement };
-        const threadContextUsage: ThreadTokenUsageSnapshot | null =
-          tokenUsage !== undefined && tokenUsage.maxTokens != null && tokenUsage.maxTokens > 0
+        const threadContextUsage: ThreadTokenUsageSnapshot | null | undefined =
+          policyActive &&
+          tokenUsage !== undefined &&
+          tokenUsage.maxTokens != null &&
+          tokenUsage.maxTokens > 0
             ? {
                 usedTokens: tokenUsage.usedTokens,
                 maxTokens: tokenUsage.maxTokens,
@@ -2423,7 +2436,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                   : { outputTokens: tokenUsage.outputTokens }),
                 ...(policyMeasurement === undefined ? {} : { policyMeasurement }),
               }
-            : stripPolicyMeasurement(state.providerThread.contextUsage);
+            : state.providerThread.contextUsage?.policyMeasurement !== undefined
+              ? stripPolicyMeasurement(state.providerThread.contextUsage)
+              : undefined;
         yield* emit({
           type: "provider_turn.updated",
           driver: PI_PROVIDER,
@@ -2447,7 +2462,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           state,
           {
             status: "idle",
-            contextUsage: threadContextUsage,
+            ...(threadContextUsage === undefined ? {} : { contextUsage: threadContextUsage }),
             ...(treeRefs === null
               ? {}
               : {
@@ -3914,9 +3929,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                   return yield* protocolError("Pi native wake belongs to a different app thread");
                 }
                 pendingWake = null;
+                const clearedContextUsage = stripPolicyMeasurement(
+                  turnInput.providerThread.contextUsage,
+                );
                 state.providerThread = {
                   ...turnInput.providerThread,
-                  contextUsage: stripPolicyMeasurement(turnInput.providerThread.contextUsage),
+                  ...(clearedContextUsage === turnInput.providerThread.contextUsage
+                    ? {}
+                    : { contextUsage: clearedContextUsage }),
                   nativeThreadRef: state.providerThread.nativeThreadRef,
                 };
                 state.activeTurn = activeTurn;
