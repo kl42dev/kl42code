@@ -349,6 +349,10 @@ export const authorizeProtectedSteer = Effect.fn("PiDurableDeliveryStore.authori
         AND json_extract(payload_json, '$.activeAttemptId') = ${delivery.attemptId}
         AND status IN ('running', 'waiting')
         AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds
+          WHERE provider_instance_id = ${delivery.instanceId}
+        )
+        AND NOT EXISTS (
           SELECT 1 FROM orchestration_v2_projection_turn_items
           WHERE thread_id = ${delivery.threadId} AND run_id = ${delivery.runId} AND type = 'run_interrupt_request'
         )
@@ -1481,6 +1485,71 @@ export const applyProof = Effect.fn("PiDurableDeliveryStore.applyProof")(functio
 export type PiDurableProtectedSteerState = NonNullable<
   Effect.Success<ReturnType<typeof getProtectedSteer>>
 >;
+
+export const checkUnsentProtectedSteer = Effect.fn(
+  "PiDurableDeliveryStore.checkUnsentProtectedSteer",
+)(function* (claim: PiDurableClaim) {
+  const state = yield* getProtectedSteer(claim.effectId);
+  if (state?.delivery.phase !== "reserved" || state.delivery.envelope !== undefined) return;
+  const { delivery, request, stopSequence } = state;
+  const currentStop = yield* queueStopSequence(delivery.threadId, delivery.instanceId);
+  const sql = yield* SqlClient.SqlClient;
+  const [closed] = yield* sql<{ readonly held: number }>`
+    SELECT (
+      ${currentStop !== stopSequence ? 1 : 0} = 1 OR EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds
+        WHERE provider_instance_id = ${delivery.instanceId}
+      ) OR EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = ${delivery.threadId} AND run_id = ${delivery.runId}
+          AND type = 'run_interrupt_request'
+      )
+    ) AS held
+    FROM orchestration_v2_effect_outbox AS outbox
+    JOIN orchestration_v2_projection_runs AS run ON run.run_id = ${delivery.runId}
+    WHERE outbox.effect_id = ${claim.effectId} AND outbox.status = 'running'
+      AND outbox.lease_owner = ${claim.workerId} AND outbox.attempt_count = ${claim.attemptCount}
+      AND run.thread_id = ${delivery.threadId}
+      AND json_extract(run.payload_json, '$.activeAttemptId') = ${delivery.attemptId}
+      AND (held = 1 OR run.status IN ('completed', 'failed', 'interrupted', 'cancelled'))
+  `.pipe(NodeSqliteClient.readOnly);
+  if (closed === undefined) return;
+  const proof = {
+    version: 1,
+    kind: "steer-seal",
+    reason: "never-authorized",
+    revision: 1,
+    binding: delivery.binding,
+    identity: request.identity,
+    fingerprint: protectedSteerFingerprint(delivery.instanceId, delivery.binding, request),
+    linkedStartKey: piDurableLinkedStartKey(claim.effectId),
+  } satisfies PiDurableSteerSeal;
+  return { state, proof, held: closed.held === 1 };
+});
+
+export const recordUnsentProtectedSteer = Effect.fn(
+  "PiDurableDeliveryStore.recordUnsentProtectedSteer",
+)(function* (proof: PiDurableSteerSeal) {
+  const sql = yield* SqlClient.SqlClient;
+  const effectId = proof.identity.deliveryId;
+  const now = DateTime.formatIso(yield* DateTime.now);
+  const encoded = yield* encodeProof(proof);
+  yield* sql`
+    UPDATE orchestration_v2_effect_outbox
+    SET status = 'succeeded', lease_owner = NULL, completed_at = ${now}, updated_at = ${now}, last_error = NULL
+    WHERE effect_id = ${effectId}
+  `;
+  yield* sql`
+    UPDATE orchestration_v2_pi_durable_deliveries
+    SET phase = 'terminal', fence = NULL, owner_epoch = NULL, controller_generation = NULL,
+      proof_json = ${encoded}, receipt_revision = ${proof.revision}
+    WHERE effect_id = ${effectId}
+  `;
+  yield* sql`
+    UPDATE orchestration_v2_pi_durable_protected_steers
+    SET disposition = 'follow-up' WHERE effect_id = ${effectId}
+  `;
+});
 
 export const checkProtectedSteerProof = Effect.fn(
   "PiDurableDeliveryStore.checkProtectedSteerProof",

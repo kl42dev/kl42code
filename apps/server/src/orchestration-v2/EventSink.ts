@@ -152,6 +152,17 @@ export interface EventSinkV2Shape {
       disposition: NonNullable<PiDurableDeliveryStore.PiDurableProtectedSteerState["disposition"]>,
     ) => Effect.Effect<PiDurableDeliveryStore.PiDurableUnitCommit["handoff"], E, R>,
   ) => Effect.Effect<"committed" | "duplicate" | "conflict", EventSinkV2Error | E, R>;
+  readonly sealPiDurableUnsentProtectedSteer: <E, R>(
+    claim: PiDurableDeliveryStore.PiDurableClaim,
+    work: (
+      state: PiDurableDeliveryStore.PiDurableProtectedSteerState,
+      proof: Extract<
+        NonNullable<PiDurableDeliveryStore.PiDurableUnitCommit["proof"]>,
+        { kind: "steer-seal" }
+      >,
+      held: boolean,
+    ) => Effect.Effect<NonNullable<PiDurableDeliveryStore.PiDurableUnitCommit["handoff"]>, E, R>,
+  ) => Effect.Effect<"committed" | "conflict", EventSinkV2Error | E, R>;
   readonly releasePiDurableDelivery: (
     input: Parameters<typeof PiDurableDeliveryStore.releaseDelivery>[0],
   ) => Effect.Effect<boolean, EventSinkV2Error>;
@@ -1544,59 +1555,98 @@ const layerBase: Layer.Layer<
       );
     });
 
+    const protectedSteerWriterError = (cause: unknown) =>
+      new EventSinkWriteError({ eventCount: 0, cause });
+    const recordProtectedSteerHandoff = Effect.fn("EventSink.recordProtectedSteerHandoff")(
+      function* (
+        { followUp }: PiDurableDeliveryStore.PiDurableProtectedSteerState,
+        proof: Parameters<typeof PiDurableDeliveryStore.recordUnsentProtectedSteer>[0],
+        handoff: PiDurableDeliveryStore.PiDurableUnitCommit["handoff"],
+      ) {
+        if (
+          handoff === undefined ||
+          handoff.runId !== followUp.runId ||
+          handoff.attemptId !== followUp.attemptId ||
+          handoff.rootNodeId !== followUp.rootNodeId ||
+          handoff.queueOrdinal !== followUp.queueOrdinal
+        )
+          return yield* new PiDurableDeliveryStore.PiDurableDeliveryConflict({
+            effectId: proof.identity.deliveryId,
+          });
+        yield* PiDurableDeliveryStore.checkHandoff(proof, handoff);
+        yield* PiDurableDeliveryStore.recordLinkedSteerStart(handoff, proof);
+      },
+      Effect.mapError(protectedSteerWriterError),
+    );
+    const publishProtectedSteerProgress = Effect.fn("EventSink.publishProtectedSteerProgress")(
+      function* (effectId: string, settled: boolean, terminal: boolean) {
+        const batch = yield* CurrentProviderBatch;
+        if (settled) batch?.publish.push(effectOutbox.signalPiDurableSettlement(effectId));
+        if (terminal) {
+          const threadId = yield* PiDurableDeliveryStore.recordQueueRecheck(effectId);
+          if (threadId !== undefined) {
+            batch?.publish.push(
+              PubSub.publish(piDurableQueueRechecks, threadId).pipe(Effect.asVoid),
+            );
+          }
+        }
+      },
+      Effect.mapError(protectedSteerWriterError),
+    );
+
     const commitPiDurableProtectedSteer: EventSinkV2Shape["commitPiDurableProtectedSteer"] =
       Effect.fn("orchestrationV2.EventSink.commitPiDurableProtectedSteer")(
         function* (owner, proof, work) {
-          const writerError = (cause: unknown) => new EventSinkWriteError({ eventCount: 0, cause });
           const apply = Effect.gen(function* () {
             const checked = yield* PiDurableDeliveryStore.checkProtectedSteerProof(
               owner,
               proof,
-            ).pipe(Effect.mapError(writerError));
+            ).pipe(Effect.mapError(protectedSteerWriterError));
             if (typeof checked === "string") return checked;
             const { disposition, state } = checked;
             const handoff = yield* work(state, disposition).pipe(
               Effect.provideService(InPiDurableUnit, true),
             );
-            if (proof.kind === "steer-seal") {
-              const { followUp } = state;
-              if (
-                handoff === undefined ||
-                handoff.runId !== followUp.runId ||
-                handoff.attemptId !== followUp.attemptId ||
-                handoff.rootNodeId !== followUp.rootNodeId ||
-                handoff.queueOrdinal !== followUp.queueOrdinal
-              )
-                return yield* writerError(
-                  new PiDurableDeliveryStore.PiDurableDeliveryConflict({
-                    effectId: proof.identity.deliveryId,
-                  }),
-                );
-              yield* PiDurableDeliveryStore.checkHandoff(proof, handoff).pipe(
-                Effect.mapError(writerError),
-              );
-              yield* PiDurableDeliveryStore.recordLinkedSteerStart(handoff, proof).pipe(
-                Effect.mapError(writerError),
-              );
-            }
+            if (proof.kind === "steer-seal")
+              yield* recordProtectedSteerHandoff(state, proof, handoff);
             const settled = yield* PiDurableDeliveryStore.recordProtectedSteerProof({
               owner,
               proof,
               disposition,
-            }).pipe(Effect.mapError(writerError));
-            const batch = yield* CurrentProviderBatch;
-            const effectId = proof.identity.deliveryId;
-            if (settled) batch?.publish.push(effectOutbox.signalPiDurableSettlement(effectId));
-            if (disposition !== "queued") {
-              const threadId = yield* PiDurableDeliveryStore.recordQueueRecheck(effectId).pipe(
-                Effect.mapError(writerError),
+            }).pipe(Effect.mapError(protectedSteerWriterError));
+            yield* publishProtectedSteerProgress(
+              proof.identity.deliveryId,
+              settled,
+              disposition !== "queued",
+            );
+            return "committed" as const;
+          }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+          return yield* (yield* CurrentProviderBatch) === undefined
+            ? withProviderBatch(apply)
+            : apply;
+        },
+      );
+    const sealPiDurableUnsentProtectedSteer: EventSinkV2Shape["sealPiDurableUnsentProtectedSteer"] =
+      Effect.fn("orchestrationV2.EventSink.sealPiDurableUnsentProtectedSteer")(
+        function* (claim, work) {
+          const apply = Effect.gen(function* () {
+            const checked = yield* PiDurableDeliveryStore.checkUnsentProtectedSteer(claim).pipe(
+              Effect.mapError(protectedSteerWriterError),
+            );
+            if (checked === undefined) return "conflict" as const;
+            const { state, proof, held } = checked;
+            const handoff = yield* work(state, proof, held).pipe(
+              Effect.provideService(InPiDurableUnit, true),
+            );
+            if (held && !handoff.held)
+              return yield* protectedSteerWriterError(
+                new PiDurableDeliveryStore.PiDurableDeliveryConflict({ effectId: claim.effectId }),
               );
-              if (threadId !== undefined) {
-                batch?.publish.push(
-                  PubSub.publish(piDurableQueueRechecks, threadId).pipe(Effect.asVoid),
-                );
-              }
-            }
+            yield* recordProtectedSteerHandoff(state, proof, handoff);
+            yield* PiDurableDeliveryStore.recordUnsentProtectedSteer(proof).pipe(
+              Effect.mapError(protectedSteerWriterError),
+            );
+            yield* publishProtectedSteerProgress(claim.effectId, true, true);
             return "committed" as const;
           }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
           return yield* (yield* CurrentProviderBatch) === undefined
@@ -1660,6 +1710,7 @@ const layerBase: Layer.Layer<
       withProviderBatch,
       commitPiDurableUnit,
       commitPiDurableProtectedSteer,
+      sealPiDurableUnsentProtectedSteer,
       getPiDurableProtectedSteer: (effectId) =>
         PiDurableDeliveryStore.getProtectedSteer(effectId).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),

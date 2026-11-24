@@ -1353,7 +1353,31 @@ it.effect.each(["placed", "withdrawn", "follow-up"] as const)(
         yield* sink.getPiDurableLinkedSteerSeal(first.followUp.runId, first.followUp.attemptId),
         handoff === undefined ? undefined : seal,
       );
-      assert.equal(Option.getOrThrow(yield* outbox.claimNext({ workerId })).id, second.id);
+      const next = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
+      assert.equal(next.id, second.id);
+      if (disposition === "withdrawn") {
+        assert.equal(
+          yield* sink.sealPiDurableUnsentProtectedSteer(
+            { effectId: next.id, attemptCount: next.attemptCount, workerId },
+            (_state, proof) =>
+              Effect.succeed({
+                version: 1,
+                ...second.followUp,
+                steerEffectId: second.id,
+                linkedStartKey: proof.linkedStartKey,
+                binding: pending.binding,
+                messageId: second.pending.messageId,
+                held: true,
+              }),
+          ),
+          "committed",
+        );
+        const neverSent = yield* sink.getPiDurableDelivery(second.id);
+        assert.equal(neverSent?.phase, "terminal");
+        assert.isUndefined(neverSent?.envelope);
+        assert.include(neverSent?.proof, { kind: "steer-seal", reason: "never-authorized" });
+        assert.equal(Option.getOrThrow(yield* outbox.get(second.id)).status, "succeeded");
+      }
     }).pipe(Effect.provide(Layer.merge(layerQueue, SqlitePersistence.layerMemory))),
 );
 
