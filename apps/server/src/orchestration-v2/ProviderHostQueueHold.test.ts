@@ -826,9 +826,9 @@ it.effect("starts the linked follow-up on the original conversation after a fres
   }).pipe(Effect.provide(layerQueue)),
 );
 
-it.effect.each([false, true])(
-  "recovers the explicit queue selection with a newer Stop = %s",
-  (newerStop) =>
+it.effect.each(["resume", "newer Stop", "cancel"] as const)(
+  "reconciles an explicit queue selection after %s",
+  (action) =>
     Effect.gen(function* () {
       const db = yield* SqlClient.SqlClient;
       const planStarted = yield* Deferred.make<void>();
@@ -893,7 +893,24 @@ it.effect.each([false, true])(
 
       yield* Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
-        if (newerStop) {
+        if (action === "cancel") {
+          const run = yield* runFor(selected);
+          yield* orchestrator.dispatch({
+            type: "queued-run.cancel",
+            commandId: CommandId.make("cancel-ordinary-queue-selection"),
+            threadId: stoppedThread,
+            runId: run.id,
+          });
+          assert.equal((yield* runFor(selected)).status, "cancelled");
+          const [selection] = yield* db<{ readonly pending: number }>`
+            SELECT pending FROM orchestration_v2_pi_durable_queue_selections
+            WHERE thread_id = ${stoppedThread} AND run_id = ${run.id}
+          `;
+          assert.equal(selection?.pending, 0);
+          assert.equal((yield* runFor(head)).status, "queued");
+          return;
+        }
+        if (action === "newer Stop") {
           yield* orchestrator.withProviderQueuesHeld(instanceId, Effect.void);
           assert.isTrue(
             (yield* orchestrator.dispatch({
@@ -1415,13 +1432,19 @@ it.effect("commits a local never-authorized seal and rejects a different queue s
       queueOrdinal: queued.queuePosition ?? queued.ordinal,
       held: true,
     } as const;
+    const commandId = CommandId.make("command:local-seal");
+    const acceptedAt = yield* DateTime.now;
     const write = (queueOrdinal: number) =>
-      sink.writeWithEffects({
+      sink.commitCommand({
+        commandId,
+        threadId: stoppedThread,
+        commandType: "message.dispatch",
+        acceptedAt,
         events: [],
         effects: [
           {
             id: effectId,
-            commandId: followUp.commandId,
+            commandId,
             threadId: stoppedThread,
             request: {
               type: "provider-turn.steer",
@@ -1430,20 +1453,20 @@ it.effect("commits a local never-authorized seal and rejects a different queue s
               providerTurnId: ProviderTurnId.make(source.providerTurnId),
               messageId: followUp.messageId,
             },
+            piDurableLocalHandoff: {
+              sourceEffectId: start.id,
+              proof,
+              handoff: { ...handoff, queueOrdinal },
+            },
           },
         ],
-        piDurableLocalHandoff: {
-          sourceEffectId: start.id,
-          proof,
-          handoff: { ...handoff, queueOrdinal },
-        },
       });
     assert.isTrue(
       Option.isSome(yield* Effect.flip(write(handoff.queueOrdinal + 1)).pipe(Effect.option)),
     );
     assert.isTrue(Option.isNone(yield* outbox.get(effectId)));
-    yield* write(handoff.queueOrdinal);
-    yield* write(handoff.queueOrdinal);
+    assert.isTrue((yield* write(handoff.queueOrdinal)).committed);
+    assert.isFalse((yield* write(handoff.queueOrdinal)).committed);
     assert.include(Option.getOrThrow(yield* outbox.get(effectId)), {
       status: "succeeded",
       attemptCount: 0,

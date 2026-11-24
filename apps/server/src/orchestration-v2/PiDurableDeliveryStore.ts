@@ -564,13 +564,22 @@ export const cancelLinkedStart = Effect.fn("PiDurableDeliveryStore.cancelLinkedS
     });
     if (cancelled.length === 0 && (current.effect_id !== null || current.status !== "queued"))
       return yield* conflict;
-    yield* sql`
-    UPDATE orchestration_v2_pi_durable_queue_selections SET pending = 0
-    WHERE run_id = ${runId} AND attempt_id = ${attemptId} AND thread_id = ${threadId} AND pending = 1
-  `;
+    yield* clearSelectedStart(threadId, runId, attemptId);
     return { cancelled, steerEffectId: seal.identity.deliveryId };
   },
 );
+
+export const clearSelectedStart = Effect.fn("PiDurableDeliveryStore.clearSelectedStart")(function* (
+  threadId: ThreadId,
+  runId: RunId,
+  attemptId: RunAttemptId,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    UPDATE orchestration_v2_pi_durable_queue_selections SET pending = 0
+    WHERE thread_id = ${threadId} AND run_id = ${runId} AND attempt_id = ${attemptId} AND pending = 1
+  `;
+});
 
 function matchesOwner(row: DeliveryRow, owner: PiDurableRecoveryOwner) {
   return (

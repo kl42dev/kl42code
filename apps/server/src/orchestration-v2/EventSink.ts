@@ -260,9 +260,6 @@ export interface EventSinkV2Shape {
     readonly piDurableFailureHold?: Parameters<
       typeof PiDurableDeliveryStore.recordFailureQueueHolds
     >[0];
-    readonly piDurableLocalHandoff?: Parameters<
-      typeof PiDurableDeliveryStore.sealNeverAuthorizedSteer
-    >[0];
     /**
      * Rebuilds each run.updated from the stored row with only its delegatedCompletion replaced.
      * The batch must not also change that run's lifecycle.
@@ -753,31 +750,14 @@ const layerBase: Layer.Layer<
             input.commandId,
           );
           yield* effectOutbox.enqueue(input.effects);
-          const handoff = input.piDurableLocalHandoff;
-          const localEffectId =
-            handoff !== undefined &&
-            (yield* PiDurableDeliveryStore.sealNeverAuthorizedSteer(handoff).pipe(
-              Effect.provideService(SqlClient.SqlClient, sql),
-            ))
-              ? handoff.proof.identity.deliveryId
-              : undefined;
-          const recheck =
-            localEffectId === undefined
-              ? undefined
-              : yield* PiDurableDeliveryStore.recordQueueRecheck(localEffectId).pipe(
-                  Effect.provideService(SqlClient.SqlClient, sql),
-                );
-          return { committed, outcomes, localEffectId, recheck };
+          return { committed, outcomes };
         }).pipe(Effect.withTracerEnabled(false)),
-        ({ committed, outcomes, localEffectId, recheck }) =>
+        ({ committed, outcomes }) =>
           Effect.gen(function* () {
             if (input.effects.length > 0) {
               yield* effectOutbox.notifyAvailable(input.effects.length);
             }
             yield* publishStoredEvents(committed, outcomes);
-            if (localEffectId !== undefined)
-              yield* effectOutbox.signalPiDurableSettlement(localEffectId);
-            if (recheck !== undefined) yield* PubSub.publish(piDurableQueueRechecks, recheck);
           }),
       );
       return committed;
@@ -1183,6 +1163,22 @@ const layerBase: Layer.Layer<
             normalized,
             input.commandId,
           );
+          if (input.commandType === "queued-run.cancel" && linkedCancel === undefined) {
+            for (const { event } of storedEvents) {
+              if (
+                event.type === "run.updated" &&
+                event.payload.status === "cancelled" &&
+                event.threadId === input.threadId &&
+                event.payload.activeAttemptId !== null
+              ) {
+                yield* PiDurableDeliveryStore.clearSelectedStart(
+                  event.threadId,
+                  event.payload.id,
+                  event.payload.activeAttemptId,
+                ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
+              }
+            }
+          }
           // A Stop that changes nothing can still queue the stop of its delegated tasks.
           const sequence =
             storedEvents.at(-1)?.sequence ??
