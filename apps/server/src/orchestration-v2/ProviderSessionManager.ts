@@ -2684,6 +2684,125 @@ export const layerWithOptions = (
           events: Stream.unwrap(
             subscribeEvents.pipe(Effect.map((subscription) => subscription.events)),
           ),
+          ...(runtime.attachRescueThread === undefined
+            ? {}
+            : {
+                attachRescueThread: (input) => {
+                  if (input.providerThread.contextRescueRetired === true) {
+                    return Effect.fail(
+                      new ProviderAdapter.ProviderAdapterProtocolError({
+                        driver: runtime.driver,
+                        detail: "The conversation was retired by context rescue.",
+                      }),
+                    );
+                  }
+                  const attachRescue = runtime.attachRescueThread!;
+                  return attachForNative(input.threadId).pipe(
+                    Effect.andThen(loadNatively(attachRescue(input))),
+                    Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
+                      providerThread.nativeThreadRef === null
+                        ? Effect.void
+                        : markProviderThreadLoaded({
+                            providerSessionId,
+                            threadId: input.threadId,
+                            providerThreadKey: providerThreadLoadKey({
+                              runtime,
+                              providerThread,
+                              modelSelection: input.modelSelection,
+                              runtimePolicy: input.runtimePolicy,
+                            }),
+                            linkedEnvironments,
+                          }),
+                    ),
+                    Effect.map(({ loaded }) => loaded),
+                  );
+                },
+              }),
+          ...(runtime.deliverRescueSeed === undefined
+            ? {}
+            : {
+                deliverRescueSeed: (input) => {
+                  if (input.turn.providerThread.contextRescueRetired === true) {
+                    return Effect.fail(
+                      new ProviderAdapter.ProviderAdapterProtocolError({
+                        driver: runtime.driver,
+                        detail: "The conversation was retired by context rescue.",
+                      }),
+                    );
+                  }
+                  const deliver = runtime.deliverRescueSeed!;
+                  return attach(input.turn.threadId).pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new ProviderAdapter.ProviderAdapterTurnStartError({
+                          driver: runtime.driver,
+                          threadId: input.turn.threadId,
+                          providerThreadId: input.turn.providerThread.id,
+                          runId: input.turn.runId,
+                          cause,
+                        }),
+                    ),
+                    Effect.andThen(
+                      holdThreadLoaded({
+                        providerSessionId,
+                        threadId: input.turn.threadId,
+                        providerThread: input.turn.providerThread,
+                      }),
+                    ),
+                    Effect.andThen(
+                      Effect.acquireUseRelease(
+                        markBusy(
+                          providerSessionId,
+                          busyTurnKey(input.turn.providerThread.id, input.turn.runOrdinal),
+                          runtime,
+                        ).pipe(
+                          Effect.catchCause((cause) =>
+                            Effect.logWarning("orchestration-v2.driver-session.activity-failed", {
+                              providerSessionId,
+                              cause,
+                            }).pipe(Effect.as(true)),
+                          ),
+                          Effect.flatMap((marked) =>
+                            marked
+                              ? Effect.void
+                              : Effect.fail(
+                                  new ProviderAdapter.ProviderAdapterTurnStartError({
+                                    driver: runtime.driver,
+                                    threadId: input.turn.threadId,
+                                    providerThreadId: input.turn.providerThread.id,
+                                    runId: input.turn.runId,
+                                    cause:
+                                      "The provider session was released while the turn started.",
+                                  }),
+                                ),
+                          ),
+                        ),
+                        () =>
+                          deliver(input).pipe(turnMetrics("send", input.turn.modelSelection.model)),
+                        (_, exit) =>
+                          Exit.isFailure(exit)
+                            ? observeActivity(
+                                providerSessionId,
+                                markIdle(
+                                  providerSessionId,
+                                  input.turn.providerThread.id,
+                                  input.turn.runOrdinal,
+                                ),
+                              ).pipe(
+                                Effect.andThen(
+                                  forgetProviderThreadLoaded({
+                                    providerSessionId,
+                                    threadId: input.turn.threadId,
+                                    runtime,
+                                  }),
+                                ),
+                              )
+                            : Effect.void,
+                      ),
+                    ),
+                  );
+                },
+              }),
           ensureThread: (input) =>
             attachForNative(input.threadId).pipe(
               Effect.andThen(loadNatively(runtime.ensureThread(input))),
@@ -2905,6 +3024,8 @@ export const layerWithOptions = (
         };
         if (Option.isNone(libraryPreparation)) return decorated;
         const resumeTurn = decorated.resumeTurn;
+        const attachRescueThread = decorated.attachRescueThread;
+        const deliverRescueSeed = decorated.deliverRescueSeed;
         // Every call that loads or starts a thread carries the Library that thread was admitted
         // with, whatever the caller sent; a thread with no app thread gets none.
         const libraryPolicy = (
@@ -2984,6 +3105,44 @@ export const layerWithOptions = (
               ),
               Effect.flatMap((runtimePolicy) => decorated.startTurn({ ...input, runtimePolicy })),
             ),
+          ...(attachRescueThread === undefined
+            ? {}
+            : {
+                attachRescueThread: (input) =>
+                  libraryPolicy(input.threadId, input.runtimePolicy).pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new ProviderAdapter.ProviderAdapterProtocolError({
+                          driver: runtime.driver,
+                          detail: cause.message,
+                          cause,
+                        }),
+                    ),
+                    Effect.flatMap((runtimePolicy) =>
+                      attachRescueThread({ ...input, runtimePolicy }),
+                    ),
+                  ),
+              }),
+          ...(deliverRescueSeed === undefined
+            ? {}
+            : {
+                deliverRescueSeed: (input) =>
+                  libraryPolicy(input.turn.threadId, input.turn.runtimePolicy).pipe(
+                    Effect.mapError(
+                      (cause) =>
+                        new ProviderAdapter.ProviderAdapterTurnStartError({
+                          driver: runtime.driver,
+                          threadId: input.turn.threadId,
+                          providerThreadId: input.turn.providerThread.id,
+                          runId: input.turn.runId,
+                          cause,
+                        }),
+                    ),
+                    Effect.flatMap((runtimePolicy) =>
+                      deliverRescueSeed({ ...input, turn: { ...input.turn, runtimePolicy } }),
+                    ),
+                  ),
+              }),
           ...(resumeTurn === undefined
             ? {}
             : {

@@ -164,7 +164,7 @@ const layerFixture = (
         (({ reservationId }) =>
           Effect.succeed({
             type: "accepted",
-            value: { nativeThreadId: `fresh-${reservationId}` },
+            value: { kind: "confirmed", nativeThreadId: `fresh-${reservationId}` },
           })),
       checkReplayBudget: () => Effect.succeed(true),
     },
@@ -241,6 +241,7 @@ const order = (first: "soft" | "promotion") => [
 const makeThread = Effect.fn("test.makeRescueThread")(function* (
   name: string,
   first: "soft" | "promotion" = "soft",
+  providerSessionId: ProviderSessionId | null = ProviderSessionId.make("fixture-runtime"),
 ) {
   const now = yield* DateTime.now;
   const threadId = ThreadId.make(name);
@@ -248,7 +249,7 @@ const makeThread = Effect.fn("test.makeRescueThread")(function* (
     id: ProviderThreadId.make(`binding-${name}`),
     driver,
     providerInstanceId: instanceId,
-    providerSessionId: ProviderSessionId.make("fixture-runtime"),
+    providerSessionId,
     appThreadId: threadId,
     ownerNodeId: null,
     nativeThreadRef: { driver, nativeId: `native-${name}`, strength: "strong" },
@@ -1179,3 +1180,341 @@ for (const [variant, shouldRearm] of [
     }).pipe(Effect.provide(layerFixture())),
   );
 }
+
+effectIt.effect(
+  "fresh replacement allows detached source sessions and does not inherit the retired providerSessionId",
+  () =>
+    Effect.gen(function* () {
+      const service = yield* ContextRescue.ContextRescueService;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+      for (const [name, sourceSessionId] of [
+        ["detached-source", null],
+        ["exclusive-source", ProviderSessionId.make("retired-exclusive-session")],
+      ] as const) {
+        const { threadId, events } = yield* makeThread(name, "soft", sourceSessionId);
+        yield* sink.write({ events });
+        const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+        yield* service.start({ threadId, cut, requestId: CommandId.make(`start-${name}`) }, human);
+        yield* worker.drain();
+        const status = yield* service.status({ threadId }, human);
+        expect(status).toMatchObject({
+          phase: "prepared",
+          replacementCommitted: true,
+        });
+        const { thread, providerThreads } = yield* projections.getThreadRecords(threadId, [
+          "providerThreads",
+        ]);
+        const replacement = providerThreads.find((row) => row.id === thread.activeProviderThreadId);
+        expect(replacement?.providerSessionId).toBeNull();
+      }
+    }).pipe(Effect.provide(layerFixture())),
+);
+
+effectIt.effect(
+  "pending native ID reserves without nativeThreadRef, survives recovery, and binds on first-send proof",
+  () =>
+    Effect.gen(function* () {
+      const service = yield* ContextRescue.ContextRescueService;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+      const preparePending = (name: string) =>
+        Effect.gen(function* () {
+          const { threadId, events, now } = yield* makeThread(name, "soft", null);
+          yield* sink.write({ events });
+          const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+          const started = yield* service.start(
+            { threadId, cut, requestId: CommandId.make(`start-${name}`) },
+            human,
+          );
+          yield* worker.drain();
+          yield* service.recover();
+          expect((yield* service.status({ threadId }, human))?.phase).toBe("prepared");
+          const { thread, providerThreads } = yield* projections.getThreadRecords(threadId, [
+            "providerThreads",
+          ]);
+          const replacement = providerThreads.find(
+            (row) => row.id === thread.activeProviderThreadId,
+          )!;
+          expect(replacement.nativeThreadRef).toBeNull();
+          expect(replacement.providerSessionId).toBeNull();
+          return { threadId, thread, replacement, started, now };
+        });
+
+      const claimAndRun = (input: {
+        readonly threadId: ThreadId;
+        readonly replacement: OrchestrationV2ProviderThread;
+        readonly now: DateTime.Utc;
+        readonly suffix: string;
+        readonly ordinal?: number;
+        readonly tentativeNativeId?: string;
+      }) =>
+        Effect.gen(function* () {
+          const runOrdinal = input.ordinal ?? 1;
+          const runId = RunId.make(`run-${input.suffix}`);
+          const attemptId = RunAttemptId.make(`attempt-${input.suffix}`);
+          const rootNodeId = NodeId.make(`root-${input.suffix}`);
+          const messageId = MessageId.make(`msg-${input.suffix}`);
+          const message: OrchestrationV2ConversationMessage = {
+            id: messageId,
+            threadId: input.threadId,
+            runId,
+            nodeId: rootNodeId,
+            role: "user",
+            text: "First prompt on pending binding",
+            attachments: [],
+            streaming: false,
+            createdBy: "user",
+            creationSource: "web",
+            createdAt: input.now,
+            updatedAt: input.now,
+          };
+          const run: OrchestrationV2Run = {
+            id: runId,
+            threadId: input.threadId,
+            ordinal: runOrdinal,
+            providerInstanceId: instanceId,
+            modelSelection: selection,
+            providerThreadId: input.replacement.id,
+            userMessageId: messageId,
+            rootNodeId,
+            activeAttemptId: attemptId,
+            status: "starting",
+            requestedAt: input.now,
+            startedAt: null,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          };
+          yield* sink.commitCommand({
+            commandId: CommandId.make(`resume-${input.suffix}`),
+            commandType: "queue.resume",
+            threadId: input.threadId,
+            acceptedAt: input.now,
+            events: [],
+            effects: [],
+          });
+          yield* sink.commitCommand({
+            commandId: CommandId.make(`admit-${input.suffix}`),
+            commandType: "message.dispatch",
+            threadId: input.threadId,
+            acceptedAt: input.now,
+            events: [
+              {
+                id: EventId.make(`msg-${input.suffix}`),
+                type: "message.updated",
+                threadId: input.threadId,
+                occurredAt: input.now,
+                payload: message,
+              },
+              {
+                id: EventId.make(`run-${input.suffix}`),
+                type: "run.created",
+                threadId: input.threadId,
+                occurredAt: input.now,
+                payload: run,
+              },
+            ],
+            effects: [
+              {
+                id: `start-${input.suffix}`,
+                commandId: CommandId.make(`admit-${input.suffix}`),
+                threadId: input.threadId,
+                request: { type: "provider-turn.start", runId },
+              },
+            ],
+          });
+          const activeProviderThread: OrchestrationV2ProviderThread =
+            input.tentativeNativeId === undefined
+              ? input.replacement
+              : {
+                  ...input.replacement,
+                  nativeThreadRef: {
+                    driver,
+                    nativeId: input.tentativeNativeId,
+                    strength: "strong",
+                  },
+                };
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make(`running-${input.suffix}`),
+                type: "run.updated",
+                threadId: input.threadId,
+                occurredAt: input.now,
+                payload: { ...run, status: "running", startedAt: input.now },
+              },
+              ...(input.tentativeNativeId === undefined
+                ? []
+                : [
+                    {
+                      id: EventId.make(`tentative-${input.suffix}`),
+                      type: "provider-thread.updated" as const,
+                      threadId: input.threadId,
+                      occurredAt: input.now,
+                      payload: activeProviderThread,
+                    },
+                  ]),
+            ],
+          });
+          const thread = yield* projections.getThread(input.threadId);
+          const turn: ProviderAdapter.ProviderAdapterV2TurnInput = {
+            appThread: thread,
+            threadId: input.threadId,
+            runId,
+            attemptId,
+            rootNodeId,
+            providerThread: activeProviderThread,
+            modelSelection: selection,
+            runOrdinal: 1,
+            providerTurnOrdinal: 1,
+            message: {
+              messageId,
+              text: message.text,
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+            runtimePolicy: {
+              cwd: "/fixture",
+              runtimeMode: thread.runtimeMode,
+              interactionMode: thread.interactionMode,
+            },
+          };
+          return { runId, messageId, turn };
+        });
+
+      // 1. Pre-issue refusal resets tentative nativeThreadRef and returns to prepared, then valid proof binds and confirms.
+      const ok = yield* preparePending("pending-ok");
+      const firstAttempt = yield* claimAndRun({
+        threadId: ok.threadId,
+        replacement: ok.replacement,
+        now: ok.now,
+        suffix: "pending-ok-1",
+        tentativeNativeId: "tentative-unissued-id",
+      });
+      const refusedError = yield* service
+        .deliver(firstAttempt.turn, {
+          instanceId,
+          deliverRescueSeed: ({ binding }) => {
+            expect(binding).toEqual({ kind: "pending", reservationKey: `key-${ok.started.id}` });
+            return Effect.succeed({
+              type: "refused",
+              reason: "pre-issue-refused",
+              transfer: "not-sent",
+            } as const);
+          },
+        })
+        .pipe(Effect.flip);
+      expect(refusedError.reason).toBe("pre-issue-refused");
+      expect((yield* service.status({ threadId: ok.threadId }, human))?.phase).toBe("prepared");
+      const afterReset = (yield* projections.getThreadRecords(ok.threadId, [
+        "providerThreads",
+      ])).providerThreads.find((row) => row.id === ok.replacement.id);
+      expect(afterReset?.nativeThreadRef).toBeNull();
+
+      const secondAttempt = yield* claimAndRun({
+        threadId: ok.threadId,
+        replacement: afterReset!,
+        now: ok.now,
+        suffix: "pending-ok-2",
+        ordinal: 2,
+      });
+      yield* service.deliver(secondAttempt.turn, {
+        instanceId,
+        deliverRescueSeed: ({ binding }) => {
+          expect(binding).toEqual({ kind: "pending", reservationKey: `key-${ok.started.id}` });
+          return Effect.succeed({
+            type: "accepted",
+            value: {
+              nativeThreadId: "assigned-at-send-1",
+              reservationKey: `key-${ok.started.id}`,
+            },
+          } as const);
+        },
+      });
+      expect(yield* service.status({ threadId: ok.threadId }, human)).toMatchObject({
+        id: ok.started.id,
+        phase: "delivered",
+        seedTransfer: "confirmed",
+      });
+      const afterDelivery = (yield* projections.getThreadRecords(ok.threadId, [
+        "providerThreads",
+      ])).providerThreads.find((row) => row.id === ok.replacement.id);
+      expect(afterDelivery?.nativeThreadRef).toEqual({
+        driver,
+        nativeId: "assigned-at-send-1",
+        strength: "strong",
+      });
+      expect(
+        yield* service.acknowledgeDelivery({
+          receiptId: ok.started.id,
+          threadId: ok.threadId,
+          runId: secondAttempt.runId,
+          messageId: secondAttempt.messageId,
+          providerThreadId: ok.replacement.id,
+          nativeThreadId: "assigned-at-send-1",
+          reservationKey: `key-${ok.started.id}`,
+        }),
+      ).toBe(true);
+      expect(
+        yield* service.acknowledgeDelivery({
+          receiptId: ok.started.id,
+          threadId: ok.threadId,
+          runId: secondAttempt.runId,
+          messageId: secondAttempt.messageId,
+          providerThreadId: ok.replacement.id,
+          nativeThreadId: "wrong-id",
+          reservationKey: `key-${ok.started.id}`,
+        }),
+      ).toBe(false);
+
+      // 2. Bad first-send proof (wrong reservationKey or retired source nativeId) fences as delivery-unconfirmed.
+      for (const [label, badProof] of [
+        ["wrong-key", { nativeThreadId: "fresh-bad-key", reservationKey: "mismatched-key" }],
+        [
+          "retired-source-id",
+          { nativeThreadId: "native-pending-retired-source-id", reservationKey: "" },
+        ],
+      ] as const) {
+        const bad = yield* preparePending(`pending-${label}`);
+        const attempt = yield* claimAndRun({
+          threadId: bad.threadId,
+          replacement: bad.replacement,
+          now: bad.now,
+          suffix: `pending-${label}`,
+        });
+        const proof =
+          label === "retired-source-id"
+            ? { ...badProof, reservationKey: `key-${bad.started.id}` }
+            : badProof;
+        const error = yield* service
+          .deliver(attempt.turn, {
+            instanceId,
+            deliverRescueSeed: () => Effect.succeed({ type: "accepted", value: proof } as const),
+          })
+          .pipe(Effect.flip);
+        expect(error.reason).toBe("binding-conflict");
+        expect(yield* service.status({ threadId: bad.threadId }, human)).toMatchObject({
+          id: bad.started.id,
+          phase: "delivery-unconfirmed",
+          reason: "binding-conflict",
+          queueHeld: true,
+        });
+      }
+    }).pipe(
+      Effect.provide(
+        layerFixture({
+          prepare: ({ reservationId }) =>
+            Effect.succeed({
+              type: "accepted",
+              value: { kind: "pending", reservationKey: `key-${reservationId}` },
+            }),
+        }),
+      ),
+    ),
+);

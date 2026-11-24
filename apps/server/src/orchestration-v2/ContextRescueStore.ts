@@ -4,6 +4,7 @@ import type {
   MessageId,
   OrchestrationV2ConversationMessage,
   OrchestrationV2Run,
+  ProviderThreadId,
   ThreadId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
@@ -208,13 +209,23 @@ const make = Effect.gen(function* () {
     readonly driver: string;
     readonly instanceId: string;
     readonly nativeThreadId: string;
+    readonly excludeProviderThreadId?: ProviderThreadId;
   }) {
-    const rows = yield* sql`
-      SELECT 1 FROM orchestration_v2_projection_provider_threads
-      WHERE driver = ${input.driver} AND provider_instance_id = ${input.instanceId}
-        AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ${input.nativeThreadId}
-      LIMIT 1
-    `;
+    const rows =
+      input.excludeProviderThreadId === undefined
+        ? yield* sql`
+            SELECT 1 FROM orchestration_v2_projection_provider_threads
+            WHERE driver = ${input.driver} AND provider_instance_id = ${input.instanceId}
+              AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ${input.nativeThreadId}
+            LIMIT 1
+          `
+        : yield* sql`
+            SELECT 1 FROM orchestration_v2_projection_provider_threads
+            WHERE driver = ${input.driver} AND provider_instance_id = ${input.instanceId}
+              AND provider_thread_id <> ${input.excludeProviderThreadId}
+              AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ${input.nativeThreadId}
+            LIMIT 1
+          `;
     return rows.length > 0;
   });
 

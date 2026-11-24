@@ -39,6 +39,17 @@ export const ContextRescueSeed = Schema.Struct({
 });
 export type ContextRescueSeed = typeof ContextRescueSeed.Type;
 
+const ContextRescueTargetBinding = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("confirmed"),
+    nativeThreadId: Schema.String,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("pending"),
+    reservationKey: Schema.String,
+  }),
+]);
+
 export const ContextRescueRecord = Schema.Struct({
   receipt: ContextRescueReceipt,
   principal: ContextRescuePrincipal,
@@ -60,7 +71,8 @@ export const ContextRescueRecord = Schema.Struct({
   target: Schema.optionalKey(
     Schema.Struct({
       providerThreadId: ProviderThreadId,
-      nativeThreadId: Schema.String,
+      binding: ContextRescueTargetBinding,
+      confirmedNativeThreadId: Schema.optionalKey(Schema.String),
       selection: ModelSelection,
     }),
   ),

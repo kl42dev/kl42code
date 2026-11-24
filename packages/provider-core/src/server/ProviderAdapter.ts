@@ -908,6 +908,37 @@ export type ProviderContextRescueIssue<A> =
     }
   | { readonly type: "unknown" };
 
+export type ProviderContextRescueTargetBinding =
+  | {
+      readonly kind: "confirmed";
+      readonly nativeThreadId: string;
+    }
+  | {
+      readonly kind: "pending";
+      /** Adapter-issued opaque reservation key verified against the first-send binding proof. */
+      readonly reservationKey: string;
+    };
+
+export type ProviderContextRescuePreparedBinding =
+  | {
+      readonly kind: "confirmed";
+      readonly nativeThreadId: string;
+      /** Explicit runtime session to bind to, or omitted/null so first send opens a fresh/default session. */
+      readonly providerSessionId?: ProviderSessionId | null;
+    }
+  | {
+      readonly kind: "pending";
+      readonly reservationKey: string;
+      readonly providerSessionId?: ProviderSessionId | null;
+    };
+
+export interface ProviderContextRescueDeliveryProof {
+  /** Final confirmed native conversation ID on the same provider instance, distinct from the retired source. */
+  readonly nativeThreadId: string;
+  /** Required when target binding is pending: must echo the reservationKey issued by fresh.prepare. */
+  readonly reservationKey?: string;
+}
+
 export interface ProviderContextRescueFreshBinding {
   readonly prepare: (input: {
     readonly source: ProviderContextRescueSource;
@@ -915,10 +946,7 @@ export interface ProviderContextRescueFreshBinding {
     readonly selection: ModelSelection;
     readonly reservationId: string;
   }) => Effect.Effect<
-    ProviderContextRescueIssue<{
-      readonly nativeThreadId: string;
-      readonly providerSessionId?: ProviderSessionId;
-    }>,
+    ProviderContextRescueIssue<ProviderContextRescuePreparedBinding>,
     ProviderAdapterV2Error
   >;
   readonly checkReplayBudget: (input: {
@@ -950,12 +978,25 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly contextPolicyReopen?: ProviderAdapterV2ContextPolicyReopen;
   /** Set by the session manager for the live process generation. */
   readonly contextPolicyGeneration?: string;
+  /** Optional first-send attach hook for freshly prepared rescue bindings (confirmed or pending). */
+  readonly attachRescueThread?: (
+    input: ProviderAdapterV2ContextPolicyInput & {
+      readonly receiptId: string;
+      readonly providerThread: OrchestrationV2ProviderThread;
+      readonly threadId: ThreadId;
+      readonly title?: string;
+      readonly modelSelection: ModelSelection;
+      readonly runtimePolicy: ProviderAdapterV2RuntimePolicy;
+      readonly binding: ProviderContextRescueTargetBinding;
+    },
+  ) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;
   readonly deliverRescueSeed?: (input: {
     readonly receiptId: string;
     readonly seed: ProviderContextRescueSeed;
     readonly turn: ProviderAdapterV2TurnInput;
+    readonly binding: ProviderContextRescueTargetBinding;
   }) => Effect.Effect<
-    ProviderContextRescueIssue<{ readonly nativeThreadId: string }>,
+    ProviderContextRescueIssue<ProviderContextRescueDeliveryProof>,
     ProviderAdapterV2Error
   >;
   readonly events: Stream.Stream<ProviderAdapterV2Event, ProviderAdapterV2Error>;
@@ -991,6 +1032,8 @@ export interface ProviderAdapterV2SessionRuntime {
       readonly runtimePolicy?: ProviderAdapterV2RuntimePolicy;
       /** The native session is the only copy of the thread's imported history: fail when it is gone. */
       readonly importedNativeSession?: boolean;
+      /** A freshly prepared context-rescue binding may have no persisted transcript yet. */
+      readonly rescueSeedBinding?: boolean;
     },
   ) => Effect.Effect<OrchestrationV2ProviderThread, ProviderAdapterV2Error>;
   /** False means the native protocol explicitly does not support history injection. */

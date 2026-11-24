@@ -854,24 +854,38 @@ const make = Effect.gen(function* () {
       }
       const verified = yield* currentSource(issuing, "binding");
       const old = verified.source.providerThread;
-      const nativeThreadId = binding.value.nativeThreadId;
-      if (nativeThreadId.trim() === "" || nativeThreadId === old.nativeThreadRef?.nativeId) {
+      const preparedBinding = binding.value;
+      if (preparedBinding.kind === "confirmed") {
+        if (
+          preparedBinding.nativeThreadId.trim() === "" ||
+          preparedBinding.nativeThreadId === old.nativeThreadRef?.nativeId
+        ) {
+          return yield* failAttempt(receipt, "binding-conflict");
+        }
+      } else if (preparedBinding.reservationKey.trim() === "") {
         return yield* failAttempt(receipt, "binding-conflict");
       }
+      const targetBinding =
+        preparedBinding.kind === "confirmed"
+          ? ({ kind: "confirmed", nativeThreadId: preparedBinding.nativeThreadId } as const)
+          : ({ kind: "pending", reservationKey: preparedBinding.reservationKey } as const);
       const replacementId = ProviderThreadId.make(`rescue:${id}`);
       const now = yield* DateTime.now;
       const replacement = {
         id: replacementId,
         driver: old.driver,
         providerInstanceId: old.providerInstanceId,
-        providerSessionId: binding.value.providerSessionId ?? old.providerSessionId,
+        providerSessionId: preparedBinding.providerSessionId ?? null,
         appThreadId: threadId,
         ownerNodeId: null,
-        nativeThreadRef: {
-          driver: old.driver,
-          nativeId: nativeThreadId,
-          strength: "strong" as const,
-        },
+        nativeThreadRef:
+          preparedBinding.kind === "confirmed"
+            ? {
+                driver: old.driver,
+                nativeId: preparedBinding.nativeThreadId,
+                strength: "strong" as const,
+              }
+            : null,
         nativeConversationHeadRef: null,
         status: "not_loaded" as const,
         firstRunOrdinal:
@@ -882,8 +896,6 @@ const make = Effect.gen(function* () {
         createdAt: now,
         updatedAt: now,
       };
-      if (replacement.providerSessionId === null)
-        return yield* failAttempt(receipt, "binding-conflict");
       yield* executor.withLock(
         threadId,
         Effect.gen(function* () {
@@ -901,18 +913,30 @@ const make = Effect.gen(function* () {
             },
             {
               seed,
-              target: { providerThreadId: replacementId, nativeThreadId, selection },
+              target: {
+                providerThreadId: replacementId,
+                binding: targetBinding,
+                ...(targetBinding.kind === "confirmed"
+                  ? { confirmedNativeThreadId: targetBinding.nativeThreadId }
+                  : {}),
+                selection,
+              },
               guard: Effect.gen(function* () {
                 const current = yield* snapshot(threadId);
-                return (
-                  current.projectionKey === verified.view.projectionKey &&
-                  current.blocker === undefined &&
-                  !(yield* store.hasNativeBinding({
+                if (
+                  current.projectionKey !== verified.view.projectionKey ||
+                  current.blocker !== undefined
+                ) {
+                  return false;
+                }
+                if (targetBinding.kind === "confirmed") {
+                  return !(yield* store.hasNativeBinding({
                     driver: old.driver,
                     instanceId: old.providerInstanceId,
-                    nativeThreadId,
-                  }))
-                );
+                    nativeThreadId: targetBinding.nativeThreadId,
+                  }));
+                }
+                return true;
               }).pipe(asPublicError(threadId)),
               events: [
                 {
@@ -1088,6 +1112,7 @@ const make = Effect.gen(function* () {
       readonly messageId: Adapter.ProviderAdapterV2TurnInput["message"]["messageId"];
       readonly providerThreadId: ProviderThreadId;
       readonly nativeThreadId: string;
+      readonly reservationKey?: string;
     }) {
       return yield* executor.withLock(
         input.threadId,
@@ -1103,14 +1128,79 @@ const make = Effect.gen(function* () {
             receipt.runId !== input.runId ||
             receipt.messageId !== input.messageId ||
             target.providerThreadId !== input.providerThreadId ||
-            target.nativeThreadId !== input.nativeThreadId
+            input.nativeThreadId.trim() === ""
           )
             return false;
-          if (receipt.phase === "delivered") return true;
+          if (receipt.phase === "delivered") {
+            const confirmedId =
+              target.confirmedNativeThreadId ??
+              (target.binding.kind === "confirmed" ? target.binding.nativeThreadId : undefined);
+            return (
+              confirmedId === input.nativeThreadId &&
+              (target.binding.kind !== "pending" ||
+                input.reservationKey === undefined ||
+                input.reservationKey === target.binding.reservationKey)
+            );
+          }
           if (receipt.phase !== "delivering" && receipt.phase !== "delivery-unconfirmed")
             return false;
+          let bindingEvents: ReadonlyArray<OrchestrationV2DomainEvent> | undefined;
+          if (target.binding.kind === "confirmed") {
+            if (input.nativeThreadId !== target.binding.nativeThreadId) return false;
+          } else {
+            if (
+              input.reservationKey !== target.binding.reservationKey ||
+              input.nativeThreadId === row.record.source.nativeThreadId
+            )
+              return false;
+            const { providerThreads } = yield* projections.getThreadRecords(input.threadId, [
+              "providerThreads",
+            ]);
+            const replacement = providerThreads.find((item) => item.id === target.providerThreadId);
+            if (replacement === undefined || replacement.contextRescueRetired === true)
+              return false;
+            if (
+              replacement.nativeThreadRef?.nativeId != null &&
+              replacement.nativeThreadRef.nativeId !== input.nativeThreadId
+            )
+              return false;
+            const duplicate = yield* store.hasNativeBinding({
+              driver: replacement.driver,
+              instanceId: replacement.providerInstanceId,
+              nativeThreadId: input.nativeThreadId,
+              excludeProviderThreadId: target.providerThreadId,
+            });
+            if (duplicate) return false;
+            if (replacement.nativeThreadRef?.nativeId !== input.nativeThreadId) {
+              const now = yield* DateTime.now;
+              bindingEvents = [
+                {
+                  id: EventId.make(contextRescueToken()),
+                  type: "provider-thread.updated",
+                  threadId: input.threadId,
+                  occurredAt: now,
+                  payload: {
+                    ...replacement,
+                    nativeThreadRef: {
+                      driver: replacement.driver,
+                      nativeId: input.nativeThreadId,
+                      strength: "strong",
+                    },
+                    updatedAt: now,
+                  },
+                },
+              ];
+            }
+          }
           return (
-            (yield* move(row, { phase: "delivered", seedTransfer: "confirmed" })) !== undefined
+            (yield* move(
+              row,
+              { phase: "delivered", seedTransfer: "confirmed" },
+              {
+                target: { ...target, confirmedNativeThreadId: input.nativeThreadId },
+                ...(bindingEvents === undefined ? {} : { events: bindingEvents }),
+              },
+            )) !== undefined
           );
         }),
       );
@@ -1136,6 +1226,19 @@ const make = Effect.gen(function* () {
         const generation = (yield* store.readThread(threadId)).stopGeneration;
         const run = runs[0];
         const config = yield* settings.getSettings;
+        const nativeId = turn.providerThread.nativeThreadRef?.nativeId;
+        const nativeMatches =
+          target.binding.kind === "confirmed"
+            ? nativeId === target.binding.nativeThreadId
+            : nativeId == null ||
+              (nativeId.trim() !== "" &&
+                nativeId !== row.record.source.nativeThreadId &&
+                !(yield* store.hasNativeBinding({
+                  driver: turn.providerThread.driver,
+                  instanceId: target.selection.instanceId,
+                  nativeThreadId: nativeId,
+                  excludeProviderThreadId: target.providerThreadId,
+                })));
         return (
           generation === row.record.stopGeneration &&
           thread.activeProviderThreadId === target.providerThreadId &&
@@ -1152,7 +1255,7 @@ const make = Effect.gen(function* () {
           run.activeAttemptId === turn.attemptId &&
           turn.message.messageId === row.record.receipt.messageId &&
           turn.providerThread.id === target.providerThreadId &&
-          turn.providerThread.nativeThreadRef?.nativeId === target.nativeThreadId &&
+          nativeMatches &&
           runtime.instanceId === target.selection.instanceId
         );
       });
@@ -1200,33 +1303,79 @@ const make = Effect.gen(function* () {
                 return yield* new ContextRescueError({ threadId, reason: "interrupted" });
               }
               const result = yield* Effect.raceFirst(
-                send({ receiptId, seed, turn }).pipe(
+                send({ receiptId, seed, turn, binding: target.binding }).pipe(
                   Effect.orElseSucceed(() => ({ type: "unknown" as const })),
                 ),
                 cancellation.pipe(Effect.as({ type: "unknown" as const })),
               );
-              if (
-                result.type === "accepted" &&
-                result.value.nativeThreadId === target.nativeThreadId
-              ) {
-                yield* acknowledgeDelivery({
-                  receiptId,
-                  threadId,
-                  runId,
-                  messageId: turn.message.messageId,
-                  providerThreadId: target.providerThreadId,
-                  nativeThreadId: result.value.nativeThreadId,
+              if (result.type === "accepted") {
+                const preboundNativeId = turn.providerThread.nativeThreadRef?.nativeId;
+                const matchesPrebound =
+                  preboundNativeId == null || preboundNativeId === result.value.nativeThreadId;
+                const confirmed =
+                  matchesPrebound &&
+                  (yield* acknowledgeDelivery({
+                    receiptId,
+                    threadId,
+                    runId,
+                    messageId: turn.message.messageId,
+                    providerThreadId: target.providerThreadId,
+                    nativeThreadId: result.value.nativeThreadId,
+                    ...(result.value.reservationKey === undefined
+                      ? {}
+                      : { reservationKey: result.value.reservationKey }),
+                  }));
+                if (confirmed) return;
+                yield* move(issuing, {
+                  phase: "delivery-unconfirmed",
+                  queueHeld: true,
+                  reason: "binding-conflict",
+                  seedTransfer: "unconfirmed",
                 });
-                return;
+                return yield* new ContextRescueError({ threadId, reason: "binding-conflict" });
               }
               const notSent = result.type === "refused" && result.transfer === "not-sent";
               const reason = result.type === "refused" ? result.reason : "outcome-unknown";
-              yield* move(issuing, {
-                phase: notSent ? "prepared" : "delivery-unconfirmed",
-                queueHeld: true,
-                reason,
-                seedTransfer: result.type === "refused" ? result.transfer : "unconfirmed",
-              });
+              let resetPendingEvents: ReadonlyArray<OrchestrationV2DomainEvent> | undefined;
+              if (notSent && target.binding.kind === "pending") {
+                const { providerThreads } = yield* projections.getThreadRecords(threadId, [
+                  "providerThreads",
+                ]);
+                const replacement = providerThreads.find(
+                  (item) => item.id === target.providerThreadId,
+                );
+                if (
+                  replacement !== undefined &&
+                  replacement.contextRescueRetired !== true &&
+                  replacement.nativeThreadRef !== null
+                ) {
+                  const now = yield* DateTime.now;
+                  resetPendingEvents = [
+                    {
+                      id: EventId.make(contextRescueToken()),
+                      type: "provider-thread.updated",
+                      threadId,
+                      occurredAt: now,
+                      payload: {
+                        ...replacement,
+                        nativeThreadRef: null,
+                        status: "not_loaded",
+                        updatedAt: now,
+                      },
+                    },
+                  ];
+                }
+              }
+              yield* move(
+                issuing,
+                {
+                  phase: notSent ? "prepared" : "delivery-unconfirmed",
+                  queueHeld: true,
+                  reason,
+                  seedTransfer: result.type === "refused" ? result.transfer : "unconfirmed",
+                },
+                resetPendingEvents === undefined ? undefined : { events: resetPendingEvents },
+              );
               return yield* new ContextRescueError({ threadId, reason });
             }),
           ),
