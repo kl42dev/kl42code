@@ -35,22 +35,39 @@ import {
   type WsConnectTeamLabel,
 } from "./wsConnectTeamLabels.ts";
 import {
+  extractTeamHostLease,
+  followTeamHostThreadTools,
+  sameTeamHostLease,
   sendTeamHostMessage,
   teamHostShell,
   teamHostThread,
-  teamHostThreadTools,
+  type TeamHostLeaseIdentity,
   type TeamHostThreadToolsReader,
   type TeamHostWorkspacePhase,
   type TeamHostWorkspaceView,
 } from "./teamHostWorkspace.ts";
 import type { ThreadToolsReadState } from "../state/threadToolsFixtures.ts";
 
-export type { TeamHostWorkspaceView } from "./teamHostWorkspace.ts";
+export type {
+  TeamHostThreadToolsReadInput,
+  TeamHostThreadToolsReader,
+  TeamHostWorkspaceView,
+} from "./teamHostWorkspace.ts";
 export { teamHostPhaseText } from "./teamHostLabels.ts";
 
 const COLLAPSED_TEAM_HOST_TOOLS_ATOM = Atom.make<ThreadToolsReadState>({
   status: "collapsed",
 }).pipe(Atom.withLabel("team-host-tools:collapsed"));
+const LOADING_TEAM_HOST_TOOLS_ATOM = Atom.make<ThreadToolsReadState>({
+  status: "loading",
+}).pipe(Atom.withLabel("team-host-tools:loading"));
+const UNAVAILABLE_TEAM_HOST_TOOLS_ATOM = Atom.make<ThreadToolsReadState>({
+  status: "error",
+  reason: "unavailable",
+}).pipe(Atom.withLabel("team-host-tools:unavailable"));
+const FORBIDDEN_TEAM_HOST_TOOLS_ATOM = Atom.make<ThreadToolsReadState>({
+  status: "forbidden",
+}).pipe(Atom.withLabel("team-host-tools:forbidden"));
 
 type AccountSession = Extract<ManagedRelaySession, { readonly kind: "ws-connect" }>;
 interface TeamHostDirectoryRow {
@@ -174,12 +191,27 @@ export function createTeamHostSettings<R, E>(
       : Stream.succeed(null);
   });
   let nextWorkspaceKey = 0;
+  let nextLeaseKey = 0;
   function makeHandleState(handle: TeamHostConnection) {
     const createWorkspace = (profile: TeamHostProfile) => {
       const key = ++nextWorkspaceKey;
+      return {
+        key,
+        profile,
+        shell: runtime.atom(handle.follow(teamHostShell)),
+        thread: Atom.family((id: ThreadId) => runtime.atom(handle.follow(teamHostThread(id)))),
+      };
+    };
+    const createLeaseTools = (lease: TeamHostLeaseIdentity) => {
+      const leaseKey = ++nextLeaseKey;
       const toolsFamily = Atom.family((id: ThreadId) => {
         const source = runtime
-          .atom(handle.follow(teamHostThreadTools(id, options?.readThreadTools)))
+          .atom(
+            followTeamHostThreadTools(handle, id, {
+              expectedLease: lease,
+              readThreadTools: options?.readThreadTools,
+            }),
+          )
           .pipe(Atom.setIdleTTL(0));
         return Atom.readable(
           (get): ThreadToolsReadState =>
@@ -187,15 +219,18 @@ export function createTeamHostSettings<R, E>(
           (refresh) => {
             refresh(source);
           },
-        ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`team-host-tools:${key}:${id}`));
+        ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`team-host-tools:${leaseKey}:${id}`));
       });
       return {
-        key,
-        profile,
-        shell: runtime.atom(handle.follow(teamHostShell)),
-        thread: Atom.family((id: ThreadId) => runtime.atom(handle.follow(teamHostThread(id)))),
-        tools: (id: ThreadId, expanded: boolean): Atom.Atom<ThreadToolsReadState> =>
-          expanded ? toolsFamily(id) : COLLAPSED_TEAM_HOST_TOOLS_ATOM,
+        leaseKey,
+        lease,
+        tools: (id: ThreadId, expanded: boolean): Atom.Atom<ThreadToolsReadState> => {
+          if (!expanded) return COLLAPSED_TEAM_HOST_TOOLS_ATOM;
+          if (!lease.permissions.includes(AuthOrchestrationReadScope)) {
+            return FORBIDDEN_TEAM_HOST_TOOLS_ATOM;
+          }
+          return toolsFamily(id);
+        },
       };
     };
     return runtime.atom(
@@ -209,16 +244,28 @@ export function createTeamHostSettings<R, E>(
               ),
         ),
         Stream.mapAccum(
-          (): ReturnType<typeof createWorkspace> | null => null,
+          (): {
+            readonly workspace: ReturnType<typeof createWorkspace> | null;
+            readonly leaseTools: ReturnType<typeof createLeaseTools> | null;
+          } => ({ workspace: null, leaseTools: null }),
           (previous, connected) => {
             const { access, closed } = connected.state;
             const workspace =
               closed || (access && !access.permissions.includes(AuthOrchestrationReadScope))
                 ? null
-                : access && access.profile !== previous?.profile
+                : access && access.profile !== previous.workspace?.profile
                   ? createWorkspace(access.profile)
-                  : previous;
-            return [workspace, [{ ...connected, workspace }]];
+                  : previous.workspace;
+            const activeLease = extractTeamHostLease(connected.state);
+            const leaseTools =
+              workspace === null || activeLease === null
+                ? null
+                : previous.leaseTools !== null &&
+                    sameTeamHostLease(previous.leaseTools.lease, activeLease)
+                  ? previous.leaseTools
+                  : createLeaseTools(activeLease);
+            const next = { workspace, leaseTools };
+            return [next, [{ ...connected, workspace, leaseTools }]];
           },
         ),
       ),
@@ -304,9 +351,10 @@ export function createTeamHostSettings<R, E>(
           handle,
           state,
           workspace: connected?.workspace ?? null,
+          leaseTools: connected?.leaseTools ?? null,
           multiTeam,
         } satisfies TeamHostDirectoryRow &
-          Record<"target" | "handle" | "state" | "workspace" | "multiTeam", unknown>;
+          Record<"target" | "handle" | "state" | "workspace" | "leaseTools" | "multiTeam", unknown>;
       }),
     };
   });
@@ -439,12 +487,18 @@ export function createTeamHostSettings<R, E>(
       }
     },
     workspace: (registry: AtomRegistry.AtomRegistry, row: Row): TeamHostWorkspaceView | null => {
-      const { handle, phase, state, workspace } = row;
+      const { handle, phase, state, workspace, leaseTools } = row;
       if (!handle || !workspace) return null;
       return {
         label: row.label,
         teamLabel: row.multiTeam ? formatWsConnectTeamLabel(row.teamLabel) : null,
         ...workspace,
+        tools: (id: ThreadId, expanded: boolean): Atom.Atom<ThreadToolsReadState> => {
+          if (!expanded) return COLLAPSED_TEAM_HOST_TOOLS_ATOM;
+          if (state?.closed) return UNAVAILABLE_TEAM_HOST_TOOLS_ATOM;
+          if (leaseTools === null) return LOADING_TEAM_HOST_TOOLS_ATOM;
+          return leaseTools.tools(id, true);
+        },
         phase,
         canSend:
           phase === "connected" &&
