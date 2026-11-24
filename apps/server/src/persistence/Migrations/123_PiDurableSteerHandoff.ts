@@ -12,6 +12,28 @@ export default Effect.gen(function* () {
     ) WITHOUT ROWID
   `;
   yield* sql`
+    CREATE TABLE orchestration_v2_pi_durable_protected_steers (
+      effect_id TEXT PRIMARY KEY NOT NULL,
+      thread_id TEXT NOT NULL,
+      message_id TEXT NOT NULL,
+      source_effect_id TEXT NOT NULL,
+      text TEXT NOT NULL,
+      follow_run_id TEXT NOT NULL UNIQUE,
+      follow_attempt_id TEXT NOT NULL,
+      follow_root_node_id TEXT NOT NULL,
+      queue_ordinal INTEGER NOT NULL CHECK (queue_ordinal > 0),
+      promoted INTEGER NOT NULL CHECK (promoted IN (0, 1)),
+      stop_sequence INTEGER NOT NULL CHECK (stop_sequence >= 0),
+      disposition TEXT CHECK (disposition IN ('queued', 'placed', 'withdrawn', 'follow-up')),
+      UNIQUE (thread_id, message_id)
+    ) WITHOUT ROWID
+  `;
+  yield* sql`
+    CREATE INDEX orchestration_v2_pi_durable_unresolved_steers
+    ON orchestration_v2_pi_durable_protected_steers(thread_id, effect_id)
+    WHERE disposition IS NULL OR disposition = 'queued'
+  `;
+  yield* sql`
     CREATE INDEX orchestration_v2_pi_durable_pending_rechecks
     ON orchestration_v2_pi_durable_queue_rechecks(thread_id) WHERE revision > consumed_revision
   `;

@@ -3,7 +3,10 @@ import * as NodeCrypto from "node:crypto";
 import {
   CommandId,
   MessageId,
+  NodeId,
   ProviderInstanceId,
+  type ProviderThreadId,
+  type ProviderTurnId,
   RunAttemptId,
   RunId,
   RuntimeRequestId,
@@ -15,6 +18,7 @@ import {
   PiDurableDecisionV1,
   PiDurableDecisionResult,
   PiDurablePreparedDelivery,
+  PiDurableProtectedSteer,
   PiDurableDeliveryProof,
   PiDurableUnitBoundary,
   type PiDurableRecoveryOwner,
@@ -25,6 +29,7 @@ import {
   piDurableDecision,
   piDurableWaitId,
   piDurableLinkedStartKey,
+  protectedSteerFingerprint,
 } from "@t3tools/provider-pi-durable/server";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
@@ -41,6 +46,32 @@ export interface PiDurableClaim {
   readonly effectId: string;
   readonly workerId: string;
   readonly attemptCount: number;
+}
+
+export interface PiDurableSteerReservation {
+  readonly sourceEffectId: string;
+  readonly text: string;
+  readonly followUp: {
+    readonly runId: RunId;
+    readonly attemptId: RunAttemptId;
+    readonly rootNodeId: NodeId;
+    readonly queueOrdinal: number;
+  };
+  readonly promoted: boolean;
+}
+
+type ProtectedSteerDisposition = "queued" | "placed" | "withdrawn" | "follow-up";
+
+interface ProtectedSteerRow {
+  readonly source_effect_id: string;
+  readonly text: string;
+  readonly follow_run_id: string;
+  readonly follow_attempt_id: string;
+  readonly follow_root_node_id: string;
+  readonly queue_ordinal: number;
+  readonly promoted: number;
+  readonly stop_sequence: number;
+  readonly disposition: ProtectedSteerDisposition | null;
 }
 
 export type PiDurableLinkedReadinessReason =
@@ -121,6 +152,7 @@ const isPreparedDelivery = Schema.is(PiDurablePreparedDelivery);
 const isBinding = Schema.is(PiDurableBinding);
 const isBoundary = Schema.is(PiDurableUnitBoundary);
 const isProof = Schema.is(PiDurableDeliveryProof);
+const isProtectedSteer = Schema.is(PiDurableProtectedSteer);
 
 const getRow = Effect.fn("PiDurableDeliveryStore.getRow")(function* (effectId: string) {
   const sql = yield* SqlClient.SqlClient;
@@ -192,6 +224,154 @@ export const getAdmittedStart = Effect.fn("PiDurableDeliveryStore.getAdmittedSta
   if (rows.length !== 1) return undefined;
   return yield* getDelivery(rows[0]!.effect_id);
 });
+
+export const getProtectedSteer = Effect.fn("PiDurableDeliveryStore.getProtectedSteer")(function* (
+  effectId: string,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const [reservation] = yield* sql<ProtectedSteerRow>`
+    SELECT * FROM orchestration_v2_pi_durable_protected_steers WHERE effect_id = ${effectId}
+  `.pipe(NodeSqliteClient.readOnly);
+  if (reservation === undefined) return undefined;
+  const delivery = yield* getDelivery(effectId);
+  const source = yield* getDelivery(reservation.source_effect_id);
+  if (delivery?.messageId == null || source?.envelope?.currentRunOnly !== true)
+    return yield* new PiDurableDeliveryConflict({ effectId });
+  const request = {
+    version: 1,
+    identity: {
+      ...source.envelope.input.identity,
+      deliveryId: effectId,
+      messageId: delivery.messageId,
+    },
+    text: reservation.text,
+    target: { deliveryId: source.effectId, fingerprint: source.envelope.fingerprint },
+  } satisfies PiDurableProtectedSteer;
+  return {
+    delivery,
+    source,
+    request,
+    followUp: {
+      runId: RunId.make(reservation.follow_run_id),
+      attemptId: RunAttemptId.make(reservation.follow_attempt_id),
+      rootNodeId: NodeId.make(reservation.follow_root_node_id),
+      queueOrdinal: reservation.queue_ordinal,
+    },
+    promoted: reservation.promoted === 1,
+    stopSequence: reservation.stop_sequence,
+    disposition: reservation.disposition,
+  };
+});
+
+export const reserveProtectedSteer = Effect.fn("PiDurableDeliveryStore.reserveProtectedSteer")(
+  function* (input: {
+    readonly effectId: string;
+    readonly threadId: ThreadId;
+    readonly providerThreadId: ProviderThreadId;
+    readonly providerTurnId: ProviderTurnId;
+    readonly messageId: MessageId;
+    readonly reservation: PiDurableSteerReservation;
+  }) {
+    const sql = yield* SqlClient.SqlClient;
+    const { effectId, threadId, messageId, reservation } = input;
+    const source = yield* getDelivery(reservation.sourceEffectId);
+    if (
+      source?.operation !== "start" ||
+      source.threadId !== threadId ||
+      source.phase !== "admitted" ||
+      source.envelope?.currentRunOnly !== true ||
+      source.envelope.input.identity.providerTurnId !== input.providerTurnId ||
+      source.runId === reservation.followUp.runId ||
+      !isProtectedSteer({
+        version: 1,
+        identity: { ...source.envelope.input.identity, deliveryId: effectId, messageId },
+        text: reservation.text,
+        target: { deliveryId: source.effectId, fingerprint: source.envelope.fingerprint },
+      })
+    )
+      return yield* new PiDurableDeliveryConflict({ effectId });
+    const [target] = yield* sql`
+      SELECT 1 FROM orchestration_v2_projection_runs AS run
+      WHERE run.run_id = ${source.runId} AND run.thread_id = ${threadId}
+        AND run.provider_instance_id = ${source.instanceId}
+        AND json_extract(run.payload_json, '$.activeAttemptId') = ${source.attemptId}
+        AND json_extract(run.payload_json, '$.providerThreadId') = ${input.providerThreadId}
+        AND run.status IN ('running', 'waiting')
+    `.pipe(NodeSqliteClient.readOnly);
+    if (target === undefined) return yield* new PiDurableDeliveryConflict({ effectId });
+    const follow = reservation.followUp;
+    if (reservation.promoted) {
+      const [queued] = yield* sql`
+        SELECT 1 FROM orchestration_v2_projection_runs AS run
+        WHERE run.run_id = ${follow.runId} AND run.thread_id = ${threadId} AND run.status = 'queued'
+          AND json_extract(run.payload_json, '$.activeAttemptId') = ${follow.attemptId}
+          AND json_extract(run.payload_json, '$.rootNodeId') = ${follow.rootNodeId}
+          AND json_extract(run.payload_json, '$.userMessageId') = ${messageId}
+          AND COALESCE(json_extract(run.payload_json, '$.queuePosition'), run.ordinal) = ${follow.queueOrdinal}
+      `.pipe(NodeSqliteClient.readOnly);
+      if (queued === undefined) return yield* new PiDurableDeliveryConflict({ effectId });
+    }
+    const stopSequence = yield* queueStopSequence(threadId, source.instanceId);
+    yield* sql`
+      INSERT INTO orchestration_v2_pi_durable_deliveries
+        (effect_id, operation, thread_id, instance_id, run_id, attempt_id, message_id, storage_id, conversation_id)
+      VALUES (${effectId}, 'steer', ${threadId}, ${source.instanceId}, ${source.runId}, ${source.attemptId},
+        ${messageId}, ${source.binding.storageId}, ${source.binding.conversationId})
+    `;
+    yield* sql`
+      INSERT INTO orchestration_v2_pi_durable_protected_steers
+        (effect_id, thread_id, message_id, source_effect_id, text, follow_run_id, follow_attempt_id,
+          follow_root_node_id, queue_ordinal, promoted, stop_sequence)
+      VALUES (${effectId}, ${threadId}, ${messageId}, ${source.effectId}, ${reservation.text},
+        ${follow.runId}, ${follow.attemptId}, ${follow.rootNodeId}, ${follow.queueOrdinal},
+        ${reservation.promoted ? 1 : 0}, ${stopSequence})
+    `;
+  },
+);
+
+export const authorizeProtectedSteer = Effect.fn("PiDurableDeliveryStore.authorizeProtectedSteer")(
+  function* (claim: PiDurableClaim, owner: PiDurableRecoveryOwner) {
+    const state = yield* getProtectedSteer(claim.effectId);
+    if (state === undefined) return false;
+    const { delivery, source, request, stopSequence } = state;
+    if (
+      source.phase !== "admitted" ||
+      source.fence !== null ||
+      source.owner?.epoch !== owner.epoch ||
+      source.owner.controllerGeneration !== owner.controllerGeneration ||
+      (yield* queueStopSequence(delivery.threadId, delivery.instanceId)) !== stopSequence
+    )
+      return false;
+    const sql = yield* SqlClient.SqlClient;
+    const [target] = yield* sql`
+      SELECT 1 FROM orchestration_v2_projection_runs
+      WHERE thread_id = ${delivery.threadId} AND run_id = ${delivery.runId}
+        AND json_extract(payload_json, '$.activeAttemptId') = ${delivery.attemptId}
+        AND status IN ('running', 'waiting')
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ${delivery.threadId} AND run_id = ${delivery.runId} AND type = 'run_interrupt_request'
+        )
+    `.pipe(NodeSqliteClient.readOnly);
+    if (target === undefined || source.envelope === undefined) return false;
+    return yield* authorizeSend({
+      claim,
+      owner,
+      envelope: {
+        version: 1,
+        currentRunOnly: true,
+        operation: "steer",
+        binding: delivery.binding,
+        input: { mode: "steer", identity: request.identity, text: request.text },
+        fingerprint: protectedSteerFingerprint(delivery.instanceId, delivery.binding, request),
+        checkpointScopeId: source.envelope.checkpointScopeId,
+        workspace: source.envelope.workspace,
+        permissionRevision: source.envelope.permissionRevision,
+        attachmentIds: [],
+      },
+    });
+  },
+);
 
 export const pendingQueueRechecks = Effect.fn("PiDurableDeliveryStore.pendingQueueRechecks")(
   function* (threadId?: ThreadId) {
@@ -1296,6 +1476,113 @@ export const applyProof = Effect.fn("PiDurableDeliveryStore.applyProof")(functio
     WHERE effect_id = ${effectId}
   `;
   return settled.length === 1;
+});
+
+export type PiDurableProtectedSteerState = NonNullable<
+  Effect.Success<ReturnType<typeof getProtectedSteer>>
+>;
+
+export const checkProtectedSteerProof = Effect.fn(
+  "PiDurableDeliveryStore.checkProtectedSteerProof",
+)(function* (owner: PiDurableRecoveryOwner, proof: PiDurableDeliveryProof) {
+  if (!isProof(proof)) return "conflict" as const;
+  const effectId = proof.identity.deliveryId;
+  const state = yield* getProtectedSteer(effectId);
+  const row = yield* getRow(effectId);
+  if (
+    state === undefined ||
+    row === undefined ||
+    !matchesOwner(row, owner) ||
+    !matchesBinding(row, proof.binding) ||
+    !matchesIdentity(row, proof.identity) ||
+    proof.identity.providerTurnId !== state.request.identity.providerTurnId ||
+    proof.fingerprint !== state.delivery.envelope?.fingerprint
+  )
+    return "conflict" as const;
+  if (row.receipt_revision === proof.revision) {
+    return row.proof_json === (yield* encodeProof(proof))
+      ? ("duplicate" as const)
+      : ("conflict" as const);
+  }
+  if (
+    (state.disposition !== null && state.disposition !== "queued") ||
+    (row.phase !== "may-have-sent" && row.phase !== "admitted")
+  )
+    return "conflict" as const;
+  let disposition: ProtectedSteerDisposition;
+  if (
+    proof.kind === "steer-seal" &&
+    proof.reason !== "never-authorized" &&
+    proof.linkedStartKey === piDurableLinkedStartKey(effectId) &&
+    proof.revision === (proof.reason === "unplaced" ? 2 : 1) &&
+    (state.disposition !== "queued" || proof.reason === "unplaced")
+  ) {
+    disposition = "follow-up";
+  } else if (proof.kind === "declined" && proof.reason === "aborted" && proof.revision === 2) {
+    disposition = "withdrawn";
+  } else if (proof.kind === "admission" && proof.receipt.mode === "steer") {
+    const { receipt } = proof;
+    const previous = state.delivery.proof;
+    if (
+      !matchesIdentity(row, receipt.identity) ||
+      receipt.identity.providerTurnId !== proof.identity.providerTurnId ||
+      (receipt.deliveryId !== undefined && receipt.deliveryId !== effectId) ||
+      (previous?.kind === "admission" &&
+        (previous.receipt.id !== receipt.id || previous.receipt.afterEntry !== receipt.afterEntry))
+    )
+      return "conflict" as const;
+    if (receipt.status === "queued" && receipt.entry === undefined && proof.revision === 1) {
+      disposition = "queued";
+    } else if (receipt.status === "placed" && receipt.entry !== undefined && proof.revision === 2) {
+      disposition = "placed";
+    } else {
+      return "conflict" as const;
+    }
+  } else {
+    return "conflict" as const;
+  }
+  return { state, disposition };
+});
+
+export const recordProtectedSteerProof = Effect.fn(
+  "PiDurableDeliveryStore.recordProtectedSteerProof",
+)(function* (input: {
+  readonly owner: PiDurableRecoveryOwner;
+  readonly proof: PiDurableDeliveryProof;
+  readonly disposition: ProtectedSteerDisposition;
+}) {
+  const sql = yield* SqlClient.SqlClient;
+  const { owner, proof, disposition } = input;
+  const effectId = proof.identity.deliveryId;
+  let outboxSettled: boolean;
+  if (disposition === "withdrawn") {
+    const now = DateTime.formatIso(yield* DateTime.now);
+    const settled = yield* sql`
+        UPDATE orchestration_v2_effect_outbox
+        SET status = 'succeeded', lease_owner = NULL, completed_at = ${now}, updated_at = ${now}, last_error = NULL
+        WHERE effect_id = ${effectId} AND status IN ('pending', 'running')
+        RETURNING effect_id
+      `;
+    outboxSettled = settled.length === 1;
+    const encoded = yield* encodeProof(proof);
+    yield* sql`
+        UPDATE orchestration_v2_pi_durable_deliveries
+        SET receipt_revision = ${proof.revision}, proof_json = ${encoded} WHERE effect_id = ${effectId}
+      `;
+  } else {
+    outboxSettled = yield* applyProof(owner, proof);
+  }
+  if (disposition !== "queued") {
+    yield* sql`
+        UPDATE orchestration_v2_pi_durable_deliveries
+        SET phase = 'terminal', fence = NULL WHERE effect_id = ${effectId}
+      `;
+  }
+  yield* sql`
+      UPDATE orchestration_v2_pi_durable_protected_steers
+      SET disposition = ${disposition} WHERE effect_id = ${effectId}
+    `;
+  return outboxSettled;
 });
 
 const WaitJson = Schema.fromJsonString(PiDurableWaitV1);

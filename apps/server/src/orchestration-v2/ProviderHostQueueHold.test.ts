@@ -19,6 +19,7 @@ import {
   TurnItemId,
 } from "@t3tools/contracts";
 import type {
+  PiDurableDeliveryProof,
   PiDurablePreparedDelivery,
   PiDurableUnitBoundary,
 } from "@t3tools/contracts/piDurableHost";
@@ -1203,6 +1204,157 @@ it.effect("commits a local never-authorized seal and rejects a different queue s
     assert.deepEqual(sealed?.proof, proof);
     assert.deepEqual(yield* sink.getPiDurableLinkedSteerSeal(queued.id, handoff.attemptId), proof);
   }).pipe(Effect.provide(layerQueue)),
+);
+
+it.effect.each(["placed", "withdrawn", "follow-up"] as const)(
+  "records a %s disposition after native queue admission while the original run is still active",
+  (disposition) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const sql = yield* SqlClient.SqlClient;
+      yield* orchestrator.dispatch(create(stoppedThread));
+      const original = message(stoppedThread, "progression-original");
+      yield* orchestrator.dispatch(original);
+      const parent = yield* runFor(original);
+      const source = yield* claimStart(parent.id);
+      yield* useFixtureReceipt(parent, source, null, true);
+      const admitted = (yield* sink.getPiDurableDelivery(source.id))!;
+      const owner = admitted.owner!;
+      const reserve = Effect.fn("test.reservePromotion")(function* (text: string) {
+        const pending = {
+          ...message(stoppedThread, text),
+          dispatchMode: { type: "queue_after_active" },
+        } as const;
+        yield* orchestrator.dispatch(pending);
+        const queued = yield* runFor(pending);
+        const followUp = {
+          runId: queued.id,
+          attemptId: queued.activeAttemptId!,
+          rootNodeId: queued.rootNodeId!,
+          queueOrdinal: queued.queuePosition ?? queued.ordinal,
+        };
+        const id = `effect:test:protected-steer:${pending.messageId}`;
+        yield* sink.writeWithEffects({
+          events: [],
+          effects: [
+            {
+              id,
+              commandId: pending.commandId,
+              threadId: stoppedThread,
+              request: {
+                type: "provider-turn.steer",
+                providerThreadId: parent.providerThreadId!,
+                providerTurnId: ProviderTurnId.make(
+                  admitted.envelope!.input.identity.providerTurnId,
+                ),
+                messageId: pending.messageId,
+              },
+              piDurableProtectedSteer: {
+                sourceEffectId: source.id,
+                text,
+                followUp,
+                promoted: true,
+              },
+            },
+          ],
+        });
+        return { id, pending, followUp };
+      });
+      const first = yield* reserve("progression-first");
+      const second = yield* reserve("progression-second");
+      const claimed = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
+      assert.equal(claimed.id, first.id);
+      assert.isTrue(claimed.protectedPiDurable);
+      assert.isTrue(
+        yield* sink.authorizePiDurableProtectedSteer(
+          {
+            effectId: first.id,
+            attemptCount: claimed.attemptCount,
+            workerId,
+          },
+          owner,
+        ),
+      );
+      const pending = (yield* sink.getPiDurableDelivery(first.id))!;
+      const { identity } = pending.envelope!.input;
+      const common = {
+        version: 1 as const,
+        identity,
+        binding: pending.binding,
+        fingerprint: pending.envelope!.fingerprint,
+      };
+      const receipt = { id: 2, identity, mode: "steer", afterEntry: 1 } as const;
+      assert.equal(
+        yield* sink.commitPiDurableProtectedSteer(
+          owner,
+          {
+            ...common,
+            kind: "admission",
+            revision: 1,
+            receipt: { ...receipt, status: "queued" },
+          },
+          () => Effect.undefined,
+        ),
+        "committed",
+      );
+      assert.equal((yield* sink.getPiDurableDelivery(first.id))?.phase, "admitted");
+      assert.equal(Option.getOrThrow(yield* outbox.get(first.id)).status, "succeeded");
+      assert.isTrue(Option.isNone(yield* outbox.nextClaimableAt()));
+      assert.isTrue(Option.isNone(yield* outbox.claimNext({ workerId })));
+      if (disposition === "withdrawn") {
+        yield* orchestrator.withProviderQueuesHeld(instanceId, Effect.void);
+      }
+
+      const seal = {
+        ...common,
+        kind: "steer-seal",
+        reason: "unplaced",
+        revision: 2,
+        linkedStartKey: piDurableLinkedStartKey(first.id),
+      } as const;
+      const proof: PiDurableDeliveryProof =
+        disposition === "follow-up"
+          ? seal
+          : disposition === "withdrawn"
+            ? { ...common, kind: "declined", revision: 2, reason: "aborted" }
+            : {
+                ...common,
+                kind: "admission",
+                revision: 2,
+                receipt: { ...receipt, status: "placed", entry: 2 },
+              };
+      const handoff =
+        disposition === "follow-up"
+          ? {
+              version: 1 as const,
+              ...first.followUp,
+              steerEffectId: first.id,
+              linkedStartKey: seal.linkedStartKey,
+              binding: pending.binding,
+              messageId: first.pending.messageId,
+              held: false,
+            }
+          : undefined;
+      const commit = sink.commitPiDurableProtectedSteer(owner, proof, () =>
+        Effect.succeed(handoff),
+      );
+      assert.equal(yield* commit, "committed");
+      assert.equal(yield* commit, "duplicate");
+      assert.equal((yield* runFor(original)).status, "running");
+      assert.equal((yield* sink.getPiDurableDelivery(first.id))?.phase, "terminal");
+      assert.equal(Option.getOrThrow(yield* outbox.get(first.id)).status, "succeeded");
+      const [wake] = yield* sql<{ readonly revision: number }>`
+        SELECT revision FROM orchestration_v2_pi_durable_queue_rechecks WHERE thread_id = ${stoppedThread}
+      `;
+      assert.equal(wake?.revision, 1);
+      assert.deepEqual(
+        yield* sink.getPiDurableLinkedSteerSeal(first.followUp.runId, first.followUp.attemptId),
+        handoff === undefined ? undefined : seal,
+      );
+      assert.equal(Option.getOrThrow(yield* outbox.claimNext({ workerId })).id, second.id);
+    }).pipe(Effect.provide(Layer.merge(layerQueue, SqlitePersistence.layerMemory))),
 );
 
 it.effect.each([

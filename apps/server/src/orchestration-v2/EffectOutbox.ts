@@ -207,6 +207,7 @@ export interface PendingOrchestrationEffectV2 {
   readonly availableAt?: DateTime.Utc;
   readonly piDurableDecision?: "approve" | "deny";
   readonly piDurableAutomaticStopSequence?: number;
+  readonly piDurableProtectedSteer?: PiDurableDeliveryStore.PiDurableSteerReservation;
   readonly piDurableLocalHandoff?: Parameters<
     typeof PiDurableDeliveryStore.sealNeverAuthorizedSteer
   >[0];
@@ -449,6 +450,16 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           WHERE delivery.effect_id = candidate.effect_id AND delivery.fence IS NOT NULL
         )
         AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_pi_durable_protected_steers AS steer
+          JOIN orchestration_v2_effect_outbox AS earlier ON earlier.effect_id = steer.effect_id
+          WHERE steer.thread_id = candidate.thread_id
+            AND (steer.disposition IS NULL OR steer.disposition = 'queued')
+            AND (
+              candidate.effect_type = 'provider-turn.start'
+              OR (candidate.effect_type = 'provider-turn.steer' AND earlier.rowid < candidate.rowid)
+            )
+        )
+        AND NOT EXISTS (
           SELECT 1
           FROM orchestration_v2_effect_outbox AS active
           WHERE active.thread_id = candidate.thread_id
@@ -561,7 +572,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           const needsReservations = effects.some(
             (effect) =>
               effect.request.type === "provider-turn.start" ||
-              effect.piDurableDecision !== undefined,
+              effect.piDurableDecision !== undefined ||
+              effect.piDurableProtectedSteer !== undefined,
           );
           if (!needsReservations) return yield* Effect.forEach(effects, persist, { discard: true });
           const withReservations = Effect.gen(function* () {
@@ -578,6 +590,19 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 });
               }
               yield* persist(effect);
+              if (
+                request.type === "provider-turn.steer" &&
+                effect.piDurableProtectedSteer !== undefined
+              ) {
+                yield* PiDurableDeliveryStore.reserveProtectedSteer({
+                  effectId: id,
+                  threadId,
+                  providerThreadId: request.providerThreadId,
+                  providerTurnId: request.providerTurnId,
+                  messageId: request.messageId,
+                  reservation: effect.piDurableProtectedSteer,
+                });
+              }
               if (request.type === "runtime-request.respond" && piDurableDecision !== undefined) {
                 yield* PiDurableDeliveryStore.reserveDecision({
                   effectId: id,
