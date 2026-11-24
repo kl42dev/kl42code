@@ -38,6 +38,7 @@ import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as RpcTest from "effect/rpc/RpcTest";
@@ -1327,7 +1328,7 @@ describe("Tasks RPC authorization", () => {
         stopAllQueuePolicy: "clear",
         selection: stopAll,
       }),
-    ).toMatchObject({ _tag: "Some", value: { type: "thread.stop", commandId, threadId } });
+    ).toEqual(Option.some({ type: "thread.stop", commandId, threadId }));
     const watch = {
       type: "thread.pull-request.watch",
       commandId,

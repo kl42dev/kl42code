@@ -129,6 +129,7 @@ export interface ThreadTasksPolicy {
   readonly allowTrustedOperatorTasksStopAll: boolean;
 }
 
+/** @public Server planning and client admission share these defaults. */
 export const DEFAULT_THREAD_TASKS_POLICY: ThreadTasksPolicy = {
   stopAllQueuePolicy: "hold",
   allowTrustedOperatorTasksStopAll: true,
