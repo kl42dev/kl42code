@@ -96,14 +96,15 @@ describe("Muse item presentation", () => {
     const fetch = item({
       tool: "web_fetch",
       args: JSON.stringify({ url: "https://nodejs.org/en/about" }),
-      visibleOutput: `About Node.js\n${imageUrl}\nInstallation guide`,
+      visibleOutput: `<html><body>About Node.js\n${imageUrl}\n<svg><desc>Icon</desc></svg>\nInstallation guide</body></html>`,
     });
     expect(museToolPresentation(fetch)).toMatchObject({
       type: "web_search",
       results: [
         {
           url: "https://nodejs.org/en/about",
-          snippet: "About Node.js\n[image omitted]\nInstallation guide",
+          snippet:
+            "<html><body>About Node.js\n[image omitted]\n[image omitted]\nInstallation guide</body></html>",
         },
       ],
     });

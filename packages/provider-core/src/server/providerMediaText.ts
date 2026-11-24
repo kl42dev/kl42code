@@ -1,12 +1,27 @@
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
 
+import { rawSvgEnd, svgUrlQuote } from "./rawSvg.ts";
+
 const MAX_TEXT_BYTES = 16 * 1024 * 1024;
 const IMAGE_OMITTED = "[image omitted]";
 export const PROVIDER_DATA_OMITTED = "[data omitted]";
 const WEB_SNIPPET_MAX_CHARS = 8_000;
 
-const TEXT_TOKEN =
-  /[\ud800-\udbff][\udc00-\udfff]|[^\x00-\x7f]|(?:(?<=\\(?:[nrt]|u000[9ad]))|\b)data:image\/[a-z0-9!#$&^.+-]{1,127}(?:;[a-z0-9!#$&^.+_=:%@*-]{1,127}){0,8},/gi;
+const IMAGE_URL_PARAMETERS = /(?:;[a-z0-9!#$&^.+_=:%@*-]{1,127}){0,8},/.source;
+const TEXT_TOKEN = new RegExp(
+  /[\ud800-\udbff][\udc00-\udfff]|[^\x00-\x7f]|(?:(?<=\\(?:[nrt]|u000[9ad]))|\b)data:image\\?\/[a-z0-9!#$&^.+-]{1,127}/
+    .source + IMAGE_URL_PARAMETERS,
+  "gi",
+);
+const PAGE_TEXT_TOKEN = new RegExp(TEXT_TOKEN.source + /|<svg(?=[\s/>])/.source, "gi");
+const PAGE_MARKUP = /^\s*<(?:!doctype\s+html|html|head|body|svg)\b/i;
+const RAW_SVG_HEADER = /^data:image\\?\/svg\+xml[;,]/i;
+const SVG_START = /(?:[\t\r\n \ufeff]|\\(?:[nrt]|u000[9ad]))*(?=<(?:svg\b|\?xml\b))/iy;
+const NEXT_RAW_SVG_URL = new RegExp(
+  /data:image\\?\/svg\+xml/.source + IMAGE_URL_PARAMETERS + SVG_START.source,
+  "gi",
+);
+const IMAGE_URL_START = /data:image\\?\//iy;
 const URL_BODY = /(?:[a-z0-9+/_=~&$#@*-]|%[0-9a-f]{2}|\.(?=[a-z0-9+/_=~&$#@*-]|%[0-9a-f]{2}))+/iy;
 
 export interface ProviderMediaTextBudget {
@@ -23,29 +38,72 @@ function extraUtf8Bytes(codePoint: number): number {
   return 2;
 }
 
+function rawSvgUrlEnd(value: string, start: number, headerStart: number): number | undefined {
+  SVG_START.lastIndex = start;
+  if (!SVG_START.test(value)) return undefined;
+  // A newer raw URL can start after a truncated one. Keep the lookaheads disjoint.
+  NEXT_RAW_SVG_URL.lastIndex = SVG_START.lastIndex;
+  const limit = NEXT_RAW_SVG_URL.exec(value)?.index ?? value.length;
+  return rawSvgEnd(value, SVG_START.lastIndex, limit, svgUrlQuote(value, headerStart));
+}
+
+export function rawProviderSvgSize(value: string): number | undefined {
+  SVG_START.lastIndex = 0;
+  if (!SVG_START.test(value)) return undefined;
+  const end = rawSvgEnd(value, SVG_START.lastIndex);
+  return end !== undefined && value.slice(end).trim() === "" ? Buffer.byteLength(value) : undefined;
+}
+
 export function scanProviderMediaText(
   value: string,
   budget: ProviderMediaTextBudget,
   inspectedUntil = 0,
+  webSnippet = false,
 ): string | undefined {
   // String length is the ASCII cost; the same token scan counts any extra UTF-8 bytes.
   if (value.length > budget.remainingBytes) return undefined;
   budget.remainingBytes -= value.length;
-  TEXT_TOKEN.lastIndex = inspectedUntil;
+  const token = webSnippet ? PAGE_TEXT_TOKEN : TEXT_TOKEN;
+  token.lastIndex = inspectedUntil;
   let segments: string[] | undefined;
   let copiedUntil = 0;
-  for (let match = TEXT_TOKEN.exec(value); match !== null; match = TEXT_TOKEN.exec(value)) {
+  let pageMarkup: boolean | undefined;
+  for (let match = token.exec(value); match !== null; match = token.exec(value)) {
     if (match[0].charCodeAt(0) > 0x7f) {
       budget.remainingBytes -= extraUtf8Bytes(match[0].codePointAt(0)!);
     } else {
-      URL_BODY.lastIndex = TEXT_TOKEN.lastIndex;
-      if (URL_BODY.exec(value) !== null) {
-        const end = URL_BODY.lastIndex;
-        TEXT_TOKEN.lastIndex = end;
+      const bodyStart = token.lastIndex;
+      const inlineMarkup = match[0].charCodeAt(0) === 60;
+      let end: number | undefined;
+      if (inlineMarkup) {
+        pageMarkup ??= PAGE_MARKUP.test(value);
+        if (pageMarkup) {
+          end = rawSvgEnd(value, match.index);
+          // Once the page's markup is ambiguous, another nested start could rescan the same tail.
+          if (end === undefined) pageMarkup = false;
+        }
+      } else {
+        if (RAW_SVG_HEADER.test(match[0])) {
+          end = rawSvgUrlEnd(value, bodyStart, match.index);
+        }
+        if (end === undefined) {
+          IMAGE_URL_START.lastIndex = bodyStart;
+          if (!IMAGE_URL_START.test(value)) {
+            URL_BODY.lastIndex = bodyStart;
+            if (URL_BODY.exec(value) !== null) end = URL_BODY.lastIndex;
+          }
+        }
+      }
+      if (end !== undefined) {
+        if (inlineMarkup || (value.charCodeAt(end - 1) === 62 && end > bodyStart)) {
+          const markup = value.slice(inlineMarkup ? match.index : bodyStart, end);
+          budget.remainingBytes -= Buffer.byteLength(markup) - markup.length;
+        }
+        token.lastIndex = end;
         segments ??= [];
         segments.push(
           value.slice(copiedUntil, match.index),
-          end - match.index < IMAGE_OMITTED.length ? "[image]" : IMAGE_OMITTED,
+          !inlineMarkup && end - match.index < IMAGE_OMITTED.length ? "[image]" : IMAGE_OMITTED,
         );
         copiedUntil = end;
       }
@@ -71,7 +129,7 @@ type WebDisplay = Pick<
 
 export function boundProviderWebSnippet(value: string, budget = providerMediaTextBudget()): string {
   const availableBytes = budget.remainingBytes;
-  const text = scanProviderMediaText(value, budget);
+  const text = scanProviderMediaText(value, budget, 0, true);
   if (text === undefined) return `${PROVIDER_DATA_OMITTED} (at least ${value.length} bytes)`;
   if (text.length <= WEB_SNIPPET_MAX_CHARS) return text;
   // Clip after scrubbing, so a media URL or a Unicode pair cannot be cut in the raw page.

@@ -378,17 +378,17 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     [
       "unencoded inline SVG data URL",
       'img=data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>',
-      'img=data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>',
+      "img=[image omitted]",
     ],
     [
       "unencoded SVG data URL with charset and trailing text",
       "before data:image/svg+xml;utf8,<svg><circle/></svg> after",
-      "before data:image/svg+xml;utf8,<svg><circle/></svg> after",
+      "before [image omitted] after",
     ],
     [
       "multi-line unencoded SVG data URL with XML preamble",
       'img=data:image/svg+xml,<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg">\n  <rect/>\n</svg> done',
-      'img=data:image/svg+xml,<?xml version="1.0"?>\n<svg xmlns="http://www.w3.org/2000/svg">\n  <rect/>\n</svg> done',
+      "img=[image omitted] done",
     ],
     [
       "truncated unencoded SVG data URL",
@@ -403,17 +403,22 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     [
       "a self-closing SVG inside minified code",
       'const img="data:image/svg+xml,<svg/>";console.log("keep me");',
-      'const img="data:image/svg+xml,<svg/>";console.log("keep me");',
+      'const img="[image omitted]";console.log("keep me");',
     ],
     [
       "separate SVGs with unrelated text between them",
       "first data:image/svg+xml,<svg/> normal text second data:image/svg+xml,<svg><circle/></svg> done",
-      "first data:image/svg+xml,<svg/> normal text second data:image/svg+xml,<svg><circle/></svg> done",
+      "first [image omitted] normal text second [image omitted] done",
     ],
     [
       "nested SVG, quoted delimiters and a comment",
       'before data:image/svg+xml,<svg aria-label="a > b"><!-- </svg> --><svg/><svg><circle/></svg><desc>Icon</desc></svg > after',
-      'before data:image/svg+xml,<svg aria-label="a > b"><!-- </svg> --><svg/><svg><circle/></svg><desc>Icon</desc></svg > after',
+      "before [image omitted] after",
+    ],
+    [
+      "JSON-escaped SVG attributes, line breaks and slashes",
+      '{"uri":"data:image\\/svg+xml,<?xml version=\\"1.0\\"?>\\n<svg aria-label=\\"Icon\\">✓<\\/svg>","next":"keep"}',
+      '{"uri":"[image omitted]","next":"keep"}',
     ],
     [
       "non-SVG XML with an SVG child",
@@ -421,9 +426,9 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
       "example data:image/svg+xml,<?xml version='1.0'?><text><svg/></text> after",
     ],
     [
-      "an SVG whose root ends past the lookahead limit",
+      "an SVG whose root ends past the former lookahead limit",
       `before data:image/svg+xml,<svg><desc>${"x".repeat(65_536)}</desc></svg> after`,
-      `before data:image/svg+xml,<svg><desc>${"x".repeat(65_536)}</desc></svg> after`,
+      "before [image omitted] after",
     ],
     [
       "concatenated attribute",
@@ -473,13 +478,24 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     [
       "broken SVG followed by another raw SVG",
       "data:image/svg+xml,<svg>broken\nnext: data:image/svg+xml,<svg/>",
-      "data:image/svg+xml,<svg>broken\nnext: data:image/svg+xml,<svg/>",
+      "data:image/svg+xml,<svg>broken\nnext: [image omitted]",
     ],
     [
       "broken SVG followed by a base64 SVG",
       "data:image/svg+xml,<svg>broken\nnext: data:image/svg+xml;base64,PHN2Zy8+",
       "data:image/svg+xml,<svg>broken\nnext: [image omitted]",
     ],
+    [
+      "an empty image header immediately followed by a valid URL",
+      "data:image/svg+xml,data:image/png;base64," + PNG_FIXTURE,
+      "data:image/svg+xml,[image omitted]",
+    ],
+    [
+      "ordinary XML from a code answer",
+      'Use the markup <svg aria-label="Keep this sample"><rect/></svg> in your component.',
+      'Use the markup <svg aria-label="Keep this sample"><rect/></svg> in your component.',
+    ],
+    ["a path with an SVG suffix", "/workspace/images/icon.svg", "/workspace/images/icon.svg"],
     ["shortest data URL stays within length", "data:image/a,b", "[image]"],
     [
       "non-boundary identifier prefix stays intact",
@@ -521,11 +537,15 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     const item = toolItem({
       bitmap: { type: "image", mimeType: "image/png", blob: [137, 80, 78, 71] },
       vector: { mimeType: "image/svg+xml", data: svg },
+      vectorWithoutMime: { type: "image", data: " \n" + svg },
+      markupExample: { type: "image", data: "<example><svg/></example>" },
     });
 
     expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
       bitmap: { type: "image", mimeType: "image/png" },
       vector: { mimeType: "image/svg+xml", sizeBytes: svg.length },
+      vectorWithoutMime: { type: "image", sizeBytes: svg.length + 2 },
+      markupExample: { type: "image", data: "<example><svg/></example>" },
     });
   });
 

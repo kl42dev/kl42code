@@ -10,6 +10,7 @@ import type {
 import {
   PROVIDER_DATA_OMITTED as DATA_OMITTED,
   providerMediaTextBudget,
+  rawProviderSvgSize,
   scanProviderMediaText,
   stripProviderMediaText,
   type ProviderMediaTextBudget,
@@ -139,6 +140,16 @@ function scanImageBody(value: string, mime: string | undefined): ImageBodyScan {
     // An explicit SVG body field supplies the media boundary.
     const sizeBytes = Buffer.byteLength(value);
     return { sizeBytes, extraBytes: sizeBytes - value.length };
+  }
+  const first = value.charCodeAt(0);
+  if (
+    mime === undefined &&
+    (first === 60 ||
+      ((first === 0xfeff || isBase64Space(first)) &&
+        value.slice(0, 256).trimStart().startsWith("<")))
+  ) {
+    const sizeBytes = rawProviderSvgSize(value);
+    if (sizeBytes !== undefined) return { sizeBytes, extraBytes: sizeBytes - value.length };
   }
   return scanBase64ImageBody(value, mime !== undefined);
 }
