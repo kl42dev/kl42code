@@ -284,6 +284,11 @@ import * as IssueService from "./issue/IssueService.ts";
 import * as ThreadIssueService from "./orchestration-v2/ThreadIssueService.ts";
 import * as ThreadContextFiles from "./orchestration-v2/ThreadContextFiles.ts";
 import * as ThreadInstructions from "./orchestration-v2/ThreadInstructions.ts";
+import {
+  ThreadTaskStopService,
+  ThreadTasksPolicyService,
+} from "./orchestration-v2/ThreadTaskStopService.ts";
+import type { ThreadTasksAuthority } from "./orchestration-v2/ThreadTasksService.ts";
 import * as IssueTrackerConnections from "./issue/IssueTrackerConnections.ts";
 import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
 import { listLinkedPullRequestThreads } from "./pullRequest/linkedThreads.ts";
@@ -1550,6 +1555,13 @@ export const layerWsRpc = (
       const deviceHostContext =
         yield* Effect.context<Effect.Services<ReturnType<typeof remoteSshDeviceHosts>>>();
       const orchestrationEngine = yield* Orchestrator.OrchestratorV2;
+      const threadTaskStopOpt = yield* Effect.serviceOption(ThreadTaskStopService);
+      const threadTasksAuthority = (): ThreadTasksAuthority => ({
+        audience: teamHost !== undefined ? teamHost.profile : "ordinary",
+        sessionId: currentSessionId,
+        principal: currentSession.subject,
+        scopes: currentSession.scopes,
+      });
       const random = yield* SecureRandom.SecureRandom;
       // RPC client ids are only unique within one socket; terminals share viewers across sockets.
       const terminalViewerPrefix = yield* random.uuidV4();
@@ -1891,6 +1903,7 @@ export const layerWsRpc = (
             environment: yield* serverEnvironment.getDescriptor,
             auth: yield* serverAuth.getDescriptor(),
             serverTime: DateTime.formatIso(yield* DateTime.now),
+            profile: teamHost.profile,
             ...(teamHost.profile === "trusted-operator"
               ? {
                   operator: {
@@ -2452,9 +2465,42 @@ export const layerWsRpc = (
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: () =>
           Stream.fail(new ThreadTasksError({ reason: "unavailable" })),
-        [ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]: () => unsupportedThreadTaskAction,
-        [ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]: () =>
-          Effect.fail(new ThreadTasksError({ reason: "unavailable" })),
+        [ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]: (input) =>
+          Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
+            Effect.andThen(
+              Option.match(threadTaskStopOpt, {
+                onNone: () => unsupportedThreadTaskAction,
+                onSome: (service) =>
+                  serverEnvironment.getEnvironmentId.pipe(
+                    Effect.flatMap((environmentId) =>
+                      service.apply({
+                        owner: { environmentId, threadId: input.threadId },
+                        authority: threadTasksAuthority(),
+                        request: input,
+                      }),
+                    ),
+                  ),
+              }),
+            ),
+          ),
+        [ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]: (input) =>
+          Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
+            Effect.andThen(
+              Option.match(threadTaskStopOpt, {
+                onNone: () => Effect.fail(new ThreadTasksError({ reason: "unavailable" })),
+                onSome: (service) =>
+                  serverEnvironment.getEnvironmentId.pipe(
+                    Effect.flatMap((environmentId) =>
+                      service.read({
+                        owner: { environmentId, threadId: input.threadId },
+                        authority: threadTasksAuthority(),
+                        request: input,
+                      }),
+                    ),
+                  ),
+              }),
+            ),
+          ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: (input) =>
           Stream.unwrap(
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
@@ -3783,7 +3829,9 @@ export const layerWsRpc = (
                 Stream.filter((event) => event.sequence > snapshot.sequence),
               );
               const events = Stream.concat(rpcInitialItems(snapshotEvents), liveEvents);
-              return teamHost === undefined ? events : events.pipe(Stream.map(teamHostLifecycle));
+              return teamHost === undefined
+                ? events
+                : events.pipe(Stream.map((event) => teamHostLifecycle(event, teamHost.profile)));
             }),
           ),
         [WS_METHODS.subscribeAuthAccess]: (_input) =>
@@ -3896,6 +3944,8 @@ export const layer = Layer.unwrap(
     const peerThreadRelay = yield* PeerThreadRelay.PeerThreadRelay;
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const activePrompts = yield* ActivePrompts.ActivePrompts;
+    const threadTaskStopOpt = yield* Effect.serviceOption(ThreadTaskStopService);
+    const tasksPolicyOpt = yield* Effect.serviceOption(ThreadTasksPolicyService);
     const sql = yield* SqlClient.SqlClient;
     return HttpRouter.add(
       "GET",
@@ -3973,6 +4023,7 @@ export const layer = Layer.unwrap(
                           .pipe(Effect.ignore);
                   },
                   teamAdmission,
+                  Option.getOrUndefined(tasksPolicyOpt),
                 ),
                 rpcInstrumentationLayer,
               ),
@@ -3996,6 +4047,12 @@ export const layer = Layer.unwrap(
               Layer.provide(DefectReporter.layer),
               Layer.provide(AcpRegistrySessions.layer),
               Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+              Layer.provide(
+                Option.match(threadTaskStopOpt, {
+                  onNone: () => Layer.empty,
+                  onSome: (service) => Layer.succeed(ThreadTaskStopService, service),
+                }),
+              ),
               Layer.provide(ProviderMaintenanceRunner.layer),
               Layer.provide(Layer.succeed(NpmRelease.NpmRelease, npmRelease)),
               Layer.provide(Layer.succeed(ServerSelfUpdate.ServerSelfUpdate, serverSelfUpdate)),
