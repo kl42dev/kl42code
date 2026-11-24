@@ -22,6 +22,7 @@ import type {
 } from "@t3tools/contracts/piDurableHost";
 import {
   makePiDurableSessionRuntime,
+  piDurableLinkedStartKey,
   PI_DURABLE_DRIVER,
 } from "@t3tools/provider-pi-durable/server";
 import * as DateTime from "effect/DateTime";
@@ -364,7 +365,9 @@ it.effect.each(["thread.stop", "queued-run.cancel"] as const)(
     }).pipe(Effect.provide(layerQueue)),
 );
 
-const runFor = Effect.fn("test.runFor")(function* (delivery: ReturnType<typeof message>) {
+const runFor = Effect.fn("test.runFor")(function* (
+  delivery: Pick<ReturnType<typeof message>, "threadId" | "messageId">,
+) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const { runs } = yield* orchestrator.getThreadProjection(delivery.threadId);
   const run = runs.find(({ userMessageId }) => userMessageId === delivery.messageId);
@@ -769,5 +772,95 @@ it.effect("promotion to Steer cancels the rewound run without leaving its start 
     assert.isTrue(yield* outbox.succeed({ effectId: steer.id, workerId }));
     assert.equal(yield* finish, "committed");
     yield* sendAfterUnsettle();
+  }).pipe(Effect.provide(layerQueue)),
+);
+
+it.effect("commits a local never-authorized seal and rejects a different queue slot", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSinkV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const initial = message(stoppedThread, "local-seal-predecessor");
+    const followUp = {
+      ...message(stoppedThread, "local-seal-successor"),
+      createdBy: "agent",
+      creationSource: "mcp",
+
+      dispatchMode: { type: "queue_after_active" },
+    } as const;
+    yield* orchestrator.dispatch(create(stoppedThread));
+    yield* orchestrator.dispatch(initial);
+    const predecessor = yield* runFor(initial);
+    const start = yield* claimStart(predecessor.id);
+    const { binding, finish } = yield* useFixtureReceipt(predecessor, start);
+    yield* orchestrator.withProviderQueuesHeld(instanceId, Effect.void);
+    yield* orchestrator.dispatch(followUp);
+    const queued = yield* runFor(followUp);
+    assert.equal(yield* finish, "committed");
+    const original = yield* sink.getPiDurableDelivery(start.id);
+    assert.isDefined(original?.envelope);
+    const source = original.envelope.input.identity;
+    const effectId = "effect:local-seal";
+    const linkedStartKey = piDurableLinkedStartKey(effectId);
+    const proof = {
+      version: 1,
+      kind: "steer-seal",
+      reason: "never-authorized",
+      revision: 1,
+      identity: { ...source, deliveryId: effectId, messageId: followUp.messageId },
+      binding,
+      fingerprint: "4".repeat(64),
+      linkedStartKey,
+    } as const;
+    const handoff = {
+      version: 1,
+      steerEffectId: effectId,
+      linkedStartKey,
+      binding,
+      runId: queued.id,
+      attemptId: queued.activeAttemptId!,
+      rootNodeId: queued.rootNodeId!,
+      messageId: queued.userMessageId,
+      queueOrdinal: queued.queuePosition ?? queued.ordinal,
+      held: true,
+    } as const;
+    const write = (queueOrdinal: number) =>
+      sink.writeWithEffects({
+        events: [],
+        effects: [
+          {
+            id: effectId,
+            commandId: followUp.commandId,
+            threadId: stoppedThread,
+            request: {
+              type: "provider-turn.steer",
+              providerSessionId: ProviderSessionId.make("local-seal-session"),
+              providerThreadId: predecessor.providerThreadId!,
+              providerTurnId: ProviderTurnId.make(source.providerTurnId),
+              messageId: followUp.messageId,
+            },
+          },
+        ],
+        piDurableLocalHandoff: {
+          sourceEffectId: start.id,
+          proof,
+          handoff: { ...handoff, queueOrdinal },
+        },
+      });
+    assert.isTrue(
+      Option.isSome(yield* Effect.flip(write(handoff.queueOrdinal + 1)).pipe(Effect.option)),
+    );
+    assert.isTrue(Option.isNone(yield* outbox.get(effectId)));
+    yield* write(handoff.queueOrdinal);
+    yield* write(handoff.queueOrdinal);
+    assert.include(Option.getOrThrow(yield* outbox.get(effectId)), {
+      status: "succeeded",
+      attemptCount: 0,
+    });
+    const sealed = yield* sink.getPiDurableDelivery(effectId);
+    assert.equal(sealed?.phase, "terminal");
+    assert.isUndefined(sealed?.owner);
+    assert.isUndefined(sealed?.envelope);
+    assert.deepEqual(sealed?.proof, proof);
   }).pipe(Effect.provide(layerQueue)),
 );

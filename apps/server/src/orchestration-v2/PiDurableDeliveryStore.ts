@@ -18,6 +18,7 @@ import {
   PiDurableUnitBoundary,
   type PiDurableRecoveryOwner,
   type PiDurableQueuedFollowUp,
+  type PiDurableSteerSeal,
 } from "@t3tools/contracts/piDurableHost";
 import {
   piDurableDecision,
@@ -556,6 +557,86 @@ export const checkHandoff = Effect.fn("PiDurableDeliveryStore.checkHandoff")(fun
       )
   `;
   if (queued.length !== 1) return yield* new PiDurableDeliveryConflict({ effectId });
+});
+
+export const sealNeverAuthorizedSteer = Effect.fn(
+  "PiDurableDeliveryStore.sealNeverAuthorizedSteer",
+)(function* ({
+  sourceEffectId,
+  proof,
+  handoff,
+}: {
+  readonly sourceEffectId: string;
+  readonly proof: PiDurableSteerSeal;
+  readonly handoff: PiDurableQueuedFollowUp;
+}) {
+  const sql = yield* SqlClient.SqlClient;
+  const { identity, binding } = proof;
+  const effectId = identity.deliveryId;
+  const conflict = new PiDurableDeliveryConflict({ effectId });
+  if (
+    !isProof(proof) ||
+    proof.reason !== "never-authorized" ||
+    proof.revision !== 1 ||
+    proof.linkedStartKey !== piDurableLinkedStartKey(effectId) ||
+    effectId !== handoff.steerEffectId ||
+    handoff.runId === identity.runId
+  )
+    return yield* conflict;
+
+  const source = yield* getRow(sourceEffectId);
+  if (
+    source?.operation !== "start" ||
+    source.envelope_json === null ||
+    (source.phase !== "admitted" && source.phase !== "terminal") ||
+    source.run_id !== identity.runId ||
+    source.attempt_id !== identity.attemptId ||
+    !matchesBinding(source, binding) ||
+    (yield* decodeEnvelope(source.envelope_json)).input.identity.providerTurnId !==
+      identity.providerTurnId
+  )
+    return yield* conflict;
+
+  const encoded = yield* encodeProof(proof);
+  const prior = yield* getRow(effectId);
+  if (prior !== undefined) {
+    if (prior.phase !== "terminal" || prior.proof_json !== encoded) return yield* conflict;
+    yield* checkHandoff(proof, handoff);
+    return false;
+  }
+  const now = DateTime.formatIso(yield* DateTime.now);
+  const settled = yield* sql`
+      UPDATE orchestration_v2_effect_outbox
+      SET status = 'succeeded', completed_at = ${now}, updated_at = ${now}
+      WHERE effect_id = ${effectId} AND thread_id = ${source.thread_id}
+        AND effect_type = 'provider-turn.steer' AND status = 'pending'
+        AND attempt_count = 0 AND lease_owner IS NULL
+        AND json_extract(payload_json, '$.providerTurnId') = ${identity.providerTurnId}
+        AND json_extract(payload_json, '$.messageId') = ${identity.messageId}
+        AND EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs
+          WHERE run_id = ${identity.runId} AND thread_id = ${source.thread_id}
+            AND json_extract(payload_json, '$.activeAttemptId') = ${identity.attemptId}
+            AND (status IN ('completed', 'failed', 'interrupted', 'cancelled') OR (
+              ${handoff.held ? 1 : 0} = 1 AND EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds
+                WHERE provider_instance_id = ${source.instance_id}
+              )
+            ))
+        )
+      RETURNING effect_id
+    `;
+  if (settled.length !== 1) return yield* conflict;
+  yield* sql`
+      INSERT INTO orchestration_v2_pi_durable_deliveries
+        (effect_id, operation, thread_id, instance_id, run_id, attempt_id, message_id,
+          storage_id, conversation_id, phase, proof_json, receipt_revision)
+      VALUES (${effectId}, 'steer', ${source.thread_id}, ${source.instance_id}, ${identity.runId},
+        ${identity.attemptId}, ${identity.messageId}, ${binding.storageId}, ${binding.conversationId},
+        'terminal', ${encoded}, 1)
+    `;
+  yield* checkHandoff(proof, handoff);
+  return true;
 });
 
 export const recordUnit = Effect.fn("PiDurableDeliveryStore.recordUnit")(function* (

@@ -183,6 +183,9 @@ export interface EventSinkV2Shape {
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
   }) => Effect.Effect<ReadonlyArray<OrchestrationV2StoredEvent>, EventSinkV2Error>;
   readonly writeWithEffects: (input: {
+    readonly piDurableLocalHandoff?: Parameters<
+      typeof PiDurableDeliveryStore.sealNeverAuthorizedSteer
+    >[0];
     /**
      * Rebuilds each run.updated from the stored row with only its delegatedCompletion replaced.
      * The batch must not also change that run's lifecycle.
@@ -639,14 +642,31 @@ const layerBase: Layer.Layer<
             input.commandId,
           );
           yield* effectOutbox.enqueue(input.effects);
-          return { committed, outcomes };
+          const handoff = input.piDurableLocalHandoff;
+          const localEffectId =
+            handoff !== undefined &&
+            (yield* PiDurableDeliveryStore.sealNeverAuthorizedSteer(handoff).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+            ))
+              ? handoff.proof.identity.deliveryId
+              : undefined;
+          const recheck =
+            localEffectId === undefined
+              ? undefined
+              : yield* PiDurableDeliveryStore.recordQueueRecheck(localEffectId).pipe(
+                  Effect.provideService(SqlClient.SqlClient, sql),
+                );
+          return { committed, outcomes, localEffectId, recheck };
         }).pipe(Effect.withTracerEnabled(false)),
-        ({ committed, outcomes }) =>
+        ({ committed, outcomes, localEffectId, recheck }) =>
           Effect.gen(function* () {
             if (input.effects.length > 0) {
               yield* effectOutbox.notifyAvailable(input.effects.length);
             }
             yield* publishStoredEvents(committed, outcomes);
+            if (localEffectId !== undefined)
+              yield* effectOutbox.signalPiDurableSettlement(localEffectId);
+            if (recheck !== undefined) yield* PubSub.publish(piDurableQueueRechecks, recheck);
           }),
       );
       return committed;
