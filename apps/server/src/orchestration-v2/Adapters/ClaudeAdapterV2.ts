@@ -116,6 +116,7 @@ import {
   PROVIDER_SEND_TURN_MAX_FILE_BYTES,
   ClaudeSettings,
   type ContextPolicyBinding,
+  type ContextPolicyCapability,
   type ContextPolicySnapshot,
   TrimmedNonEmptyString,
   defaultInstanceIdForDriver,
@@ -320,9 +321,11 @@ function claudePromptCacheTtlMs(
 }
 
 // Claude caps the window at the model's context, so a setting at or above it never applies.
-// Below that, Claude compacts 33,000 tokens short of the window: Claude Code 2.1.305's
-// getContextUsage reports a 150,000 window as a 117,000 threshold, for every catalog model.
+// Legacy fallback for unbound threads: Claude Code 2.1.305's getContextUsage reports a 150,000
+// window as a 117,000 threshold (33,000 reserve). Bound thread policies use their qualified reserve.
 const CLAUDE_AUTO_COMPACT_RESERVE_TOKENS = 33_000;
+const CLAUDE_DEFAULT_MIN_LAUNCH_WINDOW_TOKENS = 100_000;
+const CLAUDE_DEFAULT_MAX_LAUNCH_WINDOW_TOKENS = 1_000_000;
 
 export const claudeThreadContextPolicyCapability = {
   mode: "native",
@@ -330,22 +333,44 @@ export const claudeThreadContextPolicyCapability = {
   canDisableRoutine: false,
   scope: "process",
   applies: "nextSession",
-  limits: {
-    minTokens: 100_000 - CLAUDE_AUTO_COMPACT_RESERVE_TOKENS,
-    maxTokens: 1_000_000 - CLAUDE_AUTO_COMPACT_RESERVE_TOKENS,
-    windowReserveTokens: CLAUDE_AUTO_COMPACT_RESERVE_TOKENS,
-  },
-} as const;
+} as const satisfies ContextPolicyCapability;
 
 export interface ClaudeContextPolicyQualification {
   readonly cliVersion: string;
   readonly endpoint: string;
+  readonly reserveTokens: number;
+  readonly minLaunchWindowTokens?: number;
+  readonly maxLaunchWindowTokens?: number;
   readonly models: ReadonlyMap<string, ReadonlySet<number>>;
 }
 
 interface ClaudeContextPolicyModelQualification {
   readonly cliVersion: string;
+  readonly reserveTokens: number;
+  readonly minLaunchWindowTokens?: number;
+  readonly maxLaunchWindowTokens?: number;
   readonly windows: ReadonlySet<number>;
+}
+
+export function claudeThreadContextPolicyCapabilityFor(
+  qualification: Pick<
+    ClaudeContextPolicyQualification,
+    "reserveTokens" | "minLaunchWindowTokens" | "maxLaunchWindowTokens"
+  >,
+) {
+  const minLaunchWindowTokens =
+    qualification.minLaunchWindowTokens ?? CLAUDE_DEFAULT_MIN_LAUNCH_WINDOW_TOKENS;
+  const maxLaunchWindowTokens =
+    qualification.maxLaunchWindowTokens ?? CLAUDE_DEFAULT_MAX_LAUNCH_WINDOW_TOKENS;
+  const reserveTokens = qualification.reserveTokens;
+  return {
+    ...claudeThreadContextPolicyCapability,
+    limits: {
+      minTokens: Math.max(1, minLaunchWindowTokens - reserveTokens),
+      maxTokens: Math.max(1, maxLaunchWindowTokens - reserveTokens),
+      windowReserveTokens: reserveTokens,
+    },
+  } as const satisfies ContextPolicyCapability;
 }
 
 type ClaudeContextPolicyReadback = Pick<
@@ -5556,6 +5581,7 @@ interface ActiveClaudeTurnContext {
   readonly queryPolicy: ClaudeRuntimeQueryPolicy;
   readonly input: ProviderAdapter.ProviderAdapterV2TurnInput;
   autoCompactWindow: string;
+  contextPolicyThresholdTokens?: number;
   contextPolicyWindowTokens?: number;
   readonly nativeThreadId: string;
   readonly nativeTurnId: string;
@@ -6482,7 +6508,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
       : {
           threadContextPolicy: adapterOptions.contextPolicyQualification.pipe(
             Effect.map((qualification) =>
-              qualification === undefined ? undefined : claudeThreadContextPolicyCapability,
+              qualification === undefined
+                ? undefined
+                : claudeThreadContextPolicyCapabilityFor(qualification),
             ),
           ),
         }),
@@ -7110,21 +7138,30 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (requestStarted && context.streamUsage !== null) context.streamUsage.requestedAt = now;
           const maxTokens =
             context.contextPolicyWindowTokens ?? claudeContextWindow(context.input.modelSelection);
+          const boundThreshold =
+            context.contextPolicyThresholdTokens !== undefined &&
+            (maxTokens === null || context.contextPolicyThresholdTokens < maxTokens)
+              ? { autoCompactThreshold: context.contextPolicyThresholdTokens }
+              : {};
           const tokenUsage =
             typeof usage === "number"
               ? {
                   usedTokens: usage,
                   maxTokens,
                   ...claudeAutoCompactThreshold(context.autoCompactWindow, maxTokens),
+                  ...boundThreshold,
                   updatedAt: DateTime.formatIso(now),
                 }
-              : claudeProviderTurnTokenUsage(
-                  usage,
-                  maxTokens,
-                  DateTime.formatIso(now),
-                  context.autoCompactWindow,
-                  context.streamUsage?.requestedAt,
-                );
+              : {
+                  ...claudeProviderTurnTokenUsage(
+                    usage,
+                    maxTokens,
+                    DateTime.formatIso(now),
+                    context.autoCompactWindow,
+                    context.streamUsage?.requestedAt,
+                  ),
+                  ...boundThreshold,
+                };
           if (typeof usage !== "number") {
             if (claudeMessageInputTokens(usage) <= 0) return;
             context.compactionTokens = undefined;
@@ -7182,7 +7219,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           if (windowTokens === binding.basis.windowTokens) return false;
           const resolution = resolveClaudeContextPolicy({
             policy: saved,
-            capability: claudeThreadContextPolicyCapability,
+            capability: claudeThreadContextPolicyCapabilityFor(live.contextPolicyQualification),
             windowTokens,
             qualifiedWindows: live.contextPolicyQualification.windows,
           });
@@ -7196,7 +7233,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 : resolution,
           };
           turn.contextPolicyWindowTokens = windowTokens;
-          if (live.contextPolicyLaunchWindow !== undefined) turn.autoCompactWindow = "";
+          if (live.contextPolicyLaunchWindow !== undefined)
+            delete turn.contextPolicyThresholdTokens;
           return true;
         };
 
@@ -14040,8 +14078,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             };
             const qualifiedWindows = qualification?.models.get(selection.apiModelId);
             const assessment =
-              qualifiedWindows !== undefined && snapshot.capability?.mode === "native"
-                ? claudeThreadContextPolicyCapability
+              qualification !== undefined &&
+              qualifiedWindows !== undefined &&
+              snapshot.capability?.mode === "native"
+                ? claudeThreadContextPolicyCapabilityFor(qualification)
                 : undefined;
             const resolution = resolveClaudeContextPolicy({
               policy: snapshot.policy,
@@ -14107,12 +14147,20 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             return {
               identity,
               resolution,
-              qualification: { cliVersion: qualification.cliVersion, windows: qualifiedWindows },
+              qualification: {
+                cliVersion: qualification.cliVersion,
+                reserveTokens: qualification.reserveTokens,
+                ...(qualification.minLaunchWindowTokens === undefined
+                  ? {}
+                  : { minLaunchWindowTokens: qualification.minLaunchWindowTokens }),
+                ...(qualification.maxLaunchWindowTokens === undefined
+                  ? {}
+                  : { maxLaunchWindowTokens: qualification.maxLaunchWindowTokens }),
+                windows: qualifiedWindows,
+              },
               ...(resolution.status === "ready" && resolution.target.mode === "threshold"
                 ? {
-                    launchWindow: String(
-                      resolution.target.atTokens + CLAUDE_AUTO_COMPACT_RESERVE_TOKENS,
-                    ),
+                    launchWindow: String(resolution.target.atTokens + qualification.reserveTokens),
                   }
                 : {}),
             };
@@ -14195,7 +14243,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             delete live.contextPolicyWindow;
             if (live.lastTurn !== null) {
               if (live.contextPolicyLaunchWindow !== undefined)
-                live.lastTurn.autoCompactWindow = "";
+                delete live.lastTurn.contextPolicyThresholdTokens;
               delete live.lastTurn.contextPolicyWindowTokens;
             }
             yield* publishContextPolicyThread(live.nativeThreadId);
@@ -14926,6 +14974,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               modelSelectionsEqual(liveBinding.basis.modelSelection, turnInput.modelSelection)
                 ? liveBinding.basis.windowTokens
                 : undefined;
+            const previousTarget = previousClaudeThreshold(liveBinding)?.target;
+            const boundThreshold =
+              querySession.contextPolicyLaunchWindow !== undefined &&
+              previousTarget?.mode === "threshold"
+                ? previousTarget.atTokens
+                : undefined;
             const autoCompactWindow =
               querySession.contextPolicyLaunchWindow === undefined
                 ? yield* resolveAutoCompactWindow(
@@ -14933,12 +14987,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     turnInput.modelSelection,
                     querySession.launchArgSettings,
                   )
-                : previousClaudeThreshold(liveBinding) === undefined
-                  ? ""
-                  : querySession.contextPolicyLaunchWindow;
+                : "";
             const context: ActiveClaudeTurnContext = {
               input: turnInput,
               autoCompactWindow,
+              ...(boundThreshold === undefined
+                ? {}
+                : { contextPolicyThresholdTokens: boundThreshold }),
               ...(contextPolicyWindowTokens === undefined ? {} : { contextPolicyWindowTokens }),
               queryPolicy: querySession.queryPolicy,
               nativeThreadId,

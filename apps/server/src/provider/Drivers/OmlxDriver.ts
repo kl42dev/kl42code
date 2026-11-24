@@ -42,6 +42,7 @@ import {
   createClaudeAdapterV2,
   claudeStaticCapabilities,
   claudeThreadContextPolicyCapability,
+  claudeThreadContextPolicyCapabilityFor,
   type ClaudeAdapterV2DriverEnv,
   type ClaudeContextPolicyQualification,
   type ClaudeProviderFlagSettings,
@@ -238,8 +239,12 @@ export const OmlxDriver: ProviderDriver<OmlxSettings, OmlxDriverEnv> = {
       autoCompaction: { mode: "native", threadPolicy: claudeThreadContextPolicyCapability },
     },
   }),
-  assessNativeThreadContextPolicy: ({ snapshot, declaration }) =>
-    qualifyOmlxContextPolicy(snapshot) === undefined ? undefined : declaration,
+  assessNativeThreadContextPolicy: ({ snapshot }) => {
+    const qualification = qualifyOmlxContextPolicy(snapshot);
+    return qualification === undefined
+      ? undefined
+      : claudeThreadContextPolicyCapabilityFor(qualification);
+  },
   create: Effect.fn("OmlxDriver.create")(function* ({
     instanceId,
     displayName,

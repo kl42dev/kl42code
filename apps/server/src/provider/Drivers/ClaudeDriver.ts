@@ -30,6 +30,7 @@ import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEve
 import {
   createClaudeAdapterV2,
   claudeStaticCapabilities,
+  claudeThreadContextPolicyCapabilityFor,
   type ClaudeContextPolicyQualification,
   readClaudeLaunchArgSettings,
   type ClaudeAdapterV2DriverEnv,
@@ -133,10 +134,10 @@ export const CLAUDE_CONTEXT_FILES: DriverContextFilesDeclaration = {
   sizeLimit: { kind: "unknown" },
 };
 
-// Populate only after the installed-version gate proves the actual trigger and reset.
-const verifiedClaudeContextPolicyModels: ReadonlyMap<
+// Populate only after the installed-version gate proves the actual trigger, reserve, and reset.
+const verifiedClaudeContextPolicies: ReadonlyMap<
   string,
-  ClaudeContextPolicyQualification["models"]
+  Omit<ClaudeContextPolicyQualification, "cliVersion" | "endpoint">
 > = new Map();
 
 function qualifyClaudeContextPolicy(
@@ -151,8 +152,8 @@ function qualifyClaudeContextPolicy(
     (snapshot.auth.endpoint !== undefined && snapshot.auth.endpoint !== endpoint)
   )
     return undefined;
-  const models = verifiedClaudeContextPolicyModels.get(cliVersion);
-  return models === undefined ? undefined : { cliVersion, endpoint, models };
+  const verified = verifiedClaudeContextPolicies.get(cliVersion);
+  return verified === undefined ? undefined : { cliVersion, endpoint, ...verified };
 }
 
 export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.Path> = {
@@ -165,8 +166,12 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
   configSchema: ClaudeSettings,
   defaultConfig: (): ClaudeSettings => decodeClaudeSettings({}),
   getStaticCapabilities: () => claudeStaticCapabilities,
-  assessNativeThreadContextPolicy: ({ snapshot, declaration }) =>
-    qualifyClaudeContextPolicy(snapshot) === undefined ? undefined : declaration,
+  assessNativeThreadContextPolicy: ({ snapshot }) => {
+    const qualification = qualifyClaudeContextPolicy(snapshot);
+    return qualification === undefined
+      ? undefined
+      : claudeThreadContextPolicyCapabilityFor(qualification);
+  },
   usage: claudeUsageReader,
   create: Effect.fn("ClaudeDriver.create")(function* ({
     instanceId,

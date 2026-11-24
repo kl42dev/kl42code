@@ -49,7 +49,6 @@ it("declares one owned-query threshold separately from oMLX native compaction", 
       canDisableRoutine: false,
       scope: "process",
       applies: "nextSession",
-      limits: { minTokens: 67_000, maxTokens: 967_000, windowReserveTokens: 33_000 },
     },
   });
 });

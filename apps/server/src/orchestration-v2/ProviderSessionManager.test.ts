@@ -67,7 +67,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import {
   CLAUDE_DEFAULT_INSTANCE_ID,
   CLAUDE_PROVIDER,
-  claudeThreadContextPolicyCapability,
+  claudeThreadContextPolicyCapabilityFor,
   makeClaudeAdapterV2,
   suppressesClaudeLegacyIdleCompaction,
 } from "./Adapters/ClaudeAdapterV2.ts";
@@ -7504,15 +7504,22 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
       const version = "2.1.321";
       const nativeSessionId = "claude-idle-policy-native";
       const revision = CommandId.make("claude-idle-policy-1");
+      const claudeQualification = {
+        cliVersion: version,
+        endpoint: "https://api.anthropic.com",
+        reserveTokens: 33_000,
+        models: new Map([[claudeSelection.model, new Set([200_000])]]),
+      };
+      const claudeCapability = claudeThreadContextPolicyCapabilityFor(claudeQualification);
       const desired: ContextPolicySnapshot = {
         key: { source: "thread", revision },
         threadRevision: revision,
         basis: { modelSelection: claudeSelection, windowTokens: 200_000 },
         policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
-        capability: claudeThreadContextPolicyCapability,
+        capability: claudeCapability,
         resolution: resolveContextPolicy({
           policy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
-          capability: claudeThreadContextPolicyCapability,
+          capability: claudeCapability,
           windowTokens: 200_000,
           sessionQualified: false,
         }),
@@ -7535,11 +7542,7 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
             path,
             random,
             idAllocator,
-            contextPolicyQualification: Effect.succeed({
-              cliVersion: version,
-              endpoint: "https://api.anthropic.com",
-              models: new Map([[claudeSelection.model, new Set([200_000])]]),
-            }),
+            contextPolicyQualification: Effect.succeed(claudeQualification),
             queryRunner: {
               resolveSettings: async () => ({
                 effective: {},
@@ -7796,8 +7799,10 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
           suppressesClaudeLegacyIdleCompaction({
             driver: CLAUDE_PROVIDER,
             desired,
-            providerThread: beforeIdle,
-            liveGeneration: runtime.contextPolicyGeneration,
+            ...(beforeIdle === undefined ? {} : { providerThread: beforeIdle }),
+            ...(runtime.contextPolicyGeneration === undefined
+              ? {}
+              : { liveGeneration: runtime.contextPolicyGeneration }),
           }),
         );
 
@@ -7887,8 +7892,10 @@ it.effect.each(["queryExit", "forkThread", "idleApplyModelSelection"] as const)(
           suppressesClaudeLegacyIdleCompaction({
             driver: CLAUDE_PROVIDER,
             desired,
-            providerThread: afterIdle,
-            liveGeneration: runtime.contextPolicyGeneration,
+            ...(afterIdle === undefined ? {} : { providerThread: afterIdle }),
+            ...(runtime.contextPolicyGeneration === undefined
+              ? {}
+              : { liveGeneration: runtime.contextPolicyGeneration }),
           }),
         );
       }).pipe(Effect.provide(layer));

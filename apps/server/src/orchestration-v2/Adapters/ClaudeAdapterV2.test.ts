@@ -4030,7 +4030,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly afterContinuationOffered?: Effect.Effect<void>;
     readonly forkSession?: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape["forkSession"];
     readonly allocateSessionId?: Effect.Effect<string>;
-    readonly offer?: (message: SDKUserMessage) => Effect.Effect<void>;
+    readonly offer?: (
+      message: SDKUserMessage,
+    ) => Effect.Effect<void, ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError>;
     readonly promptSuggestions?: boolean;
     readonly routeModelCatalog?: ClaudeAdapterV2.ClaudeAdapterV2Options["routeModelCatalog"];
     readonly pinTierModelsToSelected?: boolean;
@@ -4359,6 +4361,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     const qualification = {
       cliVersion: version,
       endpoint: "https://api.anthropic.com",
+      reserveTokens: 33_000,
       models: new Map(
         [model, "claude-haiku-4-5", "fixture-omlx"].map((modelId) => [
           modelId,
@@ -5274,13 +5277,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           );
           assert.lengthOf(harness.openedQueries, 2);
           yield* Queue.shutdown(harness.processQueues[0]!);
-          yield* harness.offerAndWait(
-            makeResultFrame({
+          yield* harness.offerAndWait({
+            ...makeResultFrame({
               uuid: "00000000-0000-4000-8000-000000001099",
-              sessionId: secondNativeId,
               result: "Finished second native thread.",
             }),
-          );
+            session_id: secondNativeId,
+          } as SDKMessage);
           yield* Queue.take(harness.terminalReceipts);
 
           const firstThreadUpdates = harness.events.filter(
@@ -5301,6 +5304,115 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             .filter((event) => event.type === "provider_thread.updated")
             .at(-1);
           assert.equal(lastThreadUpdate?.providerThread.id, secondProviderThread.id);
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
+      "derives capability bounds, launch window, revalidation, and displayed threshold from the qualified reserve",
+      () =>
+        Effect.gen(function* () {
+          const customQualification: ClaudeAdapterV2.ClaudeContextPolicyQualification = {
+            cliVersion: version,
+            endpoint: "https://api.anthropic.com",
+            reserveTokens: 40_000,
+            minLaunchWindowTokens: 120_000,
+            maxLaunchWindowTokens: 500_000,
+            models: new Map([[model, new Set([140_000, 200_000])]]),
+          };
+          const customCapability = {
+            mode: "native",
+            thresholds: 1,
+            canDisableRoutine: false,
+            scope: "process",
+            applies: "nextSession",
+            limits: { minTokens: 80_000, maxTokens: 460_000, windowReserveTokens: 40_000 },
+          } as const;
+          const harness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(customQualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 140_000, 100_000)),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          assert.deepEqual(yield* harness.adapter.threadContextPolicy!, customCapability);
+
+          const now = yield* DateTime.now;
+          const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+          const customPolicy = (
+            ordinal: number,
+            saved: ThreadContextPolicy,
+          ): ContextPolicySnapshot => {
+            const revision = CommandId.make(`custom-reserve-edit-${ordinal}`);
+            return {
+              key: { source: "thread", revision },
+              threadRevision: revision,
+              basis,
+              policy: saved,
+              capability: customCapability,
+              resolution: resolveContextPolicy({
+                policy: saved,
+                capability: customCapability,
+                windowTokens: basis.windowTokens,
+                sessionQualified: false,
+              }),
+            };
+          };
+
+          // 100_000 + 40_000 reserve => launchWindow 140_000, displayed threshold 100_000 (not 140_000 - 33_000).
+          yield* harness.runtime.startTurn(turn(harness, now, 1, customPolicy(1, fixed(100_000))));
+          assert.equal(launchWindow(harness.getOpenedOptions()), "140000");
+          const attachUpdate = yield* Queue.take(harness.providerThreadReceipts);
+          assert.deepEqual(attachUpdate.providerThread.contextPolicyBinding?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          });
+          yield* harness.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model,
+              claude_code_version: version,
+            }),
+          );
+          yield* harness.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001201",
+              text: "Observed usage.",
+              model,
+            }),
+          );
+          const usageThresholds = () =>
+            harness.events.flatMap((event) =>
+              event.type === "provider_turn.updated" &&
+              event.providerTurn.tokenUsage?.autoCompactThreshold !== undefined
+                ? [event.providerTurn.tokenUsage.autoCompactThreshold]
+                : [],
+            );
+          yield* harness.until(() => usageThresholds().length > 0);
+          assert.equal(usageThresholds().at(-1), 100_000);
+
+          // Observing a 140_000 window makes 100_000 + 40_000 == 140_000, which must park outOfRange.
+          yield* result(harness, 1, {
+            [model]: {
+              inputTokens: 50_000,
+              outputTokens: 100,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+              webSearchRequests: 0,
+              costUSD: 0,
+              contextWindow: 140_000,
+              maxOutputTokens: 32_000,
+            },
+          });
+          assert.deepEqual(binding(harness)?.result, { status: "parked", reason: "outOfRange" });
+
+          // 160_000 at 200_000 window hits 160_000 + 40_000 == 200_000 and must also park outOfRange.
+          const second = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(customQualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 199_999, 159_999)),
+          });
+          yield* second.runtime.startTurn(turn(second, now, 1, customPolicy(2, fixed(160_000))));
+          yield* result(second, 1);
+          assert.isUndefined(launchWindow(second.getOpenedOptions()));
+          assert.deepEqual(binding(second)?.result, { status: "parked", reason: "outOfRange" });
         }).pipe(Effect.provide(services)),
     );
   });
