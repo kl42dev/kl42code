@@ -1,0 +1,397 @@
+import {
+  AuthDiagnosticsReadScope,
+  AuthOrchestrationReadScope,
+  EnvironmentId,
+  ThreadId,
+  ThreadToolsSnapshot,
+  type ThreadToolsGroupId,
+} from "@t3tools/contracts";
+import {
+  threadToolsFutureDescriptorFixture,
+  threadToolsReadFixtures,
+  threadToolsRevisionFixture,
+  type ThreadToolsCopyKey,
+} from "@t3tools/client-runtime/state/thread-tools-fixtures";
+import * as Schema from "effect/Schema";
+import { describe, expect, it } from "vite-plus/test";
+
+import { m } from "../../i18n/messages";
+import {
+  applyDirectToolsGate,
+  describeToolsReadAnnouncement,
+  isAgentInspectorReadActive,
+  presentDirectToolsSnapshot,
+  presentLinkedToolsSummary,
+  presentThreadToolsState,
+  readOptionalToolkitPolicySummary,
+  readThreadToolsCapabilities,
+  resolveDirectFixtureState,
+  shouldStackToolsRow,
+  THREAD_TOOLS_COPY,
+} from "./agentTools.logic";
+
+const decodeSnapshot = Schema.decodeUnknownSync(ThreadToolsSnapshot);
+
+const target = {
+  environmentId: EnvironmentId.make("tools-owner"),
+  threadId: ThreadId.make("thread-tools-fixture"),
+};
+
+describe("agentTools.logic", () => {
+  it("maps every Package A copy key to a non-empty localized message", () => {
+    const keys: ReadonlyArray<ThreadToolsCopyKey> = [
+      "loading",
+      "unsupported",
+      "forbidden",
+      "read_only",
+      "linked_summary",
+      "linked_unknown",
+      "no_attachment",
+      "attachment_unknown",
+      "policy_unavailable",
+      "provider_unknown",
+      "provider_empty",
+      "device_unavailable",
+      "catalog_unconfirmed",
+      "read_error",
+      "stale",
+    ];
+    for (const key of keys) {
+      expect(m(THREAD_TOOLS_COPY[key]).trim().length).toBeGreaterThan(0);
+    }
+  });
+
+  it("gates direct reads independently on expansion, capability v1, and orchestration:read scope", () => {
+    expect(resolveDirectFixtureState(threadToolsReadFixtures.ownerWarm, false)).toEqual({
+      status: "collapsed",
+    });
+
+    expect(resolveDirectFixtureState(threadToolsReadFixtures.unsupported, true)).toEqual({
+      status: "unsupported",
+    });
+
+    expect(resolveDirectFixtureState(threadToolsReadFixtures.withoutReadScope, true)).toEqual({
+      status: "forbidden",
+    });
+
+    expect(resolveDirectFixtureState(threadToolsReadFixtures.ownerWarm, true)).toEqual(
+      threadToolsReadFixtures.ownerWarm.state,
+    );
+
+    // Capability decoding accepts v1 and drops missing or future unrecognized versions cleanly.
+    expect(readThreadToolsCapabilities({ threadToolsReadVersion: 1 })).toEqual({
+      threadToolsReadVersion: 1,
+    });
+    expect(readThreadToolsCapabilities({})).toEqual({});
+    expect(readThreadToolsCapabilities({ threadToolsReadVersion: 2 })).toEqual({});
+    expect(readThreadToolsCapabilities(undefined)).toEqual({});
+  });
+
+  it("drops owner-only payloads immediately on grant downgrade or collapse", () => {
+    const ownerReady = threadToolsReadFixtures.ownerWarm.state;
+    expect(
+      applyDirectToolsGate(
+        {
+          ...target,
+          expanded: true,
+          capabilities: { threadToolsReadVersion: 1 },
+          hasReadScope: false,
+          readScopeDenied: true,
+        },
+        ownerReady,
+      ),
+    ).toEqual({ status: "forbidden" });
+
+    expect(
+      applyDirectToolsGate(
+        {
+          ...target,
+          expanded: true,
+          capabilities: {},
+          hasReadScope: true,
+          readScopeDenied: false,
+        },
+        ownerReady,
+      ),
+    ).toEqual({ status: "unsupported" });
+
+    expect(
+      applyDirectToolsGate(
+        {
+          ...target,
+          expanded: false,
+          capabilities: { threadToolsReadVersion: 1 },
+          hasReadScope: true,
+          readScopeDenied: false,
+        },
+        ownerReady,
+      ),
+    ).toEqual({ status: "collapsed" });
+
+    // Without orchestration:read on a direct fixture, owner data is never returned.
+    expect(
+      resolveDirectFixtureState(
+        {
+          ...threadToolsReadFixtures.ownerWarm,
+          permissions: [AuthDiagnosticsReadScope],
+        },
+        true,
+      ),
+    ).toEqual({ status: "forbidden" });
+
+    // With orchestration:read restored and capability v1, the state passes through.
+    expect(
+      resolveDirectFixtureState(
+        {
+          ...threadToolsReadFixtures.scopedDirect,
+          permissions: [AuthOrchestrationReadScope],
+        },
+        true,
+      ),
+    ).toEqual(threadToolsReadFixtures.scopedDirect.state);
+  });
+
+  it("presents owner warm snapshot with names, ordinal fallback, issued vs next comparison, and catalog caution", () => {
+    const view = presentDirectToolsSnapshot(
+      threadToolsReadFixtures.ownerWarm.state.snapshot,
+      "en",
+      m,
+    );
+
+    expect(view.attachmentLabel).toBe("Active T3 tool connection");
+    expect(view.catalogCaution).toBe(
+      "The setting applies to new calls. The agent may still show an older list.",
+    );
+    expect(view.policyReadOnlyNote).toBe("Read-only");
+    // backgroundWait is unknown on issued and withheld on nextAttachment, so it must not claim a diff.
+    const bgCap = view.capabilities.find((cap) => cap.id === "backgroundWait");
+    expect(bgCap?.differs).toBe(false);
+
+    expect(view.provider).not.toBeNull();
+    expect(view.provider?.driverLabel).toBe("Claude Code");
+    expect(view.provider?.native.coverageNote).toContain("Partial");
+    expect(view.provider?.native.knownNames).toEqual(["read", "glob"]);
+    expect(view.provider?.mcp.rows).toEqual([
+      expect.objectContaining({
+        id: "mcp:1",
+        label: "@scope/name:connector",
+        stateLabel: "Ready",
+        sourceLabel: "Project",
+      }),
+      expect.objectContaining({
+        id: "mcp:2",
+        label: "Server 2",
+        stateLabel: "Unknown",
+      }),
+    ]);
+    expect(view.provider?.extensions.rows).toEqual([
+      expect.objectContaining({
+        id: "ext:1",
+        label: "plugin@marketplace",
+        stateLabel: "Enabled",
+      }),
+    ]);
+    expect(view.groups.map((group) => group.id)).toEqual(["browser", "devices"]);
+    expect(view.groups[0]?.label).toBe("Browser preview");
+    expect(view.groups[1]?.label).toBe("Simulators & emulators");
+  });
+
+  it.each(["scopedDirect", "teamViewer", "teamOperator"] as const)(
+    "omits the provider block completely for narrow direct role %s",
+    (fixtureName) => {
+      const view = presentDirectToolsSnapshot(
+        threadToolsReadFixtures[fixtureName].state.snapshot,
+        "en",
+        m,
+      );
+      expect(view.provider).toBeNull();
+      expect(view.groups.length).toBeGreaterThan(0);
+    },
+  );
+
+  it("distinguishes confirmed stopped/unattached from unknown connection and observed empty from unknown provider", () => {
+    const stoppedView = presentDirectToolsSnapshot(
+      threadToolsReadFixtures.stopped.state.snapshot,
+      "en",
+      m,
+    );
+    expect(stoppedView.attachmentLabel).toBe("No active T3 tool connection");
+    expect(stoppedView.provider?.native.emptyLabel).toBe("Provider details unavailable");
+    expect(stoppedView.provider?.mcp.emptyLabel).toBe("Provider details unavailable");
+    expect(stoppedView.provider?.extensions.emptyLabel).toBe("Provider details unavailable");
+
+    const unknownConnView = presentDirectToolsSnapshot(
+      {
+        ...threadToolsReadFixtures.stopped.state.snapshot,
+        attachment: {
+          ...threadToolsReadFixtures.stopped.state.snapshot.attachment,
+          state: "unknown",
+        },
+        provider: {
+          visibility: "owner",
+          driver: "claudeAgent",
+          delivery: "claude_search",
+          native: { coverage: "observed", count: 0, knownNames: [] },
+          mcp: { coverage: "observed", servers: [] },
+          extensions: { coverage: "observed", plugins: [] },
+        },
+      },
+      "en",
+      m,
+    );
+    expect(unknownConnView.attachmentLabel).toBe("Connection unknown");
+    expect(unknownConnView.provider?.native.emptyLabel).toBe("No native tools reported.");
+    expect(unknownConnView.provider?.mcp.emptyLabel).toBe("No provider MCP servers reported.");
+    expect(unknownConnView.provider?.extensions.emptyLabel).toBe(
+      "No extensions or plugins reported.",
+    );
+  });
+
+  it("shows Device host unavailable independently of granted Devices capability", () => {
+    const view = presentDirectToolsSnapshot(
+      threadToolsReadFixtures.deviceUnavailable.state.snapshot,
+      "en",
+      m,
+    );
+    const devicesCap = view.capabilities.find((cap) => cap.id === "devices");
+    expect(devicesCap?.issuedLabel).toBe("Granted");
+    expect(view.deviceReadinessLabel).toBe("Device host unavailable");
+  });
+
+  it("surfaces unavailable policy error while keeping T3 groups and provider usable", () => {
+    const view = presentDirectToolsSnapshot(
+      threadToolsReadFixtures.policyError.state.snapshot,
+      "en",
+      m,
+    );
+    expect(view.policyReadOnlyNote).toBe("Toolkit policy is unavailable.");
+    expect(view.groups.every((group) => group.choiceLabel === "Unknown")).toBe(true);
+    expect(view.provider).not.toBeNull();
+  });
+
+  it("counts omitted unknown future descriptors and unrecognized Off IDs", () => {
+    const decodedFuture = decodeSnapshot(threadToolsFutureDescriptorFixture.wire);
+    const futureView = presentDirectToolsSnapshot(decodedFuture, "en", m);
+    expect(futureView.unknownDescriptorNote).toContain("2");
+
+    const revisionTwoView = presentDirectToolsSnapshot(
+      threadToolsRevisionFixture.current.snapshot,
+      "en",
+      m,
+    );
+    expect(revisionTwoView.offSummaryLabel).toContain("Browser preview");
+    expect(revisionTwoView.offSummaryLabel).toContain("1 unrecognized");
+    expect(revisionTwoView.restrictedWorkLabel).toBe("Restricted work active");
+  });
+
+  it("presents linked SSE summary accurately and never fabricates a Default badge when absent", () => {
+    const withSummary = presentLinkedToolsSummary(
+      threadToolsReadFixtures.linked.state.summary,
+      "Mac Studio",
+      m,
+    );
+    expect(withSummary.hasSummary).toBe(true);
+    expect(withSummary.destinationNote).toContain("Mac Studio");
+    expect(withSummary.offLabels).toContain("Browser preview");
+    expect(withSummary.unknownOffNote).toContain("1");
+    expect(withSummary.restrictedWorkLabel).toBe("Restricted work active");
+
+    const withoutSummary = presentLinkedToolsSummary(undefined, "Mac Studio", m);
+    expect(withoutSummary.hasSummary).toBe(false);
+    expect(withoutSummary.statusNote).toBe("Toolkit status is unknown on this linked view.");
+    expect(withoutSummary.badgeLabel).toBeNull();
+    expect(withoutSummary.statusNote).not.toContain("Default");
+
+    // Collapsed presentation with no summary never invents a Default badge.
+    const collapsed = presentThreadToolsState(
+      { status: "collapsed" },
+      { locale: "en", resolve: m },
+    );
+    expect(collapsed.badgeLabel).toBeNull();
+  });
+
+  it("decodes optional toolkitPolicySummary from a thread payload safely", () => {
+    expect(readOptionalToolkitPolicySummary(null)).toBeUndefined();
+    expect(readOptionalToolkitPolicySummary({ id: "t1" })).toBeUndefined();
+    expect(
+      readOptionalToolkitPolicySummary({ toolkitPolicySummary: { bad: true } }),
+    ).toBeUndefined();
+    expect(
+      readOptionalToolkitPolicySummary({
+        toolkitPolicySummary: {
+          version: 1,
+          revision: 2,
+          off: ["browser", "futureToolkit"],
+          unknownOffCount: 0,
+          restrictedWork: "active",
+        },
+      }),
+    ).toEqual({
+      version: 1,
+      revision: 2,
+      off: ["browser"] as ReadonlyArray<ThreadToolsGroupId>,
+      unknownOffCount: 1,
+      restrictedWork: "active",
+    });
+  });
+
+  it("keeps native-child note visible and avoids double-mounting reads across sheet and column", () => {
+    const nativeChild = presentDirectToolsSnapshot(
+      threadToolsReadFixtures.ownerWarm.state.snapshot,
+      "en",
+      m,
+      { isNativeChild: true },
+    );
+    expect(nativeChild.nativeChildNote).toBe("Follows the owning thread's read-only tool gate.");
+
+    // Folded sheet active when column is unsupported; stops immediately once column becomes supported.
+    expect(
+      isAgentInspectorReadActive({
+        inSheet: true,
+        columnSupported: false,
+        auxiliaryPaneVisible: false,
+      }),
+    ).toBe(true);
+    expect(
+      isAgentInspectorReadActive({
+        inSheet: true,
+        columnSupported: true,
+        auxiliaryPaneVisible: true,
+      }),
+    ).toBe(false);
+    // Column active only when visible.
+    expect(
+      isAgentInspectorReadActive({
+        inSheet: false,
+        columnSupported: true,
+        auxiliaryPaneVisible: true,
+      }),
+    ).toBe(true);
+    expect(
+      isAgentInspectorReadActive({
+        inSheet: false,
+        columnSupported: true,
+        auxiliaryPaneVisible: false,
+      }),
+    ).toBe(false);
+  });
+
+  it("stacks rows at split/folded inspector widths or enlarged font scales and announces read results", () => {
+    expect(shouldStackToolsRow(0, 1)).toBe(true);
+    expect(shouldStackToolsRow(288, 1)).toBe(true);
+    expect(shouldStackToolsRow(351, 1)).toBe(true);
+    expect(shouldStackToolsRow(352, 1)).toBe(false);
+    expect(shouldStackToolsRow(400, 1.3)).toBe(true);
+
+    expect(describeToolsReadAnnouncement(threadToolsReadFixtures.ownerWarm.state, m)).toBe(
+      "Tools loaded. 2 toolkits.",
+    );
+    expect(describeToolsReadAnnouncement(threadToolsReadFixtures.readTimeout.state, m)).toBe(
+      "Reading thread tools timed out.",
+    );
+    expect(describeToolsReadAnnouncement(threadToolsReadFixtures.stale.state, m)).toBe(
+      "Showing an earlier sample. Refresh for current tool status.",
+    );
+    expect(describeToolsReadAnnouncement({ status: "collapsed" }, m)).toBeNull();
+  });
+});
