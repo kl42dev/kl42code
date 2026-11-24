@@ -94,7 +94,11 @@ describe("orchestration V2 wire projection", () => {
         threadId: base.threadId,
         payload,
       };
-      const stored = projectStoredEventForWire({ commandId: null, sequence: 1, event });
+      const stored = projectStoredEventForWire({
+        commandId: null,
+        sequence: 1,
+        event: event as OrchestrationV2DomainEvent,
+      });
       const shared = threadStreamEventItem(stored);
       const guest = mapAppThreadEvent(shared.event, projectGuestThreadForWire);
       expect(guest).not.toBe(shared.event);

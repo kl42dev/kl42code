@@ -14,6 +14,7 @@ import {
   IssueTrackerKind,
   SecretProviderId,
   ThreadId,
+  ThreadToolsReadError,
   TurnItemId,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -174,8 +175,10 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
   (profile) =>
     Effect.gen(function* () {
       const dispatch = ORCHESTRATION_V2_WS_METHODS.dispatchCommand;
+      const readTools = ORCHESTRATION_V2_WS_METHODS.readThreadTools;
       const tested = [
         dispatch,
+        readTools,
         WS_METHODS.assetsCreateUrl,
         WS_METHODS.guestShareCreate,
         WS_METHODS.serverProbe,
@@ -194,6 +197,9 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
         Effect.provide(
           Layer.mergeAll(
             group.toLayerHandler(dispatch, () => Effect.sync(() => ({ sequence: ++dispatches }))),
+            group.toLayerHandler(readTools, ({ threadId }) =>
+              Effect.fail(new ThreadToolsReadError({ threadId, reason: "not_found" })),
+            ),
             group.toLayerHandler(WS_METHODS.assetsCreateUrl, () =>
               Effect.die("Team access cannot mint an asset URL."),
             ),
@@ -277,9 +283,42 @@ it.effect.each(["viewer", "trusted-operator"] as const)(
       expect(
         yield* client[WS_METHODS.threadContextFilesList]({ threadId }).pipe(Effect.flip),
       ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
+      expect(yield* client[readTools]({ threadId }).pipe(Effect.flip)).toMatchObject({
+        _tag: "ThreadToolsReadError",
+        threadId,
+        reason: "not_found",
+      });
       active = false;
+      expect(yield* client[readTools]({ threadId }).pipe(Effect.flip)).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+      });
       expect(yield* client[WS_METHODS.serverProbe]({}).pipe(Effect.isSuccess)).toBe(false);
     }),
+);
+
+it.effect("requires orchestration read scope before opening the Tools observation", () =>
+  Effect.gen(function* () {
+    const method = ORCHESTRATION_V2_WS_METHODS.readThreadTools;
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof method> => tag !== method,
+      ),
+    );
+    const client = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        Layer.merge(
+          group.toLayerHandler(method, () => Effect.die("Unauthorized Tools read")),
+          RpcAuthorization.layer([AuthOrchestrationOperateScope]),
+        ),
+      ),
+    );
+    expect(
+      yield* client[method]({ threadId: ThreadId.make("target") }).pipe(Effect.flip),
+    ).toMatchObject({
+      _tag: "EnvironmentAuthorizationError",
+      requiredPermission: AuthOrchestrationReadScope,
+    });
+  }),
 );
 
 it.effect("allows issue reads but requires a source-control grant before commenting", () =>

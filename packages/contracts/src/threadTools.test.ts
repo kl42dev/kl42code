@@ -20,7 +20,6 @@ import {
   ThreadId,
   ThreadToolsGroupId,
   ThreadToolsProviderName,
-  ThreadToolsReadCapabilities,
   ThreadToolsReadError,
   ThreadToolsReadInput,
   ThreadToolsSnapshot,
@@ -265,13 +264,12 @@ describe("thread Tools read contract", () => {
   });
 
   it("keeps the read capability optional for an older server and invisible to an older client", () => {
-    const NewCapabilities = Schema.Struct({
-      ...ExecutionEnvironmentCapabilities.fields,
-      ...ThreadToolsReadCapabilities.fields,
-    });
-    const decodeBefore = Schema.decodeUnknownSync(ExecutionEnvironmentCapabilities);
-    const decodeAfter = Schema.decodeUnknownSync(NewCapabilities);
-    const encodeAfter = Schema.encodeSync(NewCapabilities);
+    const OldCapabilities = ExecutionEnvironmentCapabilities.mapFields(
+      Struct.omit(["threadToolsReadVersion"]),
+    );
+    const decodeBefore = Schema.decodeUnknownSync(OldCapabilities);
+    const decodeAfter = Schema.decodeUnknownSync(ExecutionEnvironmentCapabilities);
+    const encodeAfter = Schema.encodeSync(ExecutionEnvironmentCapabilities);
     const old = { repositoryIdentity: false, threadForceStop: true };
     const current = { ...old, threadToolsReadVersion: 1 };
 

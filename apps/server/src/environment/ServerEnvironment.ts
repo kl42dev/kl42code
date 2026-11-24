@@ -314,6 +314,7 @@ export const make = Effect.gen(function* () {
       peerLinkPairingCodes: true,
       mcpHostedApproval: true,
       shellThreadFamilies: true,
+      threadToolsReadVersion: 1,
       shellOlderSettled: true,
       offerChatSetting: true,
       sidebarSwitchModeKeybinding: true,

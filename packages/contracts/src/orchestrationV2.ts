@@ -42,7 +42,12 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
-import { ToolkitPolicySummary } from "./threadTools.ts";
+import {
+  THREAD_TOOLS_READ_METHOD,
+  ThreadToolsReadInput,
+  ThreadToolsSnapshot,
+  ToolkitPolicySummary,
+} from "./threadTools.ts";
 import { AuthMcpClientAccess } from "./auth.ts";
 import { ChatAttachment } from "./chatAttachment.ts";
 import { ThreadGuestShare } from "./guestShare.ts";
@@ -4135,6 +4140,7 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getWorktreeThreadIds: "orchestration.getWorktreeThreadIds",
   getOlderSettledThreads: "orchestration.getOlderSettledThreads",
   getThreadProjection: "orchestration.getThreadProjection",
+  readThreadTools: THREAD_TOOLS_READ_METHOD,
   getWorkflowScript: "orchestration.getWorkflowScript",
   getNativeChildWork: "orchestration.getNativeChildWork",
   steerNativeChild: "orchestration.steerNativeChild",
@@ -4855,6 +4861,7 @@ export const OrchestrationV2RpcSchemas = {
     input: OrchestrationV2GetThreadProjectionInput,
     output: OrchestrationV2ThreadProjection,
   },
+  readThreadTools: { input: ThreadToolsReadInput, output: ThreadToolsSnapshot },
   stopWorkflow: {
     input: OrchestrationV2StopWorkflowInput,
     output: Schema.Void,
