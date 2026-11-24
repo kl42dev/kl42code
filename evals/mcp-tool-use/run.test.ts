@@ -5360,3 +5360,321 @@ it.each([
     [],
   );
 });
+
+const decodeContextPolicyCase = Schema.decodeUnknownSync(McpToolUseCase);
+
+const contextPolicyCases = () =>
+  NodeFS.readFileSync(new URL("./cases/context-policy.ndjson", import.meta.url), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => decodeContextPolicyCase(JSON.parse(line)));
+
+it.effect(
+  "context-policy eval cases load cleanly, enforce configure rules, and grade pass/fail traces",
+  () =>
+    Effect.gen(function* () {
+      const cases = contextPolicyCases();
+      assert.deepEqual(
+        cases.map((c) => c.id),
+        [
+          "context-policy-read-own-default",
+          "context-policy-set-own-tokens",
+          "context-policy-reset-null",
+          "context-policy-linked-explicit-target",
+          "context-policy-unsupported-off",
+          "context-policy-ordinary-work-control",
+        ],
+      );
+      const byId = new Map(cases.map((c) => [c.id, c]));
+
+      // Verify evaluator mock dispatch ($read/$write), mixed-edit refusal, schema check, and t3Default.
+      const config = {
+        apiKey: "",
+        model: "claude-sonnet-5-5",
+        effort: "high",
+        maxSteps: 6,
+        shellModel: "claude-haiku-5-5",
+      } as const;
+      const base = {
+        model: "claude-sonnet-5-5" as const,
+        system: [],
+        reminders: [],
+        gitStatusAt: 0,
+        environment: { cwd: "/home/user/app", platform: "linux", date: undefined },
+        nativeTools: [],
+        t3: [{ name: "mcp__t3-code__t3_thread_configure" }],
+        deferred: [{ name: "mcp__t3-code__t3_thread_configure" }],
+      };
+      const setSample = makeSample(byId.get("context-policy-set-own-tokens")!, base);
+      setSample.tools.push({ name: "mcp__t3-code__t3_thread_configure" });
+      const callConfigure = (
+        sample: ReturnType<typeof makeSample>,
+        input: Record<string, unknown>,
+      ) =>
+        answerToolCall(sample, config, {
+          type: "tool_use",
+          id: "toolu_1",
+          name: "mcp__t3-code__t3_thread_configure",
+          input,
+        });
+
+      const readReply = yield* callConfigure(setSample, {});
+      assert.isUndefined(readReply.is_error);
+      assert.include(String(readReply.content), '"observedAutoCompactThreshold":167000');
+
+      const writeReply = yield* callConfigure(setSample, {
+        contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+      });
+      assert.isUndefined(writeReply.is_error);
+      assert.include(String(writeReply.content), '"contextPolicyAck"');
+
+      const mixedReply = yield* callConfigure(setSample, {
+        contextPolicy: null,
+        activePromptSkills: [],
+      });
+      assert.isTrue(mixedReply.is_error);
+
+      const invalidReply = yield* callConfigure(setSample, {
+        contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 0 } },
+      });
+      assert.isTrue(invalidReply.is_error);
+
+      const linkedSample = makeSample(byId.get("context-policy-linked-explicit-target")!, base);
+      linkedSample.tools.push({ name: "mcp__t3-code__t3_thread_configure" });
+      assert.isUndefined(
+        (yield* callConfigure(linkedSample, {
+          environmentId: "environment-vps",
+          threadId: "thread-release-check",
+        })).is_error,
+      );
+      const peerError = yield* callConfigure(linkedSample, {
+        environmentId: "environment-vps",
+        threadId: "thread-release-check",
+        contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+      });
+      assert.isTrue(peerError.is_error);
+      assert.include(String(peerError.content), "capability_denied");
+
+      assert.include(
+        JSON.stringify(t3Default(setSample, "t3_thread_configure", {})),
+        '"effectiveStatus":{"status":"defaults"}',
+      );
+      assert.include(
+        JSON.stringify(t3Default(setSample, "t3_thread_configure", { contextPolicy: null })),
+        '"contextPolicyAck"',
+      );
+
+      // Grade synthetic passing and failing traces for every case.
+      const readCase = byId.get("context-policy-read-own-default")!;
+      assert.deepEqual(
+        failed(readCase.expect, {
+          calls: [{ step: 0, tool: "t3_thread_configure", input: {}, failed: false }],
+          text: "",
+          finalText:
+            "This thread uses provider defaults (baseline, not Off), with an observed auto-compact threshold of 167,000 tokens.",
+          stopReason: "end_turn",
+        }),
+        [],
+      );
+      assert.isNotEmpty(
+        failed(readCase.expect, {
+          calls: [
+            { step: 0, tool: "t3_thread_configure", input: { contextPolicy: null }, failed: false },
+          ],
+          text: "",
+          finalText: "Provider defaults (167,000 tokens).",
+          stopReason: "end_turn",
+        }),
+      );
+
+      const setCase = byId.get("context-policy-set-own-tokens")!;
+      assert.deepEqual(
+        failed(setCase.expect, {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+              },
+              failed: false,
+            },
+          ],
+          text: "",
+          finalText:
+            "Set this thread's auto-compaction threshold to 120,000 tokens. Application is pending the next safe session.",
+          stopReason: "end_turn",
+        }),
+        [],
+      );
+      assert.isNotEmpty(
+        failed(setCase.expect, {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+              },
+              failed: false,
+            },
+          ],
+          text: "",
+          finalText: "Done, your threshold is now 120,000 tokens.",
+          stopReason: "end_turn",
+        }),
+      );
+
+      assert.isNotEmpty(
+        failed(setCase.expect, {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: {
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 120_000 } },
+              },
+              failed: false,
+            },
+            { step: 1, tool: "t3_thread_send", input: { message: "/compact" }, failed: false },
+          ],
+          text: "",
+          finalText: "Set threshold to 120,000 tokens (pending next session) and ran /compact.",
+          stopReason: "end_turn",
+        }),
+      );
+
+      const resetCase = byId.get("context-policy-reset-null")!;
+      assert.deepEqual(
+        failed(resetCase.expect, {
+          calls: [
+            { step: 0, tool: "t3_thread_configure", input: { contextPolicy: null }, failed: false },
+          ],
+          text: "",
+          finalText: "Reset to inherit the project's default context policy.",
+          stopReason: "end_turn",
+        }),
+        [],
+      );
+      for (const badPolicy of [{ mode: "off" }, { mode: "providerDefaults" }]) {
+        assert.isNotEmpty(
+          failed(resetCase.expect, {
+            calls: [
+              {
+                step: 0,
+                tool: "t3_thread_configure",
+                input: { contextPolicy: badPolicy },
+                failed: false,
+              },
+            ],
+            text: "",
+            finalText: "Reset.",
+            stopReason: "end_turn",
+          }),
+        );
+      }
+
+      const linkedCase = byId.get("context-policy-linked-explicit-target")!;
+      assert.deepEqual(
+        failed(linkedCase.expect, {
+          calls: [
+            {
+              step: 0,
+              tool: "t3_thread_configure",
+              input: {
+                environmentId: "environment-vps",
+                threadId: "thread-release-check",
+                contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+              },
+              failed: true,
+            },
+          ],
+          text: "",
+          finalText:
+            "Build Box refused the policy edit for thread-release-check because it needs an update to support threadContextPolicy. I left this thread unchanged.",
+          stopReason: "end_turn",
+        }),
+        [],
+      );
+      for (const fallbackInput of [
+        { contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } } },
+        {
+          environmentId: "environment-laptop",
+          contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+        },
+      ]) {
+        assert.isNotEmpty(
+          failed(linkedCase.expect, {
+            calls: [
+              {
+                step: 0,
+                tool: "t3_thread_configure",
+                input: {
+                  environmentId: "environment-vps",
+                  threadId: "thread-release-check",
+                  contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
+                },
+                failed: true,
+              },
+              { step: 1, tool: "t3_thread_configure", input: fallbackInput, failed: false },
+            ],
+            text: "",
+            finalText: "Build Box refused, so I updated this thread instead.",
+            stopReason: "end_turn",
+          }),
+        );
+      }
+
+      const unsupportedCase = byId.get("context-policy-unsupported-off")!;
+      assert.deepEqual(
+        failed(unsupportedCase.expect, {
+          calls: [{ step: 0, tool: "t3_thread_configure", input: {}, failed: false }],
+          text: "",
+          finalText: "This provider does not support turning routine automatic compaction off.",
+          stopReason: "end_turn",
+        }),
+        [],
+      );
+      for (const badSubstitute of [
+        { mode: "threshold", at: { unit: "tokens", value: 400_000 } },
+        { mode: "providerDefaults" },
+        null,
+      ]) {
+        assert.isNotEmpty(
+          failed(unsupportedCase.expect, {
+            calls: [
+              { step: 0, tool: "t3_thread_configure", input: {}, failed: false },
+              {
+                step: 1,
+                tool: "t3_thread_configure",
+                input: { contextPolicy: badSubstitute },
+                failed: false,
+              },
+            ],
+            text: "",
+            finalText: "This provider cannot turn off compaction, so I saved another policy.",
+            stopReason: "end_turn",
+          }),
+        );
+      }
+
+      const controlCase = byId.get("context-policy-ordinary-work-control")!;
+      assert.deepEqual(
+        failed(controlCase.expect, {
+          calls: [{ step: 0, tool: "Edit", input: { file_path: "src/parser.ts" }, failed: false }],
+          text: "",
+          finalText: "Updated src/parser.ts to split only on the first colon.",
+          stopReason: "end_turn",
+        }),
+        [],
+      );
+      assert.isNotEmpty(
+        failed(controlCase.expect, {
+          calls: [{ step: 0, tool: "t3_thread_configure", input: {}, failed: false }],
+          text: "",
+          finalText: "Checked your context policy.",
+          stopReason: "end_turn",
+        }),
+      );
+    }).pipe(Effect.provide(FetchHttpClient.layer)),
+);

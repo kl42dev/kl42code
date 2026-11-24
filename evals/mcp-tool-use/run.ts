@@ -46,6 +46,7 @@ import {
   EnvironmentId,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   PullRequestState,
+  ThreadContextPolicy,
   ThreadId,
 } from "@t3tools/contracts";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
@@ -1784,6 +1785,55 @@ export const t3Default = (
         title: null,
         loading: false,
       };
+    case "t3_thread_configure": {
+      const threadId = typeof input.threadId === "string" ? input.threadId : uuid(1);
+      if (input.contextPolicy !== undefined) {
+        return {
+          sequence: 4,
+          contextPolicyAck: {
+            threadId,
+            contextPolicy: input.contextPolicy,
+            revision: `mcp:eval-${sample.nextTask++}`,
+            effectiveSource: input.contextPolicy === null ? "baseline" : "thread",
+            effectiveStatus:
+              input.contextPolicy === null ||
+              (isRecord(input.contextPolicy) && input.contextPolicy.mode === "providerDefaults")
+                ? { status: "defaults" }
+                : { status: "pending", reason: "safeSession" },
+          },
+        };
+      }
+      if (input.modelSelection !== undefined || input.activePromptSkills !== undefined) {
+        return { sequence: 4 };
+      }
+      return {
+        threadId,
+        modelSelection: {
+          instanceId: sample.base.codex ? "codex" : "claudeAgent",
+          model: sample.base.model,
+        },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        contextPolicy: null,
+        contextPolicyState: {
+          effectiveSource: "baseline",
+          effectivePolicy: null,
+          projectPolicy: null,
+          threadRevision: null,
+          windowTokens: 200_000,
+          capability: {
+            mode: "native",
+            thresholds: 1,
+            canDisableRoutine: true,
+            scope: "session",
+            applies: "nextSession",
+          },
+          editable: true,
+          effectiveStatus: { status: "defaults" },
+          observedAutoCompactThreshold: 167_000,
+        },
+      };
+    }
     default:
       return { ok: true };
   }
@@ -2192,6 +2242,8 @@ const productRefusal = (sample: Sample, name: string, input: Readonly<Record<str
   return undefined;
 };
 
+const isThreadContextPolicy = Schema.is(ThreadContextPolicy);
+
 export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(function* (
   sample: Sample,
   config: Config,
@@ -2240,7 +2292,30 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
       '`fields` values are saved as files. Leave out `value` and `delivery: "secretRef"`.',
     );
   }
-  const mock = nextMock(sample, name, testCase.setup.mocks?.[name]);
+  if (name === "t3_thread_configure" && input.contextPolicy !== undefined) {
+    if (input.modelSelection !== undefined || input.activePromptSkills !== undefined) {
+      return failed(
+        "Set `contextPolicy` in its own `t3_thread_configure` call, separate from `modelSelection` and `activePromptSkills`.",
+      );
+    }
+    if (input.contextPolicy !== null && !isThreadContextPolicy(input.contextPolicy)) {
+      return failed("Invalid `contextPolicy`.");
+    }
+  }
+  const rawMock = nextMock(sample, name, testCase.setup.mocks?.[name]);
+  const isConfigureWrite =
+    name === "t3_thread_configure" &&
+    (input.modelSelection !== undefined ||
+      input.activePromptSkills !== undefined ||
+      input.contextPolicy !== undefined);
+  const mock =
+    name === "t3_thread_configure" &&
+    isRecord(rawMock) &&
+    ("$read" in rawMock || "$write" in rawMock)
+      ? isConfigureWrite
+        ? rawMock.$write
+        : rawMock.$read
+      : rawMock;
   if (isT3Name(call.name) && PREVIEW_TOOLS.has(name)) {
     if (testCase.setup.world?.browserAgentAccess === false)
       return failed(
