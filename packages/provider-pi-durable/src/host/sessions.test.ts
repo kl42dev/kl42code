@@ -766,12 +766,15 @@ for (const { boundary, reason, requests } of [
   { boundary: "model error", reason: "t3_follow_up", requests: 1 },
   { boundary: "scheduler fault", reason: "t3_follow_up", requests: 1 },
   { boundary: "abort before placement", reason: "aborted", requests: 1 },
+  { boundary: "abort after placement", reason: "aborted", requests: 2 },
 ]) {
   localStorage(`settles a current-run-only steer at ${boundary}`, () =>
     Effect.promise(async () => {
       using home = nativeHome();
       const entered = Promise.withResolvers<void>();
       const answer = Promise.withResolvers<string>();
+      const placed = Promise.withResolvers<void>();
+      const afterPlacement = Promise.withResolvers<string>();
       let fault = false;
       const runtime = await offlineRuntime([
         (_context, helpers) => {
@@ -792,7 +795,12 @@ for (const { boundary, reason, requests } of [
             return result;
           });
         },
-        "Successor model response.",
+        boundary === "abort after placement"
+          ? () => {
+              placed.resolve();
+              return afterPlacement.promise;
+            }
+          : "Successor model response.",
       ]);
       if (boundary === "model error") {
         const { models } = runtime.options;
@@ -812,6 +820,20 @@ for (const { boundary, reason, requests } of [
             },
           ),
         );
+      }
+      if (boundary === "abort after placement") {
+        const { models } = runtime.options;
+        const streamSimple = models.streamSimple.bind(models);
+        vi.spyOn(models, "streamSimple").mockImplementation((...args) => {
+          if (runtime.calls() === 1) {
+            args[2]?.signal?.addEventListener(
+              "abort",
+              () => afterPlacement.resolve("Aborted fixture response."),
+              { once: true },
+            );
+          }
+          return streamSimple(...args);
+        });
       }
       const sessions = makeNativeSessions(nativeStorageOwner(home.input), {
         ...runtime,
@@ -859,6 +881,7 @@ for (const { boundary, reason, requests } of [
         );
         await sessions.withSession(binding, async (session) => {
           const { context, conversation } = session;
+          let placedEntry: number | undefined;
           if (boundary === "abort before placement") {
             const aborted = conversation.abort(context);
             try {
@@ -874,6 +897,14 @@ for (const { boundary, reason, requests } of [
           } else {
             answer.resolve("Root answer.");
           }
+          if (boundary === "abort after placement") {
+            await placed.promise;
+            const admission = await conversation.commit((tx) => tx.submission(steer), context);
+            expect(admission).toMatchObject({ status: "placed" });
+            placedEntry = admission?.entry;
+            expect(placedEntry).toBeDefined();
+            await conversation.abort(context);
+          }
           const receipt = await waitForAnswer(session, steer);
           if (reason === undefined) {
             const rootReceipt = await waitForAnswer(session, root.id);
@@ -881,7 +912,7 @@ for (const { boundary, reason, requests } of [
             expect(receipt?.entry).toBeGreaterThan(rootReceipt?.entry ?? 0);
           } else {
             expect(receipt).toMatchObject({ status: "unanswered", reason });
-            expect(receipt?.entry).toBeUndefined();
+            expect(receipt?.entry).toBe(placedEntry);
           }
           if (ordinary !== undefined) {
             expect(await waitForAnswer(session, ordinary)).toMatchObject({ status: "done" });
@@ -921,6 +952,7 @@ for (const { boundary, reason, requests } of [
       } finally {
         fault = false;
         answer.resolve("Fixture cleanup.");
+        afterPlacement.resolve("Fixture cleanup.");
         await sessions.interruptAndClose();
       }
     }),
