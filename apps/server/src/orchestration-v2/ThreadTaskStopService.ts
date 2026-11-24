@@ -45,7 +45,6 @@ import type {
   ProviderAdapterV2ExactWorkHandle,
   ProviderAdapterV2ExactWorkOwner,
 } from "@t3tools/provider-core/server/ProviderAdapter";
-import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -936,11 +935,8 @@ const makeTargetIssueRouter = (deps: {
       const outcome =
         catchExternalCause !== undefined
           ? yield* effect.pipe(
-              Effect.catchCause((cause) =>
-                Cause.hasInterruptsOnly(cause)
-                  ? Effect.failCause(cause)
-                  : Effect.succeed(catchExternalCause(lane)),
-              ),
+              Effect.orElseSucceed(() => catchExternalCause(lane)),
+              Effect.catchDefect(() => Effect.succeed(catchExternalCause(lane))),
             )
           : yield* effect;
       return { kind: "outcome", outcome, source: "acceptance", lane };
@@ -997,21 +993,19 @@ const makeTargetIssueRouter = (deps: {
             }),
           afterCommit: store.notifyOutcomeRecorded,
         });
+        const delegateFailureOutcome = {
+          kind: "outcome" as const,
+          outcome: {
+            state: "failed" as const,
+            reason: "execution_failed" as const,
+            retryable: false,
+          },
+        };
         const result =
           catchExternalCause !== undefined
             ? yield* delegateEffect.pipe(
-                Effect.catchCause((cause) =>
-                  Cause.hasInterruptsOnly(cause)
-                    ? Effect.failCause(cause)
-                    : Effect.succeed({
-                        kind: "outcome" as const,
-                        outcome: {
-                          state: "failed" as const,
-                          reason: "execution_failed" as const,
-                          retryable: false,
-                        },
-                      }),
-                ),
+                Effect.orElseSucceed(() => delegateFailureOutcome),
+                Effect.catchDefect(() => Effect.succeed(delegateFailureOutcome)),
               )
             : yield* delegateEffect.pipe(Effect.mapError(mapUnavailable));
         if (result.kind === "committed") {
@@ -1075,11 +1069,7 @@ const makeTargetIssueRouter = (deps: {
                   }
                   if (!hasPersistedReceipt) {
                     const fallbackEvidence: ThreadTaskStopTerminalEvidence =
-                      committed.outcome.state === "confirmed" ||
-                      committed.outcome.state === "ended" ||
-                      committed.outcome.state === "refused" ||
-                      committed.outcome.state === "unsupported" ||
-                      committed.outcome.state === "failed"
+                      committed.outcome.state === "confirmed" || committed.outcome.state === "ended"
                         ? committed.outcome
                         : evidence;
                     return recordEvidence(fallbackEvidence);

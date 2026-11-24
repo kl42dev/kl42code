@@ -1102,18 +1102,16 @@ export const layerWithOptions = (
         return yield* stopLane.runOnce;
       });
 
-      const nextOutboxClaimableAt = Effect.fnUntraced(
-        function* (input?: { readonly maxRunningTitleGenerations?: number }) {
-          return yield* outbox.nextClaimableAt(input);
-        },
-        Effect.mapError(
-          (cause) =>
-            new OrchestrationEffectWorkerError({
-              operation: "next-claimable",
-              cause,
-            }),
-        ),
-      );
+      const nextOutboxClaimableAt = (input?: { readonly maxRunningTitleGenerations?: number }) =>
+        outbox.nextClaimableAt(input).pipe(
+          Effect.mapError(
+            (cause) =>
+              new OrchestrationEffectWorkerError({
+                operation: "next-claimable",
+                cause,
+              }),
+          ),
+        );
 
       return OrchestrationEffectWorkerV2.of({
         awaitWork:

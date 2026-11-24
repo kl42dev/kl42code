@@ -19,6 +19,7 @@ import {
   RuntimeRequestId,
   ScheduledTaskId,
   ThreadId,
+  type ThreadTaskGeneration,
   ThreadTaskKey,
   ThreadTaskRequestId,
   type ThreadTasksPolicy,
@@ -2951,11 +2952,12 @@ it.effect(
       if (editCancelG1 === undefined || editCancelG1.selection.locator.kind !== "run") {
         return assert.fail("expected editCancelG1");
       }
+      const editCancelRunId = editCancelG1.selection.locator.runId;
       yield* orchestrator.dispatch({
         type: "queued-run.edit",
         commandId: CommandId.make("edit:before-cancel"),
         threadId,
-        runId: editCancelG1.selection.locator.runId,
+        runId: editCancelRunId,
         text: "edited text before cancel",
       });
       const workEditCancel1 = yield* buildTasksFixtureWork(threadId);
@@ -2964,7 +2966,7 @@ it.effect(
           c.kind === "row" &&
           c.selection.action === "removeQueued" &&
           c.selection.locator.kind === "run" &&
-          c.selection.locator.runId === editCancelG1.selection.locator.runId,
+          c.selection.locator.runId === editCancelRunId,
       );
       if (editCancelG2 === undefined) return assert.fail("expected editCancelG2");
       const cancelG2 = yield* taskStop.apply({

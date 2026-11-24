@@ -52,6 +52,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 
@@ -754,7 +755,10 @@ describe("ThreadTaskStopStore", () => {
         const readerClient = Context.get(readerCtx, SqlClient.SqlClient);
         const wrappedReaderClient = new Proxy(readerClient, {
           apply(target, thisArg, argArray) {
-            const stmt = Reflect.apply(target, thisArg, argArray);
+            const stmt = Reflect.apply(target, thisArg, argArray) as Effect.Effect<
+              ReadonlyArray<unknown>,
+              SqlError.SqlError
+            >;
             const rawParts = Array.isArray(argArray[0]) ? argArray[0].join("") : "";
             if (armed && rawParts.includes("FROM orchestration_v2_thread_task_stop_operations")) {
               armed = false;
@@ -1836,7 +1840,15 @@ describe("ThreadTaskStopService integration", () => {
               owner,
               ownerAvailability: "complete",
               sources: [],
-              rows: [{ key: rowKey, kind: "schedule", status: "enabled", control: selection }],
+              rows: [
+                {
+                  key: rowKey,
+                  kind: "schedule",
+                  status: "enabled",
+                  trigger: "interval",
+                  control: selection,
+                },
+              ],
               candidates: [{ rowKey, owner, kind: "row", selection, fence }],
               backgroundOwners: [],
             });
@@ -3229,9 +3241,8 @@ describe("ThreadTaskStopService integration", () => {
               threadId: ThreadId.make("t:peer"),
             },
             selection: {
-              kind: "row" as const,
-              action: "interruptTurn" as const,
-              locator: { kind: "run" as const, runId: RunId.make("run:peer") },
+              kind: "nativeTurn" as const,
+              runId: RunId.make("run:peer"),
               expectedGeneration: "7".repeat(64) as ThreadTaskGeneration,
             },
           };
@@ -3865,9 +3876,8 @@ describe("ThreadTaskStopService integration", () => {
             threadId: ThreadId.make("thread:peer-p2-4"),
           },
           selection: {
-            kind: "row" as const,
-            action: "interruptTurn" as const,
-            locator: { kind: "run" as const, runId: RunId.make("run:peer-p2-4") },
+            kind: "nativeTurn" as const,
+            runId: RunId.make("run:peer-p2-4"),
             expectedGeneration: "8".repeat(64) as ThreadTaskGeneration,
           },
         };
@@ -4079,11 +4089,13 @@ describe("ThreadTaskStopService integration", () => {
                 );
                 if (match === null) return stmt;
                 const tableName = match[1]!;
-                return Effect.tap(stmt, (rows) =>
-                  Effect.sync(() => {
-                    const count = Array.isArray(rows) ? rows.length : 0;
-                    tableRowsRead.set(tableName, (tableRowsRead.get(tableName) ?? 0) + count);
-                  }),
+                return Effect.tap(
+                  stmt as Effect.Effect<ReadonlyArray<unknown>, SqlError.SqlError>,
+                  (rows) =>
+                    Effect.sync(() => {
+                      const count = Array.isArray(rows) ? rows.length : 0;
+                      tableRowsRead.set(tableName, (tableRowsRead.get(tableName) ?? 0) + count);
+                    }),
                 );
               },
             }),
@@ -4426,7 +4438,7 @@ describe("ThreadTaskStopService integration", () => {
                       nodeId: childRun.rootNodeId!,
                       runAttemptId: childAttempt.id,
                       nativeTurnRef: {
-                        driver: "codex",
+                        driver: ProviderDriverKind.make("codex"),
                         nativeId: `native-turn:${suffix}`,
                         strength: "strong",
                       },
@@ -4981,19 +4993,20 @@ describe("ThreadTaskStopService integration", () => {
             const qg = Option.getOrThrow(
               yield* stopStore.getRunQueueGeneration({ threadId: tid, runId: run.id }),
             );
+            const origin = isWake ? ("delegatedCompletion" as const) : ("human" as const);
             const fence = {
               kind: "queue" as const,
               runId: run.id,
               messageId: run.userMessageId,
               attemptId: run.activeAttemptId,
               queueGeneration: qg,
-              origin: isWake ? ("delegatedCompletion" as const) : ("user" as const),
+              origin,
               held: run.queueHeld === true,
             };
             const selection = {
               kind: "row" as const,
               action: "removeQueued" as const,
-              locator: { kind: "queuedRun" as const, runId: run.id, messageId: run.userMessageId },
+              locator: { kind: "run" as const, runId: run.id },
               expectedGeneration: computeThreadTaskGeneration({
                 destinationEnvironmentId: envId,
                 threadId: tid,
@@ -5001,7 +5014,16 @@ describe("ThreadTaskStopService integration", () => {
                 fence,
               }),
             };
-            rows.push({ key: rowKey, kind: "queue", status: "queued", control: selection });
+            rows.push({
+              key: rowKey,
+              kind: "queue",
+              status: run.queueHeld === true ? "held" : "waiting",
+              origin,
+              ordinal: run.ordinal,
+              ...(run.queuePosition !== undefined ? { queuePosition: run.queuePosition } : {}),
+              requestedAt: run.requestedAt,
+              control: selection,
+            });
             candidates.push({ rowKey, owner, kind: "row", selection, fence });
           }
 
@@ -5023,7 +5045,7 @@ describe("ThreadTaskStopService integration", () => {
               fence: watchFence,
             }),
           };
-          rows.push({ key: watchRowKey, kind: "watch", status: "watching", control: watchSel });
+          rows.push({ key: watchRowKey, kind: "watch", control: watchSel });
           candidates.push({
             rowKey: watchRowKey,
             owner,

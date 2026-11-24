@@ -3143,7 +3143,7 @@ it.effect(
               Layer.provide(NodeServices.layer),
             ),
             Layer.mock(ServerSecretStore.ServerSecretStore)({
-              get: () => Effect.succeed(Option.none()),
+              get: () => Effect.succeedNone,
             }),
             Layer.succeed(ServerEnvironment.ThreadTaskActionsGate, {
               enabled: Ref.get(gateEnabledRef),
@@ -3294,6 +3294,9 @@ it.effect(
             selection: { kind: "all", actionSetStamp: "0".repeat(64) as ThreadTaskGeneration },
           },
         ).pipe(Effect.flip);
+        assert.strictEqual(missingThreadApply._tag, "ThreadTasksError");
+        if (missingThreadApply._tag !== "ThreadTasksError")
+          return assert.fail("expected ThreadTasksError");
         assert.strictEqual(missingThreadApply.reason, "unsupported");
         assert.strictEqual(yield* Ref.get(readLocalCalls), 0);
 
@@ -3302,6 +3305,9 @@ it.effect(
           requestId: "00000000-0000-4000-8000-000000009002" as ThreadTaskRequestId,
           selection: { kind: "all", actionSetStamp: "0".repeat(64) as ThreadTaskGeneration },
         }).pipe(Effect.flip);
+        assert.strictEqual(liveThreadApply._tag, "ThreadTasksError");
+        if (liveThreadApply._tag !== "ThreadTasksError")
+          return assert.fail("expected ThreadTasksError");
         assert.strictEqual(liveThreadApply.reason, "unsupported");
         assert.strictEqual(yield* Ref.get(readLocalCalls), 0);
         assert.isTrue(
@@ -3317,6 +3323,8 @@ it.effect(
           threadId,
           page: { kind: "history" },
         }).pipe(Effect.flip);
+        assert.strictEqual(gatedRead._tag, "ThreadTasksError");
+        if (gatedRead._tag !== "ThreadTasksError") return assert.fail("expected ThreadTasksError");
         assert.strictEqual(gatedRead.reason, "unavailable");
 
         // Private store remains independently reachable while the public WS gate is OFF.

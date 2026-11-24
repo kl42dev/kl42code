@@ -23,6 +23,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as SqlError from "effect/sql/SqlError";
 
 import * as Fiber from "effect/Fiber";
 import * as Stream from "effect/Stream";
@@ -1244,28 +1245,25 @@ it.effect(
       const webhookDeliveryFinished = yield* Ref.make<Deferred.Deferred<void> | null>(null);
       const sql = new Proxy(baseSql, {
         apply(target, thisArg, argArray) {
-          const res = Reflect.apply(
-            target as (...args: Array<unknown>) => unknown,
-            thisArg,
-            argArray,
-          );
+          const stmt = Reflect.apply(target, thisArg, argArray) as Effect.Effect<
+            ReadonlyArray<unknown>,
+            SqlError.SqlError
+          >;
           const parts = argArray[0];
-          if (Array.isArray(parts) && Effect.isEffect(res)) {
+          if (Array.isArray(parts) && Effect.isEffect(stmt)) {
             const queryText = parts.join(" ");
             if (
               queryText.includes("FROM scheduled_task_webhook_pending WHERE delivery_id =") &&
               queryText.includes("state = 'completed'")
             ) {
-              return (res as Effect.Effect<unknown, unknown, unknown>).pipe(
-                Effect.tap(() =>
-                  Ref.getAndSet(webhookPendingReadGate, null).pipe(
-                    Effect.flatMap((gate) =>
-                      gate === null
-                        ? Effect.void
-                        : Deferred.succeed(gate.entered, undefined).pipe(
-                            Effect.andThen(Deferred.await(gate.release)),
-                          ),
-                    ),
+              return Effect.tap(stmt, () =>
+                Ref.getAndSet(webhookPendingReadGate, null).pipe(
+                  Effect.flatMap((gate) =>
+                    gate === null
+                      ? Effect.void
+                      : Deferred.succeed(gate.entered, undefined).pipe(
+                          Effect.andThen(Deferred.await(gate.release)),
+                        ),
                   ),
                 ),
               );
@@ -1274,18 +1272,16 @@ it.effect(
               queryText.includes("UPDATE scheduled_task_webhook_deliveries") &&
               queryText.includes("SET outcome = 'dispatch_failed'")
             ) {
-              return (res as Effect.Effect<unknown, unknown, unknown>).pipe(
-                Effect.tap(() =>
-                  Ref.getAndSet(webhookDeliveryFinished, null).pipe(
-                    Effect.flatMap((done) =>
-                      done === null ? Effect.void : Deferred.succeed(done, undefined),
-                    ),
+              return Effect.tap(stmt, () =>
+                Ref.getAndSet(webhookDeliveryFinished, null).pipe(
+                  Effect.flatMap((done) =>
+                    done === null ? Effect.void : Deferred.succeed(done, undefined),
                   ),
                 ),
               );
             }
           }
-          return res;
+          return stmt;
         },
       });
       const sqlLayer = Layer.succeed(SqlClient.SqlClient, sql);
@@ -1608,6 +1604,7 @@ it.effect(
           bodyText: "payload-pause",
         });
         assert.strictEqual(hookPauseTrigger._tag, "accepted");
+        if (hookPauseTrigger._tag !== "accepted") return assert.fail("expected accepted");
         yield* Deferred.await(pauseGateEntered);
         const hookPaused = yield* service.applyThreadTaskScheduleAction({
           threadId: boundThreadId,
@@ -1668,6 +1665,7 @@ it.effect(
           bodyText: "payload-edit",
         });
         assert.strictEqual(hookEditTrigger._tag, "accepted");
+        if (hookEditTrigger._tag !== "accepted") return assert.fail("expected accepted");
         yield* Deferred.await(editGateEntered);
         yield* service.upsert({
           ...hookInput,
