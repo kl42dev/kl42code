@@ -1035,6 +1035,12 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
 });
 export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChild.Type;
 
+const OrchestrationV2TaskOwner = Schema.Struct({
+  providerSessionId: ProviderSessionId,
+  runAttemptId: Schema.optionalKey(RunAttemptId),
+  providerTurnId: Schema.optionalKey(ProviderTurnId),
+});
+
 export const OrchestrationV2Subagent = Schema.Struct({
   id: NodeId,
   threadId: ThreadId,
@@ -1045,6 +1051,7 @@ export const OrchestrationV2Subagent = Schema.Struct({
   driver: ProviderDriverKind,
   providerInstanceId: ProviderInstanceId,
   providerThreadId: Schema.NullOr(ProviderThreadId),
+  taskOwner: Schema.optionalKey(OrchestrationV2TaskOwner),
   childThreadId: Schema.NullOr(ThreadId),
   remoteChild: Schema.optional(OrchestrationV2RemoteTaskChild),
   nativeTaskRef: Schema.NullOr(OrchestrationV2ProviderRef),
@@ -1176,6 +1183,7 @@ function kindUnionWithFallback<
 }
 
 const PendingBackgroundTaskFields = {
+  taskOwner: Schema.optionalKey(OrchestrationV2TaskOwner),
   command: Schema.optional(Schema.String),
   itemId: Schema.optional(TurnItemId),
   sourceThreadId: Schema.optional(ThreadId),
@@ -1801,6 +1809,7 @@ export type OrchestrationV2ModelSwitch = typeof OrchestrationV2ModelSwitch.Type;
 const AssistantMessagePhase = Schema.Literals(["commentary", "partial_answer", "final_answer"]);
 
 const OrchestrationV2TurnItemBaseFields = {
+  taskOwner: Schema.optionalKey(OrchestrationV2TaskOwner),
   /** Wire-only cursor for collapsed work; persisted items keep their complete history. */
   deferredWork: Schema.optionalKey(
     Schema.Struct({

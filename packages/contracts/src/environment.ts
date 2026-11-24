@@ -208,6 +208,13 @@ export const ExecutionEnvironmentCapabilities = Schema.Struct({
   /** Serves a thread's stream, history pages and item detail to a link's session
       (`PEER_LINK_THREAD_STREAM_ROUTE`), so a client of the linking environment can read it. */
   linkThreadStream: Schema.optionalKey(Schema.Boolean),
+  threadTasksV1: Schema.optionalKey(Schema.Literal(true)),
+  threadTaskActionsV1: Schema.optionalKey(Schema.Literal(true)),
+  peerThreadTasksRelayV1: Schema.optionalKey(Schema.Literal(true)),
+  linkThreadTasksReadV1: Schema.optionalKey(Schema.Literal(true)),
+  linkThreadTaskStopV1: Schema.optionalKey(Schema.Literal(true)),
+  linkDelegatedComposerStopV1: Schema.optionalKey(Schema.Literal(true)),
+  remoteComposerStopReadV1: Schema.optionalKey(Schema.Literal(true)),
   /** A full-access link can ask this server for a one-time pairing credential for a client
       of the linking environment. Absent on servers from before it. */
   linkClientPairing: Schema.optionalKey(Schema.Boolean),

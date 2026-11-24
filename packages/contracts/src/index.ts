@@ -50,6 +50,7 @@ export * from "./peerLink.ts";
 export * from "./threadMetadataMcp.ts";
 export * from "./threadPullRequest.ts";
 export * from "./threadSearch.ts";
+export * from "./threadTasks.ts";
 export * from "./threadTags.ts";
 export * from "./activePrompts.ts";
 export * from "./threadContextFiles.ts";
