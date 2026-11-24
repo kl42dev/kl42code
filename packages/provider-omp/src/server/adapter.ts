@@ -18,6 +18,7 @@ import { getModelSelectionStringOptionValue, modelSelectionsEqual } from "@t3too
 import { readToolOutputImage } from "@t3tools/shared/toolOutput";
 import * as Predicate from "effect/Predicate";
 import {
+  isRuntimeModeAbove,
   type ChatAttachment,
   PlanId,
   type ModelSelection,
@@ -35,6 +36,8 @@ import {
   type ProviderApprovalDecision,
   type ProviderInstanceId,
   type OrchestrationV2ProviderTurnTokenUsage,
+  type RuntimeMode,
+  type ThreadId,
 } from "@t3tools/contracts";
 import { OmpSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
@@ -43,6 +46,7 @@ import * as Deferred from "effect/Deferred";
 import * as Option from "effect/Option";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
@@ -76,6 +80,7 @@ import {
 import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/selectionTransition";
 import {
   makeOmpRpcConnection,
+  OmpRpcError,
   ompLaunchFailureMessage,
   parseOmpModelSlug,
   ompRecordField as recordField,
@@ -429,6 +434,13 @@ interface OmpTurnTreeRefs {
   readonly retainedNativeTurnIds: ReadonlyArray<string> | undefined;
 }
 
+interface OmpApprovalSession {
+  readonly threadId: ThreadId;
+  readonly sessionFile: string;
+  readonly sessionId: string;
+  readonly grants: Map<string, RuntimeMode>;
+}
+
 interface PendingOmpPrompt {
   readonly nativeRequestId: string;
   readonly owner: OmpDialogOwner;
@@ -443,7 +455,11 @@ interface PendingOmpPrompt {
   readonly method: "select" | "confirm" | "input" | "editor" | "ask" | "form";
   readonly questions: ReadonlyArray<OrchestrationV2UserInputQuestion>;
   readonly questionId: string;
-  readonly approvalKey: string;
+  readonly approval: {
+    readonly key: string;
+    readonly session: OmpApprovalSession;
+    readonly runtimeMode: RuntimeMode;
+  } | null;
   readonly expiresAt: number | null;
   expirationFiber: Fiber.Fiber<void> | null;
   runtimeRequest: OrchestrationV2RuntimeRequest;
@@ -633,7 +649,9 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         ProviderAdapter.ProviderAdapterV2Error | Cause.Done
       >();
       const pendingPrompts = new Map<string, PendingOmpPrompt>();
-      const sessionApprovals = new Set<string>();
+      const checkingApprovals = new Map<string, OmpDialogOwner>();
+      let approvalSession: OmpApprovalSession | null = null;
+      let approvalPolicy = input.runtimePolicy;
       let nativePlanReview = false;
       let childApprovals = false;
       let nativeSessionId: string | undefined;
@@ -643,6 +661,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       const childTranscripts = new Map<string, OmpSubagentTranscript>();
       let threadState: OmpThreadState | null = null;
       let registrationAttempted = false;
+      let registrationInProgress = false;
       let lastNativeThreadId: string | null = null;
       let stopRequested = false;
       let unsolicitedActivityDetected = false;
@@ -659,6 +678,40 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         ProviderAdapter.ProviderAdapterProtocolError
       > | null = null;
       let closed = false;
+      const approvalSessionIsActive = () =>
+        threadState !== null && !closed && !stopRequested && !runtimeRetired;
+      const approvalSessionIsStable = () =>
+        approvalSessionIsActive() && !registrationInProgress && rollbackBarrier === null;
+
+      const syncApprovalSession = (
+        threadId: ThreadId,
+        sessionFile: string | undefined,
+        sessionId: string | undefined,
+      ) => {
+        if (!sessionFile || !sessionId) {
+          approvalSession = null;
+        } else if (
+          approvalSession?.sessionFile !== sessionFile ||
+          approvalSession.sessionId !== sessionId ||
+          approvalSession.threadId !== threadId
+        ) {
+          approvalSession = { sessionFile, sessionId, threadId, grants: new Map() };
+        }
+      };
+
+      const applyApprovalPolicy = (policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy) => {
+        if (
+          approvalSession !== null &&
+          isRuntimeModeAbove(approvalPolicy.runtimeMode, policy.runtimeMode)
+        ) {
+          for (const [key, grantedMode] of approvalSession.grants) {
+            if (isRuntimeModeAbove(grantedMode, policy.runtimeMode))
+              approvalSession.grants.delete(key);
+          }
+        }
+        approvalPolicy = policy;
+      };
+
       yield* Effect.addFinalizer(() =>
         Effect.gen(function* () {
           closed = true;
@@ -839,8 +892,33 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         return ordinal;
       };
 
+      let requestsInFlight = 0;
+      let unsettledCommand: object | null = null;
       const request = (record: OmpRpcRecord, timeoutMs = OMP_REQUEST_TIMEOUT_MS) =>
-        connection.request(record, timeoutMs);
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            requestsInFlight += 1;
+            return unsettledCommand;
+          }),
+          () => connection.request(record, timeoutMs),
+          (unsettledWhenSent, exit) =>
+            Effect.sync(() => {
+              requestsInFlight -= 1;
+              if (Exit.isSuccess(exit)) {
+                if (unsettledCommand === unsettledWhenSent) unsettledCommand = null;
+              } else if (
+                Cause.hasInterrupts(exit.cause) ||
+                Option.getOrUndefined(Cause.findErrorOption(exit.cause))?._tag ===
+                  "OmpRpcTimeoutError"
+              ) {
+                // A local interruption or deadline can leave the peer's serial command running.
+                unsettledCommand = {};
+              }
+            }),
+        );
+
+      const canCheckApproval = () =>
+        requestsInFlight === 0 && unsettledCommand === null && pendingCompactResponses.length === 0;
 
       const nonNegativeInteger = (input: unknown, key: string): number | undefined => {
         const value = recordNumber(input, key);
@@ -1691,6 +1769,13 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       ) {
         const pending = Array.from(pendingPrompts.values());
         pendingPrompts.clear();
+        const checking = Array.from(checkingApprovals.keys());
+        checkingApprovals.clear();
+        for (const id of checking) {
+          yield* connection
+            .send({ type: "extension_ui_response", id, cancelled: true })
+            .pipe(Effect.ignore);
+        }
         yield* Effect.forEach(pending, (prompt) => cancelPrompt(prompt, resolvedAt), {
           discard: true,
         });
@@ -1783,9 +1868,10 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         if (nativeRequestId === undefined) return;
         if (
           method !== "cancel" &&
-          Array.from(pendingPrompts.values()).some(
-            (pending) => pending.nativeRequestId === nativeRequestId,
-          )
+          (checkingApprovals.has(nativeRequestId) ||
+            Array.from(pendingPrompts.values()).some(
+              (pending) => pending.nativeRequestId === nativeRequestId,
+            ))
         )
           return;
         const child = recordField(event, "subagent");
@@ -1816,6 +1902,11 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         };
         if (method === "cancel") {
           const targetId = recordString(event, "targetId");
+          if (targetId !== undefined) {
+            const checking = checkingApprovals.get(targetId);
+            if (checking !== undefined && matchingOmpDialogOwner(checking, owner))
+              checkingApprovals.delete(targetId);
+          }
           for (const [id, pending] of pendingPrompts) {
             if (
               pending.nativeRequestId !== targetId ||
@@ -1828,28 +1919,13 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           }
           return;
         }
-        const approvalTitle = recordString(event, "title") ?? "";
-        const approvalKey = [
-          childId ?? "",
-          childSessionId ?? "",
-          approvalTitle,
-          recordString(event, "message") ?? "",
-        ]
-          .map((value) => `${value.length}:${value}`)
-          .join("");
-        if (method === "confirm" && sessionApprovals.has(approvalKey)) {
-          yield* connection.send({
-            type: "extension_ui_response",
-            id: nativeRequestId,
-            confirmed: true,
-          });
-          return;
-        }
         const state = threadState;
         const turn =
           childId === undefined
             ? (state?.activeTurn ?? null)
             : (nativeChildDescriptions.get(childId)?.owner ?? null);
+        const threadId =
+          turn?.turnInput.threadId ?? state?.providerThread.appThreadId ?? input.threadId;
         const html = method === "form" ? recordString(event, "html") : undefined;
         const form = html === undefined ? null : readOmpForm(html);
         if (
@@ -1877,6 +1953,169 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           timeout === undefined || (timeout === 0 && method !== "form")
             ? null
             : DateTime.toEpochMillis(createdAt) + Math.max(0, timeout);
+        const session = approvalSession;
+        const approval =
+          method === "confirm" && approvalSessionIsActive() && session?.threadId === threadId
+            ? {
+                key: [
+                  childId ?? "",
+                  childSessionId ?? "",
+                  recordString(event, "title") ?? "",
+                  recordString(event, "message") ?? "",
+                ]
+                  .map((value) => `${value.length}:${value}`)
+                  .join(""),
+                session,
+                runtimeMode: approvalPolicy.runtimeMode,
+              }
+            : null;
+        const prompt = {
+          event,
+          method,
+          nativeRequestId,
+          owner,
+          form,
+          parentAgentId,
+          state,
+          turn,
+          threadId,
+          createdAt,
+          expiresAt,
+          reviewQuestions,
+        } as const;
+        const grantedMode = approval?.session.grants.get(approval.key);
+        if (
+          approval === null ||
+          !approvalSessionIsStable() ||
+          grantedMode === undefined ||
+          isRuntimeModeAbove(grantedMode, approval.runtimeMode) ||
+          (expiresAt !== null && expiresAt <= DateTime.toEpochMillis(createdAt))
+        ) {
+          yield* publishExtensionUiRequest(prompt, approval);
+          return;
+        }
+
+        if (owner.child !== undefined) {
+          yield* connection.send({
+            type: "extension_ui_response",
+            id: nativeRequestId,
+            confirmed: true,
+          });
+          return;
+        }
+        if (!canCheckApproval()) {
+          yield* publishExtensionUiRequest(prompt, approval);
+          return;
+        }
+
+        // Only untagged root repeats need a live check. A serial RPC ahead of it can await this dialog.
+        checkingApprovals.set(nativeRequestId, owner);
+        yield* Effect.gen(function* () {
+          const now = DateTime.toEpochMillis(yield* DateTime.now);
+          const timeout = expiresAt === null ? 2_000 : Math.min(2_000, expiresAt - now);
+          if (
+            checkingApprovals.get(nativeRequestId) !== owner ||
+            !approvalSessionIsStable() ||
+            approvalSession !== approval.session ||
+            !canCheckApproval() ||
+            timeout <= 0
+          )
+            return undefined;
+          return yield* connection
+            .request({ type: "get_session_stats" }, timeout)
+            .pipe(Effect.orElseSucceed(() => undefined));
+        }).pipe(
+          Effect.flatMap((data) =>
+            sessionEventPermit.withPermits(1)(
+              Effect.gen(function* () {
+                if (checkingApprovals.get(nativeRequestId) !== owner) return;
+                checkingApprovals.delete(nativeRequestId);
+                if (closed || stopRequested || runtimeRetired) return;
+                const current = approvalSession;
+                if (!approvalSessionIsActive() || current !== approval.session) {
+                  yield* publishExtensionUiRequest(prompt, null);
+                  return;
+                }
+                const liveFile = recordString(data, "sessionFile");
+                const liveId = recordString(data, "sessionId");
+                const stable = approvalSessionIsStable();
+                if (
+                  liveFile &&
+                  liveId &&
+                  !ompSessionIdentityMatches(data, current.sessionFile, current.sessionId)
+                ) {
+                  if (stable) approvalSession = null;
+                  yield* publishExtensionUiRequest(prompt, null);
+                  return;
+                }
+                const now = DateTime.toEpochMillis(yield* DateTime.now);
+                const mode = current.grants.get(approval.key);
+                if (
+                  stable &&
+                  liveFile &&
+                  liveId &&
+                  mode !== undefined &&
+                  !isRuntimeModeAbove(mode, approvalPolicy.runtimeMode) &&
+                  (expiresAt === null || now < expiresAt)
+                ) {
+                  yield* connection.send({
+                    type: "extension_ui_response",
+                    id: nativeRequestId,
+                    confirmed: true,
+                  });
+                  return;
+                }
+                yield* publishExtensionUiRequest(prompt, {
+                  ...approval,
+                  runtimeMode: approvalPolicy.runtimeMode,
+                });
+              }),
+            ),
+          ),
+          Effect.catch((error) =>
+            Queue.fail(
+              connection.events,
+              error._tag === "OmpRpcError"
+                ? error
+                : new OmpRpcError({ operation: "publish approval request", cause: error }),
+            ),
+          ),
+          Effect.forkIn(scope),
+        );
+      });
+
+      const publishExtensionUiRequest = Effect.fnUntraced(function* (
+        prompt: {
+          readonly event: OmpRpcRecord;
+          readonly method: PendingOmpPrompt["method"];
+          readonly nativeRequestId: string;
+          readonly owner: OmpDialogOwner;
+          readonly form: OmpForm | null;
+          readonly parentAgentId: string | undefined;
+          readonly state: OmpThreadState | null;
+          readonly turn: ActiveOmpTurn | null;
+          readonly threadId: ThreadId;
+          readonly createdAt: DateTime.Utc;
+          readonly expiresAt: number | null;
+          readonly reviewQuestions: ReadonlyArray<OrchestrationV2UserInputQuestion> | undefined;
+        },
+        approval: PendingOmpPrompt["approval"],
+      ) {
+        const {
+          event,
+          method,
+          nativeRequestId,
+          owner,
+          form,
+          parentAgentId,
+          state,
+          turn,
+          threadId,
+          createdAt,
+          expiresAt,
+          reviewQuestions,
+        } = prompt;
+        const childId = owner.child?.agentId;
         const requestId = yield* idAllocator.allocate.runtimeRequest({
           driver: OMP_PROVIDER,
           ...(turn === null ? {} : { providerTurnId: turn.providerTurn.id }),
@@ -1884,8 +2123,6 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         });
         const nodeId = idAllocator.derive.approvalNode({ requestId });
         const title = form?.title ?? recordString(event, "title") ?? method;
-        const threadId =
-          turn?.turnInput.threadId ?? state?.providerThread.appThreadId ?? input.threadId;
         const providerThreadId = state?.providerThread.id ?? null;
         const providerTurnId = turn?.providerTurn.id ?? null;
         const runtimeRequest: OrchestrationV2RuntimeRequest = {
@@ -1976,7 +2213,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           method,
           questionId: nativeRequestId,
           questions,
-          approvalKey,
+          approval,
           expiresAt,
           expirationFiber: null,
           runtimeRequest,
@@ -2442,7 +2679,13 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           const state = threadState;
           const sessionId = recordString(event, "sessionId");
           const sessionFile = recordString(event, "sessionFile");
-          if (state === null || sessionId === undefined || sessionFile === undefined) return;
+          if (sessionId === undefined || sessionFile === undefined) return;
+          if (
+            approvalSession !== null &&
+            (approvalSession.sessionId !== sessionId || approvalSession.sessionFile !== sessionFile)
+          )
+            approvalSession = null;
+          if (state === null) return;
           if (
             sessionId === nativeSessionId &&
             sessionFile === state.providerThread.nativeThreadRef?.nativeId
@@ -2451,10 +2694,16 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           yield* cancelPendingPrompts(yield* DateTime.now);
           promptResultOwners.clear();
           nativeSessionId = sessionId;
+          syncApprovalSession(
+            state.activeTurn?.turnInput.threadId ??
+              state.providerThread.appThreadId ??
+              input.threadId,
+            sessionFile,
+            sessionId,
+          );
           if (state.activeTurn !== null) state.activeTurn.settleProbeGeneration += 1;
           lastNativeThreadId = sessionFile;
           nativeChildDescriptions.clear();
-          sessionApprovals.clear();
           lastKnownLeaf = null;
           leafCursorStale = true;
           appliedSessionName = null;
@@ -3259,7 +3508,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         Effect.forkIn(scope),
       );
 
-      const registerThread = Effect.fnUntraced(function* (
+      const bindThread = Effect.fnUntraced(function* (
         threadInput: ProviderAdapter.ProviderAdapterV2EnsureThreadInput,
         publish = true,
       ) {
@@ -3277,8 +3526,10 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             (threadInput.existingProviderThread === undefined ||
               threadInput.existingProviderThread.nativeThreadRef?.nativeId ===
                 state.providerThread.nativeThreadRef?.nativeId)
-          )
+          ) {
+            applyApprovalPolicy(threadInput.runtimePolicy);
             return state.providerThread;
+          }
           return yield* protocolError(
             "Cannot switch Omp threads while native work is awaiting a turn",
           );
@@ -3369,22 +3620,23 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         const needsNewSession = resumeId == null && registrationAttempted;
         registrationAttempted = true;
         if (resumeId != null || needsNewSession) {
-          lastNativeThreadId = resumeId ?? lastNativeThreadId;
-          // Failed lifecycle operations can still change native sessions; invalidate bindings and defaults.
-          yield* sessionEventPermit.withPermits(1)(cancelPendingPrompts(yield* DateTime.now));
-          threadState = null;
-          nativeSessionId = undefined;
-          promptResultOwners.clear();
-          nativeChildDescriptions.clear();
-          appliedModel = null;
-          appliedThinking = null;
-          appliedSessionName = null;
-          baselineModel = null;
-          baselineThinking = null;
-          contextWindow = null;
-          activeModel = null;
-          activeThinking = null;
-          pinnedModel = null;
+          const previousState = threadState;
+          const previousSessionId = nativeSessionId;
+          yield* sessionEventPermit.withPermits(1)(
+            Effect.gen(function* () {
+              if (
+                threadState !== previousState ||
+                threadState?.activeTurn != null ||
+                pendingWake !== null
+              )
+                return yield* protocolError(
+                  "Omp registration ownership changed before session switch",
+                );
+              yield* cancelPendingPrompts(yield* DateTime.now);
+              threadState = null;
+              nativeSessionId = undefined;
+            }),
+          );
           if (processDefaultModel === undefined) {
             const pristine = recordField(
               yield* request({ type: "get_state" }).pipe(Effect.orElseSucceed(() => undefined)),
@@ -3401,8 +3653,32 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               : { type: "new_session" },
           );
           if (recordField(result, "cancelled") === true) {
+            yield* sessionEventPermit.withPermits(1)(
+              Effect.sync(() => {
+                threadState = previousState;
+                nativeSessionId = previousSessionId;
+              }),
+            );
             return yield* protocolError("A Omp extension cancelled the session switch");
           }
+          // A successful native change disposes the previous binding before takeover is verified.
+          if (
+            approvalSession?.threadId !== threadInput.threadId ||
+            approvalSession.sessionFile !== resumeId ||
+            approvalSession.sessionId !== resumeSessionId
+          )
+            approvalSession = null;
+          promptResultOwners.clear();
+          nativeChildDescriptions.clear();
+          appliedModel = null;
+          appliedThinking = null;
+          appliedSessionName = null;
+          baselineModel = null;
+          baselineThinking = null;
+          contextWindow = null;
+          activeModel = null;
+          activeThinking = null;
+          pinnedModel = null;
         }
         yield* request({ type: "set_ask_dialog", enabled: true }).pipe(
           Effect.catchTags({
@@ -3414,6 +3690,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         let stateData = yield* request({ type: "get_state" });
         if (resumeId != null && resumeSessionId !== undefined) {
           if (!ompSessionIdentityMatches(stateData, resumeId, resumeSessionId)) {
+            approvalSession = null;
             return yield* protocolError(
               "OMP switched to a different session; native takeover was refused.",
             );
@@ -3433,6 +3710,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             !ompSessionIdentityMatches(stateData, resumeId, resumeSessionId) ||
             lease !== "held"
           ) {
+            approvalSession = null;
             return yield* protocolError(
               "OMP could not acquire the original session exclusively; native takeover was refused.",
             );
@@ -3482,12 +3760,20 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         if (needsNewSession && nativeId === lastNativeThreadId) {
           return yield* protocolError("Omp did not create a distinct session file");
         }
-        lastNativeThreadId = nativeId;
+        const planReviewEnabled =
+          recordField(recordField(stateData, "capabilities"), "nativePlanReview") === 1;
+        const pendingReview = planReviewEnabled
+          ? recordField(yield* request({ type: "get_pending_plan_review" }), "review")
+          : null;
+        const baselineEntries = yield* request({ type: "get_entries" }).pipe(
+          Effect.orElseSucceed(() => undefined),
+        );
         const createdAt = yield* DateTime.now;
         const providerThread: OrchestrationV2ProviderThread =
           existing !== undefined
             ? {
                 ...existing,
+                appThreadId: threadInput.threadId,
                 nativeMetadata: {
                   ...withModelMetadata(existing.nativeMetadata),
                   ompImportSource: null,
@@ -3520,10 +3806,12 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 createdAt,
                 updatedAt: createdAt,
               };
+        lastNativeThreadId = nativeId;
         threadState = { providerThread, activeTurn: null };
         nativeSessionId = recordString(stateData, "sessionId");
-        nativePlanReview =
-          recordField(recordField(stateData, "capabilities"), "nativePlanReview") === 1;
+        syncApprovalSession(threadInput.threadId, nativeId, nativeSessionId);
+        applyApprovalPolicy(threadInput.runtimePolicy);
+        nativePlanReview = planReviewEnabled;
         childApprovals =
           recordField(recordField(stateData, "capabilities"), "childApprovals") === 1;
         sessionEntity = {
@@ -3545,17 +3833,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           driver: OMP_PROVIDER,
           providerSession: sessionEntity,
         });
-        if (nativePlanReview) {
-          const pending = recordField(
-            yield* request({ type: "get_pending_plan_review" }),
-            "review",
-          );
-          if (pending !== null && typeof pending === "object")
-            yield* handlePlanReview(pending as OmpRpcRecord);
-        }
-        const baselineEntries = yield* request({ type: "get_entries" }).pipe(
-          Effect.orElseSucceed(() => undefined),
-        );
+        if (pendingReview !== null && typeof pendingReview === "object")
+          yield* handlePlanReview(pendingReview as OmpRpcRecord);
         lastKnownLeaf = recordString(baselineEntries, "leafId") ?? null;
         leafCursorStale = baselineEntries === undefined;
         if (publish)
@@ -3566,6 +3845,23 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           });
         return providerThread;
       });
+
+      const registerThread = (...args: Parameters<typeof bindThread>) =>
+        Effect.acquireUseRelease(
+          sessionEventPermit.withPermits(1)(
+            Effect.suspend(() => {
+              if (registrationInProgress)
+                return Effect.fail(protocolError("An Omp registration is already in progress"));
+              registrationInProgress = true;
+              return Effect.void;
+            }),
+          ),
+          () => bindThread(...args),
+          () =>
+            Effect.sync(() => {
+              registrationInProgress = false;
+            }),
+        );
 
       const applySelection = Effect.fnUntraced(function* (modelSelection: ModelSelection) {
         const thinking = getModelSelectionStringOptionValue(modelSelection, "thinking");
@@ -3809,7 +4105,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             threadId:
               threadInput.threadId ?? threadInput.providerThread.appThreadId ?? input.threadId,
             modelSelection: threadInput.modelSelection ?? input.modelSelection,
-            runtimePolicy: threadInput.runtimePolicy ?? input.runtimePolicy,
+            runtimePolicy: threadInput.runtimePolicy ?? approvalPolicy,
             existingProviderThread: threadInput.providerThread,
           }).pipe(
             Effect.mapError(
@@ -3943,6 +4239,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 state.activeTurn !== null ||
                 closed ||
                 stopRequested ||
+                registrationInProgress ||
                 rollbackBarrier !== null ||
                 state.providerThread.nativeThreadRef?.nativeId !==
                   turnInput.providerThread.nativeThreadRef?.nativeId
@@ -3986,6 +4283,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                   },
                 });
               }
+              applyApprovalPolicy(turnInput.runtimePolicy);
               yield* emit({
                 type: "provider_turn.updated",
                 driver: OMP_PROVIDER,
@@ -4248,8 +4546,17 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 ),
                 Effect.uninterruptible,
               );
-            if (pending.method === "confirm" && requestInput.decision === "acceptForSession") {
-              sessionApprovals.add(pending.approvalKey);
+            const { approval } = pending;
+            const session = approvalSession;
+            if (
+              requestInput.decision === "acceptForSession" &&
+              approval !== null &&
+              session !== null &&
+              approval.session === session &&
+              approvalSessionIsActive() &&
+              !isRuntimeModeAbove(approval.runtimeMode, approvalPolicy.runtimeMode)
+            ) {
+              session.grants.set(approval.key, approvalPolicy.runtimeMode);
             }
             yield* finishPrompt(
               pending,
@@ -4355,6 +4662,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             }
             const boundary = ompForkBoundary(rollbackInput);
             if (boundary.type === "nothing") {
+              if (approvalSession !== null)
+                approvalSession = { ...approvalSession, grants: new Map() };
               return ompThreadSnapshot(state.providerThread);
             }
             const forkEntryId = yield* ompForkEntry(
@@ -4367,6 +4676,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 Effect.gen(function* () {
                   if (
                     rollbackBarrier !== null ||
+                    registrationInProgress ||
                     threadState !== state ||
                     state.activeTurn !== null ||
                     pendingWake !== null ||
@@ -4393,6 +4703,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                   );
                   if (recordField(forkData, "cancelled") === true)
                     return yield* protocolError("A Omp extension cancelled the session fork");
+                  approvalSession = null;
                   const forkState = yield* request({ type: "get_state" }).pipe(
                     Effect.onError(() =>
                       Effect.sync(() => {
@@ -4434,6 +4745,13 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                           "Omp rollback ownership changed during its fork",
                         );
                       lastNativeThreadId = forkSessionFile;
+                      nativeSessionId = recordString(forkState, "sessionId");
+                      syncApprovalSession(
+                        state.providerThread.appThreadId ?? input.threadId,
+                        forkSessionFile,
+                        nativeSessionId,
+                      );
+                      nativeChildDescriptions.clear();
                       appliedModel = null;
                       appliedThinking = null;
                       appliedSessionName = null;
@@ -4551,7 +4869,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               {
                 threadId: forkInput.targetThreadId,
                 modelSelection: forkInput.modelSelection ?? input.modelSelection,
-                runtimePolicy: forkInput.runtimePolicy ?? input.runtimePolicy,
+                runtimePolicy: forkInput.runtimePolicy ?? approvalPolicy,
                 existingProviderThread: {
                   ...source,
                   id: idAllocator.derive.providerThread({
