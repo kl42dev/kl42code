@@ -507,6 +507,10 @@
       "types": "./src/state/threadVisits.ts",
       "default": "./src/state/threadVisits.ts"
     },
+    "./state/thread-tools-fixtures": {
+      "types": "./src/state/threadToolsFixtures.ts",
+      "default": "./src/state/threadToolsFixtures.ts"
+    },
     "./state/turn-item-presentation": {
       "types": "./src/state/turnItemPresentation.ts",
       "default": "./src/state/turnItemPresentation.ts"
