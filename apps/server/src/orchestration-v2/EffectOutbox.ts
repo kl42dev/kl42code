@@ -243,6 +243,13 @@ export interface EffectOutboxV2Shape {
     readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
     readonly reason: string;
   }) => Effect.Effect<ReadonlyArray<string>, EffectOutboxError>;
+  /** Pending-only CAS for exact unclaimed initial provider-turn.start cancellation. */
+  readonly cancelPendingById: (input: {
+    readonly effectId: string;
+    readonly threadId: ThreadId;
+    readonly runId: RunId;
+    readonly reason: string;
+  }) => Effect.Effect<boolean, EffectOutboxError>;
   readonly signalCancellations: (effectIds: ReadonlyArray<string>) => Effect.Effect<void>;
   readonly awaitCancellation: (effectId: string) => Effect.Effect<void>;
   readonly clearCancellation: (effectId: string) => Effect.Effect<void>;
@@ -523,6 +530,32 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           return rows.map(({ effect_id }) => effect_id);
         },
         Effect.mapError((cause) => new EffectOutboxError({ operation: "cancel-unsettled", cause })),
+      ),
+      cancelPendingById: Effect.fn("EffectOutbox.cancelPendingById")(
+        function* ({ effectId, threadId, runId, reason }) {
+          const now = DateTime.formatIso(yield* DateTime.now);
+          const rows = yield* sql<{ readonly effect_id: string }>`
+            UPDATE orchestration_v2_effect_outbox
+            SET
+              status = 'cancelled',
+              lease_owner = NULL,
+              completed_at = ${now},
+              updated_at = ${now},
+              last_error = ${reason}
+            WHERE effect_id = ${effectId}
+              AND thread_id = ${threadId}
+              AND effect_type = 'provider-turn.start'
+              AND status = 'pending'
+              AND attempt_count = 0
+              AND json_valid(payload_json)
+              AND json_extract(payload_json, '$.runId') = ${runId}
+            RETURNING effect_id
+          `;
+          return rows.length > 0;
+        },
+        Effect.mapError(
+          (cause) => new EffectOutboxError({ operation: "cancel-pending-by-id", cause }),
+        ),
       ),
       signalCancellations: Effect.fn("EffectOutbox.signalCancellations")(function* (effectIds) {
         yield* Effect.forEach(

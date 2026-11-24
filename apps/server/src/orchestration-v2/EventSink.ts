@@ -91,6 +91,48 @@ const projectedThreadIds = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =
       : [event.threadId],
   );
 
+export interface ThreadTaskPendingStartCancellation {
+  readonly effectId: string;
+  readonly runId: RunId;
+  readonly attemptId: RunAttemptId;
+  readonly reason: string;
+}
+
+export type CommitThreadTaskStopResult<Receipt> =
+  | {
+      readonly status: "committed";
+      readonly receipt: Receipt;
+      readonly storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>;
+      readonly cancelledEffectIds: ReadonlyArray<string>;
+    }
+  | {
+      readonly status: "thread_deleted";
+    }
+  | {
+      readonly status: "start_cas_missed";
+      readonly missedRunId: RunId;
+      readonly missedEffectId: string;
+    };
+
+class TaskStopRollback extends Schema.TaggedError<TaskStopRollback>()("TaskStopRollback", {
+  result: Schema.Union([
+    Schema.Struct({ status: Schema.Literal("thread_deleted") }),
+    Schema.Struct({
+      status: Schema.Literal("start_cas_missed"),
+      missedRunId: RunId,
+      missedEffectId: Schema.String,
+    }),
+  ]),
+}) {}
+
+class TaskStopReceiptCallbackError extends Schema.TaggedError<TaskStopReceiptCallbackError>()(
+  "TaskStopReceiptCallbackError",
+  { error: Schema.Unknown },
+) {}
+
+const isTaskStopRollback = Schema.is(TaskStopRollback);
+const isTaskStopReceiptCallbackError = Schema.is(TaskStopReceiptCallbackError);
+
 export interface EventSinkV2Shape {
   /** Items that are not provider snapshots, such as a consumer's own control items, never batch. */
   readonly consumeProviderEvents: <A extends { readonly type: string }, E, R, E2, R2>(
@@ -234,6 +276,17 @@ export interface EventSinkV2Shape {
     readonly rejectedAt: DateTime.Utc;
     readonly error: string;
   }) => Effect.Effect<CommandReceiptStore.CommandReceiptV2, EventSinkV2Error>;
+  /**
+   * Atomically executes pending-only initial start CAS checks, optional domain events, and
+   * the Tasks receipt write inside one SQLite transaction. Any CAS miss rolls back all work.
+   */
+  readonly commitThreadTaskStop: <Receipt, E>(input: {
+    readonly threadId: ThreadId;
+    readonly commandId: CommandId;
+    readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
+    readonly cancelPendingStarts: ReadonlyArray<ThreadTaskPendingStartCancellation>;
+    readonly writeReceipt: Effect.Effect<Receipt, E>;
+  }) => Effect.Effect<CommitThreadTaskStopResult<Receipt>, EventSinkV2Error | E>;
   readonly commitProjectCommand: (input: {
     readonly commandId: CommandId;
     readonly projectId: ProjectId;
@@ -925,6 +978,138 @@ const layerBase: Layer.Layer<
       };
     });
 
+    const commitThreadTaskStopEffect = <Receipt, E>(input: {
+      readonly threadId: ThreadId;
+      readonly commandId: CommandId;
+      readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
+      readonly cancelPendingStarts: ReadonlyArray<ThreadTaskPendingStartCancellation>;
+      readonly writeReceipt: Effect.Effect<Receipt, E>;
+    }): Effect.Effect<CommitThreadTaskStopResult<Receipt>, EventSinkV2Error | E> =>
+      commitThenPublish(
+        [input.threadId, ...projectedThreadIds(input.events)],
+        Effect.gen(function* () {
+          const threadRows = yield* sql<{ readonly deleted_at: string | null }>`
+            SELECT deleted_at
+            FROM orchestration_v2_projection_threads
+            WHERE thread_id = ${input.threadId}
+          `;
+          if (threadRows.length === 0 || threadRows[0]!.deleted_at !== null) {
+            return yield* new TaskStopRollback({ result: { status: "thread_deleted" } });
+          }
+
+          const cancelledEffectIds: Array<string> = [];
+          for (const start of input.cancelPendingStarts) {
+            const cancelled = yield* effectOutbox.cancelPendingById({
+              effectId: start.effectId,
+              threadId: input.threadId,
+              runId: start.runId,
+              reason: start.reason,
+            });
+            if (!cancelled) {
+              return yield* new TaskStopRollback({
+                result: {
+                  status: "start_cas_missed",
+                  missedRunId: start.runId,
+                  missedEffectId: start.effectId,
+                },
+              });
+            }
+            // Confirm the initial attempt is still pending with no native admission or workspace prep.
+            const initialEligible = yield* sql<{ readonly ok: number }>`
+              SELECT 1 AS ok
+              FROM orchestration_v2_projection_runs AS run
+              JOIN orchestration_v2_projection_run_attempts AS attempt
+                ON attempt.attempt_id = ${start.attemptId}
+                AND attempt.thread_id = run.thread_id
+                AND attempt.run_id = run.run_id
+              WHERE run.run_id = ${start.runId}
+                AND run.thread_id = ${input.threadId}
+                AND run.status = 'starting'
+                AND json_valid(run.payload_json)
+                AND json_extract(run.payload_json, '$.activeAttemptId') = ${start.attemptId}
+                AND attempt.attempt_ordinal = 1
+                AND attempt.status = 'pending'
+                AND attempt.provider_turn_id IS NULL
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM orchestration_v2_projection_provider_turns AS turn
+                  WHERE turn.thread_id = ${input.threadId}
+                    AND turn.run_attempt_id = ${start.attemptId}
+                )
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM orchestration_v2_projection_turn_items AS item
+                  WHERE item.thread_id = ${input.threadId}
+                    AND item.run_id = ${start.runId}
+                    AND item.type = 'command_execution'
+                    AND item.status IN ('pending', 'running')
+                    AND json_valid(item.payload_json)
+                    AND json_extract(item.payload_json, '$.input') = 'Preparing workspace'
+                )
+              LIMIT 1
+            `;
+            if (initialEligible.length === 0) {
+              return yield* new TaskStopRollback({
+                result: {
+                  status: "start_cas_missed",
+                  missedRunId: start.runId,
+                  missedEffectId: start.effectId,
+                },
+              });
+            }
+            cancelledEffectIds.push(start.effectId);
+          }
+
+          let storedEvents: ReadonlyArray<OrchestrationV2StoredEvent> = [];
+          let outcomes: ReadonlyArray<RunOutcome> = [];
+          if (input.events.length > 0) {
+            const normalized = yield* normalizeEvents(input.events);
+            const appended = yield* appendProjectedEvents(normalized, input.commandId);
+            storedEvents = appended.storedEvents;
+            outcomes = appended.outcomes;
+          }
+
+          const receipt = yield* input.writeReceipt.pipe(
+            Effect.mapError((error) => new TaskStopReceiptCallbackError({ error })),
+          );
+
+          return {
+            status: "committed" as const,
+            receipt,
+            storedEvents,
+            outcomes,
+            cancelledEffectIds,
+          };
+        }),
+        (result) =>
+          Effect.gen(function* () {
+            if (result.cancelledEffectIds.length > 0) {
+              yield* effectOutbox.signalCancellations(result.cancelledEffectIds);
+            }
+            if (result.storedEvents.length > 0) {
+              yield* publishStoredEvents(result.storedEvents, result.outcomes);
+            }
+          }),
+      ).pipe(
+        Effect.map((result): CommitThreadTaskStopResult<Receipt> => ({
+          status: "committed",
+          receipt: result.receipt,
+          storedEvents: result.storedEvents,
+          cancelledEffectIds: result.cancelledEffectIds,
+        })),
+        Effect.catchIf(isTaskStopRollback, (rollback) => Effect.succeed(rollback.result)),
+        Effect.mapError((error): EventSinkV2Error | E =>
+          isTaskStopReceiptCallbackError(error)
+            ? (error.error as E)
+            : new EventSinkWriteError({
+                commandId: input.commandId,
+                eventCount: input.events.length,
+                cause: error,
+              }),
+        ),
+        Effect.withSpan("orchestrationV2.EventSink.commitThreadTaskStop"),
+      );
+
     const commitRejectedCommandEffect = Effect.fn(
       "orchestrationV2.EventSink.commitRejectedCommand",
     )(function* (input: Parameters<EventSinkV2Shape["commitRejectedCommand"]>[0]) {
@@ -1297,6 +1482,7 @@ const layerBase: Layer.Layer<
               }),
           ),
         ),
+      commitThreadTaskStop: commitThreadTaskStopEffect,
       commitProjectCommand: (input) =>
         commitProjectCommandEffect(input).pipe(
           Effect.mapError(
