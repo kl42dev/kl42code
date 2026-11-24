@@ -13,7 +13,7 @@ import * as Option from "effect/Option";
 import { useState } from "react";
 
 import { appAtomRegistry } from "../../state/atom-registry";
-import { useQuietThreadShell } from "../../state/entities";
+import { useEnvironmentServerConfig, useQuietThreadShell } from "../../state/entities";
 import { peerLinkEnvironment } from "../../state/peerLinks";
 import { useEnvironmentScope, useEnvironmentScopeDenied } from "../../state/session";
 import { environmentShell } from "../../state/shell";
@@ -25,8 +25,9 @@ import {
 import { useQuietThreadStructure } from "../../state/use-thread-detail";
 import {
   readOptionalToolkitPolicySummary,
-  readThreadToolsCapabilities,
-  resolveDirectThreadToolsGate,
+  resolveDirectToolsReadiness,
+  resolveThreadToolsCapability,
+  resolveThreadToolsGrant,
   selectDirectToolkitPolicySummary,
   type ThreadToolsDirectReadRequest,
   type ThreadToolsReadBinding,
@@ -54,14 +55,6 @@ export function useMobileAgentPanel(threadRef: ScopedThreadRef, projectPath: str
   const projection = useQuietThreadStructure(threadRef)?.projection ?? null;
   const environment = useRemoteEnvironmentRuntime(threadRef.environmentId);
   const connection = useSavedRemoteConnection(threadRef.environmentId);
-  const hasToolsReadScope = useEnvironmentScope(
-    threadRef.environmentId,
-    AuthOrchestrationReadScope,
-  );
-  const toolsReadScopeDenied = useEnvironmentScopeDenied(
-    threadRef.environmentId,
-    AuthOrchestrationReadScope,
-  );
   const config = environment?.serverConfig ?? null;
   const environmentLabel =
     connection?.environmentLabel ?? config?.environment.label ?? threadRef.environmentId;
@@ -91,24 +84,34 @@ export function useMobileAgentPanel(threadRef: ScopedThreadRef, projectPath: str
     panel,
     compactTarget: shell?.modelSelection ?? null,
     environmentLabel,
-    toolsCapabilities: readThreadToolsCapabilities(config?.environment.capabilities),
-    hasToolsReadScope,
-    toolsReadScopeDenied,
     collapsedToolsSummary,
     isNativeChild: thread !== null && isProviderNativeSubagentThread(thread),
   };
 }
 
 /**
- * Direct read-only thread-tools hook. Package C replaces the post-gate branch with
- * the shared query atom from `@t3tools/client-runtime/state/thread-tools`.
+ * Direct read-only thread-tools hook. When Package C's `@t3tools/client-runtime/state/thread-tools`
+ * is composed, replace this entire body (including capability/grant discovery) with C's shared
+ * `directAtom(request)` and `registry.refresh(atom)`.
  */
 export function useDirectThreadTools(
   request: ThreadToolsDirectReadRequest,
 ): ThreadToolsReadBinding {
   const [, setRefreshGeneration] = useState(0);
-  const gated = resolveDirectThreadToolsGate(request);
-  if (gated !== null) return { state: gated };
+  // Passing null while collapsed keeps Tools free of extra config/session subscriptions.
+  const activeEnvironmentId = request.expanded ? request.environmentId : null;
+  const serverConfig = useEnvironmentServerConfig(activeEnvironmentId);
+  const hasReadScope = useEnvironmentScope(activeEnvironmentId, AuthOrchestrationReadScope);
+  const readScopeDenied = useEnvironmentScopeDenied(
+    activeEnvironmentId,
+    AuthOrchestrationReadScope,
+  );
+  const readiness = resolveDirectToolsReadiness({
+    expanded: request.expanded,
+    capability: resolveThreadToolsCapability(serverConfig),
+    grant: resolveThreadToolsGrant({ hasReadScope, readScopeDenied }),
+  });
+  if (readiness !== null) return { state: readiness };
   return {
     state: { status: "error", reason: "unavailable" },
     refresh: () => setRefreshGeneration((current) => current + 1),

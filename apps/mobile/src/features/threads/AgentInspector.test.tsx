@@ -2,7 +2,6 @@ import {
   EnvironmentId,
   ProviderInstanceId,
   ThreadId,
-  type ThreadToolsReadCapabilities,
   type ToolkitPolicySummary,
 } from "@t3tools/contracts";
 import type { AgentPanel } from "@t3tools/client-runtime/state/threads";
@@ -15,7 +14,6 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 
 import {
-  applyDirectToolsGate,
   isAgentInspectorReadActive,
   resolveDirectFixtureState,
   type ThreadToolsDirectReadRequest,
@@ -24,9 +22,6 @@ import {
 const { mocks } = vi.hoisted(() => ({
   mocks: {
     directPanel: null as AgentPanel | null,
-    directCapabilities: { threadToolsReadVersion: 1 } as ThreadToolsReadCapabilities,
-    directHasReadScope: true,
-    directReadScopeDenied: false,
     directCollapsedSummary: undefined as ToolkitPolicySummary | undefined,
     directIsNativeChild: false,
     linkedPanel: null as AgentPanel | null,
@@ -113,9 +108,6 @@ vi.mock("./agentPanel.logic", () => ({
     panel: mocks.directPanel,
     compactTarget: null,
     environmentLabel: "Mac Studio",
-    toolsCapabilities: mocks.directCapabilities,
-    hasToolsReadScope: mocks.directHasReadScope,
-    toolsReadScopeDenied: mocks.directReadScopeDenied,
     collapsedToolsSummary: mocks.directCollapsedSummary,
     isNativeChild: mocks.directIsNativeChild,
   }),
@@ -126,7 +118,9 @@ vi.mock("./agentPanel.logic", () => ({
   useDirectThreadTools: (request: ThreadToolsDirectReadRequest) => {
     mocks.directPortCalls.push(request);
     return {
-      state: applyDirectToolsGate(request, { status: "error", reason: "unavailable" }),
+      state: request.expanded
+        ? ({ status: "error", reason: "unavailable" } as const)
+        : ({ status: "collapsed" } as const),
     };
   },
 }));
@@ -175,9 +169,6 @@ function setupMocks() {
   const previous = actEnv.IS_REACT_ACT_ENVIRONMENT;
   actEnv.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.directPanel = samplePanel;
-  mocks.directCapabilities = { threadToolsReadVersion: 1 };
-  mocks.directHasReadScope = true;
-  mocks.directReadScopeDenied = false;
   mocks.directCollapsedSummary = undefined;
   mocks.directIsNativeChild = false;
   mocks.linkedPanel = samplePanel;
@@ -200,16 +191,24 @@ function setupMocks() {
 
 type DirectFixture = Extract<ThreadToolsReadFixture, { readonly target: "direct" }>;
 
-function makeFixturePort(fixture: DirectFixture, onRefresh = vi.fn()) {
+function makeFixturePort(initialFixture: DirectFixture, onRefresh = vi.fn()) {
+  let fixture = initialFixture;
   const calls: Array<ThreadToolsDirectReadRequest> = [];
   const port = (request: ThreadToolsDirectReadRequest) => {
     calls.push(request);
     return {
-      state: applyDirectToolsGate(request, resolveDirectFixtureState(fixture, request.expanded)),
+      state: resolveDirectFixtureState(fixture, request.expanded),
       refresh: onRefresh,
     };
   };
-  return { port, calls, onRefresh };
+  return {
+    port,
+    calls,
+    onRefresh,
+    setFixture(next: DirectFixture) {
+      fixture = next;
+    },
+  };
 }
 
 it("mounts collapsed Tools at the bottom of AgentInspector, reads only on expand, and drops owner data on downgrade or inactive layout", () => {
@@ -218,7 +217,7 @@ it("mounts collapsed Tools at the bottom of AgentInspector, reads only on expand
     environmentId: EnvironmentId.make("tools-owner"),
     threadId: ThreadId.make("thread-tools-fixture"),
   };
-  const { port, calls } = makeFixturePort(threadToolsReadFixtures.ownerWarm);
+  const { port, calls, setFixture } = makeFixturePort(threadToolsReadFixtures.ownerWarm);
 
   screen.render(
     <AgentInspector
@@ -233,7 +232,11 @@ it("mounts collapsed Tools at the bottom of AgentInspector, reads only on expand
   // Starts collapsed below Session, Context, Stats and does not expand the direct port.
   const headings = [...screen.container.querySelectorAll("h2")].map((node) => node.textContent);
   expect(headings).toEqual(["Session", "Context", "Stats"]);
-  expect(calls.at(-1)?.expanded).toBe(false);
+  expect(calls.at(-1)).toEqual({
+    environmentId: threadRef.environmentId,
+    threadId: threadRef.threadId,
+    expanded: false,
+  });
   expect(screen.container.textContent).not.toContain("@scope/name:connector");
 
   // Expanding Tools triggers an expanded read for this exact target.
@@ -242,7 +245,7 @@ it("mounts collapsed Tools at the bottom of AgentInspector, reads only on expand
   ) as HTMLButtonElement | null;
   expect(disclosure).not.toBeNull();
   act(() => disclosure!.click());
-  expect(calls.at(-1)).toMatchObject({
+  expect(calls.at(-1)).toEqual({
     environmentId: threadRef.environmentId,
     threadId: threadRef.threadId,
     expanded: true,
@@ -263,7 +266,7 @@ it("mounts collapsed Tools at the bottom of AgentInspector, reads only on expand
   expect(calls.at(-1)?.expanded).toBe(false);
   expect(screen.container.textContent).not.toContain("@scope/name:connector");
 
-  // Re-activating restores expanded view, then a grant downgrade drops owner-only payload immediately.
+  // Re-activating restores expanded view, then a grant downgrade in the shared query drops owner payload immediately.
   screen.render(
     <AgentInspector
       threadRef={threadRef}
@@ -276,8 +279,7 @@ it("mounts collapsed Tools at the bottom of AgentInspector, reads only on expand
   );
   expect(screen.container.textContent).toContain("@scope/name:connector");
 
-  mocks.directHasReadScope = false;
-  mocks.directReadScopeDenied = true;
+  setFixture(threadToolsReadFixtures.withoutReadScope);
   screen.render(
     <AgentInspector
       threadRef={threadRef}

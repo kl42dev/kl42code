@@ -20,7 +20,11 @@ import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { useDeadlinePassed } from "../../lib/clock";
 import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { useDirectThreadTools, useLinkedAgentPanel, useMobileAgentPanel } from "./agentPanel.logic";
-import type { ThreadToolsDirectReadRequest, UseDirectThreadToolsPort } from "./agentTools.logic";
+import {
+  selectLinkedThreadToolsState,
+  type ThreadToolsDirectReadRequest,
+  type UseDirectThreadToolsPort,
+} from "./agentTools.logic";
 import { AgentToolsSection } from "./AgentToolsSection";
 
 function InspectorSection(props: {
@@ -172,16 +176,8 @@ export function AgentInspector({
   readonly directToolsPort?: UseDirectThreadToolsPort;
 }) {
   const gt = useGT();
-  const {
-    panel,
-    compactTarget,
-    environmentLabel,
-    toolsCapabilities,
-    hasToolsReadScope,
-    toolsReadScopeDenied,
-    collapsedToolsSummary,
-    isNativeChild,
-  } = useMobileAgentPanel(threadRef, projectPath);
+  const { panel, compactTarget, environmentLabel, collapsedToolsSummary, isNativeChild } =
+    useMobileAgentPanel(threadRef, projectPath);
   const [submitting, setSubmitting] = useState(false);
   const [toolsExpanded, setToolsExpanded] = useState(false);
   const effectiveToolsExpanded = active && toolsExpanded;
@@ -189,9 +185,6 @@ export function AgentInspector({
     environmentId: threadRef.environmentId,
     threadId: threadRef.threadId,
     expanded: effectiveToolsExpanded,
-    capabilities: toolsCapabilities,
-    hasReadScope: hasToolsReadScope,
-    readScopeDenied: toolsReadScopeDenied,
   };
   const defaultTools = useDirectThreadTools(
     directToolsPort === undefined ? toolsRequest : { ...toolsRequest, expanded: false },
@@ -250,11 +243,10 @@ export function LinkedAgentInspector({ target }: { readonly target: LinkedThread
   const resolve = useMessages();
   const { panel, toolkitPolicySummary } = useLinkedAgentPanel(target);
   const [toolsExpanded, setToolsExpanded] = useState(false);
-  const toolsState = toolsExpanded
-    ? toolkitPolicySummary === undefined
-      ? ({ status: "linked" } as const)
-      : ({ status: "linked", summary: toolkitPolicySummary } as const)
-    : ({ status: "collapsed" } as const);
+  const toolsState = selectLinkedThreadToolsState({
+    expanded: toolsExpanded,
+    summary: toolkitPolicySummary,
+  });
   return (
     <AgentInspectorDetails
       panel={panel}

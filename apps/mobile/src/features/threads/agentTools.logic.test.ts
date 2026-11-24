@@ -1,8 +1,6 @@
 import {
   AuthDiagnosticsReadScope,
   AuthOrchestrationReadScope,
-  EnvironmentId,
-  ThreadId,
   ThreadToolsSnapshot,
   type ThreadToolsGroupId,
 } from "@t3tools/contracts";
@@ -17,26 +15,23 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { m } from "../../i18n/messages";
 import {
-  applyDirectToolsGate,
   describeToolsReadAnnouncement,
   isAgentInspectorReadActive,
   presentDirectToolsSnapshot,
   presentLinkedToolsSummary,
   presentThreadToolsState,
   readOptionalToolkitPolicySummary,
-  readThreadToolsCapabilities,
   resolveDirectFixtureState,
+  resolveDirectToolsReadiness,
+  resolveThreadToolsCapability,
+  resolveThreadToolsGrant,
   selectDirectToolkitPolicySummary,
+  selectLinkedThreadToolsState,
   shouldStackToolsRow,
   THREAD_TOOLS_COPY,
 } from "./agentTools.logic";
 
 const decodeSnapshot = Schema.decodeUnknownSync(ThreadToolsSnapshot);
-
-const target = {
-  environmentId: EnvironmentId.make("tools-owner"),
-  threadId: ThreadId.make("thread-tools-fixture"),
-};
 
 describe("agentTools.logic", () => {
   it("maps every Package A copy key to a non-empty localized message", () => {
@@ -79,54 +74,77 @@ describe("agentTools.logic", () => {
       threadToolsReadFixtures.ownerWarm.state,
     );
 
-    // Capability decoding accepts v1 and drops missing or future unrecognized versions cleanly.
-    expect(readThreadToolsCapabilities({ threadToolsReadVersion: 1 })).toEqual({
-      threadToolsReadVersion: 1,
-    });
-    expect(readThreadToolsCapabilities({})).toEqual({});
-    expect(readThreadToolsCapabilities({ threadToolsReadVersion: 2 })).toEqual({});
-    expect(readThreadToolsCapabilities(undefined)).toEqual({});
+    // Capability resolution distinguishes missing/loading config from loaded legacy config.
+    expect(resolveThreadToolsCapability(null)).toBe("unknown");
+    expect(resolveThreadToolsCapability(undefined)).toBe("unknown");
+    expect(resolveThreadToolsCapability({ environment: { capabilities: {} } })).toBe("unsupported");
+    expect(
+      resolveThreadToolsCapability({
+        environment: { capabilities: { threadToolsReadVersion: 2 } },
+      }),
+    ).toBe("unsupported");
+    expect(
+      resolveThreadToolsCapability({
+        environment: { capabilities: { threadToolsReadVersion: 1 } },
+      }),
+    ).toBe("supported");
+
+    // Grant resolution distinguishes pending session from confirmed denial.
+    expect(resolveThreadToolsGrant({ hasReadScope: false, readScopeDenied: false })).toBe(
+      "unknown",
+    );
+    expect(resolveThreadToolsGrant({ hasReadScope: false, readScopeDenied: true })).toBe(
+      "forbidden",
+    );
+    expect(resolveThreadToolsGrant({ hasReadScope: true, readScopeDenied: false })).toBe("granted");
+
+    // Pending config or pending auth session reports loading rather than Update required / No access.
+    expect(
+      resolveDirectToolsReadiness({
+        expanded: true,
+        capability: "unknown",
+        grant: "unknown",
+      }),
+    ).toEqual({ status: "loading" });
+    expect(
+      resolveDirectToolsReadiness({
+        expanded: true,
+        capability: "supported",
+        grant: "unknown",
+      }),
+    ).toEqual({ status: "loading" });
+    expect(
+      resolveDirectToolsReadiness({
+        expanded: true,
+        capability: "unsupported",
+        grant: "unknown",
+      }),
+    ).toEqual({ status: "unsupported" });
   });
 
   it("drops owner-only payloads immediately on grant downgrade or collapse", () => {
-    const ownerReady = threadToolsReadFixtures.ownerWarm.state;
     expect(
-      applyDirectToolsGate(
-        {
-          ...target,
-          expanded: true,
-          capabilities: { threadToolsReadVersion: 1 },
-          hasReadScope: false,
-          readScopeDenied: true,
-        },
-        ownerReady,
-      ),
+      resolveDirectToolsReadiness({
+        expanded: true,
+        capability: "supported",
+        grant: "forbidden",
+      }),
     ).toEqual({ status: "forbidden" });
 
     expect(
-      applyDirectToolsGate(
-        {
-          ...target,
-          expanded: true,
-          capabilities: {},
-          hasReadScope: true,
-          readScopeDenied: false,
-        },
-        ownerReady,
-      ),
+      resolveDirectToolsReadiness({
+        expanded: true,
+        capability: "unsupported",
+        grant: "granted",
+      }),
     ).toEqual({ status: "unsupported" });
 
     expect(
-      applyDirectToolsGate(
-        {
-          ...target,
-          expanded: false,
-          capabilities: { threadToolsReadVersion: 1 },
-          hasReadScope: true,
-          readScopeDenied: false,
-        },
-        ownerReady,
-      ),
+      resolveDirectToolsReadiness({
+        expanded: false,
+        capability: "supported",
+        grant: "granted",
+      }),
     ).toEqual({ status: "collapsed" });
 
     // Without orchestration:read on a direct fixture, owner data is never returned.
@@ -150,6 +168,16 @@ describe("agentTools.logic", () => {
         true,
       ),
     ).toEqual(threadToolsReadFixtures.scopedDirect.state);
+
+    // Linked selector matches C's contract cleanly.
+    expect(selectLinkedThreadToolsState({ expanded: false })).toEqual({ status: "collapsed" });
+    expect(selectLinkedThreadToolsState({ expanded: true })).toEqual({ status: "linked" });
+    expect(
+      selectLinkedThreadToolsState({
+        expanded: true,
+        summary: threadToolsReadFixtures.linked.state.summary,
+      }),
+    ).toEqual(threadToolsReadFixtures.linked.state);
   });
 
   it("presents owner warm snapshot with names, ordinal fallback, issued vs next comparison, and catalog caution", () => {
@@ -245,11 +273,9 @@ describe("agentTools.logic", () => {
       m,
     );
     expect(unknownConnView.attachmentLabel).toBe("Connection unknown");
-    expect(unknownConnView.provider?.native.emptyLabel).toBe("No native tools reported.");
-    expect(unknownConnView.provider?.mcp.emptyLabel).toBe("No provider MCP servers reported.");
-    expect(unknownConnView.provider?.extensions.emptyLabel).toBe(
-      "No extensions or plugins reported.",
-    );
+    expect(unknownConnView.provider?.native.emptyLabel).toBe("None reported.");
+    expect(unknownConnView.provider?.mcp.emptyLabel).toBe("None reported.");
+    expect(unknownConnView.provider?.extensions.emptyLabel).toBe("None reported.");
   });
 
   it("shows Device host unavailable independently of granted Devices capability", () => {

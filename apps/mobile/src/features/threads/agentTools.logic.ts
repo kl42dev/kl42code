@@ -25,9 +25,6 @@ export interface ThreadToolsDirectReadRequest {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly expanded: boolean;
-  readonly capabilities: ThreadToolsReadCapabilities;
-  readonly hasReadScope: boolean;
-  readonly readScopeDenied: boolean;
 }
 
 export interface ThreadToolsReadBinding {
@@ -322,8 +319,36 @@ export function isAgentInspectorReadActive(input: {
   return input.inSheet ? input.sheetOpen && !input.columnSupported : input.auxiliaryPaneVisible;
 }
 
-export function readThreadToolsCapabilities(capabilities: unknown): ThreadToolsReadCapabilities {
-  return Option.getOrElse(decodeReadCapabilities(capabilities), () => ({}));
+export type ThreadToolsCapabilityResolution = "unknown" | "supported" | "unsupported";
+export type ThreadToolsGrantResolution = "unknown" | "granted" | "forbidden";
+
+export function resolveThreadToolsCapability(
+  serverConfig: { readonly environment: { readonly capabilities?: unknown } } | null | undefined,
+): ThreadToolsCapabilityResolution {
+  if (serverConfig === null || serverConfig === undefined) return "unknown";
+  const decoded = Option.getOrNull(decodeReadCapabilities(serverConfig.environment.capabilities));
+  return decoded?.threadToolsReadVersion === 1 ? "supported" : "unsupported";
+}
+
+export function resolveThreadToolsGrant(input: {
+  readonly hasReadScope: boolean;
+  readonly readScopeDenied: boolean;
+}): ThreadToolsGrantResolution {
+  if (input.readScopeDenied) return "forbidden";
+  if (input.hasReadScope) return "granted";
+  return "unknown";
+}
+
+export function selectLinkedThreadToolsState(input: {
+  readonly expanded: boolean;
+  readonly summary?: ToolkitPolicySummary | undefined;
+}):
+  | { readonly status: "collapsed" }
+  | { readonly status: "linked"; readonly summary?: ToolkitPolicySummary } {
+  if (!input.expanded) return { status: "collapsed" };
+  return input.summary === undefined
+    ? { status: "linked" }
+    : { status: "linked", summary: input.summary };
 }
 
 export function readOptionalToolkitPolicySummary(
@@ -395,42 +420,32 @@ export function selectDirectToolkitPolicySummary(input: {
   return { summary: detailSummary, present: detailSummary !== undefined, source: "detail" };
 }
 
-export function resolveDirectThreadToolsGate(
-  request: ThreadToolsDirectReadRequest,
-): Extract<
+export function resolveDirectToolsReadiness(input: {
+  readonly expanded: boolean;
+  readonly capability: ThreadToolsCapabilityResolution;
+  readonly grant: ThreadToolsGrantResolution;
+}): Extract<
   ThreadToolsReadState,
-  { readonly status: "collapsed" | "unsupported" | "forbidden" }
+  { readonly status: "collapsed" | "loading" | "unsupported" | "forbidden" }
 > | null {
-  if (!request.expanded) return { status: "collapsed" };
-  if (request.capabilities.threadToolsReadVersion !== 1) return { status: "unsupported" };
-  if (request.readScopeDenied || !request.hasReadScope) return { status: "forbidden" };
+  if (!input.expanded) return { status: "collapsed" };
+  if (input.capability === "unknown") return { status: "loading" };
+  if (input.capability === "unsupported") return { status: "unsupported" };
+  if (input.grant === "unknown") return { status: "loading" };
+  if (input.grant === "forbidden") return { status: "forbidden" };
   return null;
-}
-
-export function applyDirectToolsGate(
-  request: ThreadToolsDirectReadRequest,
-  state: ThreadToolsReadState,
-): ThreadToolsReadState {
-  const gated = resolveDirectThreadToolsGate(request);
-  return gated ?? state;
 }
 
 export function resolveDirectFixtureState(
   fixture: DirectFixture,
   expanded: boolean,
 ): ThreadToolsReadState {
-  const hasReadScope = fixture.permissions.includes(AuthOrchestrationReadScope);
-  return applyDirectToolsGate(
-    {
-      environmentId: fixture.environmentId,
-      threadId: fixture.threadId,
-      expanded,
-      capabilities: fixture.capabilities,
-      hasReadScope,
-      readScopeDenied: !hasReadScope,
-    },
-    fixture.state,
-  );
+  const readiness = resolveDirectToolsReadiness({
+    expanded,
+    capability: fixture.capabilities.threadToolsReadVersion === 1 ? "supported" : "unsupported",
+    grant: fixture.permissions.includes(AuthOrchestrationReadScope) ? "granted" : "forbidden",
+  });
+  return readiness ?? fixture.state;
 }
 
 export interface PresentedToolRow {
@@ -558,7 +573,7 @@ function presentOwnerProvider(
     nativeCoverage === "unknown"
       ? resolve(THREAD_TOOLS_COPY.provider_unknown)
       : provider.native.count === 0 && provider.native.knownNames.length === 0
-        ? resolve(msg("No native tools reported."))
+        ? resolve(THREAD_TOOLS_COPY.provider_empty)
         : null;
   const nativeCountLabel =
     provider.native.count === undefined
@@ -582,7 +597,7 @@ function presentOwnerProvider(
     mcpCoverage === "unknown"
       ? resolve(THREAD_TOOLS_COPY.provider_unknown)
       : provider.mcp.servers.length === 0
-        ? resolve(msg("No provider MCP servers reported."))
+        ? resolve(THREAD_TOOLS_COPY.provider_empty)
         : null;
 
   const extCoverage = provider.extensions.coverage;
@@ -592,7 +607,7 @@ function presentOwnerProvider(
       : extCoverage !== "unknown" &&
           provider.extensions.plugins.length === 0 &&
           provider.extensions.activityLineCount === undefined
-        ? resolve(msg("No extensions or plugins reported."))
+        ? resolve(THREAD_TOOLS_COPY.provider_empty)
         : null;
 
   return {
