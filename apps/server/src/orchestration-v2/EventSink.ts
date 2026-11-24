@@ -794,9 +794,27 @@ const layerBase: Layer.Layer<
         const event = stored.event;
         const appThreadId =
           event.type === "provider-thread.updated" ? event.payload.appThreadId : null;
+        let ownerNodeThreadId: ThreadId | null = null;
+        if (event.type === "provider-thread.updated" && event.payload.ownerNodeId !== null) {
+          const ownerNodeRows = yield* sql<{ readonly thread_id: string }>`
+            SELECT thread_id
+            FROM orchestration_v2_projection_nodes
+            WHERE node_id = ${event.payload.ownerNodeId}
+            LIMIT 1
+          `.pipe(
+            Effect.catchCause(() =>
+              Effect.succeed([] as ReadonlyArray<{ readonly thread_id: string }>),
+            ),
+          );
+          const resolved = ownerNodeRows[0]?.thread_id;
+          if (resolved !== undefined) {
+            ownerNodeThreadId = ThreadId.make(resolved);
+          }
+        }
         if (
           !isThreadRelevantToAnyReader(event.threadId) &&
-          (appThreadId === null || !isThreadRelevantToAnyReader(appThreadId))
+          (appThreadId === null || !isThreadRelevantToAnyReader(appThreadId)) &&
+          (ownerNodeThreadId === null || !isThreadRelevantToAnyReader(ownerNodeThreadId))
         ) {
           continue;
         }
@@ -814,6 +832,7 @@ const layerBase: Layer.Layer<
         }
         affected.push(event.threadId);
         if (appThreadId !== null) affected.push(appThreadId);
+        if (ownerNodeThreadId !== null) affected.push(ownerNodeThreadId);
         if (event.type === "subagent.updated" && event.payload.childThreadId !== null) {
           newChildLinks.push([event.payload.childThreadId, event.threadId]);
         }

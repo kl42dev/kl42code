@@ -6893,6 +6893,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             FROM orchestration_v2_projection_runs
               INDEXED BY orchestration_v2_projection_runs_open_completion_idx
             WHERE thread_id IN (SELECT value FROM json_each(${childIdsJson}))
+              AND status != 'rolled_back'
               AND json_valid(payload_json)
               AND json_extract(payload_json, '$.delegatedCompletion.disposition') = 'open'
           `,
@@ -6922,12 +6923,95 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               )
               AND json_valid(payload_json)
               AND json_array_length(payload_json, '$.pendingBackgroundTasks') > 0
+            UNION
+            SELECT DISTINCT owner.thread_id
+            FROM orchestration_v2_projection_nodes AS owner
+            JOIN orchestration_v2_projection_provider_threads AS owned
+              INDEXED BY orchestration_v2_projection_provider_threads_owner_active_idx
+              ON owned.owner_node_id = owner.node_id
+            WHERE owner.thread_id IN (SELECT value FROM json_each(${childIdsJson}))
+              AND owned.owner_node_id IS NOT NULL
+              AND (
+                owned.status = 'active'
+                OR (json_valid(owned.payload_json)
+                  AND json_array_length(owned.payload_json, '$.pendingBackgroundTasks') > 0)
+              )
+              AND json_valid(owned.payload_json)
+              AND json_array_length(owned.payload_json, '$.pendingBackgroundTasks') > 0
+              AND EXISTS (
+                SELECT 1
+                FROM orchestration_v2_projection_provider_threads AS any_owned
+                  INDEXED BY orchestration_v2_projection_provider_threads_owner_active_idx
+                WHERE any_owned.owner_node_id IS NOT NULL
+                  AND (
+                    any_owned.status = 'active'
+                    OR (json_valid(any_owned.payload_json)
+                      AND json_array_length(any_owned.payload_json, '$.pendingBackgroundTasks') > 0)
+                  )
+                LIMIT 1
+              )
+            UNION
+            SELECT DISTINCT s.thread_id
+            FROM orchestration_v2_projection_subagents AS s
+              INDEXED BY orchestration_v2_projection_subagents_active_idx
+            JOIN orchestration_v2_projection_provider_threads AS pt
+              ON pt.provider_thread_id = s.provider_thread_id
+            WHERE s.thread_id IN (SELECT value FROM json_each(${childIdsJson}))
+              AND s.status IN ('pending', 'running', 'waiting')
+              AND s.origin = 'provider_native'
+              AND s.provider_thread_id IS NOT NULL
+              AND (
+                s.run_id IS NULL
+                OR NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs AS r
+                  WHERE r.run_id = s.run_id AND r.status = 'rolled_back'
+                )
+              )
+              AND json_valid(pt.payload_json)
+              AND json_array_length(pt.payload_json, '$.pendingBackgroundTasks') > 0
+            UNION
+            SELECT DISTINCT r.thread_id
+            FROM orchestration_v2_projection_runs AS r
+              INDEXED BY orchestration_v2_projection_runs_thread_active_idx
+            JOIN orchestration_v2_projection_provider_threads AS pt
+              ON pt.provider_thread_id = r.provider_thread_id
+            WHERE r.thread_id IN (SELECT value FROM json_each(${childIdsJson}))
+              AND r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+              AND r.provider_thread_id IS NOT NULL
+              AND json_valid(pt.payload_json)
+              AND json_array_length(pt.payload_json, '$.pendingBackgroundTasks') > 0
+            UNION
+            SELECT DISTINCT item.thread_id
+            FROM orchestration_v2_projection_turn_items AS item
+            JOIN orchestration_v2_projection_provider_threads AS pt
+              ON pt.provider_thread_id = json_extract(item.payload_json, '$.providerThreadId')
+            WHERE item.thread_id IN (SELECT value FROM json_each(${childIdsJson}))
+              AND item.type IN ${sql.in(ACTIVE_WORK_TURN_ITEM_TYPES)}
+              AND item.status IN ('pending', 'running', 'waiting')
+              AND (
+                item.run_id IS NULL
+                OR NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs AS r
+                  WHERE r.run_id = item.run_id AND r.status = 'rolled_back'
+                )
+              )
+              AND json_valid(item.payload_json)
+              AND json_extract(item.payload_json, '$.providerThreadId') IS NOT NULL
+              AND json_valid(pt.payload_json)
+              AND json_array_length(pt.payload_json, '$.pendingBackgroundTasks') > 0
           `,
           sql<{ readonly thread_id: string }>`
-            SELECT DISTINCT thread_id
-            FROM orchestration_v2_thread_provider_liveness
-            WHERE thread_id IN (SELECT value FROM json_each(${childIdsJson}))
-              AND (pending = 1 OR unknown = 1)
+            SELECT DISTINCT liveness.thread_id
+            FROM orchestration_v2_thread_provider_liveness AS liveness
+            WHERE liveness.thread_id IN (SELECT value FROM json_each(${childIdsJson}))
+              AND (liveness.pending = 1 OR liveness.unknown = 1)
+              AND (
+                liveness.run_id IS NULL
+                OR NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs AS r
+                  WHERE r.run_id = liveness.run_id AND r.status = 'rolled_back'
+                )
+              )
           `,
           sql<{ readonly thread_id: string }>`
             SELECT DISTINCT thread_id
@@ -6940,29 +7024,50 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             readonly is_active: number;
             readonly is_delivery_open: number;
           }>`
-            SELECT DISTINCT thread_id, 1 AS is_active, 0 AS is_delivery_open
-            FROM orchestration_v2_projection_subagents
+            SELECT DISTINCT s.thread_id, 1 AS is_active, 0 AS is_delivery_open
+            FROM orchestration_v2_projection_subagents AS s
               INDEXED BY orchestration_v2_projection_subagents_active_idx
-            WHERE thread_id IN (SELECT value FROM json_each(${childIdsJson}))
-              AND status IN ('pending', 'running', 'waiting')
-            UNION ALL
-            SELECT DISTINCT thread_id, 0 AS is_active, 1 AS is_delivery_open
-            FROM orchestration_v2_projection_subagents
-              INDEXED BY orchestration_v2_projection_subagents_delivery_open_idx
-            WHERE thread_id IN (SELECT value FROM json_each(${childIdsJson}))
-              AND completion_delivery_state IN ('pending', 'claimed')
-            UNION ALL
-            SELECT DISTINCT thread_id, 1 AS is_active, 0 AS is_delivery_open
-            FROM orchestration_v2_projection_subagents
-              INDEXED BY orchestration_v2_projection_subagents_delegated_child_idx
-            WHERE thread_id IN (SELECT value FROM json_each(${childIdsJson}))
-              AND origin = 'app_owned'
+            WHERE s.thread_id IN (SELECT value FROM json_each(${childIdsJson}))
+              AND s.status IN ('pending', 'running', 'waiting')
               AND (
-                child_thread_id IS NOT NULL
-                OR (json_valid(payload_json) AND json_extract(payload_json, '$.remoteChild.threadId') IS NOT NULL)
+                s.run_id IS NULL
+                OR NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs AS r
+                  WHERE r.run_id = s.run_id AND r.status = 'rolled_back'
+                )
               )
-              AND json_valid(payload_json)
-              AND json_type(payload_json, '$.remoteChild.stoppedThere') = 'false'
+            UNION ALL
+            SELECT DISTINCT s.thread_id, 0 AS is_active, 1 AS is_delivery_open
+            FROM orchestration_v2_projection_subagents AS s
+              INDEXED BY orchestration_v2_projection_subagents_delivery_open_idx
+            WHERE s.thread_id IN (SELECT value FROM json_each(${childIdsJson}))
+              AND s.completion_delivery_state IN ('pending', 'claimed')
+              AND (
+                s.run_id IS NULL
+                OR NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs AS r
+                  WHERE r.run_id = s.run_id AND r.status = 'rolled_back'
+                )
+              )
+            UNION ALL
+            SELECT DISTINCT s.thread_id, 1 AS is_active, 0 AS is_delivery_open
+            FROM orchestration_v2_projection_subagents AS s
+              INDEXED BY orchestration_v2_projection_subagents_delegated_child_idx
+            WHERE s.thread_id IN (SELECT value FROM json_each(${childIdsJson}))
+              AND s.origin = 'app_owned'
+              AND (
+                s.child_thread_id IS NOT NULL
+                OR (json_valid(s.payload_json) AND json_extract(s.payload_json, '$.remoteChild.threadId') IS NOT NULL)
+              )
+              AND (
+                s.run_id IS NULL
+                OR NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs AS r
+                  WHERE r.run_id = s.run_id AND r.status = 'rolled_back'
+                )
+              )
+              AND json_valid(s.payload_json)
+              AND json_type(s.payload_json, '$.remoteChild.stoppedThere') = 'false'
           `,
         ]);
 
@@ -7192,9 +7297,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               !includeSubagents
                 ? Effect.succeed([] as ReadonlyArray<PayloadRow>)
                 : sql<PayloadRow>`
-                    SELECT payload_json
-                    FROM orchestration_v2_projection_subagents
-                    WHERE subagent_id IN (
+                    SELECT s.payload_json
+                    FROM orchestration_v2_projection_subagents AS s
+                    WHERE s.subagent_id IN (
                       SELECT subagent_id FROM orchestration_v2_projection_subagents
                         INDEXED BY orchestration_v2_projection_subagents_active_idx
                       WHERE thread_id = ${threadId}
@@ -7215,7 +7320,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                             AND json_extract(payload_json, '$.remoteChild.threadId') IS NOT NULL)
                         )
                     )
-                    ORDER BY COALESCE(started_at, ''), subagent_id ASC
+                      AND (
+                        s.run_id IS NULL
+                        OR NOT EXISTS (
+                          SELECT 1 FROM orchestration_v2_projection_runs AS r
+                          WHERE r.run_id = s.run_id AND r.status = 'rolled_back'
+                        )
+                      )
+                    ORDER BY COALESCE(s.started_at, ''), s.subagent_id ASC
                   `,
               !includeProviderDetails
                 ? Effect.succeed(
@@ -7245,12 +7357,21 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     readonly updated_at: string;
                   }>`
                     SELECT
-                      thread_id, owner_key, source, provider_thread_id, provider_turn_id,
-                      run_id, provider_session_id, pending, unknown, updated_at
-                    FROM orchestration_v2_thread_provider_liveness
-                    WHERE thread_id = ${threadId}
-                      AND (pending = 1 OR unknown = 1)
-                    ORDER BY owner_key ASC
+                      liveness.thread_id, liveness.owner_key, liveness.source,
+                      liveness.provider_thread_id, liveness.provider_turn_id,
+                      liveness.run_id, liveness.provider_session_id,
+                      liveness.pending, liveness.unknown, liveness.updated_at
+                    FROM orchestration_v2_thread_provider_liveness AS liveness
+                    WHERE liveness.thread_id = ${threadId}
+                      AND (liveness.pending = 1 OR liveness.unknown = 1)
+                      AND (
+                        liveness.run_id IS NULL
+                        OR NOT EXISTS (
+                          SELECT 1 FROM orchestration_v2_projection_runs AS r
+                          WHERE r.run_id = liveness.run_id AND r.status = 'rolled_back'
+                        )
+                      )
+                    ORDER BY liveness.owner_key ASC
                   `,
             ]);
 

@@ -12789,8 +12789,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
 
         const childRunQueries = childTrace.statements.filter(
           (s) =>
-            s.includes("FROM orchestration_v2_projection_runs") &&
-            !s.includes("FROM orchestration_v2_projection_turn_items"),
+            s.includes("FROM orchestration_v2_projection_runs") && s.includes("is_open_completion"),
         );
         assert.equal(
           childRunQueries.length,

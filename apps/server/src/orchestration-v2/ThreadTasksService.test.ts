@@ -2302,4 +2302,369 @@ describe("ThreadTasksService", () => {
         }).pipe(Effect.provide(makeHarness({ liveSessions })));
       }),
   );
+
+  it.effect(
+    "matches direct owner liveness for child owner-node rosters, >8 open items, rolled-back runs, and wakes parent on detach/idle transitions",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const parentId = ThreadId.make("thread:p28-parent");
+        const childOwnerNodeId = ThreadId.make("thread:p28-child-owner-node");
+        const childManyItemsId = ThreadId.make("thread:p28-child-many-items");
+        const childRolledBackId = ThreadId.make("thread:p28-child-rolled-back");
+        const childNodeId = NodeId.make("node:p28-child-owner");
+        const childPtId = ProviderThreadId.make("pt:p28-child-owner-node");
+        const callerSessionId = "session:p28-link";
+
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const tasks = yield* ThreadTasksService.ThreadTasksService;
+          const parentOwner = { environmentId: envId, threadId: parentId };
+
+          const makeDelegatedChildPayload = (cid: ThreadId) =>
+            makeThread(cid, now, {
+              title: cid,
+              lineage: {
+                parentThreadId: parentId,
+                relationshipToParent: "subagent",
+                rootThreadId: parentId,
+              },
+              delegatedFrom: {
+                environmentId: envId,
+                threadId: parentId,
+                title: "Parent",
+              },
+              linkOrigin: {
+                sessionId: callerSessionId,
+                label: "Parent",
+              },
+            });
+
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:p28:parent"),
+                type: "thread.created",
+                threadId: parentId,
+                occurredAt: now,
+                payload: makeThread(parentId, now),
+              },
+              {
+                id: EventId.make("e:p28:child1"),
+                type: "thread.created",
+                threadId: childOwnerNodeId,
+                occurredAt: now,
+                payload: makeDelegatedChildPayload(childOwnerNodeId),
+              },
+              {
+                id: EventId.make("e:p28:child2"),
+                type: "thread.created",
+                threadId: childManyItemsId,
+                occurredAt: now,
+                payload: makeDelegatedChildPayload(childManyItemsId),
+              },
+              {
+                id: EventId.make("e:p28:child3"),
+                type: "thread.created",
+                threadId: childRolledBackId,
+                occurredAt: now,
+                payload: makeDelegatedChildPayload(childRolledBackId),
+              },
+              // Parent has completed app_owned subagent records for all three children.
+              ...[
+                { subId: "sub:p28:1", cid: childOwnerNodeId },
+                { subId: "sub:p28:2", cid: childManyItemsId },
+                { subId: "sub:p28:3", cid: childRolledBackId },
+              ].map(({ subId, cid }, idx) => ({
+                id: EventId.make(`e:p28:sub:${idx}`),
+                type: "subagent.updated" as const,
+                threadId: parentId,
+                occurredAt: now,
+                payload: {
+                  id: NodeId.make(subId),
+                  threadId: parentId,
+                  runId: null,
+                  parentNodeId: NodeId.make("node:p28:root"),
+                  origin: "app_owned" as const,
+                  createdBy: "agent" as const,
+                  driver,
+                  providerInstanceId: instanceId,
+                  providerThreadId: null,
+                  childThreadId: cid,
+                  nativeTaskRef: null,
+                  prompt: "delegate",
+                  title: `Finished ${idx}`,
+                  model: null,
+                  status: "completed" as const,
+                  result: "done",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                },
+              })),
+              // Child 1: Finished run, NO direct thread_id on provider_thread — ONLY ownerNodeId on child1!
+              {
+                id: EventId.make("e:p28:c1:node"),
+                type: "node.updated",
+                threadId: childOwnerNodeId,
+                occurredAt: now,
+                payload: {
+                  id: childNodeId,
+                  threadId: childOwnerNodeId,
+                  runId: null,
+                  parentNodeId: null,
+                  rootNodeId: childNodeId,
+                  kind: "subagent",
+                  status: "completed",
+                  countsForRun: false,
+                  providerThreadId: childPtId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  runtimeRequestId: null,
+                  checkpointScopeId: null,
+                  startedAt: now,
+                  completedAt: now,
+                },
+              },
+              {
+                id: EventId.make("e:p28:c1:pt"),
+                type: "provider-thread.updated",
+                threadId: childOwnerNodeId,
+                occurredAt: now,
+                payload: {
+                  id: childPtId,
+                  driver,
+                  providerInstanceId: instanceId,
+                  providerSessionId: null,
+                  appThreadId: null,
+                  ownerNodeId: childNodeId,
+                  nativeThreadRef: null,
+                  nativeConversationHeadRef: null,
+                  status: "closed",
+                  firstRunOrdinal: 1,
+                  lastRunOrdinal: 1,
+                  handoffIds: [],
+                  forkedFrom: null,
+                  pendingBackgroundTasks: [
+                    {
+                      taskId: "bg-owner-node-1",
+                      kind: "command",
+                      command: "tail -f app.log",
+                    },
+                  ],
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              // Child 2: 10 open command items + 11th open link_request item (exceeds old sample of 8).
+              ...Array.from({ length: 10 }, (_, idx) => ({
+                id: EventId.make(`e:p28:c2:cmd:${idx}`),
+                type: "turn-item.updated" as const,
+                threadId: childManyItemsId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make(`item:p28:cmd:${idx}`),
+                  type: "command_execution" as const,
+                  status: "running" as const,
+                  threadId: childManyItemsId,
+                  runId: null,
+                  nodeId: NodeId.make("node:p28:c2"),
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: idx + 1,
+                  title: `cmd ${idx}`,
+                  input: `echo ${idx}`,
+                  output: "",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              })),
+              {
+                id: EventId.make("e:p28:c2:link"),
+                type: "turn-item.updated",
+                threadId: childManyItemsId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:p28:link:11"),
+                  type: "link_request",
+                  status: "waiting",
+                  threadId: childManyItemsId,
+                  runId: null,
+                  nodeId: NodeId.make("node:p28:c2"),
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 11,
+                  title: "Link remote machine",
+                  reason: "Need remote access",
+                  linkStatus: "pending",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+              // Child 3: ONLY a rolled-back run carrying open delegatedCompletion (must be idle!).
+              {
+                id: EventId.make("e:p28:c3:run-rb"),
+                type: "run.created",
+                threadId: childRolledBackId,
+                runId: RunId.make("run:p28:c3:rb"),
+                occurredAt: now,
+                payload: {
+                  id: RunId.make("run:p28:c3:rb"),
+                  threadId: childRolledBackId,
+                  ordinal: 1,
+                  providerInstanceId: instanceId,
+                  modelSelection,
+                  providerThreadId: null,
+                  userMessageId: MessageId.make("msg:p28:c3:rb"),
+                  rootNodeId: NodeId.make("node:p28:c3:rb"),
+                  activeAttemptId: null,
+                  status: "rolled_back",
+                  delegatedCompletion: {
+                    disposition: "open",
+                    nextGeneration: 1,
+                    delivery: null,
+                  },
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: now,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+            ],
+          });
+
+          // 1. Direct read of child 1 sees its owner-node detached background row.
+          const directChild1 = yield* tasks.readSnapshot({
+            owner: { environmentId: envId, threadId: childOwnerNodeId },
+            authority: ordinaryOperator,
+          });
+          assert.isTrue(
+            directChild1.rows.some((r) => r.kind === "background"),
+            "direct read sees owner-node detached background work on child 1",
+          );
+
+          // 2. Peer-child read matches direct owner read on all three children!
+          const peerStatuses = yield* projections.getDelegatedChildActiveStatus({
+            parentEnvironmentId: envId,
+            parentThreadId: parentId,
+            callerSessionId,
+            childThreadIds: [childOwnerNodeId, childManyItemsId, childRolledBackId],
+          });
+          assert.deepStrictEqual(
+            peerStatuses.find((s) => s.threadId === childOwnerNodeId),
+            {
+              threadId: childOwnerNodeId,
+              status: "active",
+              activity: ["background"],
+            },
+            "peer child status must see owner-node detached roster on finished child 1",
+          );
+          const child2Status = peerStatuses.find((s) => s.threadId === childManyItemsId);
+          assert.strictEqual(child2Status?.status, "active");
+          assert.isTrue(
+            child2Status?.status === "active" &&
+              child2Status.activity.includes("background") &&
+              child2Status.activity.includes("pendingRequest"),
+            "peer child status must detect pendingRequest behind >8 command items",
+          );
+          assert.deepStrictEqual(
+            peerStatuses.find((s) => s.threadId === childRolledBackId),
+            { threadId: childRolledBackId, status: "idle" },
+            "rolled-back run with open delegatedCompletion must report idle",
+          );
+
+          // 3. Parent Tasks stream sees child 1 & child 2 active (and NOT rolled-back child 3),
+          //    and wakes on owner-node roster clear to remove child 1 ONLY when verified idle.
+          const readyQueue = yield* Queue.unbounded<number>();
+          const subFiber = yield* tasks
+            .subscribe({ owner: parentOwner, authority: ordinaryOperator })
+            .pipe(
+              Stream.runForEach((frame) =>
+                frame.kind === "ready" ? Queue.offer(readyQueue, frame.revision) : Effect.void,
+              ),
+              Effect.forkScoped,
+            );
+          assert.strictEqual(yield* Queue.take(readyQueue), 1);
+
+          const parentBeforeClear = yield* tasks.readSnapshot({
+            owner: parentOwner,
+            authority: ordinaryOperator,
+          });
+          const activeChildIdsBefore = parentBeforeClear.rows
+            .filter(
+              (r): r is Extract<typeof r, { readonly kind: "child" }> =>
+                r.kind === "child" && r.navigation?.kind === "thread",
+            )
+            .map((r) => (r.navigation?.kind === "thread" ? r.navigation.threadId : undefined));
+          assert.isTrue(
+            activeChildIdsBefore.includes(childOwnerNodeId),
+            "parent Tasks view must keep child 1 active while owner-node roster exists",
+          );
+          assert.isTrue(
+            activeChildIdsBefore.includes(childManyItemsId),
+            "parent Tasks view must keep child 2 active",
+          );
+          assert.isFalse(
+            activeChildIdsBefore.includes(childRolledBackId),
+            "parent Tasks view must omit rolled-back idle child 3",
+          );
+
+          // Clear owner-node roster (even via a provider-thread.updated whose appThreadId is null):
+          // parent must wake and clear child 1 once verified idle.
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:p28:c1:pt-clear"),
+                type: "provider-thread.updated",
+                threadId: childOwnerNodeId,
+                occurredAt: now,
+                payload: {
+                  id: childPtId,
+                  driver,
+                  providerInstanceId: instanceId,
+                  providerSessionId: null,
+                  appThreadId: null,
+                  ownerNodeId: childNodeId,
+                  nativeThreadRef: null,
+                  nativeConversationHeadRef: null,
+                  status: "closed",
+                  firstRunOrdinal: 1,
+                  lastRunOrdinal: 1,
+                  handoffIds: [],
+                  forkedFrom: null,
+                  pendingBackgroundTasks: [],
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+          yield* TestClock.adjust("300 millis");
+          assert.strictEqual(yield* Queue.take(readyQueue), 2);
+
+          const parentAfterClear = yield* tasks.readSnapshot({
+            owner: parentOwner,
+            authority: ordinaryOperator,
+          });
+          assert.isFalse(
+            parentAfterClear.rows.some(
+              (r) =>
+                r.kind === "child" &&
+                r.navigation?.kind === "thread" &&
+                r.navigation.threadId === childOwnerNodeId,
+            ),
+            "verified idle clears child 1 from parent Tasks view",
+          );
+          yield* Fiber.interrupt(subFiber);
+        }).pipe(Effect.provide(makeHarness()));
+      }),
+  );
 });
