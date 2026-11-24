@@ -1310,7 +1310,10 @@ const make = Effect.gen(function* () {
   const deliver = Effect.fn("ContextRescueService.deliver")(
     function* (
       turn: Adapter.ProviderAdapterV2TurnInput,
-      runtime: Pick<Adapter.ProviderAdapterV2SessionRuntime, "instanceId" | "deliverRescueSeed">,
+      runtime: Pick<
+        Adapter.ProviderAdapterV2SessionRuntime,
+        "instanceId" | "deliverRescueSeed" | "settleRejectedRescueDelivery"
+      >,
     ) {
       const { threadId, runId } = turn;
       const row = yield* getDelivery(threadId, runId);
@@ -1463,8 +1466,13 @@ const make = Effect.gen(function* () {
                     ...(result.value.reservationKey === undefined
                       ? {}
                       : { reservationKey: result.value.reservationKey }),
-                  }));
+                  }).pipe(
+                    Effect.onError(
+                      () => runtime.settleRejectedRescueDelivery?.(turn) ?? Effect.void,
+                    ),
+                  ));
                 if (confirmed) return;
+                yield* runtime.settleRejectedRescueDelivery?.(turn) ?? Effect.void;
                 yield* move(issuing, {
                   phase: "delivery-unconfirmed",
                   queueHeld: true,

@@ -999,6 +999,8 @@ export interface ProviderAdapterV2SessionRuntime {
     ProviderContextRescueIssue<ProviderContextRescueDeliveryProof>,
     ProviderAdapterV2Error
   >;
+  /** Installed by the server's session manager to settle activity when it rejects delivery proof. */
+  readonly settleRejectedRescueDelivery?: (turn: ProviderAdapterV2TurnInput) => Effect.Effect<void>;
   readonly events: Stream.Stream<ProviderAdapterV2Event, ProviderAdapterV2Error>;
   /** Manager runtimes broadcast independent subscriptions; adapters may expose only a single-consumer stream. */
   readonly subscribeEvents?: Effect.Effect<ProviderAdapterV2EventSubscription>;

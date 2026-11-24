@@ -2145,25 +2145,38 @@ export const layerWithOptions = (
         providerSessionId: ProviderSessionId,
         providerThreadId: ProviderThreadId,
         runOrdinal: number,
+        rejectedRescue?: {
+          readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+          readonly threadId: ThreadId;
+        },
       ) =>
         withActivityError(
           providerSessionId,
           Effect.gen(function* () {
             const key = sessionKey(providerSessionId);
-            yield* Ref.update(sessions, (current) => {
+            const turnKey = busyTurnKey(providerThreadId, runOrdinal);
+            const settled = yield* Ref.modify(sessions, (current) => {
               const entry = current.get(key);
-              if (entry === undefined) {
-                return current;
+              if (
+                entry === undefined ||
+                (rejectedRescue !== undefined &&
+                  (entry.runtime !== rejectedRescue.runtime || !entry.busyTurns.has(turnKey)))
+              ) {
+                return [false, current] as const;
               }
               const busyTurns = new Set(entry.busyTurns);
-              busyTurns.delete(busyTurnKey(providerThreadId, runOrdinal));
-              const updated = new Map(current);
-              updated.set(key, {
-                ...entry,
-                busyTurns,
-              });
-              return updated;
+              busyTurns.delete(turnKey);
+              let next = { ...entry, busyTurns };
+              if (rejectedRescue !== undefined && !hasBusyTurn(next, providerThreadId)) {
+                const loadedProviderThreadKeyByThread = new Map(
+                  entry.loadedProviderThreadKeyByThread,
+                );
+                loadedProviderThreadKeyByThread.delete(rejectedRescue.threadId);
+                next = { ...next, loadedProviderThreadKeyByThread };
+              }
+              return [true, new Map(current).set(key, next)] as const;
             });
+            if (!settled) return;
             yield* scheduleIdleReleaseInternal(providerSessionId);
             yield* scheduleThreadUnload(providerSessionId, providerThreadId);
           }),
@@ -2662,6 +2675,14 @@ export const layerWithOptions = (
           });
         const attach = (threadId: ThreadId) =>
           ensureThreadAttached({ providerSessionId, threadId, runtime });
+        const settleRejectedRescueDelivery = (turn: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+          observeActivity(
+            providerSessionId,
+            markIdle(providerSessionId, turn.providerThread.id, turn.runOrdinal, {
+              runtime,
+              threadId: turn.threadId,
+            }),
+          );
         const attachForNative = (threadId: ThreadId) =>
           attach(threadId).pipe(
             Effect.mapError(
@@ -2721,6 +2742,7 @@ export const layerWithOptions = (
           ...(runtime.deliverRescueSeed === undefined
             ? {}
             : {
+                settleRejectedRescueDelivery,
                 deliverRescueSeed: (input) => {
                   if (input.turn.providerThread.contextRescueRetired === true) {
                     return Effect.fail(
@@ -2780,24 +2802,9 @@ export const layerWithOptions = (
                         () =>
                           deliver(input).pipe(turnMetrics("send", input.turn.modelSelection.model)),
                         (_, exit) =>
-                          Exit.isFailure(exit)
-                            ? observeActivity(
-                                providerSessionId,
-                                markIdle(
-                                  providerSessionId,
-                                  input.turn.providerThread.id,
-                                  input.turn.runOrdinal,
-                                ),
-                              ).pipe(
-                                Effect.andThen(
-                                  forgetProviderThreadLoaded({
-                                    providerSessionId,
-                                    threadId: input.turn.threadId,
-                                    runtime,
-                                  }),
-                                ),
-                              )
-                            : Effect.void,
+                          Exit.isSuccess(exit) && exit.value.type === "accepted"
+                            ? Effect.void
+                            : settleRejectedRescueDelivery(input.turn),
                       ),
                     ),
                   );
