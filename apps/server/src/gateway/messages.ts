@@ -6,16 +6,24 @@ import type * as Schema from "effect/Schema";
 import * as Sse from "effect/encoding/Sse";
 import * as Stream from "effect/Stream";
 
-import { findGatewayRoute, type GatewayRoute, type GatewayVendor } from "./catalog.ts";
+import {
+  findGatewayRoute,
+  gatewayImageCapabilities,
+  type GatewayImageCapabilities,
+  type GatewayRoute,
+  type GatewayVendor,
+} from "./catalog.ts";
 import type {
   GatewayEvent,
   GatewayFailure,
   GatewayFunctionTool,
   GatewayInputMessage,
+  GatewayMediaPart,
   GatewayRequest,
   GatewayUpstream,
   GatewayUsage,
 } from "./exchange.ts";
+import { createGatewayImageValidator, type GatewayImage } from "./gatewayImage.ts";
 import {
   DEFAULT_GATEWAY_UPSTREAM_LIMITS,
   encodeJsonValue,
@@ -107,6 +115,8 @@ const ALLOWED_TOP_LEVEL_KEYS = new Set([
 
 const ALLOWED_MESSAGE_KEYS = new Set(["role", "content"]);
 const ALLOWED_TEXT_BLOCK_KEYS = new Set(["type", "text", "cache_control"]);
+const ALLOWED_IMAGE_BLOCK_KEYS = new Set(["type", "source", "cache_control"]);
+const ALLOWED_IMAGE_SOURCE_KEYS = new Set(["type", "media_type", "data"]);
 const ALLOWED_TOOL_USE_KEYS = new Set(["type", "id", "name", "input", "cache_control"]);
 const ALLOWED_TOOL_RESULT_KEYS = new Set([
   "type",
@@ -264,13 +274,26 @@ function parseToolChoice(
   }
 }
 
-function parseToolResultContent(raw: unknown): Result.Result<string, GatewayFailure> {
+function parseToolResultContent(
+  raw: unknown,
+  parseImage: (
+    block: Readonly<Record<string, unknown>>,
+  ) => Result.Result<GatewayImage, GatewayFailure>,
+): Result.Result<string | readonly GatewayMediaPart[], GatewayFailure> {
   if (raw === undefined) return Result.succeed("");
   if (typeof raw === "string") return Result.succeed(raw);
   if (!Array.isArray(raw)) return Result.fail({ code: "invalid-input" });
-  const parts: string[] = [];
+  const parts: GatewayMediaPart[] = [];
+  let hasImage = false;
   for (const item of raw) {
     if (!isPlainObject(item)) return Result.fail({ code: "invalid-input" });
+    if (item.type === "image") {
+      const image = parseImage(item);
+      if (Result.isFailure(image)) return Result.fail(image.failure);
+      parts.push(image.success);
+      hasImage = true;
+      continue;
+    }
     if (item.type !== "text") return Result.fail({ code: "unsupported-input" });
     if (!hasOnlyAllowedKeys(item, ALLOWED_TEXT_BLOCK_KEYS)) {
       return Result.fail({ code: "unsupported-input" });
@@ -278,14 +301,22 @@ function parseToolResultContent(raw: unknown): Result.Result<string, GatewayFail
     const cacheCheck = validateAdvisoryCacheControl(item.cache_control);
     if (Result.isFailure(cacheCheck)) return Result.fail(cacheCheck.failure);
     if (typeof item.text !== "string") return Result.fail({ code: "invalid-input" });
-    parts.push(item.text);
+    parts.push({ type: "text", text: item.text });
   }
-  return Result.succeed(parts.join("\n"));
+  return Result.succeed(
+    hasImage
+      ? parts
+      : parts
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join("\n"),
+  );
 }
 
 export function parseMessagesRequest(
   vendor: GatewayVendor,
   body: unknown,
+  imageSupport?: GatewayImageCapabilities,
 ): Result.Result<ParsedMessagesRequest, GatewayFailure> {
   if (!isPlainObject(body)) return Result.fail({ code: "invalid-input" });
   if (typeof body.model !== "string" || body.model.length === 0) {
@@ -297,6 +328,30 @@ export function parseMessagesRequest(
     return Result.fail({ code: "route-unavailable" });
   }
   const route = routeResult.success;
+  const imageCapabilities = gatewayImageCapabilities(route, imageSupport);
+  const images = createGatewayImageValidator();
+
+  function parseImage(
+    block: Readonly<Record<string, unknown>>,
+    enabled: boolean,
+  ): Result.Result<GatewayImage, GatewayFailure> {
+    if (!enabled || !hasOnlyAllowedKeys(block, ALLOWED_IMAGE_BLOCK_KEYS)) {
+      return Result.fail({ code: "unsupported-input" } as const);
+    }
+    const { source } = block;
+    if (
+      !isPlainObject(source) ||
+      !hasOnlyAllowedKeys(source, ALLOWED_IMAGE_SOURCE_KEYS) ||
+      source.type !== "base64" ||
+      typeof source.media_type !== "string" ||
+      typeof source.data !== "string"
+    ) {
+      return Result.fail({ code: "unsupported-image-placement" } as const);
+    }
+    const cacheCheck = validateAdvisoryCacheControl(block.cache_control);
+    if (Result.isFailure(cacheCheck)) return Result.fail(cacheCheck.failure);
+    return images.fromBase64(source.media_type, source.data);
+  }
 
   if (!hasOnlyAllowedKeys(body, ALLOWED_TOP_LEVEL_KEYS)) {
     return Result.fail({ code: "unsupported-input" });
@@ -368,6 +423,8 @@ export function parseMessagesRequest(
   }
 
   let pendingToolCallIds = new Set<string>();
+  let hasImage = false;
+  let sawContentBeforeResults = false;
 
   for (const rawMessage of body.messages) {
     if (!isPlainObject(rawMessage)) return Result.fail({ code: "invalid-input" });
@@ -407,7 +464,14 @@ export function parseMessagesRequest(
             const cacheCheck = validateAdvisoryCacheControl(block.cache_control);
             if (Result.isFailure(cacheCheck)) return Result.fail(cacheCheck.failure);
             if (typeof block.text !== "string") return Result.fail({ code: "invalid-input" });
+            sawContentBeforeResults ||= answeredIds.size < pendingToolCallIds.size;
             content.push({ type: "text", text: block.text });
+          } else if (block.type === "image") {
+            const image = parseImage(block, imageCapabilities.attachments);
+            if (Result.isFailure(image)) return Result.fail(image.failure);
+            sawContentBeforeResults ||= answeredIds.size < pendingToolCallIds.size;
+            hasImage = true;
+            content.push(image.success);
           } else if (block.type === "tool_result") {
             if (!hasOnlyAllowedKeys(block, ALLOWED_TOOL_RESULT_KEYS)) {
               return Result.fail({ code: "unsupported-input" });
@@ -424,12 +488,19 @@ export function parseMessagesRequest(
             if (block.is_error !== undefined && typeof block.is_error !== "boolean") {
               return Result.fail({ code: "invalid-input" });
             }
-            const resultText = parseToolResultContent(block.content);
-            if (Result.isFailure(resultText)) return Result.fail(resultText.failure);
+            const resultContent = parseToolResultContent(block.content, (image) =>
+              imageCapabilities.toolResults && block.is_error === true
+                ? Result.fail({ code: "image-tool-error" })
+                : parseImage(image, imageCapabilities.toolResults),
+            );
+            if (Result.isFailure(resultContent)) return Result.fail(resultContent.failure);
+            hasImage ||= typeof resultContent.success !== "string";
             content.push({
               type: "tool-result",
               callId: block.tool_use_id,
-              text: resultText.success,
+              ...(typeof resultContent.success === "string"
+                ? { text: resultContent.success }
+                : { parts: resultContent.success }),
               ...(block.is_error === true ? { isError: true } : {}),
             });
           } else {
@@ -511,6 +582,9 @@ export function parseMessagesRequest(
   if (pendingToolCallIds.size > 0) {
     return Result.fail({ code: "invalid-input" });
   }
+  if (hasImage && sawContentBeforeResults) {
+    return Result.fail({ code: "unsupported-image-placement" });
+  }
   if (
     !input.some(
       (message) =>
@@ -543,6 +617,26 @@ export function formatMessagesError(failure: GatewayFailure): FormattedMessagesE
     "content-type": "application/json; charset=utf-8",
   };
   switch (failure.code) {
+    case "media-budget-exceeded":
+    case "unsupported-image-placement":
+    case "unsupported-image-detail":
+    case "unsupported-media-type":
+    case "image-tool-error": {
+      const [status, message] = (
+        {
+          "media-budget-exceeded": [413, "This image would exceed the conversation's image limit."],
+          "unsupported-image-placement": [400, "Images are unsupported in this input position."],
+          "unsupported-image-detail": [400, "This image detail is unsupported on the route."],
+          "unsupported-media-type": [415, "Only valid inline PNG and JPEG images are supported."],
+          "image-tool-error": [400, "A failed tool result cannot include an image."],
+        } as const
+      )[failure.code];
+      return {
+        status,
+        headers: jsonHeaders,
+        body: { type: "error", error: { type: "invalid_request_error", message } },
+      };
+    }
     case "invalid-input":
       return {
         status: 400,

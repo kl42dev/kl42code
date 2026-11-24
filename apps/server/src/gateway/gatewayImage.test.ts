@@ -1,7 +1,7 @@
 import * as NodeZlib from "node:zlib";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "vite-plus/test";
 
 import nativeMessages from "./fixtures/messages-images.json" with { type: "json" };
 import { createGatewayImageValidator } from "./gatewayImage.ts";

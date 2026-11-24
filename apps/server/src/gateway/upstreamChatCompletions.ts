@@ -8,6 +8,7 @@ import { findGatewayRouteById, type GatewayRouteId } from "./catalog.ts";
 import type {
   GatewayEvent,
   GatewayFailure,
+  GatewayMediaPart,
   GatewayRequest,
   GatewayUpstream,
   GatewayUsage,
@@ -32,9 +33,16 @@ interface ChatCompletionsToolCallWire {
   };
 }
 
+type ChatUserPart =
+  | { readonly type: "text"; readonly text: string }
+  | {
+      readonly type: "image_url";
+      readonly image_url: { readonly url: string; readonly detail?: "high" };
+    };
+
 type ChatCompletionsMessageWire =
   | { readonly role: "system"; readonly content: string }
-  | { readonly role: "user"; readonly content: string }
+  | { readonly role: "user"; readonly content: string | readonly ChatUserPart[] }
   | {
       readonly role: "assistant";
       readonly content: string | null;
@@ -70,6 +78,18 @@ interface UpstreamChatCompletionsRequestBody {
   readonly stop?: readonly string[];
 }
 
+function encodeUserPart(part: GatewayMediaPart): ChatUserPart {
+  return part.type === "text"
+    ? { type: "text", text: part.text }
+    : {
+        type: "image_url",
+        image_url: {
+          url: `data:${part.mime};base64,${Redacted.value(part.base64)}`,
+          ...(part.detail === undefined ? {} : { detail: part.detail }),
+        },
+      };
+}
+
 export function encodeUpstreamChatCompletionsBody(
   routeId: GatewayRouteId,
   request: GatewayRequest,
@@ -90,8 +110,10 @@ export function encodeUpstreamChatCompletionsBody(
   }
 
   const messages: ChatCompletionsMessageWire[] = [];
+  let imageIndex = 0;
 
-  for (const message of request.input) {
+  for (let index = 0; index < request.input.length; index++) {
+    const message = request.input[index]!;
     if (message.role === "system" || message.role === "developer") {
       const content = message.content.map((part) => part.text).join("\n\n");
       if (content.length > 0) {
@@ -101,28 +123,52 @@ export function encodeUpstreamChatCompletionsBody(
     }
 
     if (message.role === "user") {
-      // Chat wire only represents tool results directly followed by user text; refuse text before a tool result.
-      let seenText = false;
-      const textParts: string[] = [];
+      const firstUserParts: GatewayMediaPart[] = [];
+      const toolImages: ChatUserPart[] = [];
       for (const part of message.content) {
         if (part.type === "tool-result") {
-          if (seenText) {
-            return Result.fail({ code: "unsupported-input" });
+          if (firstUserParts.length > 0) return Result.fail({ code: "unsupported-input" });
+          let content: string;
+          if (part.parts === undefined) {
+            content =
+              part.isError === true
+                ? part.text.length > 0
+                  ? `Error: ${part.text}`
+                  : "Error"
+                : part.text;
+          } else {
+            if (part.isError === true) return Result.fail({ code: "image-tool-error" });
+            content = part.parts
+              .map((item) => {
+                if (item.type === "text") return item.text;
+                const marker = `[T3 tool image ${++imageIndex}]`;
+                toolImages.push({ type: "text", text: marker }, encodeUserPart(item));
+                return marker;
+              })
+              .join("\n");
           }
-          const content =
-            part.isError === true
-              ? part.text.length > 0
-                ? `Error: ${part.text}`
-                : "Error"
-              : part.text;
           messages.push({ role: "tool", tool_call_id: part.callId, content });
         } else {
-          seenText = true;
-          textParts.push(part.text);
+          firstUserParts.push(part);
         }
       }
-      if (textParts.length > 0) {
-        messages.push({ role: "user", content: textParts.join("\n") });
+      if (toolImages.length > 0) {
+        const content = [...toolImages, ...firstUserParts.map(encodeUserPart)];
+        while (request.input[index + 1]?.role === "user") {
+          const next = request.input[index + 1];
+          if (next?.role !== "user" || !next.content.every((part) => part.type !== "tool-result"))
+            break;
+          for (const part of next.content) content.push(encodeUserPart(part));
+          index++;
+        }
+        messages.push({ role: "user", content });
+      } else if (!firstUserParts.every((part) => part.type === "text")) {
+        messages.push({ role: "user", content: firstUserParts.map(encodeUserPart) });
+      } else if (firstUserParts.length > 0) {
+        messages.push({
+          role: "user",
+          content: firstUserParts.map((part) => part.text).join("\n"),
+        });
       }
       continue;
     }

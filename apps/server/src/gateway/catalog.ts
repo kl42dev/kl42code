@@ -4,6 +4,13 @@ import * as Schema from "effect/Schema";
 
 import type { GatewayCapabilities } from "./exchange.ts";
 
+export interface GatewayImageCapabilities {
+  readonly attachments: boolean;
+  readonly toolResults: boolean;
+}
+
+const disabledImages = Object.freeze({ attachments: false, toolResults: false });
+
 export class GatewayRouteUnavailable extends Schema.TaggedError<
   GatewayRouteUnavailable,
   { readonly brand: unique symbol }
@@ -21,6 +28,7 @@ const gatewayV1 = {
     images: false,
     reasoning: "vendor-default",
   } satisfies GatewayCapabilities,
+  imageCapabilities: disabledImages,
   authHeader: "authorization",
   authScheme: "Bearer",
   unverified: [
@@ -114,6 +122,13 @@ export const gatewayRoutes = [
 export type GatewayRoute = (typeof gatewayRoutes)[number];
 export type GatewayRouteId = GatewayRoute["id"];
 export type GatewayVendor = GatewayRoute["vendor"];
+
+export function gatewayImageCapabilities(
+  route: GatewayRoute,
+  override?: GatewayImageCapabilities,
+): GatewayImageCapabilities {
+  return route.id === "glm-5.3" ? disabledImages : (override ?? route.imageCapabilities);
+}
 
 function deepFreeze<T>(value: T): T {
   if (typeof value === "object" && value !== null) {

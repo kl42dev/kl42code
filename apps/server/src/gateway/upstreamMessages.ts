@@ -8,6 +8,7 @@ import { findGatewayRouteById, type GatewayRoute, type GatewayRouteId } from "./
 import type {
   GatewayEvent,
   GatewayFailure,
+  GatewayMediaPart,
   GatewayRequest,
   GatewayUpstream,
   GatewayUsage,
@@ -38,8 +39,19 @@ export const KIMI_CODING_CLIENT_HEADERS: Readonly<Record<KimiObservedHeaderName,
     "x-msh-device-id": "00000000000000000000000000000000",
   });
 
-type UpstreamMessagesContentBlock =
+type MessagesMediaBlock =
   | { readonly type: "text"; readonly text: string }
+  | {
+      readonly type: "image";
+      readonly source: {
+        readonly type: "base64";
+        readonly media_type: "image/png" | "image/jpeg";
+        readonly data: string;
+      };
+    };
+
+type UpstreamMessagesContentBlock =
+  | MessagesMediaBlock
   | {
       readonly type: "tool_use";
       readonly id: string;
@@ -49,7 +61,7 @@ type UpstreamMessagesContentBlock =
   | {
       readonly type: "tool_result";
       readonly tool_use_id: string;
-      readonly content: string;
+      readonly content: string | readonly MessagesMediaBlock[];
       readonly is_error?: true;
     };
 
@@ -97,6 +109,17 @@ function appendMessage(
   }
 }
 
+function encodeMediaBlock(
+  part: GatewayMediaPart,
+): Result.Result<MessagesMediaBlock, GatewayFailure> {
+  if (part.type === "text") return Result.succeed({ type: "text", text: part.text });
+  if (part.detail !== undefined) return Result.fail({ code: "unsupported-image-detail" });
+  return Result.succeed({
+    type: "image",
+    source: { type: "base64", media_type: part.mime, data: Redacted.value(part.base64) },
+  });
+}
+
 export function encodeUpstreamMessagesBody(
   routeId: GatewayRouteId,
   request: GatewayRequest,
@@ -142,16 +165,31 @@ export function encodeUpstreamMessagesBody(
     if (message.role === "user") {
       const blocks: UpstreamMessagesContentBlock[] = [];
       for (const part of message.content) {
-        if (part.type === "text") {
-          blocks.push({ type: "text", text: part.text });
-        } else {
-          blocks.push({
-            type: "tool_result",
-            tool_use_id: part.callId,
-            content: part.text,
-            ...(part.isError === true ? { is_error: true } : {}),
-          });
+        if (part.type !== "tool-result") {
+          const block = encodeMediaBlock(part);
+          if (Result.isFailure(block)) return Result.fail(block.failure);
+          blocks.push(block.success);
+          continue;
         }
+        let content: string | readonly MessagesMediaBlock[];
+        if (part.parts === undefined) {
+          content = part.text;
+        } else {
+          if (part.isError === true) return Result.fail({ code: "image-tool-error" });
+          const parts: MessagesMediaBlock[] = [];
+          for (const input of part.parts) {
+            const block = encodeMediaBlock(input);
+            if (Result.isFailure(block)) return Result.fail(block.failure);
+            parts.push(block.success);
+          }
+          content = parts;
+        }
+        blocks.push({
+          type: "tool_result",
+          tool_use_id: part.callId,
+          content,
+          ...(part.isError === true ? { is_error: true } : {}),
+        });
       }
       appendMessage(messages, "user", blocks);
       continue;
