@@ -299,6 +299,7 @@ export interface EventSinkV2Shape {
     /** Like writeWithEffects' updateDelegatedCompletionOnly, for this run's run.updated only. */
     readonly updateDelegatedCompletionOnlyRunId?: RunId;
     readonly providerHostQueueResume?: ProviderHostQueueResume;
+    readonly piDurableQueueRecheckSource?: string;
   }) => Effect.Effect<
     {
       readonly receipt: CommandReceiptStore.CommandReceiptV2;
@@ -1055,6 +1056,12 @@ const layerBase: Layer.Layer<
             error: null,
           };
           yield* commandReceipts.upsert(receipt);
+          const recheck =
+            input.piDurableQueueRecheckSource === undefined
+              ? undefined
+              : yield* PiDurableDeliveryStore.recordQueueRecheck(
+                  input.piDurableQueueRecheckSource,
+                ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
           const localHandoffs = yield* Effect.forEach(
             input.effects.flatMap((effect) =>
               effect.piDurableLocalHandoff === undefined ? [] : [effect.piDurableLocalHandoff],
@@ -1103,6 +1110,7 @@ const layerBase: Layer.Layer<
             committed: true as const,
             cancelledEffectIds: cancelled,
             localHandoffs,
+            recheck,
           };
         }),
         (result) =>
@@ -1113,6 +1121,8 @@ const layerBase: Layer.Layer<
             }
             if (result.committed) {
               yield* publishStoredEvents(result.storedEvents, result.outcomes);
+              if (result.recheck !== undefined)
+                yield* PubSub.publish(piDurableQueueRechecks, result.recheck);
               for (const local of result.localHandoffs) {
                 if (local === undefined) continue;
                 yield* effectOutbox.signalPiDurableSettlement(local.effectId);

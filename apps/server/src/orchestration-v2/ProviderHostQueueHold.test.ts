@@ -896,5 +896,20 @@ it.effect("queues a stale protected steer under the original binding without rel
     const seal = yield* sink.getPiDurableLinkedSteerSeal(queued.id, queued.activeAttemptId!);
     assert.equal(seal?.reason, "never-authorized");
     assert.deepEqual(seal?.binding, receipt.binding);
+    const promote = {
+      type: "queued-message.promote-to-steer",
+      commandId: CommandId.make("promote-after-protected-stop"),
+      threadId: stoppedThread,
+      queuedRunId: queued.id,
+      targetRunId: target.id,
+    } as const;
+    yield* orchestrator.dispatch(promote);
+    assert.isTrue((yield* orchestrator.dispatch(promote)).replayed);
+    assert.include(yield* runFor(steer), {
+      id: queued.id,
+      status: "queued",
+      queueHeld: true,
+      queuePosition: queued.queuePosition,
+    });
   }).pipe(Effect.provide(layerQueue)),
 );

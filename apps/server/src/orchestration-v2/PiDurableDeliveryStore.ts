@@ -682,10 +682,14 @@ export const sealNeverAuthorizedSteer = Effect.fn(
           WHERE run_id = ${identity.runId} AND thread_id = ${source.thread_id}
             AND json_extract(payload_json, '$.activeAttemptId') = ${identity.attemptId}
             AND (status IN ('completed', 'failed', 'interrupted', 'cancelled') OR (
-              ${handoff.held ? 1 : 0} = 1 AND EXISTS (
+              ${handoff.held ? 1 : 0} = 1 AND (EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds
                 WHERE provider_instance_id = ${source.instance_id}
-              )
+              ) OR EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_turn_items
+                WHERE thread_id = ${source.thread_id} AND run_id = ${identity.runId}
+                  AND type = 'run_interrupt_request'
+              ))
             ))
         )
       RETURNING effect_id

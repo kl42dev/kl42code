@@ -8088,11 +8088,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             )
             .pipe(mapDispatchError(command))
         : undefined;
+    const protectedSteerStopped =
+      protectedStart?.envelope?.currentRunOnly === true &&
+      protectedSourceRun !== undefined &&
+      (yield* stopReachedRun(command, command.threadId, protectedSourceRun.id));
     const localSteer =
       protectedStart?.envelope?.currentRunOnly === true &&
       protectedSourceRun !== undefined &&
       protectedSourceThread !== undefined &&
-      (["completed", "failed", "interrupted", "cancelled"].includes(protectedSourceRun.status) ||
+      (protectedSteerStopped ||
+        ["completed", "failed", "interrupted", "cancelled"].includes(protectedSourceRun.status) ||
         (yield* providerHostQueueHold(protectedSourceRun.providerInstanceId).pipe(
           mapDispatchError(command),
         )) !== undefined)
@@ -8815,6 +8820,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(steerWhenReadyRunId === undefined ? {} : { steerWhenReadyRunId }),
         // A restart cancels its run; nobody knows whether the provider read the steer, so a person decides.
         ...(worktreeMissingRun !== undefined ||
+        (localSteer !== undefined && protectedSteerStopped) ||
         steerFollowUpSource?.status === "cancelled" ||
         selectedHostHoldsQueue ||
         managedQueueBarrier !== undefined ||
@@ -12628,6 +12634,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: Extract<OrchestrationV2Command, { readonly type: "queued-message.promote-to-steer" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+    recordQueueRecheckSource: (effectId: string) => void,
   ) {
     const projection = yield* loadProjectionForCommand(
       command,
@@ -12754,6 +12761,48 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandType: command.type,
         cause: "A message that asks for a result can't steer the current turn.",
       });
+    }
+    const linked = yield* eventSink
+      .getPiDurableLinkedSteerSeal(queuedRun.id, queuedAttempt.id)
+      .pipe(mapDispatchError(command));
+    const targetThread = projection.providerThreads.find(
+      (thread) => thread.id === target?.providerThreadId && isPiDurableDriver(thread.driver),
+    );
+    const protectedStart =
+      targetThread !== undefined && target?.activeAttemptId != null
+        ? yield* eventSink
+            .getPiDurableAdmittedStart(command.threadId, target.id, target.activeAttemptId)
+            .pipe(mapDispatchError(command))
+        : undefined;
+    if (
+      linked !== undefined ||
+      (protectedStart?.envelope?.currentRunOnly === true && target !== undefined)
+    ) {
+      const held =
+        queuedRun.queueHeld === true ||
+        (yield* providerHostHoldsQueue(
+          projection.thread.providerInstanceId,
+          modelSelection.instanceId,
+        ).pipe(mapDispatchError(command))) ||
+        (target !== undefined && (yield* stopReachedRun(command, command.threadId, target.id)));
+      if (linked !== undefined || held || (target !== undefined && !isActiveRun(target))) {
+        yield* ensureSteeringMessage(command, queuedMessage);
+        const { steerWhenReadyRunId: _deferred, ...keepSlot } = queuedRun;
+        yield* emitEvent({
+          type: "run.updated",
+          threadId: command.threadId,
+          runId: queuedRun.id,
+          nodeId: queuedRootNode.id,
+          providerInstanceId: queuedRun.providerInstanceId,
+          occurredAt: now,
+          payload: { ...keepSlot, ...(held ? { queueHeld: true } : {}) },
+        });
+        if (!held) {
+          const effectId = linked?.identity.deliveryId ?? protectedStart?.effectId;
+          if (effectId !== undefined) recordQueueRecheckSource(effectId);
+        }
+        return;
+      }
     }
     // A steered command replaces the turn's task, so promoting one only moves it first.
     if (goalCommand !== null || isSlashCommand(queuedMessage)) {
@@ -16492,6 +16541,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       };
       readonly updateDelegatedCompletionOnlyRunId?: RunId;
       readonly providerHostQueueResume?: ProviderHostQueueResume;
+      readonly piDurableQueueRecheckSource?: string;
     },
     OrchestratorV2Error
   > {
@@ -16511,6 +16561,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       | undefined;
     let updateDelegatedCompletionOnlyRunId: RunId | undefined;
     let providerHostQueueResume: ProviderHostQueueResume | undefined;
+    let piDurableQueueRecheckSource: string | undefined;
     const recordHostQueueResume = (resume: ProviderHostQueueResume) => {
       providerHostQueueResume = resume;
     };
@@ -16859,6 +16910,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command,
           events,
           effects,
+          (effectId) => {
+            piDurableQueueRecheckSource = effectId;
+          },
         );
         break;
       case "queued-run.start":
@@ -17034,6 +17088,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? {}
         : { updateDelegatedCompletionOnlyRunId }),
       ...(providerHostQueueResume === undefined ? {} : { providerHostQueueResume }),
+      ...(piDurableQueueRecheckSource === undefined ? {} : { piDurableQueueRecheckSource }),
     };
   });
 
@@ -17300,6 +17355,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(plan.providerHostQueueResume === undefined
           ? {}
           : { providerHostQueueResume: plan.providerHostQueueResume }),
+        ...(plan.piDurableQueueRecheckSource === undefined
+          ? {}
+          : { piDurableQueueRecheckSource: plan.piDurableQueueRecheckSource }),
       })
       .pipe(
         Effect.mapError(
