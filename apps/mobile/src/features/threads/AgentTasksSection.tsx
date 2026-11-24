@@ -1,0 +1,980 @@
+import { StackActions, useNavigation } from "@react-navigation/native";
+import {
+  classifyThreadTaskStopSummary,
+  selectThreadTaskAction,
+  threadTaskSelectionPendingKey,
+  type ThreadTasksState,
+  type ThreadTasksView,
+} from "@t3tools/client-runtime/state/thread-tasks";
+import type {
+  EnvironmentId,
+  NodeId,
+  ThreadId,
+  ThreadTaskRequestId,
+  ThreadTaskRowSelectionV1,
+  ThreadTasksRowV1,
+  ThreadTaskStopSummaryV1,
+  ThreadTaskStopTargetV1,
+} from "@t3tools/contracts";
+import { T, useGT, useMessages } from "gt-react-native";
+import { use, useEffect, useRef, useState } from "react";
+import { Pressable, ScrollView, useWindowDimensions, View } from "react-native";
+
+import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
+import { SymbolView } from "../../components/ui/AppSymbol";
+import { AppText as Text } from "../../components/ui/AppText";
+import { Button } from "../../components/ui/Button";
+import { scopedThreadKey } from "../../lib/scopedEntities";
+import { useEnvironmentServerConfig } from "../../state/entities";
+import { useConnectLinkedEnvironment } from "../../state/linkedThread";
+import { useEnvironmentQuery } from "../../state/query";
+import {
+  threadTasksEnvironment,
+  useApplyThreadTaskAction,
+  useDirectThreadTasks,
+  useLinkedThreadTasks,
+  useThreadTaskActionFeedback,
+  useThreadTaskActionPending,
+  useThreadTaskActionPermission,
+} from "../../state/threadTasks";
+import { useSavedRemoteConnection } from "../../state/use-remote-environment-registry";
+import { InspectorSheetContext } from "../layout/workspace-inspector-sheet";
+import { startScheduledTaskEditorById } from "../settings/scheduled-task-editor-state";
+import { NativeChildWorkSheet } from "./NativeChildWorkSheet";
+import { requestThreadMessageJump } from "./threadMessageJump";
+import {
+  formatThreadTaskElapsed,
+  threadTaskActionBusyLabel,
+  threadTaskActionLabel,
+  threadTaskFeedbackMessage,
+  threadTaskNativeDisposesNestedWorkNote,
+  threadTaskOutcomeLabel,
+  threadTaskReadOnlyReasonLabel,
+  threadTaskReceiptSummaryLabel,
+  threadTaskRowScheduleTriggerLabel,
+  threadTaskRowStatusLabel,
+  threadTaskRowTitle,
+  threadTasksAvailabilityLabel,
+  threadTaskSchedulePauseNote,
+  threadTasksSourceLabel,
+  threadTasksStopAllPolicyNote,
+} from "./threadTasksPresentation";
+import { useVisibleSecondClock } from "./use-visible-second-clock";
+import { useOpenLinkedThread } from "./useOpenLinkedThread";
+
+export type AgentTasksSectionProps =
+  | {
+      readonly mode: "direct";
+      readonly environmentId: EnvironmentId;
+      readonly threadId: ThreadId;
+    }
+  | {
+      readonly mode: "linked";
+      readonly viaEnvironmentId: EnvironmentId;
+      readonly environmentId: EnvironmentId;
+      readonly threadId: ThreadId;
+      readonly environmentLabel: string;
+    };
+
+function hasAnyStartedRow(view: ThreadTasksView): boolean {
+  if (view.rows.some((row) => row.startedAt !== undefined)) return true;
+  for (const children of view.childrenByParent.values()) {
+    if (children.some((child) => child.startedAt !== undefined)) return true;
+  }
+  return false;
+}
+
+export function AgentTasksSection(props: AgentTasksSectionProps) {
+  const gt = useGT();
+  const messages = useMessages();
+  const { height: windowHeight } = useWindowDimensions();
+  const closeInspectorSheet = use(InspectorSheetContext);
+  const directTarget =
+    props.mode === "direct"
+      ? { environmentId: props.environmentId, threadId: props.threadId }
+      : null;
+  const linkedTarget =
+    props.mode === "linked"
+      ? {
+          viaEnvironmentId: props.viaEnvironmentId,
+          environmentId: props.environmentId,
+          threadId: props.threadId,
+        }
+      : null;
+  const directTasks = useDirectThreadTasks(directTarget);
+  const linkedTasks = useLinkedThreadTasks(linkedTarget);
+  const { state, view } = props.mode === "direct" ? directTasks : linkedTasks;
+
+  const config = useEnvironmentServerConfig(props.mode === "direct" ? props.environmentId : null);
+  const savedConnection = useSavedRemoteConnection(
+    props.mode === "direct" ? props.environmentId : null,
+  );
+  const environmentLabel =
+    props.mode === "linked"
+      ? props.environmentLabel
+      : (savedConnection?.environmentLabel ?? config?.environment.label ?? props.environmentId);
+  const supportsThreadStop =
+    props.mode === "direct" && config?.environment.capabilities.threadStop === true;
+
+  const [recentStopsOpen, setRecentStopsOpen] = useState(false);
+  const [inspectSubagentId, setInspectSubagentId] = useState<NodeId | null>(null);
+  const nowMs = useVisibleSecondClock(hasAnyStartedRow(view));
+
+  const stopAllAction = props.mode === "direct" ? view.stopAllAction : null;
+  const canStopAll = useThreadTaskActionPermission(
+    props.mode === "direct" ? props.environmentId : null,
+    stopAllAction?.selection ?? null,
+  );
+  const stopAllPendingKey =
+    stopAllAction === null
+      ? null
+      : threadTaskSelectionPendingKey(props.environmentId, stopAllAction.selection);
+  const [lastStopAllKey, setLastStopAllKey] = useState<string | null>(null);
+  const stopAllPending = useThreadTaskActionPending(stopAllPendingKey);
+  const stopAllFeedback = useThreadTaskActionFeedback(stopAllPendingKey ?? lastStopAllKey);
+  const applyTaskAction = useApplyThreadTaskAction();
+
+  const handleStopAll = async () => {
+    if (props.mode !== "direct" || stopAllAction === null || !canStopAll || stopAllPending) return;
+    const selection = stopAllAction.selection;
+    setLastStopAllKey(threadTaskSelectionPendingKey(props.environmentId, selection));
+    await applyTaskAction({
+      environmentId: props.environmentId,
+      threadId: props.threadId,
+      selection,
+    });
+  };
+
+  const incompleteSources = [...view.sources.values()].filter(
+    (source) => source.availability !== "complete",
+  );
+  const receiptList = [...view.receipts.values()];
+  const isCompleteEmpty =
+    view.status === "ready" &&
+    view.ownerAvailability === "complete" &&
+    incompleteSources.length === 0 &&
+    view.rows.length === 0;
+  const hasReadOnlyActiveRun =
+    props.mode === "direct" &&
+    view.rows.some((row) => row.kind === "run" && row.control.kind === "readOnly");
+  const listMaxHeight = Math.max(220, Math.min(420, Math.round(windowHeight * 0.42)));
+  const showRecentStopsButton =
+    receiptList.length > 0 || (props.mode === "direct" && view.status === "ready");
+  const showStopAllButton =
+    props.mode === "direct" &&
+    view.stopAll !== null &&
+    stopAllAction !== null &&
+    canStopAll &&
+    view.status === "ready";
+
+  return (
+    <View className="gap-3 border-b border-border py-4">
+      <View className="flex-row flex-wrap items-center justify-between gap-2">
+        <View className="flex-row items-center gap-2">
+          <Text accessibilityRole="header" className="font-t3-semibold text-base text-foreground">
+            {gt("Tasks")}
+          </Text>
+          {view.rowCount > 0 ? (
+            <View
+              accessibilityLabel={gt("{count, plural, one {1 task} other {{count} tasks}}", {
+                count: view.rowCount,
+              })}
+              className="rounded-full bg-subtle px-2 py-0.5"
+            >
+              <Text className="font-t3-medium text-xs tabular-nums text-foreground-muted">
+                {view.rowCount}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+        <View className="flex-row flex-wrap items-center gap-2">
+          {showRecentStopsButton ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ expanded: recentStopsOpen }}
+              accessibilityLabel={gt("Recent stops")}
+              onPress={() => setRecentStopsOpen((open) => !open)}
+              className="min-h-[44px] flex-row items-center gap-1 rounded-full bg-secondary px-3.5 active:opacity-70"
+            >
+              <Text className="font-t3-medium text-xs text-secondary-foreground">
+                {gt("Recent stops")}
+              </Text>
+              <SymbolView
+                name={recentStopsOpen ? "chevron.up" : "chevron.down"}
+                size={11}
+                tintColorClassName="accent-secondary-foreground"
+              />
+            </Pressable>
+          ) : null}
+          {showStopAllButton ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={stopAllPending ? gt("Stopping all tasks…") : gt("Stop all")}
+              accessibilityState={{ disabled: stopAllPending, busy: stopAllPending }}
+              disabled={stopAllPending}
+              onPress={() => void handleStopAll()}
+              className={`min-h-[44px] flex-row items-center justify-center rounded-full px-3.5 active:opacity-70 ${
+                stopAllPending ? "bg-subtle-strong" : "bg-danger"
+              }`}
+            >
+              <Text
+                className={
+                  stopAllPending
+                    ? "font-t3-medium text-xs text-foreground-muted"
+                    : "font-t3-medium text-xs text-danger-foreground"
+                }
+              >
+                {stopAllPending ? gt("Stopping…") : gt("Stop all")}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      </View>
+
+      {props.mode === "linked" ? (
+        <LinkedTasksConnectNotice
+          viaEnvironmentId={props.viaEnvironmentId}
+          environmentId={props.environmentId}
+          threadId={props.threadId}
+          environmentLabel={props.environmentLabel}
+          closeInspectorSheet={closeInspectorSheet}
+        />
+      ) : null}
+
+      {showStopAllButton && view.stopAll !== null ? (
+        <Text className="text-xs text-foreground-muted">
+          {threadTasksStopAllPolicyNote(view.stopAll, messages)}
+        </Text>
+      ) : null}
+
+      {stopAllFeedback !== null ? (
+        <View
+          accessibilityLiveRegion="polite"
+          className="flex-row flex-wrap items-center justify-between gap-2 rounded-xl bg-subtle px-3 py-2"
+        >
+          <Text className="min-w-0 flex-1 text-xs text-foreground">
+            {threadTaskFeedbackMessage(stopAllFeedback, messages)}
+          </Text>
+          {stopAllFeedback.kind === "error" && showStopAllButton ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt("Try Stop all again")}
+              onPress={() => void handleStopAll()}
+              className="min-h-[44px] justify-center px-2 active:opacity-70"
+            >
+              <Text className="font-t3-medium text-xs text-primary-text">{gt("Try again")}</Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+
+      {view.stale ? (
+        <View
+          accessibilityLiveRegion="polite"
+          className="flex-row items-center gap-2 rounded-xl border border-border bg-subtle px-3 py-2"
+        >
+          <SymbolView
+            name="exclamationmark.triangle"
+            size={14}
+            tintColorClassName="accent-warning-foreground"
+            type="monochrome"
+          />
+          <Text className="min-w-0 flex-1 text-xs text-foreground-muted">
+            {gt("Reconnecting… Actions are paused until Tasks refreshes.")}
+          </Text>
+        </View>
+      ) : null}
+
+      {view.status === "loading" ? (
+        <View className="flex-row items-center gap-2 py-2">
+          <AppActivityIndicator size="small" />
+          <Text className="text-sm text-foreground-muted">{gt("Loading tasks…")}</Text>
+        </View>
+      ) : view.status === "receiving" ? (
+        <View className="flex-row items-center gap-2 py-2">
+          <AppActivityIndicator size="small" />
+          <Text className="text-sm text-foreground-muted">
+            {view.receivingCount !== null
+              ? gt("Loading tasks ({count})…", { count: view.receivingCount })
+              : gt("Loading tasks…")}
+          </Text>
+        </View>
+      ) : view.status === "unavailable" && view.reason !== null ? (
+        <Text className="text-sm text-foreground-muted">
+          {threadTasksAvailabilityLabel(view.reason, messages)}
+        </Text>
+      ) : null}
+
+      {view.status === "ready" &&
+      view.ownerAvailability !== null &&
+      view.ownerAvailability !== "complete" ? (
+        <Text className="text-sm text-foreground-muted">
+          {threadTasksAvailabilityLabel(view.ownerAvailability, messages)}
+        </Text>
+      ) : null}
+
+      {incompleteSources.length > 0 ? (
+        <View className="gap-1">
+          {incompleteSources.map((source) => (
+            <Text key={source.key} className="text-xs text-foreground-muted">
+              {threadTasksSourceLabel(source, messages)}
+            </Text>
+          ))}
+        </View>
+      ) : null}
+
+      {isCompleteEmpty ? (
+        <Text className="text-sm text-foreground-muted">
+          <T>No running or waiting work.</T>
+        </Text>
+      ) : view.status === "ready" && view.rows.length === 0 ? (
+        <Text className="text-sm text-foreground-muted">
+          <T>No tasks reported from available sources.</T>
+        </Text>
+      ) : null}
+
+      {view.rows.length > 0 ? (
+        <View style={{ maxHeight: listMaxHeight }}>
+          <ScrollView
+            nestedScrollEnabled
+            showsVerticalScrollIndicator
+            maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
+            contentContainerClassName="gap-2.5"
+          >
+            {view.rows.map((row) => {
+              const nested = view.childrenByParent.get(row.key) ?? [];
+              return (
+                <View key={row.key} className="gap-2">
+                  <TaskRow
+                    mode={props.mode}
+                    environmentId={props.environmentId}
+                    threadId={props.threadId}
+                    environmentLabel={environmentLabel}
+                    state={state}
+                    row={row}
+                    nowMs={nowMs}
+                    nested={false}
+                    closeInspectorSheet={closeInspectorSheet}
+                    onInspectSubagent={
+                      props.mode === "direct" ? (id) => setInspectSubagentId(id) : undefined
+                    }
+                  />
+                  {nested.length > 0 ? (
+                    <View className="gap-2 border-l border-border pl-3">
+                      {nested.map((child) => (
+                        <TaskRow
+                          key={child.key}
+                          mode={props.mode}
+                          environmentId={props.environmentId}
+                          threadId={props.threadId}
+                          environmentLabel={environmentLabel}
+                          state={state}
+                          row={child}
+                          nowMs={nowMs}
+                          nested
+                          closeInspectorSheet={closeInspectorSheet}
+                          onInspectSubagent={
+                            props.mode === "direct" ? (id) => setInspectSubagentId(id) : undefined
+                          }
+                        />
+                      ))}
+                    </View>
+                  ) : null}
+                </View>
+              );
+            })}
+          </ScrollView>
+        </View>
+      ) : null}
+
+      {hasReadOnlyActiveRun && supportsThreadStop ? (
+        <Text className="text-xs text-foreground-muted">
+          <T>Use Stop thread in the composer to interrupt the active turn.</T>
+        </Text>
+      ) : null}
+
+      {recentStopsOpen ? (
+        <RecentStopsPanel
+          mode={props.mode}
+          environmentId={props.environmentId}
+          threadId={props.threadId}
+          receipts={receiptList}
+          canPageHistory={props.mode === "direct" && view.status === "ready"}
+        />
+      ) : null}
+
+      {props.mode === "direct" && inspectSubagentId !== null ? (
+        <NativeChildWorkSheet
+          key={`tasks-inspect:${props.environmentId}:${props.threadId}:${inspectSubagentId}`}
+          environmentId={props.environmentId}
+          threadId={props.threadId}
+          subagentId={inspectSubagentId}
+          onClose={() => setInspectSubagentId(null)}
+        />
+      ) : null}
+    </View>
+  );
+}
+
+function LinkedTasksConnectNotice(props: {
+  readonly viaEnvironmentId: EnvironmentId;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly environmentLabel: string;
+  readonly closeInspectorSheet: ((then?: () => void) => void) | null;
+}) {
+  const gt = useGT();
+  const navigation = useNavigation();
+  const openThread = useOpenLinkedThread();
+  const connection = useConnectLinkedEnvironment({
+    viaEnvironmentId: props.viaEnvironmentId,
+    environmentId: props.environmentId,
+    threadId: props.threadId,
+    label: props.environmentLabel,
+    title: null,
+  });
+  const mounted = useRef(true);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- guards navigation after unmount when a linked connection finishes
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const handleConnect = async () => {
+    const outcome = await connection.connect();
+    if (outcome.type === "unreachable" || !mounted.current) return;
+    const go = () => {
+      if (outcome.type === "connected") {
+        openThread({ environmentId: props.environmentId, threadId: props.threadId });
+      } else {
+        navigation.dispatch(StackActions.push("ConnectionsNew", { linked: props.environmentId }));
+      }
+    };
+    if (props.closeInspectorSheet) props.closeInspectorSheet(go);
+    else go();
+  };
+  return (
+    <View className="gap-2 rounded-xl bg-subtle p-3">
+      <Text className="text-xs text-foreground-muted">
+        {gt("Read-only view on {label}. Connect to stop or manage tasks.", {
+          label: props.environmentLabel,
+        })}
+      </Text>
+      {connection.state.phase === "unreachable" ? (
+        <Text className="text-xs text-danger-foreground">
+          {gt("{label} is not reachable from this device.", {
+            label: connection.state.label,
+          })}
+        </Text>
+      ) : null}
+      <Button
+        label={gt("Connect to interact")}
+        tone="secondary"
+        loading={connection.state.phase === "connecting"}
+        onPress={() => void handleConnect()}
+      />
+    </View>
+  );
+}
+
+function TaskRow(props: {
+  readonly mode: "direct" | "linked";
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly environmentLabel: string;
+  readonly state: ThreadTasksState;
+  readonly row: ThreadTasksRowV1;
+  readonly nowMs: number;
+  readonly nested: boolean;
+  readonly closeInspectorSheet: ((then?: () => void) => void) | null;
+  readonly onInspectSubagent?: ((taskId: NodeId) => void) | undefined;
+}) {
+  const { row } = props;
+  const gt = useGT();
+  const messages = useMessages();
+  const navigation = useNavigation();
+  const openThread = useOpenLinkedThread();
+
+  const resolvedAction =
+    props.mode === "direct" ? selectThreadTaskAction(props.state, row.key) : null;
+  const selection: ThreadTaskRowSelectionV1 | null = resolvedAction?.selection ?? null;
+  const canAct = useThreadTaskActionPermission(
+    props.mode === "direct" ? props.environmentId : null,
+    selection,
+  );
+  const pendingKey =
+    selection === null ? null : threadTaskSelectionPendingKey(props.environmentId, selection);
+  const [lastKey, setLastKey] = useState<string | null>(null);
+  const pending = useThreadTaskActionPending(pendingKey);
+  const localFeedback = useThreadTaskActionFeedback(pendingKey ?? lastKey);
+  const applyTaskAction = useApplyThreadTaskAction();
+
+  const title = threadTaskRowTitle(row, messages);
+  const status = threadTaskRowStatusLabel(row, messages);
+  const elapsed = formatThreadTaskElapsed(row.startedAt, props.nowMs, messages);
+  const triggerLabel =
+    row.kind === "schedule" ? threadTaskRowScheduleTriggerLabel(row.trigger, messages) : null;
+  const disposesNote =
+    row.kind === "native" && row.disposesNestedWork === true
+      ? threadTaskNativeDisposesNestedWorkNote(messages)
+      : null;
+  const schedulePauseNote =
+    row.kind === "schedule" && selection?.action === "pauseSchedule" && canAct
+      ? threadTaskSchedulePauseNote(messages)
+      : null;
+  const readOnlyReason =
+    row.control.kind === "readOnly" && row.control.reason !== "read_only"
+      ? threadTaskReadOnlyReasonLabel(row.control.reason, messages)
+      : null;
+
+  const outcome = row.stop?.outcome ?? null;
+  const outcomeText =
+    outcome !== null
+      ? threadTaskOutcomeLabel(outcome, messages)
+      : localFeedback !== null
+        ? threadTaskFeedbackMessage(localFeedback, messages)
+        : null;
+  const outcomeIsDanger =
+    outcome !== null
+      ? outcome.state === "failed" || outcome.state === "refused" || outcome.state === "unsupported"
+      : localFeedback !== null &&
+        (localFeedback.kind === "error" ||
+          classifyThreadTaskStopSummary(localFeedback.receipt) === "failed" ||
+          classifyThreadTaskStopSummary(localFeedback.receipt) === "refused" ||
+          classifyThreadTaskStopSummary(localFeedback.receipt) === "unsupported");
+  const canRetry =
+    selection !== null &&
+    canAct &&
+    !pending &&
+    ((outcome !== null && outcome.state === "failed" && outcome.retryable) ||
+      localFeedback?.kind === "error");
+
+  const runAction = async () => {
+    if (props.mode !== "direct" || selection === null || !canAct || pending) return;
+    setLastKey(threadTaskSelectionPendingKey(props.environmentId, selection));
+    await applyTaskAction({
+      environmentId: props.environmentId,
+      threadId: props.threadId,
+      selection,
+    });
+  };
+
+  const navigateWithSheetDismiss = (go: () => void) => {
+    if (props.closeInspectorSheet) props.closeInspectorSheet(go);
+    else go();
+  };
+
+  const navigationAction = (() => {
+    const nav = row.navigation;
+    if (nav === undefined) return null;
+    switch (nav.kind) {
+      case "subagent":
+        if (props.mode !== "direct" || !props.onInspectSubagent) return null;
+        return {
+          label: gt("Inspect"),
+          accessibilityLabel: gt("Inspect {title}", { title }),
+          onPress: () => props.onInspectSubagent?.(nav.taskId),
+        };
+      case "schedule":
+        if (props.mode !== "direct") return null;
+        return {
+          label: gt("Edit"),
+          accessibilityLabel: gt("Edit schedule {title}", { title }),
+          onPress: () =>
+            navigateWithSheetDismiss(() => {
+              startScheduledTaskEditorById({
+                environmentId: props.environmentId,
+                environmentLabel: props.environmentLabel,
+                scheduleId: nav.scheduleId,
+              });
+              navigation.navigate("SettingsScheduledTaskEdit");
+            }),
+        };
+      case "thread":
+        return {
+          label: gt("Open"),
+          accessibilityLabel: gt("Open thread {title}", { title }),
+          onPress: () =>
+            navigateWithSheetDismiss(() => {
+              openThread({ environmentId: nav.environmentId, threadId: nav.threadId });
+            }),
+        };
+      case "watch":
+        if (props.mode !== "direct") return null;
+        return {
+          label: gt("Pull requests"),
+          accessibilityLabel: gt("Open pull requests for {title}", { title }),
+          onPress: () =>
+            navigateWithSheetDismiss(() => {
+              navigation.navigate("ThreadPullRequests", {
+                environmentId: props.environmentId,
+                threadId: props.threadId,
+              });
+            }),
+        };
+      case "run":
+        if (props.mode !== "direct" || row.kind !== "queue") return null;
+        return {
+          label: gt("Queue"),
+          accessibilityLabel: gt("Open queue for {title}", { title }),
+          onPress: () =>
+            navigateWithSheetDismiss(() => {
+              navigation.navigate("ThreadQueue", {
+                environmentId: props.environmentId,
+                threadId: props.threadId,
+              });
+            }),
+        };
+      case "message":
+        if (props.mode !== "direct") return null;
+        return {
+          label: gt("Show"),
+          accessibilityLabel: gt("Jump to {title}", { title }),
+          onPress: () =>
+            navigateWithSheetDismiss(() => {
+              requestThreadMessageJump(
+                scopedThreadKey(props.environmentId, props.threadId),
+                nav.messageId,
+              );
+            }),
+        };
+      case "request":
+        if (props.mode !== "direct" || !props.closeInspectorSheet) return null;
+        return {
+          label: gt("Respond"),
+          accessibilityLabel: gt("Return to {title}", { title }),
+          onPress: () => props.closeInspectorSheet?.(),
+        };
+      case "item":
+        return null;
+    }
+  })();
+
+  const actionTone =
+    selection?.action === "resumeSchedule" || selection?.action === "pauseSchedule"
+      ? "secondary"
+      : "danger";
+  const showAction = props.mode === "direct" && selection !== null && canAct;
+
+  return (
+    <View
+      className={
+        props.nested
+          ? "gap-1.5 rounded-xl bg-subtle/60 p-2.5"
+          : "gap-1.5 rounded-xl border border-border-subtle bg-subtle/40 p-3"
+      }
+    >
+      <View className="flex-row flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+        <Text numberOfLines={2} className="min-w-0 shrink font-t3-medium text-sm text-foreground">
+          {title}
+        </Text>
+        <View className="flex-row items-center gap-1.5">
+          {status !== null ? <Text className="text-xs text-foreground-muted">{status}</Text> : null}
+          {elapsed !== null ? (
+            <Text className="text-xs tabular-nums text-foreground-muted">{elapsed}</Text>
+          ) : null}
+        </View>
+      </View>
+
+      {triggerLabel !== null ? (
+        <Text className="text-xs text-foreground-muted">{triggerLabel}</Text>
+      ) : null}
+      {disposesNote !== null ? (
+        <Text className="text-xs text-foreground-muted">{disposesNote}</Text>
+      ) : null}
+      {schedulePauseNote !== null ? (
+        <Text className="text-xs text-foreground-muted">{schedulePauseNote}</Text>
+      ) : null}
+      {readOnlyReason !== null ? (
+        <Text className="text-xs text-foreground-muted">{readOnlyReason}</Text>
+      ) : null}
+      {outcomeText !== null ? (
+        <Text
+          accessibilityLiveRegion="polite"
+          className={
+            outcomeIsDanger ? "text-xs text-danger-foreground" : "text-xs text-foreground-muted"
+          }
+        >
+          {outcomeText}
+        </Text>
+      ) : null}
+
+      {navigationAction !== null || showAction || canRetry ? (
+        <View className="mt-1 flex-row flex-wrap items-center gap-2">
+          {navigationAction !== null ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={navigationAction.accessibilityLabel}
+              onPress={navigationAction.onPress}
+              className="min-h-[44px] flex-row items-center gap-1 rounded-full bg-secondary px-3.5 active:opacity-70"
+            >
+              <Text className="font-t3-medium text-xs text-secondary-foreground">
+                {navigationAction.label}
+              </Text>
+              <SymbolView
+                name="chevron.right"
+                size={11}
+                tintColorClassName="accent-secondary-foreground"
+              />
+            </Pressable>
+          ) : null}
+          {showAction ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={
+                pending
+                  ? `${threadTaskActionBusyLabel(selection.action, messages)} ${title}`
+                  : `${threadTaskActionLabel(selection.action, messages)} ${title}`
+              }
+              accessibilityState={{ disabled: pending, busy: pending }}
+              disabled={pending}
+              onPress={() => void runAction()}
+              className={`min-h-[44px] items-center justify-center rounded-full px-3.5 active:opacity-70 ${
+                pending
+                  ? "bg-subtle-strong"
+                  : actionTone === "danger"
+                    ? "bg-danger"
+                    : "bg-secondary"
+              }`}
+            >
+              <Text
+                className={
+                  pending
+                    ? "font-t3-medium text-xs text-foreground-muted"
+                    : actionTone === "danger"
+                      ? "font-t3-medium text-xs text-danger-foreground"
+                      : "font-t3-medium text-xs text-secondary-foreground"
+                }
+              >
+                {pending
+                  ? threadTaskActionBusyLabel(selection.action, messages)
+                  : threadTaskActionLabel(selection.action, messages)}
+              </Text>
+            </Pressable>
+          ) : null}
+          {canRetry ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt("Try again for {title}", { title })}
+              onPress={() => void runAction()}
+              className="min-h-[44px] items-center justify-center rounded-full bg-secondary px-3.5 active:opacity-70"
+            >
+              <Text className="font-t3-medium text-xs text-secondary-foreground">
+                {gt("Try again")}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+}
+
+function RecentStopsPanel(props: {
+  readonly mode: "direct" | "linked";
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly receipts: ReadonlyArray<ThreadTaskStopSummaryV1>;
+  readonly canPageHistory: boolean;
+}) {
+  const gt = useGT();
+  const [historyEnabled, setHistoryEnabled] = useState(false);
+  const [historyCursor, setHistoryCursor] = useState<string | undefined>(undefined);
+  const [extraReceipts, setExtraReceipts] = useState<ReadonlyArray<ThreadTaskStopSummaryV1>>([]);
+  const [expandedOperationId, setExpandedOperationId] = useState<ThreadTaskRequestId | null>(null);
+
+  const historyPage = useEnvironmentQuery(
+    props.mode === "direct" && props.canPageHistory && historyEnabled
+      ? threadTasksEnvironment.receiptPage({
+          environmentId: props.environmentId,
+          input: {
+            threadId: props.threadId,
+            page:
+              historyCursor === undefined
+                ? { kind: "history" }
+                : { kind: "history", cursor: historyCursor },
+          },
+        })
+      : null,
+  );
+  const pageData = historyPage.data?.kind === "history" ? historyPage.data : null;
+
+  const mergedReceipts = (() => {
+    const byId = new Map<string, ThreadTaskStopSummaryV1>();
+    for (const receipt of props.receipts) byId.set(receipt.operationId, receipt);
+    for (const receipt of extraReceipts) {
+      if (!byId.has(receipt.operationId)) byId.set(receipt.operationId, receipt);
+    }
+    if (pageData !== null) {
+      for (const receipt of pageData.receipts) {
+        if (!byId.has(receipt.operationId)) byId.set(receipt.operationId, receipt);
+      }
+    }
+    return [...byId.values()];
+  })();
+
+  const nextCursor = pageData?.cursor;
+  const loadOlderHistory = () => {
+    if (!historyEnabled) {
+      setHistoryEnabled(true);
+      return;
+    }
+    if (nextCursor === undefined) return;
+    if (pageData !== null) {
+      setExtraReceipts((prev) => {
+        const seen = new Set(prev.map((entry) => entry.operationId));
+        return [...prev, ...pageData.receipts.filter((entry) => !seen.has(entry.operationId))];
+      });
+    }
+    setHistoryCursor(nextCursor);
+  };
+
+  return (
+    <View className="gap-2 rounded-xl border border-border-subtle bg-subtle/40 p-3">
+      <Text className="font-t3-medium text-xs text-foreground-muted">{gt("Recent stops")}</Text>
+      {mergedReceipts.length === 0 ? (
+        <Text className="text-xs text-foreground-muted">
+          {historyPage.isPending ? gt("Loading recent stops…") : gt("No recent stops.")}
+        </Text>
+      ) : (
+        mergedReceipts.map((receipt) => (
+          <ReceiptRow
+            key={receipt.operationId}
+            mode={props.mode}
+            environmentId={props.environmentId}
+            threadId={props.threadId}
+            receipt={receipt}
+            expanded={expandedOperationId === receipt.operationId}
+            onToggle={() =>
+              setExpandedOperationId((current) =>
+                current === receipt.operationId ? null : receipt.operationId,
+              )
+            }
+          />
+        ))
+      )}
+      {historyPage.error !== null ? (
+        <Text className="text-xs text-danger-foreground">{historyPage.error}</Text>
+      ) : null}
+      {props.mode === "direct" &&
+      props.canPageHistory &&
+      (!historyEnabled || nextCursor !== undefined) ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={gt("Load earlier stops")}
+          disabled={historyPage.isPending}
+          onPress={loadOlderHistory}
+          className="min-h-[44px] self-start justify-center rounded-full bg-secondary px-3.5 active:opacity-70 disabled:opacity-50"
+        >
+          <Text className="font-t3-medium text-xs text-secondary-foreground">
+            {historyPage.isPending ? gt("Loading…") : gt("Load earlier stops")}
+          </Text>
+        </Pressable>
+      ) : null}
+    </View>
+  );
+}
+
+function ReceiptRow(props: {
+  readonly mode: "direct" | "linked";
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly receipt: ThreadTaskStopSummaryV1;
+  readonly expanded: boolean;
+  readonly onToggle: () => void;
+}) {
+  const gt = useGT();
+  const messages = useMessages();
+  const [cursor, setCursor] = useState<string | undefined>(undefined);
+  const [extraTargets, setExtraTargets] = useState<ReadonlyArray<ThreadTaskStopTargetV1>>([]);
+
+  const targetsPage = useEnvironmentQuery(
+    props.mode === "direct" && props.expanded
+      ? threadTasksEnvironment.receiptPage({
+          environmentId: props.environmentId,
+          input: {
+            threadId: props.threadId,
+            page:
+              cursor === undefined
+                ? { kind: "targets", operationId: props.receipt.operationId }
+                : { kind: "targets", operationId: props.receipt.operationId, cursor },
+          },
+        })
+      : null,
+  );
+  const pageData = targetsPage.data?.kind === "targets" ? targetsPage.data : null;
+  const targets = pageData === null ? extraTargets : [...extraTargets, ...pageData.targets];
+  const summary = threadTaskReceiptSummaryLabel(props.receipt, messages);
+  const kindLabel = props.receipt.selectionKind === "all" ? gt("Stop all") : gt("Task stop");
+
+  const header = (
+    <View className="flex-row items-center justify-between gap-2">
+      <View className="min-w-0 flex-1 gap-0.5">
+        <Text className="font-t3-medium text-xs text-foreground">{kindLabel}</Text>
+        <Text className="text-xs text-foreground-muted">{summary}</Text>
+      </View>
+      {props.mode === "direct" ? (
+        <SymbolView
+          name={props.expanded ? "chevron.up" : "chevron.down"}
+          size={11}
+          tintColorClassName="accent-foreground-muted"
+        />
+      ) : null}
+    </View>
+  );
+
+  return (
+    <View className="gap-1.5 border-t border-border-subtle pt-2">
+      {props.mode === "direct" ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: props.expanded }}
+          accessibilityLabel={`${kindLabel}: ${summary}`}
+          onPress={props.onToggle}
+          className="min-h-[44px] justify-center active:opacity-70"
+        >
+          {header}
+        </Pressable>
+      ) : (
+        header
+      )}
+      {props.mode === "direct" && props.expanded ? (
+        <View className="gap-1.5 pl-2">
+          {targetsPage.error !== null ? (
+            <Text className="text-xs text-danger-foreground">{targetsPage.error}</Text>
+          ) : targets.length === 0 && targetsPage.isPending ? (
+            <Text className="text-xs text-foreground-muted">{gt("Loading targets…")}</Text>
+          ) : (
+            targets.map((target) => (
+              <View key={`${target.ordinal}:${target.rowKey}`} className="gap-0.5">
+                <Text className="font-t3-medium text-xs text-foreground">
+                  {threadTaskActionLabel(target.action, messages)}
+                </Text>
+                <Text className="text-xs text-foreground-muted">
+                  {threadTaskOutcomeLabel(target.outcome, messages)}
+                </Text>
+              </View>
+            ))
+          )}
+          {pageData?.cursor !== undefined ? (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={gt("Load more targets")}
+              disabled={targetsPage.isPending}
+              onPress={() => {
+                setExtraTargets((prev) => [...prev, ...pageData.targets]);
+                setCursor(pageData.cursor);
+              }}
+              className="min-h-[44px] self-start justify-center px-2 active:opacity-70"
+            >
+              <Text className="font-t3-medium text-xs text-primary-text">
+                {gt("Load more targets")}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+      ) : null}
+    </View>
+  );
+}

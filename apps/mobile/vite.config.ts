@@ -67,6 +67,7 @@ const reactTests = [
   "src/features/threads/SubagentStopButton.test.tsx",
   "src/features/threads/NativeChildWorkSheet.test.tsx",
   "src/features/threads/ThreadDetailScreen.test.tsx",
+  "src/features/threads/AgentTasksSection.test.tsx",
 ];
 
 const sourceRoot = `${normalizePath(NodeURL.fileURLToPath(new URL("./src", import.meta.url)))}/`;

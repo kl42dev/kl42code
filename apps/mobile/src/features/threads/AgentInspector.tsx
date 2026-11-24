@@ -20,6 +20,7 @@ import { ScreenScrollView } from "../../components/ui/ScreenScrollView";
 import { useDeadlinePassed } from "../../lib/clock";
 import { tryCopyTextWithHaptic } from "../../lib/copyTextWithHaptic";
 import { useLinkedAgentPanel, useMobileAgentPanel } from "./agentPanel.logic";
+import { AgentTasksSection } from "./AgentTasksSection";
 
 function InspectorSection(props: {
   readonly title: string;
@@ -184,10 +185,19 @@ export function AgentInspector({
     setSubmitting(false);
   };
 
+  const tasks = (
+    <AgentTasksSection
+      mode="direct"
+      environmentId={threadRef.environmentId}
+      threadId={threadRef.threadId}
+    />
+  );
+
   return (
     <>
       <AppBar title={gt("Agent")} />
       <AgentInspectorDetails
+        tasks={tasks}
         panel={panel}
         compactAction={
           compaction === "hidden" ? null : (
@@ -208,8 +218,18 @@ export function AgentInspector({
 export function LinkedAgentInspector({ target }: { readonly target: LinkedThreadTarget }) {
   const resolve = useMessages();
   const panel = useLinkedAgentPanel(target);
+  const tasks = (
+    <AgentTasksSection
+      mode="linked"
+      viaEnvironmentId={target.viaEnvironmentId}
+      environmentId={target.environmentId}
+      threadId={target.threadId}
+      environmentLabel={target.label}
+    />
+  );
   return (
     <AgentInspectorDetails
+      tasks={tasks}
       panel={panel}
       connectionNote={linkedAgentPanelNote(target.label, resolve)}
     />
@@ -217,10 +237,12 @@ export function LinkedAgentInspector({ target }: { readonly target: LinkedThread
 }
 
 function AgentInspectorDetails({
+  tasks,
   panel,
   compactAction,
   connectionNote,
 }: {
+  readonly tasks?: ReactNode;
   readonly panel: AgentPanel | null;
   readonly compactAction?: ReactNode;
   readonly connectionNote?: string;
@@ -235,6 +257,7 @@ function AgentInspectorDetails({
       contentContainerClassName="px-4 pb-8"
       className="flex-1 bg-screen"
     >
+      {tasks}
       {rows === null ? (
         <Text className="py-4 text-sm text-foreground-muted">
           {gt("Agent details are unavailable.")}

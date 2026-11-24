@@ -1,0 +1,505 @@
+import { RegistryContext, useAtomValue } from "@effect/atom-react";
+import {
+  initialThreadTasksState,
+  reduceThreadTasks,
+  reduceThreadTasksFixture,
+  selectThreadTasks,
+  type ThreadTaskActionFeedback,
+  type ThreadTasksState,
+} from "@t3tools/client-runtime/state/thread-tasks";
+import {
+  threadTasksFixtures,
+  threadTaskStopReceiptFixtures,
+} from "@t3tools/client-runtime/state/thread-tasks-fixtures";
+import type { AgentPanel } from "@t3tools/client-runtime/state/threads";
+import {
+  EnvironmentId,
+  NodeId,
+  ProviderInstanceId,
+  ScheduledTaskId,
+  type ThreadTaskStopPageV1,
+} from "@t3tools/contracts";
+import { Atom, AtomRegistry } from "effect/reactivity";
+import { act, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+
+const { renderSlot, mocks } = vi.hoisted(() => ({
+  renderSlot: ({ children }: { children?: ReactNode }) => children,
+  mocks: {
+    navigate: vi.fn(),
+    dispatch: vi.fn(),
+    openThread: vi.fn(),
+    startScheduleById: vi.fn(),
+    connectLinked: vi.fn(),
+    applyTaskAction: vi.fn(),
+    canAct: true,
+    pending: false,
+    feedback: null as ThreadTaskActionFeedback | null,
+    receiptPages: [] as Array<unknown>,
+    receiptResponse: null as ThreadTaskStopPageV1 | null,
+    inspectedSubagentIds: [] as Array<string>,
+    directTasksRenderCount: 0,
+    linkedTasksRenderCount: 0,
+    capabilities: { repositoryIdentity: false, threadStop: true } as Record<string, boolean>,
+  },
+}));
+
+const directStateAtom = Atom.make<ThreadTasksState>(initialThreadTasksState).pipe(Atom.keepAlive);
+const linkedStateAtom = Atom.make<ThreadTasksState>(initialThreadTasksState).pipe(Atom.keepAlive);
+const directPanelAtom = Atom.make<AgentPanel | null>(null).pipe(Atom.keepAlive);
+const linkedPanelAtom = Atom.make<AgentPanel | null>(null).pipe(Atom.keepAlive);
+
+vi.mock("react-native", () => ({
+  View: renderSlot,
+  ScrollView: renderSlot,
+  useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }),
+  Pressable: ({
+    children,
+    onPress,
+    disabled,
+    accessibilityLabel,
+  }: {
+    children?: ReactNode;
+    onPress?: () => void;
+    disabled?: boolean;
+    accessibilityLabel?: string;
+  }) => (
+    <button aria-label={accessibilityLabel} disabled={disabled} onClick={onPress}>
+      {children}
+    </button>
+  ),
+}));
+vi.mock("@react-navigation/native", () => ({
+  StackActions: { push: (name: string, params: unknown) => ({ type: "PUSH", name, params }) },
+  useNavigation: () => ({ navigate: mocks.navigate, dispatch: mocks.dispatch }),
+}));
+vi.mock("../../components/ui/AppBar", () => ({ AppBar: () => null }));
+vi.mock("../../components/ui/AppActivityIndicator", () => ({ AppActivityIndicator: () => null }));
+vi.mock("../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
+vi.mock("../../components/ui/AppText", () => ({ AppText: renderSlot }));
+vi.mock("../../components/ui/ScreenScrollView", () => ({ ScreenScrollView: renderSlot }));
+vi.mock("../../components/ui/Dialog", () => ({ alert: vi.fn(), confirm: vi.fn() }));
+vi.mock("../../components/ui/IconButton", () => ({
+  IconButton: ({
+    accessibilityLabel,
+    onPress,
+  }: {
+    accessibilityLabel: string;
+    onPress: () => void;
+  }) => (
+    <button aria-label={accessibilityLabel} onClick={onPress}>
+      {accessibilityLabel}
+    </button>
+  ),
+}));
+vi.mock("../../components/ui/Button", () => ({
+  Button: ({
+    label,
+    disabled,
+    onPress,
+  }: {
+    label: string;
+    disabled?: boolean;
+    onPress: () => void;
+  }) => (
+    <button disabled={disabled} onClick={onPress}>
+      {label}
+    </button>
+  ),
+}));
+vi.mock("../../lib/clock", () => ({ useDeadlinePassed: () => false }));
+vi.mock("../../lib/copyTextWithHaptic", () => ({ tryCopyTextWithHaptic: async () => true }));
+vi.mock("./use-visible-second-clock", () => ({
+  useVisibleSecondClock: () => Date.UTC(2026, 0, 1, 10, 5, 0),
+}));
+vi.mock("./useOpenLinkedThread", () => ({ useOpenLinkedThread: () => mocks.openThread }));
+vi.mock("./threadMessageJump", () => ({ requestThreadMessageJump: vi.fn() }));
+vi.mock("../layout/workspace-inspector-sheet", async () => {
+  const { createContext } = await import("react");
+  return {
+    InspectorSheetContext: createContext<((then?: () => void) => void) | null>(null),
+  };
+});
+vi.mock("../settings/scheduled-task-editor-state", () => ({
+  startScheduledTaskEditorById: mocks.startScheduleById,
+}));
+vi.mock("./NativeChildWorkSheet", () => ({
+  NativeChildWorkSheet: ({ subagentId, onClose }: { subagentId?: string; onClose: () => void }) => {
+    if (subagentId) mocks.inspectedSubagentIds.push(subagentId);
+    return (
+      <div data-testid="native-child-sheet">
+        Inspecting {subagentId}
+        <button onClick={onClose}>Close inspect</button>
+      </div>
+    );
+  },
+}));
+vi.mock("../../state/entities", () => ({
+  useEnvironmentServerConfig: () => ({
+    environment: { label: "Local Mac", capabilities: mocks.capabilities },
+  }),
+}));
+vi.mock("../../state/use-remote-environment-registry", () => ({
+  useSavedRemoteConnection: () => ({ environmentLabel: "Local Mac" }),
+}));
+vi.mock("../../state/linkedThread", () => ({
+  useConnectLinkedEnvironment: () => ({
+    state: { phase: "idle" },
+    connect: mocks.connectLinked,
+  }),
+}));
+vi.mock("../../state/query", () => ({
+  useEnvironmentQuery: (atom: { page?: unknown } | null) => {
+    if (atom !== null) mocks.receiptPages.push(atom.page);
+    return {
+      data: atom === null ? null : mocks.receiptResponse,
+      error: null,
+      isPending: false,
+      refresh: vi.fn(),
+    };
+  },
+}));
+vi.mock("../../state/threadTasks", () => ({
+  threadTasksEnvironment: {
+    receiptPage: (input: { input: { page: unknown } }) => ({ page: input.input.page }),
+  },
+  useDirectThreadTasks: (target: unknown) => {
+    const state = useAtomValue(directStateAtom);
+    if (target !== null) mocks.directTasksRenderCount += 1;
+    const effective = target === null ? initialThreadTasksState : state;
+    return { state: effective, view: selectThreadTasks(effective) };
+  },
+  useLinkedThreadTasks: (target: unknown) => {
+    const state = useAtomValue(linkedStateAtom);
+    if (target !== null) mocks.linkedTasksRenderCount += 1;
+    const effective = target === null ? initialThreadTasksState : state;
+    return { state: effective, view: selectThreadTasks(effective) };
+  },
+  useThreadTaskActionPermission: () => mocks.canAct,
+  useThreadTaskActionPending: () => mocks.pending,
+  useThreadTaskActionFeedback: () => mocks.feedback,
+  useApplyThreadTaskAction: () => mocks.applyTaskAction,
+}));
+vi.mock("./agentPanel.logic", () => ({
+  useMobileAgentPanel: () => ({
+    panel: useAtomValue(directPanelAtom),
+    compactTarget: null,
+  }),
+  useLinkedAgentPanel: () => useAtomValue(linkedPanelAtom),
+}));
+
+import { InspectorSheetContext } from "../layout/workspace-inspector-sheet";
+import { AgentInspector, LinkedAgentInspector } from "./AgentInspector";
+import { AgentTasksSection } from "./AgentTasksSection";
+
+let root: Root;
+let container: HTMLDivElement;
+let registry: AtomRegistry.AtomRegistry;
+
+function buttonByLabel(pattern: string | RegExp) {
+  return Array.from(container.querySelectorAll("button")).find((el) => {
+    const text = el.getAttribute("aria-label") ?? el.textContent ?? "";
+    return typeof pattern === "string"
+      ? text === pattern || el.textContent === pattern
+      : pattern.test(text);
+  });
+}
+
+beforeEach(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  container = document.createElement("div");
+  root = createRoot(container);
+  registry = AtomRegistry.make();
+  registry.set(directStateAtom, reduceThreadTasksFixture(threadTasksFixtures.local));
+  registry.set(linkedStateAtom, reduceThreadTasksFixture(threadTasksFixtures.linked));
+  registry.set(directPanelAtom, null);
+  registry.set(linkedPanelAtom, null);
+  mocks.navigate.mockReset();
+  mocks.dispatch.mockReset();
+  mocks.openThread.mockReset();
+  mocks.startScheduleById.mockReset();
+  mocks.connectLinked.mockReset();
+  mocks.applyTaskAction.mockReset();
+  mocks.applyTaskAction.mockResolvedValue({ kind: "skipped" });
+  mocks.canAct = true;
+  mocks.pending = false;
+  mocks.feedback = null;
+  mocks.receiptPages.length = 0;
+  mocks.receiptResponse = null;
+  mocks.inspectedSubagentIds.length = 0;
+  mocks.directTasksRenderCount = 0;
+  mocks.linkedTasksRenderCount = 0;
+  mocks.capabilities = { repositoryIdentity: false, threadStop: true };
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  registry.dispose();
+});
+
+describe("AgentTasksSection fixtures and interactions", () => {
+  it("renders local fixture rows, hold Stop all, OMP inspection (actionable + read-only), schedule edit, and receipt paging", async () => {
+    const closeSheet = vi.fn((then?: () => void) => then?.());
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <InspectorSheetContext value={closeSheet}>
+            <AgentTasksSection
+              mode="direct"
+              environmentId={threadTasksFixtures.local.owner.environmentId}
+              threadId={threadTasksFixtures.local.owner.threadId}
+            />
+          </InspectorSheetContext>
+        </RegistryContext.Provider>,
+      ),
+    );
+
+    expect(container.textContent).toContain("Tasks");
+    expect(container.textContent).toContain("14");
+    expect(container.textContent).toContain(
+      "Stop all holds queued messages without deleting them.",
+    );
+    expect(container.textContent).toContain("3 items are not included in Stop all.");
+    expect(container.textContent).toContain("Starting scheduled run…");
+    expect(container.textContent).toContain(
+      "Stopping this subagent also disposes its nested work.",
+    );
+    expect(container.textContent).toContain("Use Stop thread in the composer");
+
+    // Stop all dispatches immediately with captured actionSetStamp (no confirm).
+    await act(async () => buttonByLabel("Stop all")!.click());
+    expect(mocks.applyTaskAction).toHaveBeenCalledWith({
+      environmentId: threadTasksFixtures.local.owner.environmentId,
+      threadId: threadTasksFixtures.local.owner.threadId,
+      selection: expect.objectContaining({ kind: "all" }),
+    });
+
+    // Read-only OMP child exposes Inspect without an exact Stop button.
+    expect(buttonByLabel("Inspect OMP child for inspection")).toBeDefined();
+    expect(buttonByLabel("Stop OMP child for inspection")).toBeUndefined();
+    act(() => buttonByLabel("Inspect OMP child for inspection")!.click());
+    expect(mocks.inspectedSubagentIds).toEqual([NodeId.make("omp-read-only-child")]);
+    act(() => buttonByLabel("Close inspect")!.click());
+
+    // Bound schedule Edit dismisses inspector sheet and starts exact destination editor.
+    act(() => buttonByLabel("Edit schedule Daily review")!.click());
+    expect(closeSheet).toHaveBeenCalledTimes(1);
+    expect(mocks.startScheduleById).toHaveBeenCalledExactlyOnceWith({
+      environmentId: threadTasksFixtures.local.owner.environmentId,
+      environmentLabel: "Local Mac",
+      scheduleId: ScheduledTaskId.make("schedule"),
+    });
+    expect(mocks.navigate).toHaveBeenCalledWith("SettingsScheduledTaskEdit");
+
+    // Recent stops disclosure reads history and expands target breakdown via direct receiptPage.
+    mocks.receiptResponse = threadTaskStopReceiptFixtures.targets;
+    act(() => buttonByLabel("Recent stops")!.click());
+    expect(container.textContent).toContain("1 target changed or was refused");
+    act(() => buttonByLabel(/Stop all: 1 target changed/)!.click());
+    expect(mocks.receiptPages).toContainEqual(expect.objectContaining({ kind: "targets" }));
+    expect(container.textContent).toContain("Changed before stop could run");
+  });
+
+  it("keeps linked and Team Host viewer cuts read-only without OMP inspection or Stop actions", () => {
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="linked"
+            viaEnvironmentId={EnvironmentId.make("env-via")}
+            environmentId={threadTasksFixtures.linked.owner.environmentId}
+            threadId={threadTasksFixtures.linked.owner.threadId}
+            environmentLabel="Remote Mac"
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(container.textContent).toContain("Read-only view on Remote Mac");
+    expect(buttonByLabel("Connect to interact")).toBeDefined();
+    expect(buttonByLabel("Stop all")).toBeUndefined();
+    expect(buttonByLabel("Inspect OMP child for inspection")).toBeUndefined();
+    expect(buttonByLabel("Inspect OMP native child")).toBeUndefined();
+
+    // Team Host viewer cut also exposes no Stop all, no row Stop, and no OMP Inspect.
+    act(() => {
+      registry.set(directStateAtom, reduceThreadTasksFixture(threadTasksFixtures.teamHostViewer));
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={threadTasksFixtures.teamHostViewer.owner.environmentId}
+            threadId={threadTasksFixtures.teamHostViewer.owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      );
+    });
+    expect(buttonByLabel("Stop all")).toBeUndefined();
+    expect(buttonByLabel("Inspect OMP child for inspection")).toBeUndefined();
+    expect(container.textContent).toContain("Schedules · This connection cannot read Tasks here.");
+  });
+
+  it("renders idle empty state, older-server unsupported state, and suspends controls while stale", () => {
+    registry.set(directStateAtom, reduceThreadTasksFixture(threadTasksFixtures.idle));
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={threadTasksFixtures.idle.owner.environmentId}
+            threadId={threadTasksFixtures.idle.owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    expect(container.textContent).toContain("No running or waiting work.");
+    expect(buttonByLabel("Stop all")).toBeUndefined();
+
+    // Stale offline cut retains rows but suspends every action control.
+    const localReady = reduceThreadTasksFixture(threadTasksFixtures.local);
+    const staleOffline = reduceThreadTasks(localReady, {
+      kind: "unavailable",
+      connectionId: "fixture",
+      reason: "offline",
+    });
+    act(() => registry.set(directStateAtom, staleOffline));
+    expect(container.textContent).toContain(
+      "Reconnecting… Actions are paused until Tasks refreshes.",
+    );
+    expect(buttonByLabel("Stop all")).toBeUndefined();
+    expect(buttonByLabel("Stop OMP native child")).toBeUndefined();
+
+    // Older server without Tasks capability renders clear unsupported notice.
+    const unsupported = reduceThreadTasks(
+      reduceThreadTasks(initialThreadTasksState, {
+        kind: "connect",
+        connectionId: "old",
+        owner: threadTasksFixtures.local.owner,
+        mode: "direct",
+        retainCut: false,
+      }),
+      { kind: "unavailable", connectionId: "old", reason: "unsupported" },
+    );
+    act(() => registry.set(directStateAtom, unsupported));
+    expect(container.textContent).toContain("Tasks requires a newer server.");
+  });
+});
+
+function makeAgentPanel(tokens: number, environment: string): AgentPanel {
+  return {
+    session: {
+      title: "Streaming thread",
+      projectPath: "/repo",
+      environment,
+      instanceId: ProviderInstanceId.make("codex"),
+      providerName: "Codex",
+      account: { kind: "unknown" },
+      limits: undefined,
+      status: { kind: "known", value: "active" },
+      backgroundWork: { kind: "known", value: 1 },
+      model: { kind: "known", value: "GPT-5.4" },
+      options: [],
+      nativeSessionId: { kind: "known", value: "sess-1" },
+      selection: null,
+    },
+    context: {
+      window: {
+        kind: "known",
+        value: {
+          usedTokens: tokens,
+          maxTokens: 200_000,
+          autoCompactThreshold: null,
+          remainingTokens: 200_000 - tokens,
+          usedPercentage: Math.round((tokens / 200_000) * 100),
+          remainingPercentage: 100 - Math.round((tokens / 200_000) * 100),
+          updatedAt: "2026-01-01T10:05:00.000Z",
+        },
+      },
+      autoCompactThreshold: null,
+      lastCompaction: { kind: "unknown" },
+      manualCompaction: false,
+    },
+    stats: {
+      totals: {
+        tokens: [{ key: "input", measurement: { kind: "known", value: tokens } }],
+        cost: { kind: "unknown", hasUnpricedTurns: undefined },
+      },
+      lastTurn: {
+        tokens: [{ key: "input", measurement: { kind: "known", value: tokens } }],
+        usageStatus: undefined,
+        cost: { kind: "unknown" },
+        duration: { kind: "known", value: 1_000 },
+        toolUses: { kind: "known", value: 1 },
+      },
+    },
+  };
+}
+
+describe("AgentInspector Tasks availability and streaming isolation", () => {
+  it("keeps Tasks available when Agent details are unavailable and skips Tasks renders during streaming", () => {
+    const threadRef = threadTasksFixtures.local.owner;
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentInspector
+            threadRef={threadRef}
+            projectPath="/repo"
+            compactDisabled={false}
+            onSendCommand={async () => null}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+
+    // Even when panel === null, Tasks renders first and remains interactive above the unavailable notice.
+    expect(container.textContent).toContain("Tasks");
+    expect(container.textContent).toContain("OMP native child");
+    expect(container.textContent).toContain("Agent details are unavailable.");
+    const rendersAfterMount = mocks.directTasksRenderCount;
+    expect(rendersAfterMount).toBe(1);
+
+    // Simulate rapid parent wrapper re-renders (e.g. streaming agent panel updates / compactDisabled changes).
+    for (let chunk = 1; chunk <= 5; chunk += 1) {
+      act(() => {
+        registry.set(directPanelAtom, makeAgentPanel(chunk * 1_000, "Local Mac"));
+      });
+    }
+    // Zero extra renders of AgentTasksSection during streaming updates!
+    expect(mocks.directTasksRenderCount).toBe(rendersAfterMount);
+
+    // Semantic Tasks cut update DOES re-render AgentTasksSection.
+    act(() => {
+      registry.set(directStateAtom, reduceThreadTasksFixture(threadTasksFixtures.idle));
+    });
+    expect(mocks.directTasksRenderCount).toBe(rendersAfterMount + 1);
+    expect(container.textContent).toContain("No running or waiting work.");
+  });
+
+  it("keeps linked Tasks available when projection is unavailable and isolated from linked panel updates", () => {
+    const target = {
+      viaEnvironmentId: EnvironmentId.make("env-via"),
+      environmentId: threadTasksFixtures.linked.owner.environmentId,
+      threadId: threadTasksFixtures.linked.owner.threadId,
+      label: "Remote Mac",
+      title: null,
+    };
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <LinkedAgentInspector target={target} />
+        </RegistryContext.Provider>,
+      ),
+    );
+
+    expect(container.textContent).toContain("Tasks");
+    expect(container.textContent).toContain("Read-only view on Remote Mac");
+    expect(container.textContent).toContain("Agent details are unavailable.");
+    const rendersAfterMount = mocks.linkedTasksRenderCount;
+    expect(rendersAfterMount).toBe(1);
+
+    act(() => {
+      registry.set(linkedPanelAtom, makeAgentPanel(2_000, "Remote Mac"));
+    });
+    expect(mocks.linkedTasksRenderCount).toBe(rendersAfterMount);
+  });
+});
