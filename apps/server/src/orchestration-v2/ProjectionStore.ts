@@ -50,6 +50,7 @@ import type {
   OrchestrationV2ThreadProjection,
   OrchestrationV2TurnItem,
   GuestShareId,
+  ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
@@ -57,6 +58,7 @@ import type {
 } from "@t3tools/contracts";
 import {
   IDLE_COMPACTION_TEXT,
+  clearSessionContextPolicyEvidence,
   idleCompactionOf,
   isQueuedProviderThreadPlaceholder,
   OrchestrationV2AppThreadJson as OrchestrationV2AppThreadJsonSchema,
@@ -1166,12 +1168,28 @@ export function applyToProjection(
       return {
         ...base,
         providerSessions: upsertById(base.providerSessions, event.payload),
+        ...(event.type === "provider-session.attached" ||
+        event.payload.status === "stopped" ||
+        event.payload.status === "error"
+          ? {
+              providerThreads: clearSessionContextPolicyEvidence(
+                base.providerThreads,
+                event.threadId,
+                event.payload.id,
+              ),
+            }
+          : {}),
       };
     case "provider-session.detached":
       return {
         ...base,
         providerSessions: base.providerSessions.filter(
           (session) => session.id !== event.payload.providerSessionId,
+        ),
+        providerThreads: clearSessionContextPolicyEvidence(
+          base.providerThreads,
+          event.threadId,
+          event.payload.providerSessionId,
         ),
       };
     case "provider-thread.updated":
@@ -2491,6 +2509,23 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       { readonly sequence: number; readonly index: TimelineIndex }
     >();
 
+    const clearStoredSessionContextPolicyEvidence = (
+      threadId: ThreadId,
+      sessionId: ProviderSessionId,
+    ) =>
+      sql`
+        UPDATE orchestration_v2_projection_provider_threads
+        SET payload_json = json_remove(
+          payload_json, '$.contextPolicyBinding', '$.contextPolicyNegotiation', '$.contextUsage.policyMeasurement'
+        )
+        WHERE thread_id = ${threadId} AND provider_session_id = ${sessionId}
+          AND (
+            json_type(payload_json, '$.contextPolicyBinding') IS NOT NULL
+            OR json_type(payload_json, '$.contextPolicyNegotiation') IS NOT NULL
+            OR json_type(payload_json, '$.contextUsage.policyMeasurement') IS NOT NULL
+          )
+      `;
+
     const apply: ProjectionStoreV2Shape["apply"] =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(
@@ -2902,6 +2937,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 VALUES (${event.payload.id}, ${event.threadId})
               `;
               }
+              if (
+                event.type === "provider-session.attached" ||
+                event.payload.status === "stopped" ||
+                event.payload.status === "error"
+              ) {
+                yield* clearStoredSessionContextPolicyEvidence(event.threadId, event.payload.id);
+              }
               break;
             }
             case "provider-session.detached": {
@@ -2910,6 +2952,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               WHERE provider_session_id = ${event.payload.providerSessionId}
                 AND thread_id = ${event.threadId}
             `;
+              yield* clearStoredSessionContextPolicyEvidence(
+                event.threadId,
+                event.payload.providerSessionId,
+              );
               break;
             }
             case "provider-thread.updated": {

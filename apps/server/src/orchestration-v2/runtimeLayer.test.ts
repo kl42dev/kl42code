@@ -14,6 +14,7 @@ import {
   CheckpointId,
   CheckpointRef,
   CommandId,
+  type ContextPolicyCapability,
   ContextTransferId,
   EnvironmentId,
   EventId,
@@ -157,6 +158,14 @@ const orchestrationAdapter = {
   instanceId: modelSelection.instanceId,
   driver,
   getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  threadContextPolicy: Effect.succeed({
+    mode: "native",
+    scope: "request",
+    applies: "nextRequest",
+    thresholds: 1,
+    canDisableRoutine: false,
+    limits: { minTokens: 10, maxTokens: 100_000 },
+  } satisfies ContextPolicyCapability),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
   openSession: () => Effect.die("sessions are not used by lifecycle tests"),
 } as ProviderAdapter.ProviderAdapterV2["Service"];
@@ -376,6 +385,100 @@ const layerTest = Layer.mergeAll(
   Layer.provide(layerGitWorkflowTest),
   Layer.provide(layerProjectServiceTest),
   Layer.provide(layerPlatformTest),
+);
+
+it.effect("commits thread context policy as quiet metadata and replays saves and resets", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const threadId = ThreadId.make("quiet-context-policy");
+    const projectId = ProjectId.make("quiet-context-project");
+    yield* seedProject({
+      projectId,
+      title: "Context fixture",
+      workspaceRoot: "/workspace/context",
+      defaultModelSelection: modelSelection,
+      createdAt: DateTime.formatIso(yield* DateTime.now),
+    });
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("context-create"),
+      createdBy: "user",
+      creationSource: "web",
+      threadId,
+      projectId,
+      title: "Context fixture",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+    });
+    const before = yield* store.getThread(threadId);
+    const save = {
+      type: "thread.context-policy.set",
+      commandId: CommandId.make("context-save"),
+      threadId,
+      contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 20_000 } },
+    } as const;
+    const saved = yield* orchestrator.dispatch(save);
+    assert.deepEqual(yield* orchestrator.dispatch(save), { ...saved, replayed: true });
+    assert.deepEqual(yield* store.getThread(threadId), {
+      ...before,
+      contextPolicy: save.contextPolicy,
+      contextPolicyRevision: save.commandId,
+    });
+
+    const noChangeId = CommandId.make("context-same-value");
+    const noChange = yield* orchestrator.dispatch({ ...save, commandId: noChangeId });
+    assert.deepEqual(yield* orchestrator.dispatch({ ...save, commandId: noChangeId }), {
+      ...noChange,
+      replayed: true,
+    });
+    assert.equal(yield* orchestrator.getThreadEventSequence(threadId), saved.sequence);
+    for (const [suffix, contextPolicy] of [
+      ["over-limit", { mode: "threshold", at: { unit: "tokens", value: 100_001 } }],
+      ["off", { mode: "off" }],
+      [
+        "two-markers",
+        {
+          mode: "threshold",
+          at: { unit: "tokens", value: 20_000 },
+          backgroundAt: { unit: "tokens", value: 10_000 },
+        },
+      ],
+    ] as const) {
+      const refusal = yield* orchestrator
+        .dispatch({
+          ...save,
+          commandId: CommandId.make(`context-${suffix}`),
+          contextPolicy,
+        })
+        .pipe(Effect.flip);
+      assert.equal(refusal._tag, "OrchestratorDispatchError");
+    }
+    yield* orchestrator.dispatch({
+      type: "thread.metadata.update",
+      commandId: CommandId.make("context-rename"),
+      threadId,
+      title: "Renamed",
+    });
+    assert.deepInclude(yield* store.getThread(threadId), {
+      contextPolicy: save.contextPolicy,
+      contextPolicyRevision: save.commandId,
+    });
+    const reset = { ...save, commandId: CommandId.make("context-reset"), contextPolicy: null };
+    const cleared = yield* orchestrator.dispatch(reset);
+    assert.deepEqual(yield* orchestrator.dispatch(reset), { ...cleared, replayed: true });
+    assert.equal((yield* store.getThread(threadId)).contextPolicy, undefined);
+    assert.equal((yield* store.getThread(threadId)).contextPolicyRevision, reset.commandId);
+    yield* orchestrator.dispatch({ ...reset, commandId: CommandId.make("context-reset-again") });
+    assert.equal(yield* orchestrator.getThreadEventSequence(threadId), cleared.sequence);
+    for (const id of [save.commandId, noChangeId, reset.commandId]) {
+      assert.deepEqual(yield* outbox.listByCommandId(id), []);
+    }
+  }).pipe(Effect.provide(layerTest)),
 );
 
 const layerLegacyImportTest = Layer.merge(RuntimeLayer.layer, layerProjectionReplayTest).pipe(

@@ -3978,6 +3978,23 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         inputTokens: 16_000,
         outputTokens: 2_000,
         updatedAt: "2026-08-29T12:00:01.000Z",
+        policyMeasurement: {
+          quality: "lowerBound",
+          source: "modelStep",
+          sampleOrdinal: 3,
+          basis: { modelSelection, windowTokens: 200_000 },
+          attachment: {
+            providerSessionId: ProviderSessionId.make("context-measurement-session"),
+            providerThreadId,
+            nativeThreadId: "native-context-measurement",
+            generation: "context-attachment-generation",
+          },
+          boundary: {
+            runId: RunId.make("context-measurement-run"),
+            attemptId: RunAttemptId.make("context-measurement-attempt"),
+            providerTurnId,
+          },
+        },
       } as const;
 
       yield* projectionStore.apply({
@@ -4014,7 +4031,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         id: providerTurnId,
         providerThreadId,
         nodeId,
-        runAttemptId: null,
+        runAttemptId: replacementUsage.policyMeasurement.boundary.attemptId,
         nativeTurnRef: null,
         ordinal: 1,
         status: "running" as const,
@@ -9587,6 +9604,42 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           occurredAt: now,
           payload: session,
         });
+        const nativeThreadId = `native-context-${suffix}`;
+        const providerThreadId = ProviderThreadId.make(nativeThreadId);
+        yield* projectionStore.apply({
+          id: EventId.make(`event:projection-shared-provider-session:${suffix}-context`),
+          type: "provider-thread.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: providerThreadId,
+            driver,
+            providerInstanceId,
+            providerSessionId,
+            appThreadId: threadId,
+            ownerNodeId: null,
+            nativeThreadRef: { driver, nativeId: nativeThreadId, strength: "strong" },
+            nativeConversationHeadRef: null,
+            status: "idle",
+            firstRunOrdinal: null,
+            lastRunOrdinal: null,
+            handoffIds: [],
+            forkedFrom: null,
+            contextPolicyBinding: {
+              key: { source: "baseline" },
+              basis: { modelSelection },
+              attachment: {
+                providerSessionId,
+                providerThreadId,
+                nativeThreadId,
+                generation: "live-fixture",
+              },
+              result: { status: "applied", target: { mode: "defaults" } },
+            },
+            createdAt: now,
+            updatedAt: now,
+          },
+        });
       }
 
       assert.deepEqual(
@@ -9631,6 +9684,15 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       assert.lengthOf(
         (yield* projectionStore.getThreadProjection(secondThreadId)).providerSessions,
         1,
+      );
+      assert.isUndefined(
+        (yield* projectionStore.getThreadProjection(firstThreadId)).providerThreads[0]
+          ?.contextPolicyBinding,
+      );
+      assert.equal(
+        (yield* projectionStore.getThreadProjection(secondThreadId)).providerThreads[0]
+          ?.contextPolicyBinding?.attachment.generation,
+        "live-fixture",
       );
     }),
   );

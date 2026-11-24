@@ -267,6 +267,7 @@ export const make = Effect.gen(function* () {
       usagePriceOverrides: true,
       usageModelAliases: true,
       threadUsageTotals: true,
+      threadContextPolicy: true,
       threadPinning: true,
       threadPinReorder: true,
       threadActiveReorder: true,

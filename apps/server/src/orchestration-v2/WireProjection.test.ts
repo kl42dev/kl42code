@@ -2,6 +2,7 @@ import {
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
+  CommandId,
   MessageId,
   ContextHandoffId,
   ProviderSessionId,
@@ -19,6 +20,8 @@ import {
   type OrchestrationV2ThreadStreamItem,
   OrchestrationV2TurnItem,
   OrchestrationV2TurnItemJson,
+  OrchestrationV2AppThreadJson,
+  OrchestrationV2RpcSchemas,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
@@ -115,7 +118,9 @@ describe("orchestration V2 wire projection", () => {
         projectId: ProjectId.make("project-shell-budget"),
         title: "Shell payload budget",
         providerInstanceId: ProviderInstanceId.make("codex"),
-        modelSelection: null,
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "fixture" },
+        contextPolicy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 6425 } },
+        contextPolicyRevision: CommandId.make("set-context"),
         runtimeMode: "full-access",
         interactionMode: "default",
         branch: null,
@@ -132,6 +137,7 @@ describe("orchestration V2 wire projection", () => {
         archivedAt: null,
         settledOverride: null,
         settledAt: null,
+        lastVisitedAt: null,
         deletedAt: null,
       },
       runs: [],
@@ -156,7 +162,52 @@ describe("orchestration V2 wire projection", () => {
     const shell = threadShellFromProjection(projection);
 
     expect(shell.latestVisibleMessage).toBeNull();
+    expect(shell).not.toHaveProperty("contextPolicy");
+    expect(shell).not.toHaveProperty("contextPolicyRevision");
     expect(JSON.stringify(shell).length).toBeLessThan(2_000);
+
+    const codec = OrchestrationV2RpcSchemas.subscribeThread.output;
+    const item = {
+      kind: "event",
+      sequence: 1,
+      event: projectDomainEventForWire({
+        id: EventId.make("set-context-event"),
+        type: "thread.metadata-updated",
+        threadId,
+        occurredAt: now,
+        payload: projection.thread,
+      }),
+    } as const;
+    const encoded = Schema.encodeSync(codec)(item);
+    expect(Schema.decodeSync(codec)(encoded)).toEqual(item);
+    const legacyThread = OrchestrationV2AppThreadJson.mapFields(
+      ({ contextPolicy: _policy, contextPolicyRevision: _revision, ...legacy }) => legacy,
+    );
+    const legacyItem = Schema.Struct({
+      kind: Schema.Literal("event"),
+      sequence: Schema.Number,
+      event: Schema.Struct({
+        type: Schema.Literal("thread.metadata-updated"),
+        payload: legacyThread,
+      }),
+    });
+    const legacy = Schema.decodeUnknownSync(legacyItem)(encoded);
+    expect(legacy.event.payload.id).toBe(threadId);
+    expect(legacy.event.payload).not.toHaveProperty("contextPolicy");
+    const legacyWire = Schema.encodeSync(legacyItem)(legacy);
+    expect(
+      Schema.decodeSync(codec)({
+        kind: item.kind,
+        sequence: item.sequence,
+        event: {
+          id: item.event.id,
+          type: legacyWire.event.type,
+          threadId,
+          occurredAt: DateTime.formatIso(now),
+          payload: legacyWire.event.payload,
+        },
+      }),
+    ).toMatchObject({ event: { type: "thread.metadata-updated" } });
   });
 
   it("omits even small dynamic tool results while retaining input", () => {

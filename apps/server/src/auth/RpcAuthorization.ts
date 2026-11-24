@@ -396,6 +396,7 @@ const trustedOperatorCommands = new Set<OrchestrationV2Command["type"]>([
   "thread.runtime-mode.set",
   "thread.interaction-mode.set",
   "thread.model-selection.set",
+  "thread.context-policy.set",
   "provider.switch",
   "provider-session.detach",
   "message.dispatch",
