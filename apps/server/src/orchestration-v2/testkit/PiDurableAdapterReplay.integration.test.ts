@@ -58,6 +58,7 @@ import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import { serveHost } from "../../../../../packages/provider-pi-durable/src/host/main.ts";
 import { makeManagedRuntime } from "../../../../../packages/provider-pi-durable/src/host/models.ts";
@@ -72,6 +73,7 @@ import { makePiDurableCodingSessionRuntime } from "../../provider/piDurableSessi
 import { stagePiDurableToolImage } from "../../provider/piDurableAttachments.ts";
 import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
 import { ProjectionStoreV2 } from "../ProjectionStore.ts";
+import { ProviderSessionManagerV2 } from "../ProviderSessionManager.ts";
 import * as Orchestrator from "../Orchestrator.ts";
 import { EffectOutboxV2 } from "../EffectOutbox.ts";
 import { OrchestrationEffectWorkerV2 } from "../EffectWorker.ts";
@@ -435,6 +437,10 @@ function replayPeer(
     | "create-before"
     | "create-after"
     | "wait-reply"
+    | "wait-crash"
+    | "wait-rotated"
+    | "wait-closed"
+    | "wait-revoked"
     | "absent"
     | "image",
   verifyImageReservation: (input: StageToolImage, effectId: string) => Promise<void>,
@@ -454,6 +460,8 @@ function replayPeer(
   let disconnected = false;
   let wait: PiDurableWaitV1 | undefined;
   let savedDecision: PiDurableDecisionV1 | undefined;
+  let decisionLinkAvailable = true;
+  let controllerGeneration = 1;
   const decisionDeliveries: string[] = [];
   let receipt: Extract<PiDurableSessionResult, { method: "submit" }>["receipt"] | undefined;
   let subscriptionId: string | undefined;
@@ -497,10 +505,9 @@ function replayPeer(
               })),
             }
           : frame.body;
-    const cursor =
-      loss === "wait-reply"
-        ? { ...frame.cursor, sequence: frame.cursor.sequence + 1 }
-        : frame.cursor;
+    const cursor = loss.startsWith("wait-")
+      ? { ...frame.cursor, sequence: frame.cursor.sequence + 1 }
+      : frame.cursor;
     for (const listener of listeners) listener({ ...frame, cursor, body, binding, subscriptionId });
   }
 
@@ -583,7 +590,7 @@ function replayPeer(
           deliveryId: identity.deliveryId,
           identity,
         };
-        if (loss === "wait-reply") {
+        if (loss.startsWith("wait-")) {
           const native = {
             environmentId: EnvironmentId.make("replay-environment"),
             instanceId: modelSelection.instanceId,
@@ -646,18 +653,22 @@ function replayPeer(
         return { method: "lookup-admission", receipt: receipt ?? null };
       case "lookup-decision":
         assert.deepEqual(command.body.wait, wait);
+        if (!decisionLinkAvailable) throw new HostError({ code: "closed" });
         return {
           method: "lookup-decision",
           outcome:
-            savedDecision === undefined
-              ? { kind: "absent" }
-              : { kind: "receipt", decision: savedDecision, outcome: "applied" },
+            loss === "wait-closed" || loss === "wait-revoked"
+              ? { kind: loss === "wait-closed" ? "closed" : "revoked" }
+              : savedDecision === undefined
+                ? { kind: "absent" }
+                : { kind: "receipt", decision: savedDecision, outcome: "applied" },
         };
       case "deliver-decision":
         assert.deepEqual(command.body.wait, wait);
-        assert.equal(command.body.authorityGeneration, 1);
+        assert.equal(command.body.authorityGeneration, controllerGeneration);
         decisionDeliveries.push(command.body.decision.decisionId);
         savedDecision = command.body.decision;
+        if (loss === "wait-rotated") decisionLinkAvailable = false;
         throw new HostError({ code: "timeout" });
       case "unsubscribe":
         return { method: "unsubscribe" };
@@ -723,6 +734,9 @@ function replayPeer(
   };
   const peer: PiDurablePeer = {
     ...base,
+    get generation() {
+      return controllerGeneration;
+    },
     isClosed: () => disconnected,
     closed: closed.promise,
     request: async (command) => {
@@ -744,6 +758,10 @@ function replayPeer(
       disconnected = true;
       listeners.clear();
       closed.resolve();
+    },
+    reconnectDecisions(generation: number) {
+      controllerGeneration = generation;
+      decisionLinkAvailable = true;
     },
     called,
     creations,
@@ -767,6 +785,10 @@ it.effect.each([
   ["offline-text", "create-before"],
   ["offline-text", "create-after"],
   ["offline-text", "wait-reply"],
+  ["offline-text", "wait-crash"],
+  ["offline-text", "wait-rotated"],
+  ["offline-text", "wait-closed"],
+  ["offline-text", "wait-revoked"],
   ["offline-text", "absent"],
   ["offline-text", "image"],
 ] as const)("replays %s with %s through the outbox and ingestion", ([name, loss]) =>
@@ -806,6 +828,7 @@ it.effect.each([
     const {
       connect,
       disconnect,
+      reconnectDecisions,
       called,
       creations,
       decisionDeliveries,
@@ -910,26 +933,27 @@ it.effect.each([
       const first = yield* checkpoint(1);
       const createCut = loss === "create-before" || loss === "create-after";
       const manualReclaim = createCut || loss === "absent";
-      const capturedTerminal = manualReclaim
-        ? yield* orchestrator.streamStoredEvents.pipe(
-            Stream.filter(
-              ({ event }) => event.type === "run.updated" && event.payload.status === "waiting",
-            ),
-            Stream.runHead,
-            Effect.forkScoped({ startImmediately: true }),
-          )
-        : undefined;
-      const pendingWait =
-        loss === "wait-reply"
+      const manualDecision = loss.startsWith("wait-") && loss !== "wait-reply";
+      const capturedTerminal =
+        manualReclaim || (manualDecision && loss !== "wait-rotated")
           ? yield* orchestrator.streamStoredEvents.pipe(
               Stream.filter(
-                ({ event }) =>
-                  event.type === "runtime-request.updated" && event.payload.status === "pending",
+                ({ event }) => event.type === "run.updated" && event.payload.status === "waiting",
               ),
               Stream.runHead,
               Effect.forkScoped({ startImmediately: true }),
             )
           : undefined;
+      const pendingWait = loss.startsWith("wait-")
+        ? yield* orchestrator.streamStoredEvents.pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "runtime-request.updated" && event.payload.status === "pending",
+            ),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          )
+        : undefined;
       const compacted = loss === "compact" ? yield* checkpoint(2) : undefined;
       for (const step of fixture.steps) {
         if (step.type !== "dispatch") continue;
@@ -937,7 +961,7 @@ it.effect.each([
         if (step.command.type === "message.dispatch" && step.command.text === prompt) {
           const state = yield* orchestrator.getThreadProjection(step.command.threadId);
           const effectId = `effect:${step.command.commandId}:provider-turn.start:${state.runs[0]!.id}`;
-          if (loss === "connection" || manualReclaim) {
+          if (loss === "connection" || manualReclaim || manualDecision) {
             yield* worker.drain();
           } else {
             yield* outbox.awaitSettled(effectId);
@@ -1021,12 +1045,117 @@ it.effect.each([
         const reply = yield* orchestrator.dispatch(command);
         assert.isTrue(reply.replayed);
         const responseEffectId = `effect:${command.commandId}:runtime-request.respond:${command.requestId}`;
-        yield* outbox.awaitSettled(responseEffectId);
         const saved = yield* sink.getPiDurableWait(parked.threadId, parked.payload.id);
-        assert.equal(saved?.decision?.responseEffectId, responseEffectId);
-        assert.deepEqual(decisionDeliveries, [saved?.decision?.decisionId]);
+        assert.isDefined(saved?.decision);
+        assert.equal(saved.decision.responseEffectId, responseEffectId);
+        const owner = { epoch, controllerGeneration: 1 };
+        if (loss === "wait-crash") {
+          const workerId = "decision-worker-before-crash";
+          const claimed = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
+          assert.equal(claimed.id, responseEffectId);
+          assert.isTrue(
+            yield* sink.authorizePiDurableDecision(
+              {
+                effectId: responseEffectId,
+                workerId,
+                attemptCount: claimed.attemptCount,
+              },
+              owner,
+            ),
+          );
+          yield* outbox.reconcileAfterProcessLoss;
+          assert.equal((yield* sink.getPiDurableDelivery(responseEffectId))?.fence, "recovery");
+          const peer = yield* connect();
+          const { outcome } = yield* Effect.promise(() =>
+            peer.request({
+              method: "lookup-decision",
+              body: { wait: saved.wait, decision: saved.decision! },
+            }),
+          );
+          assert.equal(outcome.kind, "absent");
+          const release = {
+            effectId: responseEffectId,
+            binding: saved.wait.binding,
+            previousOwner: owner,
+            owner,
+          };
+          assert.isFalse(
+            yield* sink.releasePiDurableDelivery({
+              ...release,
+              proof: { kind: "absent", fingerprint: "0".repeat(64) },
+            }),
+          );
+          assert.isTrue(
+            yield* sink.releasePiDurableDelivery({
+              ...release,
+              proof: { kind: "absent", fingerprint: saved.decision.digest },
+            }),
+          );
+        }
+        if (manualDecision) yield* worker.drain();
+        if (loss === "wait-rotated") {
+          assert.equal((yield* sink.getPiDurableDelivery(responseEffectId))?.fence, "recovery");
+          const sql = yield* SqlClient.SqlClient;
+          reconnectDecisions(2);
+          yield* sql`UPDATE orchestration_v2_pi_durable_deliveries SET controller_generation = 2 WHERE effect_id = ${saved.runEffectId}`;
+          const capability = parked.payload.responseCapability;
+          if (capability.type !== "live") throw new Error("Expected live capability");
+          const sessions = yield* ProviderSessionManagerV2;
+          const session = Option.getOrThrow(yield* sessions.get(capability.providerSessionId));
+          assert.isDefined(session.deliverPiDurableDecision);
+          const proof = yield* session.deliverPiDurableDecision({
+            wait: saved.wait,
+            decision: saved.decision,
+            authorize: () => Effect.die("A recorded receipt must not require a send grant"),
+          });
+          assert.equal(proof.owner.controllerGeneration, 2);
+          assert.equal(proof.outcome.kind, "receipt");
+          if (proof.outcome.kind !== "receipt") throw new Error("Expected the lost receipt");
+          const settlement = {
+            owner: proof.owner,
+            decision: saved.decision,
+            outcome: proof.outcome,
+          };
+          assert.isTrue(
+            Exit.isFailure(
+              yield* Effect.exit(
+                sink.settlePiDurableDecision({
+                  ...settlement,
+                  outcome: {
+                    ...proof.outcome,
+                    decision: { ...saved.decision, digest: "0".repeat(64) },
+                  },
+                }),
+              ),
+            ),
+          );
+          assert.isTrue(yield* sink.settlePiDurableDecision(settlement));
+          assert.isFalse(yield* sink.settlePiDurableDecision(settlement));
+          assert.isTrue(
+            Exit.isFailure(
+              yield* Effect.exit(sink.settlePiDurableDecision({ ...settlement, owner })),
+            ),
+          );
+          assert.deepEqual(decisionDeliveries, [saved.decision.decisionId]);
+          assert.equal(Option.getOrThrow(yield* outbox.get(responseEffectId)).status, "succeeded");
+          return;
+        }
+        if (!manualDecision) yield* outbox.awaitSettled(responseEffectId);
+        assert.deepEqual(
+          decisionDeliveries,
+          loss === "wait-closed" || loss === "wait-revoked" ? [] : [saved.decision.decisionId],
+        );
         assert.equal((yield* sink.getPiDurableDelivery(responseEffectId))?.phase, "terminal");
+        const reconciled = yield* sink.getPiDurableWait(parked.threadId, parked.payload.id);
+        assert.equal(
+          reconciled?.outcome?.kind,
+          loss === "wait-closed" ? "closed" : loss === "wait-revoked" ? "revoked" : "receipt",
+        );
         finishAdmittedTurn();
+        if (manualDecision) {
+          yield* Fiber.join(capturedTerminal!);
+          yield* worker.drain();
+        }
       }
       if (loss === "host-stop") {
         const threadId = fixture.projectionThreadIds[0]!;
@@ -1235,13 +1364,17 @@ it.effect.each([
       );
     }).pipe(
       Effect.provide(
-        layerProviderReplay(scenario, harness, {
-          runEffectWorker:
-            loss !== "connection" &&
-            loss !== "create-before" &&
-            loss !== "create-after" &&
-            loss !== "absent",
-        }),
+        Layer.merge(
+          SqlitePersistence.layerMemory,
+          layerProviderReplay(scenario, harness, {
+            runEffectWorker:
+              loss !== "connection" &&
+              loss !== "create-before" &&
+              loss !== "create-after" &&
+              loss !== "absent" &&
+              !(loss.startsWith("wait-") && loss !== "wait-reply"),
+          }),
+        ),
       ),
       provideDeterministicTestRuntime,
     );

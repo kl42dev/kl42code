@@ -94,6 +94,7 @@ export const layer: Layer.Layer<
               requestId: input.requestId,
             });
             if (stored?.decision?.responseEffectId !== claim.effectId) return yield* unavailable;
+            if (stored.outcome !== undefined) return;
             const session = yield* sessions.get(input.providerSessionId);
             if (
               Option.isNone(session) ||
@@ -118,12 +119,12 @@ export const layer: Layer.Layer<
                 ),
             });
             if (
-              outcome.kind !== "receipt" ||
-              outcome.decision.responseEffectId !== claim.effectId ||
-              outcome.decision.digest !== stored.decision.digest
+              outcome.kind !== "receipt" &&
+              outcome.kind !== "closed" &&
+              outcome.kind !== "revoked"
             )
               return yield* unavailable;
-            yield* sink.settlePiDurableDecision({ owner, outcome });
+            yield* sink.settlePiDurableDecision({ owner, decision: stored.decision, outcome });
             return;
           }
           const request = yield* projections.getRuntimeRequest(input.threadId, input.requestId);

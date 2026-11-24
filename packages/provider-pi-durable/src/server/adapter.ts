@@ -1992,31 +1992,25 @@ export const makePiDurableSessionRuntime = Object.assign(
         resource === undefined ||
         owner === undefined ||
         nativeBindingId(wait.binding) !== nativeBindingId(resource.binding) ||
-        wait.instanceId !== instanceId ||
-        active?.turn.attemptId !== wait.attemptId ||
-        active.turn.runId !== wait.runId ||
-        !(yield* authorize(owner))
+        wait.instanceId !== instanceId
       ) {
         return yield* new core.ProviderAdapterRuntimeRequestResponseError({
           driver,
           requestId: wait.requestId,
         });
       }
-      return yield* hostRequest(async () => {
-        const body = { wait, decision };
-        const lookup = () => resource.peer.request({ method: "lookup-decision", body });
-        const prior = (await lookup()).outcome;
-        if (prior.kind !== "absent") return { owner, outcome: prior };
-        try {
-          const { outcome } = await resource.peer.request({
+      const body = { wait, decision };
+      const lookup = hostRequest(() => resource.peer.request({ method: "lookup-decision", body }));
+      return yield* Effect.gen(function* () {
+        const { outcome: prior } = yield* lookup;
+        if (prior.kind !== "absent" || !(yield* authorize(owner))) return { owner, outcome: prior };
+        const { outcome } = yield* hostRequest(() =>
+          resource.peer.request({
             method: "deliver-decision",
             body: { ...body, authorityGeneration: owner.controllerGeneration },
-          });
-          return { owner, outcome };
-        } catch {
-          const { outcome } = await lookup();
-          return { owner, outcome };
-        }
+          }),
+        ).pipe(Effect.catch(() => lookup));
+        return { owner, outcome };
       }).pipe(
         Effect.mapError(
           (cause) =>

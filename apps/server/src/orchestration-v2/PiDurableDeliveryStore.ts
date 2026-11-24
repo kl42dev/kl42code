@@ -354,7 +354,22 @@ export const releaseDelivery = Effect.fn("PiDurableDeliveryStore.releaseDelivery
         : !matchesOwner(row, input.previousOwner))
     )
       return false;
-    if (input.proof.kind === "never-authorized") {
+    if (row.operation === "decision") {
+      const target = yield* getDecisionTarget(row, input.owner);
+      if (
+        target === undefined ||
+        target.parent_phase !== "admitted" ||
+        target.receipt_json !== null
+      )
+        return false;
+      if (input.proof.kind === "never-authorized") {
+        if (row.phase !== "reserved") return false;
+      } else if (
+        row.phase !== "may-have-sent" ||
+        (yield* decodeDecision(target.decision_json)).digest !== input.proof.fingerprint
+      )
+        return false;
+    } else if (input.proof.kind === "never-authorized") {
       if (row.phase !== "reserved" || row.envelope_json !== null) return false;
     } else {
       if (row.phase !== "may-have-sent" || row.envelope_json === null) return false;
@@ -375,7 +390,7 @@ export const releaseDelivery = Effect.fn("PiDurableDeliveryStore.releaseDelivery
         SELECT 1 FROM orchestration_v2_projection_runs WHERE run_id = ${row.run_id}
           AND thread_id = ${row.thread_id}
           AND json_extract(payload_json, '$.activeAttemptId') = ${row.attempt_id}
-          AND status IN ('starting', 'running')
+          AND ${row.operation === "decision" ? sql`status IN ('running', 'waiting')` : sql`status IN ('starting', 'running')`}
       )
       AND NOT EXISTS (
         SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds WHERE provider_instance_id = ${row.instance_id}
@@ -663,6 +678,7 @@ const decodeWait = Schema.decodeEffect(WaitJson);
 const encodeDecision = Schema.encodeEffect(DecisionJson);
 const decodeDecision = Schema.decodeEffect(DecisionJson);
 const encodeDecisionResult = Schema.encodeEffect(DecisionResultJson);
+const decodeDecisionResult = Schema.decodeEffect(DecisionResultJson);
 
 export const registerWait = Effect.fn("PiDurableDeliveryStore.registerWait")(function* (
   boundary: PiDurableUnitBoundary,
@@ -702,18 +718,20 @@ export const getWait = Effect.fn("PiDurableDeliveryStore.getWait")(function* (
     readonly wait_json: string;
     readonly run_effect_id: string;
     readonly decision_json: string | null;
+    readonly receipt_json: string | null;
   }>`
-    SELECT wait.wait_json, wait.run_effect_id, wait.decision_json
+    SELECT wait.wait_json, wait.run_effect_id, wait.decision_json, wait.receipt_json
     FROM orchestration_v2_pi_durable_waits AS wait
     JOIN orchestration_v2_pi_durable_deliveries AS delivery ON delivery.effect_id = wait.run_effect_id
     WHERE wait.request_id = ${requestId} AND delivery.thread_id = ${threadId}
   `.pipe(NodeSqliteClient.readOnly);
   if (rows[0] === undefined) return undefined;
-  const { wait_json, run_effect_id, decision_json } = rows[0];
+  const { wait_json, run_effect_id, decision_json, receipt_json } = rows[0];
   return {
     wait: yield* decodeWait(wait_json),
     runEffectId: run_effect_id,
     decision: decision_json === null ? undefined : yield* decodeDecision(decision_json),
+    ...(receipt_json === null ? {} : { outcome: yield* decodeDecisionResult(receipt_json) }),
   };
 });
 
@@ -759,6 +777,7 @@ export const authorizeDecision = Effect.fn("PiDurableDeliveryStore.authorizeDeci
       controller_generation = ${owner.controllerGeneration}
     WHERE effect_id = ${claim.effectId} AND operation = 'decision'
       AND phase = 'reserved' AND fence IS NULL
+      AND (owner_epoch IS NULL OR (owner_epoch = ${owner.epoch} AND controller_generation = ${owner.controllerGeneration}))
       AND EXISTS (
         SELECT 1 FROM orchestration_v2_effect_outbox AS claimed
         WHERE claimed.effect_id = ${claim.effectId} AND claimed.status = 'running'
@@ -767,7 +786,8 @@ export const authorizeDecision = Effect.fn("PiDurableDeliveryStore.authorizeDeci
       AND EXISTS (
         SELECT 1 FROM orchestration_v2_pi_durable_waits AS wait
         JOIN orchestration_v2_pi_durable_deliveries AS parent ON parent.effect_id = wait.run_effect_id
-        WHERE wait.response_effect_id = ${claim.effectId} AND parent.phase = 'admitted'
+        WHERE wait.response_effect_id = ${claim.effectId} AND wait.receipt_json IS NULL
+          AND parent.phase = 'admitted'
           AND parent.owner_epoch = ${owner.epoch} AND parent.controller_generation = ${owner.controllerGeneration}
           AND NOT EXISTS (
             SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds
@@ -779,27 +799,57 @@ export const authorizeDecision = Effect.fn("PiDurableDeliveryStore.authorizeDeci
   return rows.length === 1;
 });
 
+const getDecisionTarget = Effect.fn("PiDurableDeliveryStore.getDecisionTarget")(function* (
+  row: DeliveryRow,
+  owner: PiDurableRecoveryOwner,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const rows = yield* sql<{
+    readonly decision_json: string;
+    readonly receipt_json: string | null;
+    readonly parent_phase: "admitted" | "terminal";
+  }>`
+    SELECT wait.decision_json, wait.receipt_json, parent.phase AS parent_phase
+    FROM orchestration_v2_pi_durable_waits AS wait
+    JOIN orchestration_v2_pi_durable_deliveries AS parent ON parent.effect_id = wait.run_effect_id
+    WHERE wait.response_effect_id = ${row.effect_id} AND wait.decision_json IS NOT NULL
+      AND parent.owner_epoch = ${owner.epoch} AND parent.controller_generation = ${owner.controllerGeneration}
+      AND parent.thread_id = ${row.thread_id} AND parent.instance_id = ${row.instance_id}
+      AND parent.run_id = ${row.run_id} AND parent.attempt_id = ${row.attempt_id}
+      AND parent.storage_id = ${row.storage_id} AND parent.phase IN ('admitted', 'terminal')
+  `;
+  return rows[0];
+});
+
 export const settleDecision = Effect.fn("PiDurableDeliveryStore.settleDecision")(function* (input: {
   readonly owner: PiDurableRecoveryOwner;
-  readonly outcome: Extract<PiDurableDecisionResult, { kind: "receipt" }>;
+  readonly decision: PiDurableDecisionV1;
+  readonly outcome: PiDurableDecisionResult;
 }) {
   const sql = yield* SqlClient.SqlClient;
-  const effectId = input.outcome.decision.responseEffectId;
+  const { owner, decision, outcome } = input;
+  const effectId = decision.responseEffectId;
   const row = yield* getRow(effectId);
-  if (row === undefined || row.operation !== "decision" || !matchesOwner(row, input.owner)) {
+  if (row === undefined || row.operation !== "decision") {
     return yield* new PiDurableDeliveryConflict({ effectId });
   }
-  const wait = yield* sql<{ readonly decision_json: string; readonly receipt_json: string | null }>`
-    SELECT decision_json, receipt_json FROM orchestration_v2_pi_durable_waits WHERE response_effect_id = ${effectId}
-  `;
-  const stored = wait[0];
-  const decision = yield* encodeDecision(input.outcome.decision);
-  const receipt = yield* encodeDecisionResult(input.outcome);
-  if (stored === undefined || stored.decision_json !== decision) {
+  const stored = yield* getDecisionTarget(row, owner);
+  const encoded = yield* encodeDecision(decision);
+  if (
+    stored === undefined ||
+    stored.decision_json !== encoded ||
+    (outcome.kind === "receipt"
+      ? (yield* encodeDecision(outcome.decision)) !== encoded
+      : outcome.kind !== "closed" && outcome.kind !== "revoked")
+  ) {
     return yield* new PiDurableDeliveryConflict({ effectId });
   }
+  const receipt = yield* encodeDecisionResult(outcome);
   if (stored.receipt_json === receipt) return false;
-  if (row.phase !== "may-have-sent" || stored.receipt_json !== null) {
+  if (
+    stored.receipt_json !== null ||
+    (row.phase !== "may-have-sent" && !(row.phase === "reserved" && outcome.kind !== "receipt"))
+  ) {
     return yield* new PiDurableDeliveryConflict({ effectId });
   }
   const now = DateTime.formatIso(yield* DateTime.now);
@@ -813,7 +863,9 @@ export const settleDecision = Effect.fn("PiDurableDeliveryStore.settleDecision")
   yield* sql`UPDATE orchestration_v2_pi_durable_waits SET receipt_json = ${receipt} WHERE response_effect_id = ${effectId}`;
   yield* sql`
     UPDATE orchestration_v2_pi_durable_deliveries
-    SET phase = 'terminal', fence = NULL WHERE effect_id = ${effectId}
+    SET phase = 'terminal', fence = NULL,
+      owner_epoch = ${owner.epoch}, controller_generation = ${owner.controllerGeneration}
+    WHERE effect_id = ${effectId}
   `;
   return true;
 });

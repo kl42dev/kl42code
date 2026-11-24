@@ -1435,7 +1435,7 @@ const layerBase: Layer.Layer<
           ),
           (settled) =>
             settled
-              ? effectOutbox.signalPiDurableSettlement(input.outcome.decision.responseEffectId)
+              ? effectOutbox.signalPiDurableSettlement(input.decision.responseEffectId)
               : Effect.void,
         ).pipe(Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause }))),
       getPiDurableCursor: (...args) =>
