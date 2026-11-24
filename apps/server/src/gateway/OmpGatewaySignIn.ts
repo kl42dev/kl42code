@@ -7,6 +7,7 @@ import * as ProviderAuthFlow from "@t3tools/provider-core/server/providerAuthFlo
 import type { ProviderAuthController } from "@t3tools/provider-core/server/auth";
 import {
   OMP_GATEWAY_PROTOCOL,
+  acquireManagedGatewayProfileLease,
   deriveWsOmpRuntimeStatus,
   ensureAllManagedGatewayChildrenGone,
   ensureManagedGatewayChildGone,
@@ -41,6 +42,8 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as Predicate from "effect/Predicate";
 import * as PubSub from "effect/PubSub";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -98,6 +101,8 @@ export class OmpGatewaySignInError extends Schema.TaggedError<
     "stale-flow",
     "child-generation-mismatch",
     "child-failed",
+    "profile-fenced",
+    "cleanup-store-unavailable",
     "cleanup-failed",
   ]),
   detail: Schema.optionalKey(Schema.String),
@@ -140,6 +145,10 @@ export class OmpGatewaySignInError extends Schema.TaggedError<
         return "Managed gateway child generation is stale.";
       case "child-failed":
         return "Managed WS OMP gateway process failed.";
+      case "profile-fenced":
+        return "Managed Claude gateway profile is disabled or awaiting cleanup.";
+      case "cleanup-store-unavailable":
+        return "Durable profile cleanup state persistence (package C3) is not configured on this server.";
       case "cleanup-failed":
         return "Could not finish cleaning up the private managed gateway profile.";
     }
@@ -147,6 +156,30 @@ export class OmpGatewaySignInError extends Schema.TaggedError<
 }
 
 const isOmpGatewaySignInError = Schema.is(OmpGatewaySignInError);
+const isPlatformError = (value: unknown): value is PlatformError.PlatformError =>
+  Predicate.isTagged(value, "PlatformError");
+
+export type OmpGatewayProfileAdmissionState =
+  | "disabled"
+  | "signing-out"
+  | "sign-out-pending-cleanup"
+  | "removing"
+  | "remove-pending-cleanup";
+
+/**
+ * Durable profile admission & cleanup fence persistence seam owned by Package C3.
+ * While absent in C1b, durable disable/sign-out/removal operations refuse with
+ * `cleanup-store-unavailable` rather than claiming completed cleanup without a durable guard.
+ */
+export interface OmpGatewayProfileStateStore {
+  readonly getState: (
+    presetId: string,
+  ) => Effect.Effect<OmpGatewayProfileAdmissionState | null, OmpGatewaySignInError>;
+  readonly setState: (
+    presetId: string,
+    state: OmpGatewayProfileAdmissionState | null,
+  ) => Effect.Effect<void, OmpGatewaySignInError>;
+}
 
 export interface OmpGatewayGrantRevocation {
   readonly profileId: string;
@@ -221,6 +254,8 @@ export interface OmpGatewaySignInOptions {
   readonly authTimeoutMs?: number;
   readonly deadlineFactory?: OmpGatewayDeadlineFactory;
   readonly processInspector?: ManagedGatewayProcessInspector;
+  /** Durable admission/cleanup state store (provided by C3; absent in pre-C3 server wiring). */
+  readonly profileStateStore?: OmpGatewayProfileStateStore;
   readonly env?: NodeJS.ProcessEnv;
 }
 
@@ -276,6 +311,8 @@ export interface OmpGatewaySignInShape {
   }) => Effect.Effect<void, OmpGatewaySignInError>;
   /** Disables the preset, revokes grants, drains/stops the child, and preserves the private profile. */
   readonly disableProfile: (presetId: string) => Effect.Effect<void, OmpGatewaySignInError>;
+  /** Re-enables a previously disabled preset (refused while cleanup is pending). */
+  readonly enableProfile: (presetId: string) => Effect.Effect<void, OmpGatewaySignInError>;
   /** Signs out the profile (using the child when ready, or owner-local SQLite cleanup otherwise). */
   readonly signOutProfile: (
     presetId: string,
@@ -418,6 +455,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
   let activeSignIn: ActiveSignInRecord | null = null;
   let startingSignIn: StartingSignInClaim | null = null;
   const activeRunLeases = new Set<symbol>();
+  const profileFences = new Map<string, OmpGatewayProfileAdmissionState>();
   let maintenanceFence: "open" | "changing" | "drain-deferred" = "open";
   let deferredChildGeneration: number | null = null;
   let lastKnownCredentialGeneration = 0;
@@ -458,8 +496,52 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     ) {
       return true;
     }
+    for (const fence of profileFences.values()) {
+      if (fence === "signing-out" || fence === "removing") return true;
+    }
     if (runningChild !== null && (yield* runningChild.process.activeExchangeCount) > 0) return true;
     return false;
+  });
+
+  const requireProfileStateStore = Effect.fnUntraced(function* () {
+    if (options.profileStateStore === undefined) {
+      return yield* new OmpGatewaySignInError({ reason: "cleanup-store-unavailable" });
+    }
+    return options.profileStateStore;
+  });
+
+  const readProfileFence = Effect.fnUntraced(function* (presetId: string) {
+    const inMemory = profileFences.get(presetId);
+    if (inMemory !== undefined) return inMemory;
+    if (options.profileStateStore === undefined) return null;
+    const persisted = yield* options.profileStateStore.getState(presetId);
+    if (persisted !== null) {
+      profileFences.set(presetId, persisted);
+    }
+    return persisted;
+  });
+
+  const writeProfileFence = Effect.fnUntraced(function* (
+    presetId: string,
+    state: OmpGatewayProfileAdmissionState | null,
+  ) {
+    const store = yield* requireProfileStateStore();
+    yield* store.setState(presetId, state);
+    if (state === null) {
+      profileFences.delete(presetId);
+    } else {
+      profileFences.set(presetId, state);
+    }
+  });
+
+  const assertProfileAdmissible = Effect.fnUntraced(function* (presetId: string) {
+    const fence = yield* readProfileFence(presetId);
+    if (fence !== null) {
+      return yield* new OmpGatewaySignInError({
+        reason: "profile-fenced",
+        detail: `Managed gateway profile cannot admit work while in state '${fence}'.`,
+      });
+    }
   });
 
   const hasLiveWorkForChild = Effect.fnUntraced(function* (child: RunningChildRecord) {
@@ -765,6 +847,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
   const ensureReadyChild = Effect.fn("OmpGatewaySignIn.ensureReadyChild")(function* (
     presetId: string,
     expectedChildGeneration?: number,
+    bypassFenceForSignOut = false,
   ): Effect.fn.Return<RunningChildRecord, OmpGatewaySignInError> {
     yield* requireEnabled();
     const profileDir = yield* profileDirFor(presetId);
@@ -773,6 +856,9 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     // stateLock BEFORE any I/O so concurrent callers join one startup and maintenance sees busy.
     const claimDecision = yield* stateLock.withPermit(
       Effect.gen(function* () {
+        if (!bypassFenceForSignOut) {
+          yield* assertProfileAdmissible(presetId);
+        }
         if (maintenanceFence === "drain-deferred") {
           return yield* new OmpGatewaySignInError({ reason: "drain-deferred" });
         }
@@ -1026,6 +1112,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     const lease = Symbol("omp-gateway-run-lease");
     yield* stateLock.withPermit(
       Effect.gen(function* () {
+        yield* assertProfileAdmissible(presetId);
         if (maintenanceFence === "drain-deferred") {
           return yield* new OmpGatewaySignInError({ reason: "drain-deferred" });
         }
@@ -1081,6 +1168,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     const signInClaim: StartingSignInClaim = { flowId, profileId: input.presetId };
     yield* stateLock.withPermit(
       Effect.gen(function* () {
+        yield* assertProfileAdmissible(input.presetId);
         if (maintenanceFence === "drain-deferred") {
           return yield* new OmpGatewaySignInError({ reason: "drain-deferred" });
         }
@@ -1426,13 +1514,49 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     yield* Scope.close(flow.flowScope, Exit.void).pipe(Effect.ignore);
   });
 
+  const removePathIgnoringNotFound = Effect.fnUntraced(function* (
+    targetPath: string,
+    removeOptions?: { readonly recursive?: boolean },
+  ) {
+    yield* fs.remove(targetPath, removeOptions).pipe(
+      Effect.catch((cause) => {
+        if (isPlatformError(cause) && cause.reason._tag === "NotFound") {
+          return Effect.void;
+        }
+        return Effect.fail(
+          new OmpGatewaySignInError({
+            reason: "cleanup-failed",
+            detail: `Could not remove private profile path '${path.basename(targetPath)}'.`,
+            cause,
+          }),
+        );
+      }),
+    );
+  });
+
   const deleteLocalProfileAuthFiles = Effect.fnUntraced(function* (profileDir: string) {
     const dirs = [profileDir, path.join(profileDir, "agent")];
     for (const dir of dirs) {
       for (const fileName of PRIVATE_AUTH_FILES) {
-        yield* fs.remove(path.join(dir, fileName), { force: true }).pipe(Effect.ignore);
+        yield* removePathIgnoringNotFound(path.join(dir, fileName));
       }
     }
+  });
+
+  const acquireLocalProfileLease = Effect.fnUntraced(function* (profileDir: string) {
+    yield* acquireManagedGatewayProfileLease({ profileDir, env: hostEnv }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.mapError(
+        (cause) =>
+          new OmpGatewaySignInError({
+            reason: "cleanup-failed",
+            detail: cause.message,
+            cause,
+          }),
+      ),
+    );
   });
 
   const disableProfile: OmpGatewaySignInShape["disableProfile"] = Effect.fn(
@@ -1440,8 +1564,23 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
   )(function* (presetId) {
     yield* requireEnabled();
     yield* profileDirFor(presetId);
+    yield* requireProfileStateStore();
     yield* stateLock.withPermit(
       Effect.gen(function* () {
+        const existingFence = yield* readProfileFence(presetId);
+        if (
+          existingFence === "removing" ||
+          existingFence === "remove-pending-cleanup" ||
+          existingFence === "signing-out" ||
+          existingFence === "sign-out-pending-cleanup"
+        ) {
+          return yield* new OmpGatewaySignInError({
+            reason: "profile-fenced",
+            detail: `Cannot disable profile while in state '${existingFence}'.`,
+          });
+        }
+        // Persist the disabled admission fence BEFORE revoking grants or stopping the child.
+        yield* writeProfileFence(presetId, "disabled");
         const flow = activeSignIn;
         yield* cancelActiveFlowForLifecycle(presetId);
         if (runningChild !== null && runningChild.profileId === presetId) {
@@ -1473,15 +1612,45 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     );
   });
 
+  const enableProfile: OmpGatewaySignInShape["enableProfile"] = Effect.fn(
+    "OmpGatewaySignIn.enableProfile",
+  )(function* (presetId) {
+    yield* requireEnabled();
+    yield* profileDirFor(presetId);
+    yield* requireProfileStateStore();
+    yield* stateLock.withPermit(
+      Effect.gen(function* () {
+        const existingFence = yield* readProfileFence(presetId);
+        if (existingFence === null) return;
+        if (existingFence !== "disabled") {
+          return yield* new OmpGatewaySignInError({
+            reason: "profile-fenced",
+            detail: `Cannot re-enable profile while in state '${existingFence}'.`,
+          });
+        }
+        yield* writeProfileFence(presetId, null);
+      }),
+    );
+  });
+
   const signOutProfile: OmpGatewaySignInShape["signOutProfile"] = Effect.fn(
     "OmpGatewaySignIn.signOutProfile",
   )(function* (presetId) {
     yield* requireEnabled();
     const profileDir = yield* profileDirFor(presetId);
+    yield* requireProfileStateStore();
 
-    // Fence and revoke grants before mutating broker credentials.
-    yield* stateLock.withPermit(
+    // Persist profile-bound admission fence BEFORE any revocation or credential mutation.
+    const priorFence = yield* stateLock.withPermit(
       Effect.gen(function* () {
+        const existingFence = yield* readProfileFence(presetId);
+        if (existingFence === "removing" || existingFence === "remove-pending-cleanup") {
+          return yield* new OmpGatewaySignInError({
+            reason: "profile-fenced",
+            detail: `Cannot sign out profile while in state '${existingFence}'.`,
+          });
+        }
+        yield* writeProfileFence(presetId, "signing-out");
         const flow = activeSignIn;
         yield* cancelActiveFlowForLifecycle(presetId);
         if (flow !== null && flow.profileId === presetId && runningChild === null) {
@@ -1496,28 +1665,41 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
             reason: "signed-out",
           });
         }
+        return existingFence;
       }),
     );
 
     const inspection = yield* inspectRuntime();
-    if (inspection.kind === "ready") {
-      const childExit = yield* ensureReadyChild(presetId).pipe(Effect.exit);
+    if (inspection.kind === "ready" && priorFence !== "sign-out-pending-cleanup") {
+      const childExit = yield* ensureReadyChild(presetId, undefined, true).pipe(Effect.exit);
       if (Exit.isSuccess(childExit)) {
+        const prevAccount = yield* childExit.value.process.currentAccount;
         const signedOutExit = yield* childExit.value.process.signOut().pipe(Effect.exit);
-        if (Exit.isSuccess(signedOutExit)) {
-          yield* publishAccountStatus({
-            profileId: presetId,
-            childGeneration: childExit.value.childGeneration,
-            account: signedOutExit.value,
-          });
+        if (
+          Exit.isSuccess(signedOutExit) &&
+          signedOutExit.value.state === "signed-out" &&
+          validateAccountTransition(prevAccount, signedOutExit.value, "auth.sign_out_result")
+        ) {
+          yield* stateLock.withPermit(
+            Effect.gen(function* () {
+              yield* writeProfileFence(presetId, priorFence === "disabled" ? "disabled" : null);
+              yield* publishAccountStatus({
+                profileId: presetId,
+                childGeneration: childExit.value.childGeneration,
+                account: signedOutExit.value,
+              });
+            }),
+          );
           return signedOutExit.value;
         }
       }
     }
 
-    // Runtime is missing/incompatible or child sign-out failed: stop any child first, then clean locally.
+    // Runtime is missing/incompatible or child sign-out failed: persist pending-cleanup fence,
+    // confirm child exit, acquire exclusive OS profile.lock lease, and propagate all cleanup errors.
     return yield* stateLock.withPermit(
       Effect.gen(function* () {
+        yield* writeProfileFence(presetId, "sign-out-pending-cleanup");
         const flow = activeSignIn;
         yield* cancelActiveFlowForLifecycle(presetId);
         if (runningChild !== null && runningChild.profileId === presetId) {
@@ -1552,7 +1734,16 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
               }),
           ),
         );
-        yield* deleteLocalProfileAuthFiles(profileDir);
+        const dirExists = yield* fs.exists(profileDir).pipe(Effect.orElseSucceed(() => false));
+        if (dirExists) {
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              yield* acquireLocalProfileLease(profileDir);
+              yield* deleteLocalProfileAuthFiles(profileDir);
+            }),
+          );
+        }
+        yield* writeProfileFence(presetId, priorFence === "disabled" ? "disabled" : null);
         const nextGeneration = lastKnownCredentialGeneration + 1;
         const signedOut: OmpGatewayAccountSnapshot = {
           ...SIGNED_OUT_ACCOUNT,
@@ -1573,8 +1764,12 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
   )(function* (presetId) {
     yield* requireEnabled();
     const profileDir = yield* profileDirFor(presetId);
+    yield* requireProfileStateStore();
     yield* stateLock.withPermit(
       Effect.gen(function* () {
+        // Persist remove-pending-cleanup BEFORE revoking grants or touching disk so any failure
+        // leaves a retryable fenced state that survives server restart.
+        yield* writeProfileFence(presetId, "remove-pending-cleanup");
         const flow = activeSignIn;
         yield* cancelActiveFlowForLifecycle(presetId);
         if (runningChild !== null && runningChild.profileId === presetId) {
@@ -1609,13 +1804,17 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
               }),
           ),
         );
-        yield* fs
-          .remove(profileDir, { recursive: true, force: true })
-          .pipe(
-            Effect.mapError(
-              (cause) => new OmpGatewaySignInError({ reason: "cleanup-failed", cause }),
-            ),
+        const dirExists = yield* fs.exists(profileDir).pipe(Effect.orElseSucceed(() => false));
+        if (dirExists) {
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              yield* acquireLocalProfileLease(profileDir);
+              yield* deleteLocalProfileAuthFiles(profileDir);
+            }),
           );
+          yield* removePathIgnoringNotFound(profileDir, { recursive: true });
+        }
+        yield* writeProfileFence(presetId, null);
         if (activeProfileId === presetId) {
           activeProfileId = null;
         }
@@ -1849,6 +2048,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     submitManualCallback,
     cancelSignIn,
     disableProfile,
+    enableProfile,
     signOutProfile,
     removeProfile,
     withRuntimeMaintenance,

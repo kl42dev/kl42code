@@ -20,6 +20,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -254,6 +255,30 @@ function handleFrame(frame) {
   }
 
   if (frame.type === "auth.sign_out") {
+    if (mode === "hold-sign-out") {
+      connectRendezvous("sign-out-held", () => {
+        credentialGeneration += 1;
+        accountState = "signed-out";
+        writeFrame({
+          type: "auth.sign_out_result",
+          childGeneration,
+          requestId: frame.requestId,
+          account: accountSnapshot(),
+        });
+      });
+      return;
+    }
+    if (mode === "sign-out-lies-signed-in") {
+      credentialGeneration += 1;
+      accountState = "signed-in";
+      writeFrame({
+        type: "auth.sign_out_result",
+        childGeneration,
+        requestId: frame.requestId,
+        account: accountSnapshot(),
+      });
+      return;
+    }
     credentialGeneration += 1;
     accountState = "signed-out";
     writeFrame({
@@ -479,12 +504,22 @@ const makeHarness = (options: {
     ProviderInstallationGate.layer,
     ModelGateway.layer,
   ).pipe(Layer.provideMerge(NodeServices.layer));
+  const defaultStateMap = new Map<string, OmpGatewaySignIn.OmpGatewayProfileAdmissionState>();
+  const defaultProfileStateStore: OmpGatewaySignIn.OmpGatewayProfileStateStore = {
+    getState: (presetId) => Effect.sync(() => defaultStateMap.get(presetId) ?? null),
+    setState: (presetId, state) =>
+      Effect.sync(() => {
+        if (state === null) defaultStateMap.delete(presetId);
+        else defaultStateMap.set(presetId, state);
+      }),
+  };
   const signInLayer =
     options.enabled === false
       ? OmpGatewaySignIn.layer
       : OmpGatewaySignIn.layerWith({
           enabled: options.enabled ?? true,
           hostSupportedOverride: true,
+          profileStateStore: defaultProfileStateStore,
           ...(options.verifyManagedReceipt === undefined
             ? { verifyManagedReceipt: () => true }
             : { verifyManagedReceipt: options.verifyManagedReceipt }),
@@ -1132,6 +1167,19 @@ it.live(
           expect((yield* Queue.take(revocations)).reason).toBe("disabled");
           expect(yield* fs.exists(profileDir)).toBe(true);
 
+          // Disabled profile blocks admission until explicitly re-enabled.
+          const disabledErr = yield* Effect.scoped(
+            owner.openExchange("preset-1", {
+              exchangeId: "ex-while-disabled",
+              credentialGeneration: 2,
+              lineageTag: "lineage-fixture-a",
+              stream: false,
+              body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+            }),
+          ).pipe(Effect.flip);
+          expect(disabledErr).toMatchObject({ reason: "profile-fenced" });
+
+          yield* owner.enableProfile("preset-1");
           const ex4 = yield* Effect.scoped(
             owner.openExchange("preset-1", {
               exchangeId: "ex-reenable",
@@ -1728,6 +1776,363 @@ it.live(
             );
             expect(afterLease.childGeneration).toBe(2);
           }).pipe(Effect.provide(harness));
+        }
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "fences sign-out and removal, enforces OS profile lease and cleanup error reporting, and requires the C3 state store seam",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+
+        // 1. Without the C3 profileStateStore seam, durable cleanup operations refuse with cleanup-store-unavailable.
+        {
+          const { baseDir, scriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+          const baseDeps = Layer.mergeAll(
+            NodeCryptoService.layer,
+            ServerConfig.ServerConfig.layerTest(baseDir, baseDir),
+            ProviderInstallationGate.layer,
+            ModelGateway.layer,
+          ).pipe(Layer.provideMerge(NodeServices.layer));
+          const noStoreLayer = OmpGatewaySignIn.layerWith({
+            enabled: true,
+            hostSupportedOverride: true,
+            verifyManagedReceipt: () => true,
+            resolveLaunchSpec: (inspection) => ({
+              command: process.execPath,
+              args: [scriptPath],
+              extraEnv: {
+                SCRIPTED_VERSION: inspection.active.version,
+                SCRIPTED_OMP_COMMIT: inspection.active.ompCommit,
+                SCRIPTED_T3_COMMIT: inspection.active.t3Commit,
+              },
+            }),
+          }).pipe(Layer.provideMerge(baseDeps));
+
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            expect((yield* owner.disableProfile("preset-1").pipe(Effect.flip)).reason).toBe(
+              "cleanup-store-unavailable",
+            );
+            expect((yield* owner.signOutProfile("preset-1").pipe(Effect.flip)).reason).toBe(
+              "cleanup-store-unavailable",
+            );
+            expect((yield* owner.removeProfile("preset-1").pipe(Effect.flip)).reason).toBe(
+              "cleanup-store-unavailable",
+            );
+          }).pipe(Effect.provide(noStoreLayer));
+        }
+
+        // Helper for a shared persistent C3 profile state store across owner restarts.
+        const makeTestProfileStateStore = () => {
+          const states = new Map<string, OmpGatewaySignIn.OmpGatewayProfileAdmissionState>();
+          const store: OmpGatewaySignIn.OmpGatewayProfileStateStore = {
+            getState: (presetId) => Effect.sync(() => states.get(presetId) ?? null),
+            setState: (presetId, state) =>
+              Effect.sync(() => {
+                if (state === null) states.delete(presetId);
+                else states.set(presetId, state);
+              }),
+          };
+          return { store, states };
+        };
+
+        // 2. In-flight signOutProfile sets a profile admission fence before revocation and blocks new work.
+        {
+          const { baseDir, scriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+          const rdv = yield* startRendezvous();
+          const { store } = makeTestProfileStateStore();
+          const baseDeps = Layer.mergeAll(
+            NodeCryptoService.layer,
+            ServerConfig.ServerConfig.layerTest(baseDir, baseDir),
+            ProviderInstallationGate.layer,
+            ModelGateway.layer,
+          ).pipe(Layer.provideMerge(NodeServices.layer));
+          const layer = OmpGatewaySignIn.layerWith({
+            enabled: true,
+            hostSupportedOverride: true,
+            verifyManagedReceipt: () => true,
+            profileStateStore: store,
+            resolveLaunchSpec: (inspection) => ({
+              command: process.execPath,
+              args: [scriptPath],
+              extraEnv: {
+                SCRIPTED_VERSION: inspection.active.version,
+                SCRIPTED_OMP_COMMIT: inspection.active.ompCommit,
+                SCRIPTED_T3_COMMIT: inspection.active.t3Commit,
+                SCRIPTED_MODE: "hold-sign-out",
+                RENDEZVOUS_PORT: String(rdv.port),
+              },
+            }),
+          }).pipe(Layer.provideMerge(baseDeps));
+
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            yield* Effect.scoped(
+              owner.openExchange("preset-1", {
+                exchangeId: "ex-before-signout",
+                credentialGeneration: 2,
+                lineageTag: "lineage-fixture-a",
+                stream: false,
+                body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+              }),
+            );
+
+            const signOutFiber = yield* owner.signOutProfile("preset-1").pipe(Effect.forkScoped);
+            expect(yield* rdv.arrived).toBe("sign-out-held");
+
+            // While sign-out is in flight, exchanges, sign-in, and runs MUST be fenced.
+            const exFenced = yield* Effect.scoped(
+              owner.openExchange("preset-1", {
+                exchangeId: "ex-during-signout",
+                credentialGeneration: 2,
+                lineageTag: "lineage-fixture-a",
+                stream: false,
+                body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+              }),
+            ).pipe(Effect.flip);
+            expect(exFenced).toMatchObject({ reason: "profile-fenced" });
+
+            const signInFenced = yield* owner
+              .startSignIn({
+                presetId: "preset-1",
+                ownerSessionId: "s1",
+                mode: "manual-only",
+                flowId: "flow-during-signout",
+              })
+              .pipe(Effect.flip);
+            expect(signInFenced.reason).toBe("profile-fenced");
+
+            yield* rdv.release;
+            const signedOut = yield* Fiber.join(signOutFiber);
+            expect(signedOut.state).toBe("signed-out");
+          }).pipe(Effect.provide(layer));
+        }
+
+        // 3. Fallback local cleanup enforces real kernel flock(2) on profile.lock, propagates unlink errors,
+        // retains retryable persisted fenced states across owner restart, and refuses non-signed-out child replies.
+        {
+          const { baseDir, scriptPath } = yield* writeScriptedChild();
+          const { store, states } = makeTestProfileStateStore();
+          let denyUnlink = false;
+
+          const makeRestartableLayer = (extraEnv?: NodeJS.ProcessEnv, verifyManaged = false) => {
+            const wrappedFs = Layer.effect(
+              FileSystem.FileSystem,
+              Effect.gen(function* () {
+                const realFs = yield* FileSystem.FileSystem;
+                return FileSystem.make({
+                  ...realFs,
+                  remove: (targetPath, opts) => {
+                    if (
+                      denyUnlink &&
+                      (targetPath.endsWith("auth.sqlite") || targetPath.endsWith("preset-1"))
+                    ) {
+                      return Effect.fail(
+                        PlatformError.systemError({
+                          _tag: "PermissionDenied",
+                          module: "FileSystem",
+                          method: "remove",
+                          pathOrDescriptor: targetPath,
+                          description: "injected EACCES",
+                        }),
+                      );
+                    }
+                    return realFs.remove(targetPath, opts);
+                  },
+                });
+              }),
+            ).pipe(Layer.provide(NodeServices.layer));
+            const servicesWithWrappedFs = wrappedFs.pipe(Layer.provideMerge(NodeServices.layer));
+            const baseDeps = Layer.mergeAll(
+              NodeCryptoService.layer,
+              ServerConfig.ServerConfig.layerTest(baseDir, baseDir),
+              ProviderInstallationGate.layer,
+              ModelGateway.layer,
+            ).pipe(Layer.provideMerge(servicesWithWrappedFs));
+            return OmpGatewaySignIn.layerWith({
+              enabled: true,
+              hostSupportedOverride: true,
+              verifyManagedReceipt: () => verifyManaged,
+              profileStateStore: store,
+              resolveLaunchSpec: (inspection) => ({
+                command: process.execPath,
+                args: [scriptPath],
+                extraEnv: {
+                  SCRIPTED_VERSION: inspection.active.version,
+                  SCRIPTED_OMP_COMMIT: inspection.active.ompCommit,
+                  SCRIPTED_T3_COMMIT: inspection.active.t3Commit,
+                  ...extraEnv,
+                },
+              }),
+            }).pipe(Layer.provideMerge(baseDeps));
+          };
+
+          // Create synthetic auth.sqlite inside the owner's exact profileDir.
+          const profileDir = yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            return yield* owner.profileDirFor("preset-1");
+          }).pipe(Effect.provide(makeRestartableLayer()));
+          yield* fs.makeDirectory(path.join(profileDir, "agent"), { recursive: true, mode: 0o700 });
+          const authFile = path.join(profileDir, "auth.sqlite");
+          yield* fs.writeFileString(authFile, "synthetic-db");
+
+          // 3a. Hold a real kernel flock(2) on <profileDir>/profile.lock via Python subprocess.
+          const lockPath = path.join(profileDir, OMP_GATEWAY_PROTOCOL.profileLeaseFileName);
+          const lockRdv = yield* startRendezvous();
+          const lockHolder = yield* Effect.acquireRelease(
+            Effect.sync(() =>
+              NodeChildProcess.spawn(
+                "python3",
+                [
+                  "-c",
+                  [
+                    "import fcntl, os, socket, sys",
+                    "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)",
+                    "fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)",
+                    "s = socket.create_connection(('127.0.0.1', int(sys.argv[2])))",
+                    "s.sendall(b'flock-held\\n')",
+                    "buf = b''",
+                    "while b'go\\n' not in buf:",
+                    "    chunk = s.recv(64)",
+                    "    if not chunk: break",
+                    "    buf += chunk",
+                    "s.close()",
+                    "os.close(fd)",
+                  ].join("\n"),
+                  lockPath,
+                  String(lockRdv.port),
+                ],
+                { stdio: "ignore" },
+              ),
+            ),
+            (proc) =>
+              Effect.sync(() => {
+                if (proc.exitCode === null) {
+                  try {
+                    proc.kill("SIGKILL");
+                  } catch {}
+                }
+              }),
+          );
+          expect(yield* lockRdv.arrived).toBe("flock-held");
+
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const leaseErr = yield* owner.signOutProfile("preset-1").pipe(Effect.flip);
+            expect(leaseErr.reason).toBe("cleanup-failed");
+            expect(yield* fs.exists(authFile)).toBe(true);
+            expect(states.get("preset-1")).toBe("sign-out-pending-cleanup");
+          }).pipe(Effect.provide(makeRestartableLayer()));
+
+          // Release kernel flock(2) and wait for lockHolder process to exit cleanly.
+          yield* lockRdv.release;
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve) => {
+                if (lockHolder.exitCode !== null) resolve();
+                else lockHolder.once("exit", () => resolve());
+              }),
+          );
+
+          // 3b. Denied unlink on auth.sqlite MUST propagate cleanup-failed, keep sign-out-pending-cleanup,
+          // and block admission even across an owner restart.
+          denyUnlink = true;
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const err = yield* owner.signOutProfile("preset-1").pipe(Effect.flip);
+            expect(err.reason).toBe("cleanup-failed");
+            expect(yield* fs.exists(authFile)).toBe(true);
+            expect(states.get("preset-1")).toBe("sign-out-pending-cleanup");
+          }).pipe(Effect.provide(makeRestartableLayer()));
+
+          // Restart owner with valid runtime: profile MUST stay fenced until cleanup retry succeeds!
+          yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const blocked = yield* owner
+              .startSignIn({
+                presetId: "preset-1",
+                ownerSessionId: "s-after-restart",
+                mode: "manual-only",
+              })
+              .pipe(Effect.flip);
+            expect(blocked.reason).toBe("profile-fenced");
+          }).pipe(Effect.provide(makeRestartableLayer(undefined, true)));
+
+          // Clear injected unlink error -> retry signOutProfile succeeds and removes auth.sqlite.
+          denyUnlink = false;
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const signedOut = yield* owner.signOutProfile("preset-1");
+            expect(signedOut.state).toBe("signed-out");
+            expect(yield* fs.exists(authFile)).toBe(false);
+            expect(states.get("preset-1")).toBeUndefined();
+          }).pipe(Effect.provide(makeRestartableLayer()));
+
+          // 3c. Failed removeProfile persists remove-pending-cleanup across restart and blocks admission until retried.
+          denyUnlink = true;
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const remErr = yield* owner.removeProfile("preset-1").pipe(Effect.flip);
+            expect(remErr.reason).toBe("cleanup-failed");
+            expect(states.get("preset-1")).toBe("remove-pending-cleanup");
+          }).pipe(Effect.provide(makeRestartableLayer()));
+
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const blockedOpen = yield* Effect.scoped(
+              owner.openExchange("preset-1", {
+                exchangeId: "ex-blocked-remove",
+                credentialGeneration: 2,
+                lineageTag: "lineage-fixture-a",
+                stream: false,
+                body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+              }),
+            ).pipe(Effect.flip);
+            expect(blockedOpen).toMatchObject({ reason: "profile-fenced" });
+            const blockedEnable = yield* owner.enableProfile("preset-1").pipe(Effect.flip);
+            expect(blockedEnable.reason).toBe("profile-fenced");
+
+            denyUnlink = false;
+            yield* owner.removeProfile("preset-1");
+            expect(yield* fs.exists(profileDir)).toBe(false);
+            expect(states.get("preset-1")).toBeUndefined();
+          }).pipe(Effect.provide(makeRestartableLayer(undefined, true)));
+
+          // 3d. Child returning auth.sign_out_result with state=signed-in MUST NOT be accepted as sign-out success!
+          yield* fs.makeDirectory(profileDir, { recursive: true, mode: 0o700 });
+          yield* fs.writeFileString(authFile, "synthetic-db-2");
+          denyUnlink = true;
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            yield* Effect.scoped(
+              owner.openExchange("preset-1", {
+                exchangeId: "ex-lies-signout",
+                credentialGeneration: 2,
+                lineageTag: "lineage-fixture-a",
+                stream: false,
+                body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+              }),
+            );
+            // Child lies with state=signed-in -> rejected -> falls back -> fallback unlink fails -> cleanup-failed!
+            const err = yield* owner.signOutProfile("preset-1").pipe(Effect.flip);
+            expect(err.reason).toBe("cleanup-failed");
+            expect(states.get("preset-1")).toBe("sign-out-pending-cleanup");
+            denyUnlink = false;
+            const retried = yield* owner.signOutProfile("preset-1");
+            expect(retried.state).toBe("signed-out");
+          }).pipe(
+            Effect.provide(
+              makeRestartableLayer({ SCRIPTED_MODE: "sign-out-lies-signed-in" }, true),
+            ),
+          );
         }
       }),
     ).pipe(Effect.provide(NodeServices.layer)),

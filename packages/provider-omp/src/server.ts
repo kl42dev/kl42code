@@ -32,6 +32,8 @@ export {
   type OmpGatewaySseStreamItem,
 } from "./server/gatewayProcess.ts";
 export {
+  ManagedGatewayProfileLeaseError,
+  acquireManagedGatewayProfileLease,
   ensureAllManagedGatewayChildrenGone,
   ensureManagedGatewayChildGone,
   makePosixProcessInspector,

@@ -4,12 +4,18 @@ import * as NodeOS from "node:os";
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { resolveCommandPath } from "@t3tools/shared/shell";
+import * as Cause from "effect/Cause";
+import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
@@ -426,3 +432,177 @@ export const ensureAllManagedGatewayChildrenGone = Effect.fn(
     });
   }
 });
+
+export class ManagedGatewayProfileLeaseError extends Schema.TaggedError<
+  ManagedGatewayProfileLeaseError,
+  { readonly brand: unique symbol }
+>()("ManagedGatewayProfileLeaseError", {
+  reason: Schema.Literals([
+    "profile-lease-held",
+    "invalid-lock-file",
+    "lease-unavailable",
+    "unsupported-platform",
+  ]),
+  cause: Schema.optional(Schema.Defect()),
+}) {
+  override get message(): string {
+    switch (this.reason) {
+      case "profile-lease-held":
+        return "Another process holds the exclusive OS lease on the private Claude profile.";
+      case "invalid-lock-file":
+        return "The private Claude profile lock file is invalid or not owned by this user.";
+      case "lease-unavailable":
+        return "Could not acquire the exclusive OS lease on the private Claude profile.";
+      case "unsupported-platform":
+        return "Exclusive OS profile lease acquisition is unsupported on this platform.";
+    }
+  }
+}
+
+const PROFILE_LEASE_PYTHON_SCRIPT = [
+  "import errno, fcntl, os, stat, sys",
+  "path = sys.argv[1]",
+  "flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)",
+  "try:",
+  "    fd = os.open(path, flags, 0o600)",
+  "except OSError:",
+  "    sys.exit(12)",
+  "try:",
+  "    st = os.fstat(fd)",
+  "    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():",
+  "        sys.exit(12)",
+  "    os.fchmod(fd, 0o600)",
+  "    try:",
+  "        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)",
+  "    except OSError as e:",
+  "        if e.errno in (errno.EACCES, errno.EAGAIN):",
+  "            sys.exit(11)",
+  "        sys.exit(13)",
+  "    sys.stdout.write('locked\\n')",
+  "    sys.stdout.flush()",
+  "    sys.stdin.read()",
+  "finally:",
+  "    os.close(fd)",
+].join("\n");
+
+const resolveLeasePython = Effect.fnUntraced(function* (env: NodeJS.ProcessEnv) {
+  const platform = yield* HostProcess.Platform;
+  if (platform !== "linux" && platform !== "darwin") {
+    return null;
+  }
+  for (const candidate of [
+    ...(platform === "darwin"
+      ? [
+          "/opt/homebrew/bin/python3.14",
+          "/opt/homebrew/bin/python3.13",
+          "/opt/homebrew/bin/python3.12",
+          "/opt/homebrew/bin/python3",
+          "/usr/bin/python3",
+        ]
+      : []),
+    "python3.14",
+    "python3.13",
+    "python3.12",
+    "python3",
+  ]) {
+    const resolved = yield* resolveCommandPath(candidate, { env }).pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    if (resolved !== null) return resolved;
+  }
+  return null;
+});
+
+/**
+ * Acquires the same exclusive non-blocking POSIX `flock(2)` lease on `<profileDir>/profile.lock`
+ * required by `R-LAUNCH-3` / `R-AUTH-8`, holding it for the lifetime of the caller's scope.
+ */
+export const acquireManagedGatewayProfileLease = Effect.fn("ManagedGatewayIdentity.acquireLease")(
+  function* (input: {
+    readonly profileDir: string;
+    readonly env?: NodeJS.ProcessEnv;
+  }): Effect.fn.Return<
+    void,
+    ManagedGatewayProfileLeaseError,
+    FileSystem.FileSystem | Path.Path | ChildProcessSpawner.ChildProcessSpawner | Scope.Scope
+  > {
+    const path = yield* Path.Path;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const platform = yield* HostProcess.Platform;
+    const scope = yield* Effect.scope;
+    if (platform !== "linux" && platform !== "darwin") {
+      return yield* new ManagedGatewayProfileLeaseError({ reason: "unsupported-platform" });
+    }
+    const env = input.env ?? process.env;
+    const python = yield* resolveLeasePython(env);
+    if (python === null) {
+      return yield* new ManagedGatewayProfileLeaseError({ reason: "lease-unavailable" });
+    }
+
+    const lockPath = path.join(input.profileDir, OMP_GATEWAY_PROTOCOL.profileLeaseFileName);
+    const child = yield* spawner
+      .spawn(
+        ChildProcess.make(python, ["-c", PROFILE_LEASE_PYTHON_SCRIPT, lockPath], {
+          env,
+          extendEnv: true,
+          stdin: { stream: "pipe", endOnDone: true },
+        }),
+      )
+      .pipe(
+        Effect.mapError(
+          (cause) => new ManagedGatewayProfileLeaseError({ reason: "lease-unavailable", cause }),
+        ),
+      );
+
+    const stdinQueue = yield* Queue.bounded<Uint8Array, Cause.Done>(1);
+    const locked = yield* Deferred.make<void, ManagedGatewayProfileLeaseError>();
+
+    yield* Stream.fromQueue(stdinQueue).pipe(
+      Stream.run(child.stdin),
+      Effect.ignore,
+      Effect.forkIn(scope),
+    );
+    yield* Stream.runDrain(child.stderr).pipe(Effect.ignore, Effect.forkIn(scope));
+
+    yield* Effect.gen(function* () {
+      const decoder = new TextDecoder();
+      let buf = "";
+      yield* child.stdout.pipe(
+        Stream.runForEach((chunk) =>
+          Effect.gen(function* () {
+            buf += decoder.decode(chunk, { stream: true });
+            if (buf.includes("locked\n")) {
+              yield* Deferred.succeed(locked, undefined);
+            }
+          }),
+        ),
+      );
+    }).pipe(
+      Effect.ensuring(
+        Effect.gen(function* () {
+          if (yield* Deferred.isDone(locked)) return;
+          const code = yield* child.exitCode.pipe(Effect.orElseSucceed(() => -1));
+          const reason =
+            Number(code) === 11
+              ? ("profile-lease-held" as const)
+              : Number(code) === 12
+                ? ("invalid-lock-file" as const)
+                : ("lease-unavailable" as const);
+          yield* Deferred.fail(locked, new ManagedGatewayProfileLeaseError({ reason }));
+        }).pipe(Effect.ignore),
+      ),
+      Effect.ignore,
+      Effect.forkIn(scope),
+    );
+
+    yield* Scope.addFinalizer(
+      scope,
+      Effect.gen(function* () {
+        yield* Queue.end(stdinQueue).pipe(Effect.ignore);
+        yield* child.exitCode.pipe(Effect.ignore);
+      }).pipe(Effect.uninterruptible),
+    );
+
+    yield* Deferred.await(locked);
+  },
+);
