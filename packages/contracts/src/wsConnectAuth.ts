@@ -1,6 +1,7 @@
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 
@@ -66,17 +67,44 @@ export const WsConnectUsername = Schema.String.check(
 );
 export const WsConnectUserId = Schema.String.check(Schema.isUUID(4));
 export const WS_CONNECT_DISPLAY_NAME_MAX_LENGTH = 128;
-const displayNameInput = Schema.String.check(
-  Schema.makeFilter((name) => !/[\p{Cc}\p{Cs}\p{Bidi_Control}\p{Zl}\p{Zp}]/u.test(name), {
+const displayNameControls = /[\p{Cc}\p{Cs}\p{Bidi_Control}\p{Zl}\p{Zp}]/u;
+const blankDisplayName =
+  /^[\p{White_Space}\p{Cf}\p{Default_Ignorable_Code_Point}\u2800\u{E0000}-\u{E007F}]*$/u;
+const forbiddenDisplayNameFormat =
+  /[\p{Cf}\p{Default_Ignorable_Code_Point}\u2800\u{E0000}-\u{E007F}]/u;
+
+// Responses can carry previously stored names from a relay that predates write normalization.
+export const WsConnectDisplayName = Schema.String.check(
+  Schema.isNonEmpty(),
+  Schema.makeFilter((name) => !displayNameControls.test(name), {
     expected: "a single line without control characters",
   }),
-  Schema.makeFilter((name) => name.trim().length <= WS_CONNECT_DISPLAY_NAME_MAX_LENGTH, {
-    expected: "a display name of up to 128 characters after trimming",
-  }),
-);
-export const WsConnectDisplayName = displayNameInput.check(
-  Schema.isNonEmpty(),
+  Schema.isMaxLength(WS_CONNECT_DISPLAY_NAME_MAX_LENGTH),
   Schema.makeFilter((name) => name === name.trim(), { expected: "a trimmed display name" }),
+);
+
+const writableDisplayName = WsConnectDisplayName.check(
+  Schema.makeFilter(
+    // Join controls and variation selectors are needed for script shaping and emoji presentation.
+    (name) =>
+      !forbiddenDisplayNameFormat.test(name.replace(/[\u200c\u200d\p{Variation_Selector}]/gu, "")),
+    { expected: "a display name without invisible format or filler characters" },
+  ),
+);
+const displayNameInput = Schema.String.pipe(
+  Schema.decodeTo(
+    Schema.Union([Schema.Literal(""), writableDisplayName]),
+    SchemaTransformation.transform({
+      decode: (input: string) => {
+        const name = input.normalize("NFC");
+        if (displayNameControls.test(name)) return name;
+        if (blankDisplayName.test(name)) return "";
+        // Keep BOMs for validation. String.trim() would silently remove them from named input.
+        return name.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
+      },
+      encode: (name: string) => name,
+    }),
+  ),
 );
 
 export const WsConnectSetDisplayNameRequest = Schema.Struct({ displayName: displayNameInput });

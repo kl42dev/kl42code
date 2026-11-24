@@ -681,12 +681,12 @@ describe("self-hosted HTTP routes", () => {
         send(path, { ...json({ displayName }, headers), method: "PATCH" });
       const read = (response: Response) => Effect.promise(() => response.json());
       const identity = { userId: member.account.userId, username };
-      const name = "Ada Lovelace";
+      const name = "José";
       const named = { ...identity, displayName: name };
 
       const discovery = yield* send(WS_CONNECT_CAPABILITIES_PATH);
       expect.soft(yield* read(discovery)).toMatchObject({ accountDisplayNameV1: true });
-      const own = yield* setName(ownPath, `  ${name} `, memberHeaders);
+      const own = yield* setName(ownPath, "  Jose\u0301 ", memberHeaders);
       expect.soft([own.status, yield* read(own)]).toEqual([200, { account: named }]);
       const session = yield* send(WS_CONNECT_AUTH_PATHS.session, { headers: memberHeaders });
       expect.soft(yield* read(session)).toMatchObject({
@@ -756,7 +756,7 @@ describe("self-hosted HTTP routes", () => {
         ),
       );
       expect(loggedIn.account).toEqual({ ...member.account, displayName: maxLength });
-      const cleared = yield* setName(ownPath, "   ", memberHeaders);
+      const cleared = yield* setName(ownPath, " \u3164\u200b ", memberHeaders);
       expect.soft([cleared.status, yield* read(cleared)]).toEqual([200, { account: identity }]);
       expect
         .soft(yield* read(yield* send(WS_CONNECT_AUTH_PATHS.session, { headers: memberHeaders })))

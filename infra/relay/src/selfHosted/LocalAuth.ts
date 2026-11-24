@@ -162,7 +162,7 @@ const isDeviceLabel = Schema.is(WsConnectDeviceLabel);
 const isUserId = Schema.is(WsConnectUserId);
 const isInvitationId = Schema.is(WsConnectInvitationId);
 const isUserUpdate = Schema.is(WsConnectUpdateUserRequest);
-const isDisplayNameUpdate = Schema.is(WsConnectSetDisplayNameRequest);
+const decodeDisplayNameUpdate = Schema.decodeUnknownOption(WsConnectSetDisplayNameRequest);
 
 const { userId, username, displayName, role, enabled } = wsConnectUsers;
 const identityColumns = { userId, username, displayName };
@@ -1175,8 +1175,9 @@ const make = Effect.fn("wsConnect.auth.make")(function* (options?: AuditPrunerOp
     input: WsConnectSetDisplayNameRequest,
     subjectId?: string,
   ) {
-    if (!isDisplayNameUpdate(input)) return yield* new LocalAuthError({ code: "invalid_input" });
-    const displayName = input.displayName.trim() || null;
+    const decoded = decodeDisplayNameUpdate(input);
+    if (Option.isNone(decoded)) return yield* new LocalAuthError({ code: "invalid_input" });
+    const displayName = decoded.value.displayName || null;
     return yield* withAccountSession(
       token,
       { lock: "update", ...(subjectId === undefined ? {} : { subjectId }) },
