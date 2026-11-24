@@ -1402,26 +1402,40 @@ export class ThreadTaskStopStore extends Context.Service<
             const claimed = yield* sql
               .withTransaction(
                 Effect.gen(function* () {
-                  const candidates = yield* sql<{
+                  interface ClaimHeadRow {
                     readonly operation_id: string;
                     readonly ordinal: number;
-                  }>`
-                    SELECT operation_id, ordinal
+                    readonly available_at: string;
+                    readonly created_at: string;
+                  }
+                  const pendingHeads = yield* sql<ClaimHeadRow>`
+                    SELECT operation_id, ordinal, available_at, created_at
                     FROM orchestration_v2_thread_task_stop_targets
                     WHERE leader_operation_id IS NULL
-                      AND (
-                        (phase = 'pending' AND available_at <= ${nowIso})
-                        OR (
-                          phase = 'claimed'
-                          AND target_kind IN ('local_delegate', 'remote_delegate', 'composer')
-                          AND NOT (target_kind = 'local_delegate' AND action = 'interruptDelegatedTurn')
-                          AND lease_expires_at IS NOT NULL
-                          AND lease_expires_at <= ${nowIso}
-                        )
-                      )
+                      AND phase = 'pending'
+                      AND available_at <= ${nowIso}
                     ORDER BY available_at ASC, created_at ASC, operation_id ASC, ordinal ASC
                     LIMIT 1
                   `.pipe(Effect.withTracerEnabled(false));
+                  const expiredClaimHeads = yield* sql<ClaimHeadRow>`
+                    SELECT operation_id, ordinal, available_at, created_at
+                    FROM orchestration_v2_thread_task_stop_targets
+                    WHERE leader_operation_id IS NULL
+                      AND phase = 'claimed'
+                      AND lease_expires_at IS NOT NULL
+                      AND lease_expires_at <= ${nowIso}
+                      AND target_kind IN ('local_delegate', 'remote_delegate', 'composer')
+                      AND NOT (target_kind = 'local_delegate' AND action = 'interruptDelegatedTurn')
+                    ORDER BY lease_expires_at ASC, available_at ASC, created_at ASC, operation_id ASC, ordinal ASC
+                    LIMIT 1
+                  `.pipe(Effect.withTracerEnabled(false));
+                  const candidates = [...pendingHeads, ...expiredClaimHeads].toSorted(
+                    (left, right) =>
+                      left.available_at.localeCompare(right.available_at) ||
+                      left.created_at.localeCompare(right.created_at) ||
+                      left.operation_id.localeCompare(right.operation_id) ||
+                      left.ordinal - right.ordinal,
+                  );
                   const candidate = candidates[0];
                   if (candidate === undefined) return Option.none<ClaimedThreadTaskStopTarget>();
 
@@ -1472,51 +1486,72 @@ export class ThreadTaskStopStore extends Context.Service<
           }),
 
           nextClaimableAt: Effect.fnUntraced(function* () {
-            const rows = yield* sql<{ readonly next_at: string | null }>`
-              SELECT MIN(
-                CASE
-                  WHEN phase = 'pending' THEN available_at
-                  ELSE lease_expires_at
-                END
-              ) AS next_at
-              FROM orchestration_v2_thread_task_stop_targets
-              WHERE leader_operation_id IS NULL
-                AND (
-                  phase = 'pending'
-                  OR (
-                    phase = 'claimed'
-                    AND target_kind IN ('local_delegate', 'remote_delegate', 'composer')
-                    AND NOT (target_kind = 'local_delegate' AND action = 'interruptDelegatedTurn')
-                    AND lease_expires_at IS NOT NULL
-                  )
-                )
-            `.pipe(
-              NodeSqliteClient.readOnly,
-              Effect.withTracerEnabled(false),
-              Effect.mapError(mapUnavailable),
-            );
-            const nextAt = rows[0]?.next_at;
-            return nextAt !== undefined && nextAt !== null
-              ? Option.some(decodeUtc(nextAt))
-              : Option.none();
+            const nextAt = yield* sql
+              .withTransaction(
+                Effect.gen(function* () {
+                  const pendingRows = yield* sql<{ readonly available_at: string }>`
+                    SELECT available_at
+                    FROM orchestration_v2_thread_task_stop_targets
+                    WHERE leader_operation_id IS NULL
+                      AND phase = 'pending'
+                    ORDER BY available_at ASC
+                    LIMIT 1
+                  `.pipe(Effect.withTracerEnabled(false));
+                  const claimedRows = yield* sql<{ readonly lease_expires_at: string }>`
+                    SELECT lease_expires_at
+                    FROM orchestration_v2_thread_task_stop_targets
+                    WHERE leader_operation_id IS NULL
+                      AND phase = 'claimed'
+                      AND lease_expires_at IS NOT NULL
+                      AND target_kind IN ('local_delegate', 'remote_delegate', 'composer')
+                      AND NOT (target_kind = 'local_delegate' AND action = 'interruptDelegatedTurn')
+                    ORDER BY lease_expires_at ASC
+                    LIMIT 1
+                  `.pipe(Effect.withTracerEnabled(false));
+                  const pendingAt = pendingRows[0]?.available_at;
+                  const claimedAt = claimedRows[0]?.lease_expires_at;
+                  if (pendingAt === undefined) return claimedAt ?? null;
+                  if (claimedAt === undefined) return pendingAt;
+                  return pendingAt <= claimedAt ? pendingAt : claimedAt;
+                }),
+              )
+              .pipe(
+                NodeSqliteClient.readOnly,
+                Effect.withTracerEnabled(false),
+                Effect.mapError(mapUnavailable),
+              );
+            return nextAt !== null ? Option.some(decodeUtc(nextAt)) : Option.none();
           }),
 
           hasWorkForDrain: Effect.fnUntraced(function* () {
             const nowIso = DateTime.formatIso(yield* DateTime.now);
-            const rows = yield* sql<{ readonly count: number }>`
-              SELECT COUNT(*) AS count
-              FROM orchestration_v2_thread_task_stop_targets
-              WHERE leader_operation_id IS NULL
-                AND (
-                  (phase = 'pending' AND available_at <= ${nowIso})
-                  OR phase = 'claimed'
-                )
-            `.pipe(
-              NodeSqliteClient.readOnly,
-              Effect.withTracerEnabled(false),
-              Effect.mapError(mapUnavailable),
-            );
-            return Number(rows[0]?.count ?? 0) > 0;
+            return yield* sql
+              .withTransaction(
+                Effect.gen(function* () {
+                  const pending = yield* sql<{ readonly ok: number }>`
+                    SELECT 1 AS ok
+                    FROM orchestration_v2_thread_task_stop_targets
+                    WHERE leader_operation_id IS NULL
+                      AND phase = 'pending'
+                      AND available_at <= ${nowIso}
+                    LIMIT 1
+                  `.pipe(Effect.withTracerEnabled(false));
+                  if (pending.length > 0) return true;
+                  const claimed = yield* sql<{ readonly ok: number }>`
+                    SELECT 1 AS ok
+                    FROM orchestration_v2_thread_task_stop_targets
+                    WHERE leader_operation_id IS NULL
+                      AND phase = 'claimed'
+                    LIMIT 1
+                  `.pipe(Effect.withTracerEnabled(false));
+                  return claimed.length > 0;
+                }),
+              )
+              .pipe(
+                NodeSqliteClient.readOnly,
+                Effect.withTracerEnabled(false),
+                Effect.mapError(mapUnavailable),
+              );
           }),
 
           markIssued: Effect.fn("ThreadTaskStopStore.markIssued")(function* ({

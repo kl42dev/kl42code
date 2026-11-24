@@ -40,6 +40,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -887,6 +888,217 @@ describe("ThreadTaskStopStore", () => {
           assert.strictEqual(Option.getOrThrow(observed).operationId, disconnectOpId);
         }).pipe(Effect.provide(harness));
       }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "uses partial indexes without full table scans or temp B-trees for claim, due-time, drain, coalesce, and reconciliation queries",
+    () =>
+      Effect.gen(function* () {
+        yield* runMigrations();
+        const baseSql = yield* SqlClient.SqlClient;
+        const captured: Array<{
+          readonly label: string;
+          readonly sqlText: string;
+          readonly params: ReadonlyArray<unknown>;
+        }> = [];
+        let currentLabel = "";
+        const proxiedSql = new Proxy(baseSql, {
+          apply(target, thisArg, argArray) {
+            const stmt = Reflect.apply(target, thisArg, argArray);
+            if (currentLabel.length > 0 && Array.isArray(argArray[0])) {
+              const [sqlText, params] = stmt.compile();
+              const normalized = sqlText.trimStart().toUpperCase();
+              if (
+                normalized.startsWith("SELECT") &&
+                sqlText.includes("orchestration_v2_thread_task_stop_targets") &&
+                !sqlText.includes("WHERE operation_id =")
+              ) {
+                captured.push({ label: currentLabel, sqlText, params });
+              }
+            }
+            return stmt;
+          },
+        });
+
+        const storeCtx = yield* Layer.build(
+          Layer.fresh(ThreadTaskStopStore.layer).pipe(
+            Layer.provide(Layer.succeed(SqlClient.SqlClient, proxiedSql)),
+          ),
+        );
+        const store = Context.get(storeCtx, ThreadTaskStopStore);
+
+        // Seed 150 settled historical receipts so SQLite's planner sees realistic terminal volume.
+        for (let i = 0; i < 150; i += 1) {
+          yield* store.insertOperation({
+            operationId: uuid(2600 + i),
+            threadId,
+            operationKind: "tasks",
+            selectionKind: "row",
+            requestMethod: "applyThreadTaskAction",
+            destinationEnvironmentId: envId,
+            principal: "op-1",
+            audience: "ordinary",
+            canonicalRequestDigest: digest,
+            targets: [
+              {
+                ordinal: 0,
+                rowKey: rowKeyA,
+                action: "removeQueued",
+                expectedGeneration: genA,
+                targetKind: "sync",
+                outcome: { state: "confirmed", disposition: "removed" },
+              },
+            ],
+          });
+        }
+        yield* baseSql`ANALYZE`;
+
+        // Capture idle worker queries when only settled receipts exist.
+        currentLabel = "idle:claimNextTarget";
+        assert.isTrue(Option.isNone(yield* store.claimNextTarget({ workerId: "w-idle" })));
+        currentLabel = "idle:nextClaimableAt";
+        assert.isTrue(Option.isNone(yield* store.nextClaimableAt()));
+        currentLabel = "idle:hasWorkForDrain";
+        assert.isFalse(yield* store.hasWorkForDrain());
+        currentLabel = "";
+
+        // Seed one future pending target, one claimable local_delegate (to expire), and one coalesceable provider target.
+        const now = yield* DateTime.now;
+        const futureIso = DateTime.formatIso(DateTime.addDuration(now, Duration.seconds(60)));
+        const opFuture = uuid(2800);
+        yield* store.insertOperation({
+          operationId: opFuture,
+          threadId,
+          operationKind: "tasks",
+          selectionKind: "row",
+          requestMethod: "applyThreadTaskAction",
+          destinationEnvironmentId: envId,
+          principal: "op-1",
+          audience: "ordinary",
+          canonicalRequestDigest: digest,
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: rowKeyA,
+              action: "interruptRemoteDelegatedTurn",
+              targetKind: "remote_delegate",
+              outcome: { state: "accepted" },
+              availableAt: futureIso,
+            },
+          ],
+        });
+
+        const opLease = uuid(2801);
+        yield* store.insertOperation({
+          operationId: opLease,
+          threadId,
+          operationKind: "tasks",
+          selectionKind: "row",
+          requestMethod: "applyThreadTaskAction",
+          destinationEnvironmentId: envId,
+          principal: "op-1",
+          audience: "ordinary",
+          canonicalRequestDigest: digest,
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: rowKeyB,
+              action: "cancelDelegateStart",
+              targetKind: "local_delegate",
+              coalesceKey: "ck:p2-6-plan",
+              outcome: { state: "accepted" },
+            },
+          ],
+        });
+
+        // Claim opLease with a short lease, then check coalesce lookup & expired-claim recovery.
+        const firstClaim = yield* store.claimNextTarget({
+          workerId: "w-1",
+          leaseDurationMs: 1_000,
+        });
+        assert.isTrue(Option.isSome(firstClaim));
+
+        currentLabel = "active:coalesce";
+        yield* store.insertOperation({
+          operationId: uuid(2802),
+          threadId,
+          operationKind: "tasks",
+          selectionKind: "row",
+          requestMethod: "applyThreadTaskAction",
+          destinationEnvironmentId: envId,
+          principal: "op-2",
+          audience: "ordinary",
+          canonicalRequestDigest: digest,
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: rowKeyB,
+              action: "cancelDelegateStart",
+              targetKind: "local_delegate",
+              coalesceKey: "ck:p2-6-plan",
+              outcome: { state: "accepted" },
+            },
+          ],
+        });
+        currentLabel = "active:nextClaimableAt";
+        const nextDue = yield* store.nextClaimableAt();
+        assert.isTrue(Option.isSome(nextDue));
+        // Lease expiry (+1s) is earlier than future pending (+60s).
+        assert.strictEqual(
+          DateTime.toEpochMillis(Option.getOrThrow(nextDue)),
+          DateTime.toEpochMillis(now) + 1_000,
+        );
+        currentLabel = "active:hasWorkForDrain";
+        assert.isTrue(yield* store.hasWorkForDrain());
+
+        // Advance clock past lease expiry and reclaim opLease.
+        yield* TestClock.adjust("2 seconds");
+        currentLabel = "active:reclaimExpired";
+        const reclaimed = yield* store.claimNextTarget({ workerId: "w-2" });
+        assert.isTrue(Option.isSome(reclaimed));
+        assert.strictEqual(Option.getOrThrow(reclaimed).target.operationId, opLease);
+
+        currentLabel = "active:reconcile";
+        yield* store.reconcileAfterProcessLoss();
+        currentLabel = "";
+
+        assert.isAbove(captured.length, 0);
+        for (const entry of captured) {
+          const planRows = yield* baseSql.unsafe<{ readonly detail: string }>(
+            `EXPLAIN QUERY PLAN ${entry.sqlText}`,
+            entry.params,
+          );
+          const details = planRows.map((row) => row.detail);
+          const joined = details.join(" | ");
+          // Never scan the full targets table (which contains terminal receipts).
+          assert.isFalse(
+            details.some(
+              (detail) =>
+                detail.includes("SCAN orchestration_v2_thread_task_stop_targets") &&
+                !detail.includes("USING INDEX") &&
+                !detail.includes("USING COVERING INDEX"),
+            ),
+            `[${entry.label}] full table scan detected: ${joined}`,
+          );
+          // Never allocate a temporary B-tree sort for claim, due-time, drain, or coalesce.
+          assert.isFalse(
+            details.some((detail) => detail.includes("USE TEMP B-TREE")),
+            `[${entry.label}] temp B-tree detected: ${joined}`,
+          );
+          // Must bind to one of the unsettled partial indexes (terminal receipts never enter them).
+          assert.isTrue(
+            details.some(
+              (detail) =>
+                detail.includes("orchestration_v2_thread_task_stop_targets_pending_claim_idx") ||
+                detail.includes("orchestration_v2_thread_task_stop_targets_claimed_claim_idx") ||
+                detail.includes("orchestration_v2_thread_task_stop_targets_coalesce_idx") ||
+                detail.includes("orchestration_v2_thread_task_stop_targets_unsettled_idx") ||
+                detail.includes("orchestration_v2_thread_task_stop_targets_leader_idx"),
+            ),
+            `[${entry.label}] expected partial index seek, got: ${joined}`,
+          );
+        }
+      }).pipe(Effect.scoped, Effect.provide(makeStoreLayer())),
   );
 });
 

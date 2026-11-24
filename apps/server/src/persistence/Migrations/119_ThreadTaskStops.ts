@@ -72,13 +72,23 @@ export default Effect.gen(function* () {
     )
   `;
   yield* sql`
-    CREATE INDEX orchestration_v2_thread_task_stop_targets_claim_idx
-    ON orchestration_v2_thread_task_stop_targets(phase, available_at, lease_expires_at, created_at)
+    CREATE INDEX orchestration_v2_thread_task_stop_targets_pending_claim_idx
+    ON orchestration_v2_thread_task_stop_targets(available_at, created_at, operation_id, ordinal)
+    WHERE leader_operation_id IS NULL AND phase = 'pending'
+  `;
+  yield* sql`
+    CREATE INDEX orchestration_v2_thread_task_stop_targets_claimed_claim_idx
+    ON orchestration_v2_thread_task_stop_targets(lease_expires_at, available_at, created_at, operation_id, ordinal)
+    WHERE leader_operation_id IS NULL AND phase = 'claimed'
+  `;
+  yield* sql`
+    CREATE INDEX orchestration_v2_thread_task_stop_targets_unsettled_idx
+    ON orchestration_v2_thread_task_stop_targets(phase)
     WHERE leader_operation_id IS NULL AND phase != 'settled'
   `;
   yield* sql`
     CREATE INDEX orchestration_v2_thread_task_stop_targets_coalesce_idx
-    ON orchestration_v2_thread_task_stop_targets(thread_id, coalesce_key, phase)
+    ON orchestration_v2_thread_task_stop_targets(thread_id, coalesce_key, created_at, operation_id, ordinal)
     WHERE coalesce_key IS NOT NULL AND leader_operation_id IS NULL AND phase != 'settled'
   `;
   yield* sql`
