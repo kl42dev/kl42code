@@ -11,7 +11,7 @@ import { migrationManifest, runMigrations } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
 const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
-const previousHeads = [null, 99, 109, 112, 115];
+const previousHeads = [null, 99, 109, 112, 115, 116];
 
 const history = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
