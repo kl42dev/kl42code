@@ -24,6 +24,8 @@ import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEve
 import {
   createCodexAdapterV2,
   codexStaticCapabilities,
+  codexNativeThreadContextPolicy,
+  isCodexContextPolicyVersionVerified,
   type CodexAdapterV2DriverEnv,
 } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import { ProviderDriverError } from "../Errors.ts";
@@ -34,7 +36,7 @@ import {
   makeCodexSkillsProbe,
   withCodexAppServerClient,
 } from "../CodexProvider.ts";
-import { resolveCodexLaunchArgs } from "../codexLaunchArgs.ts";
+import { resolveCodexInstanceEndpoint, resolveCodexLaunchArgs } from "../codexLaunchArgs.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
 import { applyCodexModelCatalog } from "../codexModelCatalog.ts";
@@ -180,7 +182,26 @@ export const CodexDriver: ProviderDriver<
   contextFiles: CODEX_CONTEXT_FILES,
   configSchema: CodexSettings,
   defaultConfig: (): CodexSettings => decodeCodexSettings({}),
-  getStaticCapabilities: () => codexStaticCapabilities,
+  getStaticCapabilities: (config) =>
+    config === undefined ||
+    config.setupMode === "managed" ||
+    resolveCodexInstanceEndpoint(config) !== undefined
+      ? codexStaticCapabilities
+      : {
+          ...codexStaticCapabilities,
+          context: {
+            ...codexStaticCapabilities.context,
+            autoCompaction: { mode: "native", threadPolicy: codexNativeThreadContextPolicy },
+          },
+        },
+  assessNativeThreadContextPolicy: ({ snapshot, declaration }) =>
+    snapshot.enabled &&
+    snapshot.installed &&
+    snapshot.endpointStatus?.source === "vendorDefault" &&
+    snapshot.version !== null &&
+    isCodexContextPolicyVersionVerified(snapshot.version)
+      ? declaration
+      : undefined,
   usage: codexUsageReader,
   create: Effect.fn("CodexDriver.create")(function* ({
     instanceId,

@@ -4,6 +4,7 @@ import {
   ChatAttachmentId,
   ChatFileAttachment,
   CommandId,
+  type ContextPolicySnapshot,
   MessageId,
   NodeId,
   type OrchestrationV2AppThread,
@@ -3314,6 +3315,152 @@ it.effect("records a provider's input rejection at turn start in the terminal er
   }),
 );
 
+it.effect(
+  "merges validated context policy evidence from ProviderAdapterTurnStartError and preserves current evidence when stale",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const modelSelection = { instanceId: providerInstanceId, model: "gpt-5.4" };
+      const basis = { modelSelection, windowTokens: 200_000 };
+      const revision = CommandId.make("cmd:context-policy-failed");
+      const policy: ContextPolicySnapshot = {
+        key: { source: "thread", revision },
+        threadRevision: revision,
+        basis,
+        resolution: { status: "ready", target: { mode: "threshold", atTokens: 60_000 } },
+      };
+      const runCase = (
+        key: string,
+        attachmentGeneration: string,
+        options?: {
+          readonly currentRevision?: CommandId;
+          readonly currentTokens?: number;
+          readonly clearUsageOnError?: boolean;
+        },
+      ) =>
+        captureRootRunTermination({
+          key,
+          shouldFinalizeRun: () => Effect.succeed(true),
+          events: () => Stream.never,
+          afterStart: (closed) => Deferred.succeed(closed, undefined),
+          contextPolicy: policy,
+          contextPolicyGeneration: "gen-current",
+          providerThread: (ids) =>
+            ({
+              id: ids.providerThreadId,
+              driver,
+              providerInstanceId,
+              providerSessionId: ProviderSessionId.make(`session:${key}`),
+              appThreadId: ids.threadId,
+              ownerNodeId: null,
+              nativeThreadRef: { driver, nativeId: "native-1", strength: "strong" },
+              nativeConversationHeadRef: null,
+              status: "active",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              contextUsage: {
+                usedTokens: 12_000,
+                maxTokens: 200_000,
+                percentUsed: 6,
+                recordedAt: DateTime.formatIso(now),
+              },
+              contextPolicyBinding: {
+                key: {
+                  source: "thread",
+                  revision: options?.currentRevision ?? CommandId.make("cmd:old"),
+                },
+                threadRevision: options?.currentRevision ?? CommandId.make("cmd:old"),
+                basis,
+                attachment: {
+                  providerSessionId: ProviderSessionId.make(`session:${key}`),
+                  providerThreadId: ids.providerThreadId,
+                  nativeThreadId: "native-1",
+                  generation: "gen-current",
+                },
+                result: {
+                  status: "applied",
+                  target: { mode: "threshold", atTokens: options?.currentTokens ?? 30_000 },
+                },
+              },
+              contextPolicyNegotiation: {
+                attachment: {
+                  providerSessionId: ProviderSessionId.make(`session:${key}`),
+                  providerThreadId: ids.providerThreadId,
+                  nativeThreadId: "native-1",
+                  generation: "gen-current",
+                },
+                basis,
+                canCompact: true,
+              },
+              createdAt: now,
+              updatedAt: now,
+            }) as OrchestrationV2ProviderThread,
+          startTurn: (turnInput) => {
+            const { contextPolicyNegotiation: _neg, ...withoutNegotiation } =
+              turnInput.providerThread;
+            return Effect.fail(
+              new ProviderAdapter.ProviderAdapterTurnStartError({
+                driver,
+                threadId: turnInput.threadId,
+                providerThreadId: turnInput.providerThread.id,
+                runId: turnInput.runId,
+                providerThread: {
+                  ...withoutNegotiation,
+                  ...(options?.clearUsageOnError === true ? { contextUsage: null } : {}),
+                  contextPolicyBinding: {
+                    key: policy.key,
+                    threadRevision: revision,
+                    basis,
+                    attachment: {
+                      providerSessionId: turnInput.providerThread.providerSessionId!,
+                      providerThreadId: turnInput.providerThread.id,
+                      nativeThreadId: "native-1",
+                      generation: attachmentGeneration,
+                    },
+                    result: { status: "failed", reason: "bindingFailed" },
+                  },
+                },
+              }),
+            );
+          },
+        });
+
+      const valid = yield* runCase("start-failure:binding-failed", "gen-current");
+      const validPersisted = valid.finalEvents.find(
+        (event) => event.type === "provider-thread.updated",
+      );
+      assert.equal(validPersisted?.type, "provider-thread.updated");
+      if (validPersisted?.type === "provider-thread.updated") {
+        assert.deepInclude(validPersisted.payload.contextPolicyBinding, {
+          threadRevision: revision,
+          result: { status: "failed", reason: "bindingFailed" },
+        });
+        assert.isUndefined(validPersisted.payload.contextPolicyNegotiation);
+      }
+
+      const stale = yield* runCase("start-failure:binding-stale-gen", "gen-stale", {
+        currentRevision: revision,
+        currentTokens: 60_000,
+        clearUsageOnError: true,
+      });
+      const stalePersisted = stale.finalEvents.find(
+        (event) => event.type === "provider-thread.updated",
+      );
+      assert.equal(stalePersisted?.type, "provider-thread.updated");
+      if (stalePersisted?.type === "provider-thread.updated") {
+        assert.deepInclude(stalePersisted.payload.contextPolicyBinding, {
+          threadRevision: revision,
+          result: { status: "applied", target: { mode: "threshold", atTokens: 60_000 } },
+        });
+        assert.isDefined(stalePersisted.payload.contextPolicyNegotiation);
+        assert.equal(stalePersisted.payload.contextUsage?.maxTokens, 200_000);
+      }
+    }),
+);
+
 it.effect("omits an inline image from a locally finalized failure code", () =>
   Effect.gen(function* () {
     const { written, observed } = yield* captureRootRunTermination({
@@ -4034,6 +4181,9 @@ function captureRootRunTermination(input: {
   >;
   readonly startTurn?: ProviderAdapter.ProviderAdapterV2SessionRuntime["startTurn"];
   readonly interruptTurn?: ProviderAdapter.ProviderAdapterV2SessionRuntime["interruptTurn"];
+  readonly providerThread?: (ids: BackgroundScenarioIds) => OrchestrationV2ProviderThread;
+  readonly contextPolicy?: ContextPolicySnapshot;
+  readonly contextPolicyGeneration?: string;
   readonly messageText?: string;
   readonly initialProviderTurnId?: ProviderTurnId | null;
   readonly onStartFailure?: (
@@ -4228,6 +4378,9 @@ function captureRootRunTermination(input: {
           startTurn: input.startTurn ?? (() => Effect.void),
           interruptTurn: input.interruptTurn ?? (() => Effect.void),
           hasPendingBackgroundWorkForThread: input.hasPendingBackgroundWorkForThread,
+          ...(input.contextPolicyGeneration === undefined
+            ? {}
+            : { contextPolicyGeneration: input.contextPolicyGeneration }),
         } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
         run: {
           id: ids.runId,
@@ -4242,10 +4395,13 @@ function captureRootRunTermination(input: {
         checkpointScope: {
           id: CheckpointScopeId.make(`checkpoint-scope:${input.key}`),
         } as OrchestrationV2CheckpointScope,
-        providerThread: {
-          id: ids.providerThreadId,
-          driver,
-        } as OrchestrationV2ProviderThread,
+        providerThread:
+          input.providerThread?.(ids) ??
+          ({
+            id: ids.providerThreadId,
+            driver,
+          } as OrchestrationV2ProviderThread),
+        ...(input.contextPolicy === undefined ? {} : { contextPolicy: input.contextPolicy }),
         attempt: {
           id: ids.attemptId,
           providerTurnId:

@@ -1,4 +1,5 @@
 import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   isDelegatedAppThread,
@@ -8,6 +9,8 @@ import {
   type ModelSelection,
   type NodeId,
   type OrchestrationV2AppThread,
+  type ContextPolicyBinding,
+  type ContextPolicyNegotiation,
   type ContextPolicySnapshot,
   type OrchestrationV2CheckpointScope,
   type OrchestrationV2DomainEvent,
@@ -31,6 +34,7 @@ import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -47,6 +51,7 @@ import * as ActivePrompts from "../provider/ActivePrompts.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CheckpointService from "./CheckpointService.ts";
+import { matchesContextPolicyAttachment } from "./ContextPolicyAttachment.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -617,6 +622,65 @@ export class RunExecutionStartError extends Schema.TaggedError<RunExecutionStart
 
 const isProviderEventStreamError = Schema.is(ProviderAdapter.ProviderAdapterEventStreamError);
 const isDeliveryUnknown = Schema.is(ProviderAdapter.ProviderAdapterDeliveryUnknownError);
+const isProviderTurnStartError = Schema.is(ProviderAdapter.ProviderAdapterTurnStartError);
+
+function mergeTurnStartFailureProviderThread(
+  current: OrchestrationV2ProviderThread,
+  squashed: unknown,
+  input: {
+    readonly threadId: ThreadId;
+    readonly contextPolicy: ContextPolicySnapshot | undefined;
+    readonly contextPolicyGeneration: string | undefined;
+  },
+): OrchestrationV2ProviderThread {
+  if (!isProviderTurnStartError(squashed) || squashed.providerThread === undefined) return current;
+  const updated = squashed.providerThread;
+  if (
+    updated.id !== current.id ||
+    updated.driver !== current.driver ||
+    updated.providerSessionId !== current.providerSessionId ||
+    updated.providerInstanceId !== current.providerInstanceId ||
+    updated.appThreadId !== input.threadId ||
+    updated.nativeThreadRef?.nativeId !== current.nativeThreadRef?.nativeId
+  )
+    return current;
+  const { contextPolicyBinding: incomingBinding, contextPolicyNegotiation: incomingNegotiation } =
+    updated;
+  if (incomingBinding === undefined && incomingNegotiation === undefined) return current;
+  const targetUsage = updated.contextUsage === null ? null : current.contextUsage;
+  const isValidEvidence = (evidence: ContextPolicyBinding | ContextPolicyNegotiation): boolean => {
+    const { attachment, basis } = evidence;
+    return (
+      input.contextPolicyGeneration !== undefined &&
+      attachment.generation === input.contextPolicyGeneration &&
+      matchesContextPolicyAttachment(attachment, current) &&
+      (basis.windowTokens === undefined ||
+        targetUsage?.maxTokens === undefined ||
+        basis.windowTokens === targetUsage.maxTokens) &&
+      (input.contextPolicy === undefined ||
+        (modelSelectionsEqual(basis.modelSelection, input.contextPolicy.basis.modelSelection) &&
+          (!("result" in evidence) ||
+            (evidence.threadRevision === input.contextPolicy.threadRevision &&
+              Equal.equals(evidence.key, input.contextPolicy.key)))))
+    );
+  };
+  if (
+    (incomingBinding !== undefined && !isValidEvidence(incomingBinding)) ||
+    (incomingNegotiation !== undefined && !isValidEvidence(incomingNegotiation))
+  )
+    return current;
+  const {
+    contextPolicyBinding: _binding,
+    contextPolicyNegotiation: _negotiation,
+    ...base
+  } = current;
+  return {
+    ...base,
+    ...(updated.contextUsage === null ? { contextUsage: null } : {}),
+    ...(incomingBinding === undefined ? {} : { contextPolicyBinding: incomingBinding }),
+    ...(incomingNegotiation === undefined ? {} : { contextPolicyNegotiation: incomingNegotiation }),
+  };
+}
 
 export class RunExecutionIngestError extends Schema.TaggedError<RunExecutionIngestError>()(
   "RunExecutionIngestError",
@@ -2336,6 +2400,13 @@ export const layer: Layer.Layer<
                 }).pipe(
                   Effect.andThen(Fiber.interrupt(providerEventFiber)),
                   Effect.andThen(Ref.get(latestProviderThread)),
+                  Effect.map((providerThread) =>
+                    mergeTurnStartFailureProviderThread(providerThread, Cause.squash(cause), {
+                      threadId: input.run.threadId,
+                      contextPolicy: input.contextPolicy,
+                      contextPolicyGeneration: input.session.contextPolicyGeneration,
+                    }),
+                  ),
                   Effect.flatMap((providerThread) =>
                     Ref.get(latestTurnItemOrdinal).pipe(
                       Effect.flatMap((latestItemOrdinal) =>
