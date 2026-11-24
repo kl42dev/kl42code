@@ -304,6 +304,7 @@ export interface ThreadDetailScreenProps {
   readonly historyControls?: ThreadFeedHistoryControls;
   readonly activeThreadBusy: boolean;
   readonly canStopThread: boolean;
+  readonly cancellingWorktreeSetup?: boolean;
   readonly queuedRunEdit: QueuedRunEdit | null;
   readonly composerDraftKey: string | null;
   readonly resolveDelivery?: ThreadComposerProps["resolveDelivery"];
@@ -2082,6 +2083,7 @@ function ThreadDetailBody(
                         readPendingApprovalIds={readPendingApprovalIds}
                         onApprovalChanged={showApprovalChanged}
                         canStopThread={props.canStopThread}
+                        cancellingWorktreeSetup={props.cancellingWorktreeSetup === true}
                         environmentId={props.environmentId}
                         projectCwd={props.threadCwd ?? props.projectWorkspaceRoot}
                         // Keep follow-ups in the draft until server creation succeeds, or rejection strands them in the outbox.

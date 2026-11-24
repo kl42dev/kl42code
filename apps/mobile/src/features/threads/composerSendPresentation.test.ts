@@ -5,7 +5,10 @@ import {
   type ComposerDeliveryStateInput,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 
-import { resolveComposerSendPresentation } from "./composerSendPresentation";
+import {
+  resolveComposerSendPresentation,
+  resolveComposerStopAccessibilityLabel,
+} from "./composerSendPresentation";
 
 function present(input: Partial<ComposerDeliveryStateInput>, deliveryDeferred = false) {
   return resolveComposerSendPresentation({
@@ -92,5 +95,37 @@ describe("resolveComposerSendPresentation", () => {
     expect(presentation.alternate).toBe("queue");
     expect(presentation.availableActions).toEqual(["queue", "steer", "restart"]);
     expect(presentation.offersFollowUpChoice).toBe(true);
+  });
+});
+
+describe("resolveComposerStopAccessibilityLabel", () => {
+  it("announces Cancel worktree setup while awaiting bootstrap regardless of threadStop capability", () => {
+    expect(
+      resolveComposerStopAccessibilityLabel({
+        cancellingWorktreeSetup: true,
+        supportsThreadStop: true,
+      }),
+    ).toBe("Cancel worktree setup");
+    expect(
+      resolveComposerStopAccessibilityLabel({
+        cancellingWorktreeSetup: true,
+        supportsThreadStop: false,
+      }),
+    ).toBe("Cancel worktree setup");
+  });
+
+  it("keeps Stop thread on servers with threadStop and Stop agent on older servers", () => {
+    expect(
+      resolveComposerStopAccessibilityLabel({
+        cancellingWorktreeSetup: false,
+        supportsThreadStop: true,
+      }),
+    ).toBe("Stop thread");
+    expect(
+      resolveComposerStopAccessibilityLabel({
+        cancellingWorktreeSetup: false,
+        supportsThreadStop: false,
+      }),
+    ).toBe("Stop agent");
   });
 });

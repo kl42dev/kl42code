@@ -60,6 +60,10 @@ const { Slot, mocks } = vi.hoisted(() => ({
       readonly collapsed: boolean;
       readonly onToggleCollapsed: () => void;
     } | null,
+    capturedComposer: null as {
+      readonly canStopThread: boolean;
+      readonly cancellingWorktreeSetup?: boolean;
+    } | null,
   },
 }));
 
@@ -216,7 +220,16 @@ vi.mock("./floating-working-control", () => ({
 }));
 vi.mock("./ThreadComposer", () => ({
   COMPOSER_COLLAPSED_CHROME: 64,
-  ThreadComposer: () => null,
+  ThreadComposer: (props: {
+    readonly canStopThread: boolean;
+    readonly cancellingWorktreeSetup?: boolean;
+  }) => {
+    mocks.capturedComposer = {
+      canStopThread: props.canStopThread,
+      cancellingWorktreeSetup: props.cancellingWorktreeSetup,
+    };
+    return null;
+  },
 }));
 vi.mock("./ComposerPopoverHost", () => ({ ComposerPopoverHost: Slot }));
 vi.mock("./WorkspaceMutationIdProvider", () => ({ WorkspaceMutationIdProvider: Slot }));
@@ -726,5 +739,23 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
     expect(
       pendingThreadRequestFocus(`${props.environmentId}:${props.selectedThread.id}`),
     ).toBeNull();
+  });
+
+  it("forwards cancellingWorktreeSetup to ThreadComposer while keeping Stop thread on the broad background control", () => {
+    act(() =>
+      root.render(
+        <ThreadDetailScreen
+          {...makeProps({
+            pendingBackgroundTasks: [{ taskId: "bg-1", kind: "command", description: "vitest" }],
+          })}
+          canStopThread
+          cancellingWorktreeSetup
+        />,
+      ),
+    );
+    expect(mocks.capturedComposer?.canStopThread).toBe(true);
+    expect(mocks.capturedComposer?.cancellingWorktreeSetup).toBe(true);
+    const bgLine = mocks.capturedStatusLines.find((entry) => entry.key === "background")!;
+    expect(bgLine.action.label).toBe("Stop thread");
   });
 });

@@ -1104,6 +1104,7 @@ function ThreadRouteContent({
           historyControls={historyControls}
           activeThreadBusy={composer.activeThreadBusy}
           canStopThread={awaitingBootstrapTurn || composer.interruptibleRunId !== null}
+          cancellingWorktreeSetup={awaitingBootstrapTurn}
           queuedRunEdit={composer.queuedRunEdit}
           composerDraftKey={composer.composerDraftKey}
           resolveDelivery={composer.resolveDelivery}
