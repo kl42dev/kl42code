@@ -40,6 +40,7 @@ export {
   type ManagedGatewayProcessInspector,
 } from "./server/gatewayProcessIdentity.ts";
 export {
+  computeWsOmpReceiptIdentity,
   deriveWsOmpRuntimeStatus,
   inspectWsOmpRuntimeRoot,
   resolveWsOmpOwnerMaintenance,

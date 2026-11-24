@@ -192,6 +192,13 @@ to 18, run `<T3 home>/runtime/ws-omp/omp-bridge rollback --legacy` on the server
 host. It uses the installed OMP 18 receipt, even after a second 19 update makes
 the previous bridge receipt another 19 version. The plain `rollback` command
 uses the previous bridge receipt. Verify OMP 18 before reverting the T3 server.
+Direct host invocation of `<T3 home>/runtime/ws-omp/omp-bridge deactivate` (for
+reversing a first activation with no previous receipt) stays an operator
+primitive under the same local-host trust boundary as `rollback --legacy` until
+Package C4: it enforces the root locks, native idle checks, and `previous is
+None`, while only the T3 server's `ProviderMaintenanceRunner` knows whether an
+ordinary OMP provider instance in `settings.json` still references the launcher
+path.
 
 For Linux native builds hosted on macOS, also apply
 `scripts/ws-omp-linux-overlay.py` before Bazel runs. It verifies the OMP pin and

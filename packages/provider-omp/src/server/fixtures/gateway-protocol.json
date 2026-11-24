@@ -370,6 +370,7 @@
   "ownerRuntimeStatuses": {
     "missing": {
       "revision": 0,
+      "receiptIdentity": "db407b035c643ac14e2e5f2e8fb8ca7ca838e3a4c81f1eb316594ec9127cdd71",
       "phase": "missing",
       "activeVersion": null,
       "previousVersion": null,
@@ -382,8 +383,24 @@
       "reason": "missing",
       "message": "WS OMP runtime is not installed."
     },
+    "deactivationIncomplete": {
+      "revision": 0,
+      "receiptIdentity": "9bf59543efba5c6c928955cc65d4093a8804a75b9c9ae12ad8298360704ec4af",
+      "phase": "missing",
+      "activeVersion": null,
+      "previousVersion": null,
+      "canInstall": true,
+      "canUpdate": false,
+      "canRollback": false,
+      "canDeactivate": true,
+      "deactivateBlockedReason": null,
+      "managedCapabilitySupported": false,
+      "reason": "deactivation-incomplete",
+      "message": "Previous WS OMP deactivation did not finish removing the launcher; retry deactivate."
+    },
     "readyFirstInstall": {
       "revision": 1,
+      "receiptIdentity": "4721ca3d68308b6bdb50ee1c8774181b3fe84dd56aaea50bfa1cfa628bce09a8",
       "phase": "ready",
       "activeVersion": "19.1.0-ws.900012.1",
       "previousVersion": null,
@@ -398,6 +415,7 @@
     },
     "readyWithRollback": {
       "revision": 2,
+      "receiptIdentity": "95d857b7675eccd859cee58b9ec25ebebec9032770e6913f5438bf878a87aaf0",
       "phase": "ready",
       "activeVersion": "19.1.0-ws.900012.2",
       "previousVersion": "19.1.0-ws.900012.1",
@@ -412,6 +430,7 @@
     },
     "readySharedDeactivateBlocked": {
       "revision": 3,
+      "receiptIdentity": "4721ca3d68308b6bdb50ee1c8774181b3fe84dd56aaea50bfa1cfa628bce09a8",
       "phase": "ready",
       "activeVersion": "19.1.0-ws.900012.1",
       "previousVersion": null,
@@ -426,6 +445,7 @@
     },
     "incompatible": {
       "revision": 4,
+      "receiptIdentity": "49d32fde8d406853f265a126595269347be595447e4877b3429503ba4bb1e4ff",
       "phase": "incompatible",
       "activeVersion": "19.1.0-ws.900010.1",
       "previousVersion": "19.1.0-ws.900012.1",
@@ -440,6 +460,7 @@
     },
     "changing": {
       "revision": 5,
+      "receiptIdentity": "4721ca3d68308b6bdb50ee1c8774181b3fe84dd56aaea50bfa1cfa628bce09a8",
       "phase": "changing",
       "activeVersion": "19.1.0-ws.900012.1",
       "previousVersion": null,
@@ -454,6 +475,7 @@
     },
     "hostUnsupported": {
       "revision": 0,
+      "receiptIdentity": "db407b035c643ac14e2e5f2e8fb8ca7ca838e3a4c81f1eb316594ec9127cdd71",
       "phase": "host-unsupported",
       "activeVersion": null,
       "previousVersion": null,

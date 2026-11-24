@@ -61,6 +61,7 @@ const PositiveInt = Schema.Int.check(Schema.isGreaterThan(0));
 const NonNegativeInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const SafeId = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9._:-]{1,128}$/));
 const GitCommitHex = Schema.String.check(Schema.isPattern(/^[0-9a-f]{40}$/));
+const Sha256Hex = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
 const WsOmpVersion = Schema.String.check(
   Schema.isPattern(/^\d+\.\d+\.\d+-ws\.[1-9]\d*\.[1-9]\d*$/),
 );
@@ -426,6 +427,7 @@ export type WsOmpRuntimeDeactivateBlockedReason = typeof WsOmpRuntimeDeactivateB
 
 const WsOmpRuntimeStatus = Schema.Struct({
   revision: NonNegativeInt,
+  receiptIdentity: Sha256Hex,
   phase: Schema.Literals(["missing", "ready", "incompatible", "changing", "host-unsupported"]),
   activeVersion: Schema.NullOr(WsOmpVersion),
   previousVersion: Schema.NullOr(WsOmpVersion),
@@ -438,6 +440,7 @@ const WsOmpRuntimeStatus = Schema.Struct({
   reason: Schema.NullOr(
     Schema.Literals([
       "missing",
+      "deactivation-incomplete",
       "incompatible-runtime",
       "busy",
       "changing",

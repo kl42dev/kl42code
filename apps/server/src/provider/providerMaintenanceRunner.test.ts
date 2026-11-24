@@ -1763,6 +1763,7 @@ describe("ProviderMaintenanceRunner.maintainWsOmpRuntime", () => {
           const runner = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
           return yield* runner.maintainWsOmpRuntime({
             operation: "install",
+            expectedReceiptIdentity: "0".repeat(64),
             expectedRevision: 0,
           });
         }).pipe(Effect.provide(fullLayer), Effect.flip);
@@ -1821,18 +1822,23 @@ describe("ProviderMaintenanceRunner.maintainWsOmpRuntime", () => {
             const runner = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
             const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
 
-            // Stale expectedRevision is rejected before spawning anything.
+            // Zero ordinary OMP instances: stale expectedRevision is rejected before spawning anything.
+            const initialStatus = yield* owner.getRuntimeStatus();
+            assert.strictEqual(initialStatus.phase, "missing");
             const stale = yield* runner
-              .maintainWsOmpRuntime({ operation: "install", expectedRevision: 99 })
+              .maintainWsOmpRuntime({
+                operation: "install",
+                expectedReceiptIdentity: initialStatus.receiptIdentity,
+                expectedRevision: 99,
+              })
               .pipe(Effect.flip);
             assert.strictEqual(stale.reason, "stale-revision");
             assert.deepStrictEqual(recordedOps, []);
 
-            // Zero ordinary OMP instances: install succeeds at revision 0.
-            const initialStatus = yield* owner.getRuntimeStatus();
-            assert.strictEqual(initialStatus.phase, "missing");
+            // Install succeeds at initial status.
             const installed = yield* runner.maintainWsOmpRuntime({
               operation: "install",
+              expectedReceiptIdentity: initialStatus.receiptIdentity,
               expectedRevision: initialStatus.revision,
             });
             assert.deepStrictEqual(recordedOps, ["install"]);
@@ -1853,6 +1859,7 @@ describe("ProviderMaintenanceRunner.maintainWsOmpRuntime", () => {
               runner
                 .maintainWsOmpRuntime({
                   operation: "update",
+                  expectedReceiptIdentity: statusV1.receiptIdentity,
                   expectedRevision: statusV1.revision,
                 })
                 .pipe(Effect.flip),
@@ -1862,6 +1869,7 @@ describe("ProviderMaintenanceRunner.maintainWsOmpRuntime", () => {
             // Deactivate succeeds when idle and no previous receipt exists.
             const deactivated = yield* runner.maintainWsOmpRuntime({
               operation: "deactivate",
+              expectedReceiptIdentity: statusV1.receiptIdentity,
               expectedRevision: statusV1.revision,
             });
             assert.deepStrictEqual(recordedOps, ["install", "deactivate"]);
@@ -1872,9 +1880,11 @@ describe("ProviderMaintenanceRunner.maintainWsOmpRuntime", () => {
               version: "19.1.0-ws.900012.2",
               previous: receiptV1,
             });
+            const statusV2 = yield* owner.getRuntimeStatus();
             const blockedDeactivate = yield* runner
               .maintainWsOmpRuntime({
                 operation: "deactivate",
+                expectedReceiptIdentity: statusV2.receiptIdentity,
                 expectedRevision: deactivated.status.revision,
               })
               .pipe(Effect.flip);
@@ -1883,6 +1893,7 @@ describe("ProviderMaintenanceRunner.maintainWsOmpRuntime", () => {
 
             const rolledBack = yield* runner.maintainWsOmpRuntime({
               operation: "rollback",
+              expectedReceiptIdentity: statusV2.receiptIdentity,
               expectedRevision: deactivated.status.revision,
             });
             assert.deepStrictEqual(recordedOps, ["install", "deactivate", "rollback"]);
@@ -1953,6 +1964,7 @@ describe("ProviderMaintenanceRunner.maintainWsOmpRuntime", () => {
             const blocked = yield* runner
               .maintainWsOmpRuntime({
                 operation: "deactivate",
+                expectedReceiptIdentity: status.receiptIdentity,
                 expectedRevision: status.revision,
               })
               .pipe(Effect.flip);
@@ -1968,6 +1980,121 @@ describe("ProviderMaintenanceRunner.maintainWsOmpRuntime", () => {
             assert.include(ordinaryResult.providers[0]?.updateState?.message ?? "", "busy");
           }).pipe(Effect.provide(sharedLayer));
           assert.isNotNull(receiptV2);
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "binds maintenance preconditions to receipt identity across restarts and allows retrying interrupted deactivation",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ws-maint-receipt-" });
+          const paths = wsOmpRuntimePaths(path, baseDir);
+          const recordedArgs: Array<ReadonlyArray<string>> = [];
+          const { registry } = yield* makeRegistry([]);
+
+          const makeRunnerLayer = () => {
+            const baseDeps = Layer.mergeAll(
+              NodeCryptoService.layer,
+              layerNonWindowsPlatform,
+              ServerConfig.ServerConfig.layerTest(baseDir, baseDir),
+              ProviderInstallationGate.layer,
+              ModelGateway.layer,
+              Layer.succeed(ProviderRegistry.ProviderRegistry, registry),
+              layerEmptyManifest,
+              ProviderLatestVersions.layer,
+              layerLatestVersionHttpClient("1.0.0"),
+            ).pipe(Layer.provideMerge(NodeServices.layer));
+            const spawnerLayer = layerMockSpawner((_cmd, args) => {
+              if (!args.includes("--ws-root")) {
+                return { code: 0, stdout: "" };
+              }
+              recordedArgs.push([...args]);
+              return { code: 0, stdout: `WS OMP ${args.at(-1)} ok` };
+            });
+            return ProviderMaintenanceRunner.layer.pipe(
+              Layer.provideMerge(
+                OmpGatewaySignIn.layerWith({
+                  enabled: true,
+                  hostSupportedOverride: true,
+                  verifyManagedReceipt: () => true,
+                }),
+              ),
+              Layer.provideMerge(spawnerLayer),
+              Layer.provideMerge(baseDeps),
+            );
+          };
+
+          // 1. Capture receiptIdentity for v1 on owner instance #1.
+          const v1 = yield* writeWsOmpFixtureReceipt({ baseDir, version: "19.1.0-ws.900012.1" });
+          yield* fs.writeFileString(paths.launcherPath, "#!/bin/sh\n");
+          const capturedV1 = yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            return yield* owner.getRuntimeStatus();
+          }).pipe(Effect.provide(makeRunnerLayer()));
+          assert.match(capturedV1.receiptIdentity, /^[0-9a-f]{64}$/);
+
+          // 2. Out-of-band update writes v2 (with previous=v1) on disk, AND server restarts (in-memory revision resets to 0!).
+          yield* writeWsOmpFixtureReceipt({
+            baseDir,
+            version: "19.1.0-ws.900012.2",
+            previous: v1,
+          });
+          yield* Effect.gen(function* () {
+            const runner = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const freshStatus = yield* owner.getRuntimeStatus();
+            assert.strictEqual(freshStatus.revision, 0);
+            assert.notStrictEqual(freshStatus.receiptIdentity, capturedV1.receiptIdentity);
+
+            // Stale receiptIdentity from before restart/out-of-band change MUST fail with stale-revision even though revision is still 0!
+            const stale = yield* runner
+              .maintainWsOmpRuntime({
+                operation: "update",
+                expectedRevision: 0,
+                expectedReceiptIdentity: capturedV1.receiptIdentity,
+              })
+              .pipe(Effect.flip);
+            assert.strictEqual(stale.reason, "stale-revision");
+            assert.strictEqual(recordedArgs.length, 0);
+
+            // Matching fresh receiptIdentity succeeds and passes --ws-expected-receipt to the Python launcher!
+            yield* runner.maintainWsOmpRuntime({
+              operation: "rollback",
+              expectedReceiptIdentity: freshStatus.receiptIdentity,
+            });
+            assert.strictEqual(recordedArgs.length, 1);
+            const flagIdx = recordedArgs[0]!.indexOf("--ws-expected-receipt");
+            assert.isAtLeast(flagIdx, 0);
+            assert.strictEqual(recordedArgs[0]![flagIdx + 1], freshStatus.receiptIdentity);
+            assert.strictEqual(recordedArgs[0]!.at(-1), "rollback");
+          }).pipe(Effect.provide(makeRunnerLayer()));
+
+          // 3. Interrupted deactivation (receipt removed, launcher still present) is retryable through maintainWsOmpRuntime.
+          const activeFile =
+            paths.channelMajor === "19"
+              ? path.join(paths.root, "active-bridge.json")
+              : path.join(paths.root, "active.json");
+          yield* fs.remove(activeFile);
+          yield* Effect.gen(function* () {
+            const runner = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const danglingStatus = yield* owner.getRuntimeStatus();
+            assert.strictEqual(danglingStatus.phase, "missing");
+            assert.strictEqual(danglingStatus.canDeactivate, true);
+            assert.strictEqual(danglingStatus.deactivateBlockedReason, null);
+            assert.strictEqual(danglingStatus.reason, "deactivation-incomplete");
+
+            yield* runner.maintainWsOmpRuntime({
+              operation: "deactivate",
+              expectedReceiptIdentity: danglingStatus.receiptIdentity,
+            });
+            assert.strictEqual(recordedArgs.length, 2);
+            assert.strictEqual(recordedArgs[1]!.at(-1), "deactivate");
+          }).pipe(Effect.provide(makeRunnerLayer()));
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );

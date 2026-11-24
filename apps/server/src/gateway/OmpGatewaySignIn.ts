@@ -327,6 +327,7 @@ export interface OmpGatewaySignInShape {
   readonly withRuntimeMaintenance: <A, E, R>(input: {
     readonly operation: WsOmpMaintenanceOperation;
     readonly expectedRevision?: number;
+    readonly expectedReceiptIdentity?: string;
     readonly allowWhenDisabled?: boolean;
     readonly sharedWithOmpInstance?: boolean;
     readonly run: Effect.Effect<A, E, R>;
@@ -1910,6 +1911,12 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
       Effect.gen(function* () {
         if (input.expectedRevision !== undefined && input.expectedRevision !== runtimeRevision) {
           return yield* new OmpGatewaySignInError({ reason: "stale-revision" });
+        }
+        if (input.expectedReceiptIdentity !== undefined) {
+          const preInspection = yield* inspectRuntime();
+          if (preInspection.receiptIdentity !== input.expectedReceiptIdentity) {
+            return yield* new OmpGatewaySignInError({ reason: "stale-revision" });
+          }
         }
         if (maintenanceFence === "drain-deferred") {
           return yield* new OmpGatewaySignInError({ reason: "drain-deferred" });

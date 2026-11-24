@@ -59,3 +59,19 @@ the cached `versions/` directory and any private gateway profiles). When a
 previous receipt exists, callers must use `rollback`; when an ordinary OMP
 instance still targets the managed launcher, owner-level deactivation is
 blocked until that instance no longer shares it.
+
+Maintenance preconditions bind to a deterministic, restart-safe `receiptIdentity`
+(SHA-256 of the canonical receipt state and launcher presence), checked under
+T3's owner/installation locks and again inside the WS OMP launcher under
+`activation_lock(root)` via `--ws-expected-receipt` so out-of-band receipt edits
+or server restarts cannot silently target a different prior state. If a previous
+deactivation was interrupted after removing the receipt but before unlinking the
+launcher, owner inspection reports `deactivation-incomplete` with `canDeactivate`
+still enabled so the caller can retry deactivation cleanly.
+
+Invoking `<T3 home>/runtime/ws-omp/omp-bridge deactivate` directly on the host
+remains an operator primitive under the same local-host trust model as
+`omp-bridge rollback --legacy` until Package C4: direct host invocation enforces
+the root locks, native idle checks, and `previous is None`, but only T3's
+`ProviderMaintenanceRunner` knows whether an ordinary OMP provider instance
+references the managed launcher path in `settings.json`.

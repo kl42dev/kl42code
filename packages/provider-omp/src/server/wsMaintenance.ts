@@ -51,6 +51,8 @@ export type WsOmpRuntimeInspection =
       readonly root: string;
       readonly channelMajor: "18" | "19";
       readonly launcherPath: string;
+      readonly launcherPresent: boolean;
+      readonly receiptIdentity: string;
       readonly active: null;
       readonly previous: null;
       readonly canRollback: false;
@@ -60,6 +62,8 @@ export type WsOmpRuntimeInspection =
       readonly root: string;
       readonly channelMajor: "18" | "19";
       readonly launcherPath: string;
+      readonly launcherPresent: boolean;
+      readonly receiptIdentity: string;
       readonly active: null;
       readonly previous: WsOmpActivationReceipt | null;
       readonly canRollback: boolean;
@@ -70,6 +74,8 @@ export type WsOmpRuntimeInspection =
       readonly root: string;
       readonly channelMajor: "18" | "19";
       readonly launcherPath: string;
+      readonly launcherPresent: boolean;
+      readonly receiptIdentity: string;
       readonly binaryPath: string;
       readonly active: WsOmpActivationReceipt;
       readonly previous: WsOmpActivationReceipt | null;
@@ -80,6 +86,8 @@ export type WsOmpRuntimeInspection =
       readonly root: string;
       readonly channelMajor: "18" | "19";
       readonly launcherPath: string;
+      readonly launcherPresent: boolean;
+      readonly receiptIdentity: string;
       readonly binaryPath: string;
       readonly active: WsOmpActivationReceipt;
       readonly previous: WsOmpActivationReceipt | null;
@@ -113,7 +121,10 @@ export type WsOmpOwnerMaintenanceResolution =
       readonly launcherPath: string;
       readonly lockKey: string;
       readonly executable: string;
-      readonly commandFor: (operation: WsOmpMaintenanceOperation) => WsOmpOwnerMaintenanceCommand;
+      readonly commandFor: (
+        operation: WsOmpMaintenanceOperation,
+        options?: { readonly expectedReceiptIdentity?: string },
+      ) => WsOmpOwnerMaintenanceCommand;
     };
 
 export function compareWsOmpVersions(current: string, latest: string): number {
@@ -219,6 +230,67 @@ const hashFileSha256 = Effect.fnUntraced(function* (filePath: string) {
   return ok ? hash.digest("hex") : null;
 });
 
+function canonicalizeReceipt(receipt: WsOmpActivationReceipt | null) {
+  if (receipt === null) return null;
+  return {
+    binarySha256: receipt.binarySha256,
+    ompCommit: receipt.ompCommit,
+    releaseTag: receipt.releaseTag,
+    sha256: receipt.sha256,
+    t3Commit: receipt.t3Commit,
+    version: receipt.version,
+  };
+}
+
+/**
+ * Computes a deterministic, restart-safe SHA-256 identity of the on-disk WS OMP receipt state and
+ * launcher presence matching Python's `receipt_identity(root, channel_major)` byte-for-byte.
+ */
+export function computeWsOmpReceiptIdentity(input: {
+  readonly channelMajor: "18" | "19";
+  readonly launcherPresent: boolean;
+  readonly active: WsOmpActivationReceipt | null;
+  readonly previous: WsOmpActivationReceipt | null;
+  readonly corruptDigest?: string | null;
+}): string {
+  const payload =
+    input.corruptDigest !== undefined && input.corruptDigest !== null
+      ? {
+          channelMajor: input.channelMajor,
+          corruptDigest: input.corruptDigest,
+          launcherPresent: input.launcherPresent,
+        }
+      : {
+          active: canonicalizeReceipt(input.active),
+          channelMajor: input.channelMajor,
+          launcherPresent: input.launcherPresent,
+          previous: canonicalizeReceipt(input.previous),
+        };
+  return NodeCrypto.createHash("sha256").update(JSON.stringify(payload), "utf8").digest("hex");
+}
+
+const hashCorruptReceiptFiles = Effect.fnUntraced(function* (
+  root: string,
+  channelMajor: "18" | "19",
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const hash = NodeCrypto.createHash("sha256");
+  const names =
+    channelMajor === "19"
+      ? (["active-bridge.json"] as const)
+      : (["active.json", "previous.json"] as const);
+  for (const name of names) {
+    hash.update(Buffer.from(`${name}\0`, "utf8"));
+    const bytes = yield* fs.readFile(path.join(root, name)).pipe(Effect.orElseSucceed(() => null));
+    if (bytes !== null) {
+      hash.update(bytes);
+    }
+    hash.update(Buffer.from("\0", "utf8"));
+  }
+  return hash.digest("hex");
+});
+
 const verifyInstalledReceipt = Effect.fnUntraced(function* (
   root: string,
   expected: WsOmpActivationReceipt,
@@ -252,12 +324,41 @@ export const inspectWsOmpRuntimeRoot = Effect.fn("inspectWsOmpRuntimeRoot")(func
   readonly baseDir: string;
   readonly verifyManagedReceipt?: (receipt: WsOmpActivationReceipt) => boolean;
 }): Effect.fn.Return<WsOmpRuntimeInspection, never, FileSystem.FileSystem | Path.Path> {
+  const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const paths = wsOmpRuntimePaths(path, input.baseDir);
   const verifyManaged = input.verifyManagedReceipt ?? (() => false);
+  const launcherPresent = yield* fs
+    .exists(paths.launcherPath)
+    .pipe(Effect.orElseSucceed(() => false));
 
   let active: WsOmpActivationReceipt | null = null;
   let previous: WsOmpActivationReceipt | null = null;
+
+  const makeCorruptInvalid = Effect.fnUntraced(function* (
+    prev: WsOmpActivationReceipt | null,
+    canRollback: boolean,
+  ): Effect.fn.Return<WsOmpRuntimeInspection, never, FileSystem.FileSystem | Path.Path> {
+    const corruptDigest = yield* hashCorruptReceiptFiles(paths.root, paths.channelMajor);
+    return {
+      kind: "invalid",
+      root: paths.root,
+      channelMajor: paths.channelMajor,
+      launcherPath: paths.launcherPath,
+      launcherPresent,
+      receiptIdentity: computeWsOmpReceiptIdentity({
+        channelMajor: paths.channelMajor,
+        launcherPresent,
+        active: null,
+        previous: null,
+        corruptDigest,
+      }),
+      active: null,
+      previous: prev,
+      canRollback,
+      reason: "receipt-invalid",
+    };
+  });
 
   if (paths.channelMajor === "19") {
     const raw = yield* readJsonFile(path.join(paths.root, "active-bridge.json"));
@@ -267,6 +368,13 @@ export const inspectWsOmpRuntimeRoot = Effect.fn("inspectWsOmpRuntimeRoot")(func
         root: paths.root,
         channelMajor: paths.channelMajor,
         launcherPath: paths.launcherPath,
+        launcherPresent,
+        receiptIdentity: computeWsOmpReceiptIdentity({
+          channelMajor: paths.channelMajor,
+          launcherPresent,
+          active: null,
+          previous: null,
+        }),
         active: null,
         previous: null,
         canRollback: false,
@@ -278,47 +386,20 @@ export const inspectWsOmpRuntimeRoot = Effect.fn("inspectWsOmpRuntimeRoot")(func
       raw.value === null ||
       Array.isArray(raw.value)
     ) {
-      return {
-        kind: "invalid",
-        root: paths.root,
-        channelMajor: paths.channelMajor,
-        launcherPath: paths.launcherPath,
-        active: null,
-        previous: null,
-        canRollback: false,
-        reason: "receipt-invalid",
-      };
+      return yield* makeCorruptInvalid(null, false);
     }
     const state = raw.value as Record<string, unknown>;
     active = parseActivationReceipt(state.active);
     if (state.previous !== null && state.previous !== undefined) {
       previous = parseActivationReceipt(state.previous);
       if (previous === null) {
-        return {
-          kind: "invalid",
-          root: paths.root,
-          channelMajor: paths.channelMajor,
-          launcherPath: paths.launcherPath,
-          active: null,
-          previous: null,
-          canRollback: false,
-          reason: "receipt-invalid",
-        };
+        return yield* makeCorruptInvalid(null, false);
       }
     }
     if (active === null) {
       const canRollback =
         previous !== null && (yield* verifyInstalledReceipt(paths.root, previous)) !== null;
-      return {
-        kind: "invalid",
-        root: paths.root,
-        channelMajor: paths.channelMajor,
-        launcherPath: paths.launcherPath,
-        active: null,
-        previous,
-        canRollback,
-        reason: "receipt-invalid",
-      };
+      return yield* makeCorruptInvalid(previous, canRollback);
     }
   } else {
     const activeRaw = yield* readJsonFile(path.join(paths.root, "active.json"));
@@ -329,6 +410,13 @@ export const inspectWsOmpRuntimeRoot = Effect.fn("inspectWsOmpRuntimeRoot")(func
         root: paths.root,
         channelMajor: paths.channelMajor,
         launcherPath: paths.launcherPath,
+        launcherPresent,
+        receiptIdentity: computeWsOmpReceiptIdentity({
+          channelMajor: paths.channelMajor,
+          launcherPresent,
+          active: null,
+          previous: null,
+        }),
         active: null,
         previous: null,
         canRollback: false,
@@ -343,34 +431,22 @@ export const inspectWsOmpRuntimeRoot = Effect.fn("inspectWsOmpRuntimeRoot")(func
     if (activeRaw.status !== "ok") {
       const canRollback =
         previous !== null && (yield* verifyInstalledReceipt(paths.root, previous)) !== null;
-      return {
-        kind: "invalid",
-        root: paths.root,
-        channelMajor: paths.channelMajor,
-        launcherPath: paths.launcherPath,
-        active: null,
-        previous,
-        canRollback,
-        reason: "receipt-invalid",
-      };
+      return yield* makeCorruptInvalid(previous, canRollback);
     }
     active = parseActivationReceipt(activeRaw.value);
     if (active === null || receiptMajor(active) !== 18) {
       const canRollback =
         previous !== null && (yield* verifyInstalledReceipt(paths.root, previous)) !== null;
-      return {
-        kind: "invalid",
-        root: paths.root,
-        channelMajor: paths.channelMajor,
-        launcherPath: paths.launcherPath,
-        active: null,
-        previous,
-        canRollback,
-        reason: "receipt-invalid",
-      };
+      return yield* makeCorruptInvalid(previous, canRollback);
     }
   }
 
+  const receiptIdentity = computeWsOmpReceiptIdentity({
+    channelMajor: paths.channelMajor,
+    launcherPresent,
+    active,
+    previous,
+  });
   const canRollback =
     previous !== null && (yield* verifyInstalledReceipt(paths.root, previous)) !== null;
   const binaryPath = yield* verifyInstalledReceipt(paths.root, active);
@@ -380,6 +456,8 @@ export const inspectWsOmpRuntimeRoot = Effect.fn("inspectWsOmpRuntimeRoot")(func
       root: paths.root,
       channelMajor: paths.channelMajor,
       launcherPath: paths.launcherPath,
+      launcherPresent,
+      receiptIdentity,
       active: null,
       previous,
       canRollback,
@@ -393,6 +471,8 @@ export const inspectWsOmpRuntimeRoot = Effect.fn("inspectWsOmpRuntimeRoot")(func
       root: paths.root,
       channelMajor: paths.channelMajor,
       launcherPath: paths.launcherPath,
+      launcherPresent,
+      receiptIdentity,
       binaryPath,
       active,
       previous,
@@ -405,6 +485,8 @@ export const inspectWsOmpRuntimeRoot = Effect.fn("inspectWsOmpRuntimeRoot")(func
     root: paths.root,
     channelMajor: paths.channelMajor,
     launcherPath: paths.launcherPath,
+    launcherPresent,
+    receiptIdentity,
     binaryPath,
     active,
     previous,
@@ -421,6 +503,7 @@ export function deriveWsOmpRuntimeStatus(input: {
   readonly sharedWithOmpInstance: boolean;
 }): WsOmpRuntimeStatus {
   const { inspection, revision, hostSupported, changing, busy, sharedWithOmpInstance } = input;
+  const deactivationIncomplete = inspection.kind === "missing" && inspection.launcherPresent;
   const phase: WsOmpRuntimeStatus["phase"] = !hostSupported
     ? "host-unsupported"
     : changing
@@ -435,7 +518,7 @@ export function deriveWsOmpRuntimeStatus(input: {
     ? "host-unsupported"
     : busy || changing
       ? "busy"
-      : inspection.active === null
+      : inspection.active === null && !inspection.launcherPresent
         ? "not-installed"
         : inspection.previous !== null
           ? "has-previous-receipt"
@@ -449,13 +532,15 @@ export function deriveWsOmpRuntimeStatus(input: {
       ? "changing"
       : busy
         ? "busy"
-        : inspection.kind === "missing"
-          ? "missing"
-          : inspection.kind === "invalid"
-            ? "receipt-invalid"
-            : inspection.kind === "incompatible"
-              ? "incompatible-runtime"
-              : null;
+        : deactivationIncomplete
+          ? "deactivation-incomplete"
+          : inspection.kind === "missing"
+            ? "missing"
+            : inspection.kind === "invalid"
+              ? "receipt-invalid"
+              : inspection.kind === "incompatible"
+                ? "incompatible-runtime"
+                : null;
 
   const message: string | null = !hostSupported
     ? "Private WS OMP runtime installation requires macOS or Linux with Python 3.12+."
@@ -463,16 +548,19 @@ export function deriveWsOmpRuntimeStatus(input: {
       ? "WS OMP runtime maintenance is in progress."
       : busy
         ? "WS OMP runtime is busy with active work or sign-in."
-        : inspection.kind === "missing"
-          ? "WS OMP runtime is not installed."
-          : inspection.kind === "invalid"
-            ? "WS OMP runtime receipt or binary verification failed."
-            : inspection.kind === "incompatible"
-              ? OMP_GATEWAY_PROTOCOL.incompatibleRuntimeMessage
-              : null;
+        : deactivationIncomplete
+          ? "Previous WS OMP deactivation did not finish removing the launcher; retry deactivate."
+          : inspection.kind === "missing"
+            ? "WS OMP runtime is not installed."
+            : inspection.kind === "invalid"
+              ? "WS OMP runtime receipt or binary verification failed."
+              : inspection.kind === "incompatible"
+                ? OMP_GATEWAY_PROTOCOL.incompatibleRuntimeMessage
+                : null;
 
   return {
     revision,
+    receiptIdentity: inspection.receiptIdentity,
     phase,
     activeVersion: inspection.active?.version ?? null,
     previousVersion: inspection.previous?.version ?? null,
@@ -574,11 +662,20 @@ export const resolveWsOmpOwnerMaintenance = Effect.fn("resolveWsOmpOwnerMaintena
       launcherPath: paths.launcherPath,
       lockKey: paths.lockKey,
       executable: python,
-      commandFor: (operation) => ({
+      commandFor: (
+        operation: WsOmpMaintenanceOperation,
+        commandOptions?: { readonly expectedReceiptIdentity?: string },
+      ) => ({
         operation,
         command: ownerOperationLabel(operation),
         executable: python,
-        args: [...runtimeArgs, operation],
+        args: [
+          ...runtimeArgs,
+          ...(commandOptions?.expectedReceiptIdentity !== undefined
+            ? ["--ws-expected-receipt", commandOptions.expectedReceiptIdentity]
+            : []),
+          operation,
+        ],
         lockKey: paths.lockKey,
         env: input.env,
         root: paths.root,

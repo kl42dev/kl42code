@@ -12,6 +12,7 @@ import fixture from "./fixtures/gateway-protocol.json" with { type: "json" };
 import { OMP_GATEWAY_PROTOCOL } from "./gatewayProtocol.ts";
 import {
   compareWsOmpVersions,
+  computeWsOmpReceiptIdentity,
   deriveWsOmpRuntimeStatus,
   inspectWsOmpRuntimeRoot,
   resolveWsOmpOwnerMaintenance,
@@ -200,11 +201,36 @@ it.live(
         });
         expect(tampered.kind).toBe("invalid");
         expect(tampered.canRollback).toBe(true);
+
+        // 6. Interrupted deactivation (receipt removed while launcher remains on disk)
+        // produces a distinct receiptIdentity and exposes retryable deactivate with reason=deactivation-incomplete.
+        yield* fs.remove(activeFile);
+        yield* fs.writeFileString(paths.launcherPath, "#!/bin/sh\n");
+        const dangling = yield* inspectWsOmpRuntimeRoot({ baseDir });
+        expect(dangling.kind).toBe("missing");
+        expect(dangling.launcherPresent).toBe(true);
+        expect(dangling.receiptIdentity).not.toBe(missing.receiptIdentity);
+        const danglingStatus = deriveWsOmpRuntimeStatus({
+          inspection: dangling,
+          revision: 3,
+          hostSupported: true,
+          changing: false,
+          busy: false,
+          sharedWithOmpInstance: false,
+        });
+        expect(danglingStatus).toMatchObject({
+          phase: "missing",
+          canInstall: true,
+          canDeactivate: true,
+          deactivateBlockedReason: null,
+          reason: "deactivation-incomplete",
+          receiptIdentity: dangling.receiptIdentity,
+        });
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it("derives safe owner runtime statuses matching every shared fixture exactly", () => {
+it("derives safe runtime statuses matching shared fixtures, computes restart-safe receipt identity, and detects interrupted deactivation", () => {
   const receiptV1: WsOmpActivationReceipt = {
     version: "19.1.0-ws.900012.1",
     releaseTag: "0.1.12-nightly.20261124.ws-900012.1",
@@ -222,12 +248,19 @@ it("derives safe owner runtime statuses matching every shared fixture exactly", 
     version: "19.1.0-ws.900010.1",
   };
   const baseRoot = { root: "/r", channelMajor: "19" as const, launcherPath: "/r/omp-bridge" };
+  const idFor = (
+    launcherPresent: boolean,
+    active: WsOmpActivationReceipt | null,
+    previous: WsOmpActivationReceipt | null,
+  ) => computeWsOmpReceiptIdentity({ channelMajor: "19", launcherPresent, active, previous });
 
   expect(
     deriveWsOmpRuntimeStatus({
       inspection: {
         ...baseRoot,
         kind: "missing",
+        launcherPresent: false,
+        receiptIdentity: idFor(false, null, null),
         active: null,
         previous: null,
         canRollback: false,
@@ -244,7 +277,28 @@ it("derives safe owner runtime statuses matching every shared fixture exactly", 
     deriveWsOmpRuntimeStatus({
       inspection: {
         ...baseRoot,
+        kind: "missing",
+        launcherPresent: true,
+        receiptIdentity: idFor(true, null, null),
+        active: null,
+        previous: null,
+        canRollback: false,
+      },
+      revision: 0,
+      hostSupported: true,
+      changing: false,
+      busy: false,
+      sharedWithOmpInstance: false,
+    }),
+  ).toEqual(fixture.ownerRuntimeStatuses.deactivationIncomplete);
+
+  expect(
+    deriveWsOmpRuntimeStatus({
+      inspection: {
+        ...baseRoot,
         kind: "ready",
+        launcherPresent: true,
+        receiptIdentity: idFor(true, receiptV1, null),
         binaryPath: "/r/v1/omp",
         active: receiptV1,
         previous: null,
@@ -263,6 +317,8 @@ it("derives safe owner runtime statuses matching every shared fixture exactly", 
       inspection: {
         ...baseRoot,
         kind: "ready",
+        launcherPresent: true,
+        receiptIdentity: idFor(true, receiptV2, receiptV1),
         binaryPath: "/r/v2/omp",
         active: receiptV2,
         previous: receiptV1,
@@ -281,6 +337,8 @@ it("derives safe owner runtime statuses matching every shared fixture exactly", 
       inspection: {
         ...baseRoot,
         kind: "ready",
+        launcherPresent: true,
+        receiptIdentity: idFor(true, receiptV1, null),
         binaryPath: "/r/v1/omp",
         active: receiptV1,
         previous: null,
@@ -299,6 +357,8 @@ it("derives safe owner runtime statuses matching every shared fixture exactly", 
       inspection: {
         ...baseRoot,
         kind: "incompatible",
+        launcherPresent: true,
+        receiptIdentity: idFor(true, receiptIncompat, receiptV1),
         binaryPath: "/r/incompat/omp",
         active: receiptIncompat,
         previous: receiptV1,
@@ -317,6 +377,8 @@ it("derives safe owner runtime statuses matching every shared fixture exactly", 
       inspection: {
         ...baseRoot,
         kind: "ready",
+        launcherPresent: true,
+        receiptIdentity: idFor(true, receiptV1, null),
         binaryPath: "/r/v1/omp",
         active: receiptV1,
         previous: null,
@@ -335,6 +397,8 @@ it("derives safe owner runtime statuses matching every shared fixture exactly", 
       inspection: {
         ...baseRoot,
         kind: "missing",
+        launcherPresent: false,
+        receiptIdentity: idFor(false, null, null),
         active: null,
         previous: null,
         canRollback: false,

@@ -130,7 +130,8 @@ export interface ProviderMaintenanceRunnerShape {
    */
   readonly maintainWsOmpRuntime: (input: {
     readonly operation: WsOmpMaintenanceOperation;
-    readonly expectedRevision: number;
+    readonly expectedReceiptIdentity: string;
+    readonly expectedRevision?: number;
   }) => Effect.Effect<WsOmpRuntimeMaintenanceResult, WsOmpRuntimeMaintenanceError>;
 }
 
@@ -975,7 +976,9 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
       });
     }
 
-    const command = resolved.commandFor(input.operation);
+    const command = resolved.commandFor(input.operation, {
+      expectedReceiptIdentity: input.expectedReceiptIdentity,
+    });
     const mapOwnerError = (error: unknown): WsOmpRuntimeMaintenanceError => {
       if (isWsOmpRuntimeMaintenanceError(error)) {
         return error;
@@ -1042,7 +1045,10 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
           const preStatus = yield* ompGatewaySignIn.getRuntimeStatus({
             sharedWithOmpInstance: usage.sharedWithOmpInstance,
           });
-          if (preStatus.revision !== input.expectedRevision) {
+          if (
+            preStatus.receiptIdentity !== input.expectedReceiptIdentity ||
+            (input.expectedRevision !== undefined && preStatus.revision !== input.expectedRevision)
+          ) {
             return Result.fail(
               new WsOmpRuntimeMaintenanceError({
                 reason: "stale-revision",
@@ -1092,17 +1098,28 @@ export const make = Effect.fn("ProviderMaintenanceRunner.make")(function* () {
           const maintained = yield* ompGatewaySignIn
             .withRuntimeMaintenance({
               operation: input.operation,
-              expectedRevision: input.expectedRevision,
+              expectedReceiptIdentity: input.expectedReceiptIdentity,
+              ...(input.expectedRevision === undefined
+                ? {}
+                : { expectedRevision: input.expectedRevision }),
               sharedWithOmpInstance: usage.sharedWithOmpInstance,
               run: installationGate.updateSharedRoot(
                 { rootKey: resolved.lockKey, instanceIds: usage.sharingInstanceIds },
                 Effect.gen(function* () {
                   const cmdResult = yield* runMaintenanceCommand(command);
                   if (cmdResult.timedOut || cmdResult.exitCode !== 0) {
+                    const output = commandOutput(cmdResult);
+                    if (output !== null && /receipt changed/i.test(output)) {
+                      return yield* new WsOmpRuntimeMaintenanceError({
+                        reason: "stale-revision",
+                        detail: "WS OMP runtime state changed. Refresh and try again.",
+                        output,
+                      });
+                    }
                     return yield* new WsOmpRuntimeMaintenanceError({
                       reason: "command-failed",
                       detail: failureMessage(cmdResult),
-                      output: commandOutput(cmdResult),
+                      output,
                     });
                   }
                   return cmdResult;
