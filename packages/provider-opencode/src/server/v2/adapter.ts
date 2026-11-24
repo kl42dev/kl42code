@@ -22,6 +22,8 @@ import {
   isOrchestrationV2WorkActive,
   parseGoalCommand,
   type ChatAttachment,
+  type ContextPolicyAttachment,
+  type ContextPolicyMeasurement,
   isProviderSendTurnSupportedImageMimeType,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
@@ -266,6 +268,12 @@ interface ActiveTurn {
   costUsd: number | null | undefined;
   readonly models: Set<string>;
   lastStep: Tokens | undefined;
+  lastStepQuality: "exact" | "lowerBound" | undefined;
+  readonly attemptId?: ProviderAdapter.ProviderAdapterV2TurnInput["attemptId"];
+  readonly contextPolicyAttachment?: ContextPolicyAttachment;
+  readonly isCompactionTurn?: boolean;
+  compactionSucceeded: boolean;
+  compactionFailed: string | undefined;
   before: string | null | undefined;
   compaction: { readonly nativeId: string; readonly startedAt: DateTime.Utc } | undefined;
   compactions: number;
@@ -790,6 +798,16 @@ const boundaryAfter = (
 };
 
 const isProviderAdapterError = Schema.is(ProviderAdapter.ProviderAdapterV2Error);
+
+function stripPolicyMeasurement(
+  contextUsage: OrchestrationV2ProviderThread["contextUsage"],
+): OrchestrationV2ProviderThread["contextUsage"] {
+  if (contextUsage?.policyMeasurement === undefined) {
+    return contextUsage;
+  }
+  const { policyMeasurement: _discarded, ...displayUsage } = contextUsage;
+  return displayUsage;
+}
 
 // A saved or inherited variant the catalog model does not list makes OpenCode reject the turn.
 const modelRef = (
@@ -1601,11 +1619,28 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         },
       });
       // The pre-compaction step would otherwise settle the turn as its newest usage.
-      if (status === "completed") turn.lastStep = undefined;
+      if (status === "completed") {
+        turn.compactionSucceeded = true;
+        turn.lastStep = undefined;
+        turn.lastStepQuality = undefined;
+      } else if (status === "failed") {
+        turn.lastStep = undefined;
+        turn.lastStepQuality = undefined;
+      }
       if (status === "completed" && state.providerThread.contextUsage !== null) {
         state.providerThread = {
           ...state.providerThread,
           contextUsage: null,
+          updatedAt,
+        };
+        yield* emitProviderThread(state);
+      } else if (
+        status === "failed" &&
+        state.providerThread.contextUsage?.policyMeasurement !== undefined
+      ) {
+        state.providerThread = {
+          ...state.providerThread,
+          contextUsage: stripPolicyMeasurement(state.providerThread.contextUsage),
           updatedAt,
         };
         yield* emitProviderThread(state);
@@ -1691,7 +1726,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     const makeTurn = (
       owner: TurnOwner,
       providerTurn: OrchestrationV2ProviderTurn,
-      options: { readonly scope: string; readonly awaitingStart: boolean },
+      options: {
+        readonly scope: string;
+        readonly awaitingStart: boolean;
+        readonly attemptId?: ProviderAdapter.ProviderAdapterV2TurnInput["attemptId"];
+        readonly contextPolicyAttachment?: ContextPolicyAttachment;
+        readonly isCompactionTurn?: boolean;
+      },
     ): ActiveTurn => ({
       input: owner,
       providerTurn,
@@ -1711,6 +1752,16 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       costUsd: undefined,
       models: new Set(),
       lastStep: undefined,
+      lastStepQuality: undefined,
+      ...(options.attemptId === undefined ? {} : { attemptId: options.attemptId }),
+      ...(options.contextPolicyAttachment === undefined
+        ? {}
+        : { contextPolicyAttachment: options.contextPolicyAttachment }),
+      ...(options.isCompactionTurn === undefined
+        ? {}
+        : { isCompactionTurn: options.isCompactionTurn }),
+      compactionSucceeded: false,
+      compactionFailed: undefined,
       before: undefined,
       compaction: undefined,
       compactions: 0,
@@ -2379,6 +2430,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       });
     });
 
+    let nextPolicySampleOrdinal = 0;
+
     const finishTurn = Effect.fnUntraced(function* (
       state: ThreadState,
       terminal: TurnTerminal,
@@ -2452,26 +2505,62 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         turn.missedEvents || turn.openStepsByMessage.size > 0
           ? undefined
           : providerReportedTurnCost(turn.costUsd);
+      let policyMeasurement: ContextPolicyMeasurement | undefined;
+      if (
+        state.subagent === undefined &&
+        terminal.status === "completed" &&
+        turn.input.runId !== null &&
+        turn.attemptId !== undefined &&
+        lastStep !== undefined &&
+        turn.lastStepQuality !== undefined &&
+        !turn.missedEvents &&
+        turn.openStepsByMessage.size === 0 &&
+        window !== undefined &&
+        Number.isSafeInteger(window) &&
+        window > 0 &&
+        turn.contextPolicyAttachment !== undefined &&
+        turn.contextPolicyAttachment.nativeThreadId === state.sessionId
+      ) {
+        const nativeHeadId = promptOf(turn.providerTurn);
+        nextPolicySampleOrdinal += 1;
+        policyMeasurement = {
+          boundary: {
+            runId: turn.input.runId,
+            attemptId: turn.attemptId,
+            providerTurnId: turn.providerTurn.id,
+          },
+          attachment: turn.contextPolicyAttachment,
+          basis: {
+            modelSelection: turn.input.modelSelection,
+            windowTokens: window,
+          },
+          quality: turn.lastStepQuality,
+          source: "modelStep",
+          ...(nativeHeadId === undefined ? {} : { nativeHeadId }),
+          sampleOrdinal: nextPolicySampleOrdinal,
+        };
+      }
+      const turnTokenUsagePayload =
+        lastStep === undefined
+          ? undefined
+          : {
+              usedTokens:
+                lastStep.input + lastStep.cache.read + lastStep.cache.write + lastStep.output,
+              maxTokens: window ?? null,
+              inputTokens: lastStep.input + lastStep.cache.read + lastStep.cache.write,
+              cachedInputTokens: lastStep.cache.read,
+              outputTokens: lastStep.output,
+              reasoningOutputTokens: lastStep.reasoning,
+              updatedAt: DateTime.formatIso(completedAt),
+              ...(policyMeasurement === undefined ? {} : { policyMeasurement }),
+            };
       yield* emitProviderTurn(state, turn, {
         ...turn.providerTurn,
         status: terminal.status,
         completedAt,
         turnTokenUsage: turnTokenUsage(turn, terminal.status),
         ...(cost === undefined ? {} : { cost }),
-        ...(lastStep === undefined
-          ? {}
-          : {
-              tokenUsage: {
-                usedTokens:
-                  lastStep.input + lastStep.cache.read + lastStep.cache.write + lastStep.output,
-                maxTokens: window ?? null,
-                inputTokens: lastStep.input + lastStep.cache.read + lastStep.cache.write,
-                cachedInputTokens: lastStep.cache.read,
-                outputTokens: lastStep.output,
-                reasoningOutputTokens: lastStep.reasoning,
-                updatedAt: DateTime.formatIso(completedAt),
-              },
-            }),
+        ...(turnTokenUsagePayload === undefined ? {} : { tokenUsage: turnTokenUsagePayload }),
       });
       // Subagent turns are runless; their calls own settlement.
       if (state.subagent !== undefined) {
@@ -2492,8 +2581,18 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         }
         return;
       }
+      const nextContextUsage =
+        turnTokenUsagePayload !== undefined
+          ? (() => {
+              const { maxTokens, ...rest } = turnTokenUsagePayload;
+              return maxTokens === null ? rest : { ...rest, maxTokens };
+            })()
+          : state.providerThread.contextUsage?.policyMeasurement !== undefined
+            ? stripPolicyMeasurement(state.providerThread.contextUsage)
+            : undefined;
       state.providerThread = {
         ...state.providerThread,
+        ...(nextContextUsage === undefined ? {} : { contextUsage: nextContextUsage }),
         status: threadDisposition === "broken" ? "error" : "idle",
         updatedAt: completedAt,
       };
@@ -2937,6 +3036,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           return;
         }
         case "session.tool.success": {
+          if (turn.lastStepQuality === "exact") {
+            turn.lastStepQuality = "lowerBound";
+          }
           const call = state.calls.get(event.data.id);
           if (call !== undefined) {
             const childId = stringField(event.data.metadata, "sessionID");
@@ -3007,6 +3109,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           return;
         }
         case "session.tool.failed": {
+          if (turn.lastStepQuality === "exact") {
+            turn.lastStepQuality = "lowerBound";
+          }
           const aborted = event.data.error.type === "aborted";
           const call = state.calls.get(event.data.id);
           if (call !== undefined) {
@@ -3030,9 +3135,18 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           };
           return yield* emitCompaction(state, turn, "running");
         case "session.compaction.ended":
+          turn.compaction ??= {
+            nativeId: `${turn.providerTurn.id}:compaction:${turn.compactions++}`,
+            startedAt: yield* DateTime.now,
+          };
           return yield* emitCompaction(state, turn, "completed", event.data.text);
         case "session.compaction.failed":
-          return yield* emitCompaction(state, turn, "failed");
+          turn.compaction ??= {
+            nativeId: `${turn.providerTurn.id}:compaction:${turn.compactions++}`,
+            startedAt: yield* DateTime.now,
+          };
+          turn.compactionFailed = event.data.error.message;
+          return yield* emitCompaction(state, turn, "failed", event.data.error.message);
         case "session.step.started": {
           const messageId = event.data.assistantMessageID;
           turn.openStepsByMessage.set(messageId, (turn.openStepsByMessage.get(messageId) ?? 0) + 1);
@@ -3053,10 +3167,20 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           const tokens = event.data.tokens;
           if (tokens === undefined) {
             turn.missingStepTokens = true;
+            if (event.type === "session.step.failed") {
+              turn.lastStep = undefined;
+              turn.lastStepQuality = undefined;
+            }
             return;
           }
           turn.steps += 1;
-          turn.lastStep = tokens;
+          if (event.type === "session.step.ended") {
+            turn.lastStep = tokens;
+            turn.lastStepQuality = "exact";
+          } else {
+            turn.lastStep = undefined;
+            turn.lastStepQuality = undefined;
+          }
           turn.usage.input += tokens.input + tokens.cache.read + tokens.cache.write;
           turn.usage.cached += tokens.cache.read;
           turn.usage.cacheWrite += tokens.cache.write;
@@ -3070,6 +3194,17 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           turn.heldEnd = undefined;
           return;
         case "session.execution.succeeded":
+          if (turn.isCompactionTurn === true && !turn.compactionSucceeded && !turn.interrupted) {
+            return yield* endExecution(state, turn, {
+              status: "failed",
+              failure: makeProviderFailure({
+                message:
+                  turn.compactionFailed ??
+                  "OpenCode completed compaction without compacting the conversation.",
+                class: "provider_error",
+              }),
+            });
+          }
           return yield* endExecution(state, turn, {
             status: turn.interrupted ? "interrupted" : "completed",
           });
@@ -4561,7 +4696,19 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         startedAt,
         completedAt: null,
       };
-      const turn = makeTurn(turnInput, providerTurn, { scope: "", awaitingStart });
+      const isCompactionTurn =
+        !isContinuation(turnInput) &&
+        turnInput.message.attachments.length === 0 &&
+        turnInput.message.text.trim() === "/compact";
+      const turn = makeTurn(turnInput, providerTurn, {
+        scope: "",
+        awaitingStart,
+        attemptId: turnInput.attemptId,
+        ...(turnInput.contextPolicyAttachment === undefined
+          ? {}
+          : { contextPolicyAttachment: turnInput.contextPolicyAttachment }),
+        isCompactionTurn,
+      });
       if (streamFailure !== undefined) {
         return yield* new ProviderAdapter.ProviderAdapterEventStreamError({
           driver,
@@ -4572,8 +4719,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       state.active = turn;
       state.sessionScopedBackground = false;
       yield* emitProviderTurn(state, turn, providerTurn);
+      const clearedContextUsage = stripPolicyMeasurement(state.providerThread.contextUsage);
       state.providerThread = {
         ...state.providerThread,
+        ...(clearedContextUsage === state.providerThread.contextUsage
+          ? {}
+          : { contextUsage: clearedContextUsage }),
         status: "active",
         firstRunOrdinal: state.providerThread.firstRunOrdinal ?? turnInput.runOrdinal,
         lastRunOrdinal: turnInput.runOrdinal,
@@ -5033,6 +5184,20 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
                   reason: "previous_turn_active",
                 });
               }
+              const isCompaction =
+                !isContinuation(turnInput) &&
+                turnInput.message.attachments.length === 0 &&
+                turnInput.message.text.trim() === "/compact";
+              if (
+                isCompaction &&
+                (busy.has(sessionId) || state.wakes.some((wake) => wake.running))
+              ) {
+                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver: OPENCODE_PROVIDER,
+                  detail: `OpenCode session ${sessionId} is busy and cannot compact mid-turn`,
+                  reason: "previous_turn_active",
+                });
+              }
               if (isContinuation(turnInput)) return yield* runWake(state, turnInput);
               const files = yield* promptFiles(turnInput.message.attachments);
               const afterUnsettled = state.unsettled;
@@ -5105,7 +5270,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               const turn = yield* begin;
               state.lastModelSelection = turnInput.modelSelection;
               turn.unsent = true;
-              yield* lock.withPermit(takeRunningWake(state));
+              if (!isCompaction) {
+                yield* lock.withPermit(takeRunningWake(state));
+              }
               return { state, sessionId, turn, files };
             }),
           );

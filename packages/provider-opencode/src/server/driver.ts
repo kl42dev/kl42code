@@ -26,7 +26,7 @@ import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { compareSemverVersions } from "@t3tools/shared/semver";
+import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 import * as OpenCodeAdapterV2 from "./adapter.ts";
 import * as OpenCode2AdapterV2 from "./v2/adapter.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -51,6 +51,7 @@ import {
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import {
+  classifyOpenCodeCliVersion,
   makeOpenCodeRuntimeProbe,
   probeOpenCodeRuntime,
   probeOpenCodeBinary,
@@ -267,6 +268,17 @@ export const OpenCodeDriver: ProviderDriver<
   configSchema: OpenCodeSettings,
   defaultConfig: (): OpenCodeSettings => decodeOpenCodeSettings({}),
   getStaticCapabilities: OpenCodeAdapterV2.getOpenCodeStaticCapabilities,
+  assessNativeThreadContextPolicy: ({ snapshot, declaration }) => {
+    if (snapshot.status === "error" || snapshot.version === null) {
+      return undefined;
+    }
+    const parsed = parseSemver(snapshot.version);
+    if (parsed === null || parsed.major < 1) {
+      return undefined;
+    }
+    const generation = classifyOpenCodeCliVersion(snapshot.version)?.generation;
+    return generation === "v1" || generation === "v2" ? declaration : undefined;
+  },
   usage: openCodeUsageReader,
   create: Effect.fn("OpencodeDriver.create")(function* ({
     instanceId,

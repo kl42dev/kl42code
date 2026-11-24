@@ -14,6 +14,9 @@ import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import {
   defaultInstanceIdForDriver,
+  type ContextPolicyAttachment,
+  type ContextPolicyCapability,
+  type ContextPolicyMeasurement,
   type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2ConversationMessage,
@@ -213,10 +216,23 @@ const OpenCodeProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
+const OPENCODE_THREAD_CONTEXT_POLICY = {
+  mode: "t3",
+  thresholds: 1,
+  canDisableRoutine: false,
+  scope: "thread",
+  applies: "turnBoundary",
+  nativeMayCompactEarlier: true,
+} as const satisfies ContextPolicyCapability;
+
 // The driver selects v1 or v2 after probing; advertise the features both protocols deliver.
 export function getOpenCodeStaticCapabilities(settings: OpenCodeSettings | undefined) {
   return ProviderAdapter.makeStaticProviderCapabilities(OpenCodeProviderCapabilitiesV2, {
-    context: { usageReporting: "per-turn", manualCompaction: true },
+    context: {
+      usageReporting: "per-turn",
+      manualCompaction: true,
+      autoCompaction: { mode: "native", threadPolicy: OPENCODE_THREAD_CONTEXT_POLICY },
+    },
     usage: {
       tokens: { input: true, output: true, cacheRead: true, cacheWrite: true, reasoning: true },
       costSource: "none",
@@ -249,6 +265,7 @@ interface OpenCodeTurnTokenUsageAccumulator {
   readonly promptMessageIds: Set<string>;
   readonly assistantOwnershipByMessageId: Map<string, "owned" | "other" | "unknown">;
   readonly unresolvedStepsByMessageId: Map<string, Map<string, OpenCodeStepUsage>>;
+  readonly compactedMessageIds: Set<string>;
   inputTokens: number;
   cachedInputTokens: number;
   cacheCreationTokens: number;
@@ -258,6 +275,7 @@ interface OpenCodeTurnTokenUsageAccumulator {
   hasSubagents: boolean;
   complete: boolean;
   lastStep: OpenCodeStepUsage | null;
+  toolAfterLastStep: boolean;
 }
 
 function makeOpenCodeTurnTokenUsageAccumulator(): OpenCodeTurnTokenUsageAccumulator {
@@ -266,6 +284,7 @@ function makeOpenCodeTurnTokenUsageAccumulator(): OpenCodeTurnTokenUsageAccumula
     promptMessageIds: new Set(),
     assistantOwnershipByMessageId: new Map(),
     unresolvedStepsByMessageId: new Map(),
+    compactedMessageIds: new Set(),
     inputTokens: 0,
     cachedInputTokens: 0,
     cacheCreationTokens: 0,
@@ -275,12 +294,14 @@ function makeOpenCodeTurnTokenUsageAccumulator(): OpenCodeTurnTokenUsageAccumula
     hasSubagents: false,
     complete: true,
     lastStep: null,
+    toolAfterLastStep: false,
   };
 }
 
 function accumulateOpenCodeStepUsage(
   accumulator: OpenCodeTurnTokenUsageAccumulator,
   part: OpenCodeStepUsage,
+  options?: { readonly setLastStep?: boolean },
 ): void {
   if (accumulator.partIds.has(part.id)) return;
   accumulator.partIds.add(part.id);
@@ -292,7 +313,20 @@ function accumulateOpenCodeStepUsage(
   accumulator.cacheCreationTokens += part.tokens.cache.write;
   accumulator.outputTokens += part.tokens.output + part.tokens.reasoning;
   accumulator.reasoningTokens += part.tokens.reasoning;
-  accumulator.lastStep = part;
+  if (options?.setLastStep !== false) {
+    accumulator.lastStep = part;
+    accumulator.toolAfterLastStep = false;
+  }
+}
+
+function stripPolicyMeasurement(
+  contextUsage: OrchestrationV2ProviderThread["contextUsage"],
+): OrchestrationV2ProviderThread["contextUsage"] {
+  if (contextUsage?.policyMeasurement === undefined) {
+    return contextUsage;
+  }
+  const { policyMeasurement: _discarded, ...displayUsage } = contextUsage;
+  return displayUsage;
 }
 
 // The last step's prompt plus output is the context the next request starts from.
@@ -300,6 +334,7 @@ function openCodeContextUsage(
   lastStep: OpenCodeStepUsage | null,
   contextWindow: number | undefined,
   completedAt: DateTime.Utc,
+  policyMeasurement?: ContextPolicyMeasurement,
 ): Pick<OrchestrationV2ProviderTurn, "tokenUsage"> {
   if (lastStep === null) return {};
   const { tokens } = lastStep;
@@ -313,6 +348,7 @@ function openCodeContextUsage(
       outputTokens: tokens.output,
       reasoningOutputTokens: tokens.reasoning,
       updatedAt: DateTime.formatIso(completedAt),
+      ...(policyMeasurement === undefined ? {} : { policyMeasurement }),
     },
   };
 }
@@ -322,6 +358,8 @@ interface ActiveOpenCodeTurn {
   readonly isRoot: boolean;
   readonly threadId: ThreadId;
   readonly runId: ProviderAdapter.ProviderAdapterV2TurnInput["runId"] | null;
+  readonly attemptId: ProviderAdapter.ProviderAdapterV2TurnInput["attemptId"] | null;
+  readonly contextPolicyAttachment?: ContextPolicyAttachment;
   readonly rootNodeId: ProviderAdapter.ProviderAdapterV2TurnInput["rootNodeId"];
   readonly appThread: OrchestrationV2AppThread;
   readonly modelSelection: ModelSelection;
@@ -342,6 +380,7 @@ interface ActiveOpenCodeTurn {
   admissionMessageId: string | null;
   readonly priorWakePromptIds: Set<string>;
   priorWakeSettled: Deferred.Deferred<void> | null;
+  compactedObserved: boolean;
   interrupted: boolean;
   finalized: boolean;
   contextOverflow: OrchestrationV2ProviderFailure | null;
@@ -1332,11 +1371,14 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           return ordinal;
         };
 
+        let nextPolicySampleOrdinal = 0;
+
         const emitProviderTurn = Effect.fn("OpenCodeAdapterV2.emitProviderTurn")((
           state: OpenCodeThreadState,
           turn: ActiveOpenCodeTurn,
           status: OrchestrationV2ProviderTurn["status"],
           completedAt: DateTime.Utc | null,
+          policyMeasurement?: ContextPolicyMeasurement,
         ) => {
           const hasAllSteps =
             turn.usage.complete && turn.usage.unresolvedStepsByMessageId.size === 0;
@@ -1380,6 +1422,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                     turn.usage.lastStep,
                     variantCache.get(turn.modelSelection.model.trim())?.contextWindow,
                     completedAt,
+                    policyMeasurement,
                   ),
                 }),
           };
@@ -2379,10 +2422,61 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   ),
                 ).pipe(Effect.exit);
               }
-              yield* emitProviderTurn(state, turn, status, completedAt);
+              const contextWindow = variantCache.get(
+                turn.modelSelection.model.trim(),
+              )?.contextWindow;
+              let policyMeasurement: ContextPolicyMeasurement | undefined;
+              if (
+                turn.isRoot &&
+                status === "completed" &&
+                turn.runId !== null &&
+                turn.attemptId !== null &&
+                turn.usage.lastStep !== null &&
+                turn.usage.complete &&
+                turn.usage.unresolvedStepsByMessageId.size === 0 &&
+                contextWindow !== undefined &&
+                Number.isSafeInteger(contextWindow) &&
+                contextWindow > 0 &&
+                turn.contextPolicyAttachment !== undefined &&
+                turn.contextPolicyAttachment.nativeThreadId === state.nativeSessionId
+              ) {
+                nextPolicySampleOrdinal += 1;
+                policyMeasurement = {
+                  boundary: {
+                    runId: turn.runId,
+                    attemptId: turn.attemptId,
+                    providerTurnId: turn.providerTurnId,
+                  },
+                  attachment: turn.contextPolicyAttachment,
+                  basis: {
+                    modelSelection: turn.modelSelection,
+                    windowTokens: contextWindow,
+                  },
+                  quality: turn.usage.toolAfterLastStep ? "lowerBound" : "exact",
+                  source: "modelStep",
+                  ...(turn.nativeUserMessageId === null
+                    ? {}
+                    : { nativeHeadId: turn.nativeUserMessageId }),
+                  sampleOrdinal: nextPolicySampleOrdinal,
+                };
+              }
+              yield* emitProviderTurn(state, turn, status, completedAt, policyMeasurement);
               const threadDisposition = terminal?.threadDisposition ?? "reusable";
+              const turnTokenUsage = turn.providerTurn.tokenUsage;
+              const nextContextUsage =
+                turnTokenUsage !== undefined
+                  ? (() => {
+                      const { maxTokens, ...rest } = turnTokenUsage;
+                      return maxTokens === null || maxTokens === undefined
+                        ? rest
+                        : { ...rest, maxTokens };
+                    })()
+                  : state.providerThread.contextUsage?.policyMeasurement !== undefined
+                    ? stripPolicyMeasurement(state.providerThread.contextUsage)
+                    : undefined;
               yield* updateProviderThread(state, {
                 status: turn.isRoot ? "active" : threadDisposition === "broken" ? "error" : "idle",
+                ...(nextContextUsage === undefined ? {} : { contextUsage: nextContextUsage }),
                 nativeConversationHeadRef:
                   turn.nativeUserMessageId === null
                     ? state.providerThread.nativeConversationHeadRef
@@ -2578,6 +2672,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             isRoot: false,
             threadId: state.appThread.id,
             runId: null,
+            attemptId: null,
             rootNodeId,
             appThread: state.appThread,
             modelSelection: state.appThread.modelSelection,
@@ -2597,6 +2692,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             admissionMessageId: null,
             priorWakePromptIds: new Set(),
             priorWakeSettled: null,
+            compactedObserved: false,
             interrupted: false,
             finalized: false,
             contextOverflow: null,
@@ -2705,36 +2801,45 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           state: OpenCodeThreadState,
           turn: ActiveOpenCodeTurn,
         ) {
-          const nativeItemId = `${turn.providerTurnId}:compaction`;
-          if (turn.itemOrdinals.has(nativeItemId)) return;
-          const now = yield* DateTime.now;
-          yield* emitProviderEvent({
-            type: "turn_item.updated",
-            driver: OPENCODE_PROVIDER,
-            turnItem: {
-              id: idAllocator.derive.turnItemFromProviderItem({
-                driver: OPENCODE_PROVIDER,
-                nativeItemId,
-              }),
-              threadId: turn.threadId,
-              runId: turn.runId,
-              nodeId: turn.rootNodeId,
-              providerThreadId: state.providerThread.id,
-              providerTurnId: turn.providerTurnId,
-              nativeItemRef: providerRef(nativeItemId, "weak"),
-              parentItemId: null,
-              ordinal: itemOrdinal(turn, nativeItemId),
-              type: "compaction",
-              driver: OPENCODE_PROVIDER,
-              status: "completed",
-              title: "Context compacted",
-              startedAt: turn.startedAt,
-              completedAt: now,
-              updatedAt: now,
-            },
-          });
-          // The pre-compaction step would otherwise settle the turn as its newest usage.
+          // Pre-compaction steps (including unresolved ones) must never repopulate context usage.
+          for (const messageId of turn.usage.unresolvedStepsByMessageId.keys()) {
+            turn.usage.compactedMessageIds.add(messageId);
+          }
+          for (const messageId of turn.usage.assistantOwnershipByMessageId.keys()) {
+            turn.usage.compactedMessageIds.add(messageId);
+          }
+          turn.usage.unresolvedStepsByMessageId.clear();
           turn.usage.lastStep = null;
+          turn.usage.toolAfterLastStep = false;
+          const nativeItemId = `${turn.providerTurnId}:compaction`;
+          if (!turn.itemOrdinals.has(nativeItemId)) {
+            const now = yield* DateTime.now;
+            yield* emitProviderEvent({
+              type: "turn_item.updated",
+              driver: OPENCODE_PROVIDER,
+              turnItem: {
+                id: idAllocator.derive.turnItemFromProviderItem({
+                  driver: OPENCODE_PROVIDER,
+                  nativeItemId,
+                }),
+                threadId: turn.threadId,
+                runId: turn.runId,
+                nodeId: turn.rootNodeId,
+                providerThreadId: state.providerThread.id,
+                providerTurnId: turn.providerTurnId,
+                nativeItemRef: providerRef(nativeItemId, "weak"),
+                parentItemId: null,
+                ordinal: itemOrdinal(turn, nativeItemId),
+                type: "compaction",
+                driver: OPENCODE_PROVIDER,
+                status: "completed",
+                title: "Context compacted",
+                startedAt: turn.startedAt,
+                completedAt: now,
+                updatedAt: now,
+              },
+            });
+          }
           if (state.providerThread.contextUsage !== null) {
             yield* updateProviderThread(state, { contextUsage: null });
           }
@@ -2762,9 +2867,10 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             usage.assistantOwnershipByMessageId.set(message.id, ownership);
             if (ownership !== "unknown") {
               if (ownership === "owned") {
+                const setLastStep = !usage.compactedMessageIds.has(message.id);
                 for (const step of usage.unresolvedStepsByMessageId.get(message.id)?.values() ??
                   []) {
-                  accumulateOpenCodeStepUsage(usage, step);
+                  accumulateOpenCodeStepUsage(usage, step, { setLastStep });
                 }
               }
               usage.unresolvedStepsByMessageId.delete(message.id);
@@ -2808,10 +2914,12 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           if (part.type === "step-finish") {
             const usage = turn.usage;
             const ownership = usage.assistantOwnershipByMessageId.get(part.messageID);
-            if (ownership === "owned") accumulateOpenCodeStepUsage(usage, part);
+            const setLastStep = !usage.compactedMessageIds.has(part.messageID);
+            if (ownership === "owned") accumulateOpenCodeStepUsage(usage, part, { setLastStep });
             else if (
-              ownership === "unknown" ||
-              (ownership === undefined && !state.messageRoles.has(part.messageID))
+              setLastStep &&
+              (ownership === "unknown" ||
+                (ownership === undefined && !state.messageRoles.has(part.messageID)))
             ) {
               const steps =
                 usage.unresolvedStepsByMessageId.get(part.messageID) ??
@@ -2823,6 +2931,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           }
           if (part.type === "tool") {
             turn.toolNamesByCallId.set(part.callID, part.tool);
+            if (turn.usage.lastStep !== null) {
+              turn.usage.toolAfterLastStep = true;
+            }
           } else {
             turn.parts.set(part.id, part);
             const ids = turn.partIdsByMessage.get(part.messageID) ?? new Set<string>();
@@ -3112,6 +3223,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             case "session.compacted": {
               const state = threads.get(event.properties.sessionID);
               if (state?.activeTurn !== undefined && state.activeTurn !== null) {
+                state.activeTurn.compactedObserved = true;
                 state.activeTurn.contextOverflow = null;
                 yield* emitCompactionItem(state, state.activeTurn);
               }
@@ -3856,6 +3968,10 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 isRoot: true,
                 threadId: turnInput.threadId,
                 runId: turnInput.runId,
+                attemptId: turnInput.attemptId,
+                ...(turnInput.contextPolicyAttachment === undefined
+                  ? {}
+                  : { contextPolicyAttachment: turnInput.contextPolicyAttachment }),
                 rootNodeId: turnInput.rootNodeId,
                 appThread: turnInput.appThread,
                 modelSelection: turnInput.modelSelection,
@@ -3878,6 +3994,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 admissionMessageId,
                 priorWakePromptIds: new Set(),
                 priorWakeSettled: null,
+                compactedObserved: false,
                 interrupted: false,
                 finalized: false,
                 contextOverflow: null,
@@ -3934,8 +4051,14 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                       if (!continuation) state.lastModelSelection = turnInput.modelSelection;
                       state.providerTurns.set(String(providerTurnId), providerTurn);
                       yield* emitProviderTurn(state, turn, "running", null);
+                      const clearedUsage = stripPolicyMeasurement(
+                        state.providerThread.contextUsage,
+                      );
                       yield* updateProviderThread(state, {
                         status: "active",
+                        ...(clearedUsage === state.providerThread.contextUsage
+                          ? {}
+                          : { contextUsage: clearedUsage }),
                         firstRunOrdinal:
                           state.providerThread.firstRunOrdinal ?? turnInput.runOrdinal,
                         lastRunOrdinal: turnInput.runOrdinal,
@@ -4006,16 +4129,62 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                       { signal: AbortSignal.any([signal, admissionAbortController!.signal]) },
                     ),
                 ).pipe(
-                  Effect.tap(() =>
-                    turn.interrupted ||
-                    turn.finalized ||
-                    turn.contextOverflow !== null ||
-                    nativeStreamFailure !== null
-                      ? Effect.void
-                      : emitCompactionItem(state, turn),
-                  ),
-                  Effect.tap(() =>
-                    finalizeTurn(state, turn, turn.interrupted ? "interrupted" : "completed"),
+                  Effect.flatMap((response) =>
+                    Effect.gen(function* () {
+                      const responseError =
+                        response !== null &&
+                        response !== undefined &&
+                        typeof response === "object" &&
+                        "error" in response
+                          ? response.error
+                          : undefined;
+                      const responseData =
+                        response !== null &&
+                        response !== undefined &&
+                        typeof response === "object" &&
+                        "data" in response
+                          ? response.data
+                          : undefined;
+                      if (responseError !== undefined && responseError !== null) {
+                        return yield* finalizeTurn(
+                          state,
+                          turn,
+                          turn.interrupted ? "interrupted" : "failed",
+                          {
+                            failure: makeProviderFailure({
+                              cause: responseError,
+                              class: "provider_error",
+                            }),
+                          },
+                        );
+                      }
+                      if (responseData === false && !turn.compactedObserved) {
+                        return yield* finalizeTurn(
+                          state,
+                          turn,
+                          turn.interrupted ? "interrupted" : "failed",
+                          {
+                            failure: makeProviderFailure({
+                              message: "OpenCode reported that session compaction did not run.",
+                              class: "provider_error",
+                            }),
+                          },
+                        );
+                      }
+                      if (
+                        !turn.interrupted &&
+                        !turn.finalized &&
+                        turn.contextOverflow === null &&
+                        nativeStreamFailure === null
+                      ) {
+                        yield* emitCompactionItem(state, turn);
+                      }
+                      yield* finalizeTurn(
+                        state,
+                        turn,
+                        turn.interrupted ? "interrupted" : "completed",
+                      );
+                    }),
                   ),
                   Effect.tapError((cause) =>
                     finalizeTurn(state, turn, turn.interrupted ? "interrupted" : "failed", {

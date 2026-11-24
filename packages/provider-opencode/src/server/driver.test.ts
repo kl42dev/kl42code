@@ -8,6 +8,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   ThreadId,
@@ -56,6 +57,70 @@ it("only probes a locally configured OpenCode server's installed CLI", () => {
   assert.isFalse(isLocalOpenCodeServerUrl("https://remote.example.com:4096"));
   assert.isFalse(isLocalOpenCodeServerUrl(""));
   assert.isFalse(isLocalOpenCodeServerUrl("file:///tmp/opencode"));
+});
+
+it("declares one shared thread context policy and qualifies probed 1.x and 2.x versions", () => {
+  const localCapabilities = OpenCodeDriver.getStaticCapabilities!(OpenCodeDriver.defaultConfig());
+  const externalCapabilities = OpenCodeDriver.getStaticCapabilities!({
+    ...OpenCodeDriver.defaultConfig(),
+    serverUrl: "http://127.0.0.1:4096",
+  });
+  const expected = {
+    mode: "t3",
+    thresholds: 1,
+    canDisableRoutine: false,
+    scope: "thread",
+    applies: "turnBoundary",
+    nativeMayCompactEarlier: true,
+  } as const;
+  assert.deepStrictEqual(localCapabilities.context?.autoCompaction, {
+    mode: "native",
+    threadPolicy: expected,
+  });
+  assert.deepStrictEqual(externalCapabilities.context?.autoCompaction, {
+    mode: "native",
+    threadPolicy: expected,
+  });
+
+  const assess = OpenCodeDriver.assessNativeThreadContextPolicy;
+  assert.isDefined(assess);
+  const makeSnapshot = (status: "ready" | "warning" | "error", version: string | null) =>
+    ({
+      instanceId: ProviderInstanceId.make("opencode-policy"),
+      driver: ProviderDriverKind.make("opencode"),
+      provider: "opencode",
+      displayName: "OpenCode",
+      continuationGroupKey: "opencode:opencode-policy",
+      enabled: true,
+      installed: true,
+      version,
+      status,
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      models: [],
+      slashCommands: [],
+      skills: [],
+      supportsConversationRollback: true,
+    }) as const;
+
+  assert.deepStrictEqual(
+    assess!({ snapshot: makeSnapshot("ready", "1.18.32"), declaration: expected }),
+    expected,
+  );
+  assert.deepStrictEqual(
+    assess!({ snapshot: makeSnapshot("ready", "2.2.6"), declaration: expected }),
+    expected,
+  );
+  assert.deepStrictEqual(
+    assess!({ snapshot: makeSnapshot("warning", "2.0.18"), declaration: expected }),
+    expected,
+  );
+  assert.isUndefined(assess!({ snapshot: makeSnapshot("error", "2.2.6"), declaration: expected }));
+  assert.isUndefined(assess!({ snapshot: makeSnapshot("ready", "0.9.0"), declaration: expected }));
+  assert.isUndefined(
+    assess!({ snapshot: makeSnapshot("ready", "unparseable"), declaration: expected }),
+  );
+  assert.isUndefined(assess!({ snapshot: makeSnapshot("ready", null), declaration: expected }));
 });
 
 const serverStarts: Array<string> = [];

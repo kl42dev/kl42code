@@ -1210,6 +1210,411 @@ describe("OpenCodeAdapterV2", () => {
     }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 
+  it.effect(
+    "qualifies 1.x step context measurements and enforces compaction invalidation and no-op guards",
+    () =>
+      Effect.gen(function* () {
+        const nativeEvents = asyncEventStream();
+        let promptId = "";
+        let summarizeOutcome: { readonly data?: boolean; readonly error?: unknown } | "throw" = {
+          data: true,
+        };
+        const harness = yield* makeOpenCodeRuntimeHarness("policy-v1", "root-v1", {
+          event: { subscribe: async () => ({ stream: nativeEvents.stream }) },
+          provider: {
+            list: async () => ({
+              data: {
+                all: [
+                  {
+                    id: "anthropic",
+                    models: { "claude-sonnet": { limit: { context: 200_000, output: 8_000 } } },
+                  },
+                ],
+              },
+            }),
+          },
+          session: {
+            create: async () => ({ data: { id: "root-v1", time: { created: 1, updated: 1 } } }),
+            get: async () => ({ data: { id: "root-v1", time: { created: 1, updated: 1 } } }),
+            promptAsync: async (input: { messageID: string }) => {
+              promptId = input.messageID;
+              return { data: true };
+            },
+            summarize: async () => {
+              if (summarizeOutcome === "throw") throw new Error("summarize transport error");
+              return summarizeOutcome;
+            },
+            abort: async () => ({ data: true }),
+            children: async () => ({ data: [] }),
+          },
+        });
+        let providerThread = harness.providerThread;
+        const attachment = {
+          providerSessionId: ProviderSessionId.make("session-opencode-policy-v1"),
+          providerThreadId: providerThread.id,
+          nativeThreadId: "root-v1",
+          generation: "gen-oc1",
+        };
+        const modelSelection = {
+          instanceId: providerThread.providerInstanceId,
+          model: "anthropic/claude-sonnet",
+          options: [],
+        };
+        const status = (type: "busy" | "idle") => ({
+          type: "session.status",
+          properties: { sessionID: "root-v1", status: { type } },
+        });
+        let turnNum = 0;
+        const startAttached = Effect.fnUntraced(function* (text: string, compact = false) {
+          turnNum += 1;
+          const turnInput = {
+            appThread: {
+              id: harness.threadId,
+              projectId: ProjectId.make("project-opencode-policy-v1"),
+              title: "policy-v1",
+              providerInstanceId: modelSelection.instanceId,
+              modelSelection,
+              runtimeMode: "full-access" as const,
+              interactionMode: "default" as const,
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: providerThread.id,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: harness.threadId,
+              },
+              forkedFrom: null,
+              createdBy: "user" as const,
+              creationSource: "web" as const,
+              createdAt: harness.now,
+              updatedAt: harness.now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+            threadId: harness.threadId,
+            runId: RunId.make(`run-oc1-${turnNum}`),
+            runOrdinal: turnNum,
+            providerTurnOrdinal: turnNum,
+            attemptId: RunAttemptId.make(`attempt-oc1-${turnNum}`),
+            rootNodeId: NodeId.make(`node-oc1-${turnNum}`),
+            providerThread,
+            contextPolicyAttachment: attachment,
+            message: {
+              createdBy: "user" as const,
+              creationSource: "web" as const,
+              messageId: MessageId.make(`msg-oc1-${turnNum}`),
+              text,
+              attachments: [],
+            },
+            modelSelection,
+            runtimePolicy: harness.policy,
+          };
+          const collected = yield* harness.runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+            Effect.forkScoped,
+          );
+          yield* compact
+            ? harness.runtime.compactThread!(turnInput)
+            : harness.runtime.startTurn(turnInput);
+          return collected;
+        });
+
+        const collectTurn = Effect.fnUntraced(function* (
+          fiber: Fiber.Fiber<
+            ReadonlyArray<ProviderAdapter.ProviderAdapterV2Event>,
+            ProviderAdapter.ProviderAdapterV2Error
+          >,
+        ) {
+          const events = Array.from(yield* Fiber.join(fiber));
+          const lastThread = events.findLast((e) => e.type === "provider_thread.updated");
+          assert(lastThread?.type === "provider_thread.updated");
+          providerThread = lastThread.providerThread;
+          const lastTurn = events.findLast(
+            (e) => e.type === "provider_turn.updated" && e.providerTurn.completedAt !== null,
+          );
+          assert(lastTurn?.type === "provider_turn.updated");
+          const terminal = events.findLast((e) => e.type === "turn.terminal");
+          assert(terminal?.type === "turn.terminal");
+          const compactions = events.flatMap((e) =>
+            e.type === "turn_item.updated" && e.turnItem.type === "compaction" ? [e.turnItem] : [],
+          );
+          return {
+            providerThread: lastThread.providerThread,
+            providerTurn: lastTurn.providerTurn,
+            terminal,
+            compactions,
+          };
+        });
+
+        // 1. Ordinary root turn with step-finish qualifies as exact modelStep on turn and thread.
+        const fiber1 = yield* startAttached("turn 1");
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: promptId, role: "user", time: { created: 1 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy")));
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: "asst-1", role: "assistant", time: { created: 1 }, parentID: promptId },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-1",
+                sessionID: "root-v1",
+                messageID: "asst-1",
+                reason: "stop",
+                cost: 0,
+                tokens: {
+                  input: 110_000,
+                  output: 1_000,
+                  reasoning: 0,
+                  cache: { read: 9_000, write: 0 },
+                },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("idle")));
+        const turn1 = yield* collectTurn(fiber1);
+        assert.equal(turn1.terminal.status, "completed");
+        assert.deepEqual(turn1.providerTurn.tokenUsage?.policyMeasurement, {
+          boundary: {
+            runId: RunId.make("run-oc1-1"),
+            attemptId: RunAttemptId.make("attempt-oc1-1"),
+            providerTurnId: turn1.providerTurn.id,
+          },
+          attachment,
+          basis: { modelSelection, windowTokens: 200_000 },
+          quality: "exact",
+          source: "modelStep",
+          nativeHeadId: promptId,
+          sampleOrdinal: 1,
+        });
+        assert.deepEqual(
+          turn1.providerThread.contextUsage?.policyMeasurement,
+          turn1.providerTurn.tokenUsage?.policyMeasurement,
+        );
+
+        // 2. Tool part after last step-finish downgrades quality to lowerBound.
+        const fiber2 = yield* startAttached("turn 2");
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: promptId, role: "user", time: { created: 2 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy")));
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: "asst-2", role: "assistant", time: { created: 2 }, parentID: promptId },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-2",
+                sessionID: "root-v1",
+                messageID: "asst-2",
+                reason: "tool-calls",
+                cost: 0,
+                tokens: { input: 130_000, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "tool",
+                id: "tool-2",
+                callID: "call-2",
+                sessionID: "root-v1",
+                messageID: "asst-2",
+                tool: "bash",
+                state: {
+                  status: "completed",
+                  input: { command: "echo hi" },
+                  output: "hi",
+                  title: "echo hi",
+                  metadata: {},
+                  time: { start: 2, end: 3 },
+                },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("idle")));
+        const turn2 = yield* collectTurn(fiber2);
+        assert.equal(turn2.providerTurn.tokenUsage?.policyMeasurement?.quality, "lowerBound");
+        assert.equal(turn2.providerTurn.tokenUsage?.policyMeasurement?.sampleOrdinal, 2);
+
+        // 3. Unresolved pre-compaction step resolved after session.compacted must not qualify.
+        const fiber3 = yield* startAttached("turn 3");
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: promptId, role: "user", time: { created: 3 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy")));
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-3-pre",
+                sessionID: "root-v1",
+                messageID: "asst-3-pre",
+                reason: "stop",
+                cost: 0,
+                tokens: { input: 165_000, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({ type: "session.compacted", properties: { sessionID: "root-v1" } }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: {
+                id: "asst-3-pre",
+                role: "assistant",
+                time: { created: 3 },
+                parentID: promptId,
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("idle")));
+        const turn3 = yield* collectTurn(fiber3);
+        assert.equal(turn3.terminal.status, "completed");
+        assert.isUndefined(turn3.providerTurn.tokenUsage);
+        assert.isNull(turn3.providerThread.contextUsage);
+
+        // 4. Successful session.summarize without session.compacted synthesizes completed item with no rearm evidence.
+        summarizeOutcome = { data: true };
+        const fiber4 = yield* startAttached("ignored", true);
+        const turn4 = yield* collectTurn(fiber4);
+        assert.equal(turn4.terminal.status, "completed");
+        assert.equal(turn4.compactions.length, 1);
+        assert.equal(turn4.compactions[0]?.status, "completed");
+        assert.isUndefined(turn4.compactions[0]?.beforeTokenCount);
+        assert.isUndefined(turn4.compactions[0]?.afterTokenCount);
+        assert.isUndefined(turn4.providerTurn.tokenUsage);
+        assert.isNull(turn4.providerThread.contextUsage);
+
+        // 5. A later qualified ordinary reading below the threshold emits fresh exact evidence for rearming.
+        const fiber5 = yield* startAttached("turn 5");
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: promptId, role: "user", time: { created: 5 } },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("busy")));
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: {
+              sessionID: "root-v1",
+              info: { id: "asst-5", role: "assistant", time: { created: 5 }, parentID: promptId },
+            },
+          }),
+        );
+        yield* Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id: "step-5",
+                sessionID: "root-v1",
+                messageID: "asst-5",
+                reason: "stop",
+                cost: 0,
+                tokens: {
+                  input: 28_000,
+                  output: 2_000,
+                  reasoning: 0,
+                  cache: { read: 0, write: 0 },
+                },
+              },
+            },
+          }),
+        );
+        yield* Effect.promise(() => nativeEvents.push(status("idle")));
+        const turn5 = yield* collectTurn(fiber5);
+        assert.equal(turn5.terminal.status, "completed");
+        assert.equal(turn5.providerTurn.tokenUsage?.usedTokens, 30_000);
+        assert.equal(turn5.providerTurn.tokenUsage?.policyMeasurement?.quality, "exact");
+        assert.equal(turn5.providerTurn.tokenUsage?.policyMeasurement?.sampleOrdinal, 3);
+        assert.deepEqual(
+          turn5.providerThread.contextUsage?.policyMeasurement,
+          turn5.providerTurn.tokenUsage?.policyMeasurement,
+        );
+
+        // 6. Native no-op (data: false without session.compacted) fails with no completed item and strips prior measurement.
+        summarizeOutcome = { data: false };
+        const fiber6 = yield* startAttached("ignored", true);
+        const turn6 = yield* collectTurn(fiber6);
+        assert.equal(turn6.terminal.status, "failed");
+        assert.deepEqual(turn6.compactions, []);
+        assert.isUndefined(turn6.providerTurn.tokenUsage);
+        assert.isUndefined(turn6.providerThread.contextUsage?.policyMeasurement);
+
+        // 7. Native error response fails with no completed item and no measurement.
+        summarizeOutcome = { error: { message: "compaction refused" } };
+        const fiber7 = yield* startAttached("ignored", true);
+        const turn7 = yield* collectTurn(fiber7);
+        assert.equal(turn7.terminal.status, "failed");
+        assert.deepEqual(turn7.compactions, []);
+        assert.isUndefined(turn7.providerTurn.tokenUsage);
+        assert.isUndefined(turn7.providerThread.contextUsage?.policyMeasurement);
+      }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
+  );
+
   it.effect("fails an explicit compaction that OpenCode reports as a context overflow", () =>
     Effect.gen(function* () {
       const nativeEvents = asyncEventStream();

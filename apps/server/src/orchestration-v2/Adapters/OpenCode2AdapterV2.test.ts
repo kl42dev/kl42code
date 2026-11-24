@@ -560,6 +560,261 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }),
   );
 
+  it.effect(
+    "qualifies 2.x step context measurements, invalidates compaction, and guards mid-turn compact",
+    () =>
+      Effect.gen(function* () {
+        const attachment = {
+          providerSessionId: ProviderSessionId.make("provider-session:opencode2-adapter"),
+          providerThreadId: ProviderThreadId.make("provider-thread:opencode2-adapter"),
+          nativeThreadId: SESSION,
+          generation: "gen-oc2",
+        };
+        const compactAccepted = replyData("session.compact", {
+          id: PROMPT_ID,
+          sessionID: SESSION,
+          time: { created: 1790656601420 },
+          type: "compaction",
+          payload: {},
+          delivery: "steer",
+        });
+        const { runtime, thread: initialThread } = yield* resumed([
+          // Turn 1: exact step-ended measurement
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.step.started", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_step_1",
+            agent: "build",
+            model: { id: "big-pickle", providerID: "opencode", variant: "default" },
+            started: 1,
+          }),
+          event("session.step.ended", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_step_1",
+            finish: "stop",
+            cost: 0,
+            tokens: {
+              input: 90_000,
+              output: 1_000,
+              reasoning: 0,
+              cache: { read: 9_000, write: 0 },
+            },
+          }),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+          // Turn 2: tool runs after last step -> lowerBound
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.step.started", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_step_2",
+            agent: "build",
+            model: { id: "big-pickle", providerID: "opencode", variant: "default" },
+            started: 2,
+          }),
+          event("session.step.ended", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_step_2",
+            finish: "tool-calls",
+            cost: 0,
+            tokens: { input: 110_000, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
+          }),
+          event("session.tool.input.started", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_step_2",
+            id: "call_policy_tool",
+            name: "shell",
+          }),
+          event("session.tool.called", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_step_2",
+            id: "call_policy_tool",
+            name: "shell",
+            input: { command: "echo hi" },
+            executed: false,
+          }),
+          event(
+            "session.tool.success",
+            {
+              sessionID: SESSION,
+              assistantMessageID: "msg_step_2",
+              id: "call_policy_tool",
+              content: [{ type: "text", text: "hi" }],
+              metadata: {},
+              executed: true,
+            },
+            undefined,
+            2,
+          ),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+          // Turn 3: pre-compaction step invalidated, then post-compaction step qualifies
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("session.step.started", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_step_3a",
+            agent: "build",
+            model: { id: "big-pickle", providerID: "opencode", variant: "default" },
+            started: 3,
+          }),
+          event("session.step.ended", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_step_3a",
+            finish: "stop",
+            cost: 0,
+            tokens: { input: 145_000, output: 500, reasoning: 0, cache: { read: 0, write: 0 } },
+          }),
+          event("session.compaction.started", { sessionID: SESSION, reason: "auto", recent: "" }),
+          event("session.compaction.ended", {
+            sessionID: SESSION,
+            reason: "auto",
+            text: "Compacted",
+            recent: "",
+          }),
+          event("session.step.started", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_step_3b",
+            agent: "build",
+            model: { id: "big-pickle", providerID: "opencode", variant: "default" },
+            started: 4,
+          }),
+          event("session.step.ended", {
+            sessionID: SESSION,
+            assistantMessageID: "msg_step_3b",
+            finish: "stop",
+            cost: 0,
+            tokens: { input: 24_000, output: 1_000, reasoning: 0, cache: { read: 0, write: 0 } },
+          }),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+          // Turn 4: explicit compact observing session.compaction.failed
+          out("session.compact", { sessionID: SESSION, id: "<any>" }),
+          compactAccepted,
+          event("session.compaction.started", { sessionID: SESSION, reason: "manual", recent: "" }),
+          event("session.compaction.failed", {
+            sessionID: SESSION,
+            reason: "manual",
+            error: { type: "CompactionError", message: "Provider rejected summary request." },
+          }),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+          // Turn 5: explicit compact native no-op (execution succeeds without compaction.ended)
+          out("session.compact", { sessionID: SESSION, id: "<any>" }),
+          compactAccepted,
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ]);
+
+        let currentThread = initialThread;
+        let ordinal = 0;
+        const runOne = Effect.fnUntraced(function* (compact = false) {
+          ordinal += 1;
+          const collected = yield* runtime.events.pipe(
+            Stream.takeUntil((e) => e.type === "turn.terminal"),
+            Stream.runCollect,
+            Effect.forkScoped,
+          );
+          const input = {
+            ...turnInput(currentThread),
+            runId: RunId.make(`run:oc2-policy-${ordinal}`),
+            runOrdinal: ordinal,
+            providerTurnOrdinal: ordinal,
+            attemptId: RunAttemptId.make(`attempt:oc2-policy-${ordinal}`),
+            rootNodeId: NodeId.make(`node:oc2-policy-${ordinal}`),
+            contextPolicyAttachment: attachment,
+          };
+          yield* compact ? runtime.compactThread!(input) : runtime.startTurn(input);
+          const events = Array.from(yield* Fiber.join(collected));
+          const lastThread = events.findLast((e) => e.type === "provider_thread.updated");
+          assert(lastThread?.type === "provider_thread.updated");
+          currentThread = lastThread.providerThread;
+          const lastTurn = events.findLast(
+            (e) => e.type === "provider_turn.updated" && e.providerTurn.completedAt !== null,
+          );
+          assert(lastTurn?.type === "provider_turn.updated");
+          const terminal = events.findLast((e) => e.type === "turn.terminal");
+          assert(terminal?.type === "turn.terminal");
+          const compactions = events.flatMap((e) =>
+            e.type === "turn_item.updated" && e.turnItem.type === "compaction" ? [e.turnItem] : [],
+          );
+          return {
+            providerThread: lastThread.providerThread,
+            providerTurn: lastTurn.providerTurn,
+            terminal,
+            compactions,
+          };
+        });
+
+        // 1. Exact step measurement on turn and thread.
+        const turn1 = yield* runOne();
+        assert.equal(turn1.terminal.status, "completed");
+        assert.deepEqual(turn1.providerTurn.tokenUsage?.policyMeasurement, {
+          boundary: {
+            runId: RunId.make("run:oc2-policy-1"),
+            attemptId: RunAttemptId.make("attempt:oc2-policy-1"),
+            providerTurnId: turn1.providerTurn.id,
+          },
+          attachment,
+          basis: { modelSelection: bigPickle, windowTokens: 160_000 },
+          quality: "exact",
+          source: "modelStep",
+          nativeHeadId: `msg_t3_turn_${SESSION}:attempt:oc2-policy-1`,
+          sampleOrdinal: 1,
+        });
+        assert.deepEqual(
+          turn1.providerThread.contextUsage?.policyMeasurement,
+          turn1.providerTurn.tokenUsage?.policyMeasurement,
+        );
+
+        // 2. Tool after last step -> lowerBound.
+        const turn2 = yield* runOne();
+        assert.equal(turn2.providerTurn.tokenUsage?.policyMeasurement?.quality, "lowerBound");
+        assert.equal(turn2.providerTurn.tokenUsage?.policyMeasurement?.sampleOrdinal, 2);
+
+        // 3. Post-compaction step re-qualifies with post-compaction token count.
+        const turn3 = yield* runOne();
+        assert.equal(turn3.terminal.status, "completed");
+        assert.equal(turn3.providerTurn.tokenUsage?.usedTokens, 25_000);
+        assert.equal(turn3.providerTurn.tokenUsage?.policyMeasurement?.quality, "exact");
+        assert.equal(turn3.providerTurn.tokenUsage?.policyMeasurement?.sampleOrdinal, 3);
+
+        // 4. Observed compaction failure emits failed item with summary, fails turn, and strips prior measurement.
+        const turn4 = yield* runOne(true);
+        assert.equal(turn4.terminal.status, "failed");
+        assert.deepEqual(
+          turn4.compactions.map((item) => item.status),
+          ["running", "failed"],
+        );
+        assert.equal(turn4.compactions.at(-1)?.summary, "Provider rejected summary request.");
+        assert.isUndefined(turn4.providerTurn.tokenUsage);
+        assert.isUndefined(turn4.providerThread.contextUsage?.policyMeasurement);
+
+        // 5. Native no-op compact emits no completed compaction item, fails turn, and does not reuse prior step.
+        const turn5 = yield* runOne(true);
+        assert.equal(turn5.terminal.status, "failed");
+        assert.deepEqual(turn5.compactions, []);
+        assert.isUndefined(turn5.providerTurn.tokenUsage);
+        assert.isUndefined(turn5.providerThread.contextUsage?.policyMeasurement);
+      }),
+  );
+
+  it.effect("refuses compactThread while OpenCode 2.x has a running wake or active turn", () =>
+    Effect.gen(function* () {
+      const gate = makeProviderReplayGate(["wake-done"]);
+      const { runtime, thread } = yield* resumed(
+        [
+          event("session.execution.started", { sessionID: SESSION }),
+          event("session.execution.succeeded", { sessionID: SESSION }, "wake-done"),
+        ],
+        { replayGate: gate },
+      );
+      assert.isTrue(yield* Effect.promise(() => gate.waitForReached("wake-done")));
+      const busyExit = yield* Effect.exit(runtime.compactThread!(turnInput(thread)));
+      assert(Exit.isFailure(busyExit));
+      const failure = Cause.squash(busyExit.cause);
+      assert(typeof failure === "object" && failure !== null && "reason" in failure);
+      assert.equal(failure.reason, "previous_turn_active");
+      gate.release("wake-done");
+    }),
+  );
+
   it.effect("never sends a saved variant the catalog model does not list", () =>
     Effect.gen(function* () {
       const { runtime, thread } = yield* resumed([
