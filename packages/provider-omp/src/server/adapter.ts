@@ -797,9 +797,96 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         extensionPath,
         runtimeMode: input.runtimePolicy.runtimeMode,
       });
-      const launchThreshold = policyQualified
+      const probeColdLaunchThreshold = Effect.fn("OmpAdapter.probeColdLaunchThreshold")(function* (
+        policy: ContextPolicySnapshot,
+      ): Effect.fn.Return<{
+        readonly threshold: number | undefined;
+        readonly baselineWindow: number | undefined;
+      }> {
+        const probeLaunch = buildOmpRpcLaunch({
+          ...(library === undefined ? {} : { library }),
+          launchArgs: resolvedLaunchArgs.args,
+          environment: options.environment,
+          mcpSession: undefined,
+          extensionPath: undefined,
+          ephemeral: true,
+          disableTools: true,
+        });
+        return yield* Effect.scoped(
+          Effect.gen(function* () {
+            const probeConnection = yield* makeOmpRpcConnection({
+              command: options.settings.binaryPath || "omp",
+              args: probeLaunch.args,
+              cwd,
+              env: probeLaunch.env,
+            });
+            yield* Stream.fromQueue(probeConnection.events).pipe(
+              Stream.runDrain,
+              Effect.ignore,
+              Effect.forkScoped,
+            );
+            yield* probeConnection.ready;
+            let state = yield* probeConnection.request({ type: "get_state" }, 2_000);
+            if (
+              input.modelSelection.model !== OMP_INHERIT_MODEL_SLUG &&
+              ompPolicyModel(state) !== input.modelSelection.model
+            ) {
+              const parsed = parseOmpModelSlug(input.modelSelection.model);
+              if (parsed === null) return { threshold: undefined, baselineWindow: undefined };
+              yield* probeConnection.request(
+                { type: "set_model", provider: parsed.provider, modelId: parsed.modelId },
+                2_000,
+              );
+              state = yield* probeConnection.request({ type: "get_state" }, 2_000);
+            }
+            if (recordField(state, "autoCompactionEnabled") === false)
+              return { threshold: undefined, baselineWindow: undefined };
+            const windowTokens = ompPolicyWindow(state, input.modelSelection);
+            if (
+              windowTokens === undefined ||
+              restrictsOmpPolicy(
+                policyRestriction(input.initialNativeThreadId),
+                policy,
+                windowTokens,
+              )
+            )
+              return { threshold: undefined, baselineWindow: windowTokens };
+            const resolution = ompPolicyResolution(policy, windowTokens);
+            return {
+              threshold:
+                resolution.status === "ready" && resolution.target.mode === "threshold"
+                  ? resolution.target.atTokens
+                  : undefined,
+              baselineWindow: windowTokens,
+            };
+          }),
+        ).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.orElseSucceed(() => ({ threshold: undefined, baselineWindow: undefined })),
+        );
+      });
+      let launchThreshold = policyQualified
         ? plannedThreshold(input, input.initialNativeThreadId)
         : undefined;
+      let launchBaselineWindow = input.contextPolicy?.basis.windowTokens;
+      if (
+        policyQualified &&
+        launchThreshold === undefined &&
+        input.contextPolicy !== undefined &&
+        input.contextPolicy.policy?.mode === "threshold" &&
+        modelSelectionsEqual(input.contextPolicy.basis.modelSelection, input.modelSelection) &&
+        input.contextPolicy.resolution.status === "pending" &&
+        input.contextPolicy.resolution.reason === "unknownWindow" &&
+        !restrictsOmpPolicy(
+          policyRestriction(input.initialNativeThreadId),
+          input.contextPolicy,
+          undefined,
+        )
+      ) {
+        const probed = yield* probeColdLaunchThreshold(input.contextPolicy);
+        launchThreshold = probed.threshold;
+        launchBaselineWindow = probed.baselineWindow;
+      }
       const contextPolicyOverlay =
         launchThreshold === undefined
           ? undefined
@@ -888,6 +975,12 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       let admittedPolicy = input.contextPolicy;
       let policyModel: string | null = null;
       let quietMaintenance: boolean | undefined;
+      let hasExecutedNativeWork = false;
+      let unobservableMaintenanceObserved = false;
+      const markNativeWorkStarted = () => {
+        hasExecutedNativeWork = true;
+        if (quietMaintenance === false) unobservableMaintenanceObserved = true;
+      };
       let registrationAttempted = false;
       let registrationInProgress = false;
       let lastNativeThreadId: string | null = null;
@@ -1156,11 +1249,12 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           Effect.orElseSucceed(() => undefined),
         );
         const settings = ompSettingsValues(response);
-        // The pin cannot report speculative compaction, even in a settled session.
-        quietMaintenance =
-          quietMaintenance !== false &&
+        // The pin cannot report speculative compaction once native work has run.
+        const currentlyQuiet =
           settings.get("compaction.asyncEnabled") === false &&
           settings.get("compaction.idleEnabled") === false;
+        if (hasExecutedNativeWork && !currentlyQuiet) unobservableMaintenanceObserved = true;
+        quietMaintenance = !unobservableMaintenanceObserved && currentlyQuiet;
         return settings;
       });
 
@@ -1208,6 +1302,11 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         const installedThreshold = settings.get("compaction.thresholdTokens");
         const oldRestriction = policyRestriction(nativeThreadId);
         const methodOrder = settings.get("compaction.methodOrder");
+        const baselineWindow =
+          policy.basis.windowTokens ??
+          (modelSelectionsEqual(modelSelection, input.modelSelection)
+            ? launchBaselineWindow
+            : undefined);
         let restriction: OmpPolicyRestriction | undefined;
         if (policy.policy?.mode === "threshold" && autoCompaction === false) {
           restriction = {
@@ -1229,15 +1328,15 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           resolution.status === "parked" &&
           resolution.reason === "outOfRange" &&
           windowTokens !== undefined &&
-          policy.basis.windowTokens !== undefined &&
-          windowTokens !== policy.basis.windowTokens
+          baselineWindow !== undefined &&
+          windowTokens !== baselineWindow
         ) {
           // Removing the overlay can restore a larger native model tier.
           restriction = {
             reason: "outOfRange",
             policy,
             model,
-            baselineWindow: policy.basis.windowTokens,
+            baselineWindow,
             overlayWindow: windowTokens,
           };
         }
@@ -1331,7 +1430,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             owner?.providerThread.appThreadId !== input.threadId ||
             nativeId == null ||
             sessionId === undefined ||
-            quietMaintenance === false ||
+            unobservableMaintenanceObserved ||
             !locallyIdle()
           )
             return false;
@@ -3905,6 +4004,12 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             Effect.gen(function* () {
               // Tracked here rather than in handleSessionEvent, which also
               // replays buffered wake events after they were observed.
+              if (
+                event["type"] === "agent_start" ||
+                event["type"] === "compaction_start" ||
+                event["type"] === "manual_compaction_start"
+              )
+                markNativeWorkStarted();
               if (event["type"] === "compaction_start") nativeCompacting = true;
               if (event["type"] === "manual_compaction_start") manualCompacting = true;
               if (event["type"] === "manual_compaction_end") manualCompacting = false;
@@ -4796,6 +4901,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
               if (state.providerThread.contextPolicyBinding?.result.status === "applied")
                 policyModel = activeModel;
               state.activeTurn = activeTurn;
+              markNativeWorkStarted();
               // The orchestrator's row predates anything this start changed.
               yield* publishActiveModel();
               if (

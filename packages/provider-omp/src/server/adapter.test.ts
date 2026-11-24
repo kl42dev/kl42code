@@ -1307,6 +1307,252 @@ describe("OmpAdapterV2", () => {
         assert.isUndefined(published.contextPolicyBinding?.previousApplied);
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
+
+  it.effect(
+    "resolves a cold-open threshold before first prompt even with default OMP asyncEnabled",
+    () =>
+      Effect.gen(function* () {
+        const files = yield* FileSystem.FileSystem;
+        const probeFake = yield* makeFakeOmp;
+        probeFake.setModel({ provider: "fixture", id: "large", contextWindow: 120_000 });
+        probeFake.setModel({ provider: "fixture", id: "other", contextWindow: 32_000 });
+        probeFake.setState({ isCompacting: false, autoCompactionEnabled: true });
+
+        const sessionFake = yield* makeFakeOmp;
+        sessionFake.setModel({ provider: "fixture", id: "large", contextWindow: 120_000 });
+        sessionFake.setModel({ provider: "fixture", id: "other", contextWindow: 32_000 });
+        sessionFake.setState({ isCompacting: false, autoCompactionEnabled: true });
+        sessionFake.setCompactionSettings({
+          ...contextSettings,
+          asyncEnabled: true,
+          thresholdTokens: 45_000,
+        });
+
+        let launches = 0;
+        const adapter = yield* makeAdapter(
+          {
+            spawner: ChildProcessSpawner.make((command) => {
+              launches += 1;
+              return (launches === 1 ? probeFake : sessionFake).spawner.spawn(command);
+            }),
+          },
+          "--config /fixture/native.yml",
+          fixtureContextCapability,
+        );
+        // Orchestrator passes unknownWindow on every cold / natural open.
+        const coldPolicy = contextThreshold({ unit: "windowShare", basisPoints: 3_750 });
+        assert.deepEqual(coldPolicy.resolution, { status: "pending", reason: "unknownWindow" });
+
+        const runtime = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          continuationGeneration: contextGeneration,
+          modelSelection: contextSelection,
+          runtimePolicy,
+          contextPolicy: coldPolicy,
+        });
+        assert.strictEqual(launches, 2);
+        assert.include(probeFake.launchArgs[0]!, "--no-session");
+        assert.include(probeFake.launchArgs[0]!, "--no-tools");
+        assert.notInclude(probeFake.launchArgs[0]!, "--extension");
+        assert.deepEqual(
+          probeFake.launchArgs[0]!.filter((arg) => arg === "--config"),
+          ["--config"],
+        );
+        const sessionArgs = sessionFake.launchArgs[0]!;
+        assert.strictEqual(sessionArgs.at(-2), "--config");
+        const overlay = sessionArgs.at(-1)!;
+        assert.deepEqual(decodeJsonLine(yield* files.readFileString(overlay)), {
+          compaction: { thresholdTokens: 45_000, modelThresholdsEnabled: false },
+        });
+        assert.strictEqual(runtime.contextPolicyReopen?.launchKey, "45000");
+
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: contextSelection,
+          runtimePolicy,
+          contextPolicy: coldPolicy,
+        });
+        // Startup default model was fixture/other until startTurn selects fixture/large.
+        assert.deepEqual(providerThread.contextPolicyBinding?.result, {
+          status: "pending",
+          reason: "unknownWindow",
+        });
+
+        yield* startTurn(
+          runtime,
+          providerThread,
+          contextSelection.model,
+          [],
+          "First cold turn",
+          contextSelection,
+          1,
+          THREAD_ID,
+          false,
+          "default",
+          runtimePolicy.runtimeMode,
+          coldPolicy,
+        );
+        const snapshot = yield* runtime.readThreadSnapshot({ providerThread });
+        assert.deepEqual(snapshot.providerThread.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 45_000 },
+        });
+        assert.strictEqual(
+          snapshot.providerThread.contextPolicyBinding?.basis.windowTokens,
+          120_000,
+        );
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("remembers an extended-tier shrink from a cold open without bouncing on reopen", () =>
+    Effect.gen(function* () {
+      const files = yield* FileSystem.FileSystem;
+      const directory = yield* files.makeTempDirectoryScoped();
+      const sessionFile = yield* writeApprovalSession(
+        files,
+        `${directory}/cold-shrink.jsonl`,
+        "fixture-session",
+      );
+      const probeFake = yield* makeFakeOmp;
+      setContextWindow(probeFake, 120_000);
+      const shrunkFake = yield* makeFakeOmp;
+      shrunkFake.setNativeSession("fixture-session", sessionFile);
+      setContextWindow(shrunkFake, 40_000);
+      shrunkFake.setCompactionSettings({ ...contextSettings, thresholdTokens: 60_000 });
+      const baselineFake = yield* makeFakeOmp;
+      baselineFake.setNativeSession("fixture-session", sessionFile);
+      baselineFake.claimSessionOnTitle();
+      setContextWindow(baselineFake, 120_000);
+      baselineFake.setCompactionSettings({ ...contextSettings, thresholdTokens: 95_000 });
+
+      let launches = 0;
+      const adapter = yield* makeAdapter(
+        {
+          spawner: ChildProcessSpawner.make((command) => {
+            launches += 1;
+            if (launches === 1) return probeFake.spawner.spawn(command);
+            if (launches === 2) return shrunkFake.spawner.spawn(command);
+            return baselineFake.spawner.spawn(command);
+          }),
+        },
+        "--config /fixture/native.yml",
+        fixtureContextCapability,
+      );
+      const coldPolicy = contextThreshold({ unit: "tokens", value: 60_000 });
+      const base = {
+        threadId: THREAD_ID,
+        providerSessionId: SESSION_ID,
+        modelSelection: contextSelection,
+        runtimePolicy,
+      };
+      const original = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const runtime = yield* adapter.openSession({
+            ...base,
+            continuationGeneration: contextGeneration,
+            contextPolicy: coldPolicy,
+          });
+          const thread = yield* runtime.ensureThread({ ...base, contextPolicy: coldPolicy });
+          assert.deepEqual(thread.contextPolicyBinding?.result, {
+            status: "parked",
+            reason: "outOfRange",
+          });
+          assert.isUndefined(
+            runtime.contextPolicyReopen!.launchKeyFor({
+              modelSelection: contextSelection,
+              contextPolicy: contextThreshold({ unit: "tokens", value: 60_000 }, 40_000),
+            }),
+          );
+          return thread;
+        }),
+      );
+      // Reopening on the same native file omits the overlay and does not re-probe into a bounce.
+      const reopened = yield* adapter.openSession({
+        ...base,
+        continuationGeneration: "omp-runtime-2",
+        initialNativeThreadId: sessionFile,
+        contextPolicy: contextThreshold({ unit: "tokens", value: 60_000 }, 120_000),
+      });
+      const resumed = yield* reopened.resumeThread({
+        ...base,
+        providerThread: original,
+        contextPolicy: contextThreshold({ unit: "tokens", value: 60_000 }, 120_000),
+      });
+      assert.strictEqual(launches, 3);
+      assert.deepEqual(
+        baselineFake.launchArgs[0]!.filter((arg) => arg === "--config"),
+        ["--config"],
+      );
+      assert.deepEqual(resumed.contextPolicyBinding?.result, {
+        status: "parked",
+        reason: "outOfRange",
+      });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "latches unobservable OMP maintenance only after native work has started on the process",
+    () =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakeOmp;
+        const point = { unit: "tokens", value: 40_000 } as const;
+        const policy = contextThreshold(point, 120_000);
+        setContextWindow(fake, 120_000);
+        fake.setCompactionSettings({
+          ...contextSettings,
+          asyncEnabled: true,
+          thresholdTokens: point.value,
+        });
+        const { runtime, providerThread } = yield* openContextSession(fake, policy);
+        const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* runtime.events.pipe(
+          Stream.runForEach((event) => Queue.offer(emitted, event)),
+          Effect.forkScoped,
+        );
+        assert.isFalse(yield* runtime.contextPolicyReopen!.isIdle);
+
+        // Disabling asyncEnabled before any prompt runs on this process allows safe reopen.
+        fake.setCompactionSettings({
+          ...contextSettings,
+          asyncEnabled: false,
+          thresholdTokens: point.value,
+        });
+        assert.isTrue(yield* runtime.contextPolicyReopen!.isIdle);
+
+        // Once a turn starts while asyncEnabled is true, disabling it later cannot prove the process quiet.
+        fake.setCompactionSettings({
+          ...contextSettings,
+          asyncEnabled: true,
+          thresholdTokens: point.value,
+        });
+        yield* startTurn(
+          runtime,
+          providerThread,
+          contextSelection.model,
+          [],
+          "Turn with async compaction enabled",
+          contextSelection,
+          1,
+          THREAD_ID,
+          false,
+          "default",
+          runtimePolicy.runtimeMode,
+          policy,
+        );
+        yield* fake.takeRequest("prompt");
+        yield* fake.emit({ type: "prompt_result", status: "completed", sessionSettled: true });
+        while ((yield* Queue.take(emitted)).type !== "turn.terminal") {
+          // Wait for the turn to settle before re-checking idle reopen.
+        }
+        fake.setCompactionSettings({
+          ...contextSettings,
+          asyncEnabled: false,
+          thresholdTokens: point.value,
+        });
+        assert.isFalse(yield* runtime.contextPolicyReopen!.isIdle);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
   it.effect("queries Omp only before reusing an untagged root grant", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakeOmp;
