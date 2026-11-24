@@ -182,6 +182,34 @@ const COLLAPSED_ATOM = Atom.make<ThreadToolsReadState>(COLLAPSED_STATE).pipe(
   Atom.withLabel("thread-tools:collapsed"),
 );
 
+const MAX_ECMA_TIME_MS = 8_640_000_000_000_000;
+const threadToolsDateFormattersByLocale = new Map<string, Intl.DateTimeFormat>();
+
+/**
+ * Formats an epoch millisecond timestamp from a thread-tools snapshot, returning
+ * `null` for values outside ECMA-262 Date bounds (such as `8640000000000001`) or
+ * otherwise unformattable inputs instead of throwing `RangeError`.
+ */
+export function formatThreadToolsTimestamp(epochMs: number, locale: string): string | null {
+  if (!Number.isFinite(epochMs) || Math.abs(epochMs) > MAX_ECMA_TIME_MS) {
+    return null;
+  }
+  let formatter = threadToolsDateFormattersByLocale.get(locale);
+  if (formatter === undefined) {
+    try {
+      formatter = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
+      threadToolsDateFormattersByLocale.set(locale, formatter);
+    } catch {
+      return null;
+    }
+  }
+  try {
+    return formatter.format(epochMs);
+  } catch {
+    return null;
+  }
+}
+
 export function supportsThreadToolsRead(
   capabilities: ThreadToolsEnvironmentCapabilities | null | undefined,
 ): boolean {

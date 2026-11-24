@@ -32,6 +32,7 @@ import {
   createThreadToolsAtoms,
   deriveThreadToolsAttachmentSignature,
   deriveThreadToolsSettingsSignature,
+  formatThreadToolsTimestamp,
   resolveThreadToolsTarget,
   selectAuthoritativeToolkitPolicySummary,
   selectLinkedThreadToolsState,
@@ -1748,4 +1749,14 @@ describe("threadTools state", () => {
         ).toEqual({ kind: "owning_thread", targetThreadId: unloadedOwner });
       }),
   );
+
+  it("formats valid timestamps and returns null for out-of-range or unformattable values", () => {
+    expect(formatThreadToolsTimestamp(1_700_000_000_000, "en-US")).toEqual(expect.any(String));
+    expect(formatThreadToolsTimestamp(8_640_000_000_000_000, "en-US")).toEqual(expect.any(String));
+    expect(formatThreadToolsTimestamp(8_640_000_000_000_001, "en-US")).toBeNull();
+    expect(formatThreadToolsTimestamp(-8_640_000_000_000_001, "en-US")).toBeNull();
+    expect(formatThreadToolsTimestamp(Number.NaN, "en-US")).toBeNull();
+    expect(formatThreadToolsTimestamp(Number.POSITIVE_INFINITY, "en-US")).toBeNull();
+    expect(formatThreadToolsTimestamp(1_700_000_000_000, "not_a_real_locale_tag!!!")).toBeNull();
+  });
 });

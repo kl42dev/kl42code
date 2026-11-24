@@ -366,6 +366,30 @@ describe("AgentPanel read-only Tools section", () => {
     await expect
       .element(screen.getByText("2 newer tools or groups were omitted by this client."))
       .toBeVisible();
+
+    // 7. Out-of-range timestamps accepted by the codec omit the time without breaking inventory or Refresh.
+    const outOfRangeSnapshot: ThreadToolsSnapshot = {
+      ...ownerWarm,
+      sampledAt: 8_640_000_000_000_001,
+      catalog: { ...ownerWarm.catalog, listReturnedAt: 8_640_000_000_000_001 },
+    };
+    appAtomRegistry.set(mockState.directToolsAtom!, {
+      status: "ready",
+      snapshot: outOfRangeSnapshot,
+    });
+    await expect.element(screen.getByRole("status")).toHaveTextContent("Tools loaded.");
+    await expect.element(screen.getByText("Browser preview")).toBeVisible();
+    await expect
+      .element(screen.getByRole("button", { name: "Refresh", exact: true }))
+      .toBeEnabled();
+
+    appAtomRegistry.set(mockState.directToolsAtom!, {
+      status: "stale",
+      snapshot: outOfRangeSnapshot,
+    });
+    await expect
+      .element(screen.getByText("Earlier sample (sample time unknown, connection #4). Not live."))
+      .toBeVisible();
     assertNoSwitchesOrResets();
   });
 

@@ -2,6 +2,8 @@ import {
   threadToolsFutureDescriptorFixture,
   threadToolsReadFixtures,
 } from "@t3tools/client-runtime/state/thread-tools-fixtures";
+import { ThreadToolsSnapshot } from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import { m } from "../../i18n/messages";
@@ -12,6 +14,7 @@ import {
   presentThreadToolsSnapshot,
 } from "./agentToolsCopy";
 
+const decodeSnapshot = Schema.decodeSync(ThreadToolsSnapshot);
 const ownerWarmSnapshot = threadToolsReadFixtures.ownerWarm.state.snapshot;
 const restrictedSnapshot = threadToolsReadFixtures.scopedDirect.state.snapshot;
 const stoppedSnapshot = threadToolsReadFixtures.stopped.state.snapshot;
@@ -216,5 +219,28 @@ describe("agentToolsCopy", () => {
     expect(olderPeer.hasSummary).toBe(false);
     expect(olderPeer.summary).toBeNull();
     expect(olderPeer.notice).toBe("Tool settings are unknown from this linked preview.");
+
+    // Timestamps accepted by the codec beyond ECMA Date bounds omit formatted time instead of throwing.
+    const OUT_OF_RANGE_EPOCH = 8_640_000_000_000_001;
+    const outOfRangeSnapshot = decodeSnapshot({
+      ...ownerWarmSnapshot,
+      sampledAt: OUT_OF_RANGE_EPOCH,
+      forge: { ...ownerWarmSnapshot.forge, observedAt: OUT_OF_RANGE_EPOCH },
+      catalog: { ...ownerWarmSnapshot.catalog, listReturnedAt: OUT_OF_RANGE_EPOCH },
+      provider: {
+        ...ownerWarmSnapshot.provider,
+        native: { ...ownerWarmSnapshot.provider.native, observedAt: OUT_OF_RANGE_EPOCH },
+        mcp: { ...ownerWarmSnapshot.provider.mcp, observedAt: OUT_OF_RANGE_EPOCH },
+        extensions: { ...ownerWarmSnapshot.provider.extensions, observedAt: OUT_OF_RANGE_EPOCH },
+      },
+    });
+    const presentedOutOfRange = presentThreadToolsSnapshot(outOfRangeSnapshot, "en-US", m);
+    expect(presentedOutOfRange.sampledAtLabel).toBeNull();
+    expect(presentedOutOfRange.forge.observedAtLabel).toBeNull();
+    expect(presentedOutOfRange.catalog.listReturnedAtLabel).toBeNull();
+    expect(presentedOutOfRange.provider?.native.observedAtLabel).toBeNull();
+    expect(presentedOutOfRange.provider?.mcp.observedAtLabel).toBeNull();
+    expect(presentedOutOfRange.provider?.extensions.observedAtLabel).toBeNull();
+    expect(presentedOutOfRange.groups.map((group) => group.id)).toEqual(["browser", "devices"]);
   });
 });

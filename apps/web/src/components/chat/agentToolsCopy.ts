@@ -1,4 +1,7 @@
-import type { ThreadToolsCopyKey } from "@t3tools/client-runtime/state/thread-tools";
+import {
+  formatThreadToolsTimestamp,
+  type ThreadToolsCopyKey,
+} from "@t3tools/client-runtime/state/thread-tools";
 import {
   PROVIDER_DISPLAY_NAMES,
   ProviderDriverKind,
@@ -248,17 +251,6 @@ const RESTRICTED_WORK_LABELS: Readonly<
   unknown: msg("Unknown"),
 };
 
-const dateFormattersByLocale = new Map<string, Intl.DateTimeFormat>();
-
-function formatTimestamp(epochMs: number, locale: string): string {
-  let formatter = dateFormattersByLocale.get(locale);
-  if (formatter === undefined) {
-    formatter = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
-    dateFormattersByLocale.set(locale, formatter);
-  }
-  return formatter.format(epochMs);
-}
-
 function describeDriver(driver: OwnerProvider["driver"], resolve: MessageResolver): string {
   return driver === "unknown"
     ? resolve(msg("Unknown"))
@@ -387,7 +379,7 @@ export interface PresentedThreadToolsOwnerProvider {
 }
 
 export interface PresentedThreadToolsSnapshot {
-  readonly sampledAtLabel: string;
+  readonly sampledAtLabel: string | null;
   readonly attachmentGeneration: number;
   readonly policy: {
     readonly revision: number;
@@ -505,7 +497,7 @@ function presentOwnerProvider(
       observedAtLabel:
         provider.native.observedAt === undefined
           ? null
-          : formatTimestamp(provider.native.observedAt, locale),
+          : formatThreadToolsTimestamp(provider.native.observedAt, locale),
       countNote: nativeCountNote,
       truncatedNote: provider.native.truncated === true ? truncatedNoteText : null,
       knownNamesLabel: resolve(msg("Reported familiar names")),
@@ -523,7 +515,7 @@ function presentOwnerProvider(
       observedAtLabel:
         provider.mcp.observedAt === undefined
           ? null
-          : formatTimestamp(provider.mcp.observedAt, locale),
+          : formatThreadToolsTimestamp(provider.mcp.observedAt, locale),
       truncatedNote: provider.mcp.truncated === true ? truncatedNoteText : null,
       emptyNotice: describeProviderCollectionEmpty(
         provider.mcp.coverage,
@@ -554,7 +546,7 @@ function presentOwnerProvider(
       observedAtLabel:
         provider.extensions.observedAt === undefined
           ? null
-          : formatTimestamp(provider.extensions.observedAt, locale),
+          : formatThreadToolsTimestamp(provider.extensions.observedAt, locale),
       truncatedNote: provider.extensions.truncated === true ? truncatedNoteText : null,
       emptyNotice: describeProviderCollectionEmpty(
         provider.extensions.coverage,
@@ -627,7 +619,7 @@ export function presentThreadToolsSnapshot(
   }
 
   return {
-    sampledAtLabel: formatTimestamp(snapshot.sampledAt, locale),
+    sampledAtLabel: formatThreadToolsTimestamp(snapshot.sampledAt, locale),
     attachmentGeneration: snapshot.attachmentGeneration,
     policy: {
       revision: snapshot.policy.revision,
@@ -652,7 +644,7 @@ export function presentThreadToolsSnapshot(
       observedAtLabel:
         snapshot.forge.observedAt === undefined
           ? null
-          : formatTimestamp(snapshot.forge.observedAt, locale),
+          : formatThreadToolsTimestamp(snapshot.forge.observedAt, locale),
     },
     deviceReadiness: {
       state: snapshot.deviceReadiness,
@@ -670,7 +662,7 @@ export function presentThreadToolsSnapshot(
       listReturnedAtLabel:
         snapshot.catalog.listReturnedAt === undefined
           ? null
-          : formatTimestamp(snapshot.catalog.listReturnedAt, locale),
+          : formatThreadToolsTimestamp(snapshot.catalog.listReturnedAt, locale),
       caution: resolve(COPY_MESSAGES.catalog_unconfirmed),
     },
     unknownDescriptorCount: snapshot.unknownDescriptorCount,

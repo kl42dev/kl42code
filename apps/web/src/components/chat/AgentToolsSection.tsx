@@ -571,7 +571,7 @@ function DirectToolsDisclosure(props: {
         break;
       case "ready":
         statusAnnouncement =
-          presented === null
+          presented === null || presented.sampledAtLabel === null
             ? gt("Tools loaded.")
             : gt("Tools updated · {time}", { time: presented.sampledAtLabel });
         break;
@@ -679,10 +679,14 @@ function DirectToolsDisclosure(props: {
 
           {presented !== null && state.status !== "ready" ? (
             <p className="text-xs font-medium text-muted-foreground [overflow-wrap:anywhere]">
-              {gt("Earlier sample from {time} (connection #{generation}). Not live.", {
-                time: presented.sampledAtLabel,
-                generation: presented.attachmentGeneration,
-              })}
+              {presented.sampledAtLabel !== null
+                ? gt("Earlier sample from {time} (connection #{generation}). Not live.", {
+                    time: presented.sampledAtLabel,
+                    generation: presented.attachmentGeneration,
+                  })
+                : gt("Earlier sample (sample time unknown, connection #{generation}). Not live.", {
+                    generation: presented.attachmentGeneration,
+                  })}
             </p>
           ) : null}
 
