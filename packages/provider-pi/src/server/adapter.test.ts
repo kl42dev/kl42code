@@ -608,14 +608,17 @@ const openApprovalRuntime = Effect.fnUntraced(function* (fake: FakePi, forkFake?
     runtimePolicy,
   };
   const providerThread = yield* runtime.ensureThread(threadInput);
-  const confirm = Effect.fnUntraced(function* (id: string, message = "Same requested action.") {
-    yield* fake.emit({
+  const confirmation = (id: string, message = "Same requested action.", timeout?: number) =>
+    fake.emit({
       type: "extension_ui_request",
       id,
       method: "confirm",
       title: "Proceed?",
       message,
+      ...(timeout === undefined ? {} : { timeout }),
     });
+  const confirm = Effect.fnUntraced(function* (id: string, message?: string) {
+    yield* confirmation(id, message);
     return yield* Effect.raceFirst(
       takeEvent(
         (event) =>
@@ -636,17 +639,17 @@ const openApprovalRuntime = Effect.fnUntraced(function* (fake: FakePi, forkFake?
       ),
     );
   });
-  const grant = Effect.fnUntraced(function* () {
-    const requestId = yield* confirm("initial-approval");
+  const grant = Effect.fnUntraced(function* (id = "initial-approval", message?: string) {
+    const requestId = yield* confirm(id, message);
     assert.isNotNull(requestId);
     yield* runtime.respondToRuntimeRequest({ requestId: requestId!, decision: "acceptForSession" });
     assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
       type: "extension_ui_response",
-      id: "initial-approval",
+      id,
       confirmed: true,
     });
   });
-  return { runtime, providerThread, threadInput, confirm, grant };
+  return { runtime, providerThread, threadInput, takeEvent, confirmation, confirm, grant };
 });
 
 const makeAppThread = Effect.fnUntraced(function* (model: string, threadId = THREAD_ID) {
@@ -5015,6 +5018,93 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect("asks for uncached Pi confirmations without a state request", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { confirm, grant } = yield* openApprovalRuntime(fake);
+      const stateRequests = () =>
+        fake.allRequests().filter((r) => r["type"] === "get_state").length;
+      const before = stateRequests();
+      yield* grant();
+      assert.equal(stateRequests(), before, "the first confirmation must not query Pi");
+      assert.isNotNull(yield* confirm("unrelated", "Unrelated action."));
+      assert.equal(stateRequests(), before, "an unrelated confirmation must not query Pi");
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps Pi dialogs responsive and preserves grants while a cache check times out", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent, confirmation, confirm, grant } = yield* openApprovalRuntime(fake);
+      yield* grant();
+      yield* grant("other-grant", "An independent action.");
+      const other = yield* confirm("unrelated", "Unrelated action.");
+      assert.isNotNull(other);
+      const checking = yield* Deferred.make<void>();
+      fake.deferNextState(checking);
+      yield* confirmation("stalled");
+      yield* Deferred.await(checking);
+      const answering = yield* runtime
+        .respondToRuntimeRequest({ requestId: other!, decision: "decline" })
+        .pipe(Effect.forkScoped);
+      yield* TestClock.adjust(Duration.millis(1_999));
+      assert.isDefined(answering.pollUnsafe(), "an unrelated response must finish while checking");
+      yield* Fiber.join(answering);
+      assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+        type: "extension_ui_response",
+        id: "unrelated",
+        confirmed: false,
+      });
+      yield* TestClock.adjust(Duration.millis(1));
+      const pending = yield* takeEvent(
+        (event) =>
+          event.type === "runtime_request.updated" &&
+          event.runtimeRequest.nativeRequestRef?.nativeId === "stalled" &&
+          event.runtimeRequest.status === "pending",
+      );
+      if (pending.type !== "runtime_request.updated") throw new Error("Expected approval");
+      yield* runtime.respondToRuntimeRequest({
+        requestId: pending.runtimeRequest.id,
+        decision: "acceptForSession",
+      });
+      assert.equal((yield* fake.takeRequest("extension_ui_response"))["id"], "stalled");
+      assert.isNull(yield* confirm("repeat-after-timeout"));
+      assert.isNull(yield* confirm("other-after-timeout", "An independent action."));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("times a Pi confirmation from arrival even when the cache check stalls", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent, confirmation, grant } = yield* openApprovalRuntime(fake);
+      yield* grant();
+      const arrivedAt = yield* DateTime.now;
+      const checking = yield* Deferred.make<void>();
+      fake.deferNextState(checking);
+      yield* confirmation("timed", undefined, 3_000);
+      yield* Deferred.await(checking);
+      yield* TestClock.adjust(Duration.seconds(2));
+      const pending = yield* takeEvent(
+        (event) =>
+          event.type === "runtime_request.updated" &&
+          event.runtimeRequest.nativeRequestRef?.nativeId === "timed" &&
+          event.runtimeRequest.status === "pending",
+      );
+      if (pending.type !== "runtime_request.updated") throw new Error("Expected approval");
+      assert.deepEqual(pending.runtimeRequest.createdAt, arrivedAt);
+      yield* TestClock.adjust(Duration.seconds(1));
+      const answer = yield* runtime
+        .respondToRuntimeRequest({ requestId: pending.runtimeRequest.id, decision: "accept" })
+        .pipe(Effect.result);
+      assert.equal(answer._tag, "Failure");
+      assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+        type: "extension_ui_response",
+        id: "timed",
+        cancelled: true,
+      });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect.each([
     "switch",
     "new session",
@@ -5051,13 +5141,13 @@ describe("PiAdapterV2", () => {
           ).pipe(Effect.forkScoped);
           const command = yield* fake.takeRequest("switch_session");
           assert.equal(command["sessionPath"], nextFile);
-          fake.reloadExtensions(nextFile);
           if (boundary === "switch") {
             assert.isNotNull(
               yield* confirm("switch-hook"),
               "expected a new approval in the switch hook",
             );
           }
+          fake.reloadExtensions(nextFile);
           yield* fake.emit({
             type: "response",
             id: command["id"],
@@ -5090,8 +5180,7 @@ describe("PiAdapterV2", () => {
         case "rollback":
         case "rollback without a native fork": {
           const forksSession = boundary === "rollback";
-          if (forksSession) fake.queueState({ sessionFile: nextFile });
-          const rolledBack = yield* runtime.rollbackThread({
+          const rollback = runtime.rollbackThread({
             providerThread,
             target: {
               type: "thread_start",
@@ -5100,11 +5189,28 @@ describe("PiAdapterV2", () => {
             },
             providerThreadTurns: forksSession ? [uncapturedTurns(providerThread.id)[0]!] : [],
           });
+          let rolledBack;
+          if (forksSession) {
+            fake.deferNextLifecycle("fork");
+            const rollingBack = yield* rollback.pipe(Effect.forkScoped);
+            const command = yield* fake.takeRequest("fork");
+            assert.isNotNull(yield* confirm("rollback-hook"));
+            fake.reloadExtensions(nextFile);
+            yield* fake.emit({
+              type: "response",
+              id: command["id"],
+              command: "fork",
+              success: true,
+              data: { cancelled: false },
+            });
+            rolledBack = yield* Fiber.join(rollingBack);
+          } else {
+            rolledBack = yield* rollback;
+          }
           assert.equal(
             rolledBack.providerThread.nativeThreadRef?.nativeId,
             forksSession ? nextFile : FAKE_SESSION_FILE,
           );
-          if (forksSession) fake.reloadExtensions(nextFile);
           break;
         }
         case "extension session change":
@@ -5171,6 +5277,7 @@ describe("PiAdapterV2", () => {
       const requestId = yield* confirm("pending-on-old-session");
       assert.isNotNull(requestId);
       yield* runtime.ensureThread(threadInput);
+      assert.isNotNull(yield* confirm("bind-replacement-scope", "A different action."));
       yield* runtime.respondToRuntimeRequest({
         requestId: requestId!,
         decision: "acceptForSession",
@@ -5181,6 +5288,78 @@ describe("PiAdapterV2", () => {
         confirmed: true,
       });
       assert.isNotNull(yield* confirm("new-session-after-late-answer"));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("keeps the active approval policy when a Pi session switch is vetoed", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, providerThread, threadInput, confirm, grant } =
+        yield* openApprovalRuntime(fake);
+      const earlier = yield* confirm("pending-before-tightening");
+      assert.isNotNull(earlier);
+      yield* runtime.resumeThread({
+        providerThread,
+        runtimePolicy: { ...runtimePolicy, runtimeMode: "approval-required" },
+      });
+      yield* grant("restricted-grant", "An independent action.");
+      fake.vetoNextSwitch();
+      const refused = yield* runtime
+        .ensureThread({
+          ...threadInput,
+          existingProviderThread: {
+            ...providerThread,
+            nativeThreadRef: {
+              driver: PI_PROVIDER,
+              strength: "strong",
+              nativeId: "/fake/other.jsonl",
+            },
+          },
+        })
+        .pipe(Effect.result);
+      assert.equal(refused._tag, "Failure");
+      yield* runtime.respondToRuntimeRequest({ requestId: earlier!, decision: "acceptForSession" });
+      assert.equal(
+        (yield* fake.takeRequest("extension_ui_response"))["id"],
+        "pending-before-tightening",
+      );
+      assert.isNotNull(yield* confirm("after-veto"));
+      assert.isNull(yield* confirm("grant-surviving-veto", "An independent action."));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("asks during same-file Pi registration before changing the thread binding", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, providerThread, confirm, grant } = yield* openApprovalRuntime(fake);
+      yield* grant();
+      const reading = yield* Deferred.make<void>();
+      fake.deferNextState(reading);
+      const threadId = ThreadId.make("next-pi-thread");
+      const registration = yield* runtime
+        .resumeThread({ providerThread, threadId })
+        .pipe(Effect.forkScoped);
+      yield* Deferred.await(reading);
+      assert.isNotNull(yield* confirm("during-registration"));
+      yield* fake.resolveDeferredState(recordedIdleState(FAKE_SESSION_FILE));
+      yield* Fiber.join(registration);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("uses the requested app thread when rebinding a Pi session", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, providerThread, takeEvent, confirmation } = yield* openApprovalRuntime(fake);
+      const threadId = ThreadId.make("next-pi-thread");
+      const rebound = yield* runtime.resumeThread({ providerThread, threadId });
+      assert.equal(rebound.appThreadId, threadId);
+      yield* confirmation("after-rebinding");
+      const pending = yield* takeEvent(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+      );
+      if (pending.type !== "runtime_request.updated") throw new Error("Expected approval");
+      assert.equal(pending.threadId, threadId);
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
