@@ -2932,6 +2932,58 @@ layer("ProviderEventIngestorV2", (it) => {
       }),
   );
 
+  it.effect("ingests a durable child with the writer's child lock already held", () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const locks = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+      const ids = yield* IdAllocator.IdAllocatorV2;
+      const root = yield* threadCreatedEvent(yield* DateTime.now);
+      if (root.type !== "thread.created") throw new Error("Expected thread fixture");
+      yield* sink.write({ events: [root] });
+      const driver = ProviderDriverKind.make("piDurable");
+      const childId = ids.derive.threadFromProviderThread({
+        driver,
+        nativeThreadId: "durable-child",
+      });
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2.pipe(
+        Effect.provide(Layer.fresh(ProviderEventIngestor.layer)),
+        Effect.provideService(ThreadCommandExecutor.ThreadCommandExecutor, {
+          ...locks,
+          withLock: () => Effect.die("The durable writer already holds the child lock"),
+        }),
+      );
+      const providerSessionId = yield* ids.allocate.providerSession({
+        providerInstanceId: root.payload.providerInstanceId,
+        threadId: root.threadId,
+      });
+      const stored = yield* locks.withLock(
+        childId,
+        ingestor
+          .ingestNormalized({
+            providerSessionId,
+            providerInstanceId: root.payload.providerInstanceId,
+            threadId: root.threadId,
+            event: {
+              type: "app_thread.created",
+              driver,
+              appThread: {
+                ...root.payload,
+                id: childId,
+                lineage: {
+                  parentThreadId: root.threadId,
+                  rootThreadId: root.threadId,
+                  relationshipToParent: "subagent",
+                },
+              },
+            },
+          })
+          .pipe(Effect.provideService(EventSink.InPiDurableUnit, true)),
+      );
+      assert.equal(stored[0]?.event.type, "thread.created");
+      assert.equal(stored[0]?.event.threadId, childId);
+    }),
+  );
+
   it.effect("updates provider child metadata without recreating its saved thread", () =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;

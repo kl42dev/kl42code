@@ -919,9 +919,12 @@ export const layer: Layer.Layer<
                 }),
               ),
               (effect) =>
-                input.event.type === "app_thread.created"
-                  ? threadCommands.withLock(input.event.appThread.id, effect)
-                  : effect,
+                Effect.gen(function* () {
+                  return yield* input.event.type === "app_thread.created" &&
+                  !(yield* EventSink.InPiDurableUnit)
+                    ? threadCommands.withLock(input.event.appThread.id, effect)
+                    : effect;
+                }),
             ),
         ),
     });
