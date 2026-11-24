@@ -2608,3 +2608,162 @@ it.live(
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live(
+  "cleans up interrupted child startup and restores maintenance fence on interrupted maintenance",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const isPidAlive = (pid: number): boolean => {
+          try {
+            process.kill(pid, 0);
+            return true;
+          } catch {
+            return false;
+          }
+        };
+
+        // 1. Interrupting child startup mid-hello terminates & reaps the child, clears PID record and startingChild.
+        {
+          const { baseDir, scriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+          const rdv = yield* startRendezvous();
+          const spawnLogPath = path.join(baseDir, "interrupt-spawns.log");
+          const harness = makeHarness({
+            baseDir,
+            scriptPath,
+            extraEnv: {
+              SCRIPTED_MODE: "hold-hello",
+              RENDEZVOUS_PORT: String(rdv.port),
+              SPAWN_LOG_PATH: spawnLogPath,
+            },
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const openFiber = yield* Effect.scoped(
+              owner.openExchange("preset-1", {
+                exchangeId: "ex-interrupt-startup",
+                credentialGeneration: 2,
+                lineageTag: "lineage-fixture-a",
+                stream: false,
+                body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+              }),
+            ).pipe(Effect.forkScoped);
+
+            expect(yield* rdv.arrived).toBe("hello-held");
+            const spawnedPid = Number((yield* fs.readFileString(spawnLogPath)).trim());
+            expect(spawnedPid).toBeGreaterThan(1);
+            expect(isPidAlive(spawnedPid)).toBe(true);
+
+            yield* Fiber.interrupt(openFiber);
+            expect(isPidAlive(spawnedPid)).toBe(false);
+            const profileDir = yield* owner.profileDirFor("preset-1");
+            expect(
+              yield* fs.exists(path.join(profileDir, OMP_GATEWAY_PROTOCOL.childPidRecordFileName)),
+            ).toBe(false);
+
+            // Maintenance is NOT stuck in busy after interrupted startup!
+            let ran = false;
+            yield* owner.withRuntimeMaintenance({
+              operation: "update",
+              run: Effect.sync(() => {
+                ran = true;
+              }),
+            });
+            expect(ran).toBe(true);
+          }).pipe(Effect.provide(harness));
+        }
+
+        // 2. Interrupting maintenance mid-drain reconciles fence to drain-deferred (not stuck in changing)
+        // and re-opens once the child exits!
+        {
+          const { baseDir, scriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+          const rdv = yield* startRendezvous();
+          const harness = makeHarness({
+            baseDir,
+            scriptPath,
+            extraEnv: {
+              SCRIPTED_MODE: "hold-drain",
+              RENDEZVOUS_PORT: String(rdv.port),
+            },
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const statusUpdates = yield* Queue.unbounded<string>();
+            yield* owner.runtimeStatusChanges.pipe(
+              Stream.runForEach((status) => Queue.offer(statusUpdates, status.phase)),
+              Effect.forkScoped,
+            );
+
+            yield* Effect.scoped(
+              owner.openExchange("preset-1", {
+                exchangeId: "ex-before-int-drain",
+                credentialGeneration: 2,
+                lineageTag: "lineage-fixture-a",
+                stream: false,
+                body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+              }),
+            );
+
+            let maintRunCalled = false;
+            const maintFiber = yield* owner
+              .withRuntimeMaintenance({
+                operation: "update",
+                run: Effect.sync(() => {
+                  maintRunCalled = true;
+                }),
+              })
+              .pipe(Effect.forkScoped);
+
+            expect(yield* rdv.arrived).toBe("draining");
+            yield* Fiber.interrupt(maintFiber);
+            expect(maintRunCalled).toBe(false);
+
+            // While child is still alive, fence MUST be drain-deferred (not stuck in runtime-changing!).
+            const deferredErr = yield* Effect.scoped(
+              owner.openExchange("preset-1", {
+                exchangeId: "ex-while-int-deferred",
+                credentialGeneration: 2,
+                lineageTag: "lineage-fixture-a",
+                stream: false,
+                body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+              }),
+            ).pipe(Effect.flip);
+            expect(deferredErr).toMatchObject({ reason: "drain-deferred" });
+
+            // Release child to finish exiting -> exitWatcher MUST lift drain-deferred back to ready!
+            yield* rdv.release;
+            let phase = "";
+            while (phase !== "ready") {
+              phase = yield* Queue.take(statusUpdates);
+            }
+            expect((yield* owner.getRuntimeStatus()).phase).toBe("ready");
+          }).pipe(Effect.provide(harness));
+        }
+
+        // 3. Interrupting maintenance during input.run (no running child) restores fence to open immediately.
+        {
+          const { baseDir, scriptPath } = yield* writeScriptedChild();
+          yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+          const harness = makeHarness({ baseDir, scriptPath });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const entered = yield* Deferred.make<void>();
+            const maintFiber = yield* owner
+              .withRuntimeMaintenance({
+                operation: "update",
+                run: Deferred.succeed(entered, undefined).pipe(Effect.andThen(Effect.never)),
+              })
+              .pipe(Effect.forkScoped);
+            yield* Deferred.await(entered);
+            expect((yield* owner.getRuntimeStatus()).phase).toBe("changing");
+            yield* Fiber.interrupt(maintFiber);
+            expect((yield* owner.getRuntimeStatus()).phase).toBe("ready");
+          }).pipe(Effect.provide(harness));
+        }
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);

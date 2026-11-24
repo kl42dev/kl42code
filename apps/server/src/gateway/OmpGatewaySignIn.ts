@@ -441,8 +441,8 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
   const runtimePaths = wsOmpRuntimePaths(path, config.baseDir);
 
   const stateLock = yield* Semaphore.make(1);
-  const runtimeStatusPubSub = yield* PubSub.bounded<WsOmpRuntimeStatus>(64);
-  const accountStatusPubSub = yield* PubSub.bounded<OmpGatewayAccountStatus>(64);
+  const runtimeStatusPubSub = yield* PubSub.sliding<WsOmpRuntimeStatus>(64);
+  const accountStatusPubSub = yield* PubSub.sliding<OmpGatewayAccountStatus>(64);
   const grantRevocationsPubSub = yield* PubSub.bounded<OmpGatewayGrantRevocation>(128);
 
   const accountStatusRef = yield* SubscriptionRef.make<OmpGatewayAccountStatus>({
@@ -1926,68 +1926,78 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
       }),
     );
 
-    if (childToDrain !== null) {
-      const retired = yield* retireRunningChild({
-        child: childToDrain,
-        drainReason: "maintenance",
-        revocationReason: "maintenance",
-        terminateOnDrainFailure: false,
-      });
-      if (!retired.ok) {
-        // Any unclean drain outcome refuses activation and keeps admission fenced until the child exits
-        // and the active receipt is reconciled.
-        yield* stateLock.withPermit(
+    let fenceReconciled = false;
+    const reconcileFence = Effect.fnUntraced(function* () {
+      if (fenceReconciled) return;
+      fenceReconciled = true;
+      yield* stateLock
+        .withPermit(
           Effect.gen(function* () {
-            if (runningChild === childToDrain) {
+            if (childToDrain !== null && runningChild === childToDrain) {
               maintenanceFence = "drain-deferred";
               deferredChildGeneration = childToDrain.childGeneration;
-            } else {
+            } else if (maintenanceFence === "changing") {
               maintenanceFence = "open";
               deferredChildGeneration = null;
             }
             yield* publishRuntimeStatus(sharedWithOmpInstance, true);
           }),
-        );
-        return yield* new OmpGatewaySignInError({ reason: retired.reason });
+        )
+        .pipe(Effect.uninterruptible);
+    });
+
+    return yield* Effect.gen(function* () {
+      if (childToDrain !== null) {
+        const retired = yield* retireRunningChild({
+          child: childToDrain,
+          drainReason: "maintenance",
+          revocationReason: "maintenance",
+          terminateOnDrainFailure: false,
+        });
+        if (!retired.ok) {
+          // Any unclean drain outcome refuses activation and keeps admission fenced until the child exits
+          // and the active receipt is reconciled.
+          yield* reconcileFence();
+          return yield* new OmpGatewaySignInError({ reason: retired.reason });
+        }
       }
-    }
 
-    const runExit = yield* ensureAllManagedGatewayChildrenGone({
-      stateDir: config.stateDir,
-      ...(options.processInspector === undefined ? {} : { inspector: options.processInspector }),
-      ...(options.deadlineFactory === undefined
-        ? {}
-        : { deadlineFactory: options.deadlineFactory }),
-    }).pipe(
-      Effect.provideService(FileSystem.FileSystem, fs),
-      Effect.provideService(Path.Path, path),
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      Effect.mapError(
-        (cause) =>
-          new OmpGatewaySignInError({
-            reason: "child-failed",
-            detail: cause.message,
-            cause,
+      const value = yield* ensureAllManagedGatewayChildrenGone({
+        stateDir: config.stateDir,
+        ...(options.processInspector === undefined ? {} : { inspector: options.processInspector }),
+        ...(options.deadlineFactory === undefined
+          ? {}
+          : { deadlineFactory: options.deadlineFactory }),
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.mapError(
+          (cause) =>
+            new OmpGatewaySignInError({
+              reason: "child-failed",
+              detail: cause.message,
+              cause,
+            }),
+        ),
+        Effect.andThen(input.run),
+      );
+
+      const updatedStatus = yield* stateLock
+        .withPermit(
+          Effect.gen(function* () {
+            fenceReconciled = true;
+            if (maintenanceFence === "changing") {
+              maintenanceFence = "open";
+              deferredChildGeneration = null;
+            }
+            return yield* publishRuntimeStatus(sharedWithOmpInstance, true);
           }),
-      ),
-      Effect.andThen(input.run),
-      Effect.exit,
-    );
-    const updatedStatus = yield* stateLock
-      .withPermit(
-        Effect.gen(function* () {
-          if (maintenanceFence === "changing") {
-            maintenanceFence = "open";
-          }
-          return yield* publishRuntimeStatus(sharedWithOmpInstance, true);
-        }),
-      )
-      .pipe(Effect.uninterruptible);
+        )
+        .pipe(Effect.uninterruptible);
 
-    if (Exit.isFailure(runExit)) {
-      return yield* Effect.failCause(runExit.cause);
-    }
-    return { value: runExit.value, status: updatedStatus };
+      return { value, status: updatedStatus };
+    }).pipe(Effect.onExit(() => reconcileFence().pipe(Effect.ignore)));
   });
 
   const makeAuthController: OmpGatewaySignInShape["makeAuthController"] = Effect.fn(
