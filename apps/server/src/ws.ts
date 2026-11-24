@@ -2468,37 +2468,49 @@ export const layerWsRpc = (
         [ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(
-              Option.match(threadTaskStopOpt, {
-                onNone: () => unsupportedThreadTaskAction,
-                onSome: (service) =>
-                  serverEnvironment.getEnvironmentId.pipe(
-                    Effect.flatMap((environmentId) =>
+              serverEnvironment.getDescriptor.pipe(
+                Effect.flatMap((descriptor) => {
+                  if (descriptor.capabilities.threadTaskActionsV1 !== true) {
+                    return unsupportedThreadTaskAction;
+                  }
+                  return Option.match(threadTaskStopOpt, {
+                    onNone: () => unsupportedThreadTaskAction,
+                    onSome: (service) =>
                       service.apply({
-                        owner: { environmentId, threadId: input.threadId },
+                        owner: {
+                          environmentId: descriptor.environmentId,
+                          threadId: input.threadId,
+                        },
                         authority: threadTasksAuthority(),
                         request: input,
                       }),
-                    ),
-                  ),
-              }),
+                  });
+                }),
+              ),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(
-              Option.match(threadTaskStopOpt, {
-                onNone: () => Effect.fail(new ThreadTasksError({ reason: "unavailable" })),
-                onSome: (service) =>
-                  serverEnvironment.getEnvironmentId.pipe(
-                    Effect.flatMap((environmentId) =>
+              serverEnvironment.getDescriptor.pipe(
+                Effect.flatMap((descriptor) => {
+                  if (descriptor.capabilities.threadTaskActionsV1 !== true) {
+                    return Effect.fail(new ThreadTasksError({ reason: "unavailable" }));
+                  }
+                  return Option.match(threadTaskStopOpt, {
+                    onNone: () => Effect.fail(new ThreadTasksError({ reason: "unavailable" })),
+                    onSome: (service) =>
                       service.read({
-                        owner: { environmentId, threadId: input.threadId },
+                        owner: {
+                          environmentId: descriptor.environmentId,
+                          threadId: input.threadId,
+                        },
                         authority: threadTasksAuthority(),
                         request: input,
                       }),
-                    ),
-                  ),
-              }),
+                  });
+                }),
+              ),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: (input) =>
