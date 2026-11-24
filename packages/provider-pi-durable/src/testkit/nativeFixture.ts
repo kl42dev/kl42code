@@ -3,8 +3,11 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import { createRegistry, type Harness, type HarnessOptions } from "@earendil-works/pi-durable";
 import { ProviderInstanceId } from "@t3tools/contracts";
+import type { PiDurableHostRecord } from "@t3tools/contracts/piDurableHost";
 
 import { importFromPin } from "../host/pinnedPackage.ts";
+import { createStorageRoot, HOST_SOCKET_NAME, resolveHostPaths } from "../paths.ts";
+import { V1_OFFER } from "../protocol/management.ts";
 import type { HostLaunchInput } from "../server/hostSupervisor.ts";
 
 type Context = Parameters<Harness["inspect"]>[0];
@@ -108,6 +111,23 @@ export function nativeHome() {
     input,
     [Symbol.dispose]: () => NodeFS.rmSync(baseDir, { recursive: true, force: true }),
   };
+}
+
+export function nativeStorageOwner(input: HostLaunchInput) {
+  const paths = resolveHostPaths(input.paths, input.instanceId);
+  createStorageRoot(paths);
+  const record = {
+    version: 1,
+    instanceId: input.instanceId,
+    storageRoot: paths.storageRoot,
+    pid: process.pid,
+    processStart: "fixture-native-storage",
+    socket: HOST_SOCKET_NAME,
+    epoch: "00000000-0000-4000-8000-000000000001",
+    runtime: input.runtime,
+    offer: V1_OFFER,
+  } satisfies PiDurableHostRecord;
+  return { paths, record };
 }
 
 export const fixtureStorageId = "01234567-89ab-4def-8123-456789abcdef";

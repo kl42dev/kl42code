@@ -1,25 +1,37 @@
-import { CompactionTask } from "@earendil-works/pi-durable";
+import { CompactionTask, type TaskId } from "@earendil-works/pi-durable";
 import { expect, it } from "@effect/vitest";
-import type { PiDurableHostRecord } from "@t3tools/contracts/piDurableHost";
+import { EnvironmentId, RuntimeRequestId } from "@t3tools/contracts";
+import { PiDurableReply, type PiDurableHostRecord } from "@t3tools/contracts/piDurableHost";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 import { hostSupported, resolveHostPaths, type HostPaths } from "../paths.ts";
-import { admissionFingerprint } from "../protocol/admissionFingerprint.ts";
+import {
+  admissionFingerprint,
+  piDurableActionFingerprint,
+  piDurableDecision,
+  piDurableWaitId,
+} from "../protocol/admissionFingerprint.ts";
 import { V1_OFFER } from "../protocol/management.ts";
+import type { JsonlPeer } from "../protocol/peer.ts";
 import { NATIVE_SESSION_OFFER } from "../protocol/session.ts";
 import { connectHost } from "../server/hostClient.ts";
 import {
   fixtureInput,
   fixtureStorageId,
   nativeHome,
+  nativeStorageOwner,
   offlineRuntime,
 } from "../testkit/nativeFixture.ts";
 import { makeCodingExecution } from "./codingTools.ts";
 import { serveHost } from "./main.ts";
 import { acquireHostOwnership } from "./ownership.ts";
+import { makeSessionProtocol } from "./sessionProtocol.ts";
 import { makeNativeSessions } from "./sessions.ts";
 
 const live = it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === "1");
+const localStorage = it.live.skipIf(!hostSupported);
+const decodeReply = Schema.decodeUnknownSync(PiDurableReply);
 
 async function attach(
   paths: HostPaths,
@@ -257,6 +269,179 @@ const approvalExecution = (cwd: string) => ({
   environment: { T3CODE_THREAD_ID: approvalCapabilities.threadId },
   policy: approvalPolicy,
 });
+
+function checkLocalDecision(outcome: "applied" | "closed") {
+  return Effect.promise(async () => {
+    using home = nativeHome();
+    const runtime = await offlineRuntime([
+      (_transcript, { reply, call }) => reply(call("needs_approval", {})),
+      "The synthetic tool is settled.",
+    ]);
+    const execution = await makeCodingExecution(undefined, { offlineApprovalBridge: true });
+    const owner = nativeStorageOwner(home.input);
+    const protocol = makeSessionProtocol(owner, { ...runtime, execution });
+    const closed = Promise.withResolvers<void>();
+    let response: unknown;
+    const peer: JsonlPeer = {
+      closed: closed.promise,
+      send: (value, flushed) => {
+        response = value;
+        flushed?.();
+      },
+      read: () => Promise.reject(new Error("Direct dispatch needs no network read")),
+      close: () => {
+        throw new Error("Direct dispatch needs no socket close");
+      },
+      flushAndClose: () => closed.resolve(),
+    };
+    const descriptor = { instanceModels: false, acknowledgeBoundStop: false };
+    const first = protocol.controller(peer, descriptor);
+    const current = protocol.controller(peer, descriptor);
+    const guard = () => {};
+    const request = async (
+      controller: typeof first,
+      generation: number,
+      method: string,
+      body: unknown,
+    ) => {
+      await controller.dispatch(
+        { kind: "session", id: method, generation, method, body },
+        guard,
+        "open",
+      );
+      const reply = decodeReply(response);
+      if (reply.kind !== "session-reply") throw new Error("Expected the direct session reply");
+      return reply.result;
+    };
+    const work = protocol.work;
+    try {
+      const created = await request(first, 1, "create", {
+        storageId: fixtureStorageId,
+        execution: approvalExecution(home.input.paths.baseDir),
+      });
+      if (created.method !== "create") throw new Error("Expected a reserved root");
+      const { binding } = created;
+      await request(first, 1, "configure", { binding, model: runtime.model });
+      const capabilities = { binding, capabilities: approvalCapabilities };
+      await request(first, 1, "set-thread-capabilities", capabilities);
+      const parked = Promise.withResolvers<void>();
+      const observation = await work.withSession(binding, ({ harness, context }) =>
+        harness.observeTaskGraph(
+          {
+            advance: (call) => {
+              if (call.kind !== "value") return;
+              if (
+                Object.values(call.value.tasks).some(
+                  (task) => task.kind === "pi.tool" && task.state.status === "sleeping",
+                )
+              )
+                parked.resolve();
+            },
+            end: () => parked.reject(new Error("The fixture closed before parking its tool")),
+          },
+          context,
+        ),
+      );
+      try {
+        await request(first, 1, "submit", { binding, input: fixtureInput, policy: approvalPolicy });
+        await parked.promise;
+      } finally {
+        observation.detach();
+      }
+      const pending = await request(first, 1, "pending-approvals", { binding });
+      if (pending.method !== "pending-approvals" || pending.approvals[0] === undefined) {
+        throw new Error("Expected the native approval to be parked");
+      }
+      const approval = pending.approvals[0];
+      const waitIdentity = {
+        environmentId: EnvironmentId.make("offline-approval"),
+        instanceId: owner.record.instanceId,
+        runId: fixtureInput.identity.runId,
+        attemptId: fixtureInput.identity.attemptId,
+        binding,
+        taskId: approval.taskId,
+        signal: "t3.approval:decision",
+      };
+      const wait = {
+        ...waitIdentity,
+        version: 1 as const,
+        waitId: piDurableWaitId(waitIdentity),
+        requestId: RuntimeRequestId.make("offline-approval-request"),
+        permissionRevision: approval.permissionRevision,
+        subject: approval.authorityId,
+        actionFingerprint: piDurableActionFingerprint(approval.callId, approval.tool),
+      };
+      const decision = piDurableDecision(wait.waitId, "effect:fixture-response", "approve");
+      const body = { wait, decision };
+      expect(await request(first, 1, "lookup-decision", body)).toMatchObject({
+        outcome: { kind: "absent" },
+      });
+
+      if (outcome === "closed") {
+        expect(
+          await work.withSession(binding, ({ harness, context }) =>
+            harness.abortTask(approval.taskId as TaskId, context),
+          ),
+        ).toBe("marked");
+        expect(
+          await request(first, 1, "deliver-decision", { ...body, authorityGeneration: 1 }),
+        ).toMatchObject({ outcome: { kind: "closed" } });
+        return;
+      }
+      expect(
+        await work.withApprovals(
+          binding,
+          (approvals, session) => approvals.deliverDecision(session, wait, decision, guard, true),
+          guard,
+        ),
+      ).toEqual({ kind: "unavailable" });
+      await expect(
+        request(first, 1, "deliver-decision", { ...body, authorityGeneration: 2 }),
+      ).rejects.toMatchObject({ code: "stale-controller" });
+      first.revokeAuthority();
+      expect(
+        await request(first, 1, "deliver-decision", { ...body, authorityGeneration: 1 }),
+      ).toMatchObject({ outcome: { kind: "revoked" } });
+      expect(await request(current, 2, "lookup-decision", body)).toMatchObject({
+        outcome: { kind: "absent" },
+      });
+      await request(current, 2, "set-thread-capabilities", capabilities);
+      const receipt = { kind: "receipt", decision, outcome: "applied" };
+      expect(
+        await request(current, 2, "deliver-decision", { ...body, authorityGeneration: 2 }),
+      ).toMatchObject({ outcome: receipt });
+      await work.withSession(binding, ({ conversation, context }) =>
+        conversation.waitForIdle(context),
+      );
+      current.revokeAuthority();
+      expect(await request(current, 2, "lookup-decision", body)).toMatchObject({
+        outcome: receipt,
+      });
+      expect(
+        await request(current, 2, "deliver-decision", { ...body, authorityGeneration: 2 }),
+      ).toMatchObject({ outcome: receipt });
+      const competing = piDurableDecision(wait.waitId, decision.responseEffectId, "deny");
+      expect(
+        await request(current, 2, "deliver-decision", {
+          wait,
+          decision: competing,
+          authorityGeneration: 2,
+        }),
+      ).toMatchObject({ outcome: { kind: "conflict" } });
+      expect(runtime.calls()).toBe(2);
+    } finally {
+      closed.resolve();
+      await work.interruptAndClose();
+    }
+  });
+}
+
+localStorage("looks up and commits a native decision once under checked authority", () =>
+  checkLocalDecision("applied"),
+);
+localStorage("reports a closed native wait without applying its answer", () =>
+  checkLocalDecision("closed"),
+);
 
 live("blocks a new approval if the controller detaches before the tool call", () =>
   Effect.promise(async () => {

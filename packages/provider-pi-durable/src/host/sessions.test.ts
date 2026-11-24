@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import {
   CompactionTask,
+  defineEntry,
   type Conversation,
   type SubmissionId,
   type TaskId,
@@ -14,20 +15,22 @@ import type { PiDurableImageAttachment, PiDurableInput } from "@t3tools/contract
 import * as Effect from "effect/Effect";
 import { vi } from "vite-plus/test";
 
-import { hostSupported } from "../paths.ts";
-import { admissionFingerprint } from "../protocol/admissionFingerprint.ts";
+import { hostSupported, resolveSessionPaths, writePrivateFile } from "../paths.ts";
+import { admissionFingerprint, maintenanceFingerprint } from "../protocol/admissionFingerprint.ts";
 import { V1_OFFER } from "../protocol/management.ts";
 import {
   fixtureInput,
   fixtureStorageId,
   nativeFixtureInstanceId,
   nativeHome,
+  nativeStorageOwner,
   offlineRuntime,
 } from "../testkit/nativeFixture.ts";
 import { acquireHostOwnership } from "./ownership.ts";
 import { makeNativeSessions, type NativeSession } from "./sessions.ts";
 
 const live = it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === "1");
+const localStorage = it.live.skipIf(!hostSupported);
 
 it("fingerprints a native image independently of property order", () => {
   const binding = { storageId: fixtureStorageId, conversationId: 1 };
@@ -55,6 +58,81 @@ async function waitForAnswer(
   await conversation.waitForIdle(context);
   return receipt;
 }
+
+localStorage("recovers an interrupted reserved creation and refuses a different or used root", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const runtime = await offlineRuntime([]);
+    const owner = nativeStorageOwner(home.input);
+    const sessions = makeNativeSessions(owner, runtime);
+    const creationId = "c".repeat(64);
+    const create = (identity: string) =>
+      sessions.create(fixtureStorageId, undefined, undefined, identity);
+    try {
+      const created = await create(creationId);
+      expect(await create(creationId)).toEqual(created);
+      await expect(create("d".repeat(64))).rejects.toMatchObject({ code: "identity-mismatch" });
+      await sessions.release(created.binding);
+      const { metadata } = resolveSessionPaths(owner.paths, fixtureStorageId, false);
+      writePrivateFile(
+        metadata,
+        JSON.stringify({
+          version: 1,
+          state: "creating",
+          instanceId: owner.record.instanceId,
+          storageId: fixtureStorageId,
+          writer: owner.record.runtime,
+          creationId,
+        }),
+      );
+      await expect(create("d".repeat(64))).rejects.toMatchObject({ code: "identity-mismatch" });
+      expect(await create(creationId)).toEqual(created);
+      const Marker = defineEntry<{ value: string }>("fixture.creation-used");
+      await sessions.withSession(created.binding, ({ conversation, context }) =>
+        conversation.commit(
+          (tx) => tx.appendEntry(Marker, conversation.id, { data: { value: "used" } }),
+          context,
+        ),
+      );
+      await expect(create(creationId)).rejects.toMatchObject({ code: "resume-required" });
+      expect(runtime.calls()).toBe(0);
+    } finally {
+      await sessions.interruptAndClose();
+    }
+  }),
+);
+
+localStorage("looks up the same maintenance receipt after reopening the native store", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const runtime = await offlineRuntime([]);
+    const owner = nativeStorageOwner(home.input);
+    const sessions = makeNativeSessions(owner, runtime);
+    try {
+      const { binding } = await sessions.create(fixtureStorageId);
+      const input = { identity: fixtureInput.identity, model: runtime.model };
+      const fingerprint = maintenanceFingerprint(input);
+      const lookup = (digest: string) =>
+        sessions.lookupMaintenance(binding, input.identity.deliveryId, digest);
+      expect(await lookup(fingerprint)).toBeNull();
+      const receipt = await sessions.admitCompaction(binding, input);
+      await sessions.withSession(binding, ({ conversation, context }) =>
+        conversation.waitForIdle(context),
+      );
+      await sessions.release(binding);
+      await sessions.open(binding);
+      expect(await lookup(fingerprint)).toEqual({
+        ...receipt,
+        identity: input.identity,
+        fingerprint,
+      });
+      await expect(lookup("0".repeat(64))).rejects.toMatchObject({ code: "admission-conflict" });
+      expect(await sessions.admitCompaction(binding, input)).toEqual(receipt);
+    } finally {
+      await sessions.interruptAndClose();
+    }
+  }),
+);
 
 live("finds a withdrawn steer by delivery identity after reopening its storage", () =>
   Effect.promise(async () => {
