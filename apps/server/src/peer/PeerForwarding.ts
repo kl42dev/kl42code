@@ -309,7 +309,15 @@ const make = Effect.gen(function* () {
           }
           const requestedPolicy = params.contextPolicy;
           const requestedThreadId =
-            typeof params.threadId === "string" ? params.threadId : undefined;
+            typeof params.threadId === "string" && params.threadId.trim().length > 0
+              ? params.threadId
+              : undefined;
+          if (requestedThreadId === undefined) {
+            return yield* new OrchestratorMcpFailure({
+              code: "target_required",
+              message: "Pass `threadId` when editing `contextPolicy` on a linked environment.",
+            });
+          }
           const result = yield* forward<typeof ThreadConfigureContextPolicyResult.Type>(
             scope,
             tool.name,
@@ -317,7 +325,7 @@ const make = Effect.gen(function* () {
             ThreadConfigureContextPolicyResult,
             environmentId,
             {
-              ...(requestedThreadId === undefined ? {} : { threadId: requestedThreadId }),
+              threadId: requestedThreadId,
               contextPolicy: requestedPolicy,
             },
             {
@@ -338,7 +346,7 @@ const make = Effect.gen(function* () {
           );
           const ack = result.contextPolicyAck;
           if (
-            (requestedThreadId !== undefined && ack.threadId !== requestedThreadId) ||
+            ack.threadId !== requestedThreadId ||
             !Equal.equals(ack.contextPolicy, requestedPolicy)
           ) {
             return yield* new OrchestratorMcpFailure({

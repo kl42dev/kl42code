@@ -204,13 +204,22 @@ const threadConfiguration = Schema.Struct({
 });
 export const ThreadConfigureContextPolicyResult = Schema.Struct({
   sequence: NonNegativeInt,
-  contextPolicyAck: Schema.Struct({
-    threadId: ThreadId,
-    contextPolicy: Schema.NullOr(ThreadContextPolicy),
-    revision: Schema.NullOr(CommandId),
-    effectiveSource: Schema.Literals(["thread", "project", "baseline", "unavailable"]),
-    effectiveStatus: ThreadConfigureAckEffectiveStatus,
-  }),
+  contextPolicyAck: Schema.Union([
+    Schema.Struct({
+      threadId: ThreadId,
+      contextPolicy: ThreadContextPolicy,
+      revision: CommandId,
+      effectiveSource: Schema.Literal("thread"),
+      effectiveStatus: ThreadConfigureAckEffectiveStatus,
+    }),
+    Schema.Struct({
+      threadId: ThreadId,
+      contextPolicy: Schema.Null,
+      revision: Schema.NullOr(CommandId),
+      effectiveSource: Schema.Literals(["project", "baseline", "unavailable"]),
+      effectiveStatus: ThreadConfigureAckEffectiveStatus,
+    }),
+  ]),
 });
 const ThreadConfigureTool = Tool.make("t3_thread_configure", {
   ...commandTool,

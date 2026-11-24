@@ -779,20 +779,35 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
               editable: true,
             }),
           );
+          const effectiveStatus = Option.isSome(state)
+            ? state.value.effectiveStatus
+            : ({ status: "unavailable" } as const);
+          if (
+            nextThread.contextPolicy !== undefined &&
+            nextThread.contextPolicyRevision !== undefined
+          ) {
+            return {
+              sequence: result.sequence,
+              contextPolicyAck: {
+                threadId: nextThread.id,
+                contextPolicy: nextThread.contextPolicy,
+                revision: nextThread.contextPolicyRevision,
+                effectiveSource: "thread" as const,
+                effectiveStatus,
+              },
+            };
+          }
           return {
             sequence: result.sequence,
             contextPolicyAck: {
               threadId: nextThread.id,
-              contextPolicy: nextThread.contextPolicy ?? null,
+              contextPolicy: null,
               revision: nextThread.contextPolicyRevision ?? null,
-              effectiveSource: Option.isSome(state)
-                ? state.value.effectiveSource
-                : nextThread.contextPolicy !== undefined
-                  ? ("thread" as const)
+              effectiveSource:
+                Option.isSome(state) && state.value.effectiveSource !== "thread"
+                  ? state.value.effectiveSource
                   : ("unavailable" as const),
-              effectiveStatus: Option.isSome(state)
-                ? state.value.effectiveStatus
-                : ({ status: "unavailable" } as const),
+              effectiveStatus,
             },
           };
         }

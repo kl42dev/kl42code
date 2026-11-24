@@ -1133,6 +1133,88 @@ it.effect(
             code: "orchestration_error",
             message: expect.stringContaining("unconfirmed"),
           });
+
+          // Omitting threadId on a forwarded policy write must fail locally with target_required
+          // before contacting the peer (so an inconsistent receiver cannot ack an arbitrary thread).
+          yield* Ref.set(ackReply, {
+            sequence: 10,
+            contextPolicyAck: {
+              threadId: usersThread,
+              contextPolicy: policy,
+              revision: "cmd:arbitrary",
+              effectiveSource: "thread",
+              effectiveStatus: { status: "pending", reason: "unknownWindow" },
+            },
+          });
+          yield* Ref.set(buggyPeer.bearers, []);
+          const missingThreadId = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+            environmentId: buggyDesc.environmentId,
+            contextPolicy: policy,
+          });
+          expect(failureOf(missingThreadId)).toMatchObject({ code: "target_required" });
+          expect(yield* Ref.get(buggyPeer.bearers)).toEqual([]);
+
+          // A non-null policy ack must carry a non-null revision and effectiveSource: "thread".
+          for (const malformedAck of [
+            {
+              sequence: 11,
+              contextPolicyAck: {
+                threadId: boxThread,
+                contextPolicy: policy,
+                revision: null,
+                effectiveSource: "baseline",
+                effectiveStatus: { status: "defaults" },
+              },
+            },
+            {
+              sequence: 12,
+              contextPolicyAck: {
+                threadId: boxThread,
+                contextPolicy: policy,
+                revision: "cmd:3",
+                effectiveSource: "project",
+                effectiveStatus: { status: "pending", reason: "unknownWindow" },
+              },
+            },
+          ]) {
+            yield* Ref.set(ackReply, malformedAck);
+            const invalidShape = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+              environmentId: buggyDesc.environmentId,
+              threadId: boxThread,
+              contextPolicy: policy,
+            });
+            expect(failureOf(invalidShape)).toMatchObject({
+              code: "orchestration_error",
+              message: expect.stringContaining("unconfirmed"),
+            });
+          }
+
+          // An already-inheriting no-op reset still allows revision: null with baseline/project source.
+          yield* Ref.set(ackReply, {
+            sequence: 13,
+            contextPolicyAck: {
+              threadId: boxThread,
+              contextPolicy: null,
+              revision: null,
+              effectiveSource: "baseline",
+              effectiveStatus: { status: "defaults" },
+            },
+          });
+          const noOpResetAck = yield* a.call("thread:laptop-full", "t3_thread_configure", {
+            environmentId: buggyDesc.environmentId,
+            threadId: boxThread,
+            contextPolicy: null,
+          });
+          expect(noOpResetAck.isError).toBe(false);
+          expect(noOpResetAck.structuredContent).toMatchObject({
+            sequence: 13,
+            contextPolicyAck: {
+              threadId: boxThread,
+              contextPolicy: null,
+              revision: null,
+              effectiveSource: "baseline",
+            },
+          });
         }),
       ).pipe(Effect.provide(NodeHttpServer.layerTest));
     }),
