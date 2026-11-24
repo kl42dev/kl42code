@@ -464,33 +464,44 @@ function claudeObservedModelWindow(input: {
   if (input.driver !== T3_INSTRUCTION_DRIVERS.claudeAgent) {
     return input.rootModels.has(input.apiModelId) ? windows.get(input.apiModelId) : undefined;
   }
-  if (
-    input.rootModels.size === 0 ||
-    ![...input.rootModels].every((reported) => matchesClaudeRootModel(reported, input.apiModelId))
-  ) {
+  if (input.rootModels.size !== 1) return undefined;
+  const [rootModel] = input.rootModels;
+  if (rootModel === undefined || !matchesClaudeRootModel(rootModel, input.apiModelId)) {
     return undefined;
   }
-  const exact = windows.get(input.apiModelId);
-  if (exact !== undefined) return exact;
 
-  // Match canonical or dated modelUsage keys tied to the root model without crossing [1m] boundaries.
+  // Prefer the independently identified root row over its canonical alias; never borrow another dated row.
   const has1mSuffix = /\[1m\]$/i.test(input.apiModelId);
   const base = input.apiModelId.replace(/\[1m\]$/i, "");
-  let matched: number | undefined;
+  const rootBase = rootModel.replace(/\[1m\]$/i, "");
+  let rootWindow: number | undefined;
+  let rootConflict = false;
+  let canonicalWindow: number | undefined;
+  let canonicalConflict = false;
+  let hasOtherDatedSibling = false;
   for (const [key, windowTokens] of windows) {
     const keyHas1mSuffix = /\[1m\]$/i.test(key);
     if (keyHas1mSuffix && !has1mSuffix) continue;
     const keyBase = keyHas1mSuffix ? key.replace(/\[1m\]$/i, "") : key;
-    if (
-      !input.rootModels.has(keyBase) &&
-      keyBase !== base &&
-      keyBase.replace(/-\d{8}$/, "") !== base
-    )
+    if (keyBase === rootBase) {
+      if (rootWindow !== undefined && rootWindow !== windowTokens) rootConflict = true;
+      else rootWindow = windowTokens;
       continue;
-    if (matched !== undefined && matched !== windowTokens) return undefined;
-    matched = windowTokens;
+    }
+    if (keyBase === base) {
+      if (canonicalWindow !== undefined && canonicalWindow !== windowTokens)
+        canonicalConflict = true;
+      else canonicalWindow = windowTokens;
+      continue;
+    }
+    if (keyBase.replace(/-\d{8}$/, "") === base) {
+      hasOtherDatedSibling = true;
+    }
   }
-  return matched;
+  if (rootConflict) return undefined;
+  if (rootWindow !== undefined) return rootWindow;
+  if (canonicalConflict || hasOtherDatedSibling) return undefined;
+  return canonicalWindow;
 }
 
 function resolveClaudeContextPolicy(input: {

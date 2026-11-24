@@ -5740,6 +5740,177 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     );
 
     it.effect(
+      "uses the identified dated root on conflict and ignores other dated or unidentifiable roots",
+      () =>
+        Effect.gen(function* () {
+          const now = yield* DateTime.now;
+          const claude200k = {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "claude-sonnet-4-6",
+            options: [{ id: "contextWindow", value: "200k" }],
+          };
+          const modelQualification: ClaudeAdapterV2.ClaudeContextPolicyQualification = {
+            ...qualification,
+            models: new Map([["claude-sonnet-4-6", new Set([200_000, 1_000_000])]]),
+          };
+          const usageEntry = (contextWindow: number) => ({
+            inputTokens: 75_000,
+            outputTokens: 1,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            webSearchRequests: 0,
+            costUSD: 0,
+            contextWindow,
+            maxOutputTokens: 32_000,
+          });
+
+          // 1. Only a different dated model has usage -> learn nothing.
+          const otherDated = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+          });
+          yield* otherDated.runtime.startTurn(
+            turn(otherDated, now, 1, policy(1, share(5_000), { modelSelection: claude200k })),
+          );
+          yield* otherDated.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "claude-sonnet-4-6-20260514",
+              claude_code_version: version,
+            }),
+          );
+          yield* otherDated.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001311",
+              text: "Other dated sibling only.",
+              model: "claude-sonnet-4-6-20260514",
+            }),
+          );
+          yield* result(otherDated, 1, {
+            "claude-sonnet-4-6-20260601": usageEntry(1_000_000),
+          });
+          assert.isUndefined(binding(otherDated)?.basis.windowTokens);
+          assert.deepEqual(binding(otherDated)?.result, {
+            status: "pending",
+            reason: "unknownWindow",
+          });
+
+          // 2. Canonical key conflicts with the actual dated root -> use the identified dated root (200_000).
+          const canonicalConflict = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+            readContextPolicy: () => Effect.succeed(enabled("claude-sonnet-4-6", 133_000, 100_000)),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          const desired = policy(1, share(5_000), { modelSelection: claude200k });
+          yield* canonicalConflict.runtime.startTurn(turn(canonicalConflict, now, 1, desired));
+          yield* canonicalConflict.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "claude-sonnet-4-6-20260514",
+              claude_code_version: version,
+            }),
+          );
+          yield* canonicalConflict.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001312",
+              text: "Canonical conflicts with dated root.",
+              model: "claude-sonnet-4-6-20260514",
+            }),
+          );
+          yield* result(canonicalConflict, 1, {
+            "claude-sonnet-4-6": usageEntry(1_000_000),
+            "claude-sonnet-4-6-20260514": usageEntry(200_000),
+          });
+          assert.equal(binding(canonicalConflict)?.basis.windowTokens, 200_000);
+          assert.deepEqual(binding(canonicalConflict)?.result, {
+            status: "pending",
+            reason: "safeSession",
+          });
+          yield* canonicalConflict.runtime.startTurn(turn(canonicalConflict, now, 2, desired));
+          yield* result(canonicalConflict, 2);
+          assert.equal(launchWindow(canonicalConflict.getOpenedOptions()), "133000");
+          assert.deepEqual(binding(canonicalConflict)?.result, {
+            status: "applied",
+            target: { mode: "threshold", atTokens: 100_000 },
+          });
+
+          // 3. Root cannot be uniquely identified (two dated assistant models) -> learn nothing.
+          const ambiguousRoot = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+          });
+          yield* ambiguousRoot.runtime.startTurn(
+            turn(ambiguousRoot, now, 1, policy(1, share(5_000), { modelSelection: claude200k })),
+          );
+          yield* ambiguousRoot.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "claude-sonnet-4-6-20260514",
+              claude_code_version: version,
+            }),
+          );
+          yield* ambiguousRoot.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001313",
+              text: "First dated frame.",
+              model: "claude-sonnet-4-6-20260514",
+            }),
+          );
+          yield* ambiguousRoot.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001314",
+              text: "Second dated frame.",
+              model: "claude-sonnet-4-6-20260601",
+            }),
+          );
+          yield* result(ambiguousRoot, 1, {
+            "claude-sonnet-4-6": usageEntry(1_000_000),
+            "claude-sonnet-4-6-20260514": usageEntry(200_000),
+          });
+          assert.isUndefined(binding(ambiguousRoot)?.basis.windowTokens);
+          assert.deepEqual(binding(ambiguousRoot)?.result, {
+            status: "pending",
+            reason: "unknownWindow",
+          });
+
+          // 4. Canonical alias alongside another dated sibling without the actual root -> learn nothing.
+          const ambiguousCanonical = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(modelQualification),
+          });
+          yield* ambiguousCanonical.runtime.startTurn(
+            turn(
+              ambiguousCanonical,
+              now,
+              1,
+              policy(1, share(5_000), { modelSelection: claude200k }),
+            ),
+          );
+          yield* ambiguousCanonical.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              model: "claude-sonnet-4-6-20260514",
+              claude_code_version: version,
+            }),
+          );
+          yield* ambiguousCanonical.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001315",
+              text: "Canonical plus another dated sibling.",
+              model: "claude-sonnet-4-6-20260514",
+            }),
+          );
+          yield* result(ambiguousCanonical, 1, {
+            "claude-sonnet-4-6": usageEntry(1_000_000),
+            "claude-sonnet-4-6-20260601": usageEntry(200_000),
+          });
+          assert.isUndefined(binding(ambiguousCanonical)?.basis.windowTokens);
+          assert.deepEqual(binding(ambiguousCanonical)?.result, {
+            status: "pending",
+            reason: "unknownWindow",
+          });
+        }).pipe(Effect.provide(services)),
+    );
+
+    it.effect(
       "skips live selection RPCs on a query doomed to reopen for a changed context policy",
       () =>
         Effect.gen(function* () {
