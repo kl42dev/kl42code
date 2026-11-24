@@ -17856,6 +17856,50 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (item.status === "pending" || item.status === "running"),
     );
 
+  const validateInitialStartFence = (
+    projection: Pick<
+      OrchestrationV2ThreadProjection,
+      "nodes" | "attempts" | "providerThreads" | "providerTurns" | "turnItems"
+    >,
+    run: OrchestrationV2Run,
+    attemptId: RunAttemptId,
+  ):
+    | {
+        readonly eligible: true;
+        readonly rootNode: OrchestrationV2ExecutionNode;
+        readonly attempt: OrchestrationV2RunAttempt;
+        readonly providerThread: OrchestrationV2ProviderThread;
+      }
+    | { readonly eligible: false } => {
+    const rootNode =
+      run.rootNodeId === null
+        ? undefined
+        : projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
+    const attempt = projection.attempts.find(
+      (candidate) => candidate.id === attemptId && candidate.runId === run.id,
+    );
+    const providerThread =
+      run.providerThreadId === null
+        ? undefined
+        : projection.providerThreads.find((candidate) => candidate.id === run.providerThreadId);
+    const hasNativeTurn = projection.providerTurns.some((turn) => turn.runAttemptId === attemptId);
+    if (
+      run.status !== "starting" ||
+      run.activeAttemptId !== attemptId ||
+      rootNode === undefined ||
+      attempt === undefined ||
+      attempt.attemptOrdinal !== 1 ||
+      attempt.status !== "pending" ||
+      attempt.providerTurnId !== null ||
+      providerThread === undefined ||
+      hasNativeTurn ||
+      hasActiveWorkspacePreparation(projection.turnItems, run.id)
+    ) {
+      return { eligible: false };
+    }
+    return { eligible: true, rootNode, attempt, providerThread };
+  };
+
   const emitPreStartInterruptEvents = Effect.fn("Orchestrator.emitPreStartInterruptEvents")(
     function* (input: {
       readonly command: OrchestrationV2ServerCommand;
@@ -18099,11 +18143,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const cancelPendingStarts: Array<ThreadTaskPendingStartCancellation> = [];
         const outcomes: Array<ThreadTaskStopPlannedTargetOutcome> = [];
         const cancelledRunIds = new Set<RunId>();
+        let preCommitAggregateStartMissed = false;
         const plannedCohortParentRunIds = new Set<RunId>(
           decision.targets.flatMap((target) =>
             target.fence.kind === "completionCohort" ? [target.fence.parentRunId] : [],
           ),
         );
+
+        const commitStaleRefusal = Effect.fnUntraced(function* () {
+          const staleReason =
+            decision.selectionKind === "all" ? "stale_action_set" : "stale_generation";
+          const staleCommitted = yield* eventSink
+            .commitThreadTaskStop({
+              threadId: input.threadId,
+              commandId: CommandId.make(`command:tasks-stop:${input.requestId}:stale`),
+              events: [],
+              cancelPendingStarts: [],
+              writeReceipt: input.writeStaleRefusal({ reason: staleReason }),
+            })
+            .pipe(Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)));
+          if (staleCommitted.status === "committed") {
+            return { status: "stale_refused", receipt: staleCommitted.receipt } as const;
+          }
+          return { status: "thread_deleted" } as const;
+        });
 
         for (const target of decision.targets) {
           const fence = target.fence;
@@ -18444,6 +18507,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             case "initialStart": {
               const run = currentProjection.runs.find((candidate) => candidate.id === fence.runId);
               if (run === undefined) {
+                if (decision.selectionKind === "all") {
+                  preCommitAggregateStartMissed = true;
+                  break;
+                }
                 outcomes.push({
                   ordinal: target.ordinal,
                   rowKey: target.rowKey,
@@ -18460,6 +18527,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               }
               const terminal = terminalRunStatusOutcome(run.status);
               if (terminal !== null) {
+                if (decision.selectionKind === "all") {
+                  preCommitAggregateStartMissed = true;
+                  break;
+                }
                 outcomes.push({
                   ordinal: target.ordinal,
                   rowKey: target.rowKey,
@@ -18474,34 +18545,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 });
                 break;
               }
-              const rootNode =
-                run.rootNodeId === null
-                  ? undefined
-                  : currentProjection.nodes.find((candidate) => candidate.id === run.rootNodeId);
-              const attempt = currentProjection.attempts.find(
-                (candidate) => candidate.id === fence.attemptId && candidate.runId === run.id,
-              );
-              const providerThread =
-                run.providerThreadId === null
-                  ? undefined
-                  : currentProjection.providerThreads.find(
-                      (candidate) => candidate.id === run.providerThreadId,
-                    );
-              const hasNativeTurn = currentProjection.providerTurns.some(
-                (turn) => turn.runAttemptId === fence.attemptId,
-              );
-              if (
-                run.status !== "starting" ||
-                run.activeAttemptId !== fence.attemptId ||
-                rootNode === undefined ||
-                attempt === undefined ||
-                attempt.attemptOrdinal !== 1 ||
-                attempt.status !== "pending" ||
-                attempt.providerTurnId !== null ||
-                providerThread === undefined ||
-                hasNativeTurn ||
-                hasActiveWorkspacePreparation(currentProjection.turnItems, run.id)
-              ) {
+              const validated = validateInitialStartFence(currentProjection, run, fence.attemptId);
+              if (!validated.eligible) {
+                if (decision.selectionKind === "all") {
+                  preCommitAggregateStartMissed = true;
+                  break;
+                }
                 outcomes.push({
                   ordinal: target.ordinal,
                   rowKey: target.rowKey,
@@ -18527,9 +18576,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 events: eventsRef,
                 projection: currentProjection,
                 run,
-                rootNode,
-                attempt,
-                providerThread,
+                rootNode: validated.rootNode,
+                attempt: validated.attempt,
+                providerThread: validated.providerThread,
                 now,
               });
               yield* syncProjectionFromPending();
@@ -18589,6 +18638,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               break;
             }
           }
+          if (preCommitAggregateStartMissed) {
+            break;
+          }
+        }
+
+        // An observed initial start lost before the commit is the same aggregate miss as one lost
+        // in EventSink's CAS: discard staged mutations and write a single receipt-only refusal.
+        if (preCommitAggregateStartMissed) {
+          return yield* commitStaleRefusal();
         }
 
         const emittedEvents = yield* Ref.get(eventsRef);
@@ -18611,21 +18669,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
         // Start CAS missed: the attempted SQLite transaction rolled back completely.
         // Still under the same thread lock, commit a receipt-only stale refusal under the original request ID.
-        const staleReason =
-          decision.selectionKind === "all" ? "stale_action_set" : "stale_generation";
-        const staleCommitted = yield* eventSink
-          .commitThreadTaskStop({
-            threadId: input.threadId,
-            commandId: CommandId.make(`command:tasks-stop:${input.requestId}:stale`),
-            events: [],
-            cancelPendingStarts: [],
-            writeReceipt: input.writeStaleRefusal({ reason: staleReason }),
-          })
-          .pipe(Effect.mapError(mapTaskStopSinkError<E>(commandId, syntheticCommand.type)));
-        if (staleCommitted.status === "committed") {
-          return { status: "stale_refused", receipt: staleCommitted.receipt } as const;
-        }
-        return { status: "thread_deleted" } as const;
+        return yield* commitStaleRefusal();
       }),
     );
 
@@ -18805,35 +18849,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }
 
             if (execution.kind === "initialStart") {
-              const rootNode =
-                childRun.rootNodeId === null
-                  ? undefined
-                  : childProjection.nodes.find((candidate) => candidate.id === childRun.rootNodeId);
-              const attempt = childProjection.attempts.find(
-                (candidate) =>
-                  candidate.id === execution.attemptId && candidate.runId === childRun.id,
+              const validated = validateInitialStartFence(
+                childProjection,
+                childRun,
+                execution.attemptId,
               );
-              const providerThread =
-                childRun.providerThreadId === null
-                  ? undefined
-                  : childProjection.providerThreads.find(
-                      (candidate) => candidate.id === childRun.providerThreadId,
-                    );
-              const hasNativeTurn = childProjection.providerTurns.some(
-                (turn) => turn.runAttemptId === execution.attemptId,
-              );
-              if (
-                childRun.status !== "starting" ||
-                childRun.activeAttemptId !== execution.attemptId ||
-                rootNode === undefined ||
-                attempt === undefined ||
-                attempt.attemptOrdinal !== 1 ||
-                attempt.status !== "pending" ||
-                attempt.providerTurnId !== null ||
-                providerThread === undefined ||
-                hasNativeTurn ||
-                hasActiveWorkspacePreparation(childProjection.turnItems, childRun.id)
-              ) {
+              if (!validated.eligible) {
                 return {
                   kind: "outcome",
                   outcome: { state: "refused", reason: "stale_generation" },
@@ -18845,9 +18866,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 events: eventsRef,
                 projection: childProjection,
                 run: childRun,
-                rootNode,
-                attempt,
-                providerThread,
+                rootNode: validated.rootNode,
+                attempt: validated.attempt,
+                providerThread: validated.providerThread,
                 now,
               });
               yield* emit(

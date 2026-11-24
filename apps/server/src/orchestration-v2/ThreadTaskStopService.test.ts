@@ -46,6 +46,7 @@ import { runMigrations } from "../persistence/Migrations.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -1030,56 +1031,60 @@ describe("ThreadTaskStopService integration", () => {
         const startAttempts = yield* Ref.make(0);
         const providerRowKey = "d".repeat(64) as ThreadTaskKey;
         const tidRollback = ThreadId.make("thread:cas-rollback");
-        const extraHandle = {
-          action: "stopBackgroundCommand" as const,
-          threadId: tidRollback,
-          providerInstanceId: instanceId,
-          providerSessionId: ProviderSessionId.make("session:bg"),
-          providerThreadId: ProviderThreadId.make("pt:bg"),
-          runtimeIncarnation: "rt:bg",
-          bindingIncarnation: "bind:bg",
-          registrationKey: providerRowKey,
-          incarnation: "bg-inc:1",
-          nativeTaskId: "bg-1",
-        };
-        const bgFence = { kind: "provider" as const, handle: extraHandle };
-        const bgGen = computeThreadTaskGeneration({
-          destinationEnvironmentId: envId,
-          threadId: tidRollback,
-          action: "stopBackgroundCommand",
-          fence: bgFence,
-        });
-        const bgSelection = {
-          kind: "row" as const,
-          action: "stopBackgroundCommand" as const,
-          locator: { kind: "registration" as const, registrationKey: providerRowKey },
-          expectedGeneration: bgGen,
+        const tidPreCommit = ThreadId.make("thread:start-cas-precommit-rollback");
+        const makeBgExtra = (targetThreadId: ThreadId) => {
+          const extraHandle = {
+            action: "stopBackgroundCommand" as const,
+            threadId: targetThreadId,
+            providerInstanceId: instanceId,
+            providerSessionId: ProviderSessionId.make("session:bg"),
+            providerThreadId: ProviderThreadId.make("pt:bg"),
+            runtimeIncarnation: "rt:bg",
+            bindingIncarnation: "bind:bg",
+            registrationKey: providerRowKey,
+            incarnation: "bg-inc:1",
+            nativeTaskId: "bg-1",
+          };
+          const bgFence = { kind: "provider" as const, handle: extraHandle };
+          const bgGen = computeThreadTaskGeneration({
+            destinationEnvironmentId: envId,
+            threadId: targetThreadId,
+            action: "stopBackgroundCommand",
+            fence: bgFence,
+          });
+          const bgSelection = {
+            kind: "row" as const,
+            action: "stopBackgroundCommand" as const,
+            locator: { kind: "registration" as const, registrationKey: providerRowKey },
+            expectedGeneration: bgGen,
+          };
+          return {
+            rows: [
+              {
+                key: providerRowKey,
+                kind: "background" as const,
+                work: "command" as const,
+                status: "running" as const,
+                control: bgSelection,
+              },
+            ],
+            candidates: [
+              {
+                rowKey: providerRowKey,
+                owner: { environmentId: envId, threadId: targetThreadId },
+                kind: "row" as const,
+                selection: bgSelection,
+                fence: bgFence,
+              },
+            ],
+          };
         };
 
         const harness = makeIntegrationHarness({
           onStartAttempt: startAttempts,
           extraCandidates: (threadId) =>
-            threadId === tidRollback
-              ? Effect.succeed({
-                  rows: [
-                    {
-                      key: providerRowKey,
-                      kind: "background" as const,
-                      work: "command" as const,
-                      status: "running" as const,
-                      control: bgSelection,
-                    },
-                  ],
-                  candidates: [
-                    {
-                      rowKey: providerRowKey,
-                      owner: { environmentId: envId, threadId: tidRollback },
-                      kind: "row" as const,
-                      selection: bgSelection,
-                      fence: bgFence,
-                    },
-                  ],
-                })
+            threadId === tidRollback || threadId === tidPreCommit
+              ? Effect.succeed(makeBgExtra(threadId))
               : Effect.succeed({ rows: [], candidates: [] }),
         });
 
@@ -1287,6 +1292,266 @@ describe("ThreadTaskStopService integration", () => {
               (t) => t.outcome.state === "refused" && t.outcome.reason === "stale_action_set",
             ),
           );
+
+          // Case 4 (P1-2): Pre-commit ordering where outbox claim + EventSink.writeIfRunCurrent
+          // advance the observed initial start to `running` BEFORE commitThreadTaskStopPlan's
+          // projection read. Must produce the exact same single receipt-only `stale_action_set`
+          // refusal with zero partial queue/watch/cohort/async mutations!
+          const eventSink = yield* EventSink.EventSinkV2;
+          yield* createThread(tidPreCommit);
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make("watch:precommit"),
+            threadId: tidPreCommit,
+            host: "github.com",
+            repository: "pingdotgg/t3code",
+            number: 100,
+            watching: true,
+            link: { url: "https://github.com/pingdotgg/t3code/pull/100", source: "agent" },
+          });
+          // Run 1 spawns two delegates and completes so finishing child A opens a genuine cohort.
+          yield* sendMessage(tidPreCommit, "turn-1-precommit", "start_immediately");
+          const turn1Proj = yield* orchestrator.getThreadProjection(tidPreCommit);
+          const turn1Run = turn1Proj.runs[0]!;
+          const turn1Attempt = turn1Proj.attempts.find((a) => a.id === turn1Run.activeAttemptId)!;
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("delegate-a:precommit"),
+            parentThreadId: tidPreCommit,
+            parentRunId: turn1Run.id,
+            parentNodeId: turn1Run.rootNodeId!,
+            task: "Child A for precommit cohort",
+            title: "Child A for precommit cohort",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: "always",
+          });
+          yield* orchestrator.dispatch({
+            type: "delegated_task.request",
+            createdBy: "agent",
+            creationSource: "mcp",
+            commandId: CommandId.make("delegate-b:precommit"),
+            parentThreadId: tidPreCommit,
+            parentRunId: turn1Run.id,
+            parentNodeId: turn1Run.rootNodeId!,
+            task: "Child B for precommit cohort",
+            title: "Child B for precommit cohort",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            completionWake: "always",
+          });
+          while (true) {
+            const c = yield* outbox.claimNext({ workerId: "setup-precommit" });
+            if (Option.isNone(c)) break;
+            yield* outbox.succeed({ effectId: c.value.id, workerId: "setup-precommit" });
+          }
+          const setupNow = yield* DateTime.now;
+          const turn1Done = yield* eventSink.writeIfRunCurrent({
+            threadId: tidPreCommit,
+            runId: turn1Run.id,
+            activeAttemptId: turn1Attempt.id,
+            expectedStatus: "starting",
+            events: [
+              {
+                id: EventId.make("precommit-turn1-attempt-done"),
+                type: "run-attempt.updated",
+                threadId: tidPreCommit,
+                runId: turn1Run.id,
+                occurredAt: setupNow,
+                payload: {
+                  ...turn1Attempt,
+                  status: "completed",
+                  startedAt: setupNow,
+                  completedAt: setupNow,
+                },
+              },
+              {
+                id: EventId.make("precommit-turn1-run-done"),
+                type: "run.updated",
+                threadId: tidPreCommit,
+                runId: turn1Run.id,
+                occurredAt: setupNow,
+                payload: {
+                  ...turn1Run,
+                  status: "completed",
+                  startedAt: setupNow,
+                  completedAt: setupNow,
+                },
+              },
+            ],
+          });
+          assert.isTrue(turn1Done.committed);
+
+          // Start run 2 (pending initial start), finish child A to open cohort + queue wake,
+          // and queue an ordinary message behind run 2.
+          yield* sendMessage(tidPreCommit, "start-precommit", "start_immediately");
+          const childATask = (yield* orchestrator.getThreadProjection(tidPreCommit)).subagents[0]!;
+          const childAThreadId = childATask.childThreadId!;
+          const childARun = (yield* orchestrator.getThreadProjection(childAThreadId)).runs[0]!;
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("precommit-child-a-msg"),
+                type: "message.updated",
+                threadId: childAThreadId,
+                runId: childARun.id,
+                occurredAt: setupNow,
+                payload: {
+                  id: MessageId.make("msg:precommit-child-a-answer"),
+                  threadId: childAThreadId,
+                  runId: childARun.id,
+                  nodeId: null,
+                  role: "assistant",
+                  text: "Child A answer",
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent",
+                  creationSource: "server",
+                  createdAt: setupNow,
+                  updatedAt: setupNow,
+                },
+              },
+              {
+                id: EventId.make("precommit-child-a-run-done"),
+                type: "run.updated",
+                threadId: childAThreadId,
+                runId: childARun.id,
+                occurredAt: setupNow,
+                payload: {
+                  ...childARun,
+                  status: "completed",
+                  startedAt: setupNow,
+                  completedAt: setupNow,
+                },
+              },
+            ],
+          });
+          yield* orchestrator.recoverDelegatedTasks;
+          yield* sendMessage(tidPreCommit, "queued-precommit", "queue_after_active");
+
+          const preCommitProj0 = yield* orchestrator.getThreadProjection(tidPreCommit);
+          const preStartRun0 = preCommitProj0.runs.find((r) => r.status === "starting")!;
+          const preStartAttempt0 = preCommitProj0.attempts.find(
+            (a) => a.id === preStartRun0.activeAttemptId,
+          )!;
+          const preWork = yield* tasksRead.readLocal({
+            owner: { environmentId: envId, threadId: tidPreCommit },
+            authority: defaultAuthority,
+          });
+          const prePlan = planThreadTasksStopAll({
+            owner: { environmentId: envId, threadId: tidPreCommit },
+            audience: "ordinary",
+            work: preWork,
+          });
+          if (prePlan.kind !== "ready") return assert.fail("expected ready preCommit plan");
+          assert.isTrue(prePlan.targets.some((t) => t.candidate.fence.kind === "queue"));
+          assert.isTrue(prePlan.targets.some((t) => t.candidate.fence.kind === "completionCohort"));
+          assert.isTrue(prePlan.targets.some((t) => t.candidate.fence.kind === "watch"));
+          assert.isTrue(prePlan.targets.some((t) => t.candidate.fence.kind === "initialStart"));
+          assert.isTrue(prePlan.targets.some((t) => t.candidate.fence.kind === "provider"));
+          const preStartCandidate = preWork.candidates.find(
+            (c): c is Extract<ThreadTaskCandidate, { readonly kind: "row" }> =>
+              c.kind === "row" && c.selection.action === "cancelStart",
+          );
+          if (preStartCandidate === undefined || preStartCandidate.fence.kind !== "initialStart") {
+            return assert.fail("expected preStartCandidate");
+          }
+          const preStartEffectId = preStartCandidate.fence.effectId;
+          const preCommitRacingStopService = yield* Effect.provide(
+            ThreadTaskStopService,
+            Layer.fresh(layerThreadTaskStopService).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+                  Layer.succeed(ThreadTaskStopStore, stopStore),
+                  Layer.succeed(
+                    ThreadTasksService,
+                    ThreadTasksService.of({
+                      readLocal: () =>
+                        Effect.gen(function* () {
+                          while (true) {
+                            const c = yield* outbox.claimNext({ workerId: "racer-precommit" });
+                            if (Option.isNone(c) || c.value.id === preStartEffectId) {
+                              break;
+                            }
+                          }
+                          const now = yield* DateTime.now;
+                          const admitted = yield* eventSink.writeIfRunCurrent({
+                            threadId: tidPreCommit,
+                            runId: preStartRun0.id,
+                            activeAttemptId: preStartAttempt0.id,
+                            expectedStatus: "starting",
+                            events: [
+                              {
+                                id: EventId.make("precommit-run-admitted"),
+                                type: "run.updated",
+                                threadId: tidPreCommit,
+                                runId: preStartRun0.id,
+                                occurredAt: now,
+                                payload: { ...preStartRun0, status: "running", startedAt: now },
+                              },
+                              {
+                                id: EventId.make("precommit-attempt-admitted"),
+                                type: "run-attempt.updated",
+                                threadId: tidPreCommit,
+                                runId: preStartRun0.id,
+                                occurredAt: now,
+                                payload: { ...preStartAttempt0, status: "running", startedAt: now },
+                              },
+                            ],
+                          });
+                          assert.isTrue(admitted.committed);
+                          return preWork;
+                        }).pipe(Effect.orDie),
+                      readSnapshot: () => Effect.die("unused"),
+                      subscribe: () => Stream.empty,
+                    }),
+                  ),
+                ),
+              ),
+            ),
+          );
+          const preCommitOpId = uuid(1205);
+          const preRes = yield* preCommitRacingStopService.apply({
+            owner: { environmentId: envId, threadId: tidPreCommit },
+            authority: defaultAuthority,
+            request: {
+              threadId: tidPreCommit,
+              requestId: preCommitOpId,
+              selection: { kind: "all", actionSetStamp: prePlan.stopAll.actionSetStamp },
+            },
+          });
+          assert.isTrue(preRes.receipt.settled);
+          assert.strictEqual(preRes.receipt.totals.confirmed, 0);
+          assert.strictEqual(preRes.receipt.totals.accepted, 0);
+          assert.strictEqual(preRes.receipt.totals.refused, prePlan.targets.length);
+          const preStored = yield* stopStore.getOperation(preCommitOpId);
+          if (Option.isNone(preStored)) return assert.fail("expected preStored");
+          assert.strictEqual(preStored.value.operation.operationRefusalReason, "stale_action_set");
+          assert.isTrue(
+            preStored.value.targets.every(
+              (t) => t.outcome.state === "refused" && t.outcome.reason === "stale_action_set",
+            ),
+          );
+          const projAfterPreCommit = yield* orchestrator.getThreadProjection(tidPreCommit);
+          assert.strictEqual(
+            projAfterPreCommit.runs.find((r) => r.id === turn1Run.id)?.delegatedCompletion
+              ?.disposition,
+            "open",
+          );
+          assert.strictEqual(
+            projAfterPreCommit.runs.find((r) => r.id === preStartRun0.id)?.status,
+            "running",
+          );
+          const queuedAfterPreCommit = projAfterPreCommit.runs.filter((r) => r.status === "queued");
+          assert.strictEqual(queuedAfterPreCommit.length, 1);
+          assert.isTrue(queuedAfterPreCommit.every((r) => r.queueHeld !== true));
+          assert.isDefined(projAfterPreCommit.thread.pullRequests?.[0]?.watch);
+          assert.isFalse(yield* stopStore.hasWorkForDrain());
         }).pipe(Effect.provide(harness));
       }),
   );
