@@ -23,7 +23,12 @@ import {
   composerAttachmentsStillUploading,
 } from "./composer-attachment-uploads";
 import { useAtomValue } from "@effect/atom-react";
-import { useRef, useState } from "react";
+import { useRef, useState, useSyncExternalStore } from "react";
+import {
+  pendingThreadRequestFocus,
+  selectFocusedPendingRequest,
+  subscribeThreadRequestFocus,
+} from "../features/threads/threadRequestFocus";
 
 import {
   type EnvironmentId,
@@ -217,10 +222,22 @@ export function useSelectedThreadRequests() {
   const [respondingApprovalId, setRespondingApprovalId] = useState<RuntimeRequestId | null>(null);
   const [respondingUserInputId, setRespondingUserInputId] = useState<RuntimeRequestId | null>(null);
 
+  const selectedThreadKey = selectedThreadShell
+    ? scopedThreadKey(selectedThreadShell.environmentId, selectedThreadShell.id)
+    : null;
+  const focusedRequestId = useSyncExternalStore(subscribeThreadRequestFocus, () =>
+    selectedThreadKey === null ? null : pendingThreadRequestFocus(selectedThreadKey),
+  );
   const activePendingApprovals = pendingRequests?.approvals ?? EMPTY_PENDING_REQUESTS.approvals;
-  const activePendingApproval = activePendingApprovals[0] ?? null;
+  const activePendingApproval = selectFocusedPendingRequest(
+    activePendingApprovals,
+    focusedRequestId,
+  );
   const activePendingUserInputs = pendingRequests?.userInputs ?? EMPTY_PENDING_REQUESTS.userInputs;
-  const activePendingUserInput = activePendingUserInputs[0] ?? null;
+  const activePendingUserInput = selectFocusedPendingRequest(
+    activePendingUserInputs,
+    focusedRequestId,
+  );
   const questionServerConfigs = useServerConfigs();
   const attachmentDrafts = useAtomValue(
     questionAttachmentDraftsAtom(

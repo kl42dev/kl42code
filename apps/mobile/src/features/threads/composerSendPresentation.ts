@@ -76,3 +76,16 @@ export function resolveComposerSendPresentation(
     offersFollowUpChoice: delivery.availableOptions.length > 1,
   };
 }
+
+export function resolveComposerStopAccessibilityLabel(
+  input: {
+    readonly cancellingWorktreeSetup: boolean;
+    readonly supportsThreadStop: boolean;
+  },
+  resolve: MessageResolver = m,
+): string {
+  if (input.cancellingWorktreeSetup) {
+    return resolve(msg("Cancel worktree setup"));
+  }
+  return input.supportsThreadStop ? resolve(msg("Stop thread")) : resolve(msg("Stop agent"));
+}

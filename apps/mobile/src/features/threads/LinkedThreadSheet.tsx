@@ -315,7 +315,8 @@ export function LinkedThreadView(props: {
       navigation.dispatch(StackActions.replace("ConnectionsNew", { linked: target.environmentId }));
     }
   };
-  const agentPanel = showAgent ? <LinkedAgentInspector target={target} /> : null;
+  const agentVisible = showAgent && focused && appActive;
+  const agentPanel = agentVisible ? <LinkedAgentInspector target={target} /> : null;
   return (
     <View collapsable={false} className={inInspector ? "flex-1 bg-screen" : "flex-1 bg-sheet"}>
       <ThreadInspectorHeader
@@ -323,20 +324,18 @@ export function LinkedThreadView(props: {
         title={projection?.thread.title || target.title || gt("Thread on {label}", { label })}
       />
       <ScreenContent>
-        {projection === null ? null : (
-          <View className="flex-row justify-end px-3">
-            <Button
-              tone="text"
-              size="compact"
-              icon="info.circle"
-              label={showAgent ? gt("Close agent panel") : gt("Agent")}
-              accessibilityLabel={showAgent ? gt("Close agent panel") : gt("Open agent panel")}
-              onPress={() => setShowAgent((open) => !open)}
-            />
-          </View>
-        )}
-        {projection !== null && agentPanel ? (
-          agentPanel
+        <View className="flex-row justify-end px-3">
+          <Button
+            tone="text"
+            size="compact"
+            icon="info.circle"
+            label={showAgent ? gt("Close agent panel") : gt("Agent")}
+            accessibilityLabel={showAgent ? gt("Close agent panel") : gt("Open agent panel")}
+            onPress={() => setShowAgent((open) => !open)}
+          />
+        </View>
+        {showAgent ? (
+          (agentPanel ?? <View className="flex-1 bg-screen" />)
         ) : (
           <ScrollView
             ref={scroll}
@@ -397,8 +396,8 @@ export function LinkedThreadView(props: {
           className="gap-2 px-3 pt-1.5"
           style={{ paddingBottom: Math.max(insets.bottom, 10) + 6 }}
         >
-          {projection !== null && agentPanel && failure ? (
-            <FailureCard failure={failure} stale onRetry={retry} />
+          {agentPanel && failure ? (
+            <FailureCard failure={failure} stale={projection !== null} onRetry={retry} />
           ) : null}
           <LinkedThreadComposer
             label={label}

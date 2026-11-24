@@ -1,17 +1,54 @@
-import type {
+import {
+  AuthOrchestrationReadScope,
+  authScopeRequiredResponse,
+  EnvironmentAuthorizationError,
   EnvironmentId,
+  ORCHESTRATION_V2_WS_METHODS,
+  PeerLinkThreadReadError,
   ThreadId,
-  ThreadTaskKey,
-  ThreadTaskRequestId,
-  ThreadTaskRowSelectionV1,
-  ThreadTasksAvailability,
-  ThreadTasksFrameV1,
-  ThreadTasksRowV1,
-  ThreadTasksSourceV1,
-  ThreadTasksStopAllV1,
-  ThreadTaskStopSummaryV1,
+  ThreadTasksError,
+  WS_METHODS,
+  type ApplyThreadTaskActionInputV1,
+  type ApplyThreadTaskActionResultV1,
+  type GetThreadTaskStopInputV1,
+  type NodeId,
+  type RunId,
+  type ThreadTaskAction,
+  type ThreadTaskGeneration,
+  type ThreadTaskKey,
+  type ThreadTaskLocator,
+  type ThreadTaskRequestId,
+  type ThreadTaskRowSelectionV1,
+  type ThreadTaskSelectionV1,
+  type ThreadTasksAvailability,
+  type ThreadTasksFrameV1,
+  type ThreadTasksRowV1,
+  type ThreadTasksSourceV1,
+  type ThreadTasksStopAllV1,
+  type ThreadTaskStopSummaryV1,
 } from "@t3tools/contracts";
 import { queuedRunsInDeliveryOrder } from "@t3tools/shared/queuedRunOrder";
+import * as Cause from "effect/Cause";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import type { RpcClientError } from "effect/rpc";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import type { EnvironmentRegistry } from "../connection/registry.ts";
+import { EnvironmentSupervisor } from "../connection/supervisor.ts";
+import {
+  EnvironmentRpcUnavailableError,
+  isRpcClientError,
+  requestInSession,
+  subscribeInSession,
+  subscriptionRetryDelay,
+} from "../rpc/client.ts";
+import type { RpcSession } from "../rpc/session.ts";
+import { followStreamInEnvironment } from "./environmentStreams.ts";
+import { createEnvironmentQueryAtomFamily, createThreadTaskActionCommand } from "./runtime.ts";
 import { reuseUnchanged } from "./serverConfigProjection.ts";
 
 type Owner = {
@@ -357,4 +394,1296 @@ export function selectThreadTaskAction(
     (row.sourceKey === undefined || cut.sources.get(row.sourceKey)?.availability === "complete")
     ? { ...owner, selection: row.control }
     : null;
+}
+
+/** @public */
+export type ThreadTasksView = ReturnType<typeof selectThreadTasks>;
+
+/** @public Immutable request identity kept while the first server reply is ambiguous. */
+export interface ThreadTaskCapturedRequest {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly selection: ThreadTaskSelectionV1;
+  readonly requestId: ThreadTaskRequestId;
+}
+
+/** @public */
+export type ThreadTaskActionFeedback =
+  | {
+      readonly kind: "receipt";
+      readonly receipt: ThreadTaskStopSummaryV1;
+      readonly selection?: ThreadTaskSelectionV1;
+    }
+  | {
+      readonly kind: "ambiguous";
+      readonly request: ThreadTaskCapturedRequest;
+      readonly reason: string | null;
+    }
+  | {
+      readonly kind: "error";
+      readonly reason: string | null;
+      readonly retryable?: boolean;
+      readonly selection?: ThreadTaskSelectionV1;
+    };
+
+/** @public Classification of an action RPC error into ambiguous transport loss vs definite server failure. */
+export type ThreadTaskActionErrorClassification =
+  | { readonly kind: "ambiguous"; readonly reason: string | null }
+  | { readonly kind: "definite"; readonly reason: string | null; readonly retryable: boolean };
+
+/** @public Recovery command for an ambiguous reply (same UUID) or definite retryable failure (new UUID, original generation). */
+export type ThreadTaskRetryAction =
+  | {
+      readonly mode: "replay";
+      readonly requestId: ThreadTaskRequestId;
+      readonly selection: ThreadTaskSelectionV1;
+    }
+  | {
+      readonly mode: "new-request";
+      readonly selection: ThreadTaskSelectionV1;
+    };
+
+/** @public Classifies an `applyThreadTaskAction` error as ambiguous (reply lost) vs definite. */
+export function classifyThreadTaskActionError(error: unknown): ThreadTaskActionErrorClassification {
+  if (isEnvironmentAuthorizationError(error)) {
+    return { kind: "definite", reason: "permission_denied", retryable: false };
+  }
+  if (isThreadTasksError(error)) {
+    return {
+      kind: "definite",
+      reason: error.reason,
+      retryable: error.reason === "unavailable" || error.reason === "request_conflict",
+    };
+  }
+  return { kind: "ambiguous", reason: "unavailable" };
+}
+
+/** @public Resolves safe retry recovery for a captured generation without retargeting a newer generation. */
+export function resolveThreadTaskRetryAction(input: {
+  readonly capturedSelection: ThreadTaskSelectionV1 | null;
+  readonly feedback: ThreadTaskActionFeedback | null;
+  readonly rowOutcome: ThreadTasksRowV1["stop"] extends { readonly outcome: infer O } | undefined
+    ? O | null
+    : never;
+}): ThreadTaskRetryAction | null {
+  const { capturedSelection, feedback, rowOutcome } = input;
+  if (feedback?.kind === "ambiguous") {
+    return {
+      mode: "replay",
+      requestId: feedback.request.requestId,
+      selection: feedback.request.selection,
+    };
+  }
+  if (rowOutcome !== null) {
+    if (rowOutcome.state === "failed" && rowOutcome.retryable && capturedSelection !== null) {
+      return { mode: "new-request", selection: capturedSelection };
+    }
+    return null;
+  }
+  if (feedback?.kind === "error") {
+    if (feedback.retryable !== true) return null;
+    const selection = feedback.selection ?? capturedSelection;
+    return selection === null ? null : { mode: "new-request", selection };
+  }
+  if (feedback?.kind === "receipt") {
+    const status = classifyThreadTaskStopSummary(feedback.receipt);
+    if (
+      status === "failed" &&
+      feedback.receipt.totals.refused === 0 &&
+      feedback.receipt.totals.unsupported === 0
+    ) {
+      const selection = feedback.selection ?? capturedSelection;
+      return selection === null ? null : { mode: "new-request", selection };
+    }
+    return null;
+  }
+  return null;
+}
+
+/** @public */
+export type ThreadTaskStopSummaryStatus =
+  | "empty"
+  | "outstanding"
+  | "accepted"
+  | "failed"
+  | "refused"
+  | "unsupported"
+  | "ended"
+  | "confirmed";
+
+/** @public Key scoping pending state and local receipt feedback to one destination, row generation and action. */
+export function threadTaskRowPendingKey(
+  environmentId: EnvironmentId,
+  selection: Pick<ThreadTaskRowSelectionV1, "action" | "expectedGeneration">,
+): string {
+  return `row:${environmentId}:${selection.expectedGeneration}:${selection.action}`;
+}
+
+/** @public */
+export function threadTaskStopAllPendingKey(
+  environmentId: EnvironmentId,
+  actionSetStamp: string,
+): string {
+  return `all:${environmentId}:${actionSetStamp}`;
+}
+
+/** @public */
+export function threadTaskSelectionPendingKey(
+  environmentId: EnvironmentId,
+  selection: ThreadTaskSelectionV1,
+): string {
+  return selection.kind === "all"
+    ? threadTaskStopAllPendingKey(environmentId, selection.actionSetStamp)
+    : threadTaskRowPendingKey(environmentId, selection);
+}
+
+const NO_PENDING_ATOM = Atom.make(false).pipe(Atom.withLabel("thread-tasks:pending:none"));
+const NO_FEEDBACK_ATOM = Atom.make<ThreadTaskActionFeedback | null>(null).pipe(
+  Atom.withLabel("thread-tasks:feedback:none"),
+);
+
+/** @public */
+export function createThreadTaskPendingStore() {
+  const pendingKeysAtom = Atom.make<ReadonlySet<string>>(new Set<string>()).pipe(
+    Atom.keepAlive,
+    Atom.withLabel("thread-tasks:pending-keys"),
+  );
+  const feedbackByKeyAtom = Atom.make<ReadonlyMap<string, ThreadTaskActionFeedback>>(
+    new Map<string, ThreadTaskActionFeedback>(),
+  ).pipe(Atom.keepAlive, Atom.withLabel("thread-tasks:feedback-by-key"));
+
+  const pendingForKey = Atom.family((key: string) =>
+    Atom.make((get) => get(pendingKeysAtom).has(key)).pipe(
+      Atom.setIdleTTL(0),
+      Atom.withLabel(`thread-tasks:pending:${key}`),
+    ),
+  );
+  const feedbackForKey = Atom.family((key: string) =>
+    Atom.make((get) => get(feedbackByKeyAtom).get(key) ?? null).pipe(
+      Atom.setIdleTTL(0),
+      Atom.withLabel(`thread-tasks:feedback:${key}`),
+    ),
+  );
+
+  return {
+    isPendingAtom: (key: string | null): Atom.Atom<boolean> =>
+      key === null ? NO_PENDING_ATOM : pendingForKey(key),
+    feedbackAtom: (key: string | null): Atom.Atom<ThreadTaskActionFeedback | null> =>
+      key === null ? NO_FEEDBACK_ATOM : feedbackForKey(key),
+    begin: (registry: AtomRegistry.AtomRegistry, key: string) => {
+      const current = registry.get(pendingKeysAtom);
+      if (!current.has(key)) {
+        const next = new Set(current);
+        next.add(key);
+        registry.set(pendingKeysAtom, next);
+      }
+      const feedback = registry.get(feedbackByKeyAtom);
+      if (feedback.has(key)) {
+        const next = new Map(feedback);
+        next.delete(key);
+        registry.set(feedbackByKeyAtom, next);
+      }
+    },
+    finish: (
+      registry: AtomRegistry.AtomRegistry,
+      key: string,
+      feedback?: ThreadTaskActionFeedback,
+    ) => {
+      const current = registry.get(pendingKeysAtom);
+      if (current.has(key)) {
+        const next = new Set(current);
+        next.delete(key);
+        registry.set(pendingKeysAtom, next);
+      }
+      if (feedback !== undefined) {
+        const next = new Map(registry.get(feedbackByKeyAtom));
+        next.set(key, feedback);
+        registry.set(feedbackByKeyAtom, next);
+      }
+    },
+    clear: (registry: AtomRegistry.AtomRegistry, key: string) => {
+      const current = registry.get(pendingKeysAtom);
+      if (current.has(key)) {
+        const next = new Set(current);
+        next.delete(key);
+        registry.set(pendingKeysAtom, next);
+      }
+      const feedback = registry.get(feedbackByKeyAtom);
+      if (feedback.has(key)) {
+        const next = new Map(feedback);
+        next.delete(key);
+        registry.set(feedbackByKeyAtom, next);
+      }
+    },
+    clearEnvironment: (
+      registry: AtomRegistry.AtomRegistry,
+      environmentId: EnvironmentId,
+      options?: { readonly preserveAmbiguous?: boolean },
+    ) => {
+      const preserveAmbiguous = options?.preserveAmbiguous === true;
+      const rowPrefix = `row:${environmentId}:`;
+      const allPrefix = `all:${environmentId}:`;
+      const matches = (key: string) => key.startsWith(rowPrefix) || key.startsWith(allPrefix);
+      const current = registry.get(pendingKeysAtom);
+      if ([...current].some(matches)) {
+        const next = new Set(current);
+        for (const key of current) {
+          if (matches(key)) next.delete(key);
+        }
+        registry.set(pendingKeysAtom, next);
+      }
+      const feedback = registry.get(feedbackByKeyAtom);
+      if (
+        [...feedback.entries()].some(
+          ([key, entry]) => matches(key) && (!preserveAmbiguous || entry.kind !== "ambiguous"),
+        )
+      ) {
+        const next = new Map(feedback);
+        for (const [key, entry] of feedback.entries()) {
+          if (matches(key) && (!preserveAmbiguous || entry.kind !== "ambiguous")) {
+            next.delete(key);
+          }
+        }
+        registry.set(feedbackByKeyAtom, next);
+      }
+    },
+    ambiguousForThread: (
+      registry: AtomRegistry.AtomRegistry,
+      environmentId: EnvironmentId,
+      threadId: ThreadId,
+    ): ReadonlyArray<{ readonly key: string; readonly request: ThreadTaskCapturedRequest }> => {
+      const pending = registry.get(pendingKeysAtom);
+      const result: Array<{ readonly key: string; readonly request: ThreadTaskCapturedRequest }> =
+        [];
+      for (const [key, entry] of registry.get(feedbackByKeyAtom).entries()) {
+        if (
+          entry.kind === "ambiguous" &&
+          !pending.has(key) &&
+          entry.request.environmentId === environmentId &&
+          entry.request.threadId === threadId
+        ) {
+          result.push({ key, request: entry.request });
+        }
+      }
+      return result;
+    },
+    resolveRequestId: (
+      registry: AtomRegistry.AtomRegistry,
+      key: string,
+      target: {
+        readonly environmentId: EnvironmentId;
+        readonly threadId: ThreadId;
+        readonly selection: ThreadTaskSelectionV1;
+      },
+      createId: () => ThreadTaskRequestId,
+    ): ThreadTaskRequestId => {
+      const existing = registry.get(feedbackByKeyAtom).get(key);
+      if (
+        existing?.kind === "ambiguous" &&
+        existing.request.environmentId === target.environmentId &&
+        existing.request.threadId === target.threadId &&
+        JSON.stringify(existing.request.selection) === JSON.stringify(target.selection)
+      ) {
+        return existing.request.requestId;
+      }
+      return createId();
+    },
+    reset: (registry: AtomRegistry.AtomRegistry) => {
+      registry.set(pendingKeysAtom, new Set());
+      registry.set(feedbackByKeyAtom, new Map());
+    },
+  };
+}
+
+/** @public Whether the current Tasks cut retains authorized read access to the owner thread. */
+export function hasThreadTasksReadAccess(state: ThreadTasksState): boolean {
+  return (
+    state.owner !== null &&
+    state.cut !== null &&
+    state.cut.ownerAvailability === "complete" &&
+    (state.sync.kind !== "unavailable" ||
+      state.sync.reason === "offline" ||
+      state.sync.reason === "incomplete")
+  );
+}
+
+/** @public Whether receipt history/target paging is currently authorized on the direct cut. */
+export function canPageThreadTaskReceipts(state: ThreadTasksState): boolean {
+  return state.mode === "direct" && state.sync.kind === "ready" && hasThreadTasksReadAccess(state);
+}
+
+/**
+ * @public Identity key for the current authorized Tasks read session, owner, epoch, and source access.
+ * Returns `null` whenever owner read access is absent or revoked.
+ */
+export function threadTasksReadAuthorityKey(state: ThreadTasksState): string | null {
+  if (!hasThreadTasksReadAccess(state) || state.owner === null || state.cut === null) {
+    return null;
+  }
+  const sourceAccess = [...state.cut.sources.values()]
+    .map((source) => `${source.key}:${source.availability}`)
+    .sort()
+    .join(",");
+  return [
+    state.mode,
+    state.owner.environmentId,
+    state.owner.threadId,
+    state.connectionId ?? "",
+    state.cut.epoch,
+    sourceAccess,
+  ].join("|");
+}
+
+/** @public */
+export type ThreadTaskPendingStore = ReturnType<typeof createThreadTaskPendingStore>;
+
+/** @public Shared pending-stop store synchronizing panel and retained exact controls. */
+export const sharedThreadTaskPendingStore = createThreadTaskPendingStore();
+
+function allViewRows(
+  view: Pick<ThreadTasksView, "rows" | "childrenByParent">,
+): ReadonlyArray<ThreadTasksRowV1> {
+  if (view.childrenByParent.size === 0) return view.rows;
+  const rows: ThreadTasksRowV1[] = [...view.rows];
+  for (const children of view.childrenByParent.values()) {
+    rows.push(...children);
+  }
+  return rows;
+}
+
+/** @public Subtype and ownership classification for correlating retained subagent controls. */
+export type ThreadTaskSubagentTargetSubtype =
+  | { readonly kind: "native"; readonly work: "subagent" | "workflow" }
+  | { readonly kind: "delegate"; readonly ownership: "local" | "remote" };
+
+function matchesSubagentSubtype(
+  row: ThreadTasksRowV1,
+  subtype: ThreadTaskSubagentTargetSubtype,
+): boolean {
+  if (subtype.kind === "native") {
+    return row.kind === "native" && row.work === subtype.work;
+  }
+  return row.kind === "delegate";
+}
+
+function matchesSubagentAction(
+  action: ThreadTaskAction,
+  subtype: ThreadTaskSubagentTargetSubtype,
+): boolean {
+  if (subtype.kind === "native") {
+    return subtype.work === "workflow" ? action === "stopWorkflow" : action === "stopNativeChild";
+  }
+  if (subtype.ownership === "remote") {
+    return (
+      action === "removeQueuedRemoteDelegate" ||
+      action === "cancelRemoteDelegateStart" ||
+      action === "interruptRemoteDelegatedTurn"
+    );
+  }
+  return (
+    action === "removeQueuedDelegate" ||
+    action === "cancelDelegateStart" ||
+    action === "interruptDelegatedTurn"
+  );
+}
+
+/** @public Correlates a retained subagent or workflow control to its Tasks row via `subagent` identity first. */
+export function findThreadTaskRowForSubagent(
+  view: Pick<ThreadTasksView, "rows" | "childrenByParent">,
+  taskId: NodeId,
+  subtype?: ThreadTaskSubagentTargetSubtype,
+): ThreadTasksRowV1 | null {
+  const rows =
+    subtype === undefined
+      ? allViewRows(view)
+      : allViewRows(view).filter((row) => matchesSubagentSubtype(row, subtype));
+  return (
+    rows.find(
+      (row) =>
+        "subagent" in row && row.subagent?.kind === "subagent" && row.subagent.taskId === taskId,
+    ) ??
+    rows.find(
+      (row) =>
+        row.control.kind === "row" &&
+        row.control.locator.kind === "subagent" &&
+        row.control.locator.taskId === taskId,
+    ) ??
+    rows.find((row) => row.navigation?.kind === "subagent" && row.navigation.taskId === taskId) ??
+    null
+  );
+}
+
+/** @public Correlates an unresponsive Force banner to its captured `forceStop` row for an explicit run ID. */
+export function findThreadTaskRowForForceStop(
+  view: Pick<ThreadTasksView, "rows" | "childrenByParent">,
+  runId: RunId | undefined,
+): ThreadTasksRowV1 | null {
+  if (runId === undefined) return null;
+  return (
+    allViewRows(view).find(
+      (row) =>
+        row.kind === "run" &&
+        row.control.kind === "row" &&
+        row.control.action === "forceStop" &&
+        row.control.locator.kind === "run" &&
+        row.control.locator.runId === runId,
+    ) ?? null
+  );
+}
+
+/** @public Verified exact action paired with the authoritative row it came from. */
+export type ThreadTaskExactActionResolution = Owner & {
+  readonly row: ThreadTasksRowV1;
+  readonly selection: ThreadTaskRowSelectionV1;
+};
+
+/**
+ * @public Resolves an exact retained subagent/workflow action only when owner, subtype,
+ * and same-observation `expectedGeneration` all match the live Tasks cut.
+ */
+export function resolveExactSubagentTaskAction(
+  state: ThreadTasksState,
+  input: {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly taskId: NodeId;
+    readonly subtype: ThreadTaskSubagentTargetSubtype;
+    readonly provenGeneration: ThreadTaskGeneration | null | undefined;
+  },
+): ThreadTaskExactActionResolution | null {
+  if (input.provenGeneration == null) return null;
+  if (
+    state.owner === null ||
+    state.owner.environmentId !== input.environmentId ||
+    state.owner.threadId !== input.threadId
+  ) {
+    return null;
+  }
+  const row = findThreadTaskRowForSubagent(selectThreadTasks(state), input.taskId, input.subtype);
+  if (row === null) return null;
+  const selected = selectThreadTaskAction(state, row.key);
+  if (selected === null) return null;
+  if (
+    selected.selection.locator.kind !== "subagent" ||
+    selected.selection.locator.taskId !== input.taskId
+  ) {
+    return null;
+  }
+  if (!matchesSubagentAction(selected.selection.action, input.subtype)) return null;
+  if (selected.selection.expectedGeneration !== input.provenGeneration) return null;
+  return { ...selected, row };
+}
+
+/**
+ * @public Resolves an exact retained Force stop action only when owner, run ID,
+ * and same-observation attempt `expectedGeneration` all match the live Tasks cut.
+ */
+export function resolveExactForceStopTaskAction(
+  state: ThreadTasksState,
+  input: {
+    readonly environmentId: EnvironmentId;
+    readonly threadId: ThreadId;
+    readonly runId: RunId | undefined;
+    readonly provenGeneration: ThreadTaskGeneration | null | undefined;
+  },
+): ThreadTaskExactActionResolution | null {
+  if (input.runId === undefined || input.provenGeneration == null) return null;
+  if (
+    state.owner === null ||
+    state.owner.environmentId !== input.environmentId ||
+    state.owner.threadId !== input.threadId
+  ) {
+    return null;
+  }
+  const row = findThreadTaskRowForForceStop(selectThreadTasks(state), input.runId);
+  if (row === null) return null;
+  const selected = selectThreadTaskAction(state, row.key);
+  if (selected === null) return null;
+  if (
+    selected.selection.action !== "forceStop" ||
+    selected.selection.locator.kind !== "run" ||
+    selected.selection.locator.runId !== input.runId
+  ) {
+    return null;
+  }
+  if (selected.selection.expectedGeneration !== input.provenGeneration) return null;
+  return { ...selected, row };
+}
+
+/** @public */
+export function classifyThreadTaskStopSummary(
+  receipt: Pick<ThreadTaskStopSummaryV1, "totals">,
+): ThreadTaskStopSummaryStatus {
+  const { totals } = receipt;
+  const total =
+    totals.accepted +
+    totals.outstanding +
+    totals.confirmed +
+    totals.ended +
+    totals.refused +
+    totals.unsupported +
+    totals.failed;
+  if (total === 0) return "empty";
+  if (totals.outstanding > 0) return "outstanding";
+  if (totals.accepted > 0) return "accepted";
+  if (totals.failed > 0) return "failed";
+  if (totals.refused > 0) return "refused";
+  if (totals.unsupported > 0) return "unsupported";
+  if (totals.ended > 0 && totals.confirmed === 0) return "ended";
+  return "confirmed";
+}
+
+/** @public Returns the newest authoritative receipt for an operation from the live cut when available. */
+export function resolveLatestThreadTaskReceipt(
+  receipts: ReadonlyMap<ThreadTaskRequestId, ThreadTaskStopSummaryV1>,
+  localReceipt: ThreadTaskStopSummaryV1,
+): ThreadTaskStopSummaryV1 {
+  const live = receipts.get(localReceipt.operationId);
+  return live !== undefined && live.revision > localReceipt.revision ? live : localReceipt;
+}
+
+/** @public */
+export function reduceThreadTasksFixture(
+  fixture: {
+    readonly owner: Owner;
+    readonly mode: Mode;
+    readonly frames: ReadonlyArray<ThreadTasksFrameV1>;
+  },
+  connectionId = "fixture",
+): ThreadTasksState {
+  const connected = reduceThreadTasks(initialThreadTasksState, {
+    kind: "connect",
+    connectionId,
+    owner: fixture.owner,
+    mode: fixture.mode,
+  });
+  return fixture.frames.reduce(
+    (state, frame) => reduceThreadTasks(state, { kind: "frame", connectionId, frame }),
+    connected,
+  );
+}
+
+/** @public */
+export function canonicalThreadTaskTargets(
+  targets: ReadonlyArray<ThreadTaskLocator>,
+): ReadonlyArray<ThreadTaskLocator> {
+  const byKey = new Map<string, ThreadTaskLocator>();
+  for (const target of targets) {
+    byKey.set(JSON.stringify(target), target);
+  }
+  return [...byKey.entries()]
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    .slice(0, 16)
+    .map(([, target]) => target);
+}
+
+/** @public Batches up to 16 canonical live locators from visible retained rows into one targeted subscription. */
+export function selectVisibleThreadTaskLocators<T>(
+  items: ReadonlyArray<T>,
+  visibleIds: ReadonlySet<string> | null,
+  getId: (item: T) => string,
+  toLocator: (item: T) => ThreadTaskLocator | null,
+  limit = 16,
+): ReadonlyArray<ThreadTaskLocator> {
+  const cap = Math.max(0, Math.min(16, limit));
+  if (cap === 0) return [];
+  const locators: Array<ThreadTaskLocator> = [];
+  for (const item of items) {
+    if (visibleIds !== null && !visibleIds.has(getId(item))) continue;
+    const locator = toLocator(item);
+    if (locator !== null) locators.push(locator);
+    if (visibleIds === null && locators.length >= cap) break;
+  }
+  return canonicalThreadTaskTargets(locators).slice(0, cap);
+}
+
+const isEnvironmentAuthorizationError = Schema.is(EnvironmentAuthorizationError);
+const isThreadTasksError = Schema.is(ThreadTasksError);
+const isPeerLinkThreadReadError = Schema.is(PeerLinkThreadReadError);
+
+function unavailableReasonFromCause(cause: Cause.Cause<unknown>): Unavailable {
+  const error = Cause.squash(cause);
+  if (isEnvironmentAuthorizationError(error)) return "permission_denied";
+  if (isThreadTasksError(error)) {
+    switch (error.reason) {
+      case "unsupported":
+      case "incompatible":
+        return "unsupported";
+      case "thread_not_found":
+        return "not_found";
+      case "unavailable":
+      case "request_conflict":
+      case "receipt_not_found":
+        return "incomplete";
+    }
+  }
+  if (isPeerLinkThreadReadError(error)) {
+    switch (error.reason) {
+      case "expired":
+        return "expired";
+      case "rejected":
+      case "disabled":
+        return "permission_denied";
+      case "unreachable":
+        return "offline";
+      case "thread_not_found":
+      case "unknown_link":
+        return "not_found";
+      case "incompatible":
+        return "unsupported";
+    }
+  }
+  if (isRpcClientError(error)) return "offline";
+  return "incomplete";
+}
+
+const MAX_TASKS_STREAM_RETRIES = 3;
+const TASKS_STREAM_RETRY_DELAY = Duration.millis(250);
+
+function isChunkDecodeDefect(cause: Cause.Cause<unknown>): boolean {
+  return (
+    cause.reasons.length > 0 &&
+    cause.reasons.every((reason) => reason._tag === "Die" && Schema.isSchemaError(reason.defect))
+  );
+}
+
+function isTransportFailure(cause: Cause.Cause<unknown>): boolean {
+  return (
+    cause.reasons.length > 0 &&
+    cause.reasons.every((reason) => reason._tag === "Fail" && isRpcClientError(reason.error))
+  );
+}
+
+function checkSessionReadAccess(
+  supervisor: EnvironmentSupervisor["Service"],
+): Effect.Effect<boolean> {
+  if (supervisor.target?._tag !== "TeamHostConnectionTarget" || supervisor.prepared === undefined) {
+    return Effect.succeed(true);
+  }
+  return SubscriptionRef.get(supervisor.prepared).pipe(
+    Effect.flatMap((prepared) => {
+      const authorization = Option.getOrUndefined(prepared)?.httpAuthorization;
+      if (authorization?._tag !== "TeamHost") return Effect.succeed(false);
+      if (!authorization.permissions.includes(AuthOrchestrationReadScope)) {
+        return Effect.succeed(false);
+      }
+      return Effect.isSuccess(authorization.valid);
+    }),
+  );
+}
+
+function reduceTasksStream(input: {
+  readonly mode: Mode;
+  readonly owner: Owner;
+  readonly subscribeEnvironmentId: EnvironmentId;
+  readonly capability: "threadTasksV1" | "peerThreadTasksRelayV1";
+  readonly openSessionStream: (
+    session: RpcSession,
+  ) => Stream.Stream<ThreadTasksFrameV1, unknown, EnvironmentSupervisor>;
+  readonly onSessionChange?: () => Effect.Effect<void>;
+  readonly onAuthorityReset?: () => Effect.Effect<void>;
+  readonly onReadyCut?: (
+    cut: Cut,
+    session: RpcSession,
+  ) => Effect.Effect<void, never, EnvironmentSupervisor>;
+}): Stream.Stream<ThreadTasksState, never, EnvironmentRegistry> {
+  const states: Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> = Stream.unwrap(
+    Effect.gen(function* () {
+      const supervisor = yield* EnvironmentSupervisor;
+      let connectionSeq = 0;
+      let lastConnectionId: string | null = null;
+      let lastSession: RpcSession | null = null;
+      let currentState = initialThreadTasksState;
+
+      const apply = (event: ThreadTasksEvent): ThreadTasksState => {
+        currentState = reduceThreadTasks(currentState, event);
+        return currentState;
+      };
+      const resetSession = () =>
+        (input.onSessionChange ?? input.onAuthorityReset)?.() ?? Effect.void;
+      const resetAuthority = () => input.onAuthorityReset?.() ?? Effect.void;
+
+      const sessionChanges =
+        supervisor.prepared !== undefined && supervisor.target?._tag === "TeamHostConnectionTarget"
+          ? SubscriptionRef.changes(supervisor.session).pipe(
+              Stream.zipLatest(SubscriptionRef.changes(supervisor.prepared)),
+              Stream.map(([session]) => session),
+            )
+          : SubscriptionRef.changes(supervisor.session);
+
+      return sessionChanges.pipe(
+        Stream.switchMap(
+          Option.match({
+            onNone: (): Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> =>
+              Stream.suspend(() => {
+                if (lastConnectionId === null) {
+                  const connectionId = `offline:${++connectionSeq}`;
+                  lastConnectionId = connectionId;
+                  return Stream.fromIterable([
+                    apply({
+                      kind: "connect",
+                      connectionId,
+                      owner: input.owner,
+                      mode: input.mode,
+                      retainCut: true,
+                    }),
+                    apply({ kind: "unavailable", connectionId, reason: "offline" }),
+                  ]);
+                }
+                return Stream.succeed(
+                  apply({ kind: "unavailable", connectionId: lastConnectionId, reason: "offline" }),
+                );
+              }),
+            onSome: (session): Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> => {
+              const runAttempt = (
+                attempt: number,
+              ): Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> =>
+                Stream.suspend(() => {
+                  const connectionId = `${input.mode}:${++connectionSeq}`;
+                  lastConnectionId = connectionId;
+                  let retryReason: Unavailable | null = null;
+                  let sawTerminalError = false;
+
+                  const connectStep = Stream.sync(() =>
+                    apply({
+                      kind: "connect",
+                      connectionId,
+                      owner: input.owner,
+                      mode: input.mode,
+                      retainCut: true,
+                    }),
+                  );
+
+                  const framesStep = input.openSessionStream(session).pipe(
+                    Stream.map((frame) => apply({ kind: "frame", connectionId, frame })),
+                    Stream.tap((next) =>
+                      next.connectionId === connectionId &&
+                      next.sync.kind === "ready" &&
+                      next.cut !== null &&
+                      next.cut.ownerAvailability === "complete" &&
+                      input.onReadyCut !== undefined
+                        ? input.onReadyCut(next.cut, session)
+                        : Effect.void,
+                    ),
+                    Stream.takeUntil((next) => {
+                      if (
+                        next.connectionId === connectionId &&
+                        next.sync.kind === "unavailable" &&
+                        next.sync.reason === "incomplete"
+                      ) {
+                        retryReason = "incomplete";
+                        return true;
+                      }
+                      return false;
+                    }),
+                    Stream.catchCause((cause) => {
+                      if (isChunkDecodeDefect(cause)) {
+                        retryReason = "incomplete";
+                        return Stream.succeed(
+                          apply({ kind: "unavailable", connectionId, reason: "incomplete" }),
+                        );
+                      }
+                      if (isTransportFailure(cause)) {
+                        retryReason = "offline";
+                        return Stream.succeed(
+                          apply({ kind: "unavailable", connectionId, reason: "offline" }),
+                        );
+                      }
+                      sawTerminalError = true;
+                      const terminalReason = unavailableReasonFromCause(cause);
+                      const terminalState = apply({
+                        kind: "unavailable",
+                        connectionId,
+                        reason: terminalReason,
+                      });
+                      if (terminalReason !== "offline" && terminalReason !== "incomplete") {
+                        return Stream.fromEffect(resetAuthority()).pipe(
+                          Stream.drain,
+                          Stream.concat(Stream.succeed(terminalState)),
+                        );
+                      }
+                      return Stream.succeed(terminalState);
+                    }),
+                  );
+
+                  const afterAttempt = Stream.suspend(() => {
+                    if (sawTerminalError) return Stream.empty;
+                    // A stream that ended mid-transfer without ready is an incomplete cut.
+                    let emitMissingReady: Stream.Stream<
+                      ThreadTasksState,
+                      never,
+                      EnvironmentSupervisor
+                    > = Stream.empty;
+                    if (
+                      retryReason === null &&
+                      currentState.connectionId === connectionId &&
+                      currentState.sync.kind === "receiving"
+                    ) {
+                      retryReason = "incomplete";
+                      emitMissingReady = Stream.succeed(
+                        apply({ kind: "unavailable", connectionId, reason: "incomplete" }),
+                      );
+                    }
+                    if (retryReason === null || attempt >= MAX_TASKS_STREAM_RETRIES) {
+                      return emitMissingReady;
+                    }
+                    const delay = subscriptionRetryDelay(TASKS_STREAM_RETRY_DELAY, attempt);
+                    return emitMissingReady.pipe(
+                      Stream.concat(
+                        Stream.fromEffect(Effect.sleep(delay)).pipe(
+                          Stream.drain,
+                          Stream.concat(runAttempt(attempt + 1)),
+                        ),
+                      ),
+                    );
+                  });
+
+                  return connectStep.pipe(Stream.concat(framesStep), Stream.concat(afterAttempt));
+                });
+
+              return Stream.unwrap(
+                Effect.gen(function* () {
+                  if (lastSession !== null && lastSession !== session) {
+                    yield* resetSession();
+                  }
+                  lastSession = session;
+                  const hasReadAccess = yield* checkSessionReadAccess(supervisor);
+                  if (!hasReadAccess) {
+                    yield* resetAuthority();
+                    const connectionId = `${input.mode}:${++connectionSeq}`;
+                    lastConnectionId = connectionId;
+                    return Stream.fromIterable([
+                      apply({
+                        kind: "connect",
+                        connectionId,
+                        owner: input.owner,
+                        mode: input.mode,
+                        retainCut: false,
+                      }),
+                      apply({ kind: "unavailable", connectionId, reason: "permission_denied" }),
+                    ]);
+                  }
+                  const config = yield* session.initialConfig;
+                  if (config.environment.capabilities[input.capability] !== true) {
+                    yield* resetAuthority();
+                    const connectionId = `${input.mode}:${++connectionSeq}`;
+                    lastConnectionId = connectionId;
+                    return Stream.fromIterable([
+                      apply({
+                        kind: "connect",
+                        connectionId,
+                        owner: input.owner,
+                        mode: input.mode,
+                        retainCut: false,
+                      }),
+                      apply({ kind: "unavailable", connectionId, reason: "unsupported" }),
+                    ]);
+                  }
+                  return runAttempt(0);
+                }).pipe(
+                  Effect.catchCause((cause) =>
+                    Effect.sync(
+                      (): Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> => {
+                        const connectionId = `${input.mode}:${++connectionSeq}`;
+                        lastConnectionId = connectionId;
+                        return Stream.fromIterable([
+                          apply({
+                            kind: "connect",
+                            connectionId,
+                            owner: input.owner,
+                            mode: input.mode,
+                            retainCut: true,
+                          }),
+                          apply({
+                            kind: "unavailable",
+                            connectionId,
+                            reason: unavailableReasonFromCause(cause),
+                          }),
+                        ]);
+                      },
+                    ),
+                  ),
+                ),
+              );
+            },
+          }),
+        ),
+      );
+    }),
+  );
+  return followStreamInEnvironment(input.subscribeEnvironmentId, states);
+}
+
+type ThreadTaskReplayError =
+  | ThreadTasksError
+  | EnvironmentAuthorizationError
+  | EnvironmentRpcUnavailableError
+  | RpcClientError.RpcClientError
+  | Error;
+
+/** @public Capability-gated Tasks subscription, receipt page, and guarded action bindings shared by clients. */
+export function createThreadTasksEnvironmentAtoms<R, E>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
+  options?: {
+    readonly pendingStore?: ThreadTaskPendingStore;
+    readonly replayAction?: (
+      registry: AtomRegistry.AtomRegistry,
+      target: {
+        readonly environmentId: EnvironmentId;
+        readonly input: ApplyThreadTaskActionInputV1;
+      },
+      session: RpcSession,
+    ) => Effect.Effect<ApplyThreadTaskActionResultV1, ThreadTaskReplayError>;
+  },
+) {
+  const pendingStore = options?.pendingStore ?? sharedThreadTaskPendingStore;
+  const applyAction = createThreadTaskActionCommand(runtime);
+  const executeReplay =
+    options?.replayAction ??
+    ((
+      registry: AtomRegistry.AtomRegistry,
+      target: {
+        readonly environmentId: EnvironmentId;
+        readonly input: ApplyThreadTaskActionInputV1;
+      },
+    ) => applyAction.run(registry, target));
+  const reconcileAmbiguous = Effect.fn("threadTasks.reconcileAmbiguous")(function* (
+    registry: AtomRegistry.AtomRegistry,
+    ownerEnvId: EnvironmentId,
+    ownerThreadId: ThreadId,
+    cut: Cut,
+    session: RpcSession,
+  ) {
+    const pending = pendingStore.ambiguousForThread(registry, ownerEnvId, ownerThreadId);
+    if (pending.length === 0) return;
+    for (const { key, request } of pending) {
+      const existingReceipt = cut.receipts.get(request.requestId);
+      if (existingReceipt !== undefined) {
+        pendingStore.finish(registry, key, {
+          kind: "receipt",
+          receipt: existingReceipt,
+          selection: request.selection,
+        });
+        continue;
+      }
+      const replayInput: ApplyThreadTaskActionInputV1 = {
+        threadId: request.threadId,
+        requestId: request.requestId,
+        selection: request.selection,
+      };
+      yield* Effect.gen(function* () {
+        const config = yield* session.initialConfig;
+        if (config.environment.capabilities.threadTaskActionsV1 !== true) {
+          return;
+        }
+        pendingStore.begin(registry, key);
+        const result = yield* executeReplay(
+          registry,
+          { environmentId: ownerEnvId, input: replayInput },
+          session,
+        );
+        pendingStore.finish(registry, key, {
+          kind: "receipt",
+          receipt: result.receipt,
+          selection: request.selection,
+        });
+      }).pipe(
+        Effect.catchCause((cause) =>
+          Effect.sync(() => {
+            if (Cause.hasInterruptsOnly(cause)) {
+              pendingStore.finish(registry, key, {
+                kind: "ambiguous",
+                request,
+                reason: "unavailable",
+              });
+              return;
+            }
+            const classified = classifyThreadTaskActionError(Cause.squash(cause));
+            if (classified.kind === "ambiguous") {
+              pendingStore.finish(registry, key, {
+                kind: "ambiguous",
+                request,
+                reason: classified.reason,
+              });
+            } else {
+              pendingStore.finish(registry, key, {
+                kind: "error",
+                reason: classified.reason,
+                retryable: classified.retryable,
+                selection: request.selection,
+              });
+            }
+          }),
+        ),
+        Effect.forkChild,
+        Effect.asVoid,
+      );
+    }
+  });
+  const directOpenAtom = Atom.family((key: string) =>
+    Atom.make(false).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:direct-open:${key}`)),
+  );
+  const directRegistrationAtom = Atom.family((key: string) =>
+    Atom.make((get) => {
+      const registry = get.registry;
+      const openAtom = directOpenAtom(key);
+      // Mount openAtom first so reverse finalizer order flips it false before releasing its mount.
+      get.mount(openAtom);
+      registry.set(openAtom, true);
+      get.addFinalizer(() => {
+        try {
+          registry.set(openAtom, false);
+        } catch {
+          // Registry disposal tears down every node at once; no reader remains to notify.
+        }
+      });
+      return true;
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:direct-registration:${key}`)),
+  );
+  const directStreamAtom = Atom.family((key: string) => {
+    const [environmentId, threadId] = JSON.parse(key) as [EnvironmentId, ThreadId];
+    const ownerEnvId = EnvironmentId.make(environmentId);
+    const ownerThreadId = ThreadId.make(threadId);
+    const rpcInput = { threadId: ownerThreadId };
+    return runtime
+      .atom(
+        (get) =>
+          reduceTasksStream({
+            mode: "direct",
+            owner: {
+              environmentId: ownerEnvId,
+              threadId: ownerThreadId,
+            },
+            subscribeEnvironmentId: ownerEnvId,
+            capability: "threadTasksV1",
+            openSessionStream: (session) =>
+              subscribeInSession(
+                session,
+                ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks,
+                rpcInput,
+              ),
+            onSessionChange: () =>
+              Effect.sync(() => {
+                try {
+                  pendingStore.clearEnvironment(get.registry, ownerEnvId, {
+                    preserveAmbiguous: true,
+                  });
+                } catch {
+                  // Registry disposal already cleared atoms.
+                }
+              }),
+            onAuthorityReset: () =>
+              Effect.sync(() => {
+                try {
+                  pendingStore.clearEnvironment(get.registry, ownerEnvId);
+                } catch {
+                  // Registry disposal already cleared atoms.
+                }
+              }),
+            onReadyCut: (cut, session) =>
+              reconcileAmbiguous(get.registry, ownerEnvId, ownerThreadId, cut, session).pipe(
+                Effect.ignoreCause,
+              ),
+          }),
+        { initialValue: initialThreadTasksState },
+      )
+      .pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:direct-stream:${key}`));
+  });
+  const directAtom = Atom.family((key: string) =>
+    Atom.make((get) => {
+      get(directRegistrationAtom(key));
+      return AsyncResult.getOrElse(get(directStreamAtom(key)), () => initialThreadTasksState);
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:direct:${key}`)),
+  );
+  const narrowTargetedStreamAtom = Atom.family((key: string) => {
+    const [environmentId, threadId, targets] = JSON.parse(key) as [
+      EnvironmentId,
+      ThreadId,
+      ReadonlyArray<ThreadTaskLocator>,
+    ];
+    const ownerEnvId = EnvironmentId.make(environmentId);
+    const ownerThreadId = ThreadId.make(threadId);
+    const rpcInput = { threadId: ownerThreadId, targets };
+    return runtime
+      .atom(
+        (get) =>
+          reduceTasksStream({
+            mode: "targeted",
+            owner: {
+              environmentId: ownerEnvId,
+              threadId: ownerThreadId,
+            },
+            subscribeEnvironmentId: ownerEnvId,
+            capability: "threadTasksV1",
+            openSessionStream: (session) =>
+              subscribeInSession(
+                session,
+                ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks,
+                rpcInput,
+              ),
+            onSessionChange: () =>
+              Effect.sync(() => {
+                try {
+                  pendingStore.clearEnvironment(get.registry, ownerEnvId, {
+                    preserveAmbiguous: true,
+                  });
+                } catch {
+                  // Registry disposal already cleared atoms.
+                }
+              }),
+            onAuthorityReset: () =>
+              Effect.sync(() => {
+                try {
+                  pendingStore.clearEnvironment(get.registry, ownerEnvId);
+                } catch {
+                  // Registry disposal already cleared atoms.
+                }
+              }),
+            onReadyCut: (cut, session) =>
+              reconcileAmbiguous(get.registry, ownerEnvId, ownerThreadId, cut, session).pipe(
+                Effect.ignoreCause,
+              ),
+          }),
+        { initialValue: initialThreadTasksState },
+      )
+      .pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:targeted-stream:${key}`));
+  });
+  const targetedAtom = Atom.family((key: string) => {
+    const [environmentId, threadId] = JSON.parse(key) as [
+      EnvironmentId,
+      ThreadId,
+      ReadonlyArray<ThreadTaskLocator>,
+    ];
+    const directKey = JSON.stringify([environmentId, threadId]);
+    return Atom.make((get) => {
+      if (get(directOpenAtom(directKey))) {
+        return AsyncResult.getOrElse(
+          get(directStreamAtom(directKey)),
+          () => initialThreadTasksState,
+        );
+      }
+      return AsyncResult.getOrElse(
+        get(narrowTargetedStreamAtom(key)),
+        () => initialThreadTasksState,
+      );
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:targeted:${key}`));
+  });
+  const linkedAtom = Atom.family((key: string) => {
+    const [viaEnvironmentId, environmentId, threadId] = JSON.parse(key) as [
+      EnvironmentId,
+      EnvironmentId,
+      ThreadId,
+    ];
+    const rpcInput = {
+      environmentId: EnvironmentId.make(environmentId),
+      threadId: ThreadId.make(threadId),
+    };
+    return runtime
+      .atom(
+        reduceTasksStream({
+          mode: "linked",
+          owner: {
+            environmentId: EnvironmentId.make(environmentId),
+            threadId: ThreadId.make(threadId),
+          },
+          subscribeEnvironmentId: EnvironmentId.make(viaEnvironmentId),
+          capability: "peerThreadTasksRelayV1",
+          openSessionStream: (session) =>
+            subscribeInSession(session, WS_METHODS.peerLinksSubscribeThreadTasks, rpcInput),
+        }),
+        { initialValue: initialThreadTasksState },
+      )
+      .pipe(
+        Atom.map((result) => AsyncResult.getOrElse(result, () => initialThreadTasksState)),
+        Atom.setIdleTTL(0),
+        Atom.withLabel(`thread-tasks:linked:${key}`),
+      );
+  });
+
+  const receiptPageFamily = createEnvironmentQueryAtomFamily(runtime, {
+    label: "environment-data:orchestration:thread-task-stop",
+    staleTimeMs: 0,
+    idleTtlMs: 0,
+    execute: Effect.fn("threadTasks.receiptPage")(function* (queryInput: {
+      readonly request: GetThreadTaskStopInputV1;
+      readonly authorityKey: string;
+      readonly revision: number | null;
+    }) {
+      const supervisor = yield* EnvironmentSupervisor;
+      const session = yield* SubscriptionRef.get(supervisor.session);
+      if (Option.isNone(session)) {
+        return yield* new EnvironmentRpcUnavailableError({
+          environmentId: supervisor.target.environmentId,
+          message: "The environment is not connected.",
+        });
+      }
+      if (!(yield* checkSessionReadAccess(supervisor))) {
+        return yield* new EnvironmentAuthorizationError({
+          ...authScopeRequiredResponse(AuthOrchestrationReadScope),
+          message: "This connection cannot read Tasks here.",
+        });
+      }
+      const config = yield* session.value.initialConfig;
+      if (config.environment.capabilities.threadTasksV1 !== true) {
+        return yield* new ThreadTasksError({ reason: "unsupported" });
+      }
+      const page = yield* requestInSession(
+        session.value,
+        ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop,
+        queryInput.request,
+      );
+      // Discard late replies if the authorized session or read access changed while in flight.
+      const currentSession = yield* SubscriptionRef.get(supervisor.session);
+      if (Option.isNone(currentSession) || currentSession.value !== session.value) {
+        return yield* new EnvironmentRpcUnavailableError({
+          environmentId: supervisor.target.environmentId,
+          message: "The environment session changed before the receipt loaded.",
+        });
+      }
+      if (!(yield* checkSessionReadAccess(supervisor))) {
+        return yield* new EnvironmentAuthorizationError({
+          ...authScopeRequiredResponse(AuthOrchestrationReadScope),
+          message: "This connection can no longer read Tasks here.",
+        });
+      }
+      return page;
+    }),
+  });
+  const receiptPage = (
+    target: {
+      readonly environmentId: EnvironmentId;
+      readonly input: GetThreadTaskStopInputV1;
+      readonly authorityKey?: string;
+      readonly revision?: number;
+    },
+    mountScope?: string,
+  ) =>
+    receiptPageFamily(
+      {
+        environmentId: target.environmentId,
+        input: {
+          request: target.input,
+          authorityKey: target.authorityKey ?? "",
+          revision: target.revision ?? null,
+        },
+      },
+      mountScope,
+    );
+
+  return {
+    directTasksAtom: (target: Owner) =>
+      directAtom(JSON.stringify([target.environmentId, target.threadId])),
+    targetedTasksAtom: (target: Owner & { readonly targets: ReadonlyArray<ThreadTaskLocator> }) =>
+      targetedAtom(
+        JSON.stringify([
+          target.environmentId,
+          target.threadId,
+          canonicalThreadTaskTargets(target.targets),
+        ]),
+      ),
+    linkedTasksAtom: (target: Owner & { readonly viaEnvironmentId: EnvironmentId }) =>
+      linkedAtom(JSON.stringify([target.viaEnvironmentId, target.environmentId, target.threadId])),
+    receiptPage,
+    applyAction,
+  };
 }

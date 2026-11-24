@@ -42,12 +42,13 @@ import {
 import { scheduledTaskWorktreeBaseRef } from "@t3tools/client-runtime/scheduled-task-worktree";
 import { scheduleTimeZoneLabel } from "@t3tools/client-runtime/scheduled-task-time-zone";
 import type { MessageResolver } from "../../i18n/messages";
-import { useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useFocusEffect, useNavigation, usePreventRemove } from "@react-navigation/native";
 import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
 import { AppState, Platform, Pressable, TextInput as RNTextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
+import { AppActivityIndicator } from "../../components/ui/AppActivityIndicator";
 import { Button } from "../../components/ui/Button";
 import { AppText as Text } from "../../components/ui/AppText";
 import { SymbolView } from "../../components/ui/AppSymbol";
@@ -94,7 +95,9 @@ import {
 } from "./scheduled-task-editor";
 import {
   discardScheduledTaskEditor,
+  hydrateScheduledTaskEditor,
   markScheduledTaskEditorSaved,
+  type ScheduledTaskEditorTarget,
 } from "./scheduled-task-editor-state";
 import {
   formatNextScheduledTaskRun,
@@ -536,9 +539,85 @@ export function SettingsScheduledTaskEditRouteScreen() {
   return <SettingsScheduledTaskEditorScreen title={gt("Edit scheduled task")} />;
 }
 
+function PendingScheduledTaskLoader({
+  sessionId,
+  target,
+  availableTargets,
+}: {
+  readonly sessionId: number;
+  readonly target: ScheduledTaskEditorTarget;
+  readonly availableTargets: readonly SettingsTarget[];
+}) {
+  const gt = useGT();
+  const tasks = useEnvironmentQuery(
+    serverEnvironment.scheduledTasksLive({ environmentId: target.environmentId, input: {} }),
+  );
+  const environmentLabel =
+    availableTargets.find((item) => item.environmentId === target.environmentId)?.label ??
+    target.environmentLabel;
+  const found = tasks.data?.tasks.find((task) => task.id === target.scheduleId) ?? null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- hydrates the deep-linked editor session once the requested environment's task list loads
+  useEffect(() => {
+    if (found === null) return;
+    hydrateScheduledTaskEditor(sessionId, {
+      environmentId: target.environmentId,
+      environmentLabel,
+      draft: editDraft(found),
+    });
+  }, [environmentLabel, found, sessionId, target.environmentId]);
+
+  if (found !== null || (tasks.data === null && tasks.error === null)) {
+    return (
+      <View className="flex-row items-center gap-2 px-2 py-4">
+        <AppActivityIndicator size="small" />
+        <Text className="text-base text-foreground-muted">{gt("Loading scheduled task…")}</Text>
+      </View>
+    );
+  }
+  if (tasks.error !== null) {
+    return (
+      <View className="gap-3 px-2 py-2">
+        <Text className="text-base text-danger-foreground">
+          {gt("Could not load this scheduled task from {environment}.", {
+            environment: environmentLabel,
+          })}
+        </Text>
+        <Text className="text-sm text-foreground-muted">{tasks.error}</Text>
+        <View className="self-start">
+          <Button
+            label={gt("Try again")}
+            tone="secondary"
+            disabled={tasks.isPending}
+            onPress={tasks.refresh}
+          />
+        </View>
+      </View>
+    );
+  }
+  return (
+    <View className="gap-3 px-2 py-2">
+      <Text className="text-base text-foreground-muted">
+        {gt("This scheduled task is no longer on {environment}.", {
+          environment: environmentLabel,
+        })}
+      </Text>
+      <View className="self-start">
+        <Button
+          label={gt("Refresh")}
+          tone="secondary"
+          disabled={tasks.isPending}
+          onPress={tasks.refresh}
+        />
+      </View>
+    </View>
+  );
+}
+
 function SettingsScheduledTaskEditorScreen({ title }: { readonly title: string }) {
   const gt = useGT();
   const {
+    sessionId,
+    pendingTarget,
     editor,
     voiceOwnerKey,
     readEditor,
@@ -686,6 +765,13 @@ function SettingsScheduledTaskEditorScreen({ title }: { readonly title: string }
                     },
               );
             }}
+          />
+        ) : pendingTarget !== null ? (
+          <PendingScheduledTaskLoader
+            key={`${sessionId}:${pendingTarget.environmentId}:${pendingTarget.scheduleId}`}
+            sessionId={sessionId}
+            target={pendingTarget}
+            availableTargets={availableTargets}
           />
         ) : (
           <Text className="px-2 text-base text-foreground-muted">

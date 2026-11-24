@@ -1,16 +1,63 @@
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
-import { describe, expect, it } from "vite-plus/test";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import * as TestClock from "effect/testing/TestClock";
+import { RpcClientError } from "effect/rpc";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import { describe, expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import {
+  EnvironmentId,
+  NodeId,
+  ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2GetNativeChildWorkInput,
+  RunId,
   SubscribeThreadTasksInputV1,
+  ThreadId,
+  ThreadTaskRequestId,
   ThreadTaskStopPageV1,
+  ThreadTasksError,
   ThreadTasksFrameV1,
+  WS_METHODS,
+  type ApplyThreadTaskActionResultV1,
+  type ServerConfig,
+  type ThreadTasksRowV1,
 } from "@t3tools/contracts";
+import { EnvironmentRegistry } from "../connection/registry.ts";
+import { EnvironmentSupervisor } from "../connection/supervisor.ts";
+import type { RpcSession } from "../rpc/session.ts";
 import {
+  canPageThreadTaskReceipts,
+  canonicalThreadTaskTargets,
+  classifyThreadTaskActionError,
+  classifyThreadTaskStopSummary,
+  createThreadTaskPendingStore,
+  createThreadTasksEnvironmentAtoms,
+  findThreadTaskRowForForceStop,
+  findThreadTaskRowForSubagent,
+  hasThreadTasksReadAccess,
   initialThreadTasksState,
   reduceThreadTasks,
+  reduceThreadTasksFixture,
+  resolveExactForceStopTaskAction,
+  resolveExactSubagentTaskAction,
+  resolveLatestThreadTaskReceipt,
+  resolveThreadTaskRetryAction,
   selectThreadTaskAction,
   selectThreadTasks,
+  selectVisibleThreadTaskLocators,
+  threadTaskRowPendingKey,
+  threadTasksReadAuthorityKey,
+  threadTaskSelectionPendingKey,
+  threadTaskStopAllPendingKey,
 } from "./threadTasks.ts";
 import {
   threadTasksFixtureKeys as keys,
@@ -20,6 +67,7 @@ import {
 
 const encodeFrame = Schema.encodeSync(ThreadTasksFrameV1);
 const decodeFrame = Schema.decodeSync(ThreadTasksFrameV1);
+const decodeUnknownFrame = Schema.decodeUnknownSync(ThreadTasksFrameV1);
 const encodePage = Schema.encodeSync(ThreadTaskStopPageV1);
 const decodePage = Schema.decodeSync(ThreadTaskStopPageV1);
 const decodeSubscription = Schema.decodeSync(SubscribeThreadTasksInputV1);
@@ -270,5 +318,1410 @@ describe("Thread Tasks cuts", () => {
       { state: "refused", reason: "stale_generation" },
       { state: "unsupported", reason: "provider_unsupported" },
     ]);
+  });
+
+  it("correlates subagents and force-stop targets without guessing across runs", () => {
+    const localView = selectThreadTasks(reduceThreadTasksFixture(local));
+    expect(findThreadTaskRowForSubagent(localView, NodeId.make("native-child"))?.key).toBe(
+      keys.nativeChild,
+    );
+    expect(findThreadTaskRowForSubagent(localView, NodeId.make("omp-read-only-child"))?.key).toBe(
+      keys.ompReadOnlyNativeChild,
+    );
+    expect(findThreadTaskRowForSubagent(localView, NodeId.make("omp-native-child"))?.key).toBe(
+      keys.ompNativeChild,
+    );
+    expect(findThreadTaskRowForSubagent(localView, NodeId.make("missing"))).toBeNull();
+
+    const forceRow = (run: string, keyValue: string) => ({
+      key: keyValue,
+      kind: "run" as const,
+      status: "unresponsive" as const,
+      control: {
+        kind: "row" as const,
+        action: "forceStop" as const,
+        locator: { kind: "run" as const, runId: RunId.make(run) },
+        expectedGeneration: keyValue,
+      },
+    });
+    const k1 = "1".repeat(64);
+    const k2 = "2".repeat(64);
+    const singleForceView = {
+      rows: [forceRow("run-a", k1)],
+      childrenByParent: new Map(),
+    };
+    expect(findThreadTaskRowForForceStop(singleForceView, RunId.make("run-a"))?.key).toBe(k1);
+    expect(findThreadTaskRowForForceStop(singleForceView, RunId.make("run-b"))).toBeNull();
+    expect(findThreadTaskRowForForceStop(singleForceView, undefined)).toBeNull();
+
+    const ambiguousForceView = {
+      rows: [forceRow("run-a", k1), forceRow("run-b", k2)],
+      childrenByParent: new Map(),
+    };
+    expect(findThreadTaskRowForForceStop(ambiguousForceView, RunId.make("run-b"))?.key).toBe(k2);
+    expect(findThreadTaskRowForForceStop(ambiguousForceView, undefined)).toBeNull();
+  });
+
+  it("enforces same-observation generation, ownership, and subtype on exact retained Stops", () => {
+    const envId = EnvironmentId.make("local-owner");
+    const otherEnvId = EnvironmentId.make("other-owner");
+    const threadId = ThreadId.make("thread");
+    const taskId = NodeId.make("reused-node");
+    const genA = "a".repeat(64);
+    const genB = "b".repeat(64);
+    const makeReadyState = (
+      rows: ReadonlyArray<ThreadTasksRowV1>,
+      owner = { environmentId: envId, threadId },
+    ) =>
+      reduceThreadTasksFixture({
+        owner,
+        mode: "targeted",
+        frames: [
+          {
+            version: 1,
+            epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
+            revision: 1,
+            kind: "reset",
+            ownerAvailability: "complete",
+            totalCount: rows.length,
+          },
+          {
+            version: 1,
+            epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
+            revision: 1,
+            kind: "rows",
+            index: 0,
+            entries: rows.map((row) => ({ kind: "row" as const, row })),
+          },
+          {
+            version: 1,
+            epoch: "a3b295b8-ed9c-4fda-a43d-dd447a8665d0",
+            revision: 1,
+            kind: "ready",
+            totalCount: rows.length,
+            finalChunkIndex: 0,
+          },
+        ],
+      });
+
+    const nativeSubagentRow = (generation: string): ThreadTasksRowV1 => ({
+      key: "1".repeat(64),
+      kind: "native",
+      work: "subagent",
+      status: "running",
+      subagent: { kind: "subagent", taskId },
+      control: {
+        kind: "row",
+        action: "stopNativeChild",
+        locator: { kind: "subagent", taskId },
+        expectedGeneration: generation,
+      },
+    });
+    const workflowRow = (generation: string): ThreadTasksRowV1 => ({
+      key: "2".repeat(64),
+      kind: "native",
+      work: "workflow",
+      status: "running",
+      subagent: { kind: "subagent", taskId },
+      control: {
+        kind: "row",
+        action: "stopWorkflow",
+        locator: { kind: "subagent", taskId },
+        expectedGeneration: generation,
+      },
+    });
+    const delegateRow = (
+      action:
+        | "removeQueuedDelegate"
+        | "cancelDelegateStart"
+        | "interruptDelegatedTurn"
+        | "removeQueuedRemoteDelegate"
+        | "cancelRemoteDelegateStart"
+        | "interruptRemoteDelegatedTurn",
+      generation: string,
+    ): ThreadTasksRowV1 => ({
+      key: "3".repeat(64),
+      kind: "delegate",
+      status: "queued",
+      subagent: { kind: "subagent", taskId },
+      control: {
+        kind: "row",
+        action,
+        locator: { kind: "subagent", taskId },
+        expectedGeneration: generation,
+      },
+    });
+
+    const stateA = makeReadyState([nativeSubagentRow(genA)]);
+    const stateB = makeReadyState([nativeSubagentRow(genB)]);
+
+    // Missing generation proof is never allowed.
+    expect(
+      resolveExactSubagentTaskAction(stateA, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "subagent" },
+        provenGeneration: null,
+      }),
+    ).toBeNull();
+
+    // Matching generation, ownership, and subtype succeeds.
+    expect(
+      resolveExactSubagentTaskAction(stateA, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "subagent" },
+        provenGeneration: genA,
+      })?.selection.expectedGeneration,
+    ).toBe(genA);
+
+    // A-to-B update in BOTH arrival orders is rejected:
+    // 1) Tasks updated to B while displayed projection still proves A.
+    expect(
+      resolveExactSubagentTaskAction(stateB, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "subagent" },
+        provenGeneration: genA,
+      }),
+    ).toBeNull();
+    // 2) Displayed projection updated to B while Tasks still holds A.
+    expect(
+      resolveExactSubagentTaskAction(stateA, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "subagent" },
+        provenGeneration: genB,
+      }),
+    ).toBeNull();
+
+    // Ownership mismatch is rejected.
+    expect(
+      resolveExactSubagentTaskAction(stateA, {
+        environmentId: otherEnvId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "subagent" },
+        provenGeneration: genA,
+      }),
+    ).toBeNull();
+
+    // Native subagent vs workflow mismatch is rejected in both directions.
+    const wfState = makeReadyState([workflowRow(genA)]);
+    expect(
+      resolveExactSubagentTaskAction(wfState, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "subagent" },
+        provenGeneration: genA,
+      }),
+    ).toBeNull();
+    expect(
+      resolveExactSubagentTaskAction(stateA, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "workflow" },
+        provenGeneration: genA,
+      }),
+    ).toBeNull();
+    expect(
+      resolveExactSubagentTaskAction(wfState, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "native", work: "workflow" },
+        provenGeneration: genA,
+      })?.selection.action,
+    ).toBe("stopWorkflow");
+
+    // Local vs remote delegate ownership mismatch is rejected in both directions.
+    const localDelegateState = makeReadyState([delegateRow("removeQueuedDelegate", genA)]);
+    const remoteDelegateState = makeReadyState([delegateRow("removeQueuedRemoteDelegate", genA)]);
+    expect(
+      resolveExactSubagentTaskAction(localDelegateState, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "delegate", ownership: "remote" },
+        provenGeneration: genA,
+      }),
+    ).toBeNull();
+    expect(
+      resolveExactSubagentTaskAction(remoteDelegateState, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "delegate", ownership: "local" },
+        provenGeneration: genA,
+      }),
+    ).toBeNull();
+    expect(
+      resolveExactSubagentTaskAction(localDelegateState, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "delegate", ownership: "local" },
+        provenGeneration: genA,
+      })?.selection.action,
+    ).toBe("removeQueuedDelegate");
+    expect(
+      resolveExactSubagentTaskAction(remoteDelegateState, {
+        environmentId: envId,
+        threadId,
+        taskId,
+        subtype: { kind: "delegate", ownership: "remote" },
+        provenGeneration: genA,
+      })?.selection.action,
+    ).toBe("removeQueuedRemoteDelegate");
+
+    // Force stop requires runId, matching owner, and matching attempt generation.
+    const forceState = (generation: string) =>
+      makeReadyState([
+        {
+          key: "4".repeat(64),
+          kind: "run",
+          status: "unresponsive",
+          control: {
+            kind: "row",
+            action: "forceStop",
+            locator: { kind: "run", runId: RunId.make("run-1") },
+            expectedGeneration: generation,
+          },
+        },
+      ]);
+    expect(
+      resolveExactForceStopTaskAction(forceState(genA), {
+        environmentId: envId,
+        threadId,
+        runId: undefined,
+        provenGeneration: genA,
+      }),
+    ).toBeNull();
+    expect(
+      resolveExactForceStopTaskAction(forceState(genA), {
+        environmentId: envId,
+        threadId,
+        runId: RunId.make("run-1"),
+        provenGeneration: null,
+      }),
+    ).toBeNull();
+    // Replaced attempt rejected in both arrival orders.
+    expect(
+      resolveExactForceStopTaskAction(forceState(genB), {
+        environmentId: envId,
+        threadId,
+        runId: RunId.make("run-1"),
+        provenGeneration: genA,
+      }),
+    ).toBeNull();
+    expect(
+      resolveExactForceStopTaskAction(forceState(genA), {
+        environmentId: envId,
+        threadId,
+        runId: RunId.make("run-1"),
+        provenGeneration: genB,
+      }),
+    ).toBeNull();
+    expect(
+      resolveExactForceStopTaskAction(forceState(genA), {
+        environmentId: envId,
+        threadId,
+        runId: RunId.make("run-1"),
+        provenGeneration: genA,
+      })?.selection.action,
+    ).toBe("forceStop");
+  });
+
+  it("scopes pending state and feedback to destination, row generation and action", () => {
+    const registry = AtomRegistry.make();
+    const store = createThreadTaskPendingStore();
+    const envA = EnvironmentId.make("env-a");
+    const envB = EnvironmentId.make("env-b");
+    const gen1 = "a".repeat(64);
+    const gen2 = "b".repeat(64);
+    const key1 = threadTaskSelectionPendingKey(envA, {
+      kind: "row",
+      locator: { kind: "subagent", taskId: NodeId.make("omp-native-child") },
+      action: "stopNativeChild",
+      expectedGeneration: gen1,
+    });
+    expect(key1).toBe(
+      threadTaskRowPendingKey(envA, {
+        action: "stopNativeChild",
+        expectedGeneration: gen1,
+      }),
+    );
+    const replacementKey = threadTaskRowPendingKey(envA, {
+      action: "stopNativeChild",
+      expectedGeneration: gen2,
+    });
+    const otherEnvKey = threadTaskRowPendingKey(envB, {
+      action: "stopNativeChild",
+      expectedGeneration: gen1,
+    });
+    const stopAllKey = threadTaskSelectionPendingKey(envA, {
+      kind: "all",
+      actionSetStamp: gen1,
+    });
+    expect(stopAllKey).toBe(threadTaskStopAllPendingKey(envA, gen1));
+
+    try {
+      store.begin(registry, key1);
+      expect(registry.get(store.isPendingAtom(key1))).toBe(true);
+      expect(registry.get(store.isPendingAtom(replacementKey))).toBe(false);
+      expect(registry.get(store.isPendingAtom(otherEnvKey))).toBe(false);
+      expect(registry.get(store.isPendingAtom(stopAllKey))).toBe(false);
+
+      const receipt = {
+        operationId: "94b1a75a-b872-4f90-ad16-88773835ae6e",
+        revision: 1,
+        selectionKind: "row" as const,
+        settled: true,
+        requestedAt: DateTime.makeUnsafe("2026-01-01T10:00:00Z"),
+        totals: {
+          accepted: 0,
+          outstanding: 0,
+          confirmed: 0,
+          ended: 0,
+          refused: 1,
+          unsupported: 0,
+          failed: 0,
+        },
+      };
+      store.finish(registry, key1, { kind: "receipt", receipt });
+      expect(registry.get(store.isPendingAtom(key1))).toBe(false);
+      expect(registry.get(store.feedbackAtom(key1))).toEqual({ kind: "receipt", receipt });
+      expect(registry.get(store.feedbackAtom(replacementKey))).toBeNull();
+      expect(classifyThreadTaskStopSummary(receipt)).toBe("refused");
+      expect(
+        canonicalThreadTaskTargets([
+          { kind: "subagent", taskId: NodeId.make("b") },
+          { kind: "subagent", taskId: NodeId.make("a") },
+          { kind: "subagent", taskId: NodeId.make("a") },
+        ]),
+      ).toEqual([
+        { kind: "subagent", taskId: NodeId.make("a") },
+        { kind: "subagent", taskId: NodeId.make("b") },
+      ]);
+    } finally {
+      registry.dispose();
+    }
+  });
+});
+
+describe("Thread Tasks environment atoms", () => {
+  function makeSession(
+    capabilities: ServerConfig["environment"]["capabilities"],
+    options: {
+      readonly directFrames?: ReadonlyArray<ThreadTasksFrameV1>;
+      readonly linkedFrames?: ReadonlyArray<ThreadTasksFrameV1>;
+      readonly directStream?: (
+        input: unknown,
+        attempt: number,
+      ) => Stream.Stream<ThreadTasksFrameV1, unknown>;
+      readonly linkedStream?: (
+        input: unknown,
+        attempt: number,
+      ) => Stream.Stream<ThreadTasksFrameV1, unknown>;
+      readonly onDirectSubscribe?: (input: unknown) => void;
+      readonly onLinkedSubscribe?: (input: unknown) => void;
+      readonly getThreadTaskStop?: (
+        input: unknown,
+      ) => Effect.Effect<
+        ThreadTaskStopPageV1,
+        ThreadTasksError | RpcClientError.RpcClientError | Error
+      >;
+      readonly applyThreadTaskAction?: (
+        input: unknown,
+      ) => Effect.Effect<
+        ApplyThreadTaskActionResultV1,
+        ThreadTasksError | RpcClientError.RpcClientError | Error
+      >;
+    } = {},
+  ): RpcSession {
+    let directAttempt = 0;
+    let linkedAttempt = 0;
+    return {
+      initialConfig: Effect.succeed({
+        environment: { capabilities },
+      } as unknown as ServerConfig),
+      client: {
+        [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: (input: unknown) => {
+          const attempt = directAttempt++;
+          options.onDirectSubscribe?.(input);
+          if (options.directStream) return options.directStream(input, attempt);
+          return Stream.fromIterable(options.directFrames ?? []).pipe(Stream.concat(Stream.never));
+        },
+        [WS_METHODS.peerLinksSubscribeThreadTasks]: (input: unknown) => {
+          const attempt = linkedAttempt++;
+          options.onLinkedSubscribe?.(input);
+          if (options.linkedStream) return options.linkedStream(input, attempt);
+          return Stream.fromIterable(options.linkedFrames ?? []).pipe(Stream.concat(Stream.never));
+        },
+        [ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]: (input: unknown) =>
+          options.getThreadTaskStop?.(input) ??
+          Effect.succeed(threadTaskStopReceiptFixtures.history),
+        [ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]: (input: unknown) =>
+          options.applyThreadTaskAction?.(input) ??
+          Effect.succeed({
+            version: 1 as const,
+            receipt: threadTaskStopReceiptFixtures.history.receipts[0]!,
+          }),
+      },
+    } as unknown as RpcSession;
+  }
+
+  function makeTestRuntime(
+    capabilities: ServerConfig["environment"]["capabilities"],
+    options: Parameters<typeof makeSession>[1] & {
+      readonly pendingStore?: ReturnType<typeof createThreadTaskPendingStore>;
+      readonly replayAction?: NonNullable<
+        Parameters<typeof createThreadTasksEnvironmentAtoms>[1]
+      >["replayAction"];
+    } = {},
+  ) {
+    return Effect.gen(function* () {
+      const sessionRef = yield* SubscriptionRef.make<Option.Option<RpcSession>>(Option.none());
+      const stateRef = yield* SubscriptionRef.make({
+        phase: "connected" as const,
+        lastFailure: null,
+        reconnectAttempts: 0,
+        nextRetryAt: null,
+      });
+      const session = makeSession(capabilities, options);
+      const supervisor = {
+        target: { environmentId: local.owner.environmentId, label: "Local" },
+        session: sessionRef,
+        state: stateRef,
+      } as unknown as EnvironmentSupervisor["Service"];
+      const runtime = Atom.runtime(
+        Layer.mergeAll(
+          Layer.succeed(EnvironmentRegistry, {
+            followStream: <A, E, R>(_id: EnvironmentId, stream: Stream.Stream<A, E, R>) =>
+              stream.pipe(Stream.provideService(EnvironmentSupervisor, supervisor)),
+            run: <A, E, R>(_id: EnvironmentId, effect: Effect.Effect<A, E, R>) =>
+              effect.pipe(Effect.provideService(EnvironmentSupervisor, supervisor)),
+          } as unknown as EnvironmentRegistry["Service"]),
+          Layer.succeed(Clock.Clock, yield* Clock.Clock),
+        ),
+      );
+      const registry = AtomRegistry.make();
+      yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+      yield* SubscriptionRef.set(sessionRef, Option.some(session));
+      return {
+        runtime,
+        registry,
+        sessionRef,
+        atoms: createThreadTasksEnvironmentAtoms(runtime, {
+          ...(options.pendingStore ? { pendingStore: options.pendingStore } : {}),
+          ...(options.replayAction ? { replayAction: options.replayAction } : {}),
+        }),
+      };
+    });
+  }
+
+  function awaitAtom<A>(
+    registry: AtomRegistry.AtomRegistry,
+    atom: Atom.Atom<A>,
+    predicate: (value: A) => boolean,
+  ): Effect.Effect<A> {
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const current = registry.get(atom);
+        if (predicate(current)) return current;
+        const done = yield* Deferred.make<A>();
+        const cancel = registry.subscribe(atom, (value) => {
+          if (predicate(value)) Deferred.doneUnsafe(done, Effect.succeed(value));
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(cancel));
+        const rechecked = registry.get(atom);
+        if (predicate(rechecked)) return rechecked;
+        return yield* Deferred.await(done);
+      }),
+    );
+  }
+
+  it.effect("marks unsupported without subscribing when the destination lacks Tasks flags", () =>
+    Effect.gen(function* () {
+      const directSubscribe = vi.fn();
+      const linkedSubscribe = vi.fn();
+      const { registry, atoms } = yield* makeTestRuntime(
+        { repositoryIdentity: false },
+        {
+          onDirectSubscribe: directSubscribe,
+          onLinkedSubscribe: linkedSubscribe,
+        },
+      );
+
+      const directAtom = atoms.directTasksAtom(local.owner);
+      yield* AtomRegistry.mount(registry, directAtom);
+      const directState = yield* awaitAtom(
+        registry,
+        directAtom,
+        (state) => state.sync.kind === "unavailable",
+      );
+      expect(selectThreadTasks(directState)).toMatchObject({
+        status: "unavailable",
+        reason: "unsupported",
+      });
+      expect(directSubscribe).not.toHaveBeenCalled();
+
+      const linkedAtom = atoms.linkedTasksAtom({
+        viaEnvironmentId: local.owner.environmentId,
+        environmentId: fixtures.linked.owner.environmentId,
+        threadId: fixtures.linked.owner.threadId,
+      });
+      yield* AtomRegistry.mount(registry, linkedAtom);
+      const linkedState = yield* awaitAtom(
+        registry,
+        linkedAtom,
+        (state) => state.sync.kind === "unavailable",
+      );
+      expect(selectThreadTasks(linkedState)).toMatchObject({
+        status: "unavailable",
+        reason: "unsupported",
+      });
+      expect(linkedSubscribe).not.toHaveBeenCalled();
+    }),
+  );
+
+  it.effect(
+    "streams direct and linked cuts when advertised, reuses an open full cut, and suspends controls offline",
+    () =>
+      Effect.gen(function* () {
+        const directSubscribe = vi.fn();
+        const linkedSubscribe = vi.fn();
+        const { registry, sessionRef, atoms } = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true, peerThreadTasksRelayV1: true },
+          {
+            directFrames: local.frames,
+            linkedFrames: fixtures.linked.frames,
+            onDirectSubscribe: directSubscribe,
+            onLinkedSubscribe: linkedSubscribe,
+          },
+        );
+
+        const directAtom = atoms.directTasksAtom(local.owner);
+        yield* AtomRegistry.mount(registry, directAtom);
+        const ready = yield* awaitAtom(
+          registry,
+          directAtom,
+          (state) => state.sync.kind === "ready",
+        );
+        expect(selectThreadTasks(ready).rowCount).toBe(14);
+        expect(directSubscribe).toHaveBeenCalledTimes(1);
+
+        // Mounting a targeted reader while the full cut is open reuses it without subscribing again.
+        const targetedAtom = atoms.targetedTasksAtom({
+          ...local.owner,
+          targets: [{ kind: "subagent", taskId: NodeId.make("omp-native-child") }],
+        });
+        yield* AtomRegistry.mount(registry, targetedAtom);
+        const targeted = registry.get(targetedAtom);
+        expect(selectThreadTasks(targeted).status).toBe("ready");
+        expect(directSubscribe).toHaveBeenCalledTimes(1);
+
+        // Linked read streams in read-only mode when peerThreadTasksRelayV1 is advertised.
+        const linkedAtom = atoms.linkedTasksAtom({
+          viaEnvironmentId: local.owner.environmentId,
+          environmentId: fixtures.linked.owner.environmentId,
+          threadId: fixtures.linked.owner.threadId,
+        });
+        yield* AtomRegistry.mount(registry, linkedAtom);
+        const linkedReady = yield* awaitAtom(
+          registry,
+          linkedAtom,
+          (state) => state.sync.kind === "ready",
+        );
+        expect(selectThreadTasks(linkedReady)).toMatchObject({
+          status: "ready",
+          rowCount: 14,
+          stopAll: null,
+        });
+        expect(selectThreadTaskAction(linkedReady, keys.held)).toBeNull();
+        expect(linkedSubscribe).toHaveBeenCalledTimes(1);
+
+        // Dropping the session retains the prior cut as stale with controls suspended.
+        yield* SubscriptionRef.set(sessionRef, Option.none());
+        const offline = yield* awaitAtom(
+          registry,
+          directAtom,
+          (state) => state.sync.kind === "unavailable",
+        );
+        expect(selectThreadTasks(offline)).toMatchObject({
+          status: "unavailable",
+          reason: "offline",
+          stale: true,
+          rowCount: 14,
+        });
+        expect(selectThreadTaskAction(offline, keys.held)).toBeNull();
+      }),
+  );
+
+  it.effect("opens a narrow targeted subscription when the full Tasks cut is closed", () =>
+    Effect.gen(function* () {
+      const directSubscribe = vi.fn();
+      const { registry, atoms } = yield* makeTestRuntime(
+        { repositoryIdentity: false, threadTasksV1: true },
+        { directFrames: fixtures.targeted.frames, onDirectSubscribe: directSubscribe },
+      );
+      const targetedAtom = atoms.targetedTasksAtom({
+        environmentId: fixtures.targeted.owner.environmentId,
+        threadId: fixtures.targeted.owner.threadId,
+        targets: [{ kind: "subagent", taskId: NodeId.make("native-child") }],
+      });
+      yield* AtomRegistry.mount(registry, targetedAtom);
+      const ready = yield* awaitAtom(
+        registry,
+        targetedAtom,
+        (state) => state.sync.kind === "ready",
+      );
+      expect(selectThreadTasks(ready)).toMatchObject({
+        status: "ready",
+        rowCount: 2,
+        stopAll: null,
+      });
+      expect(directSubscribe).toHaveBeenCalledExactlyOnceWith({
+        threadId: ThreadId.make("thread"),
+        targets: [{ kind: "subagent", taskId: NodeId.make("native-child") }],
+      });
+    }),
+  );
+
+  it.effect.each(["direct", "targeted", "linked"] as const)(
+    "recovers %s cuts on cold gap, warm gap, and same-socket decode or transport restart",
+    (mode) =>
+      Effect.gen(function* () {
+        const sourceFixture =
+          mode === "direct" ? local : mode === "targeted" ? fixtures.targeted : fixtures.linked;
+        const firstEpoch = sourceFixture.frames[0]!.epoch;
+        const secondEpoch = "11111111-1111-4111-8111-111111111111";
+        const thirdEpoch = "22222222-2222-4222-8222-222222222222";
+        const fourthEpoch = "33333333-3333-4333-8333-333333333333";
+        const reEpoch = (
+          frames: ReadonlyArray<ThreadTasksFrameV1>,
+          epoch: string,
+        ): ReadonlyArray<ThreadTasksFrameV1> => frames.map((entry) => ({ ...entry, epoch }));
+
+        // Attempt 0 cold-gaps, attempt 1 warm-gaps, and attempt 2 recovers on a fresh epoch.
+        const warmGate = yield* Deferred.make<void>();
+        const subscribeCounts = { count: 0 };
+        const makeAttemptStream = (_input: unknown, attempt: number) => {
+          subscribeCounts.count += 1;
+          if (attempt === 0) {
+            return Stream.fromIterable([
+              sourceFixture.frames[0]!,
+              sourceFixture.frames.at(-1)!,
+            ]).pipe(Stream.concat(Stream.never));
+          }
+          if (attempt === 1) {
+            const valid = reEpoch(sourceFixture.frames, secondEpoch);
+            return Stream.fromIterable(valid).pipe(
+              Stream.concat(
+                Stream.fromEffect(Deferred.await(warmGate)).pipe(
+                  Stream.map((): ThreadTasksFrameV1 => ({
+                    version: 1,
+                    epoch: secondEpoch,
+                    revision: 2,
+                    kind: "patch",
+                    baseRevision: 1,
+                    index: 1,
+                    upserts: [],
+                    removes: [],
+                  })),
+                ),
+              ),
+              Stream.concat(Stream.never),
+            );
+          }
+          return Stream.fromIterable(reEpoch(sourceFixture.frames, thirdEpoch)).pipe(
+            Stream.concat(Stream.never),
+          );
+        };
+
+        const { registry, sessionRef, atoms } = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true, peerThreadTasksRelayV1: true },
+          mode === "linked"
+            ? { linkedStream: makeAttemptStream }
+            : { directStream: makeAttemptStream },
+        );
+
+        const atom =
+          mode === "direct"
+            ? atoms.directTasksAtom(local.owner)
+            : mode === "targeted"
+              ? atoms.targetedTasksAtom({
+                  ...fixtures.targeted.owner,
+                  targets: [{ kind: "subagent", taskId: NodeId.make("native-child") }],
+                })
+              : atoms.linkedTasksAtom({
+                  viaEnvironmentId: local.owner.environmentId,
+                  environmentId: fixtures.linked.owner.environmentId,
+                  threadId: fixtures.linked.owner.threadId,
+                });
+
+        yield* AtomRegistry.mount(registry, atom);
+        const coldGap = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "unavailable" && state.sync.reason === "incomplete",
+        );
+        const firstConnId = coldGap.connectionId;
+        expect(selectThreadTaskAction(coldGap, keys.held)).toBeNull();
+
+        // Advance TestClock to let bounded same-socket retry open a fresh connectionId and recover.
+        yield* TestClock.adjust("2 seconds");
+        const recoveredCold = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "ready" && state.cut?.epoch === secondEpoch,
+        );
+        expect(recoveredCold.connectionId).not.toBe(firstConnId);
+        expect(subscribeCounts.count).toBe(2);
+
+        // Trigger warm gap on the ready cut: actions must suspend immediately, then recover on new epoch.
+        yield* Deferred.succeed(warmGate, undefined);
+        const warmGap = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "unavailable" && state.sync.reason === "incomplete",
+        );
+        expect(selectThreadTasks(warmGap).stale).toBe(true);
+        expect(selectThreadTaskAction(warmGap, keys.held)).toBeNull();
+
+        yield* TestClock.adjust("2 seconds");
+        const recoveredWarm = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "ready" && state.cut?.epoch === thirdEpoch,
+        );
+        expect(recoveredWarm.connectionId).not.toBe(recoveredCold.connectionId);
+        expect(subscribeCounts.count).toBe(3);
+
+        // Replace socket with a session whose attempt 0 dies with a chunk decode defect after ready,
+        // and whose attempt 1 fails with a transport error after ready, then attempt 2 recovers.
+        const decodeGate = yield* Deferred.make<void>();
+        const transportGate = yield* Deferred.make<void>();
+        const decodeError = (() => {
+          try {
+            decodeUnknownFrame({ kind: "invalid" });
+          } catch (error) {
+            return error;
+          }
+          return new Error("unreachable");
+        })();
+        const transportError = new RpcClientError.RpcClientError({
+          reason: new RpcClientError.RpcClientDefect({
+            message: "stream dropped",
+            cause: new Error("stream dropped"),
+          }),
+        });
+        const nextSessionStream = (_input: unknown, attempt: number) => {
+          if (attempt === 0) {
+            return Stream.fromIterable(reEpoch(sourceFixture.frames, firstEpoch)).pipe(
+              Stream.concat(
+                Stream.fromEffect(Deferred.await(decodeGate)).pipe(
+                  Stream.flatMap(() => Stream.failCause(Cause.die(decodeError))),
+                ),
+              ),
+            );
+          }
+          if (attempt === 1) {
+            return Stream.fromIterable(reEpoch(sourceFixture.frames, secondEpoch)).pipe(
+              Stream.concat(
+                Stream.fromEffect(Deferred.await(transportGate)).pipe(
+                  Stream.flatMap(() => Stream.fail(transportError)),
+                ),
+              ),
+            );
+          }
+          return Stream.fromIterable(reEpoch(sourceFixture.frames, fourthEpoch)).pipe(
+            Stream.concat(Stream.never),
+          );
+        };
+        const replacement = makeSession(
+          { repositoryIdentity: false, threadTasksV1: true, peerThreadTasksRelayV1: true },
+          mode === "linked"
+            ? { linkedStream: nextSessionStream }
+            : { directStream: nextSessionStream },
+        );
+        yield* SubscriptionRef.set(sessionRef, Option.some(replacement));
+        const readyOnReplacement = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "ready" && state.cut?.epoch === firstEpoch,
+        );
+        if (mode !== "linked") {
+          expect(selectThreadTaskAction(readyOnReplacement, keys.held)).not.toBeNull();
+        }
+
+        // Chunk decode defect suspends actions immediately, then restarts on same socket with fresh epoch.
+        yield* Deferred.succeed(decodeGate, undefined);
+        const afterDecode = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "unavailable" && state.sync.reason === "incomplete",
+        );
+        expect(selectThreadTaskAction(afterDecode, keys.held)).toBeNull();
+        yield* TestClock.adjust("2 seconds");
+        const afterDecodeRecovery = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "ready" && state.cut?.epoch === secondEpoch,
+        );
+        expect(afterDecodeRecovery.connectionId).not.toBe(readyOnReplacement.connectionId);
+
+        // Transport failure on same socket suspends actions immediately, then restarts with fresh epoch.
+        yield* Deferred.succeed(transportGate, undefined);
+        const afterTransport = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "unavailable" && state.sync.reason === "offline",
+        );
+        expect(selectThreadTaskAction(afterTransport, keys.held)).toBeNull();
+        yield* TestClock.adjust("5 seconds");
+        const finalReady = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "ready" && state.cut?.epoch === fourthEpoch,
+        );
+        expect(finalReady.connectionId).not.toBe(afterDecodeRecovery.connectionId);
+      }),
+  );
+
+  it.effect(
+    "bounds same-socket retries, drops obsolete frames, and recovers cleanly on socket replacement",
+    () =>
+      Effect.gen(function* () {
+        let attempts = 0;
+        const finalizedAttempts: number[] = [];
+        const oldSessionQueue = yield* Queue.unbounded<ThreadTasksFrameV1>();
+        const { registry, sessionRef, atoms } = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true },
+          {
+            directStream: (_input, attempt) => {
+              attempts += 1;
+              return Stream.fromIterable([local.frames[0]!, local.frames.at(-1)!]).pipe(
+                Stream.concat(Stream.fromQueue(oldSessionQueue)),
+                Stream.ensuring(Effect.sync(() => finalizedAttempts.push(attempt))),
+              );
+            },
+          },
+        );
+
+        const atom = atoms.directTasksAtom(local.owner);
+        yield* AtomRegistry.mount(registry, atom);
+        yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "unavailable" && state.sync.reason === "incomplete",
+        );
+
+        // Advance clock far beyond backoff to verify retries stop at a finite bound.
+        for (let step = 0; step < 8; step += 1) {
+          yield* TestClock.adjust("5 seconds");
+        }
+        const boundedAttempts = attempts;
+        expect(boundedAttempts).toBeGreaterThan(1);
+        expect(boundedAttempts).toBeLessThanOrEqual(5);
+        expect(registry.get(atom).sync).toEqual({ kind: "unavailable", reason: "incomplete" });
+
+        // Replacing the socket resets the retry budget and ignores late obsolete frames from old socket.
+        const freshEpoch = "44444444-4444-4444-8444-444444444444";
+        const newSession = makeSession(
+          { repositoryIdentity: false, threadTasksV1: true },
+          {
+            directFrames: fixtures.idle.frames.map((entry) => ({ ...entry, epoch: freshEpoch })),
+          },
+        );
+        yield* SubscriptionRef.set(sessionRef, Option.some(newSession));
+        yield* Queue.offer(oldSessionQueue, local.frames[0]!);
+        const recovered = yield* awaitAtom(
+          registry,
+          atom,
+          (state) => state.sync.kind === "ready" && state.cut?.epoch === freshEpoch,
+        );
+        expect(selectThreadTasks(recovered)).toMatchObject({
+          status: "ready",
+          rowCount: 0,
+          complete: true,
+        });
+        expect(finalizedAttempts.length).toBe(boundedAttempts);
+      }),
+  );
+
+  it.effect(
+    "releases full-cut registration on final unmount, returns retained readers to narrow cuts, and keeps reuse active in both orders",
+    () =>
+      Effect.gen(function* () {
+        const started: string[] = [];
+        const finalized = yield* Queue.unbounded<string>();
+        const { registry, atoms } = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true },
+          {
+            directStream: (input) => {
+              const kind =
+                typeof input === "object" && input !== null && "targets" in input
+                  ? "narrow"
+                  : "full";
+              started.push(kind);
+              const frames = kind === "full" ? local.frames : fixtures.targeted.frames;
+              return Stream.fromIterable(frames).pipe(
+                Stream.concat(Stream.never),
+                Stream.ensuring(Queue.offer(finalized, kind)),
+              );
+            },
+          },
+        );
+
+        const directAtom = atoms.directTasksAtom(local.owner);
+        const targetedAtom = atoms.targetedTasksAtom({
+          ...local.owner,
+          targets: [{ kind: "subagent", taskId: NodeId.make("native-child") }],
+        });
+
+        // Order A: narrow opens first, then full opens (narrow reuses full), then full closes (returns to narrow).
+        const unmountTargeted = registry.mount(targetedAtom);
+        yield* awaitAtom(
+          registry,
+          targetedAtom,
+          (state) => state.sync.kind === "ready" && state.mode === "targeted",
+        );
+        expect(started).toEqual(["narrow"]);
+
+        const unmountFull1 = registry.mount(directAtom);
+        const unmountFull2 = registry.mount(directAtom);
+        yield* awaitAtom(
+          registry,
+          targetedAtom,
+          (state) => state.sync.kind === "ready" && state.mode === "direct",
+        );
+        expect(started).toEqual(["narrow", "full"]);
+        expect(yield* Queue.take(finalized)).toBe("narrow");
+
+        // Releasing one of two full readers keeps the full cut open and reused.
+        unmountFull1();
+        expect(selectThreadTasks(registry.get(targetedAtom)).rowCount).toBe(14);
+
+        // Releasing the last full reader closes the full RPC and reopens the narrow RPC.
+        unmountFull2();
+        const returnedToNarrow = yield* awaitAtom(
+          registry,
+          targetedAtom,
+          (state) => state.sync.kind === "ready" && state.mode === "targeted",
+        );
+        expect(selectThreadTasks(returnedToNarrow).rowCount).toBe(2);
+        expect(started).toEqual(["narrow", "full", "narrow"]);
+        expect(yield* Queue.take(finalized)).toBe("full");
+        unmountTargeted();
+        expect(yield* Queue.take(finalized)).toBe("narrow");
+
+        // Order B: full opens first and reaches ready with no narrow reader; mounting narrow reuses full without a second RPC.
+        started.length = 0;
+        const unmountFullB = registry.mount(directAtom);
+        yield* awaitAtom(
+          registry,
+          directAtom,
+          (state) => state.sync.kind === "ready" && selectThreadTasks(state).rowCount === 14,
+        );
+        expect(started).toEqual(["full"]);
+
+        const unmountTargetedB = registry.mount(targetedAtom);
+        expect(registry.get(targetedAtom).mode).toBe("direct");
+        expect(selectThreadTasks(registry.get(targetedAtom)).rowCount).toBe(14);
+        expect(started).toEqual(["full"]);
+
+        // Closing full while narrow remains open returns narrow to its own stream and finalizes full.
+        unmountFullB();
+        const narrowAfterFullB = yield* awaitAtom(
+          registry,
+          targetedAtom,
+          (state) => state.sync.kind === "ready" && state.mode === "targeted",
+        );
+        expect(selectThreadTasks(narrowAfterFullB).rowCount).toBe(2);
+        expect(started).toEqual(["full", "narrow"]);
+        expect(yield* Queue.take(finalized)).toBe("full");
+
+        unmountTargetedB();
+        expect(yield* Queue.take(finalized)).toBe("narrow");
+      }),
+  );
+
+  it.effect(
+    "gates receiptPage and clears keep-alive feedback when session or read authority changes",
+    () =>
+      Effect.gen(function* () {
+        const pendingStore = createThreadTaskPendingStore();
+        const started = yield* Deferred.make<void>();
+        const releaseFirst = yield* Deferred.make<typeof threadTaskStopReceiptFixtures.history>();
+        const { registry, sessionRef, atoms } = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true },
+          {
+            directFrames: local.frames,
+            pendingStore,
+            getThreadTaskStop: () =>
+              Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseFirst)),
+              ),
+          },
+        );
+
+        const feedbackKey = threadTaskSelectionPendingKey(local.owner.environmentId, {
+          kind: "all",
+          actionSetStamp: "1".repeat(64),
+        });
+        pendingStore.finish(registry, feedbackKey, { kind: "error", reason: "unavailable" });
+        expect(registry.get(pendingStore.feedbackAtom(feedbackKey))).toEqual({
+          kind: "error",
+          reason: "unavailable",
+        });
+
+        const directAtom = atoms.directTasksAtom(local.owner);
+        const unmountDirect = registry.mount(directAtom);
+        const state1 = yield* awaitAtom(
+          registry,
+          directAtom,
+          (state) => state.sync.kind === "ready",
+        );
+        const authKey1 = threadTasksReadAuthorityKey(state1);
+        expect(hasThreadTasksReadAccess(state1)).toBe(true);
+        expect(canPageThreadTaskReceipts(state1)).toBe(true);
+        expect(authKey1).not.toBeNull();
+
+        // Start a receipt page on session 1.
+        const pageAtom1 = atoms.receiptPage({
+          environmentId: local.owner.environmentId,
+          input: { threadId: local.owner.threadId, page: { kind: "history" } },
+          authorityKey: authKey1!,
+        });
+        const unmountPage1 = registry.mount(pageAtom1);
+        yield* Deferred.await(started);
+
+        // Replace session with a new session whose receiptPage returns a distinct empty history.
+        const emptyHistory = {
+          version: 1 as const,
+          kind: "history" as const,
+          receipts: [],
+        };
+        const session2 = makeSession(
+          { repositoryIdentity: false, threadTasksV1: true },
+          {
+            directFrames: local.frames,
+            getThreadTaskStop: () => Effect.succeed(emptyHistory),
+          },
+        );
+        yield* SubscriptionRef.set(sessionRef, Option.some(session2));
+        const state2 = yield* awaitAtom(
+          registry,
+          directAtom,
+          (state) => state.sync.kind === "ready" && state.connectionId !== state1.connectionId,
+        );
+        // Late response from session 1 resolves after session replacement.
+        yield* Deferred.succeed(releaseFirst, threadTaskStopReceiptFixtures.history);
+
+        // Keep-alive feedback from session 1 was cleared on session replacement.
+        expect(registry.get(pendingStore.feedbackAtom(feedbackKey))).toBeNull();
+        const authKey2 = threadTasksReadAuthorityKey(state2);
+        expect(authKey2).not.toBeNull();
+        expect(authKey2).not.toBe(authKey1);
+
+        // Session 2's receiptPage under authKey2 gets session 2's response, never session 1's cached page.
+        const pageAtom2 = atoms.receiptPage({
+          environmentId: local.owner.environmentId,
+          input: { threadId: local.owner.threadId, page: { kind: "history" } },
+          authorityKey: authKey2!,
+        });
+        const unmountPage2 = registry.mount(pageAtom2);
+        const page2Result = yield* awaitAtom(
+          registry,
+          pageAtom2,
+          (result) => AsyncResult.isSuccess(result) && !result.waiting,
+        );
+        expect(AsyncResult.isSuccess(page2Result) && page2Result.value).toEqual(emptyHistory);
+
+        // Revoking read access clears authority key and disables receipt paging.
+        const denied = reduceThreadTasks(state2, {
+          kind: "unavailable",
+          connectionId: state2.connectionId!,
+          reason: "permission_denied",
+        });
+        expect(hasThreadTasksReadAccess(denied)).toBe(false);
+        expect(canPageThreadTaskReceipts(denied)).toBe(false);
+        expect(threadTasksReadAuthorityKey(denied)).toBeNull();
+
+        unmountPage2();
+        unmountPage1();
+        unmountDirect();
+      }),
+  );
+
+  it.effect(
+    "replays ambiguous requests by requestId on authorized reconnect and keeps original generation for definite retries",
+    () =>
+      Effect.gen(function* () {
+        const pendingStore = createThreadTaskPendingStore();
+        const selectionA = {
+          kind: "row" as const,
+          action: "removeQueued" as const,
+          locator: { kind: "run" as const, runId: RunId.make("run-queued-a") },
+          expectedGeneration: "a".repeat(64),
+        };
+        const requestIdA = ThreadTaskRequestId.make("11111111-1111-4111-8111-111111111111");
+        const keyA = threadTaskSelectionPendingKey(local.owner.environmentId, selectionA);
+
+        // Lost transport response is classified ambiguous; definite errors distinguish retryable vs non-retryable.
+        expect(
+          classifyThreadTaskActionError(
+            new RpcClientError.RpcClientError({
+              reason: new RpcClientError.RpcClientDefect({
+                message: "socket closed",
+                cause: new Error("socket closed"),
+              }),
+            }),
+          ),
+        ).toEqual({ kind: "ambiguous", reason: "unavailable" });
+        expect(
+          classifyThreadTaskActionError(new ThreadTasksError({ reason: "unavailable" })),
+        ).toEqual({ kind: "definite", reason: "unavailable", retryable: true });
+        expect(
+          classifyThreadTaskActionError(new ThreadTasksError({ reason: "unsupported" })),
+        ).toEqual({ kind: "definite", reason: "unsupported", retryable: false });
+
+        const replayedInputs: Array<unknown> = [];
+        const replayDone = yield* Deferred.make<void>();
+        const confirmedReceipt = {
+          ...threadTaskStopReceiptFixtures.history.receipts[0]!,
+          operationId: requestIdA,
+          selectionKind: "row" as const,
+          settled: true,
+          totals: {
+            accepted: 0,
+            outstanding: 0,
+            confirmed: 1,
+            ended: 0,
+            refused: 0,
+            unsupported: 0,
+            failed: 0,
+          },
+        };
+
+        const { registry, sessionRef, atoms } = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true, threadTaskActionsV1: true },
+          {
+            directFrames: local.frames,
+            pendingStore,
+            replayAction: (_reg, target, session) =>
+              session.client[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction](target.input),
+          },
+        );
+        const directAtom = atoms.directTasksAtom(local.owner);
+        const unmount = registry.mount(directAtom);
+        const state1 = yield* awaitAtom(
+          registry,
+          directAtom,
+          (state) => state.sync.kind === "ready",
+        );
+
+        // Record an ambiguous request (simulating a lost transport response for selectionA + requestIdA).
+        pendingStore.finish(registry, keyA, {
+          kind: "ambiguous",
+          request: {
+            environmentId: local.owner.environmentId,
+            threadId: local.owner.threadId,
+            selection: selectionA,
+            requestId: requestIdA,
+          },
+          reason: "unavailable",
+        });
+
+        // Replaying while ambiguous reuses the exact same requestId and original selection.
+        expect(
+          resolveThreadTaskRetryAction({
+            capturedSelection: selectionA,
+            feedback: registry.get(pendingStore.feedbackAtom(keyA)),
+            rowOutcome: null,
+          }),
+        ).toEqual({
+          mode: "replay",
+          requestId: requestIdA,
+          selection: selectionA,
+        });
+
+        // Definite retryable failure uses a new requestId with the original captured selection.
+        expect(
+          resolveThreadTaskRetryAction({
+            capturedSelection: selectionA,
+            feedback: {
+              kind: "error",
+              reason: "unavailable",
+              retryable: true,
+              selection: selectionA,
+            },
+            rowOutcome: null,
+          }),
+        ).toEqual({
+          mode: "new-request",
+          selection: selectionA,
+        });
+
+        // Definite stale refusal and unsupported outcomes are not retryable.
+        expect(
+          resolveThreadTaskRetryAction({
+            capturedSelection: selectionA,
+            feedback: {
+              kind: "receipt",
+              receipt: threadTaskStopReceiptFixtures.history.receipts[0]!,
+              selection: selectionA,
+            },
+            rowOutcome: { state: "refused", reason: "stale_generation" },
+          }),
+        ).toBeNull();
+        expect(
+          resolveThreadTaskRetryAction({
+            capturedSelection: selectionA,
+            feedback: null,
+            rowOutcome: { state: "unsupported", reason: "provider_unsupported" },
+          }),
+        ).toBeNull();
+
+        // Authorized reconnect replays the exact same requestId, threadId, and selection.
+        const session2 = makeSession(
+          { repositoryIdentity: false, threadTasksV1: true, threadTaskActionsV1: true },
+          {
+            directFrames: local.frames,
+            applyThreadTaskAction: (input) => {
+              replayedInputs.push(input);
+              return Deferred.succeed(replayDone, undefined).pipe(
+                Effect.as({ version: 1 as const, receipt: confirmedReceipt }),
+              );
+            },
+          },
+        );
+        yield* SubscriptionRef.set(sessionRef, Option.some(session2));
+        yield* awaitAtom(
+          registry,
+          directAtom,
+          (state) => state.sync.kind === "ready" && state.connectionId !== state1.connectionId,
+        );
+        yield* Deferred.await(replayDone);
+        const settledFeedback = yield* awaitAtom(
+          registry,
+          pendingStore.feedbackAtom(keyA),
+          (feedback) => feedback?.kind === "receipt",
+        );
+        expect(replayedInputs).toEqual([
+          {
+            threadId: local.owner.threadId,
+            requestId: requestIdA,
+            selection: selectionA,
+          },
+        ]);
+        expect(settledFeedback).toEqual({
+          kind: "receipt",
+          receipt: confirmedReceipt,
+          selection: selectionA,
+        });
+
+        // If the reconnected cut already contains the receipt for an ambiguous requestId, reconcile without re-sending.
+        const existingReceiptId = threadTaskStopReceiptFixtures.history.receipts[0]!.operationId;
+        const selectionB = {
+          kind: "row" as const,
+          action: "removeQueued" as const,
+          locator: { kind: "run" as const, runId: RunId.make("run-queued-b") },
+          expectedGeneration: "b".repeat(64),
+        };
+        const keyB = threadTaskSelectionPendingKey(local.owner.environmentId, selectionB);
+        pendingStore.finish(registry, keyB, {
+          kind: "ambiguous",
+          request: {
+            environmentId: local.owner.environmentId,
+            threadId: local.owner.threadId,
+            selection: selectionB,
+            requestId: existingReceiptId,
+          },
+          reason: "unavailable",
+        });
+        replayedInputs.length = 0;
+        const session3 = makeSession(
+          { repositoryIdentity: false, threadTasksV1: true, threadTaskActionsV1: true },
+          {
+            directFrames: local.frames,
+            applyThreadTaskAction: (input) => {
+              replayedInputs.push(input);
+              return Effect.succeed({ version: 1 as const, receipt: confirmedReceipt });
+            },
+          },
+        );
+        yield* SubscriptionRef.set(sessionRef, Option.some(session3));
+        const reconciledFromCut = yield* awaitAtom(
+          registry,
+          pendingStore.feedbackAtom(keyB),
+          (feedback) => feedback?.kind === "receipt",
+        );
+        expect(reconciledFromCut?.kind).toBe("receipt");
+        expect(replayedInputs).toEqual([]);
+
+        unmount();
+      }),
+  );
+
+  it("batches at most 16 canonical live locators from visible retained rows", () => {
+    const items = Array.from({ length: 40 }, (_, i) => ({
+      id: `sub-${String(i).padStart(2, "0")}`,
+      active: i % 2 === 0,
+    }));
+    const toLocator = (item: (typeof items)[number]) =>
+      item.active ? ({ kind: "subagent" as const, taskId: NodeId.make(item.id) } as const) : null;
+
+    // Initial window (visibleIds === null) caps to 16 active locators.
+    const initial = selectVisibleThreadTaskLocators(items, null, (item) => item.id, toLocator);
+    expect(initial).toHaveLength(16);
+
+    // Explicit visible window of 25 items (many active) still caps to 16 and includes only visible rows.
+    const visibleIds = new Set(items.slice(10, 35).map((item) => item.id));
+    const visible = selectVisibleThreadTaskLocators(
+      items,
+      visibleIds,
+      (item) => item.id,
+      toLocator,
+    );
+    expect(visible.length).toBeLessThanOrEqual(16);
+    expect(visible.length).toBe(13); // even indices in [10..34]: 10,12,...,34 -> 13 items
+    expect(
+      visible.every((locator) => locator.kind === "subagent" && visibleIds.has(locator.taskId)),
+    ).toBe(true);
+  });
+
+  it("classifies all-zero receipts as empty and resolves the newest receipt revision from the live cut", () => {
+    const base = threadTaskStopReceiptFixtures.history.receipts[0]!;
+    const emptyReceipt = {
+      ...base,
+      totals: {
+        accepted: 0,
+        outstanding: 0,
+        confirmed: 0,
+        ended: 0,
+        refused: 0,
+        unsupported: 0,
+        failed: 0,
+      },
+    };
+    expect(classifyThreadTaskStopSummary(emptyReceipt)).toBe("empty");
+
+    const newer = {
+      ...base,
+      revision: base.revision + 1,
+      settled: true,
+      totals: { ...emptyReceipt.totals, confirmed: 2 },
+    };
+    const receipts = new Map([[base.operationId, newer]]);
+    expect(resolveLatestThreadTaskReceipt(receipts, base)).toBe(newer);
+    expect(resolveLatestThreadTaskReceipt(new Map(), base)).toBe(base);
   });
 });

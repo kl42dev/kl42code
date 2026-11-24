@@ -210,6 +210,12 @@ describe("React Compiler coverage", () => {
     ).toEqual([true]);
   });
 
+  it("caches AgentTasksSection in both direct and linked agent inspectors", () => {
+    expect(
+      compilerCachedCalls("src/features/threads/AgentInspector.tsx", "_jsx", "AgentTasksSection"),
+    ).toEqual([true, true]);
+  });
+
   it("lists only files that exist", () => {
     expect(Object.keys(KNOWN_BAILOUTS).filter((file) => !sourceFiles.includes(file))).toEqual([]);
   });

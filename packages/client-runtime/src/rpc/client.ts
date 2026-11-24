@@ -306,6 +306,42 @@ export function runStreamInSession<TTag extends EnvironmentStreamCommandRpcTag>(
   );
 }
 
+/** Subscribes once on a specific established session, observed and permission-checked for it. */
+export function subscribeInSession<TTag extends EnvironmentSubscriptionRpcTag>(
+  session: RpcSession,
+  tag: TTag,
+  input: EnvironmentRpcInput<TTag>,
+): Stream.Stream<
+  EnvironmentRpcStreamValue<TTag>,
+  EnvironmentRpcStreamFailure<TTag> | EnvironmentAuthorizationError,
+  EnvironmentSupervisor.EnvironmentSupervisor
+> {
+  return Stream.unwrap(
+    Effect.gen(function* () {
+      const supervisor = yield* EnvironmentSupervisor.EnvironmentSupervisor;
+      const observer = yield* EnvironmentRpcSubscriptionObserver;
+      yield* authorizeRequest(tag, input);
+      const completeObservation = yield* observer.observe({
+        environmentId: supervisor.target.environmentId,
+        method: tag,
+        input,
+      });
+      const method = (
+        tag === WS_METHODS.subscribeServerConfig
+          ? session.subscribeServerConfig
+          : session.client[tag]
+      ) as (
+        input: EnvironmentRpcInput<TTag>,
+      ) => Stream.Stream<EnvironmentRpcStreamValue<TTag>, EnvironmentRpcStreamFailure<TTag>>;
+      return Stream.suspend(() => method(input)).pipe(Stream.ensuring(completeObservation));
+    }),
+  ).pipe(
+    Stream.withSpan("EnvironmentRpc.subscribeInSession", {
+      attributes: { "rpc.method": tag },
+    }),
+  );
+}
+
 interface SubscriptionOptions<TTag extends EnvironmentSubscriptionRpcTag> {
   /** Reports defects; the subscription then waits for the next session or resubscribe. */
   readonly onDefect?: (

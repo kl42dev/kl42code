@@ -109,6 +109,7 @@ import {
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import {
   resolveComposerSendPresentation,
+  resolveComposerStopAccessibilityLabel,
   type ComposerSendPresentation,
 } from "./composerSendPresentation";
 import { useSubmitAfterNativeImages } from "./useSubmitAfterNativeImages";
@@ -167,6 +168,7 @@ export interface ThreadComposerProps {
   readonly readPendingApprovalIds: () => ReadonlyArray<RuntimeRequestId>;
   readonly onApprovalChanged: () => void;
   readonly canStopThread: boolean;
+  readonly cancellingWorktreeSetup?: boolean;
   readonly environmentId: EnvironmentId;
   readonly projectCwd: string | null;
   readonly sendBlockedReason?: string | null;
@@ -323,6 +325,13 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     draftMessage.trim().length > 0 ||
     hasAttachments ||
     (queuedEdit?.existingAttachments.length ?? 0) > 0;
+  const stopThreadAccessibilityLabel = resolveComposerStopAccessibilityLabel(
+    {
+      cancellingWorktreeSetup: props.cancellingWorktreeSetup === true,
+      supportsThreadStop: props.serverConfig?.environment.capabilities.threadStop === true,
+    },
+    messages,
+  );
   const showStopAction = !hasContent && props.canStopThread && queuedEdit === null;
   const onResumeQueue = props.onResumeQueue;
   const [resumingQueue, setResumingQueue] = useState(false);
@@ -1128,7 +1137,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                 {showStopAction ? (
                   <ComposerActionButton
                     size={usesLargeControls ? "large" : "regular"}
-                    accessibilityLabel={gt("Stop agent")}
+                    accessibilityLabel={stopThreadAccessibilityLabel}
                     icon="stop.fill"
                     variant="danger"
                     disabled={!props.canOperateThread}
@@ -1196,7 +1205,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   {showStopAction ? (
                     <ComposerActionButton
                       size={usesLargeControls ? "large" : "regular"}
-                      accessibilityLabel={gt("Stop agent")}
+                      accessibilityLabel={stopThreadAccessibilityLabel}
                       icon="stop.fill"
                       variant="danger"
                       disabled={!props.canOperateThread}

@@ -338,7 +338,49 @@ describe("resolveSubagentStopTarget", () => {
       kind: "workflow",
       input: { threadId: native.threadId, subagentId: native.id },
     });
+    expect(
+      resolveSubagentStopTarget({
+        ...native,
+        driver: ProviderDriverKind.make("omlx"),
+        nativeTaskRef: { ...native.nativeTaskRef, driver: ProviderDriverKind.make("omlx") },
+        workflow,
+      }),
+    ).toEqual({
+      kind: "workflow",
+      input: { threadId: native.threadId, subagentId: native.id },
+    });
     expect(resolveSubagentStopTarget({ ...native, workflow, status: "waiting" })).toBeNull();
+    // Older projections may bind providerThreadId without runId or strong ref; legacy stopWorkflow accepts them.
+    expect(resolveSubagentStopTarget({ ...native, workflow, runId: null })).toEqual({
+      kind: "workflow",
+      input: { threadId: native.threadId, subagentId: native.id },
+    });
+    expect(
+      resolveSubagentStopTarget({
+        ...native,
+        workflow,
+        nativeTaskRef: { ...native.nativeTaskRef, strength: "weak" },
+      }),
+    ).toEqual({
+      kind: "workflow",
+      input: { threadId: native.threadId, subagentId: native.id },
+    });
+    expect(
+      resolveSubagentStopTarget({
+        ...native,
+        driver: ProviderDriverKind.make("omlx"),
+        runId: null,
+        nativeTaskRef: {
+          driver: ProviderDriverKind.make("omlx"),
+          strength: "weak",
+          nativeId: "omlx-wf",
+        },
+        workflow,
+      }),
+    ).toEqual({
+      kind: "workflow",
+      input: { threadId: native.threadId, subagentId: native.id },
+    });
     expect(resolveSubagentStopTarget({ ...stopAgent, workflow })).toBeNull();
     expect(resolveSubagentStopTarget({ ...native, workflow, nativeTaskRef: null })).toBeNull();
     expect(

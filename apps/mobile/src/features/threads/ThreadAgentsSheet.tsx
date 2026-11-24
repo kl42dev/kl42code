@@ -1,14 +1,22 @@
 import { useAtomValue } from "@effect/atom-react";
+import { LegendList } from "@legendapp/list/react-native";
 import {
   deriveWorkflowGroups,
+  isActiveSubagentStatus,
   projectedSubagentsToRuntime,
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import type { ThreadTurnSubagents } from "@t3tools/client-runtime/state/thread-subagents";
 import {
+  selectVisibleThreadTaskLocators,
+  type ThreadTasksState,
+} from "@t3tools/client-runtime/state/thread-tasks";
+import {
   isOrchestrationV2WorkActive,
   type EnvironmentId,
+  type NodeId,
   type OrchestrationV2Subagent,
   type ThreadId,
+  type ThreadTaskGeneration,
 } from "@t3tools/contracts";
 import { deriveSubagentElapsedMs } from "@t3tools/shared/orchestrationTiming";
 import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
@@ -17,12 +25,14 @@ import * as DateTime from "effect/DateTime";
 import { Atom } from "effect/reactivity";
 import * as Haptics from "expo-haptics";
 import { T, useGT, useMessages } from "gt-react-native";
-import { useMemo } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import { useMemo, useState } from "react";
+import { Pressable, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { SheetHeader } from "../../components/ui/SheetHeader";
 import { AppText as Text } from "../../components/ui/AppText";
+import { useEnvironmentServerConfig } from "../../state/entities";
+import { useTargetedThreadTasks } from "../../state/threadTasks";
 import { environmentThreadDetails } from "../../state/threads";
 import { SubagentRow } from "./SubagentRow";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
@@ -49,7 +59,12 @@ export function useThreadTurnSubagents(target: AgentsTarget | null): ThreadTurnS
   );
 }
 
-export function ThreadAgentsSheet({ route }: StaticScreenProps<AgentsTarget>) {
+export function ThreadAgentsSheet({
+  route,
+  provenGenerations,
+}: StaticScreenProps<AgentsTarget> & {
+  readonly provenGenerations?: ReadonlyMap<NodeId, ThreadTaskGeneration>;
+}) {
   const target = route.params;
   const navigation = useNavigation();
   const openInspector = useOpenThreadInspector();
@@ -57,9 +72,34 @@ export function ThreadAgentsSheet({ route }: StaticScreenProps<AgentsTarget>) {
   const insets = useSafeAreaInsets();
   const gt = useGT();
   const messages = useMessages();
+  const config = useEnvironmentServerConfig(target.environmentId);
+  const supportsTaskActions = config?.environment.capabilities.threadTaskActionsV1 === true;
   const turn = useThreadTurnSubagents(target);
   const subagents = turn?.subagents ?? [];
   const hasLiveAgent = (turn?.liveCount ?? 0) > 0;
+  const [visibleSubagentIds, setVisibleSubagentIds] = useState<ReadonlySet<string> | null>(null);
+  const visibleTaskLocators =
+    supportsTaskActions && provenGenerations !== undefined && provenGenerations.size > 0
+      ? selectVisibleThreadTaskLocators(
+          subagents,
+          visibleSubagentIds,
+          (subagent) => subagent.id,
+          (subagent) =>
+            isActiveSubagentStatus(subagent.status) && provenGenerations.get(subagent.id) != null
+              ? { kind: "subagent", taskId: subagent.id }
+              : null,
+          16,
+        )
+      : [];
+  const batchedTasks = useTargetedThreadTasks(
+    visibleTaskLocators.length > 0
+      ? {
+          environmentId: target.environmentId,
+          threadId: target.threadId,
+          targets: visibleTaskLocators,
+        }
+      : null,
+  );
   const workflowGroups = useMemo(
     () =>
       new Map(
@@ -94,45 +134,75 @@ export function ThreadAgentsSheet({ route }: StaticScreenProps<AgentsTarget>) {
     );
   };
 
+  const handleViewableItemsChanged = (info: {
+    readonly viewableItems: ReadonlyArray<{ readonly item: OrchestrationV2Subagent }>;
+  }) => {
+    const next = new Set(info.viewableItems.map((entry) => entry.item.id));
+    setVisibleSubagentIds((current) => {
+      if (current !== null && current.size === next.size) {
+        let same = true;
+        for (const id of next) {
+          if (!current.has(id)) {
+            same = false;
+            break;
+          }
+        }
+        if (same) return current;
+      }
+      return next;
+    });
+  };
+
   const content = (
-    <ScrollView
-      nestedScrollEnabled
-      className="flex-1"
-      // UIKit must inset content beneath the floating translucent iOS header.
-      contentInsetAdjustmentBehavior="automatic"
-      contentContainerClassName="px-5 pb-6"
-      contentContainerStyle={{ paddingBottom: Math.max(insets.bottom, 16) + 8 }}
-    >
-      {subagents.length === 0 ? (
-        <Text className="pt-6 text-center text-sm text-foreground-muted">
-          <T>No agents in this turn.</T>
-        </Text>
-      ) : (
-        subagents.map((subagent) => {
+    <View className="flex-1">
+      {/* oxlint-disable-next-line t3code/require-registered-list-scroll -- Sheet content; sheets sit outside workspace columns and keep their own header handling. */}
+      <LegendList
+        data={subagents}
+        keyExtractor={(subagent) => subagent.id}
+        estimatedItemSize={72}
+        nestedScrollEnabled
+        style={{ flex: 1 }}
+        // UIKit must inset content beneath the floating translucent iOS header.
+        contentInsetAdjustmentBehavior="automatic"
+        contentContainerStyle={{
+          paddingHorizontal: 20,
+          paddingBottom: Math.max(insets.bottom, 16) + 8,
+        }}
+        onViewableItemsChanged={handleViewableItemsChanged}
+        ListEmptyComponent={
+          <Text className="pt-6 text-center text-sm text-foreground-muted">
+            <T>No agents in this turn.</T>
+          </Text>
+        }
+        renderItem={({ item: subagent }) => {
           const group = workflowGroups.get(subagent.id);
+          const provenGeneration = provenGenerations?.get(subagent.id) ?? null;
           return group === undefined ? (
-            <View key={subagent.id} className="border-b border-border">
+            <View className="border-b border-border">
               <AgentRow
                 subagent={subagent}
                 environmentId={target.environmentId}
                 tickSeconds={hasLiveAgent}
+                provenGeneration={provenGeneration}
+                batchedTasksState={batchedTasks.state}
                 onOpen={openChildThread}
               />
             </View>
           ) : (
             <ThreadWorkflowGroup
-              key={subagent.id}
               environmentId={target.environmentId}
               subagent={subagent}
               group={group}
+              provenGeneration={provenGeneration}
+              batchedTasksState={batchedTasks.state}
               onOpen={(threadId) =>
                 openChildThread({ environmentId: target.environmentId, threadId })
               }
             />
           );
-        })
-      )}
-    </ScrollView>
+        }}
+      />
+    </View>
   );
 
   return (
@@ -147,6 +217,8 @@ function AgentRow(props: {
   readonly environmentId: EnvironmentId;
   readonly subagent: OrchestrationV2Subagent;
   readonly tickSeconds: boolean;
+  readonly provenGeneration?: ThreadTaskGeneration | null;
+  readonly batchedTasksState?: ThreadTasksState;
   readonly onOpen: (child: SubagentThreadTarget, title: string | null) => void;
 }) {
   const { subagent } = props;
@@ -200,7 +272,12 @@ function AgentRow(props: {
   return (
     <View className="flex-row items-center">
       {content}
-      <SubagentStopButton environmentId={props.environmentId} subagent={subagent} />
+      <SubagentStopButton
+        environmentId={props.environmentId}
+        subagent={subagent}
+        provenGeneration={props.provenGeneration}
+        batchedTasksState={props.batchedTasksState}
+      />
     </View>
   );
 }

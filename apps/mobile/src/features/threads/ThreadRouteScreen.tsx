@@ -12,6 +12,7 @@ import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setu
 import { AppBar } from "../../components/ui/AppBar";
 import {
   StackActions,
+  useIsFocused,
   useNavigation,
   useRoute,
   type StaticScreenProps,
@@ -56,6 +57,7 @@ import { dismissGitActionResult, useGitActionProgress } from "../../state/use-vc
 import { vcsEnvironment } from "../../state/vcs";
 import { EmptyState } from "../../components/ui/EmptyState";
 import { LoadingScreen } from "../../components/LoadingScreen";
+import { useAppActive } from "../../lib/appState";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { isModelSelectionUnavailable } from "../../lib/modelOptions";
 import { useDelayedStatus } from "../../lib/useDelayedStatus";
@@ -130,6 +132,7 @@ import {
 } from "./thread-route-hydration";
 import { ThreadHeader } from "./ThreadHeader";
 import { AgentInspector } from "./AgentInspector";
+import { useFocusedThreadTasksOpener } from "../keyboard/hardwareKeyboardCommands";
 import { resumeThread } from "./resume-thread";
 import {
   useAndroidWorkspaceBack,
@@ -631,6 +634,16 @@ function ThreadRouteContent({
     setChosenInspectorMode("agent");
     showInspector();
   };
+  const routeFocused = useIsFocused();
+  useFocusedThreadTasksOpener(
+    !inspectorPresentation &&
+      routeFocused &&
+      selectedThread !== null &&
+      selectedThreadCreation === null
+      ? { environmentId: selectedThread.environmentId, threadId: selectedThread.id }
+      : null,
+    handleOpenAgentInspector,
+  );
   const handleOpenConnectionEditor = () => {
     void navigation.navigate("Connections");
   };
@@ -1091,6 +1104,7 @@ function ThreadRouteContent({
           historyControls={historyControls}
           activeThreadBusy={composer.activeThreadBusy}
           canStopThread={awaitingBootstrapTurn || composer.interruptibleRunId !== null}
+          cancellingWorktreeSetup={awaitingBootstrapTurn}
           queuedRunEdit={composer.queuedRunEdit}
           composerDraftKey={composer.composerDraftKey}
           resolveDelivery={composer.resolveDelivery}
@@ -1119,6 +1133,9 @@ function ThreadRouteContent({
           onNativePasteText={composer.onNativePasteText}
           onRemoveDraftImage={composer.onRemoveDraftImage}
           serverConfig={serverConfig}
+          onOpenTasksInspector={
+            !inspectorPresentation && canOpenAgentInspector ? handleOpenAgentInspector : undefined
+          }
           onStopThread={awaitingBootstrapTurn ? handleCancelWorktreeSetup : handleStopThread}
           onResumeQueue={composer.canResume ? handleResumeQueue : null}
           onSendMessage={composer.onSendMessage}
@@ -1146,6 +1163,7 @@ function ThreadRouteContent({
           environmentId={selectedThread.environmentId}
           threadId={selectedThread.id}
           routeThreadIdentity={routeThreadIdentity}
+          routeFocused={routeFocused}
           cwd={selectedThreadCwd}
           projectName={selectedThreadProject?.title ?? null}
           projectPath={selectedThreadProject?.workspaceRoot ?? null}
@@ -1166,6 +1184,7 @@ const ThreadWorkspaceInspector = memo(function ThreadWorkspaceInspector({
   environmentId,
   threadId,
   routeThreadIdentity,
+  routeFocused,
   cwd,
   projectName,
   projectPath,
@@ -1178,6 +1197,7 @@ const ThreadWorkspaceInspector = memo(function ThreadWorkspaceInspector({
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly routeThreadIdentity: string | null;
+  readonly routeFocused: boolean;
   readonly cwd: string | null;
   readonly projectName: string | null;
   readonly projectPath: string | null;
@@ -1235,8 +1255,9 @@ const ThreadWorkspaceInspector = memo(function ThreadWorkspaceInspector({
       />
     ) : null;
   const renderAgent = () => (
-    <AgentInspector
+    <ThreadAgentInspectorWhileVisible
       key={scopedThreadKey(environmentId, threadId)}
+      routeFocused={routeFocused}
       threadRef={scopeThreadRef(environmentId, threadId)}
       projectPath={projectPath}
       compactDisabled={compactDisabled}
@@ -1288,4 +1309,17 @@ export function FullscreenThreadRouteScreen(
 function ThreadInspectorPreviewWhileVisible(props: Parameters<typeof ThreadInspectorPreview>[0]) {
   const { panes } = useWorkspacePaneState();
   return panes.auxiliaryPaneVisible ? <ThreadInspectorPreview {...props} /> : null;
+}
+
+/** Keeps the Agent inspector and its Tasks stream unmounted while hidden, blurred, or backgrounded. */
+function ThreadAgentInspectorWhileVisible({
+  routeFocused,
+  ...props
+}: Parameters<typeof AgentInspector>[0] & { readonly routeFocused: boolean }) {
+  const inSheet = use(InspectorSheetContext) !== null;
+  const appActive = useAppActive();
+  const { panes } = useWorkspacePaneState();
+  return routeFocused && appActive && (inSheet || panes.auxiliaryPaneVisible) ? (
+    <AgentInspector {...props} />
+  ) : null;
 }
