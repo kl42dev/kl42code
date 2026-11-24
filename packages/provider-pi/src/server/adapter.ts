@@ -410,6 +410,8 @@ interface ActivePiTurn {
   readonly turnInput: ProviderAdapter.ProviderAdapterV2TurnInput;
   readonly providerTurn: OrchestrationV2ProviderTurn;
   readonly startedAt: DateTime.Utc;
+  readonly isContinuation: boolean;
+  readonly isCompactCommand: boolean;
   readonly itemOrdinals: Map<string, number>;
   nextItemOrdinal: number;
   messageOrdinal: number;
@@ -422,6 +424,10 @@ interface ActivePiTurn {
   sawAgentActivity: boolean;
   adoptedWake: boolean;
   promptMayBeCommandOnly: boolean;
+  confirmedIdleSettle: boolean;
+  settledSessionFile: string | undefined;
+  settledSessionId: string | undefined;
+  sessionSwitched: boolean;
   latestCompactionAfterTokens: number | null;
   lastLiveUsedTokens: number | null;
   readonly messageUsage: MessageTurnUsage;
@@ -447,6 +453,8 @@ interface PiTurnTreeRefs {
   readonly nativeTurnRef: OrchestrationV2ProviderRef | null | undefined;
   readonly leafId: string | null;
   readonly retainedNativeTurnIds: ReadonlyArray<string> | undefined;
+  readonly advanced: boolean;
+  readonly rewound: boolean;
 }
 
 interface PiApprovalSession {
@@ -1094,6 +1102,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       );
 
       let nextPolicySampleOrdinal = 1;
+      let lastQualifiedLeafId: string | null = null;
 
       const stripPolicyMeasurement = (
         usage: ThreadTokenUsageSnapshot | null | undefined,
@@ -1112,6 +1121,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         | {
             readonly tokenUsage: OrchestrationV2ProviderTurnTokenUsage;
             readonly fromStats: boolean;
+            readonly sessionFile: string | undefined;
+            readonly sessionId: string | undefined;
           }
         | undefined => {
         const contextUsage = recordField(stats, "contextUsage");
@@ -1127,6 +1138,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         const outputTokens = nonNegativeInteger(totals, "output");
         return {
           fromStats: statsUsedTokens !== undefined,
+          sessionFile: recordString(stats, "sessionFile"),
+          sessionId: recordString(stats, "sessionId"),
           tokenUsage: {
             usedTokens,
             maxTokens,
@@ -2271,6 +2284,12 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 : undefined,
           leafId: listing.leafId,
           retainedNativeTurnIds: branch?.reachedStop === true ? branch.userEntryIds : undefined,
+          advanced:
+            !rewound &&
+            listing.leafId !== null &&
+            listing.leafId !== previousLeaf &&
+            turnWalk.entryCount > 0,
+          rewound,
         };
       });
 
@@ -2307,23 +2326,36 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           : undefined;
         const failure = interrupted ? null : (turn.rejectedPromptFailure ?? turn.failure);
         const status = interrupted ? "interrupted" : failure !== null ? "failed" : "completed";
+        const attachment = turn.turnInput.contextPolicyAttachment;
         const currentNativeId = state.providerThread.nativeThreadRef?.nativeId;
-        const attachment =
-          turn.turnInput.contextPolicyAttachment !== undefined &&
-          currentNativeId != null &&
-          currentNativeId.trim().length > 0
-            ? { ...turn.turnInput.contextPolicyAttachment, nativeThreadId: currentNativeId }
-            : undefined;
         const nativeHeadId =
           treeRefs?.leafId != null && treeRefs.leafId.trim().length > 0
             ? treeRefs.leafId.trim()
             : undefined;
+        const sessionMatchesAttachment =
+          attachment !== undefined &&
+          !turn.sessionSwitched &&
+          currentNativeId === attachment.nativeThreadId &&
+          turn.settledSessionFile === attachment.nativeThreadId &&
+          statsUsage?.sessionFile === attachment.nativeThreadId &&
+          (turn.settledSessionId === undefined ||
+            statsUsage.sessionId === undefined ||
+            turn.settledSessionId === statsUsage.sessionId);
         const policyMeasurement: ContextPolicyMeasurement | undefined =
           status === "completed" &&
+          !turn.isContinuation &&
+          !turn.isCompactCommand &&
+          turn.sawAgentActivity &&
+          turn.confirmedIdleSettle &&
+          sessionMatchesAttachment &&
+          treeRefs !== null &&
+          !treeRefs.rewound &&
+          treeRefs.advanced &&
+          nativeHeadId !== undefined &&
+          nativeHeadId !== lastQualifiedLeafId &&
           statsUsage?.fromStats === true &&
           statsUsage.tokenUsage.maxTokens != null &&
-          statsUsage.tokenUsage.maxTokens > 0 &&
-          attachment !== undefined
+          statsUsage.tokenUsage.maxTokens > 0
             ? {
                 boundary: {
                   runId: turn.turnInput.runId,
@@ -2337,10 +2369,13 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 },
                 quality: "exact",
                 source: "session",
-                ...(nativeHeadId === undefined ? {} : { nativeHeadId }),
+                nativeHeadId,
                 sampleOrdinal: nextPolicySampleOrdinal++,
               }
             : undefined;
+        if (policyMeasurement !== undefined && nativeHeadId !== undefined) {
+          lastQualifiedLeafId = nativeHeadId;
+        }
         const tokenUsage: OrchestrationV2ProviderTurnTokenUsage | undefined =
           statsUsage === undefined
             ? undefined
@@ -2462,6 +2497,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           syncApprovalSession(stateData, state.providerThread.appThreadId ?? input.threadId);
         const previousFile = state.providerThread.nativeThreadRef?.nativeId;
         if (sessionFile === undefined || sessionFile === previousFile) return;
+        if (state.activeTurn !== null) state.activeTurn.sessionSwitched = true;
+        lastQualifiedLeafId = null;
         if (previousFile != null) state.supersededSessionFiles.add(previousFile);
         state.supersededSessionFiles.delete(sessionFile);
         state.providerThread = {
@@ -2599,6 +2636,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             }
             turn.sawAgentActivity = true;
             turn.nativeAborted = false;
+            turn.confirmedIdleSettle = false;
+            turn.settledSessionFile = undefined;
+            turn.settledSessionId = undefined;
             turn.settleProbeGeneration += 1;
             return;
           }
@@ -2695,6 +2735,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             return;
           case "compaction_start": {
             if (turn === null) return;
+            turn.confirmedIdleSettle = false;
+            turn.settledSessionFile = undefined;
+            turn.settledSessionId = undefined;
             turn.settleProbeGeneration += 1;
             if (turn.activeCompaction !== null) {
               yield* emitCompaction(turn, turn.activeCompaction, "cancelled");
@@ -3083,6 +3126,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             ) {
               turn.settleWhenIdle = false;
               if (state === null) return;
+              turn.confirmedIdleSettle = true;
+              turn.settledSessionFile = recordString(data, "sessionFile");
+              turn.settledSessionId = recordString(data, "sessionId");
               adoptLiveSessionFile(state, data);
               yield* finalizeTurn(state);
             }
@@ -3495,6 +3541,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             Effect.orElseSucceed(() => undefined),
           );
           lastKnownLeaf = recordString(baselineEntries, "leafId") ?? null;
+          lastQualifiedLeafId = null;
           leafCursorStale = baselineEntries === undefined;
           if (publish)
             yield* emit({
@@ -3774,6 +3821,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               turnInput,
               providerTurn,
               startedAt,
+              isContinuation: continuation,
+              isCompactCommand: compactCommand !== null,
               itemOrdinals: new Map(),
               nextItemOrdinal: turnInput.providerTurnOrdinal * 100 + 1,
               messageOrdinal: 0,
@@ -3787,6 +3836,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               adoptedWake: false,
               promptMayBeCommandOnly:
                 compactCommand !== null || (payload?.message.trimStart().startsWith("/") ?? false),
+              confirmedIdleSettle: false,
+              settledSessionFile: undefined,
+              settledSessionId: undefined,
+              sessionSwitched: false,
               latestCompactionAfterTokens: null,
               lastLiveUsedTokens: null,
               messageUsage: new MessageTurnUsage(),
@@ -4313,6 +4366,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                       appliedThinking = null;
                       appliedSessionName = null;
                       lastKnownLeaf = leafId;
+                      lastQualifiedLeafId = null;
                       leafCursorStale = entriesData === undefined;
                       yield* updateProviderThread(state, {
                         nativeThreadRef: providerRef(forkSessionFile),
