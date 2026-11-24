@@ -22,7 +22,6 @@ import {
 } from "@t3tools/contracts";
 import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
 import {
-  threadToolsFutureDescriptorFixture,
   threadToolsReadFixtures,
   threadToolsRevisionFixture,
   type ThreadToolsReadKey,
@@ -33,10 +32,6 @@ import {
   createThreadToolsAtoms,
   deriveThreadToolsAttachmentSignature,
   deriveThreadToolsSettingsSignature,
-  describeThreadToolsCopy,
-  describeThreadToolsError,
-  presentLinkedThreadTools,
-  presentThreadToolsSnapshot,
   resolveThreadToolsTarget,
   selectAuthoritativeToolkitPolicySummary,
   selectLinkedThreadToolsState,
@@ -53,7 +48,6 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
-import { mFallback } from "gt-i18n";
 import { vi } from "vite-plus/test";
 import {
   AVAILABLE_CONNECTION_STATE,
@@ -793,151 +787,6 @@ describe("threadTools state", () => {
       linkedSummary,
     );
     expect(selectThreadToolkitPolicySummary({})).toBeUndefined();
-  });
-
-  it("presents direct snapshots, role-restricted provider omission, capability diffs, empty-vs-unknown provider collections, and linked views", () => {
-    expect(describeThreadToolsCopy("no_attachment", mFallback)).toBe(
-      "No active T3 tool connection",
-    );
-    expect(describeThreadToolsCopy("attachment_unknown", mFallback)).toBe("Connection unknown");
-    expect(describeThreadToolsCopy("catalog_unconfirmed", mFallback)).toBe(
-      "The setting applies to new calls. The agent may still show an older list.",
-    );
-    expect(describeThreadToolsError("timeout", mFallback)).toContain("timed out");
-
-    const warm = presentThreadToolsSnapshot(ownerWarmSnapshot, "en-US", mFallback);
-    expect(warm.attachment.label).toBe("Connected");
-    // backgroundWait issued is "unknown" while nextAttachment is "withheld" -> MUST NOT diff unknown against known.
-    expect(warm.attachment.nextAttachmentDiffs).toEqual([]);
-    expect(warm.forge.label).toBe("Available");
-    expect(warm.deviceReadiness.label).toBe("Ready");
-    expect(warm.deviceReadiness.notice).toBeNull();
-    expect(warm.catalog.modeLabel).toBe("Deferred (tool search)");
-    expect(warm.catalog.caution).toBe(
-      "The setting applies to new calls. The agent may still show an older list.",
-    );
-    expect(warm.groups.map((group) => group.label)).toEqual([
-      "Browser preview",
-      "Simulators & emulators",
-    ]);
-    expect(warm.groups[0]?.tools[0]).toMatchObject({
-      name: "preview_status",
-      protocolListingLabel: "Listed",
-      serverListEvidenceLabel: "In server list",
-      callGateLabel: "Conditional at call time",
-      hiddenReasonLabel: null,
-    });
-    expect(warm.provider).not.toBeNull();
-    expect(warm.provider?.driverLabel).toBe("Claude");
-    expect(warm.provider?.deliveryLabel).toBe("Claude HTTP with tool search");
-    expect(warm.provider?.native.countNote).toContain("12");
-    expect(warm.provider?.native.knownNames).toEqual(["read", "glob"]);
-    expect(warm.provider?.mcp.servers.map((server) => server.displayName)).toEqual([
-      "@scope/name:connector",
-      "Server 2",
-    ]);
-    expect(warm.provider?.mcp.servers[0]?.toolCountLabel).toContain("3");
-    expect(warm.provider?.extensions.plugins[0]?.displayName).toBe("plugin@marketplace");
-
-    // Known-vs-known capability difference IS reported.
-    const diffed = presentThreadToolsSnapshot(
-      {
-        ...ownerWarmSnapshot,
-        attachment: {
-          ...ownerWarmSnapshot.attachment,
-          nextAttachment: { ...ownerWarmSnapshot.attachment.nextAttachment, browser: "withheld" },
-        },
-      },
-      "en-US",
-      mFallback,
-    );
-    expect(diffed.attachment.nextAttachmentDiffs).toEqual([
-      {
-        key: "browser",
-        label: "Browser",
-        issuedLabel: "Granted",
-        nextAttachmentLabel: "Withheld",
-      },
-    ]);
-
-    // Restricted roles omit the provider block completely.
-    const narrow = presentThreadToolsSnapshot(restrictedSnapshot, "en-US", mFallback);
-    expect(narrow.provider).toBeNull();
-
-    // Stopped thread distinguishes no attachment + unknown provider details.
-    const stopped = presentThreadToolsSnapshot(stoppedSnapshot, "en-US", mFallback);
-    expect(stopped.attachment.label).toBe("No active T3 tool connection");
-    expect(stopped.groups[0]?.tools[0]?.hiddenReasonLabel).toBe("No active T3 tool connection");
-    expect(stopped.provider?.native.emptyNotice).toBe("Provider details unavailable");
-    expect(stopped.provider?.mcp.emptyNotice).toBe("Provider details unavailable");
-    expect(stopped.provider?.extensions.emptyNotice).toBe("Provider details unavailable");
-
-    // Observed empty provider collections are distinct from unknown.
-    const observedEmpty = presentThreadToolsSnapshot(
-      {
-        ...ownerWarmSnapshot,
-        provider: {
-          ...ownerWarmSnapshot.provider,
-          native: { coverage: "observed", knownNames: [] },
-          mcp: { coverage: "observed", servers: [] },
-          extensions: { coverage: "observed", plugins: [] },
-        },
-      },
-      "en-US",
-      mFallback,
-    );
-    expect(observedEmpty.provider?.native.emptyNotice).toBe("No native tools observed.");
-    expect(observedEmpty.provider?.mcp.emptyNotice).toBe("No provider MCP servers observed.");
-    expect(observedEmpty.provider?.extensions.emptyNotice).toBe("No extensions observed.");
-
-    // Device unavailable notice is independent of issued device capability.
-    const devUnavailable = presentThreadToolsSnapshot(
-      threadToolsReadFixtures.deviceUnavailable.state.snapshot,
-      "en-US",
-      mFallback,
-    );
-    expect(devUnavailable.deviceReadiness.notice).toBe("Device host is unavailable.");
-    expect(devUnavailable.attachment.issued.find((item) => item.key === "devices")?.state).toBe(
-      "granted",
-    );
-
-    // Policy error and unknown descriptor count surface explicit notices.
-    const policyErr = presentThreadToolsSnapshot(
-      threadToolsReadFixtures.policyError.state.snapshot,
-      "en-US",
-      mFallback,
-    );
-    expect(policyErr.policy.editNotice).toBe(
-      "Tool settings could not be verified. Registered groups and connection details are still shown.",
-    );
-    expect(policyErr.groups[0]?.choiceLabel).toBe("Unknown");
-
-    const future = presentThreadToolsSnapshot(
-      threadToolsFutureDescriptorFixture.expected,
-      "en-US",
-      mFallback,
-    );
-    expect(future.unknownDescriptorCount).toBe(2);
-    expect(future.unknownDescriptorNotice).toContain("2");
-
-    // Linked present vs older-peer absent summary.
-    const linked = presentLinkedThreadTools(
-      threadToolsReadFixtures.linked.state.summary,
-      "Build Box",
-      mFallback,
-    );
-    expect(linked.hasSummary).toBe(true);
-    expect(linked.destinationNote).toBe(
-      "Open this thread on Build Box to inspect full tool details.",
-    );
-    expect(linked.summary?.offGroups).toEqual([{ id: "browser", label: "Browser preview" }]);
-    expect(linked.summary?.unknownOffNotice).toContain("1");
-    expect(linked.summary?.restrictedWorkLabel).toBe("Active");
-
-    const olderPeer = presentLinkedThreadTools(undefined, "Build Box", mFallback);
-    expect(olderPeer.hasSummary).toBe(false);
-    expect(olderPeer.summary).toBeNull();
-    expect(olderPeer.notice).toBe("Tool settings are unknown from this linked preview.");
   });
 
   it.effect(
@@ -1876,6 +1725,7 @@ describe("threadTools state", () => {
           resolveThreadToolsTarget(cycleA, (id) => ({
             creationSource: "provider",
             lineage: {
+              rootThreadId: cycleA,
               relationshipToParent: "subagent",
               parentThreadId: id === cycleA ? cycleB : cycleA,
             },
@@ -1887,7 +1737,11 @@ describe("threadTools state", () => {
             id === nativeChildId
               ? {
                   creationSource: "provider",
-                  lineage: { relationshipToParent: "subagent", parentThreadId: unloadedOwner },
+                  lineage: {
+                    rootThreadId: unloadedOwner,
+                    relationshipToParent: "subagent",
+                    parentThreadId: unloadedOwner,
+                  },
                 }
               : null,
           ),

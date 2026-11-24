@@ -1,16 +1,7 @@
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import type { LinkedThreadTarget } from "@t3tools/client-runtime/linked-thread";
 import type { TeamHostWorkspaceView } from "@t3tools/client-runtime/relay/team-host-settings";
-import {
-  describeThreadToolsCopy,
-  describeThreadToolsError,
-  presentLinkedThreadTools,
-  presentThreadToolsSnapshot,
-  type PresentedThreadToolsGroup,
-  type PresentedThreadToolsOwnerProvider,
-  type PresentedThreadToolsSnapshot,
-  type ThreadToolsReadState,
-} from "@t3tools/client-runtime/state/thread-tools";
+import type { ThreadToolsReadState } from "@t3tools/client-runtime/state/thread-tools";
 import type {
   ScopedThreadRef,
   ThreadId,
@@ -26,6 +17,15 @@ import { Alert, AlertDescription, AlertTitle } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { useLinkedAgentTools, useWebAgentTools } from "./agentPanel.logic";
+import {
+  describeThreadToolsCopy,
+  describeThreadToolsError,
+  presentLinkedThreadTools,
+  presentThreadToolsSnapshot,
+  type PresentedThreadToolsGroup,
+  type PresentedThreadToolsOwnerProvider,
+  type PresentedThreadToolsSnapshot,
+} from "./agentToolsCopy";
 
 function choiceBadgeVariant(choice: PresentedThreadToolsGroup["choice"]) {
   switch (choice) {
