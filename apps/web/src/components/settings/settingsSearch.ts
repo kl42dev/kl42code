@@ -1526,6 +1526,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/ws-connect",
     searchTerms: [
       "relay address url account username password sign in sign out users admin team hosts roles members",
+      "display name",
     ],
     wsConnectOnly: true,
   },
