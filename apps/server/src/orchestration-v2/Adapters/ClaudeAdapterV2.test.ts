@@ -6089,6 +6089,147 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           }
         }).pipe(Effect.provide(services)),
     );
+
+    it.effect(
+      "keeps the pre-reload ordinary reuse decision fixed without context policy while still cancelling unneeded policy-only reopens",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const settingsDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "t3-claude-reload-reuse-",
+          });
+          const settingsPath = path.join(settingsDir, "settings.json");
+          yield* fileSystem.writeFileString(
+            settingsPath,
+            JSON.stringify({ skillOverrides: { lint: "off" } }),
+          );
+
+          // 1. Policy-free thread with QA's catalog case (claude-sonnet-4-6 -> sonnet -> claude-sonnet-4-6):
+          // once ordinary reuse rejects the live query, reloading --settings must still open a fresh query.
+          const routes = yield* makeClaudeCodeModelRoutes(
+            () => Effect.succeed("same-key"),
+            settingsDir,
+          );
+          yield* routes.settle;
+          const noPolicyHarness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              launchArgs: `--settings ${JSON.stringify(settingsPath)}`,
+            },
+            routeModelCatalog: routes.route,
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          const plainTurn = (
+            harness: Effect.Success<ReturnType<typeof makeWakeHarnessWithOptions>>,
+            ordinal: number,
+          ) =>
+            makeClaudeTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now,
+              attemptId: RunAttemptId.make(`attempt-reload-plain-${ordinal}`),
+              text: `Plain turn ${ordinal}.`,
+              attachments: [],
+              providerTurnOrdinal: ordinal,
+              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+              runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                cwd: settingsDir,
+              }),
+            });
+          const now = yield* DateTime.now;
+          yield* noPolicyHarness.runtime.startTurn(plainTurn(noPolicyHarness, 1));
+          yield* noPolicyHarness.offerAndWait(
+            claudeSdkFrame({
+              ...wakeTurnInit,
+              permissionMode: "default",
+              model: "claude-sonnet-4-6",
+            }),
+          );
+          yield* result(noPolicyHarness, 1);
+          assert.lengthOf(noPolicyHarness.openedQueries, 1);
+          assert.equal(noPolicyHarness.getOpenedOptions()?.model, "claude-sonnet-4-6");
+          assert.equal(
+            (
+              noPolicyHarness.getOpenedOptions()?.settings as {
+                skillOverrides?: Record<string, string>;
+              }
+            )?.skillOverrides?.lint,
+            "off",
+          );
+
+          yield* routes.record([
+            { value: "sonnet", resolvedModel: "us.anthropic.claude-sonnet-4-6-v1:0" },
+          ]);
+          yield* fileSystem.writeFileString(
+            settingsPath,
+            JSON.stringify({
+              skillOverrides: { lint: "on" },
+              env: { ANTHROPIC_DEFAULT_SONNET_MODEL: "claude-sonnet-4-6" },
+            }),
+          );
+          yield* noPolicyHarness.runtime.startTurn(plainTurn(noPolicyHarness, 2));
+          yield* result(noPolicyHarness, 2);
+          assert.lengthOf(noPolicyHarness.openedQueries, 2);
+          assert.equal(noPolicyHarness.getOpenedOptions()?.model, "claude-sonnet-4-6");
+          assert.equal(
+            (
+              noPolicyHarness.getOpenedOptions()?.settings as {
+                skillOverrides?: Record<string, string>;
+              }
+            )?.skillOverrides?.lint,
+            "on",
+          );
+
+          // 2. Ordinarily reusable query reassesses a policy-only reopen after reload:
+          // if reloaded --settings parks compaction, keep the live query instead of reopening.
+          const policySettingsPath = path.join(settingsDir, "policy-settings.json");
+          yield* fileSystem.writeFileString(policySettingsPath, JSON.stringify({}));
+          const policyHarness = yield* makeWakeHarnessWithOptions({
+            settings: {
+              ...DEFAULT_CLAUDE_SETTINGS,
+              launchArgs: `--settings ${JSON.stringify(policySettingsPath)}`,
+            },
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          yield* policyHarness.runtime.startTurn(plainTurn(policyHarness, 1));
+          yield* result(policyHarness, 1);
+          assert.lengthOf(policyHarness.openedQueries, 1);
+
+          yield* fileSystem.writeFileString(
+            policySettingsPath,
+            JSON.stringify({ autoCompactEnabled: false }),
+          );
+          yield* policyHarness.runtime.startTurn(
+            turn(
+              policyHarness,
+              now,
+              2,
+              policy(1, fixed(100_000), {
+                modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+                windowTokens: 200_000,
+              }),
+              ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                cwd: settingsDir,
+              }),
+            ),
+          );
+          yield* result(policyHarness, 2);
+          assert.lengthOf(policyHarness.openedQueries, 1);
+          assert.deepEqual(binding(policyHarness)?.result, {
+            status: "parked",
+            reason: "providerDisabled",
+          });
+        }).pipe(Effect.provide(services)),
+    );
   });
 
   describe("Claude Library session inputs", () => {

@@ -14441,6 +14441,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             launchArgSettings,
           );
           let compiledSelection = compileClaudeModelSelection(turnInput.modelSelection, catalog);
+          const initialSelection = compiledSelection;
           const policyLive = existing?.nativeThreadId === nativeThreadId ? existing : null;
           const canReuseSelection = (
             live: ClaudeLiveQueryContext,
@@ -14450,17 +14451,17 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             (canApplyClaudeSelectionLive(live.selection, selection) &&
               (live.selection.apiModelId === selection.apiModelId ||
                 live.openedPermissionMode === queryPolicy.permissionMode));
-          const reusableLive = (selection: CompiledClaudeModelSelection) =>
+          // Keep the ordinary reuse decision taken before reloading launch settings fixed.
+          const reusable =
             !turnInput.resume &&
             reuseLaunchSettings &&
             existing !== null &&
-            canReuseSelection(existing, selection)
+            canReuseSelection(existing, initialSelection)
               ? existing
               : null;
-          let reusable = reusableLive(compiledSelection);
           let contextPolicyPlan = yield* resolveContextPolicyPlan(
             turnInput,
-            compiledSelection,
+            initialSelection,
             catalog,
             launchArgSettings,
             policyLive,
@@ -14468,8 +14469,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const reuseQuery = Effect.fn("ClaudeAdapterV2.reuseQuery")(function* (
             live: ClaudeLiveQueryContext,
           ) {
-            if (live.selection.queryIdentity !== compiledSelection.queryIdentity) {
-              yield* applySelectionLive(live, compiledSelection);
+            if (live.selection.queryIdentity !== initialSelection.queryIdentity) {
+              yield* applySelectionLive(live, initialSelection);
             }
             // A denied ExitPlanMode leaves Claude in plan mode. Restore only from plan:
             // Auto/default may reflect a policy restriction that forbids restoring bypass.
@@ -14526,7 +14527,6 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               launchArgSettings,
             );
             compiledSelection = compileClaudeModelSelection(turnInput.modelSelection, catalog);
-            reusable = reusableLive(compiledSelection);
             contextPolicyPlan = yield* resolveContextPolicyPlan(
               turnInput,
               compiledSelection,
