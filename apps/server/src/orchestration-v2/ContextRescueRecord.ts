@@ -98,7 +98,17 @@ export function stopContextRescue(record: ContextRescueRecord): ContextRescueRec
     case "issuing":
       return {
         ...record,
-        receipt: { ...receipt, phase: "stopped", reason: "interrupted", queueHeld: true },
+        receipt: {
+          ...receipt,
+          phase: "stopped",
+          reason: "interrupted",
+          queueHeld: true,
+          candidates: receipt.candidates.map((candidate) =>
+            candidate.disposition === "preparing" || candidate.disposition === "issuing"
+              ? { ...candidate, disposition: "failed", reason: "interrupted" }
+              : candidate,
+          ),
+        },
       };
     case "prepared":
     case "claimed": {

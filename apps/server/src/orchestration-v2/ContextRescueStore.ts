@@ -191,7 +191,10 @@ const make = Effect.gen(function* () {
     const rows = yield* sql`
       UPDATE orchestration_v2_context_rescue_attempts
       SET phase = ${receipt.phase}, payload_json = ${yield* encodeAttempt(next)}, revision = revision + 1
-      WHERE id = ${expected.record.receipt.id} AND revision = ${expected.revision} RETURNING id
+      WHERE id = ${expected.record.receipt.id}
+        AND revision = ${expected.revision}
+        AND (phase <> 'stopped' OR ${receipt.phase} = 'stopped')
+      RETURNING id
     `;
     if (rows.length === 0) return false;
     yield* sql`

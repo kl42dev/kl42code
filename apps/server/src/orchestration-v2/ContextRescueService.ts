@@ -706,8 +706,9 @@ const make = Effect.gen(function* () {
       const evidence: {
         row: ContextRescueVersionedRecord;
         issued: boolean;
+        stopped: boolean;
         transfer: NonNullable<ContextRescueCandidate["transfer"]>;
-      } = { row, issued: false, transfer: "not-sent" };
+      } = { row, issued: false, stopped: false, transfer: "not-sent" };
       const issue = Effect.fn("ContextRescueService.issueSeed")(function* <E>(
         action: Effect.Effect<SeedResult, E>,
       ) {
@@ -731,17 +732,29 @@ const make = Effect.gen(function* () {
               ? result.transfer
               : "unconfirmed";
         const current = yield* store.get(id);
-        if (
-          current?.record.receipt.method === method &&
-          (current.record.receipt.phase === "issuing" || current.record.receipt.phase === "stopped")
-        ) {
-          const withEvidence = yield* move(current, {
-            candidates: [
-              ...reached,
-              { ...candidate, disposition: "issuing", transfer: evidence.transfer },
-            ],
-          });
-          if (withEvidence !== undefined) evidence.row = withEvidence;
+        if (current?.record.receipt.method === method) {
+          if (current.record.receipt.phase === "stopped") {
+            evidence.stopped = true;
+            yield* move(current, {
+              candidates: [
+                ...reached,
+                {
+                  ...candidate,
+                  disposition: "failed",
+                  reason: result.type === "refused" ? result.reason : "interrupted",
+                  transfer: evidence.transfer,
+                },
+              ],
+            });
+          } else if (current.record.receipt.phase === "issuing") {
+            const withEvidence = yield* move(current, {
+              candidates: [
+                ...reached,
+                { ...candidate, disposition: "issuing", transfer: evidence.transfer },
+              ],
+            });
+            if (withEvidence !== undefined) evidence.row = withEvidence;
+          }
         }
         return result;
       }, asPublicError(threadId));
@@ -751,7 +764,16 @@ const make = Effect.gen(function* () {
         source: source.source,
         issue,
       });
-      const { row: point, issued, transfer } = evidence;
+      const { row: point, issued, stopped, transfer } = evidence;
+      if (stopped) return;
+      const latestControl = yield* store.readThread(threadId);
+      if (
+        latestControl.receiptId !== id ||
+        latestControl.stopGeneration !== point.record.stopGeneration ||
+        latestControl.phase === "stopped"
+      ) {
+        return;
+      }
       if (
         built.type === "accepted" &&
         (transfer === "unconfirmed" || (method === "soft" && !issued))

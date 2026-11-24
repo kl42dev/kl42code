@@ -474,6 +474,84 @@ effectIt.effect(
     }),
 );
 
+for (const [label, outcome, expectedTransfer] of [
+  [
+    "not-sent refusal",
+    { type: "refused", reason: "interrupted", transfer: "not-sent" } as const,
+    "not-sent",
+  ],
+  ["unknown outcome", { type: "unknown" } as const, "unconfirmed"],
+  [
+    "late accepted seed",
+    {
+      type: "accepted",
+      value: {
+        method: "soft",
+        format: "text",
+        payload: "Late summary after stop.",
+        digest: contextRescueJsonDigest("Late summary after stop."),
+      },
+    } as const,
+    "confirmed",
+  ],
+] as const) {
+  effectIt.effect(
+    `Stop racing Soft issue cannot leave stopped phase or active candidate disposition: ${label}`,
+    () =>
+      Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        return yield* Effect.gen(function* () {
+          const service = yield* ContextRescue.ContextRescueService;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const sink = yield* EventSink.EventSinkV2;
+          const store = yield* Store.ContextRescueStore;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const { threadId, providerThread, events } = yield* makeThread(`stop-race-${label}`);
+          yield* sink.write({ events });
+          const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+          const request = { threadId, cut, requestId: CommandId.make(`stop-race-${label}`) };
+          const accepted = yield* service.start(request, human);
+          const running = yield* worker.drain().pipe(Effect.forkChild);
+          yield* Deferred.await(entered);
+          yield* store.stop(threadId);
+          yield* Deferred.succeed(release, undefined);
+          yield* Fiber.join(running);
+          const stopped = yield* service.status({ threadId }, human);
+          expect(stopped).toMatchObject({
+            id: accepted.id,
+            phase: "stopped",
+            reason: "interrupted",
+            queueHeld: true,
+            replacementCommitted: false,
+          });
+          expect(stopped?.candidates).toHaveLength(1);
+          expect(stopped?.candidates[0]).toMatchObject({
+            method: "soft",
+            disposition: "failed",
+            transfer: expectedTransfer,
+          });
+          expect((yield* projections.getThread(threadId)).activeProviderThreadId).toBe(
+            providerThread.id,
+          );
+          expect((yield* store.readThread(threadId)).phase).toBe("stopped");
+        }).pipe(
+          Effect.provide(
+            layerFixture({
+              build: ({ issue }) =>
+                issue(
+                  Deferred.succeed(entered, undefined).pipe(
+                    Effect.andThen(Deferred.await(release)),
+                    Effect.as(outcome),
+                  ),
+                ),
+            }),
+          ),
+        );
+      }),
+  );
+}
+
 effectIt.effect("a spent allowance crosses forks at commit even when the source spends later", () =>
   Effect.gen(function* () {
     const sink = yield* EventSink.EventSinkV2;
