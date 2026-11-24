@@ -116,6 +116,7 @@ import Migration0111 from "./Migrations/111_ProjectionProjectsTrackedFolders.ts"
 import Migration0112 from "./Migrations/112_TaskFolders.ts";
 import Migration0113 from "./Migrations/113_ThreadUsageTotals.ts";
 import Migration0114 from "./Migrations/114_AuthTeamHostLinks.ts";
+import Migration0117 from "./Migrations/117_ContextRescue.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -228,6 +229,7 @@ const migrationEntries = [
   [112, "TaskFolders", Migration0112],
   [113, "ThreadUsageTotals", Migration0113],
   [114, "AuthTeamHostLinks", Migration0114],
+  [117, "ContextRescue", Migration0117],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

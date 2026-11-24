@@ -138,6 +138,7 @@ import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
+import { AuthenticatedComposerCommand } from "./orchestration-v2/ContextRescueComposer.ts";
 import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as McpAppRequests from "./mcpApps/McpAppRequests.ts";
@@ -2103,7 +2104,13 @@ export const layerWsRpc = (
                             currentSession.scopes.includes(AuthProvidersManageScope),
                         },
                       )
-                  ).pipe(Effect.provide(intakeContext)),
+                  ).pipe(
+                    Effect.provide(intakeContext),
+                    Effect.provideService(
+                      AuthenticatedComposerCommand,
+                      command.type === "message.dispatch" ? command.commandId : undefined,
+                    ),
+                  ),
                 )
                 .pipe(
                   Effect.tap((result) =>
@@ -2341,6 +2348,12 @@ export const layerWsRpc = (
                         }),
                       ),
                       Effect.provide(intakeContext),
+                      Effect.provideService(
+                        AuthenticatedComposerCommand,
+                        input.reuseExistingThread === true && input.initialMessage !== undefined
+                          ? CommandId.make(`${input.commandId}:initial-message`)
+                          : undefined,
+                      ),
                     ),
                 )
                 .pipe(
