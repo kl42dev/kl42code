@@ -35,9 +35,14 @@ import {
   v2ShellSnapshot,
   v2ThreadId,
 } from "../state/orchestrationV2TestFixtures.ts";
+import { threadToolsReadFixtures } from "../state/threadToolsFixtures.ts";
 import { managedRelaySessionAtom, type ManagedRelaySession } from "./managedRelayState.ts";
 import { createTeamHostSettings } from "./teamHostSettings.ts";
-import { teamHostShell } from "./teamHostWorkspace.ts";
+import {
+  teamHostShell,
+  teamHostThreadTools,
+  type TeamHostThreadToolsReader,
+} from "./teamHostWorkspace.ts";
 
 const target: TeamHostTarget = {
   teamId: "example-team",
@@ -494,6 +499,127 @@ describe("team host settings", () => {
         yield* Effect.promise(() => settings.connect(registry, listed.rows[0]!.target));
         const connected = yield* when((view) => view.rows[0]?.handle !== undefined);
         expect(settings.workspace(registry, connected.rows[0]!)?.teamLabel).toBeNull();
+      }),
+  );
+
+  it.effect(
+    "binds team host thread tools reads to the active handle and lease, skipping reads while collapsed",
+    () =>
+      Effect.gen(function* () {
+        let capabilities: Record<string, unknown> = { threadToolsReadVersion: 1 };
+        const readCalls: Array<string> = [];
+        const readThreadTools: TeamHostThreadToolsReader = ({ threadId }) =>
+          Effect.sync(() => {
+            readCalls.push(threadId);
+            return threadToolsReadFixtures.teamViewer.state;
+          });
+
+        const { registry, supervisor, setLive, setConnection, directory } = yield* setup();
+        const environment = yield* Layer.build(
+          Layer.merge(
+            Layer.succeed(EnvironmentSupervisor, supervisor),
+            Layer.mock(EnvironmentCacheStore)({}),
+          ),
+        );
+        const liveSession = (state: TeamHostConnectionState) =>
+          setLive(state).pipe(
+            Effect.andThen(
+              SubscriptionRef.update(
+                supervisor.session,
+                Option.map((existing) => ({
+                  ...existing,
+                  initialConfig: Effect.sync(
+                    () =>
+                      ({
+                        environment: { capabilities },
+                      }) as never,
+                  ),
+                })),
+              ),
+            ),
+          );
+        const connection = yield* SubscriptionRef.make(firstConnection);
+        yield* liveSession(firstConnection);
+        const handle: TeamHostConnection = {
+          state: SubscriptionRef.changes(connection),
+          disconnect: Effect.void,
+          retry: Effect.void,
+          run: (effect) => Effect.provideContext(effect, environment),
+          follow: (stream) => Stream.provideContext(stream, environment),
+        };
+        const runtime = Atom.runtime(
+          Layer.merge(
+            Layer.succeed(
+              SecureRandom.SecureRandom,
+              SecureRandom.make((size) => new Uint8Array(size)),
+            ),
+            Layer.succeed(TeamHostConnections, {
+              directory: SubscriptionRef.changes(directory),
+              list: SubscriptionRef.get(directory),
+              connect: () => Effect.succeed(handle),
+            }),
+          ),
+        );
+        const settings = createTeamHostSettings(runtime, "mobile", { readThreadTools });
+        yield* AtomRegistry.mount(registry, settings.view);
+        const when = (predicate: (view: NonNullable<Atom.Type<typeof settings.view>>) => boolean) =>
+          AtomRegistry.toStream(registry, settings.view).pipe(
+            Stream.filter(
+              (view): view is NonNullable<Atom.Type<typeof settings.view>> =>
+                view !== null && predicate(view),
+            ),
+            Stream.runHead,
+            Effect.map(Option.getOrThrow),
+          );
+        const listed = (yield* when((view) => view.status === "ready" && view.rows.length === 1))
+          .rows[0]!;
+        yield* Effect.promise(() => settings.connect(registry, listed.target));
+        const viewerRow = (yield* when((view) => view.rows[0]?.activeProfile === "viewer"))
+          .rows[0]!;
+        const viewerWorkspace = settings.workspace(registry, viewerRow)!;
+
+        // Collapsed view makes zero reads and never queries initialConfig.
+        expect(registry.get(viewerWorkspace.tools(v2ThreadId, false))).toEqual({
+          status: "collapsed",
+        });
+        expect(readCalls).toEqual([]);
+
+        // Expanding runs exactly one read under the viewer lease and returns narrow (restricted provider) inventory.
+        const expandedAtom = viewerWorkspace.tools(v2ThreadId, true);
+        const ready = yield* AtomRegistry.toStream(registry, expandedAtom).pipe(
+          Stream.filter((state) => state.status === "ready"),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        expect(readCalls).toEqual([v2ThreadId]);
+        expect(ready.status === "ready" ? ready.snapshot.provider.visibility : null).toBe(
+          "restricted",
+        );
+
+        // Older host without threadToolsReadVersion: 1 reports unsupported without invoking readThreadTools.
+        capabilities = {};
+        const olderStreamResult = yield* teamHostThreadTools(v2ThreadId, readThreadTools).pipe(
+          Stream.runCollect,
+          Effect.provideContext(environment),
+        );
+        expect([...olderStreamResult].at(-1)).toEqual({ status: "unsupported" });
+        expect(readCalls).toEqual([v2ThreadId]);
+
+        // Switching profile creates a fresh workspace tools atom so caches cannot leak across profiles.
+        capabilities = { threadToolsReadVersion: 1 };
+        const operatorState: TeamHostConnectionState = {
+          ...firstConnection,
+          connection: { ...firstConnection.connection, generation: 2 },
+          access: operatorAccess,
+        };
+        yield* liveSession(operatorState);
+        yield* SubscriptionRef.set(connection, operatorState);
+        const operatorRow = (yield* when(
+          (view) => view.rows[0]?.activeProfile === "trusted-operator",
+        )).rows[0]!;
+        const operatorWorkspace = settings.workspace(registry, operatorRow)!;
+        expect(operatorWorkspace.tools(v2ThreadId, true)).not.toBe(expandedAtom);
+        yield* setConnection(firstConnection);
       }),
   );
 });

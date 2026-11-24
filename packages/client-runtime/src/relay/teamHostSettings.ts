@@ -38,12 +38,19 @@ import {
   sendTeamHostMessage,
   teamHostShell,
   teamHostThread,
+  teamHostThreadTools,
+  type TeamHostThreadToolsReader,
   type TeamHostWorkspacePhase,
   type TeamHostWorkspaceView,
 } from "./teamHostWorkspace.ts";
+import type { ThreadToolsReadState } from "../state/threadToolsFixtures.ts";
 
 export type { TeamHostWorkspaceView } from "./teamHostWorkspace.ts";
 export { teamHostPhaseText } from "./teamHostLabels.ts";
+
+const COLLAPSED_TEAM_HOST_TOOLS_ATOM = Atom.make<ThreadToolsReadState>({
+  status: "collapsed",
+}).pipe(Atom.withLabel("team-host-tools:collapsed"));
 
 type AccountSession = Extract<ManagedRelaySession, { readonly kind: "ws-connect" }>;
 interface TeamHostDirectoryRow {
@@ -137,6 +144,7 @@ function rowPhase(
 export function createTeamHostSettings<R, E>(
   runtime: Atom.AtomRuntime<TeamHostConnections | SecureRandom.SecureRandom | R, E>,
   creationSource: "web" | "mobile",
+  options?: { readonly readThreadTools?: TeamHostThreadToolsReader },
 ) {
   const handles = Atom.writable<AccountViewState, AccountViewState>(
     (get) => {
@@ -167,12 +175,29 @@ export function createTeamHostSettings<R, E>(
   });
   let nextWorkspaceKey = 0;
   function makeHandleState(handle: TeamHostConnection) {
-    const createWorkspace = (profile: TeamHostProfile) => ({
-      key: ++nextWorkspaceKey,
-      profile,
-      shell: runtime.atom(handle.follow(teamHostShell)),
-      thread: Atom.family((id: ThreadId) => runtime.atom(handle.follow(teamHostThread(id)))),
-    });
+    const createWorkspace = (profile: TeamHostProfile) => {
+      const key = ++nextWorkspaceKey;
+      const toolsFamily = Atom.family((id: ThreadId) => {
+        const source = runtime
+          .atom(handle.follow(teamHostThreadTools(id, options?.readThreadTools)))
+          .pipe(Atom.setIdleTTL(0));
+        return Atom.readable(
+          (get): ThreadToolsReadState =>
+            AsyncResult.getOrElse(get(source), () => ({ status: "loading" as const })),
+          (refresh) => {
+            refresh(source);
+          },
+        ).pipe(Atom.setIdleTTL(0), Atom.withLabel(`team-host-tools:${key}:${id}`));
+      });
+      return {
+        key,
+        profile,
+        shell: runtime.atom(handle.follow(teamHostShell)),
+        thread: Atom.family((id: ThreadId) => runtime.atom(handle.follow(teamHostThread(id)))),
+        tools: (id: ThreadId, expanded: boolean): Atom.Atom<ThreadToolsReadState> =>
+          expanded ? toolsFamily(id) : COLLAPSED_TEAM_HOST_TOOLS_ATOM,
+      };
+    };
     return runtime.atom(
       handle.state.pipe(
         Stream.mapEffect((state) =>

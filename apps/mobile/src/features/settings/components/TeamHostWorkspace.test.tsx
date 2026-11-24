@@ -1,0 +1,345 @@
+import { RegistryContext } from "@effect/atom-react";
+import type { TeamHostWorkspaceView } from "@t3tools/client-runtime/relay/team-host-settings";
+import {
+  threadToolsReadFixtures,
+  type ThreadToolsReadState,
+} from "@t3tools/client-runtime/state/thread-tools-fixtures";
+import {
+  MessageId,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+  type OrchestrationV2ShellSnapshot,
+  type OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import { act, type ReactNode } from "react";
+import { createRoot } from "react-dom/client";
+import { expect, it, vi } from "vite-plus/test";
+
+vi.mock("react-native", () => ({
+  Platform: { OS: "ios" },
+  AccessibilityInfo: { announceForAccessibility: () => {} },
+  useWindowDimensions: () => ({ width: 390, height: 844, scale: 3, fontScale: 1 }),
+  View: ({
+    children,
+    testID,
+    accessibilityLiveRegion,
+  }: {
+    children?: ReactNode;
+    testID?: string;
+    accessibilityLiveRegion?: string;
+  }) => (
+    <div
+      data-testid={testID}
+      aria-live={accessibilityLiveRegion === "polite" ? "polite" : undefined}
+    >
+      {children}
+    </div>
+  ),
+  Pressable: ({
+    children,
+    onPress,
+    disabled,
+    accessibilityRole,
+    accessibilityLabel,
+    accessibilityState,
+  }: {
+    children?: ReactNode;
+    onPress?: () => void;
+    disabled?: boolean;
+    accessibilityRole?: string;
+    accessibilityLabel?: string;
+    accessibilityState?: { expanded?: boolean; disabled?: boolean };
+  }) => (
+    <button
+      type="button"
+      role={accessibilityRole}
+      aria-label={accessibilityLabel}
+      aria-expanded={accessibilityState?.expanded}
+      disabled={disabled ?? accessibilityState?.disabled}
+      onClick={onPress}
+    >
+      {children}
+    </button>
+  ),
+}));
+vi.mock("../../../components/ui/AppSymbol", () => ({ SymbolView: () => null }));
+vi.mock("../../../components/ui/AppText", () => ({
+  AppText: ({ children }: { children?: ReactNode }) => <span>{children}</span>,
+  AppTextInput: ({
+    accessibilityLabel,
+    value,
+    onChangeText,
+  }: {
+    accessibilityLabel?: string;
+    value?: string;
+    onChangeText?: (value: string) => void;
+  }) => (
+    <input
+      aria-label={accessibilityLabel}
+      value={value ?? ""}
+      onChange={(event) => onChangeText?.(event.target.value)}
+    />
+  ),
+}));
+vi.mock("../../../components/ui/Button", () => ({
+  Button: ({
+    label,
+    accessibilityLabel,
+    disabled,
+    onPress,
+  }: {
+    label: string;
+    accessibilityLabel?: string;
+    disabled?: boolean;
+    onPress?: () => void;
+  }) => (
+    <button
+      type="button"
+      aria-label={accessibilityLabel ?? label}
+      disabled={disabled}
+      onClick={onPress}
+    >
+      {label}
+    </button>
+  ),
+}));
+
+import { TeamHostWorkspace } from "./TeamHostWorkspace";
+
+const now = DateTime.makeUnsafe("2026-11-24T12:00:00.000Z");
+const threadId = ThreadId.make("team-host-thread-1");
+const projectId = ProjectId.make("team-host-project-1");
+const providerInstanceId = ProviderInstanceId.make("claudeAgent");
+const modelSelection = {
+  instanceId: providerInstanceId,
+  model: "claude-sonnet",
+} as const;
+
+const shellSnapshot: OrchestrationV2ShellSnapshot = {
+  schemaVersion: 2,
+  snapshotSequence: 4,
+  projects: [],
+  threads: [
+    {
+      id: threadId,
+      projectId,
+      title: "Team host task",
+      providerInstanceId,
+      modelSelection,
+      runtimeMode: "auto",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+      forkedFrom: null,
+      activeProviderThreadId: null,
+      latestRunId: null,
+      activeRunId: null,
+      status: "idle",
+      pendingRuntimeRequest: null,
+      latestVisibleMessage: null,
+      latestUserMessageAt: now,
+      hasActionableProposedPlan: false,
+      itemCount: 1,
+      visibleItemCount: 1,
+      createdAt: now,
+      updatedAt: now,
+      archivedAt: null,
+      settledOverride: null,
+      settledAt: null,
+      lastVisitedAt: null,
+      pinnedAt: null,
+      deletedAt: null,
+      createdBy: "user",
+      creationSource: "web",
+    },
+  ],
+  archivedThreads: [],
+};
+
+const threadProjection: OrchestrationV2ThreadProjection = {
+  thread: {
+    id: threadId,
+    projectId,
+    title: "Team host task",
+    providerInstanceId,
+    modelSelection,
+    runtimeMode: "auto",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    activeProviderThreadId: null,
+    lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+    forkedFrom: null,
+    createdAt: now,
+    updatedAt: now,
+    archivedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    lastVisitedAt: null,
+    pinnedAt: null,
+    deletedAt: null,
+    createdBy: "user",
+    creationSource: "web",
+  },
+  messages: [
+    {
+      id: MessageId.make("msg-1"),
+      threadId,
+      runId: null,
+      nodeId: null,
+      role: "assistant",
+      text: "Ready on the team server.",
+      streaming: false,
+      createdBy: "agent",
+      creationSource: "server",
+      createdAt: now,
+      updatedAt: now,
+      attachments: [],
+    },
+  ],
+  turnItems: [],
+  visibleTurnItems: [],
+  runs: [],
+  attempts: [],
+  providerThreads: [],
+  providerSessions: [],
+  providerTurns: [],
+  runtimeRequests: [],
+  plans: [],
+  nodes: [],
+  subagents: [],
+  checkpoints: [],
+  checkpointScopes: [],
+  contextHandoffs: [],
+  contextTransfers: [],
+  updatedAt: now,
+};
+
+function makeWorkspace(input: {
+  readonly role: "viewer" | "trusted-operator";
+  readonly fixtureState: ThreadToolsReadState;
+}) {
+  const registry = AtomRegistry.make();
+  const shellAtom = Atom.make(
+    AsyncResult.success<OrchestrationV2ShellSnapshot | null>(shellSnapshot),
+  );
+  const threadAtom = Atom.make(
+    AsyncResult.success<OrchestrationV2ThreadProjection | null>(threadProjection),
+  );
+  const collapsedAtom = Atom.make<ThreadToolsReadState>({ status: "collapsed" });
+  const expandedCalls: Array<ThreadId> = [];
+  const expandedAtoms = new Map<ThreadId, Atom.Atom<ThreadToolsReadState>>();
+
+  const tools = (id: ThreadId, expanded: boolean): Atom.Atom<ThreadToolsReadState> => {
+    if (!expanded) return collapsedAtom;
+    let atom = expandedAtoms.get(id);
+    if (atom === undefined) {
+      atom = Atom.make(() => {
+        expandedCalls.push(id);
+        return input.fixtureState;
+      });
+      expandedAtoms.set(id, atom);
+    }
+    return atom;
+  };
+
+  const workspace: TeamHostWorkspaceView = {
+    key: input.role === "viewer" ? 1 : 2,
+    label: "Team Lab",
+    teamLabel: "Alpha",
+    phase: "connected",
+    canSend: input.role === "trusted-operator",
+    shell: shellAtom,
+    thread: () => threadAtom,
+    tools,
+    send: input.role === "trusted-operator" ? async () => "sent" : null,
+  };
+  return { registry, workspace, expandedCalls };
+}
+
+function renderWorkspace(registry: AtomRegistry.AtomRegistry, workspace: TeamHostWorkspaceView) {
+  const actEnv = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  const previous = actEnv.IS_REACT_ACT_ENVIRONMENT;
+  actEnv.IS_REACT_ACT_ENVIRONMENT = true;
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  act(() =>
+    root.render(
+      <RegistryContext.Provider value={registry}>
+        <TeamHostWorkspace workspace={workspace} close={() => {}} />
+      </RegistryContext.Provider>,
+    ),
+  );
+  return {
+    container,
+    [Symbol.dispose]() {
+      act(() => root.unmount());
+      registry.dispose();
+      actEnv.IS_REACT_ACT_ENVIRONMENT = previous;
+    },
+  };
+}
+
+it("mounts read-only Tools in a Team Host viewer thread with zero reads while closed, one on expand, and no provider block", () => {
+  const { registry, workspace, expandedCalls } = makeWorkspace({
+    role: "viewer",
+    fixtureState: threadToolsReadFixtures.teamViewer.state,
+  });
+  using screen = renderWorkspace(registry, workspace);
+
+  const threadButton = [...screen.container.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("Team host task"),
+  );
+  expect(threadButton).toBeDefined();
+  act(() => threadButton!.click());
+
+  expect(screen.container.textContent).toContain("Ready on the team server.");
+  expect(screen.container.textContent).toContain("Viewer · Read only");
+  // Tools is present and collapsed with zero reads while closed.
+  const disclosure = screen.container.querySelector(
+    'button[aria-expanded="false"][aria-label^="Tools"]',
+  ) as HTMLButtonElement | null;
+  expect(disclosure).not.toBeNull();
+  expect(expandedCalls).toEqual([]);
+
+  // Expanding triggers one read and shows narrow T3 groups with no provider inventory or switch controls.
+  act(() => disclosure!.click());
+  expect(expandedCalls).toEqual([threadId]);
+  expect(screen.container.textContent).toContain("Browser preview");
+  expect(screen.container.textContent).toContain("Read-only");
+  expect(screen.container.textContent).not.toContain("Provider");
+  expect(screen.container.textContent).not.toContain("@scope/name:connector");
+  expect(screen.container.textContent).not.toContain("Server 2");
+  expect(screen.container.querySelector('[role="switch"]')).toBeNull();
+});
+
+it("mounts the same read-only Tools presentation for Team Host trusted-operator threads alongside reply", () => {
+  const { registry, workspace, expandedCalls } = makeWorkspace({
+    role: "trusted-operator",
+    fixtureState: threadToolsReadFixtures.teamOperator.state,
+  });
+  using screen = renderWorkspace(registry, workspace);
+
+  const threadButton = [...screen.container.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("Team host task"),
+  );
+  act(() => threadButton!.click());
+
+  expect(screen.container.querySelector('input[aria-label="Message"]')).not.toBeNull();
+  const disclosure = screen.container.querySelector(
+    'button[aria-expanded="false"][aria-label^="Tools"]',
+  ) as HTMLButtonElement | null;
+  expect(disclosure).not.toBeNull();
+  expect(expandedCalls).toEqual([]);
+
+  act(() => disclosure!.click());
+  expect(expandedCalls).toEqual([threadId]);
+  expect(screen.container.textContent).toContain("Browser preview");
+  expect(screen.container.textContent).toContain("Read-only");
+  expect(screen.container.textContent).not.toContain("Provider");
+  expect(screen.container.querySelector('[role="switch"]')).toBeNull();
+});
