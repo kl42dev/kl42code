@@ -514,15 +514,17 @@ describe("self-hosted HTTP routes", () => {
         username: "team-member",
         password,
       });
-      const { account: disabled } = yield* activateTestUser(auth, admin.accessToken, {
-        username: "alpha-disabled",
-        password,
-      });
+      const { account: disabled, accessToken: disabledToken } = yield* activateTestUser(
+        auth,
+        admin.accessToken,
+        { username: "alpha-disabled", password },
+      );
       yield* auth.setUserStatus(admin.accessToken, disabled.userId, false);
-      const { account: closed } = yield* activateTestUser(auth, admin.accessToken, {
-        username: "zeta-closed",
-        password,
-      });
+      const { account: closed, accessToken: closedToken } = yield* activateTestUser(
+        auth,
+        admin.accessToken,
+        { username: "zeta-closed", password },
+      );
       yield* auth.setDisplayName(
         admin.accessToken,
         { displayName: "Former Colleague" },
@@ -567,6 +569,16 @@ describe("self-hosted HTTP routes", () => {
         legacyDefault: false,
       };
       expect(team).toEqual(expectedTeam);
+      const otherTeam = yield* send(
+        adminTeams,
+        json({ name: "Support", initialAdminUserId: member.userId }, actors.installationAdmin),
+      );
+      expect(otherTeam.status).toBe(201);
+      expect(yield* read(yield* send(teams, { headers: actors.member }))).toEqual({
+        teams: expect.arrayContaining([
+          expect.objectContaining({ name: "Support", role: "admin" }),
+        ]),
+      });
       const teamPath = `${teams}/${team.id}`;
       const adminTeamPath = `${adminTeams}/${team.id}`;
       const membersPath = `${teamPath}/members`;
@@ -588,7 +600,10 @@ describe("self-hosted HTTP routes", () => {
             method,
           });
           expect
-            .soft([response.status, yield* read(response)], `${method} ${url}`)
+            .soft(
+              [response.status, yield* read(response)],
+              `${method} ${url} as another team's admin`,
+            )
             .toEqual([404, { code: "team_not_found" }]);
         }
       });
@@ -615,6 +630,9 @@ describe("self-hosted HTTP routes", () => {
 
       for (const [headers, status, code] of [
         [undefined, 401, "invalid_session"],
+        [{ authorization: `Bearer ${Redacted.value(disabledToken)}` }, 401, "invalid_session"],
+        [{ authorization: `Bearer ${Redacted.value(closedToken)}` }, 401, "invalid_session"],
+        [{ authorization: "Bearer header.payload.signature" }, 401, "invalid_session"],
         [actors.installationAdmin, 403, "team_admin_required"],
         [actors.member, 403, "team_admin_required"],
       ] as const) {
@@ -711,6 +729,8 @@ describe("self-hosted HTTP routes", () => {
       expect((yield* send(`${teams}/invalid/members`, { headers: actors.teamAdmin })).status).toBe(
         400,
       );
+      const malformed = yield* send(`${teams}/invalid/accounts`, { headers: actors.teamAdmin });
+      expect([malformed.status, yield* read(malformed)]).toEqual([400, { code: "invalid_input" }]);
     }).pipe(withDatabase),
   );
 
