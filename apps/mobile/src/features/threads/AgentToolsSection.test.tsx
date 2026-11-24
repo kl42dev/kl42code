@@ -141,12 +141,15 @@ import { AgentToolsSection, type AgentToolsSectionProps } from "./AgentToolsSect
 
 const decodeSnapshot = Schema.decodeUnknownSync(ThreadToolsSnapshot);
 
-function renderSection(props: AgentToolsSectionProps) {
+function renderSection(
+  props: AgentToolsSectionProps,
+  options?: { readonly platformOS?: "ios" | "android" },
+) {
   const actEnv = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
   const previous = actEnv.IS_REACT_ACT_ENVIRONMENT;
   actEnv.IS_REACT_ACT_ENVIRONMENT = true;
   mocks.fontScale = 1;
-  mocks.platformOS = "ios";
+  mocks.platformOS = options?.platformOS ?? "ios";
   mocks.announceForAccessibility.mockReset();
   mocks.lastLayoutHandler = null;
 
@@ -243,7 +246,79 @@ it("keeps disclosure and Refresh/Retry separately focusable, keeps focus across 
   expect(refreshButton).toBe(retryButton);
   expect(refreshButton?.disabled).toBe(false);
   expect(refreshButton?.getAttribute("aria-label")).toBe("Refresh tools");
-  expect(mocks.announceForAccessibility).toHaveBeenCalledWith("Tools loaded. 2 toolkits.");
+  if (process.env.T3_MOBILE_TEST_PLATFORM === "android") {
+    expect(screen.container.querySelector('[aria-live="polite"]')?.textContent).toContain(
+      "Tools loaded. 2 toolkits.",
+    );
+  } else {
+    expect(mocks.announceForAccessibility).toHaveBeenCalledWith("Tools loaded. 2 toolkits.");
+  }
+});
+
+it("keeps an Android polite live region mounted with settled success text across first expand and retry", () => {
+  const onToggleExpanded = vi.fn();
+  const onRefresh = vi.fn();
+  using screen = renderSection(
+    {
+      state: { status: "loading" },
+      expanded: true,
+      onToggleExpanded,
+      onRefresh,
+    },
+    { platformOS: "android" },
+  );
+
+  const liveRegion = screen.container.querySelector('[aria-live="polite"]');
+  expect(liveRegion).not.toBeNull();
+  expect(liveRegion?.textContent).toContain("Loading thread tools…");
+
+  // Settling to ready updates the same polite live region so TalkBack announces success.
+  screen.rerender({
+    state: threadToolsReadFixtures.ownerWarm.state,
+    expanded: true,
+    onToggleExpanded,
+    onRefresh,
+  });
+  expect(screen.container.querySelector('[aria-live="polite"]')).toBe(liveRegion);
+  expect(liveRegion?.textContent).toContain("Tools loaded. 2 toolkits.");
+
+  // Retry flow: error -> loading -> ready keeps the live region and action button mounted.
+  screen.rerender({
+    state: threadToolsReadFixtures.readTimeout.state,
+    expanded: true,
+    onToggleExpanded,
+    onRefresh,
+  });
+  const retryButton = screen.container.querySelector(
+    'button[data-ui-button="true"]',
+  ) as HTMLButtonElement | null;
+  expect(retryButton).not.toBeNull();
+  expect(liveRegion?.textContent).toContain("Reading thread tools timed out.");
+
+  act(() => retryButton!.click());
+  expect(onRefresh).toHaveBeenCalledOnce();
+
+  screen.rerender({
+    state: { status: "loading" },
+    expanded: true,
+    onToggleExpanded,
+    onRefresh,
+  });
+  expect(screen.container.querySelector('button[data-ui-button="true"]')).toBe(retryButton);
+  expect(liveRegion?.textContent).toContain("Loading thread tools…");
+
+  screen.rerender({
+    state: threadToolsReadFixtures.ownerWarm.state,
+    expanded: true,
+    onToggleExpanded,
+    onRefresh,
+  });
+  expect(screen.container.querySelector('button[data-ui-button="true"]')).toBe(retryButton);
+  expect(screen.container.querySelector('[aria-live="polite"]')).toBe(liveRegion);
+  expect(liveRegion?.textContent).toContain("Tools loaded. 2 toolkits.");
+  if (process.env.T3_MOBILE_TEST_PLATFORM === "android") {
+    expect(mocks.announceForAccessibility).not.toHaveBeenCalled();
+  }
 });
 
 it("renders owner warm inventory, expands groups to show tools, and renders zero switches across all 13 fixtures", () => {

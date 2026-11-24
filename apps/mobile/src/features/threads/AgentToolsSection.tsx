@@ -28,6 +28,14 @@ export interface AgentToolsSectionProps {
   readonly isNativeChild?: boolean | undefined;
 }
 
+const LIVE_REGION_HIDDEN_STYLE = {
+  position: "absolute",
+  width: 1,
+  height: 1,
+  overflow: "hidden",
+  opacity: 0,
+} as const;
+
 function StatusPill(props: {
   readonly label: string;
   readonly tone?: "neutral" | "warning" | "danger";
@@ -576,16 +584,23 @@ export function AgentToolsSection(props: AgentToolsSectionProps) {
 
       {props.expanded ? (
         <View className="gap-3">
-          {presented.banner ? (
-            <View
-              accessibilityLiveRegion="polite"
-              className={cn(
-                "rounded-xl border px-3 py-2.5",
-                presented.banner.tone === "danger"
-                  ? "border-danger-border bg-danger"
-                  : "border-border bg-card-alt",
-              )}
-            >
+          <View
+            testID="agent-tools-live-region"
+            accessibilityLiveRegion="polite"
+            accessibilityElementsHidden={Platform.OS === "ios" && presented.banner === null}
+            className={
+              presented.banner
+                ? cn(
+                    "rounded-xl border px-3 py-2.5",
+                    presented.banner.tone === "danger"
+                      ? "border-danger-border bg-danger"
+                      : "border-border bg-card-alt",
+                  )
+                : undefined
+            }
+            style={presented.banner ? undefined : LIVE_REGION_HIDDEN_STYLE}
+          >
+            {presented.banner ? (
               <Text
                 className={cn(
                   "text-xs",
@@ -596,8 +611,10 @@ export function AgentToolsSection(props: AgentToolsSectionProps) {
               >
                 {presented.banner.text}
               </Text>
-            </View>
-          ) : null}
+            ) : announcement ? (
+              <Text className="text-xs">{announcement}</Text>
+            ) : null}
+          </View>
 
           {presented.snapshotView ? (
             <DirectSnapshotBody
