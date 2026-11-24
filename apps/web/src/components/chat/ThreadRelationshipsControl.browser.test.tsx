@@ -15,6 +15,7 @@ import {
   ProviderDriverKind,
   RunId,
   ThreadId,
+  ThreadTasksError,
   type ThreadTaskSelectionV1,
   type ThreadTasksFrameV1,
 } from "@t3tools/contracts";
@@ -586,7 +587,7 @@ it("dispatches NativeChildWorkDialog Stop immediately without confirmation, stay
   const localThread = ThreadId.make("thread");
   const tasksState = buildTasksFixtureState(threadTasksFixtures.local);
 
-  state.atomValue = true;
+  state.useRealAtomValue = true;
   state.nativeChildWork = {
     children: [
       {
@@ -1123,3 +1124,144 @@ it.each([
     ).toBeNull();
   },
 );
+
+it("replays the same requestId after a lost reply, uses a new requestId after a definite failure, and shows the typed stale refusal reason (P2-2)", async () => {
+  setup();
+  const subagentId = NodeId.make("omp-native-child");
+  const localEnv = EnvironmentId.make("local-owner");
+  const localThread = ThreadId.make("thread");
+  const tasksState = buildTasksFixtureState(threadTasksFixtures.local);
+
+  state.useRealAtomValue = true;
+  state.nativeChildWork = {
+    children: [
+      {
+        conversationId: "omp-native-child",
+        role: "OMP subagent",
+        prompt: "Inspect repo",
+        canSteer: false,
+        truncated: false,
+        steps: [],
+      },
+    ],
+  };
+
+  const seenRequestIds: string[] = [];
+  let attempt = 0;
+  const override: ThreadTasksOverride = {
+    getTargetedState: () => tasksState,
+    isActionAllowed: () => true,
+    dispatchAction: async (input) => {
+      seenRequestIds.push(input.requestId);
+      attempt += 1;
+      if (attempt === 1) {
+        return { _tag: "Failure", error: new Error("WebSocket transport disconnected") };
+      }
+      if (attempt === 2) {
+        return {
+          _tag: "Success",
+          value: {
+            version: 1,
+            receipt: {
+              ...threadTaskStopReceiptFixtures.history.receipts[0],
+              operationId: input.requestId,
+              selectionKind: "row",
+              totals: {
+                accepted: 0,
+                outstanding: 0,
+                confirmed: 0,
+                ended: 0,
+                refused: 1,
+                unsupported: 0,
+                failed: 0,
+              },
+            },
+          },
+        };
+      }
+      if (attempt === 3) {
+        return {
+          _tag: "Failure",
+          error: new ThreadTasksError({ reason: "unavailable" }),
+        };
+      }
+      return {
+        _tag: "Success",
+        value: {
+          version: 1,
+          receipt: {
+            ...threadTaskStopReceiptFixtures.history.receipts[0],
+            operationId: input.requestId,
+            selectionKind: "row",
+            totals: {
+              accepted: 0,
+              outstanding: 0,
+              confirmed: 1,
+              ended: 0,
+              refused: 0,
+              unsupported: 0,
+              failed: 0,
+            },
+          },
+        },
+      };
+    },
+    fetchStopPage: async ({ request }) => {
+      if (request.page.kind === "targets") {
+        return {
+          _tag: "Success",
+          value: {
+            version: 1,
+            kind: "targets",
+            operationId: request.page.operationId,
+            revision: 2,
+            targets: [
+              {
+                ordinal: 0,
+                rowKey: `${"0".repeat(63)}e`,
+                action: "stopNativeChild",
+                expectedGeneration: `${"0".repeat(62)}67`,
+                outcome: { state: "refused", reason: "stale_generation" },
+              },
+            ],
+          },
+        };
+      }
+      return { _tag: "Success", value: threadTaskStopReceiptFixtures.history };
+    },
+  };
+
+  await using screen = await render(
+    <ThreadTasksOverrideProvider value={override}>
+      <NativeChildWorkDialog
+        environmentId={localEnv}
+        threadId={localThread}
+        subagentId={subagentId}
+        open
+        trigger={null}
+      />
+    </ThreadTasksOverrideProvider>,
+  );
+
+  const stopButton = page.getByRole("button", { name: "Stop subagent" });
+  await stopButton.click();
+  await expect.element(page.getByRole("alert")).toBeVisible();
+
+  await stopButton.click();
+  expect(seenRequestIds).toHaveLength(2);
+  expect(seenRequestIds[1]).toBe(seenRequestIds[0]);
+  await expect
+    .element(page.getByText("Task changed before stopping. Refresh and try again."))
+    .toBeVisible();
+
+  // Attempt 3 fails with a definite ThreadTasksError; attempt 4 MUST mint a brand-new requestId.
+  await stopButton.click();
+  expect(seenRequestIds).toHaveLength(3);
+  expect(seenRequestIds[2]).not.toBe(seenRequestIds[1]);
+  await expect.element(page.getByRole("alert")).toBeVisible();
+
+  await stopButton.click();
+  expect(seenRequestIds).toHaveLength(4);
+  expect(seenRequestIds[3]).not.toBe(seenRequestIds[2]);
+  void screen;
+});

@@ -91,6 +91,7 @@ import { orchestrationEnvironment, threadTitlesRead } from "../../state/orchestr
 import {
   useDispatchThreadTaskAction,
   useIsThreadTaskActionPending,
+  useResolveThreadTaskReceiptOutcome,
   useSupportsThreadTaskActions,
   useTargetedThreadTasks,
   useThreadTaskActionPermission,
@@ -103,6 +104,7 @@ import {
   isLegacyLineageSubagentStopEligible,
   isLegacyLineageWorkflowStopEligible,
   presentThreadTaskStopSummary,
+  receiptNeedsTargetDetail,
   resolveLineageStopEligibility,
 } from "./agentTasks.logic";
 import { ThreadRelationshipIcon, threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
@@ -349,6 +351,7 @@ function RemoteSubagentRow(props: {
     props.supportsExactActions ? stopResolution.selection : null,
   );
   const dispatchTaskAction = useDispatchThreadTaskAction();
+  const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
   const canStop = props.supportsExactActions && stopResolution.selection !== null && stopAllowed;
   const trailingVisibilityClass = canStop
     ? "group-hover:opacity-0 group-focus-within:opacity-0 pointer-coarse:opacity-0 [@media(hover:none)]:opacity-0"
@@ -368,17 +371,21 @@ function RemoteSubagentRow(props: {
       });
       return;
     }
-    if (
-      result.receipt &&
-      (result.receipt.totals.refused > 0 ||
-        result.receipt.totals.failed > 0 ||
-        result.receipt.totals.outstanding > 0)
-    ) {
+    if (result.receipt && receiptNeedsTargetDetail(result.receipt)) {
       const summary = presentThreadTaskStopSummary(result.receipt, m);
+      const outcome = await resolveReceiptOutcome({
+        environmentId: props.parentRef.environmentId,
+        threadId: props.parentRef.threadId,
+        receipt: result.receipt,
+        row: stopResolution.row,
+        selection: capturedSelection,
+        sourceLabel: remoteChild.label,
+        resolve: m,
+      });
       toastManager.add({
         type: "info",
         title: summary.title,
-        description: summary.counts,
+        description: outcome?.text ?? summary.counts,
       });
     }
   };
@@ -673,6 +680,7 @@ function ThreadRelationshipListRow(props: {
     props.supportsExactActions ? stopResolution.selection : null,
   );
   const dispatchTaskAction = useDispatchThreadTaskAction();
+  const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
   const interruptTurn = useAtomCommand(threadEnvironment.interruptTurn);
   const stopWorkflowCommand = useAtomCommand(orchestrationEnvironment.stopWorkflow);
   const [legacyStopping, setLegacyStopping] = useState(false);
@@ -729,17 +737,20 @@ function ThreadRelationshipListRow(props: {
       });
       return;
     }
-    if (
-      result.receipt &&
-      (result.receipt.totals.refused > 0 ||
-        result.receipt.totals.failed > 0 ||
-        result.receipt.totals.outstanding > 0)
-    ) {
+    if (result.receipt && receiptNeedsTargetDetail(result.receipt)) {
       const summary = presentThreadTaskStopSummary(result.receipt, m);
+      const outcome = await resolveReceiptOutcome({
+        environmentId: props.environmentId,
+        threadId: props.currentThreadId,
+        receipt: result.receipt,
+        row: stopResolution.row,
+        selection: capturedSelection,
+        resolve: m,
+      });
       toastManager.add({
         type: "info",
         title: summary.title,
-        description: summary.counts,
+        description: outcome?.text ?? summary.counts,
       });
     }
   };

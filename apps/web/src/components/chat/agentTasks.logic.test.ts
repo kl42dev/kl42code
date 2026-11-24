@@ -31,10 +31,12 @@ import {
   presentThreadTaskReadOnlyReason,
   presentThreadTaskRow,
   presentThreadTasksStopAll,
+  receiptNeedsTargetDetail,
   resolveExactForceStop,
   resolveLineageStopEligibility,
   resolveNativeChildDialogStop,
   resolveTasksFocusFallback,
+  selectThreadTaskReceiptTargetOutcome,
   selectedTasksEmptyState,
   taskRowElapsedAgent,
   threadTaskPendingKey,
@@ -546,5 +548,79 @@ describe("agentTasks.logic", () => {
         driver: ProviderDriverKind.make("claudeAgent"),
       }),
     ).toBe(false);
+  });
+
+  it("extracts generation-matched refusal and natural-end outcomes from receipt target pages", () => {
+    expect(
+      receiptNeedsTargetDetail({
+        ...threadTaskStopReceiptFixtures.history.receipts[0],
+        totals: {
+          accepted: 0,
+          outstanding: 0,
+          confirmed: 1,
+          ended: 0,
+          refused: 0,
+          unsupported: 0,
+          failed: 0,
+        },
+      }),
+    ).toBe(false);
+    expect(
+      receiptNeedsTargetDetail({
+        ...threadTaskStopReceiptFixtures.history.receipts[0],
+        totals: {
+          accepted: 0,
+          outstanding: 0,
+          confirmed: 0,
+          ended: 0,
+          refused: 1,
+          unsupported: 0,
+          failed: 0,
+        },
+      }),
+    ).toBe(true);
+
+    const exactOutcome = selectThreadTaskReceiptTargetOutcome({
+      targets: [
+        {
+          ordinal: 0,
+          rowKey: key(1),
+          action: "stopNativeChild",
+          expectedGeneration: key(103),
+          outcome: { state: "refused", reason: "stale_generation" },
+        },
+        {
+          ordinal: 1,
+          rowKey: key(2),
+          action: "stopNativeChild",
+          expectedGeneration: key(104),
+          outcome: { state: "confirmed", disposition: "disposed" },
+        },
+      ],
+      selection: {
+        kind: "row",
+        action: "stopNativeChild",
+        locator: { kind: "subagent", taskId: NodeId.make("omp-native-child") },
+        expectedGeneration: key(103),
+      },
+    });
+    expect(exactOutcome).toEqual({ state: "refused", reason: "stale_generation" });
+    expect(presentThreadTaskOutcome(exactOutcome!, m).text).toBe(
+      "Task changed before stopping. Refresh and try again.",
+    );
+
+    const naturalEndOutcome = selectThreadTaskReceiptTargetOutcome({
+      targets: [
+        {
+          ordinal: 0,
+          rowKey: key(1),
+          action: "forceStop",
+          expectedGeneration: key(501),
+          outcome: { state: "ended" },
+        },
+      ],
+    });
+    expect(naturalEndOutcome).toEqual({ state: "ended" });
+    expect(presentThreadTaskOutcome(naturalEndOutcome!, m).text).toBe("Already finished");
   });
 });

@@ -74,11 +74,16 @@ import {
   goalNowItem,
   runStopNowItem,
 } from "./ThreadActivityBanners";
-import { presentThreadTaskStopSummary, resolveExactForceStop } from "./agentTasks.logic";
+import {
+  presentThreadTaskStopSummary,
+  receiptNeedsTargetDetail,
+  resolveExactForceStop,
+} from "./agentTasks.logic";
 import { useForceStopThread } from "./useForceStopThread";
 import {
   useDispatchThreadTaskAction,
   useIsThreadTaskActionPending,
+  useResolveThreadTaskReceiptOutcome,
   useTargetedThreadTasks,
   useThreadTaskActionPermission,
 } from "../../state/threadTasks";
@@ -655,6 +660,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
   const exactForcePermitted = useThreadTaskActionPermission(environmentId, exactForce.selection);
   const exactForcePending = useIsThreadTaskActionPending(environmentId, exactForce.selection);
   const dispatchTaskAction = useDispatchThreadTaskAction();
+  const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
   const runExactForceStop = async () => {
     if (!activeThread || exactForce.selection === null) return;
     const capturedSelection = exactForce.selection;
@@ -672,17 +678,20 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       });
       return;
     }
-    if (
-      result.receipt &&
-      (result.receipt.totals.refused > 0 ||
-        result.receipt.totals.failed > 0 ||
-        result.receipt.totals.outstanding > 0)
-    ) {
+    if (result.receipt && receiptNeedsTargetDetail(result.receipt)) {
       const summary = presentThreadTaskStopSummary(result.receipt, messages);
+      const outcome = await resolveReceiptOutcome({
+        environmentId,
+        threadId: activeThread.id,
+        receipt: result.receipt,
+        row: exactForce.row,
+        selection: capturedSelection,
+        resolve: messages,
+      });
       toastManager.add({
         type: "info",
         title: summary.title,
-        description: summary.counts,
+        description: outcome?.text ?? summary.counts,
       });
     }
   };

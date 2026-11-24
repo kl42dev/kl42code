@@ -18,8 +18,10 @@ import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
 import { threadEnvironment } from "../../state/threads";
 import {
+  reconcileAmbiguousThreadTaskReceipt,
   useDispatchThreadTaskAction,
   useIsThreadTaskActionPending,
+  useResolveThreadTaskReceiptOutcome,
   useSupportsThreadTaskActions,
   useTargetedThreadTasks,
   useThreadTaskActionPermission,
@@ -160,6 +162,7 @@ function NativeChildWorkContent(props: {
           <NativeChildStopControl
             environmentId={props.environmentId}
             threadId={props.threadId}
+            tasksState={tasksState}
             row={stopResolution.row}
             selection={stopResolution.selection}
             disposesNestedWork={stopResolution.disposesNestedWork}
@@ -368,6 +371,7 @@ function LegacyNativeChildStopControl(props: {
 function NativeChildStopControl(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  readonly tasksState: ReturnType<typeof useTargetedThreadTasks>;
   readonly row: ThreadTasksRowV1 | null;
   readonly selection: ThreadTaskRowSelectionV1 | null;
   readonly disposesNestedWork: boolean;
@@ -379,27 +383,42 @@ function NativeChildStopControl(props: {
   const allowed = useThreadTaskActionPermission(props.environmentId, props.selection);
   const pending = useIsThreadTaskActionPending(props.environmentId, props.selection);
   const dispatchAction = useDispatchThreadTaskAction();
+  const resolveReceiptOutcome = useResolveThreadTaskReceiptOutcome();
   const [error, setError] = useState<string | null>(null);
+  const [ambiguousRequestId, setAmbiguousRequestId] = useState<string | null>(null);
   const [receipt, setReceipt] = useState<ThreadTaskStopSummaryV1 | null>(null);
+  const [resolvedOutcome, setResolvedOutcome] = useState<ReturnType<
+    typeof presentThreadTaskOutcome
+  > | null>(null);
 
   const selection = props.selection;
+  const reconciledReceipt = reconcileAmbiguousThreadTaskReceipt(
+    props.tasksState,
+    props.environmentId,
+    selection,
+    ambiguousRequestId,
+  );
+  const effectiveReceipt = reconciledReceipt ?? receipt;
+  const effectiveError = reconciledReceipt !== null ? null : error;
   const canStop = selection !== null && allowed;
   const outcomeView = props.row?.stop
     ? presentThreadTaskOutcome(props.row.stop.outcome, resolve, props.sourceLabel)
-    : null;
+    : resolvedOutcome;
 
   if (
     !canStop &&
     !props.disposesNestedWork &&
     outcomeView === null &&
-    receipt === null &&
-    error === null
+    effectiveReceipt === null &&
+    effectiveError === null
   ) {
     return null;
   }
 
   const handleStop = async (capturedSelection: ThreadTaskRowSelectionV1) => {
     setError(null);
+    setReceipt(null);
+    setResolvedOutcome(null);
     const result = await dispatchAction({
       environmentId: props.environmentId,
       threadId: props.threadId,
@@ -407,11 +426,25 @@ function NativeChildStopControl(props: {
     });
     if (result === null) return;
     if (result.status === "error") {
+      setAmbiguousRequestId(result.ambiguous ? (result.requestId ?? null) : null);
       setError(result.errorMessage ?? gt("Could not stop the subagent."));
       return;
     }
+    setAmbiguousRequestId(null);
     if (result.receipt !== undefined) {
       setReceipt(result.receipt);
+      const outcome = await resolveReceiptOutcome({
+        environmentId: props.environmentId,
+        threadId: props.threadId,
+        receipt: result.receipt,
+        row: props.row,
+        selection: capturedSelection,
+        sourceLabel: props.sourceLabel,
+        resolve,
+      });
+      if (outcome !== null) {
+        setResolvedOutcome(outcome);
+      }
     }
     props.onStopped();
   };
@@ -425,20 +458,20 @@ function NativeChildStopControl(props: {
           </p>
         ) : null}
         {outcomeView ? (
-          <div>
+          <div role="status">
             <Badge variant={outcomeBadgeVariant(outcomeView.tone)} size="sm">
               {outcomeView.text}
             </Badge>
           </div>
         ) : null}
-        {receipt && outcomeView === null ? (
+        {effectiveReceipt && outcomeView === null ? (
           <p role="status" className="text-xs text-muted-foreground">
-            {presentThreadTaskStopSummary(receipt, resolve).counts}
+            {presentThreadTaskStopSummary(effectiveReceipt, resolve).counts}
           </p>
         ) : null}
-        {error ? (
+        {effectiveError ? (
           <p role="alert" className="text-sm text-destructive-foreground">
-            {error}
+            {effectiveError}
           </p>
         ) : null}
         {canStop && selection !== null ? (

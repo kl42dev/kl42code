@@ -937,6 +937,47 @@ export function presentThreadTaskStopSummary(
   };
 }
 
+export function receiptNeedsTargetDetail(receipt: ThreadTaskStopSummaryV1): boolean {
+  const { totals } = receipt;
+  return (
+    totals.refused > 0 ||
+    totals.ended > 0 ||
+    totals.failed > 0 ||
+    totals.unsupported > 0 ||
+    totals.outstanding > 0
+  );
+}
+
+/**
+ * Selects the most relevant target outcome from a direct receipt page for a row action or summary.
+ */
+export function selectThreadTaskReceiptTargetOutcome(input: {
+  readonly targets: ReadonlyArray<ThreadTaskStopTargetV1>;
+  readonly selection?: ThreadTaskSelectionV1 | null;
+}): ThreadTaskOutcomeV1 | null {
+  if (input.targets.length === 0) return null;
+  const selection = input.selection;
+  if (selection?.kind === "row") {
+    const exact = input.targets.find(
+      (target) =>
+        target.action === selection.action &&
+        target.expectedGeneration === selection.expectedGeneration,
+    );
+    if (exact !== undefined) return exact.outcome;
+    const byAction = input.targets.find((target) => target.action === selection.action);
+    if (byAction !== undefined) return byAction.outcome;
+  }
+  const notable = input.targets.find(
+    (target) =>
+      target.outcome.state === "refused" ||
+      target.outcome.state === "ended" ||
+      target.outcome.state === "failed" ||
+      target.outcome.state === "unsupported" ||
+      target.outcome.state === "outstanding",
+  );
+  return (notable ?? input.targets[0])?.outcome ?? null;
+}
+
 export function presentThreadTaskStopTarget(
   target: ThreadTaskStopTargetV1,
   resolve: MessageResolver,
