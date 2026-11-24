@@ -371,7 +371,14 @@ export function t3InstructionSections(
     );
     if (mcp) {
       if (input.browser === true) {
-        add("browser", channel, T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(), "provider", "t3-mcp");
+        add(
+          "browser",
+          channel,
+          T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(),
+          "provider",
+          "t3-mcp",
+          "enableAgentBrowserAccess",
+        );
       }
       device(channel);
       orchestration(channel);

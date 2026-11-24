@@ -65,6 +65,15 @@ it.each(driverSections)("orders the built-in instructions for %s", (driver, ids)
   );
 });
 
+it("attributes ACP browser instructions to the browser access setting", () => {
+  const browser = t3InstructionSections({
+    driver: T3_INSTRUCTION_DRIVERS.acpRegistry,
+    hasT3Mcp: true,
+    browser: true,
+  }).find(({ id }) => id === "browser");
+  assert.deepEqual(browser?.conditions, ["provider", "t3-mcp", "enableAgentBrowserAccess"]);
+});
+
 it("uses OpenCode 2's session entry and withholds tools when attachment failed", () => {
   const input = {
     driver: T3_INSTRUCTION_DRIVERS.opencode,
