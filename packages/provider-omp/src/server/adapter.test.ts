@@ -213,7 +213,7 @@ const makeFakeOmp = Effect.gen(function* () {
                             ? {
                                 capabilities,
                                 model,
-                                pendingPlanReview,
+                                ...(pendingPlanReview === null ? {} : { pendingPlanReview }),
                                 sessionFile,
                                 sessionId: nativeSessionId,
                                 todoPhases,
@@ -731,6 +731,7 @@ describe("OmpAdapterV2", () => {
     ["active compaction", { isCompacting: true }, [], false, false],
     ["queued native work", { queuedMessageCount: 1 }, [], false, false],
     ["pending async work", { hasPendingAsyncWork: true }, [], false, false],
+    ["pending plan review", { pendingPlanReview: { id: "review-1" } }, [], false, false],
     ["wrong conversation", { sessionId: "another-session" }, [], false, false],
     ["native child", {}, [{ id: "child", status: "running" }], false, false],
     ["unobservable speculation", {}, [], true, false],

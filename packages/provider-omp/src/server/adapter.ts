@@ -1336,7 +1336,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             isOmpSessionSettled(state) &&
             recordField(state, "queuedMessageCount") === 0 &&
             recordField(state, "isCompacting") === false &&
-            recordField(state, "pendingPlanReview") === null
+            recordField(state, "pendingPlanReview") == null
           );
         },
         Effect.mapError((cause) => protocolError("Cannot confirm Omp session idleness", cause)),
