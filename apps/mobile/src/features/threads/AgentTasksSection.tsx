@@ -1,7 +1,9 @@
 import { StackActions, useNavigation } from "@react-navigation/native";
 import {
+  canPageThreadTaskReceipts,
   classifyThreadTaskStopSummary,
   selectThreadTaskAction,
+  threadTasksReadAuthorityKey,
   threadTaskSelectionPendingKey,
   type ThreadTasksState,
   type ThreadTasksView,
@@ -116,7 +118,12 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
   const supportsThreadStop =
     props.mode === "direct" && config?.environment.capabilities.threadStop === true;
 
-  const [recentStopsOpen, setRecentStopsOpen] = useState(false);
+  const readAuthorityKey = threadTasksReadAuthorityKey(state);
+  const hasReadAccess = readAuthorityKey !== null;
+  const canPageHistory = canPageThreadTaskReceipts(state);
+
+  const [recentStopsOpenAuthority, setRecentStopsOpenAuthority] = useState<string | null>(null);
+  const recentStopsOpen = hasReadAccess && recentStopsOpenAuthority === readAuthorityKey;
   const [inspectSubagentId, setInspectSubagentId] = useState<NodeId | null>(null);
   const nowMs = useVisibleSecondClock(hasAnyStartedRow(view));
 
@@ -129,15 +136,33 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     stopAllAction === null
       ? null
       : threadTaskSelectionPendingKey(props.environmentId, stopAllAction.selection);
-  const [lastStopAllKey, setLastStopAllKey] = useState<string | null>(null);
+  const [lastStopAll, setLastStopAll] = useState<{
+    readonly authorityKey: string;
+    readonly pendingKey: string;
+  } | null>(null);
+  const activeStopAllFeedbackKey =
+    readAuthorityKey === null
+      ? null
+      : (stopAllPendingKey ??
+        (lastStopAll?.authorityKey === readAuthorityKey ? lastStopAll.pendingKey : null));
   const stopAllPending = useThreadTaskActionPending(stopAllPendingKey);
-  const stopAllFeedback = useThreadTaskActionFeedback(stopAllPendingKey ?? lastStopAllKey);
+  const stopAllFeedback = useThreadTaskActionFeedback(activeStopAllFeedbackKey);
   const applyTaskAction = useApplyThreadTaskAction();
 
   const handleStopAll = async () => {
-    if (props.mode !== "direct" || stopAllAction === null || !canStopAll || stopAllPending) return;
+    if (
+      props.mode !== "direct" ||
+      readAuthorityKey === null ||
+      stopAllAction === null ||
+      !canStopAll ||
+      stopAllPending
+    )
+      return;
     const selection = stopAllAction.selection;
-    setLastStopAllKey(threadTaskSelectionPendingKey(props.environmentId, selection));
+    setLastStopAll({
+      authorityKey: readAuthorityKey,
+      pendingKey: threadTaskSelectionPendingKey(props.environmentId, selection),
+    });
     await applyTaskAction({
       environmentId: props.environmentId,
       threadId: props.threadId,
@@ -158,8 +183,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     props.mode === "direct" &&
     view.rows.some((row) => row.kind === "run" && row.control.kind === "readOnly");
   const listMaxHeight = Math.max(220, Math.min(420, Math.round(windowHeight * 0.42)));
-  const showRecentStopsButton =
-    receiptList.length > 0 || (props.mode === "direct" && view.status === "ready");
+  const showRecentStopsButton = hasReadAccess && (receiptList.length > 0 || canPageHistory);
   const showStopAllButton =
     props.mode === "direct" &&
     view.stopAll !== null &&
@@ -193,7 +217,11 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
               accessibilityRole="button"
               accessibilityState={{ expanded: recentStopsOpen }}
               accessibilityLabel={gt("Recent stops")}
-              onPress={() => setRecentStopsOpen((open) => !open)}
+              onPress={() =>
+                setRecentStopsOpenAuthority((current) =>
+                  current === readAuthorityKey ? null : readAuthorityKey,
+                )
+              }
               className="min-h-[44px] flex-row items-center gap-1 rounded-full bg-secondary px-3.5 active:opacity-70"
             >
               <Text className="font-t3-medium text-xs text-secondary-foreground">
@@ -350,6 +378,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
                     environmentId={props.environmentId}
                     threadId={props.threadId}
                     environmentLabel={environmentLabel}
+                    authorityKey={readAuthorityKey}
                     state={state}
                     row={row}
                     nowMs={nowMs}
@@ -368,6 +397,7 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
                           environmentId={props.environmentId}
                           threadId={props.threadId}
                           environmentLabel={environmentLabel}
+                          authorityKey={readAuthorityKey}
                           state={state}
                           row={child}
                           nowMs={nowMs}
@@ -393,17 +423,19 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
         </Text>
       ) : null}
 
-      {recentStopsOpen ? (
+      {recentStopsOpen && readAuthorityKey !== null ? (
         <RecentStopsPanel
+          key={readAuthorityKey}
           mode={props.mode}
           environmentId={props.environmentId}
           threadId={props.threadId}
+          authorityKey={readAuthorityKey}
           receipts={receiptList}
-          canPageHistory={props.mode === "direct" && view.status === "ready"}
+          canPageHistory={canPageHistory}
         />
       ) : null}
 
-      {props.mode === "direct" && inspectSubagentId !== null ? (
+      {props.mode === "direct" && hasReadAccess && inspectSubagentId !== null ? (
         <NativeChildWorkSheet
           key={`tasks-inspect:${props.environmentId}:${props.threadId}:${inspectSubagentId}`}
           environmentId={props.environmentId}
@@ -483,6 +515,7 @@ function TaskRow(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly environmentLabel: string;
+  readonly authorityKey: string | null;
   readonly state: ThreadTasksState;
   readonly row: ThreadTasksRowV1;
   readonly nowMs: number;
@@ -505,9 +538,19 @@ function TaskRow(props: {
   );
   const pendingKey =
     selection === null ? null : threadTaskSelectionPendingKey(props.environmentId, selection);
-  const [lastKey, setLastKey] = useState<string | null>(null);
+  const [lastSubmitted, setLastSubmitted] = useState<{
+    readonly authorityKey: string;
+    readonly pendingKey: string;
+  } | null>(null);
+  const activeFeedbackKey =
+    props.authorityKey === null
+      ? null
+      : (pendingKey ??
+        (lastSubmitted !== null && lastSubmitted.authorityKey === props.authorityKey
+          ? lastSubmitted.pendingKey
+          : null));
   const pending = useThreadTaskActionPending(pendingKey);
-  const localFeedback = useThreadTaskActionFeedback(pendingKey ?? lastKey);
+  const localFeedback = useThreadTaskActionFeedback(activeFeedbackKey);
   const applyTaskAction = useApplyThreadTaskAction();
 
   const title = threadTaskRowTitle(row, messages);
@@ -551,8 +594,18 @@ function TaskRow(props: {
       localFeedback?.kind === "error");
 
   const runAction = async () => {
-    if (props.mode !== "direct" || selection === null || !canAct || pending) return;
-    setLastKey(threadTaskSelectionPendingKey(props.environmentId, selection));
+    if (
+      props.mode !== "direct" ||
+      props.authorityKey === null ||
+      selection === null ||
+      !canAct ||
+      pending
+    )
+      return;
+    setLastSubmitted({
+      authorityKey: props.authorityKey,
+      pendingKey: threadTaskSelectionPendingKey(props.environmentId, selection),
+    });
     await applyTaskAction({
       environmentId: props.environmentId,
       threadId: props.threadId,
@@ -775,6 +828,7 @@ function RecentStopsPanel(props: {
   readonly mode: "direct" | "linked";
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  readonly authorityKey: string;
   readonly receipts: ReadonlyArray<ThreadTaskStopSummaryV1>;
   readonly canPageHistory: boolean;
 }) {
@@ -788,6 +842,7 @@ function RecentStopsPanel(props: {
     props.mode === "direct" && props.canPageHistory && historyEnabled
       ? threadTasksEnvironment.receiptPage({
           environmentId: props.environmentId,
+          authorityKey: props.authorityKey,
           input: {
             threadId: props.threadId,
             page:
@@ -844,6 +899,8 @@ function RecentStopsPanel(props: {
             mode={props.mode}
             environmentId={props.environmentId}
             threadId={props.threadId}
+            authorityKey={props.authorityKey}
+            canPageTargets={props.canPageHistory}
             receipt={receipt}
             expanded={expandedOperationId === receipt.operationId}
             onToggle={() =>
@@ -880,6 +937,8 @@ function ReceiptRow(props: {
   readonly mode: "direct" | "linked";
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  readonly authorityKey: string;
+  readonly canPageTargets: boolean;
   readonly receipt: ThreadTaskStopSummaryV1;
   readonly expanded: boolean;
   readonly onToggle: () => void;
@@ -888,11 +947,13 @@ function ReceiptRow(props: {
   const messages = useMessages();
   const [cursor, setCursor] = useState<string | undefined>(undefined);
   const [extraTargets, setExtraTargets] = useState<ReadonlyArray<ThreadTaskStopTargetV1>>([]);
+  const canExpand = props.mode === "direct" && props.canPageTargets;
 
   const targetsPage = useEnvironmentQuery(
-    props.mode === "direct" && props.expanded
+    canExpand && props.expanded
       ? threadTasksEnvironment.receiptPage({
           environmentId: props.environmentId,
+          authorityKey: props.authorityKey,
           input: {
             threadId: props.threadId,
             page:
@@ -914,7 +975,7 @@ function ReceiptRow(props: {
         <Text className="font-t3-medium text-xs text-foreground">{kindLabel}</Text>
         <Text className="text-xs text-foreground-muted">{summary}</Text>
       </View>
-      {props.mode === "direct" ? (
+      {canExpand ? (
         <SymbolView
           name={props.expanded ? "chevron.up" : "chevron.down"}
           size={11}
@@ -926,7 +987,7 @@ function ReceiptRow(props: {
 
   return (
     <View className="gap-1.5 border-t border-border-subtle pt-2">
-      {props.mode === "direct" ? (
+      {canExpand ? (
         <Pressable
           accessibilityRole="button"
           accessibilityState={{ expanded: props.expanded }}
@@ -939,7 +1000,7 @@ function ReceiptRow(props: {
       ) : (
         header
       )}
-      {props.mode === "direct" && props.expanded ? (
+      {canExpand && props.expanded ? (
         <View className="gap-1.5 pl-2">
           {targetsPage.error !== null ? (
             <Text className="text-xs text-danger-foreground">{targetsPage.error}</Text>

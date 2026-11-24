@@ -119,7 +119,7 @@ vi.mock("../../state/threadTasks", () => ({
   },
   useThreadTaskActionPermission: () => mocks.canApplyTaskAction,
   useThreadTaskActionPending: () => mocks.taskPending,
-  useThreadTaskActionFeedback: () => mocks.taskFeedback,
+  useThreadTaskActionFeedback: (key: string | null) => (key === null ? null : mocks.taskFeedback),
   useApplyThreadTaskAction: () => mocks.applyTaskAction,
 }));
 
@@ -295,6 +295,26 @@ describe("NativeChildWorkSheet", () => {
     });
     expect(container.textContent).toContain("already ended");
     expect(mocks.refresh).toHaveBeenCalledTimes(1);
+
+    // Losing read authority clears retained local feedback in the sheet.
+    mocks.tasksState = reduceThreadTasksFixture(threadTasksFixtures.local, "session-revoked");
+    mocks.tasksState = {
+      ...mocks.tasksState,
+      cut: null,
+      sync: { kind: "unavailable", reason: "permission_denied" },
+    };
+    act(() =>
+      root.render(
+        <NativeChildWorkSheet
+          environmentId={EnvironmentId.make("local-owner")}
+          threadId={ThreadId.make("thread")}
+          subagentId={NodeId.make("omp-native-child")}
+          provenGeneration={OMP_GEN}
+          onClose={() => {}}
+        />,
+      ),
+    );
+    expect(container.textContent).not.toContain("already ended");
 
     await act(async () => resolveSteer({ _tag: "Success" }));
   });

@@ -1,5 +1,6 @@
 import {
   AuthOrchestrationReadScope,
+  authScopeRequiredResponse,
   EnvironmentAuthorizationError,
   EnvironmentId,
   ORCHESTRATION_V2_WS_METHODS,
@@ -32,13 +33,13 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { AsyncResult, Atom, type AtomRegistry } from "effect/reactivity";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import {
   EnvironmentRpcUnavailableError,
   isRpcClientError,
-  request,
+  requestInSession,
   subscribeInSession,
   subscriptionRetryDelay,
 } from "../rpc/client.ts";
@@ -514,11 +515,71 @@ export function createThreadTaskPendingStore() {
         registry.set(feedbackByKeyAtom, next);
       }
     },
+    clearEnvironment: (registry: AtomRegistry.AtomRegistry, environmentId: EnvironmentId) => {
+      const rowPrefix = `row:${environmentId}:`;
+      const allPrefix = `all:${environmentId}:`;
+      const matches = (key: string) => key.startsWith(rowPrefix) || key.startsWith(allPrefix);
+      const current = registry.get(pendingKeysAtom);
+      if ([...current].some(matches)) {
+        const next = new Set(current);
+        for (const key of current) {
+          if (matches(key)) next.delete(key);
+        }
+        registry.set(pendingKeysAtom, next);
+      }
+      const feedback = registry.get(feedbackByKeyAtom);
+      if ([...feedback.keys()].some(matches)) {
+        const next = new Map(feedback);
+        for (const key of feedback.keys()) {
+          if (matches(key)) next.delete(key);
+        }
+        registry.set(feedbackByKeyAtom, next);
+      }
+    },
     reset: (registry: AtomRegistry.AtomRegistry) => {
       registry.set(pendingKeysAtom, new Set());
       registry.set(feedbackByKeyAtom, new Map());
     },
   };
+}
+
+/** @public Whether the current Tasks cut retains authorized read access to the owner thread. */
+export function hasThreadTasksReadAccess(state: ThreadTasksState): boolean {
+  return (
+    state.owner !== null &&
+    state.cut !== null &&
+    state.cut.ownerAvailability === "complete" &&
+    (state.sync.kind !== "unavailable" ||
+      state.sync.reason === "offline" ||
+      state.sync.reason === "incomplete")
+  );
+}
+
+/** @public Whether receipt history/target paging is currently authorized on the direct cut. */
+export function canPageThreadTaskReceipts(state: ThreadTasksState): boolean {
+  return state.mode === "direct" && state.sync.kind === "ready" && hasThreadTasksReadAccess(state);
+}
+
+/**
+ * @public Identity key for the current authorized Tasks read session, owner, epoch, and source access.
+ * Returns `null` whenever owner read access is absent or revoked.
+ */
+export function threadTasksReadAuthorityKey(state: ThreadTasksState): string | null {
+  if (!hasThreadTasksReadAccess(state) || state.owner === null || state.cut === null) {
+    return null;
+  }
+  const sourceAccess = [...state.cut.sources.values()]
+    .map((source) => `${source.key}:${source.availability}`)
+    .sort()
+    .join(",");
+  return [
+    state.mode,
+    state.owner.environmentId,
+    state.owner.threadId,
+    state.connectionId ?? "",
+    state.cut.epoch,
+    sourceAccess,
+  ].join("|");
 }
 
 /** @public */
@@ -829,18 +890,21 @@ function reduceTasksStream(input: {
   readonly openSessionStream: (
     session: RpcSession,
   ) => Stream.Stream<ThreadTasksFrameV1, unknown, EnvironmentSupervisor>;
+  readonly onAuthorityReset?: () => Effect.Effect<void>;
 }): Stream.Stream<ThreadTasksState, never, EnvironmentRegistry> {
   const states: Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> = Stream.unwrap(
     Effect.gen(function* () {
       const supervisor = yield* EnvironmentSupervisor;
       let connectionSeq = 0;
       let lastConnectionId: string | null = null;
+      let lastSession: RpcSession | null = null;
       let currentState = initialThreadTasksState;
 
       const apply = (event: ThreadTasksEvent): ThreadTasksState => {
         currentState = reduceThreadTasks(currentState, event);
         return currentState;
       };
+      const resetAuthority = () => input.onAuthorityReset?.() ?? Effect.void;
 
       const sessionChanges =
         supervisor.prepared !== undefined && supervisor.target?._tag === "TeamHostConnectionTarget"
@@ -920,13 +984,19 @@ function reduceTasksStream(input: {
                         );
                       }
                       sawTerminalError = true;
-                      return Stream.succeed(
-                        apply({
-                          kind: "unavailable",
-                          connectionId,
-                          reason: unavailableReasonFromCause(cause),
-                        }),
-                      );
+                      const terminalReason = unavailableReasonFromCause(cause);
+                      const terminalState = apply({
+                        kind: "unavailable",
+                        connectionId,
+                        reason: terminalReason,
+                      });
+                      if (terminalReason !== "offline" && terminalReason !== "incomplete") {
+                        return Stream.fromEffect(resetAuthority()).pipe(
+                          Stream.drain,
+                          Stream.concat(Stream.succeed(terminalState)),
+                        );
+                      }
+                      return Stream.succeed(terminalState);
                     }),
                   );
 
@@ -967,8 +1037,13 @@ function reduceTasksStream(input: {
 
               return Stream.unwrap(
                 Effect.gen(function* () {
+                  if (lastSession !== null && lastSession !== session) {
+                    yield* resetAuthority();
+                  }
+                  lastSession = session;
                   const hasReadAccess = yield* checkSessionReadAccess(supervisor);
                   if (!hasReadAccess) {
+                    yield* resetAuthority();
                     const connectionId = `${input.mode}:${++connectionSeq}`;
                     lastConnectionId = connectionId;
                     return Stream.fromIterable([
@@ -984,6 +1059,7 @@ function reduceTasksStream(input: {
                   }
                   const config = yield* session.initialConfig;
                   if (config.environment.capabilities[input.capability] !== true) {
+                    yield* resetAuthority();
                     const connectionId = `${input.mode}:${++connectionSeq}`;
                     lastConnectionId = connectionId;
                     return Stream.fromIterable([
@@ -1035,7 +1111,9 @@ function reduceTasksStream(input: {
 /** @public Capability-gated Tasks subscription, receipt page, and guarded action bindings shared by clients. */
 export function createThreadTasksEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
+  options?: { readonly pendingStore?: ThreadTaskPendingStore },
 ) {
+  const pendingStore = options?.pendingStore ?? sharedThreadTaskPendingStore;
   const directOpenAtom = Atom.family((key: string) =>
     Atom.make(false).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:direct-open:${key}`)),
   );
@@ -1058,20 +1136,34 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
   );
   const directStreamAtom = Atom.family((key: string) => {
     const [environmentId, threadId] = JSON.parse(key) as [EnvironmentId, ThreadId];
+    const ownerEnvId = EnvironmentId.make(environmentId);
     const rpcInput = { threadId: ThreadId.make(threadId) };
     return runtime
       .atom(
-        reduceTasksStream({
-          mode: "direct",
-          owner: {
-            environmentId: EnvironmentId.make(environmentId),
-            threadId: ThreadId.make(threadId),
-          },
-          subscribeEnvironmentId: EnvironmentId.make(environmentId),
-          capability: "threadTasksV1",
-          openSessionStream: (session) =>
-            subscribeInSession(session, ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks, rpcInput),
-        }),
+        (get) =>
+          reduceTasksStream({
+            mode: "direct",
+            owner: {
+              environmentId: ownerEnvId,
+              threadId: ThreadId.make(threadId),
+            },
+            subscribeEnvironmentId: ownerEnvId,
+            capability: "threadTasksV1",
+            openSessionStream: (session) =>
+              subscribeInSession(
+                session,
+                ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks,
+                rpcInput,
+              ),
+            onAuthorityReset: () =>
+              Effect.sync(() => {
+                try {
+                  pendingStore.clearEnvironment(get.registry, ownerEnvId);
+                } catch {
+                  // Registry disposal already cleared atoms.
+                }
+              }),
+          }),
         { initialValue: initialThreadTasksState },
       )
       .pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:direct-stream:${key}`));
@@ -1088,20 +1180,34 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
       ThreadId,
       ReadonlyArray<ThreadTaskLocator>,
     ];
+    const ownerEnvId = EnvironmentId.make(environmentId);
     const rpcInput = { threadId: ThreadId.make(threadId), targets };
     return runtime
       .atom(
-        reduceTasksStream({
-          mode: "targeted",
-          owner: {
-            environmentId: EnvironmentId.make(environmentId),
-            threadId: ThreadId.make(threadId),
-          },
-          subscribeEnvironmentId: EnvironmentId.make(environmentId),
-          capability: "threadTasksV1",
-          openSessionStream: (session) =>
-            subscribeInSession(session, ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks, rpcInput),
-        }),
+        (get) =>
+          reduceTasksStream({
+            mode: "targeted",
+            owner: {
+              environmentId: ownerEnvId,
+              threadId: ThreadId.make(threadId),
+            },
+            subscribeEnvironmentId: ownerEnvId,
+            capability: "threadTasksV1",
+            openSessionStream: (session) =>
+              subscribeInSession(
+                session,
+                ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks,
+                rpcInput,
+              ),
+            onAuthorityReset: () =>
+              Effect.sync(() => {
+                try {
+                  pendingStore.clearEnvironment(get.registry, ownerEnvId);
+                } catch {
+                  // Registry disposal already cleared atoms.
+                }
+              }),
+          }),
         { initialValue: initialThreadTasksState },
       )
       .pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:targeted-stream:${key}`));
@@ -1158,11 +1264,14 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
       );
   });
 
-  const receiptPage = createEnvironmentQueryAtomFamily(runtime, {
+  const receiptPageFamily = createEnvironmentQueryAtomFamily(runtime, {
     label: "environment-data:orchestration:thread-task-stop",
     staleTimeMs: 0,
     idleTtlMs: 0,
-    execute: Effect.fn("threadTasks.receiptPage")(function* (input: GetThreadTaskStopInputV1) {
+    execute: Effect.fn("threadTasks.receiptPage")(function* (queryInput: {
+      readonly request: GetThreadTaskStopInputV1;
+      readonly authorityKey: string;
+    }) {
       const supervisor = yield* EnvironmentSupervisor;
       const session = yield* SubscriptionRef.get(supervisor.session);
       if (Option.isNone(session)) {
@@ -1171,13 +1280,53 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
           message: "The environment is not connected.",
         });
       }
+      if (!(yield* checkSessionReadAccess(supervisor))) {
+        return yield* new EnvironmentAuthorizationError({
+          ...authScopeRequiredResponse(AuthOrchestrationReadScope),
+          message: "This connection cannot read Tasks here.",
+        });
+      }
       const config = yield* session.value.initialConfig;
       if (config.environment.capabilities.threadTasksV1 !== true) {
         return yield* new ThreadTasksError({ reason: "unsupported" });
       }
-      return yield* request(ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop, input);
+      const page = yield* requestInSession(
+        session.value,
+        ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop,
+        queryInput.request,
+      );
+      // Discard late replies if the authorized session or read access changed while in flight.
+      const currentSession = yield* SubscriptionRef.get(supervisor.session);
+      if (Option.isNone(currentSession) || currentSession.value !== session.value) {
+        return yield* new EnvironmentRpcUnavailableError({
+          environmentId: supervisor.target.environmentId,
+          message: "The environment session changed before the receipt loaded.",
+        });
+      }
+      if (!(yield* checkSessionReadAccess(supervisor))) {
+        return yield* new EnvironmentAuthorizationError({
+          ...authScopeRequiredResponse(AuthOrchestrationReadScope),
+          message: "This connection can no longer read Tasks here.",
+        });
+      }
+      return page;
     }),
   });
+  const receiptPage = (
+    target: {
+      readonly environmentId: EnvironmentId;
+      readonly input: GetThreadTaskStopInputV1;
+      readonly authorityKey?: string;
+    },
+    mountScope?: string,
+  ) =>
+    receiptPageFamily(
+      {
+        environmentId: target.environmentId,
+        input: { request: target.input, authorityKey: target.authorityKey ?? "" },
+      },
+      mountScope,
+    );
 
   return {
     directTasksAtom: (target: Owner) =>

@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   classifyThreadTaskStopSummary,
   resolveExactSubagentTaskAction,
+  threadTasksReadAuthorityKey,
   threadTaskSelectionPendingKey,
 } from "@t3tools/client-runtime/state/thread-tasks";
 import {
@@ -94,6 +95,7 @@ export function NativeChildWorkSheet(props: {
         })
       : null;
   const taskRow = taskAction?.row ?? null;
+  const readAuthorityKey = useExactStop ? threadTasksReadAuthorityKey(tasks.state) : null;
 
   const children = query.data?.children;
   const canSteerAny = children?.some((child) => child.canSteer) === true;
@@ -143,6 +145,7 @@ export function NativeChildWorkSheet(props: {
             threadId={props.threadId}
             subagentId={props.subagentId}
             supportsTaskActions={useExactStop}
+            authorityKey={readAuthorityKey}
             taskRow={taskRow}
             taskSelection={taskAction?.selection ?? null}
             legacyStoppable={canSteerAny}
@@ -272,6 +275,7 @@ function NativeChildStopControl(props: {
   readonly threadId: ThreadId;
   readonly subagentId: NodeId;
   readonly supportsTaskActions: boolean;
+  readonly authorityKey: string | null;
   readonly taskRow: ThreadTasksRowV1 | null;
   readonly taskSelection: ThreadTaskRowSelectionV1 | null;
   readonly legacyStoppable: boolean;
@@ -287,8 +291,15 @@ function NativeChildStopControl(props: {
     props.taskSelection === null
       ? null
       : threadTaskSelectionPendingKey(props.environmentId, props.taskSelection);
-  const [lastSubmittedKey, setLastSubmittedKey] = useState<string | null>(null);
-  const activeKey = currentPendingKey ?? lastSubmittedKey;
+  const [lastSubmitted, setLastSubmitted] = useState<{
+    readonly authorityKey: string;
+    readonly pendingKey: string;
+  } | null>(null);
+  const activeKey =
+    props.authorityKey === null
+      ? null
+      : (currentPendingKey ??
+        (lastSubmitted?.authorityKey === props.authorityKey ? lastSubmitted.pendingKey : null));
   const taskPending = useThreadTaskActionPending(currentPendingKey);
   const taskFeedback = useThreadTaskActionFeedback(activeKey);
   const applyTaskAction = useApplyThreadTaskAction();
@@ -339,8 +350,11 @@ function NativeChildStopControl(props: {
   const stop = async () => {
     if (props.supportsTaskActions) {
       const selection = props.taskSelection;
-      if (selection === null || taskPending) return;
-      setLastSubmittedKey(threadTaskSelectionPendingKey(props.environmentId, selection));
+      if (selection === null || props.authorityKey === null || taskPending) return;
+      setLastSubmitted({
+        authorityKey: props.authorityKey,
+        pendingKey: threadTaskSelectionPendingKey(props.environmentId, selection),
+      });
       const outcome = await applyTaskAction({
         environmentId: props.environmentId,
         threadId: props.threadId,

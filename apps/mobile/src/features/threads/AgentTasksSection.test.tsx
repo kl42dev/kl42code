@@ -37,6 +37,7 @@ const { renderSlot, mocks } = vi.hoisted(() => ({
     pending: false,
     feedback: null as ThreadTaskActionFeedback | null,
     receiptPages: [] as Array<unknown>,
+    activeReceiptQueries: [] as Array<unknown>,
     receiptResponse: null as ThreadTaskStopPageV1 | null,
     inspectedSubagentIds: [] as Array<string>,
     directTasksRenderCount: 0,
@@ -151,6 +152,7 @@ vi.mock("../../state/linkedThread", () => ({
 }));
 vi.mock("../../state/query", () => ({
   useEnvironmentQuery: (atom: { page?: unknown } | null) => {
+    mocks.activeReceiptQueries.push(atom?.page ?? null);
     if (atom !== null) mocks.receiptPages.push(atom.page);
     return {
       data: atom === null ? null : mocks.receiptResponse,
@@ -178,7 +180,7 @@ vi.mock("../../state/threadTasks", () => ({
   },
   useThreadTaskActionPermission: () => mocks.canAct,
   useThreadTaskActionPending: () => mocks.pending,
-  useThreadTaskActionFeedback: () => mocks.feedback,
+  useThreadTaskActionFeedback: (key: string | null) => (key === null ? null : mocks.feedback),
   useApplyThreadTaskAction: () => mocks.applyTaskAction,
 }));
 vi.mock("./agentPanel.logic", () => ({
@@ -226,6 +228,7 @@ beforeEach(() => {
   mocks.pending = false;
   mocks.feedback = null;
   mocks.receiptPages.length = 0;
+  mocks.activeReceiptQueries.length = 0;
   mocks.receiptResponse = null;
   mocks.inspectedSubagentIds.length = 0;
   mocks.directTasksRenderCount = 0;
@@ -382,6 +385,127 @@ describe("AgentTasksSection fixtures and interactions", () => {
     );
     act(() => registry.set(directStateAtom, unsupported));
     expect(container.textContent).toContain("Tasks requires a newer server.");
+  });
+
+  it("clears loaded receipt pages, expanded target queries, disclosure, and local feedback on read-authority loss or session change", async () => {
+    const owner = threadTasksFixtures.local.owner;
+    mocks.feedback = { kind: "error", reason: "unavailable" };
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={owner.environmentId}
+            threadId={owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+
+    // Submit Stop all so lastStopAllKey is populated, then open Recent stops, page history, and expand a receipt.
+    await act(async () => buttonByLabel("Stop all")!.click());
+    expect(container.textContent).toContain("The destination is temporarily unavailable.");
+
+    mocks.receiptResponse = threadTaskStopReceiptFixtures.history;
+    act(() => buttonByLabel("Recent stops")!.click());
+    act(() => buttonByLabel("Load earlier stops")!.click());
+    // Second page press moves page 1 into cached extraReceipts, mirroring paged history.
+    act(() => buttonByLabel("Load earlier stops")!.click());
+    mocks.receiptResponse = threadTaskStopReceiptFixtures.targets;
+    act(() => buttonByLabel(/Stop all: 1 target changed/)!.click());
+    expect(container.textContent).toContain("Changed before stop could run");
+
+    // Revoke read authority: cut clears via permission_denied.
+    mocks.activeReceiptQueries.length = 0;
+    const denied = reduceThreadTasks(registry.get(directStateAtom), {
+      kind: "unavailable",
+      connectionId: "fixture",
+      reason: "permission_denied",
+    });
+    act(() => registry.set(directStateAtom, denied));
+
+    expect({
+      oldReceiptStillVisible: container.textContent?.includes("1 target changed or was refused"),
+      oldTargetStillVisible: container.textContent?.includes("Changed before stop could run"),
+      oldTargetQueryStillMounted: mocks.activeReceiptQueries.some(
+        (page) =>
+          page !== null &&
+          typeof page === "object" &&
+          (page as { kind?: string }).kind === "targets",
+      ),
+      disclosureStillVisible: buttonByLabel("Recent stops") !== undefined,
+      localStopAllFeedbackStillVisible: container.textContent?.includes(
+        "The destination is temporarily unavailable.",
+      ),
+    }).toEqual({
+      oldReceiptStillVisible: false,
+      oldTargetStillVisible: false,
+      oldTargetQueryStillMounted: false,
+      disclosureStillVisible: false,
+      localStopAllFeedbackStillVisible: false,
+    });
+
+    // Owner cut with ownerAvailability !== "complete" keeps Recent stops disclosure unavailable.
+    const ownerDeniedCut = reduceThreadTasks(
+      reduceThreadTasks(
+        reduceThreadTasks(initialThreadTasksState, {
+          kind: "connect",
+          connectionId: "session-2",
+          owner,
+          mode: "direct",
+        }),
+        {
+          kind: "frame",
+          connectionId: "session-2",
+          frame: {
+            version: 1,
+            epoch: "b3b295b8-ed9c-4fda-a43d-dd447a8665d0",
+            revision: 1,
+            kind: "reset",
+            ownerAvailability: "permission_denied",
+            totalCount: 0,
+          },
+        },
+      ),
+      {
+        kind: "frame",
+        connectionId: "session-2",
+        frame: {
+          version: 1,
+          epoch: "b3b295b8-ed9c-4fda-a43d-dd447a8665d0",
+          revision: 1,
+          kind: "ready",
+          totalCount: 0,
+          finalChunkIndex: null,
+        },
+      },
+    );
+    act(() => registry.set(directStateAtom, ownerDeniedCut));
+    expect(buttonByLabel("Recent stops")).toBeUndefined();
+
+    // Reconnecting on a new session identity resets any previously opened disclosure.
+    act(() =>
+      registry.set(
+        directStateAtom,
+        reduceThreadTasksFixture(threadTasksFixtures.local, "session-3"),
+      ),
+    );
+    expect(container.textContent).not.toContain("Changed before stop could run");
+    act(() => buttonByLabel("Recent stops")!.click());
+    mocks.receiptResponse = threadTaskStopReceiptFixtures.targets;
+    act(() => buttonByLabel(/Stop all: 1 target changed/)!.click());
+    expect(container.textContent).toContain("Changed before stop could run");
+
+    // Switching to another session identity ("session-4") collapses disclosure and unmounts target query.
+    mocks.activeReceiptQueries.length = 0;
+    act(() =>
+      registry.set(
+        directStateAtom,
+        reduceThreadTasksFixture(threadTasksFixtures.local, "session-4"),
+      ),
+    );
+    expect(container.textContent).not.toContain("Changed before stop could run");
+    expect(mocks.activeReceiptQueries).toEqual([]);
   });
 });
 

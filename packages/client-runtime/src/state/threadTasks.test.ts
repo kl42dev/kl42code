@@ -11,7 +11,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 import { RpcClientError } from "effect/rpc";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import {
@@ -32,12 +32,14 @@ import { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import {
+  canPageThreadTaskReceipts,
   canonicalThreadTaskTargets,
   classifyThreadTaskStopSummary,
   createThreadTaskPendingStore,
   createThreadTasksEnvironmentAtoms,
   findThreadTaskRowForForceStop,
   findThreadTaskRowForSubagent,
+  hasThreadTasksReadAccess,
   initialThreadTasksState,
   reduceThreadTasks,
   reduceThreadTasksFixture,
@@ -46,6 +48,7 @@ import {
   selectThreadTaskAction,
   selectThreadTasks,
   threadTaskRowPendingKey,
+  threadTasksReadAuthorityKey,
   threadTaskSelectionPendingKey,
   threadTaskStopAllPendingKey,
 } from "./threadTasks.ts";
@@ -721,6 +724,9 @@ describe("Thread Tasks environment atoms", () => {
       ) => Stream.Stream<ThreadTasksFrameV1, unknown>;
       readonly onDirectSubscribe?: (input: unknown) => void;
       readonly onLinkedSubscribe?: (input: unknown) => void;
+      readonly getThreadTaskStop?: (
+        input: unknown,
+      ) => Effect.Effect<typeof threadTaskStopReceiptFixtures.history, unknown>;
     } = {},
   ): RpcSession {
     let directAttempt = 0;
@@ -742,26 +748,40 @@ describe("Thread Tasks environment atoms", () => {
           if (options.linkedStream) return options.linkedStream(input, attempt);
           return Stream.fromIterable(options.linkedFrames ?? []).pipe(Stream.concat(Stream.never));
         },
+        [ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]: (input: unknown) =>
+          options.getThreadTaskStop?.(input) ??
+          Effect.succeed(threadTaskStopReceiptFixtures.history),
       },
     } as unknown as RpcSession;
   }
 
   function makeTestRuntime(
     capabilities: ServerConfig["environment"]["capabilities"],
-    options: Parameters<typeof makeSession>[1] = {},
+    options: Parameters<typeof makeSession>[1] & {
+      readonly pendingStore?: ReturnType<typeof createThreadTaskPendingStore>;
+    } = {},
   ) {
     return Effect.gen(function* () {
       const sessionRef = yield* SubscriptionRef.make<Option.Option<RpcSession>>(Option.none());
+      const stateRef = yield* SubscriptionRef.make({
+        phase: "connected" as const,
+        lastFailure: null,
+        reconnectAttempts: 0,
+        nextRetryAt: null,
+      });
       const session = makeSession(capabilities, options);
       const supervisor = {
         target: { environmentId: local.owner.environmentId, label: "Local" },
         session: sessionRef,
+        state: stateRef,
       } as unknown as EnvironmentSupervisor["Service"];
       const runtime = Atom.runtime(
         Layer.mergeAll(
           Layer.succeed(EnvironmentRegistry, {
             followStream: <A, E, R>(_id: EnvironmentId, stream: Stream.Stream<A, E, R>) =>
               stream.pipe(Stream.provideService(EnvironmentSupervisor, supervisor)),
+            run: <A, E, R>(_id: EnvironmentId, effect: Effect.Effect<A, E, R>) =>
+              effect.pipe(Effect.provideService(EnvironmentSupervisor, supervisor)),
           } as unknown as EnvironmentRegistry["Service"]),
           Layer.succeed(Clock.Clock, yield* Clock.Clock),
         ),
@@ -769,7 +789,15 @@ describe("Thread Tasks environment atoms", () => {
       const registry = AtomRegistry.make();
       yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
       yield* SubscriptionRef.set(sessionRef, Option.some(session));
-      return { runtime, registry, sessionRef, atoms: createThreadTasksEnvironmentAtoms(runtime) };
+      return {
+        runtime,
+        registry,
+        sessionRef,
+        atoms: createThreadTasksEnvironmentAtoms(
+          runtime,
+          options.pendingStore ? { pendingStore: options.pendingStore } : undefined,
+        ),
+      };
     });
   }
 
@@ -1297,6 +1325,114 @@ describe("Thread Tasks environment atoms", () => {
 
         unmountTargetedB();
         expect(yield* Queue.take(finalized)).toBe("narrow");
+      }),
+  );
+
+  it.effect(
+    "gates receiptPage and clears keep-alive feedback when session or read authority changes",
+    () =>
+      Effect.gen(function* () {
+        const pendingStore = createThreadTaskPendingStore();
+        const started = yield* Deferred.make<void>();
+        const releaseFirst = yield* Deferred.make<typeof threadTaskStopReceiptFixtures.history>();
+        const { registry, sessionRef, atoms } = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true },
+          {
+            directFrames: local.frames,
+            pendingStore,
+            getThreadTaskStop: () =>
+              Deferred.succeed(started, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseFirst)),
+              ),
+          },
+        );
+
+        const feedbackKey = threadTaskSelectionPendingKey(local.owner.environmentId, {
+          kind: "all",
+          actionSetStamp: "1".repeat(64),
+        });
+        pendingStore.finish(registry, feedbackKey, { kind: "error", reason: "unavailable" });
+        expect(registry.get(pendingStore.feedbackAtom(feedbackKey))).toEqual({
+          kind: "error",
+          reason: "unavailable",
+        });
+
+        const directAtom = atoms.directTasksAtom(local.owner);
+        const unmountDirect = registry.mount(directAtom);
+        const state1 = yield* awaitAtom(
+          registry,
+          directAtom,
+          (state) => state.sync.kind === "ready",
+        );
+        const authKey1 = threadTasksReadAuthorityKey(state1);
+        expect(hasThreadTasksReadAccess(state1)).toBe(true);
+        expect(canPageThreadTaskReceipts(state1)).toBe(true);
+        expect(authKey1).not.toBeNull();
+
+        // Start a receipt page on session 1.
+        const pageAtom1 = atoms.receiptPage({
+          environmentId: local.owner.environmentId,
+          input: { threadId: local.owner.threadId, page: { kind: "history" } },
+          authorityKey: authKey1!,
+        });
+        const unmountPage1 = registry.mount(pageAtom1);
+        yield* Deferred.await(started);
+
+        // Replace session with a new session whose receiptPage returns a distinct empty history.
+        const emptyHistory = {
+          version: 1 as const,
+          kind: "history" as const,
+          receipts: [],
+        };
+        const session2 = makeSession(
+          { repositoryIdentity: false, threadTasksV1: true },
+          {
+            directFrames: local.frames,
+            getThreadTaskStop: () => Effect.succeed(emptyHistory),
+          },
+        );
+        yield* SubscriptionRef.set(sessionRef, Option.some(session2));
+        const state2 = yield* awaitAtom(
+          registry,
+          directAtom,
+          (state) => state.sync.kind === "ready" && state.connectionId !== state1.connectionId,
+        );
+        // Late response from session 1 resolves after session replacement.
+        yield* Deferred.succeed(releaseFirst, threadTaskStopReceiptFixtures.history);
+
+        // Keep-alive feedback from session 1 was cleared on session replacement.
+        expect(registry.get(pendingStore.feedbackAtom(feedbackKey))).toBeNull();
+        const authKey2 = threadTasksReadAuthorityKey(state2);
+        expect(authKey2).not.toBeNull();
+        expect(authKey2).not.toBe(authKey1);
+
+        // Session 2's receiptPage under authKey2 gets session 2's response, never session 1's cached page.
+        const pageAtom2 = atoms.receiptPage({
+          environmentId: local.owner.environmentId,
+          input: { threadId: local.owner.threadId, page: { kind: "history" } },
+          authorityKey: authKey2!,
+        });
+        const unmountPage2 = registry.mount(pageAtom2);
+        const page2Result = yield* awaitAtom(
+          registry,
+          pageAtom2,
+          (result) => AsyncResult.isSuccess(result) && !result.waiting,
+        );
+        expect(AsyncResult.isSuccess(page2Result) && page2Result.value).toEqual(emptyHistory);
+
+        // Revoking read access clears authority key and disables receipt paging.
+        const denied = reduceThreadTasks(state2, {
+          kind: "unavailable",
+          connectionId: state2.connectionId!,
+          reason: "permission_denied",
+        });
+        expect(hasThreadTasksReadAccess(denied)).toBe(false);
+        expect(canPageThreadTaskReceipts(denied)).toBe(false);
+        expect(threadTasksReadAuthorityKey(denied)).toBeNull();
+
+        unmountPage2();
+        unmountPage1();
+        unmountDirect();
       }),
   );
 });
