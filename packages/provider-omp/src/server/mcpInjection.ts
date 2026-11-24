@@ -285,6 +285,16 @@ const encodeContextOverlay = Schema.encodeSync(
   ),
 );
 
+const encodeContextProbeOverlay = Schema.encodeSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      compaction: Schema.Struct({
+        modelThresholdsEnabled: Schema.Literal(false),
+      }),
+    }),
+  ),
+);
+
 const OMP_CONTEXT_POLICY_DIR_PREFIX = "omp-policy-";
 const OMP_CONTEXT_POLICY_OVERLAY_DIR_NAME = "omp-policy-overlays";
 const OMP_CONTEXT_POLICY_OVERLAY_FILE = "config.yml";
@@ -360,9 +370,9 @@ export interface MaterializedOmpContextPolicy {
   readonly recordChildPid: (pid: number) => Effect.Effect<void>;
 }
 
-export const materializeOmpContextPolicy = Effect.fn("materializeOmpContextPolicy")(function* (
+const materializeOmpConfigOverlay = Effect.fn("materializeOmpConfigOverlay")(function* (
   cacheDir: string,
-  atTokens: number,
+  contents: string,
   options?: MaterializeOmpContextPolicyOptions,
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -392,9 +402,7 @@ export const materializeOmpContextPolicy = Effect.fn("materializeOmpContextPolic
   const overlayPath = path.join(directory, OMP_CONTEXT_POLICY_OVERLAY_FILE);
   yield* fs.writeFileString(
     overlayPath,
-    encodeContextOverlay({
-      compaction: { thresholdTokens: atTokens, modelThresholdsEnabled: false },
-    }),
+    contents,
     platform === "win32" ? { flag: "wx" } : { flag: "wx", mode: 0o400 },
   );
   const recordChildPid = (pid: number) =>
@@ -419,6 +427,32 @@ export const materializeOmpContextPolicy = Effect.fn("materializeOmpContextPolic
         );
   return { overlayPath, directory, recordChildPid };
 });
+
+export const materializeOmpContextPolicy = Effect.fn("materializeOmpContextPolicy")(function* (
+  cacheDir: string,
+  atTokens: number,
+  options?: MaterializeOmpContextPolicyOptions,
+) {
+  return yield* materializeOmpConfigOverlay(
+    cacheDir,
+    encodeContextOverlay({
+      compaction: { thresholdTokens: atTokens, modelThresholdsEnabled: false },
+    }),
+    options,
+  );
+});
+
+export const materializeOmpContextPolicyProbe = Effect.fn("materializeOmpContextPolicyProbe")(
+  function* (cacheDir: string, options?: MaterializeOmpContextPolicyOptions) {
+    return yield* materializeOmpConfigOverlay(
+      cacheDir,
+      encodeContextProbeOverlay({
+        compaction: { modelThresholdsEnabled: false },
+      }),
+      options,
+    );
+  },
+);
 
 export interface SweepOmpContextPolicyOptions {
   readonly currentOwnerInstanceId?: string;

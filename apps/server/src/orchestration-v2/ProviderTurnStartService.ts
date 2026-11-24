@@ -1040,6 +1040,54 @@ export const layer: Layer.Layer<
         brokenNativeThread &&
         providerThread.nativeThreadRef !== null &&
         !(yield* providerSessions.isLive(providerSessionId));
+      const initialNativeModelHint: ProviderAdapter.ProviderAdapterV2OpenSessionInput["initialNativeModelHint"] =
+        yield* Effect.gen(function* () {
+          if (brokenNativeThread) return undefined;
+          if (providerThread.nativeThreadRef?.nativeId != null) {
+            return {
+              nativeThreadId: providerThread.nativeThreadRef.nativeId,
+              ...(providerThread.nativeMetadata?.ompPinnedModel == null
+                ? {}
+                : { pinnedModel: providerThread.nativeMetadata.ompPinnedModel }),
+            };
+          }
+          if (
+            nativeForkTransfer === undefined ||
+            run.modelSelection.model !== "default" ||
+            run.contextPolicy?.policy?.mode !== "threshold"
+          )
+            return undefined;
+          const sourceProjection = yield* projectionStore
+            .getThreadRecords(nativeForkTransfer.sourceThreadId, ["runs", "providerThreads"])
+            .pipe(Effect.orElseSucceed(() => undefined));
+          if (sourceProjection === undefined) return undefined;
+          const sourceRun = sourceProjection.runs.find(
+            (candidate) => candidate.id === nativeForkTransfer.sourcePoint.runId,
+          );
+          const sourceProviderThread = sourceProjection.providerThreads.find(
+            (candidate) => candidate.id === sourceRun?.providerThreadId,
+          );
+          const sourceNativeId = sourceProviderThread?.nativeThreadRef?.nativeId;
+          if (
+            sourceRun === undefined ||
+            sourceProviderThread === undefined ||
+            sourceNativeId == null
+          )
+            return undefined;
+          const truncated = sourceProjection.runs.some(
+            (candidate) =>
+              candidate.providerThreadId === sourceProviderThread.id &&
+              candidate.ordinal > sourceRun.ordinal &&
+              candidate.status !== "rolled_back",
+          );
+          return {
+            nativeThreadId: sourceNativeId,
+            ...(sourceProviderThread.nativeMetadata?.ompPinnedModel == null
+              ? {}
+              : { pinnedModel: sourceProviderThread.nativeMetadata.ompPinnedModel }),
+            ...(truncated ? { truncated: true } : {}),
+          };
+        });
       const sessionResult = yield* Effect.result(
         continuationSession === undefined
           ? providerSessions.open({
@@ -1055,6 +1103,7 @@ export const layer: Layer.Layer<
               ...(providerThread.nativeThreadRef?.nativeId == null || brokenNativeThread
                 ? {}
                 : { initialNativeThreadId: providerThread.nativeThreadRef.nativeId }),
+              ...(initialNativeModelHint === undefined ? {} : { initialNativeModelHint }),
               ...(providerThread.nativeMetadata?.itemIdentityVersion === undefined
                 ? {}
                 : {

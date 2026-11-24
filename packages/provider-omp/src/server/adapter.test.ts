@@ -18,6 +18,7 @@ import {
   ThreadId,
   type ChatAttachment,
   type ContextPoint,
+  type ContextPolicyBinding,
   type ContextPolicyCapability,
   type ContextPolicySnapshot,
   type ModelSelection,
@@ -1400,6 +1401,441 @@ describe("OmpAdapterV2", () => {
   );
 
   it.effect(
+    "fits a cold share against the post-overlay window across extended-tier shrink on every restart",
+    () =>
+      Effect.gen(function* () {
+        const files = yield* FileSystem.FileSystem;
+        const directory = yield* files.makeTempDirectoryScoped();
+        const sessionFile = yield* writeApprovalSession(
+          files,
+          `${directory}/share-shrink.jsonl`,
+          "fixture-session",
+        );
+        const makeTieredOmp = Effect.fnUntraced(function* (args: ReadonlyArray<string>) {
+          const fake = yield* makeFakeOmp;
+          fake.setNativeSession("fixture-session", sessionFile);
+          fake.claimSessionOnTitle();
+          let modelThresholdsEnabled = true;
+          let thresholdTokens = 95_000;
+          for (let index = 0; index < args.length; index += 1) {
+            if (args[index] !== "--config") continue;
+            const configPath = args[index + 1];
+            if (configPath === undefined || configPath === "/fixture/native.yml") continue;
+            const parsed = decodeJsonLine(yield* files.readFileString(configPath)) as {
+              readonly compaction?: {
+                readonly modelThresholdsEnabled?: boolean;
+                readonly thresholdTokens?: number;
+              };
+            };
+            if (parsed.compaction?.modelThresholdsEnabled === false) modelThresholdsEnabled = false;
+            if (typeof parsed.compaction?.thresholdTokens === "number")
+              thresholdTokens = parsed.compaction.thresholdTokens;
+          }
+          setContextWindow(fake, modelThresholdsEnabled ? 120_000 : 40_000);
+          fake.setCompactionSettings({
+            ...contextSettings,
+            asyncEnabled: true,
+            thresholdTokens,
+          });
+          return fake;
+        });
+
+        const spawned: FakeOmp[] = [];
+        const adapter = yield* makeAdapter(
+          {
+            spawner: ChildProcessSpawner.make((command) =>
+              Effect.gen(function* () {
+                const args = ChildProcess.isStandardCommand(command)
+                  ? command.args.map(String)
+                  : [];
+                const fake = yield* makeTieredOmp(args);
+                spawned.push(fake);
+                return yield* fake.spawner.spawn(command);
+              }),
+            ),
+          },
+          "--config /fixture/native.yml",
+          fixtureContextCapability,
+        );
+
+        const coldShare = contextThreshold({ unit: "windowShare", basisPoints: 5_000 });
+        const observed: Array<{
+          readonly launchKey: string | undefined;
+          readonly binding: ContextPolicyBinding["result"] | undefined;
+        }> = [];
+        let priorThread: OrchestrationV2ProviderThread | undefined;
+        for (const generation of ["omp-cold-share-1", "omp-cold-share-2"]) {
+          const result = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const runtime = yield* adapter.openSession({
+                threadId: THREAD_ID,
+                providerSessionId: SESSION_ID,
+                continuationGeneration: generation,
+                ...(priorThread === undefined ? {} : { initialNativeThreadId: sessionFile }),
+                modelSelection: contextSelection,
+                runtimePolicy,
+                contextPolicy: coldShare,
+              });
+              const thread =
+                priorThread === undefined
+                  ? yield* runtime.ensureThread({
+                      threadId: THREAD_ID,
+                      modelSelection: contextSelection,
+                      runtimePolicy,
+                      contextPolicy: coldShare,
+                    })
+                  : yield* runtime.resumeThread({
+                      threadId: THREAD_ID,
+                      providerThread: priorThread,
+                      modelSelection: contextSelection,
+                      runtimePolicy,
+                      contextPolicy: coldShare,
+                    });
+              return {
+                launchKey: runtime.contextPolicyReopen?.launchKey,
+                binding: thread.contextPolicyBinding?.result,
+                thread,
+              };
+            }),
+          );
+          priorThread = result.thread;
+          observed.push({ launchKey: result.launchKey, binding: result.binding });
+        }
+
+        const expected = {
+          launchKey: "20000",
+          binding: { status: "applied", target: { mode: "threshold", atTokens: 20_000 } },
+        } as const;
+        assert.deepEqual(observed, [expected, expected]);
+
+        // Fixed threshold that exceeds the post-overlay window parks immediately without shrinking the owned session.
+        const coldFixed = contextThreshold({ unit: "tokens", value: 60_000 });
+        const fixedObserved: Array<{
+          readonly launchKey: string | undefined;
+          readonly windowTokens: number | undefined;
+          readonly binding: ContextPolicyBinding["result"] | undefined;
+        }> = [];
+        let fixedPrior: OrchestrationV2ProviderThread | undefined;
+        for (const generation of ["omp-cold-fixed-1", "omp-cold-fixed-2"]) {
+          const result = yield* Effect.scoped(
+            Effect.gen(function* () {
+              const runtime = yield* adapter.openSession({
+                threadId: THREAD_ID,
+                providerSessionId: SESSION_ID,
+                continuationGeneration: generation,
+                ...(fixedPrior === undefined ? {} : { initialNativeThreadId: sessionFile }),
+                modelSelection: contextSelection,
+                runtimePolicy,
+                contextPolicy: coldFixed,
+              });
+              const thread =
+                fixedPrior === undefined
+                  ? yield* runtime.ensureThread({
+                      threadId: THREAD_ID,
+                      modelSelection: contextSelection,
+                      runtimePolicy,
+                      contextPolicy: coldFixed,
+                    })
+                  : yield* runtime.resumeThread({
+                      threadId: THREAD_ID,
+                      providerThread: fixedPrior,
+                      modelSelection: contextSelection,
+                      runtimePolicy,
+                      contextPolicy: coldFixed,
+                    });
+              return {
+                launchKey: runtime.contextPolicyReopen?.launchKey,
+                windowTokens: thread.contextPolicyBinding?.basis.windowTokens,
+                binding: thread.contextPolicyBinding?.result,
+                thread,
+              };
+            }),
+          );
+          fixedPrior = result.thread;
+          fixedObserved.push({
+            launchKey: result.launchKey,
+            windowTokens: result.windowTokens,
+            binding: result.binding,
+          });
+        }
+        const expectedFixed = {
+          launchKey: undefined,
+          windowTokens: 120_000,
+          binding: { status: "parked", reason: "outOfRange" },
+        } as const;
+        assert.deepEqual(fixedObserved, [expectedFixed, expectedFixed]);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "resolves a resumed default-selection cold share against the session's saved model and refuses to guess when uncatalogued",
+    () =>
+      Effect.gen(function* () {
+        const files = yield* FileSystem.FileSystem;
+        const directory = yield* files.makeTempDirectoryScoped();
+        const restoredSessionFile = `${directory}/restored-default.jsonl`;
+        yield* files.writeFileString(
+          restoredSessionFile,
+          [
+            JSON.stringify({ type: "session", id: "fixture-session" }),
+            JSON.stringify({
+              type: "model_change",
+              id: "entry-model-1",
+              parentId: null,
+              model: "fixture/restored",
+            }),
+          ].join("\n") + "\n",
+        );
+        const canonicalRestored = yield* files.realPath(restoredSessionFile);
+
+        const defaultSelection = modelSelection("default");
+        const coldDefaultShare: ContextPolicySnapshot = {
+          key: { source: "thread", revision: contextRevision },
+          threadRevision: contextRevision,
+          policy: { mode: "threshold", at: { unit: "windowShare", basisPoints: 5_000 } },
+          capability: fixtureContextCapability,
+          basis: { modelSelection: defaultSelection },
+          resolution: { status: "pending", reason: "unknownWindow" },
+        };
+
+        const probeFake = yield* makeFakeOmp;
+        probeFake.setModel({ provider: "fixture", id: "restored", contextWindow: 40_000 });
+        probeFake.setModel({ provider: "fixture", id: "startup", contextWindow: 120_000 });
+        probeFake.setState({ isCompacting: false, autoCompactionEnabled: true });
+
+        const sessionFake = yield* makeFakeOmp;
+        sessionFake.setNativeSession("fixture-session", canonicalRestored);
+        sessionFake.setModel({ provider: "fixture", id: "restored", contextWindow: 40_000 });
+        sessionFake.setModel({ provider: "fixture", id: "startup", contextWindow: 120_000 });
+        sessionFake.restoreModelOnSwitch({
+          provider: "fixture",
+          id: "restored",
+          contextWindow: 40_000,
+        });
+        sessionFake.setState({ isCompacting: false, autoCompactionEnabled: true });
+        sessionFake.setCompactionSettings({
+          ...contextSettings,
+          asyncEnabled: true,
+          thresholdTokens: 20_000,
+        });
+
+        let launches = 0;
+        const adapter = yield* makeAdapter(
+          {
+            spawner: ChildProcessSpawner.make((command) => {
+              launches += 1;
+              return (launches === 1 ? probeFake : sessionFake).spawner.spawn(command);
+            }),
+          },
+          "--config /fixture/native.yml",
+          fixtureContextCapability,
+        );
+
+        const runtime = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          continuationGeneration: contextGeneration,
+          initialNativeThreadId: canonicalRestored,
+          modelSelection: defaultSelection,
+          runtimePolicy,
+          contextPolicy: coldDefaultShare,
+        });
+        assert.strictEqual(runtime.contextPolicyReopen?.launchKey, "20000");
+
+        const now = yield* DateTime.now;
+        const existingThread: OrchestrationV2ProviderThread = {
+          id: ProviderThreadId.make("provider-thread-resumed-default"),
+          driver: ProviderDriverKind.make("omp"),
+          providerInstanceId: OMP_INSTANCE_ID,
+          providerSessionId: SESSION_ID,
+          appThreadId: THREAD_ID,
+          ownerNodeId: null,
+          nativeThreadRef: {
+            driver: ProviderDriverKind.make("omp"),
+            nativeId: canonicalRestored,
+            strength: "strong",
+          },
+          nativeConversationHeadRef: null,
+          status: "idle",
+          firstRunOrdinal: 1,
+          lastRunOrdinal: 1,
+          handoffIds: [],
+          forkedFrom: null,
+          pendingBackgroundTasks: [],
+          nativeMetadata: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        const resumed = yield* runtime.resumeThread({
+          threadId: THREAD_ID,
+          providerThread: existingThread,
+          modelSelection: defaultSelection,
+          runtimePolicy,
+          contextPolicy: coldDefaultShare,
+        });
+        assert.deepEqual(resumed.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 20_000 },
+        });
+        assert.strictEqual(resumed.contextPolicyBinding?.basis.windowTokens, 40_000);
+
+        // When T3 had pinned the saved model, `default` restores OMP's startup default (120k -> 60k).
+        const pinnedProbe = yield* makeFakeOmp;
+        pinnedProbe.setModel({ provider: "fixture", id: "restored", contextWindow: 40_000 });
+        pinnedProbe.setModel({ provider: "fixture", id: "startup", contextWindow: 120_000 });
+        pinnedProbe.setState({ isCompacting: false, autoCompactionEnabled: true });
+        const pinnedSession = yield* makeFakeOmp;
+        pinnedSession.setNativeSession("fixture-session", canonicalRestored);
+        pinnedSession.setModel({ provider: "fixture", id: "restored", contextWindow: 40_000 });
+        pinnedSession.setModel({ provider: "fixture", id: "startup", contextWindow: 120_000 });
+        pinnedSession.restoreModelOnSwitch({
+          provider: "fixture",
+          id: "restored",
+          contextWindow: 40_000,
+        });
+        pinnedSession.setState({ isCompacting: false, autoCompactionEnabled: true });
+        pinnedSession.setCompactionSettings({
+          ...contextSettings,
+          asyncEnabled: true,
+          thresholdTokens: 60_000,
+        });
+        let pinnedLaunches = 0;
+        const pinnedAdapter = yield* makeAdapter(
+          {
+            spawner: ChildProcessSpawner.make((command) => {
+              pinnedLaunches += 1;
+              return (pinnedLaunches === 1 ? pinnedProbe : pinnedSession).spawner.spawn(command);
+            }),
+          },
+          "--config /fixture/native.yml",
+          fixtureContextCapability,
+        );
+        const pinnedRuntime = yield* pinnedAdapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: ProviderSessionId.make("provider-session-pinned-default"),
+          continuationGeneration: contextGeneration,
+          initialNativeThreadId: canonicalRestored,
+          initialNativeModelHint: {
+            nativeThreadId: canonicalRestored,
+            pinnedModel: "fixture/restored",
+          },
+          modelSelection: defaultSelection,
+          runtimePolicy,
+          contextPolicy: coldDefaultShare,
+        });
+        assert.strictEqual(pinnedRuntime.contextPolicyReopen?.launchKey, "60000");
+
+        // When the transcript names an uncatalogued model, probe refuses to install startup default's threshold.
+        const unknownModelFile = `${directory}/uncatalogued-default.jsonl`;
+        yield* files.writeFileString(
+          unknownModelFile,
+          [
+            JSON.stringify({ type: "session", id: "fixture-session" }),
+            JSON.stringify({
+              type: "model_change",
+              id: "entry-model-1",
+              parentId: null,
+              model: "fixture/extension-only",
+            }),
+          ].join("\n") + "\n",
+        );
+        const canonicalUnknown = yield* files.realPath(unknownModelFile);
+        const unknownProbe = yield* makeFakeOmp;
+        unknownProbe.setModel({ provider: "fixture", id: "startup", contextWindow: 120_000 });
+        unknownProbe.setState({ isCompacting: false, autoCompactionEnabled: true });
+        const unknownSession = yield* makeFakeOmp;
+        unknownSession.setNativeSession("fixture-session", canonicalUnknown);
+        unknownSession.setModel({ provider: "fixture", id: "startup", contextWindow: 120_000 });
+        unknownSession.restoreModelOnSwitch({
+          provider: "fixture",
+          id: "extension-only",
+          contextWindow: 50_000,
+        });
+        unknownSession.setState({ isCompacting: false, autoCompactionEnabled: true });
+        unknownSession.setCompactionSettings({
+          ...contextSettings,
+          asyncEnabled: true,
+          thresholdTokens: 95_000,
+        });
+        let unknownLaunches = 0;
+        const unknownAdapter = yield* makeAdapter(
+          {
+            spawner: ChildProcessSpawner.make((command) => {
+              unknownLaunches += 1;
+              return (unknownLaunches === 1 ? unknownProbe : unknownSession).spawner.spawn(command);
+            }),
+          },
+          "--config /fixture/native.yml",
+          fixtureContextCapability,
+        );
+        const unknownRuntime = yield* unknownAdapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: ProviderSessionId.make("provider-session-unknown-default"),
+          continuationGeneration: contextGeneration,
+          initialNativeThreadId: canonicalUnknown,
+          modelSelection: defaultSelection,
+          runtimePolicy,
+          contextPolicy: coldDefaultShare,
+        });
+        assert.isUndefined(unknownRuntime.contextPolicyReopen?.launchKey);
+        const unknownResumed = yield* unknownRuntime.resumeThread({
+          threadId: THREAD_ID,
+          providerThread: {
+            ...existingThread,
+            providerSessionId: ProviderSessionId.make("provider-session-unknown-default"),
+            nativeThreadRef: {
+              driver: ProviderDriverKind.make("omp"),
+              nativeId: canonicalUnknown,
+              strength: "strong",
+            },
+          },
+          modelSelection: defaultSelection,
+          runtimePolicy,
+          contextPolicy: coldDefaultShare,
+        });
+        assert.deepEqual(unknownResumed.contextPolicyBinding?.result, {
+          status: "pending",
+          reason: "safeSession",
+        });
+        assert.strictEqual(unknownResumed.contextPolicyBinding?.basis.windowTokens, 50_000);
+        assert.deepEqual(
+          unknownSession.launchArgs[0]!.filter((arg) => arg === "--config"),
+          ["--config"],
+        );
+
+        // Native fork under `default` uses initialNativeModelHint (without initialNativeThreadId) to size the source's saved model.
+        const forkProbe = yield* makeFakeOmp;
+        forkProbe.setModel({ provider: "fixture", id: "restored", contextWindow: 40_000 });
+        forkProbe.setModel({ provider: "fixture", id: "startup", contextWindow: 120_000 });
+        forkProbe.setState({ isCompacting: false, autoCompactionEnabled: true });
+        const forkSession = yield* makeFakeOmp;
+        forkSession.setModel({ provider: "fixture", id: "startup", contextWindow: 120_000 });
+        forkSession.setState({ isCompacting: false, autoCompactionEnabled: true });
+        let forkLaunches = 0;
+        const forkAdapter = yield* makeAdapter(
+          {
+            spawner: ChildProcessSpawner.make((command) => {
+              forkLaunches += 1;
+              return (forkLaunches === 1 ? forkProbe : forkSession).spawner.spawn(command);
+            }),
+          },
+          "--config /fixture/native.yml",
+          fixtureContextCapability,
+        );
+        const forkRuntime = yield* forkAdapter.openSession({
+          threadId: ThreadId.make("thread-default-fork"),
+          providerSessionId: ProviderSessionId.make("provider-session-default-fork"),
+          continuationGeneration: contextGeneration,
+          initialNativeModelHint: { nativeThreadId: canonicalRestored },
+          modelSelection: defaultSelection,
+          runtimePolicy,
+          contextPolicy: coldDefaultShare,
+        });
+        assert.strictEqual(forkRuntime.contextPolicyReopen?.launchKey, "20000");
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
     "keeps the cold model probe extension-free, scoped, and free of set_model usage writes",
     () =>
       Effect.gen(function* () {
@@ -1540,8 +1976,9 @@ describe("OmpAdapterV2", () => {
         assert.notInclude(probeFake.launchArgs[0]!, "--extension");
         assert.deepEqual(
           probeFake.launchArgs[0]!.filter((arg) => arg === "--config"),
-          ["--config"],
+          ["--config", "--config"],
         );
+        assert.isFalse(yield* files.exists(probeFake.launchArgs[0]!.at(-1)!));
         const sessionArgs = sessionFake.launchArgs[0]!;
         assert.strictEqual(sessionArgs.at(-2), "--config");
         const overlay = sessionArgs.at(-1)!;
