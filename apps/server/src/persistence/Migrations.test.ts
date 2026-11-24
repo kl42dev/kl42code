@@ -129,7 +129,7 @@ describe("runMigrations", () => {
               [112, "TaskFolders"],
               [113, "ThreadUsageTotals"],
               [114, "AuthTeamHostLinks"],
-              [115, "ProviderThreadContextPolicyBindingEpoch"],
+              [125, "ProviderThreadContextPolicyBindingEpoch"],
             ],
           );
           assert.deepStrictEqual(
