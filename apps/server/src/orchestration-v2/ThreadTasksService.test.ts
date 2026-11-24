@@ -1,0 +1,1139 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import { assert, describe, it } from "@effect/vitest";
+import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  AuthSessionId,
+  CommandId,
+  EnvironmentId,
+  EventId,
+  MessageId,
+  NodeId,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
+  RunId,
+  RuntimeRequestId,
+  ScheduledTaskId,
+  ThreadId,
+  TurnItemId,
+  type ModelSelection,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2Run,
+  type OrchestrationV2Subagent,
+  type ThreadTasksFrameV1,
+} from "@t3tools/contracts";
+import type { ProviderAdapterV2SessionRuntime } from "@t3tools/provider-core/server/ProviderAdapter";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
+import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+
+import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
+import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
+import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EventSink from "./EventSink.ts";
+import * as EventStore from "./EventStore.ts";
+import * as ProjectStore from "./ProjectStore.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as ThreadTasksService from "./ThreadTasksService.ts";
+import * as ThreadViewers from "./ThreadViewers.ts";
+import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+
+const envId = EnvironmentId.make("env:tasks-test");
+const projectId = ProjectId.make("project:tasks-test");
+const driver = ProviderDriverKind.make("codex");
+const instanceId = ProviderInstanceId.make("codex");
+const ompDriver = ProviderDriverKind.make("omp");
+const ompInstanceId = ProviderInstanceId.make("omp");
+const modelSelection: ModelSelection = { instanceId, model: "gpt-5.4" };
+
+const ordinaryOperator: ThreadTasksService.ThreadTasksAuthority = {
+  audience: "ordinary",
+  sessionId: AuthSessionId.make("session:operator"),
+  principal: "user:operator",
+  scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+};
+const ordinaryReader: ThreadTasksService.ThreadTasksAuthority = {
+  audience: "ordinary",
+  sessionId: AuthSessionId.make("session:reader"),
+  principal: "user:reader",
+  scopes: [AuthOrchestrationReadScope],
+};
+const teamHostOperator: ThreadTasksService.ThreadTasksAuthority = {
+  audience: "trusted-operator",
+  sessionId: AuthSessionId.make("session:th-op"),
+  principal: "team:operator",
+  scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+};
+const teamHostViewer: ThreadTasksService.ThreadTasksAuthority = {
+  audience: "viewer",
+  sessionId: AuthSessionId.make("session:th-viewer"),
+  principal: "team:viewer",
+  scopes: [AuthOrchestrationReadScope],
+};
+const linkedReader: ThreadTasksService.ThreadTasksAuthority = {
+  audience: "linked",
+  sessionId: AuthSessionId.make("session:linked"),
+  principal: "peer:linked",
+  scopes: [AuthOrchestrationReadScope],
+};
+
+function makeThread(
+  threadId: ThreadId,
+  now: DateTime.Utc,
+  overrides: Partial<OrchestrationV2AppThread> = {},
+): OrchestrationV2AppThread {
+  return {
+    createdBy: "user",
+    creationSource: "web",
+    id: threadId,
+    projectId,
+    title: `Thread ${threadId}`,
+    providerInstanceId: instanceId,
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    activeProviderThreadId: null,
+    lineage: {
+      parentThreadId: null,
+      relationshipToParent: null,
+      rootThreadId: threadId,
+    },
+    forkedFrom: null,
+    createdAt: now,
+    updatedAt: now,
+    archivedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    lastVisitedAt: null,
+    deletedAt: null,
+    ...overrides,
+  };
+}
+
+function makeHarness(options?: {
+  readonly liveSessions?: Ref.Ref<ReadonlyMap<ProviderSessionId, ProviderAdapterV2SessionRuntime>>;
+  readonly schedules?: Ref.Ref<
+    ReadonlyMap<ThreadId, ReadonlyArray<ScheduledTaskService.BoundThreadScheduleSummary>>
+  >;
+  readonly scheduleChanges?: PubSub.PubSub<ThreadId | "*">;
+}) {
+  const layerDb = Sqlite.layerMemory;
+  const layerInfra = Layer.mergeAll(
+    OrchestrationEventStore.layer,
+    OrchestrationCommandReceipts.layer,
+  ).pipe(Layer.provide(layerDb));
+  const layerEventStore = EventStore.layerFromOrchestrationEventStore.pipe(
+    Layer.provide(layerInfra),
+  );
+  const layerReceipts = CommandReceiptStore.layerFromApplicationReceipts.pipe(
+    Layer.provide(layerInfra),
+  );
+  const layerProjection = ProjectionStore.layer.pipe(Layer.provide(layerDb));
+  const layerProjects = ProjectStore.layer.pipe(Layer.provide(layerDb));
+  const layerOutbox = EffectOutbox.layer.pipe(Layer.provide(layerDb));
+  const layerPositions = TurnItemPositionStore.layer.pipe(Layer.provide(layerDb));
+  const layerEventSink = EventSink.layerFromStores.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerDb,
+        layerEventStore,
+        layerProjection,
+        layerProjects,
+        layerReceipts,
+        layerOutbox,
+        layerPositions,
+        ThreadViewers.layer,
+      ),
+    ),
+  );
+  const layerSessions = Layer.effect(
+    ProviderSessionManager.ProviderSessionManagerV2,
+    Effect.gen(function* () {
+      const ref =
+        options?.liveSessions ??
+        (yield* Ref.make<ReadonlyMap<ProviderSessionId, ProviderAdapterV2SessionRuntime>>(
+          new Map(),
+        ));
+      return ProviderSessionManager.ProviderSessionManagerV2.of({
+        readInstructionSessionContext: () => Effect.die("unused"),
+        shutdown: Effect.void,
+        open: () => Effect.die("unused"),
+        get: (id) => Ref.get(ref).pipe(Effect.map((m) => Option.fromNullishOr(m.get(id)))),
+        peek: (id) => Ref.get(ref).pipe(Effect.map((m) => Option.fromNullishOr(m.get(id)))),
+        sessionChanges: Stream.empty,
+        isLive: (id) => Ref.get(ref).pipe(Effect.map((m) => m.has(id))),
+        close: () => Effect.void,
+        closeInstance: () => Effect.void,
+        release: () => Effect.void,
+        detach: () => Effect.void,
+        otherWorkingThreads: () => Effect.succeed([]),
+        releaseUnlessBusy: () => Effect.succeed(true),
+        forgetLoadedProviderThread: () => Effect.void,
+        subscribePromptSuggestion: () => Stream.empty,
+      });
+    }),
+  );
+  const layerSchedules = Layer.effect(
+    ScheduledTaskService.ScheduledTaskService,
+    Effect.gen(function* () {
+      const ref =
+        options?.schedules ??
+        (yield* Ref.make<
+          ReadonlyMap<ThreadId, ReadonlyArray<ScheduledTaskService.BoundThreadScheduleSummary>>
+        >(new Map()));
+      const changes = options?.scheduleChanges ?? (yield* PubSub.unbounded<ThreadId | "*">());
+      return ScheduledTaskService.ScheduledTaskService.of({
+        list: () => Effect.succeed({ tasks: [] }),
+        subscribeList: () => Stream.empty,
+        listForThread: (threadId) => Ref.get(ref).pipe(Effect.map((m) => m.get(threadId) ?? [])),
+        threadChanges: Stream.fromPubSub(changes),
+        upsert: () => Effect.die("unused"),
+        setEnabled: () => Effect.die("unused"),
+        delete: () => Effect.die("unused"),
+        deleteForThread: () => Effect.void,
+        moveThreadTasks: () => Effect.void,
+        runNow: () => Effect.die("unused"),
+        rotateWebhookToken: () => Effect.die("unused"),
+        listWebhookDeliveries: () => Effect.die("unused"),
+        getWebhookDelivery: () => Effect.die("unused"),
+        triggerWebhook: () => Effect.die("unused"),
+      });
+    }),
+  );
+  const layerTasks = ThreadTasksService.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        layerProjection,
+        layerEventSink,
+        layerOutbox,
+        layerSessions,
+        layerSchedules,
+        NodeCrypto.layer,
+      ),
+    ),
+  );
+  return Layer.mergeAll(
+    layerDb,
+    layerProjection,
+    layerEventSink,
+    layerOutbox,
+    layerSessions,
+    layerSchedules,
+    layerTasks,
+  );
+}
+
+describe("ThreadTasksService", () => {
+  it.effect(
+    "inventories active turns, off-window tools, old rosters, persistent monitors, liveness loss, rollback, watches and schedules",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:tasks-full");
+        const activeSessionId = ProviderSessionId.make("session:live-1");
+        const oldSessionId = ProviderSessionId.make("session:old-dead");
+        const liveSessions = yield* Ref.make<
+          ReadonlyMap<ProviderSessionId, ProviderAdapterV2SessionRuntime>
+        >(
+          new Map([
+            [
+              activeSessionId,
+              {
+                driver,
+                instanceId,
+                providerSessionId: activeSessionId,
+              } as ProviderAdapterV2SessionRuntime,
+            ],
+          ]),
+        );
+        const schedulesRef = yield* Ref.make<
+          ReadonlyMap<ThreadId, ReadonlyArray<ScheduledTaskService.BoundThreadScheduleSummary>>
+        >(
+          new Map([
+            [
+              threadId,
+              [
+                {
+                  id: ScheduledTaskId.make("sched:nightly"),
+                  title: "Nightly check https://host/pair#token=secret123",
+                  enabled: true,
+                  trigger: "interval",
+                  expired: false,
+                  dispatching: true,
+                  nextRunAt: DateTime.add(now, { hours: 1 }),
+                  updatedAt: now,
+                },
+                {
+                  id: ScheduledTaskId.make("sched:expired-once"),
+                  title: "Expired once",
+                  enabled: false,
+                  trigger: "once",
+                  expired: true,
+                  dispatching: false,
+                  nextRunAt: null,
+                  updatedAt: now,
+                },
+              ],
+            ],
+          ]),
+        );
+
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const tasks = yield* ThreadTasksService.ThreadTasksService;
+
+          const activePtId = ProviderThreadId.make("pt:active");
+          const oldPtId = ProviderThreadId.make("pt:older");
+          const runId = RunId.make("run:active:2");
+          const rolledBackRunId = RunId.make("run:rolled-back:1");
+          const attemptId = RunAttemptId.make("attempt:active:2");
+          const turnId = ProviderTurnId.make("pturn:active:2");
+
+          const activePt: OrchestrationV2ProviderThread = {
+            id: activePtId,
+            driver,
+            providerInstanceId: instanceId,
+            providerSessionId: activeSessionId,
+            appThreadId: threadId,
+            ownerNodeId: null,
+            nativeThreadRef: null,
+            nativeConversationHeadRef: null,
+            status: "active",
+            firstRunOrdinal: 2,
+            lastRunOrdinal: 2,
+            handoffIds: [],
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            pendingBackgroundTasks: [
+              {
+                taskId: "roster-cmd-1",
+                kind: "command",
+                description: "yarn dev",
+                command: "yarn dev --token=abc",
+              },
+            ],
+          };
+          const oldPt: OrchestrationV2ProviderThread = {
+            ...activePt,
+            id: oldPtId,
+            providerSessionId: oldSessionId,
+            status: "closed",
+            firstRunOrdinal: 1,
+            lastRunOrdinal: 1,
+            pendingBackgroundTasks: [
+              {
+                taskId: "old-roster-job",
+                kind: "background_task",
+                description: "Older provider job",
+              },
+            ],
+          };
+          const activeRun: OrchestrationV2Run = {
+            id: runId,
+            threadId,
+            ordinal: 2,
+            providerInstanceId: instanceId,
+            modelSelection,
+            providerThreadId: activePtId,
+            userMessageId: MessageId.make("msg:2"),
+            rootNodeId: NodeId.make("node:2"),
+            activeAttemptId: attemptId,
+            status: "running",
+            requestedAt: now,
+            startedAt: now,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          };
+
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:thread"),
+                type: "thread.created",
+                threadId,
+                occurredAt: now,
+                payload: makeThread(threadId, now, {
+                  activeProviderThreadId: activePtId,
+                  pullRequests: [
+                    {
+                      host: "github.com",
+                      repository: "org/repo",
+                      number: 42,
+                      url: "https://github.com/org/repo/pull/42",
+                      source: "manual",
+                      linkedAt: DateTime.formatIso(now),
+                      snapshot: null,
+                      stack: null,
+                      watch: {
+                        startedAt: DateTime.formatIso(now),
+                        headSha: "abc123",
+                        failedChecks: [],
+                        passed: false,
+                        passedChecks: [],
+                        remarksThrough: DateTime.formatIso(now),
+                        remarkIds: [],
+                        conflicting: false,
+                        wakes: 0,
+                      },
+                    },
+                  ],
+                }),
+              },
+              {
+                id: EventId.make("e:pt-active"),
+                type: "provider-thread.updated",
+                threadId,
+                occurredAt: now,
+                payload: activePt,
+              },
+              {
+                id: EventId.make("e:pt-old"),
+                type: "provider-thread.updated",
+                threadId,
+                occurredAt: now,
+                payload: oldPt,
+              },
+              {
+                id: EventId.make("e:session-attached"),
+                type: "provider-session.attached",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  id: activeSessionId,
+                  driver,
+                  providerInstanceId: instanceId,
+                  status: "running",
+                  cwd: "/repo",
+                  model: "gpt-5.4",
+                  capabilities: {
+                    ...CodexProviderCapabilitiesV2,
+                    sessions: {
+                      ...CodexProviderCapabilitiesV2.sessions,
+                      supportsMultipleProviderThreadsPerSession: false,
+                    },
+                  },
+                  extensionStatuses: [],
+                  createdAt: now,
+                  updatedAt: now,
+                  lastError: null,
+                },
+              },
+              {
+                id: EventId.make("e:run-rb"),
+                type: "run.created",
+                threadId,
+                runId: rolledBackRunId,
+                occurredAt: now,
+                payload: {
+                  ...activeRun,
+                  id: rolledBackRunId,
+                  ordinal: 1,
+                  activeAttemptId: null,
+                  status: "rolled_back",
+                },
+              },
+              {
+                id: EventId.make("e:run-active"),
+                type: "run.created",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: activeRun,
+              },
+              {
+                id: EventId.make("e:attempt"),
+                type: "run-attempt.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  id: attemptId,
+                  runId,
+                  attemptOrdinal: 1,
+                  rootNodeId: NodeId.make("node:2"),
+                  providerInstanceId: instanceId,
+                  providerThreadId: activePtId,
+                  providerTurnId: turnId,
+                  reason: "initial",
+                  status: "running",
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+              // Foreground command item on active turn
+              {
+                id: EventId.make("e:item-fg"),
+                type: "turn-item.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:fg-cmd"),
+                  type: "command_execution",
+                  status: "running",
+                  threadId,
+                  runId,
+                  nodeId: NodeId.make("node:2"),
+                  providerThreadId: activePtId,
+                  providerTurnId: turnId,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 1,
+                  title: "npm test",
+                  input: "npm test",
+                  output: "",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+              // Persistent monitor item (must classify as background even on active turn)
+              {
+                id: EventId.make("e:item-monitor"),
+                type: "turn-item.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:monitor"),
+                  type: "command_execution",
+                  status: "running",
+                  monitor: true,
+                  threadId,
+                  runId,
+                  nodeId: NodeId.make("node:2"),
+                  providerThreadId: activePtId,
+                  providerTurnId: turnId,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 2,
+                  title: "tail -f server.log",
+                  input: "tail -f server.log",
+                  output: "",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+              // Open item belonging to a rolled-back run (must be excluded)
+              {
+                id: EventId.make("e:item-rb"),
+                type: "turn-item.updated",
+                threadId,
+                runId: rolledBackRunId,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make("item:rolled-back"),
+                  type: "command_execution",
+                  status: "running",
+                  threadId,
+                  runId: rolledBackRunId,
+                  nodeId: NodeId.make("node:1"),
+                  providerThreadId: oldPtId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 1,
+                  title: "rolled-back command",
+                  input: "echo rb",
+                  output: "",
+                  startedAt: now,
+                  completedAt: null,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+
+          // Internal liveness hint on a provider thread with no enumerated jobs, then marked unknown on process loss.
+          yield* projections.setProviderLiveness({
+            threadId,
+            ownerKey: "provider_turn:hint-turn",
+            source: "provider_turn",
+            providerThreadId: ProviderThreadId.make("pt:hint-only"),
+            providerTurnId: ProviderTurnId.make("pturn:hint-only"),
+            runId,
+            providerSessionId: activeSessionId,
+            pending: true,
+            updatedAt: now,
+          });
+          yield* projections.markProviderLivenessUnknownForProcessLoss;
+
+          const owner = { environmentId: envId, threadId };
+          const local = yield* tasks.readLocal({ owner, authority: ordinaryOperator });
+
+          assert.isTrue(
+            local.rows.some((row) => row.kind === "run" && row.status === "running"),
+            "active running turn present",
+          );
+          assert.isTrue(
+            local.rows.some(
+              (row) => row.kind === "tool" && row.tool === "command" && row.title === "npm test",
+            ),
+            "foreground tool present",
+          );
+          assert.isTrue(
+            local.rows.some((row) => row.kind === "background" && row.work === "monitor"),
+            "persistent monitor classified as background",
+          );
+          assert.isTrue(
+            local.rows.some(
+              (row) =>
+                row.kind === "background" &&
+                row.work === "task" &&
+                row.title === "Older provider job" &&
+                row.status === "lastReported",
+            ),
+            "older dead-session roster preserved as lastReported",
+          );
+          assert.isTrue(
+            local.rows.some(
+              (row) =>
+                row.kind === "background" &&
+                row.work === "providerHint" &&
+                row.status === "lastReported",
+            ),
+            "process-loss liveness hint surfaced as lastReported",
+          );
+          assert.isFalse(
+            local.rows.some((row) => row.title === "rolled-back command"),
+            "rolled-back item filtered out",
+          );
+          assert.isTrue(
+            local.rows.some((row) => row.kind === "watch" && row.navigation?.kind === "watch"),
+            "PR watch present",
+          );
+          assert.isTrue(
+            local.rows.some(
+              (row) =>
+                row.kind === "schedule" && row.status === "enabled" && row.dispatching === true,
+            ),
+            "dispatching schedule present",
+          );
+          assert.isTrue(
+            local.rows.some((row) => row.kind === "schedule" && row.status === "expired"),
+            "expired one-shot schedule present",
+          );
+          assert.isTrue(
+            local.backgroundOwners.some((bg) => bg.rosterTaskId === "old-roster-job"),
+            "WP5 backgroundOwners records older provider roster owner",
+          );
+
+          // Team Host operator & viewer withhold schedules and redact command bodies / capability URLs.
+          const thOp = yield* tasks.readSnapshot({ owner, authority: teamHostOperator });
+          assert.isFalse(thOp.rows.some((row) => row.kind === "schedule"));
+          assert.isTrue(
+            thOp.sources.some(
+              (source) =>
+                source.kind === "schedules" && source.availability === "permission_denied",
+            ),
+          );
+          assert.isFalse(
+            thOp.rows.some((row) => row.title?.includes("npm test") === true),
+            "Team Host strips command bodies",
+          );
+
+          const thView = yield* tasks.readSnapshot({ owner, authority: teamHostViewer });
+          assert.isFalse(thView.rows.some((row) => row.kind === "schedule"));
+          assert.isTrue(
+            thView.rows.every((row) => row.control.kind === "readOnly"),
+            "viewer receives only read-only controls",
+          );
+        }).pipe(Effect.provide(makeHarness({ liveSessions, schedules: schedulesRef })));
+      }),
+  );
+
+  it.effect(
+    "emits OMP subagent inspection navigation only when live OMP reader and audience permit while keeping correlation identity",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:omp-nav");
+        const ompSessionId = ProviderSessionId.make("session:omp-live");
+        const liveSessions = yield* Ref.make<
+          ReadonlyMap<ProviderSessionId, ProviderAdapterV2SessionRuntime>
+        >(
+          new Map([
+            [
+              ompSessionId,
+              {
+                driver: ompDriver,
+                instanceId: ompInstanceId,
+                providerSessionId: ompSessionId,
+                readSubagentWork: () => Effect.die("not called in Tasks read"),
+              } as unknown as ProviderAdapterV2SessionRuntime,
+            ],
+          ]),
+        );
+
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const tasks = yield* ThreadTasksService.ThreadTasksService;
+          const ompPtId = ProviderThreadId.make("pt:omp");
+          const ompSubId = NodeId.make("sub:omp-1");
+          const codexSubId = NodeId.make("sub:codex-1");
+          const oversizedSubId = NodeId.make(`sub:${"x".repeat(200)}`);
+          const runId = RunId.make("run:omp:1");
+
+          const baseSub: Omit<OrchestrationV2Subagent, "id" | "driver" | "providerInstanceId"> = {
+            threadId,
+            runId,
+            parentNodeId: NodeId.make("node:omp:1"),
+            origin: "provider_native",
+            createdBy: "agent",
+            providerThreadId: ompPtId,
+            childThreadId: null,
+            nativeTaskRef: { driver: ompDriver, nativeId: "native-1", strength: "strong" },
+            prompt: "work",
+            title: "Native child",
+            model: null,
+            status: "running",
+            result: null,
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+          };
+
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:omp:thread"),
+                type: "thread.created",
+                threadId,
+                occurredAt: now,
+                payload: makeThread(threadId, now, { activeProviderThreadId: ompPtId }),
+              },
+              {
+                id: EventId.make("e:omp:pt"),
+                type: "provider-thread.updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  id: ompPtId,
+                  driver: ompDriver,
+                  providerInstanceId: ompInstanceId,
+                  providerSessionId: ompSessionId,
+                  appThreadId: threadId,
+                  ownerNodeId: null,
+                  nativeThreadRef: null,
+                  nativeConversationHeadRef: null,
+                  status: "active",
+                  firstRunOrdinal: 1,
+                  lastRunOrdinal: 1,
+                  handoffIds: [],
+                  forkedFrom: null,
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("e:omp:sub"),
+                type: "subagent.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  ...baseSub,
+                  id: ompSubId,
+                  driver: ompDriver,
+                  providerInstanceId: ompInstanceId,
+                },
+              },
+              {
+                id: EventId.make("e:codex:sub"),
+                type: "subagent.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  ...baseSub,
+                  id: codexSubId,
+                  driver,
+                  providerInstanceId: instanceId,
+                  nativeTaskRef: { driver, nativeId: "native-codex", strength: "strong" },
+                },
+              },
+              {
+                id: EventId.make("e:long:sub"),
+                type: "subagent.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  ...baseSub,
+                  id: oversizedSubId,
+                  driver: ompDriver,
+                  providerInstanceId: ompInstanceId,
+                },
+              },
+            ],
+          });
+
+          const owner = { environmentId: envId, threadId };
+          const readByAudience = (authority: ThreadTasksService.ThreadTasksAuthority) =>
+            tasks.readSnapshot({ owner, authority });
+
+          const asOp = yield* readByAudience(ordinaryOperator);
+          const asThOp = yield* readByAudience(teamHostOperator);
+          const asViewer = yield* readByAudience(teamHostViewer);
+          const asLinked = yield* readByAudience(linkedReader);
+          const asReader = yield* readByAudience(ordinaryReader);
+
+          const findSub = (snap: ThreadTasksService.ThreadTasksSnapshot, taskId: NodeId) =>
+            snap.rows.find(
+              (
+                row,
+              ): row is Extract<
+                ThreadTasksService.ThreadTasksSnapshot["rows"][number],
+                { kind: "native" }
+              > => row.kind === "native" && row.subagent?.taskId === taskId,
+            );
+
+          // Live OMP + ordinary or trusted-operator gets navigation.kind === "subagent"
+          assert.deepStrictEqual(findSub(asOp, ompSubId)?.navigation, {
+            kind: "subagent",
+            taskId: ompSubId,
+          });
+          assert.deepStrictEqual(findSub(asThOp, ompSubId)?.navigation, {
+            kind: "subagent",
+            taskId: ompSubId,
+          });
+          assert.deepStrictEqual(findSub(asReader, ompSubId)?.navigation, {
+            kind: "subagent",
+            taskId: ompSubId,
+          });
+          // Team Host viewer and linked reader omit navigation while keeping subagent identity for correlation
+          assert.isUndefined(findSub(asViewer, ompSubId)?.navigation);
+          assert.deepStrictEqual(findSub(asViewer, ompSubId)?.subagent, {
+            kind: "subagent",
+            taskId: ompSubId,
+          });
+          assert.isUndefined(findSub(asLinked, ompSubId)?.navigation);
+          assert.deepStrictEqual(findSub(asLinked, ompSubId)?.subagent, {
+            kind: "subagent",
+            taskId: ompSubId,
+          });
+          // Non-OMP driver never gets subagent navigation, but keeps subagent identity for targeted cuts
+          assert.isUndefined(findSub(asOp, codexSubId)?.navigation);
+          assert.deepStrictEqual(findSub(asOp, codexSubId)?.subagent, {
+            kind: "subagent",
+            taskId: codexSubId,
+          });
+          // Oversized locator (> 192 bytes) omits subagent/navigation and stays readOnly with locator_too_long
+          const oversizedRow = asOp.rows.find(
+            (row) => row.kind === "native" && row.subagent === undefined,
+          );
+          assert.isDefined(oversizedRow);
+          assert.deepStrictEqual(oversizedRow?.control, {
+            kind: "readOnly",
+            reason: "locator_too_long",
+          });
+          assert.isUndefined(oversizedRow?.navigation);
+
+          // Targeted cut correlates read-only non-OMP row via subagent locator and omits stopAll
+          const targeted = yield* tasks.readSnapshot({
+            owner,
+            authority: ordinaryOperator,
+            targets: [{ kind: "subagent", taskId: codexSubId }],
+          });
+          assert.lengthOf(targeted.rows, 1);
+          assert.deepStrictEqual(
+            targeted.rows[0]?.kind === "native" ? targeted.rows[0].subagent : undefined,
+            { kind: "subagent", taskId: codexSubId },
+          );
+          assert.isUndefined(targeted.stopAll);
+        }).pipe(Effect.provide(makeHarness({ liveSessions })));
+      }),
+  );
+
+  it.effect(
+    "invalidates unclaimed initial start immediately on outbox claim before native startup and keeps retry ineligible",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:claim-invalidation");
+        const runId = RunId.make("run:claim:1");
+        const attemptId = RunAttemptId.make("attempt:claim:1");
+
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          const tasks = yield* ThreadTasksService.ThreadTasksService;
+          const owner = { environmentId: envId, threadId };
+
+          yield* eventSink.writeWithEffects({
+            events: [
+              {
+                id: EventId.make("e:claim:thread"),
+                type: "thread.created",
+                threadId,
+                occurredAt: now,
+                payload: makeThread(threadId, now),
+              },
+              {
+                id: EventId.make("e:claim:run"),
+                type: "run.created",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  id: runId,
+                  threadId,
+                  ordinal: 1,
+                  providerInstanceId: instanceId,
+                  modelSelection,
+                  providerThreadId: null,
+                  userMessageId: MessageId.make("msg:claim:1"),
+                  rootNodeId: NodeId.make("node:claim:1"),
+                  activeAttemptId: attemptId,
+                  status: "starting",
+                  requestedAt: now,
+                  startedAt: null,
+                  completedAt: null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: EventId.make("e:claim:attempt"),
+                type: "run-attempt.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  id: attemptId,
+                  runId,
+                  attemptOrdinal: 1,
+                  rootNodeId: NodeId.make("node:claim:1"),
+                  providerInstanceId: instanceId,
+                  providerThreadId: ProviderThreadId.make("pt:claim:1"),
+                  providerTurnId: null,
+                  reason: "initial",
+                  status: "pending",
+                  startedAt: null,
+                  completedAt: null,
+                },
+              },
+            ],
+            effects: [
+              {
+                id: "effect:start:1",
+                commandId: CommandId.make("cmd:claim:1"),
+                threadId,
+                request: { type: "provider-turn.start", runId },
+              },
+            ],
+          });
+
+          const before = yield* tasks.readLocal({ owner, authority: ordinaryOperator });
+          assert.isTrue(
+            before.candidates.some(
+              (c) =>
+                c.kind === "row" &&
+                c.fence.kind === "initialStart" &&
+                c.fence.effectId === "effect:start:1",
+            ),
+            "unclaimed pending start is a cancelStart candidate",
+          );
+
+          // Subscribe and verify claim triggers a patch BEFORE native startup occurs.
+          const frames = yield* Queue.unbounded<ThreadTasksFrameV1>();
+          const initialReady = yield* Deferred.make<void>();
+          const patchReady = yield* Deferred.make<void>();
+          const subFiber = yield* tasks.subscribe({ owner, authority: ordinaryOperator }).pipe(
+            Stream.runForEach((frame) =>
+              Effect.gen(function* () {
+                yield* Queue.offer(frames, frame);
+                if (frame.kind === "ready" && frame.revision === 1) {
+                  yield* Deferred.succeed(initialReady, undefined);
+                }
+                if (frame.kind === "ready" && frame.revision === 2) {
+                  yield* Deferred.succeed(patchReady, undefined);
+                }
+              }),
+            ),
+            Effect.forkScoped,
+          );
+
+          yield* Deferred.await(initialReady);
+          const claimed = yield* outbox.claimNext({ workerId: "worker:1" });
+          assert.isTrue(Option.isSome(claimed));
+
+          // Advance TestClock past the 250 ms coalescing floor so the patch flushes.
+          yield* TestClock.adjust("300 millis");
+          yield* Deferred.await(patchReady);
+
+          const afterClaim = yield* tasks.readLocal({ owner, authority: ordinaryOperator });
+          assert.isFalse(
+            afterClaim.candidates.some((c) => c.kind === "row" && c.fence.kind === "initialStart"),
+            "claimed start loses cancelStart eligibility immediately",
+          );
+
+          // Retry preserves attempt_count = 1, so the start never re-enters the cancellable set.
+          yield* outbox.retry({
+            effectId: "effect:start:1",
+            workerId: "worker:1",
+            error: "transient",
+            delayMs: 0,
+          });
+          const afterRetry = yield* tasks.readLocal({ owner, authority: ordinaryOperator });
+          assert.isFalse(
+            afterRetry.candidates.some((c) => c.kind === "row" && c.fence.kind === "initialStart"),
+            "retried start stays ineligible",
+          );
+          yield* Fiber.interrupt(subFiber);
+        }).pipe(Effect.provide(makeHarness()));
+      }),
+  );
+
+  it.effect(
+    "keeps a finished delegated child visible when only pending input keeps the child alive and wakes parent on child change",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const parentId = ThreadId.make("thread:parent-child-alive");
+        const childId = ThreadId.make("thread:child-pending-input");
+        const taskId = NodeId.make("sub:delegated-1");
+
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const tasks = yield* ThreadTasksService.ThreadTasksService;
+          const owner = { environmentId: envId, threadId: parentId };
+
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:p:thread"),
+                type: "thread.created",
+                threadId: parentId,
+                occurredAt: now,
+                payload: makeThread(parentId, now),
+              },
+              {
+                id: EventId.make("e:c:thread"),
+                type: "thread.created",
+                threadId: childId,
+                occurredAt: now,
+                payload: makeThread(childId, now, {
+                  title: "Child Worker",
+                  lineage: {
+                    parentThreadId: parentId,
+                    relationshipToParent: "subagent",
+                    rootThreadId: parentId,
+                  },
+                }),
+              },
+              {
+                id: EventId.make("e:p:sub-completed"),
+                type: "subagent.updated",
+                threadId: parentId,
+                occurredAt: now,
+                payload: {
+                  id: taskId,
+                  threadId: parentId,
+                  runId: null,
+                  parentNodeId: NodeId.make("node:p:1"),
+                  origin: "app_owned",
+                  createdBy: "agent",
+                  driver,
+                  providerInstanceId: instanceId,
+                  providerThreadId: null,
+                  childThreadId: childId,
+                  nativeTaskRef: null,
+                  prompt: "delegate",
+                  title: "Finished task",
+                  model: null,
+                  status: "completed",
+                  result: "done",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+
+          // Subscribe while child is idle: parent has 0 rows.
+          const initialReady = yield* Deferred.make<void>();
+          const childWokeParent = yield* Deferred.make<void>();
+          const received: Array<ThreadTasksFrameV1> = [];
+          const subFiber = yield* tasks.subscribe({ owner, authority: ordinaryOperator }).pipe(
+            Stream.runForEach((frame) =>
+              Effect.gen(function* () {
+                received.push(frame);
+                if (frame.kind === "ready" && frame.revision === 1) {
+                  yield* Deferred.succeed(initialReady, undefined);
+                }
+                if (frame.kind === "ready" && frame.revision === 2) {
+                  yield* Deferred.succeed(childWokeParent, undefined);
+                }
+              }),
+            ),
+            Effect.forkScoped,
+          );
+
+          yield* Deferred.await(initialReady);
+          assert.isTrue(
+            received.some((f) => f.kind === "reset" && f.revision === 1 && f.totalCount === 0),
+          );
+
+          // Now child gains a pending runtime request -> parent Tasks stream must wake via reverse child index!
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:c:req"),
+                type: "runtime-request.updated",
+                threadId: childId,
+                occurredAt: now,
+                payload: {
+                  id: RuntimeRequestId.make("req:child:1"),
+                  nodeId: NodeId.make("node:c:1"),
+                  providerTurnId: null,
+                  nativeRequestRef: null,
+                  kind: "user_input",
+                  status: "pending",
+                  responseCapability: { type: "message" },
+                  createdAt: now,
+                  resolvedAt: null,
+                },
+              },
+            ],
+          });
+
+          yield* TestClock.adjust("1 millis");
+          yield* TestClock.adjust("300 millis");
+          yield* Deferred.await(childWokeParent);
+
+          const snap = yield* tasks.readSnapshot({ owner, authority: ordinaryOperator });
+          // Independent child activity shown as child row without attributing it to the finished task
+          assert.isTrue(snap.rows.some((row) => row.kind === "child" && row.status === "active"));
+          assert.isFalse(snap.rows.some((row) => row.kind === "delegate"));
+          yield* Fiber.interrupt(subFiber);
+        }).pipe(Effect.provide(makeHarness()));
+      }),
+  );
+});

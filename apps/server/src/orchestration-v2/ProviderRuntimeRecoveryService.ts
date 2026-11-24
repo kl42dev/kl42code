@@ -1185,7 +1185,7 @@ export const make = Effect.gen(function* () {
       ).pipe(Effect.catchCause(() => Effect.succeed([] as ReadonlyArray<ThreadId>)));
       if (affectedLivenessThreads.length > 0) {
         yield* Effect.suspend(() => eventSink.notifyTasksInvalidated(affectedLivenessThreads)).pipe(
-          Effect.catchCause(() => Effect.void),
+          Effect.ignoreCause,
         );
       }
     }

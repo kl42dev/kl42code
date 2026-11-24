@@ -1980,7 +1980,7 @@ export const layer: Layer.Layer<
                 Effect.andThen(
                   Effect.suspend(() => eventSink.notifyTasksInvalidated([input.run.threadId])),
                 ),
-                Effect.catchCause(() => Effect.void),
+                Effect.ignoreCause,
               );
             }
           }
@@ -2022,7 +2022,7 @@ export const layer: Layer.Layer<
                 Effect.andThen(
                   Effect.suspend(() => eventSink.notifyTasksInvalidated([input.run.threadId])),
                 ),
-                Effect.catchCause(() => Effect.void),
+                Effect.ignoreCause,
               );
             }
           }
@@ -2077,7 +2077,7 @@ export const layer: Layer.Layer<
                     Effect.andThen(
                       Effect.suspend(() => eventSink.notifyTasksInvalidated([input.run.threadId])),
                     ),
-                    Effect.catchCause(() => Effect.void),
+                    Effect.ignoreCause,
                   );
                 }
               }),
