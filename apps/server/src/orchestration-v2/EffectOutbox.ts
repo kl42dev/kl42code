@@ -657,6 +657,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           FROM orchestration_v2_effect_outbox
           WHERE thread_id = ${threadId}
             AND effect_type = 'provider-turn.steer'
+            AND json_valid(payload_json)
             AND json_extract(payload_json, '$.messageId') = ${messageId}
           ORDER BY rowid ASC
           LIMIT 1

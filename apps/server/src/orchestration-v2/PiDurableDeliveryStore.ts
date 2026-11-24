@@ -549,9 +549,10 @@ export const cancelLinkedStart = Effect.fn("PiDurableDeliveryStore.cancelLinkedS
       readonly status: "queued" | "starting";
       readonly effect_id: string | null;
     }>`
-    SELECT run.status, delivery.effect_id FROM orchestration_v2_projection_runs AS run
+    SELECT run.status, delivery.effect_id
+    FROM orchestration_v2_projection_runs AS run INDEXED BY orchestration_v2_projection_runs_run_status_idx
     LEFT JOIN orchestration_v2_pi_durable_deliveries AS delivery
-      ON delivery.run_id = run.run_id AND delivery.attempt_id = ${attemptId}
+      ON delivery.thread_id = run.thread_id AND delivery.run_id = run.run_id AND delivery.attempt_id = ${attemptId}
       AND delivery.operation = 'start' AND delivery.phase IN ('reserved', 'may-have-sent', 'admitted')
     WHERE run.run_id = ${runId} AND run.thread_id = ${threadId} AND run.status IN ('queued', 'starting')
       AND json_extract(run.payload_json, '$.activeAttemptId') = ${attemptId}
@@ -905,10 +906,11 @@ const recordHandoffFailure = Effect.fn("PiDurableDeliveryStore.recordHandoffFail
 ) {
   const sql = yield* SqlClient.SqlClient;
   const [predecessor] = yield* sql<{
+    readonly thread_id: string;
     readonly code: string | null;
     readonly class: string | null;
   }>`
-      SELECT json_extract(error.payload_json, '$.failure.code') AS code,
+      SELECT run.thread_id, json_extract(error.payload_json, '$.failure.code') AS code,
         json_extract(error.payload_json, '$.failure.class') AS class
       FROM orchestration_v2_projection_runs AS run
       LEFT JOIN orchestration_v2_projection_turn_items AS error
@@ -931,7 +933,8 @@ const recordHandoffFailure = Effect.fn("PiDurableDeliveryStore.recordHandoffFail
       SET predecessor_failed = 1, failure_code = ${predecessor.code}, failure_class = ${predecessor.class}
       WHERE predecessor_failed = 0 AND steer_effect_id IN (
         SELECT effect_id FROM orchestration_v2_pi_durable_deliveries
-        WHERE run_id = ${predecessorRunId} AND attempt_id = ${predecessorAttemptId} AND operation = 'steer'
+        WHERE thread_id = ${predecessor.thread_id} AND run_id = ${predecessorRunId}
+          AND attempt_id = ${predecessorAttemptId} AND operation = 'steer'
       )
     `;
 });
@@ -958,12 +961,13 @@ export const failedLinkedFollowUps = Effect.fn("PiDurableDeliveryStore.failedLin
     return yield* sql<{ readonly threadId: ThreadId; readonly runId: RunId }>`
     SELECT queued.thread_id AS threadId, queued.run_id AS runId
     FROM orchestration_v2_pi_durable_deliveries AS source
-    JOIN orchestration_v2_pi_durable_deliveries AS steer
+    CROSS JOIN orchestration_v2_pi_durable_deliveries AS steer
       ON steer.thread_id = source.thread_id AND steer.run_id = source.run_id
       AND steer.attempt_id = source.attempt_id AND steer.operation = 'steer'
       AND steer.storage_id = source.storage_id AND steer.conversation_id = source.conversation_id
-    JOIN orchestration_v2_pi_durable_steer_handoffs AS link ON link.steer_effect_id = steer.effect_id
-    JOIN orchestration_v2_projection_runs AS queued ON queued.run_id = link.run_id
+    CROSS JOIN orchestration_v2_pi_durable_steer_handoffs AS link ON link.steer_effect_id = steer.effect_id
+    CROSS JOIN orchestration_v2_projection_runs AS queued ON queued.run_id = link.run_id
+      AND queued.thread_id = source.thread_id
       AND json_extract(queued.payload_json, '$.activeAttemptId') = link.attempt_id
     WHERE source.effect_id = ${effectId} AND source.operation = 'start' AND source.phase = 'terminal'
       AND json_extract(source.envelope_json, '$.currentRunOnly') = 1
@@ -980,14 +984,15 @@ export const releaseUnsentSteersForTerminalStart = Effect.fn(
   const released = yield* sql`
       UPDATE orchestration_v2_pi_durable_deliveries AS steer SET fence = NULL
       WHERE steer.operation = 'steer' AND steer.phase = 'reserved' AND steer.envelope_json IS NULL
-        AND steer.fence = 'recovery' AND EXISTS (
-          SELECT 1 FROM orchestration_v2_pi_durable_protected_steers AS reserved
-          JOIN orchestration_v2_pi_durable_deliveries AS source ON source.effect_id = reserved.source_effect_id
-          JOIN orchestration_v2_effect_outbox AS effect ON effect.effect_id = steer.effect_id
-          WHERE reserved.effect_id = steer.effect_id AND reserved.disposition IS NULL
-            AND source.effect_id = ${sourceEffectId} AND source.phase = 'terminal' AND source.operation = 'start'
-            AND source.thread_id = steer.thread_id AND source.run_id = steer.run_id AND source.attempt_id = steer.attempt_id
-            AND source.storage_id = steer.storage_id AND source.conversation_id = steer.conversation_id
+        AND steer.fence = 'recovery' AND steer.effect_id IN (
+          SELECT reserved.effect_id FROM orchestration_v2_pi_durable_deliveries AS source
+          CROSS JOIN orchestration_v2_pi_durable_protected_steers AS reserved ON reserved.source_effect_id = source.effect_id
+          CROSS JOIN orchestration_v2_pi_durable_deliveries AS candidate ON candidate.effect_id = reserved.effect_id
+          JOIN orchestration_v2_effect_outbox AS effect ON effect.effect_id = reserved.effect_id
+          WHERE source.effect_id = ${sourceEffectId} AND source.phase = 'terminal' AND source.operation = 'start'
+            AND reserved.disposition IS NULL
+            AND source.thread_id = candidate.thread_id AND source.run_id = candidate.run_id AND source.attempt_id = candidate.attempt_id
+            AND source.storage_id = candidate.storage_id AND source.conversation_id = candidate.conversation_id
             AND effect.status = 'pending' AND effect.lease_owner IS NULL
         )
       RETURNING effect_id
@@ -1042,15 +1047,12 @@ const queueStopSequence = Effect.fn("PiDurableDeliveryStore.queueStopSequence")(
 ) {
   const sql = yield* SqlClient.SqlClient;
   const [row] = yield* sql<{ readonly sequence: number }>`
-      SELECT COALESCE(MAX(sequence), 0) AS sequence
-      FROM orchestration_events
-      WHERE (
-        aggregate_kind = 'provider-host' AND stream_id = ${instanceId}
-        AND event_type = 'provider-host.queue-hold.updated' AND json_extract(payload_json, '$.held') = 1
-      ) OR (
-        aggregate_kind = 'thread' AND stream_id = ${threadId}
-        AND event_type = 'turn-item.updated' AND json_extract(payload_json, '$.type') = 'run_interrupt_request'
-      )
+      SELECT MAX(
+        COALESCE((SELECT sequence FROM orchestration_v2_pi_durable_stop_sequences
+          WHERE aggregate_kind = 'provider-host' AND stream_id = ${instanceId}), 0),
+        COALESCE((SELECT sequence FROM orchestration_v2_pi_durable_stop_sequences
+          WHERE aggregate_kind = 'thread' AND stream_id = ${threadId}), 0)
+      ) AS sequence
     `.pipe(NodeSqliteClient.readOnly);
   return row!.sequence;
 });
@@ -1229,12 +1231,12 @@ export const findAutomaticLinkedStarts = Effect.fn(
   }>`
       SELECT queued.run_id, source.instance_id, steer.run_id AS predecessor_run_id,
         steer.attempt_id AS predecessor_attempt_id
-      FROM orchestration_v2_projection_runs AS queued
-      JOIN orchestration_v2_pi_durable_steer_handoffs AS link
-        ON link.run_id = queued.run_id
+      FROM orchestration_v2_pi_durable_deliveries AS steer
+      CROSS JOIN orchestration_v2_pi_durable_steer_handoffs AS link
+        ON link.steer_effect_id = steer.effect_id
+      JOIN orchestration_v2_projection_runs AS queued
+        ON queued.run_id = link.run_id AND queued.thread_id = steer.thread_id
         AND link.attempt_id = json_extract(queued.payload_json, '$.activeAttemptId')
-      JOIN orchestration_v2_pi_durable_deliveries AS steer
-        ON steer.effect_id = link.steer_effect_id AND steer.phase = 'terminal'
       JOIN orchestration_v2_pi_durable_deliveries AS source
         ON source.thread_id = steer.thread_id AND source.run_id = steer.run_id
         AND source.attempt_id = steer.attempt_id AND source.operation = 'start'
@@ -1244,7 +1246,8 @@ export const findAutomaticLinkedStarts = Effect.fn(
         ON binding.provider_thread_id = json_extract(queued.payload_json, '$.providerThreadId')
         AND json_extract(binding.payload_json, '$.nativeThreadRef.nativeId') =
           steer.storage_id || '#' || steer.conversation_id
-      WHERE queued.thread_id = ${threadId} AND queued.status = 'queued'
+      WHERE steer.thread_id = ${threadId} AND steer.operation = 'steer' AND steer.phase = 'terminal'
+        AND queued.status = 'queued'
         AND json_extract(queued.payload_json, '$.queueHeld') = 1
         AND link.predecessor_failed = 1 AND link.failure_code = 'turn_limit'
         AND link.readiness_reason IS NULL

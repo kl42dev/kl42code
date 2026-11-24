@@ -8,6 +8,52 @@ export default Effect.gen(function* () {
     ADD COLUMN protected_start_stop_sequence INTEGER CHECK (protected_start_stop_sequence >= 0)
   `;
   yield* sql`
+    CREATE INDEX orchestration_v2_pi_durable_deliveries_run_idx
+    ON orchestration_v2_pi_durable_deliveries(thread_id, operation, run_id, attempt_id)
+  `;
+  yield* sql`
+    CREATE INDEX orchestration_v2_effect_outbox_first_steer
+    ON orchestration_v2_effect_outbox(thread_id, json_extract(payload_json, '$.messageId'))
+    WHERE effect_type = 'provider-turn.steer' AND json_valid(payload_json)
+  `;
+  yield* sql`
+    CREATE TABLE orchestration_v2_pi_durable_stop_sequences (
+      aggregate_kind TEXT NOT NULL CHECK (aggregate_kind IN ('thread', 'provider-host')),
+      stream_id TEXT NOT NULL,
+      sequence INTEGER NOT NULL CHECK (sequence > 0),
+      PRIMARY KEY (aggregate_kind, stream_id)
+    ) WITHOUT ROWID
+  `;
+  yield* sql`
+    INSERT INTO orchestration_v2_pi_durable_stop_sequences (aggregate_kind, stream_id, sequence)
+    SELECT aggregate_kind, stream_id, MAX(sequence)
+    FROM orchestration_events
+    WHERE CASE
+      WHEN aggregate_kind = 'provider-host' AND event_type = 'provider-host.queue-hold.updated'
+        AND json_valid(payload_json) THEN json_extract(payload_json, '$.held') = 1
+      WHEN aggregate_kind = 'thread' AND event_type = 'turn-item.updated'
+        AND json_valid(payload_json) THEN json_extract(payload_json, '$.type') = 'run_interrupt_request'
+    END
+    GROUP BY aggregate_kind, stream_id
+  `;
+  // Retain the high-water mark when event history is pruned.
+  yield* sql`
+    CREATE TRIGGER orchestration_v2_pi_durable_stop_sequence_after_event
+    AFTER INSERT ON orchestration_events
+    WHEN CASE
+      WHEN NEW.aggregate_kind = 'provider-host' AND NEW.event_type = 'provider-host.queue-hold.updated'
+        AND json_valid(NEW.payload_json) THEN json_extract(NEW.payload_json, '$.held') = 1
+      WHEN NEW.aggregate_kind = 'thread' AND NEW.event_type = 'turn-item.updated'
+        AND json_valid(NEW.payload_json) THEN json_extract(NEW.payload_json, '$.type') = 'run_interrupt_request'
+    END
+    BEGIN
+      INSERT INTO orchestration_v2_pi_durable_stop_sequences (aggregate_kind, stream_id, sequence)
+      VALUES (NEW.aggregate_kind, NEW.stream_id, NEW.sequence)
+      ON CONFLICT(aggregate_kind, stream_id) DO UPDATE SET sequence = excluded.sequence
+      WHERE excluded.sequence > sequence;
+    END
+  `;
+  yield* sql`
     CREATE TABLE orchestration_v2_pi_durable_queue_rechecks (
       thread_id TEXT PRIMARY KEY NOT NULL,
       revision INTEGER NOT NULL CHECK (revision > 0),
@@ -36,6 +82,10 @@ export default Effect.gen(function* () {
     CREATE INDEX orchestration_v2_pi_durable_unresolved_steers
     ON orchestration_v2_pi_durable_protected_steers(thread_id, effect_id)
     WHERE disposition IS NULL OR disposition = 'queued'
+  `;
+  yield* sql`
+    CREATE INDEX orchestration_v2_pi_durable_unsent_steers_by_source
+    ON orchestration_v2_pi_durable_protected_steers(source_effect_id) WHERE disposition IS NULL
   `;
   yield* sql`
     CREATE INDEX orchestration_v2_pi_durable_pending_rechecks
