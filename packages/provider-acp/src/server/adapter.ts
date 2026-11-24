@@ -2635,11 +2635,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             return acknowledgements.size > 0;
           }),
         );
-        const lastTurnRoute = yield* Ref.make<{
-          readonly threadId: ThreadId;
-          readonly providerThreadId: ProviderThreadId;
-          readonly nativeSessionId: string;
-        } | null>(null);
+        const turnRouteBySessionId = yield* Ref.make<
+          ReadonlyMap<
+            string,
+            { readonly threadId: ThreadId; readonly providerThreadId: ProviderThreadId }
+          >
+        >(new Map());
         const wakeBuffer = yield* Ref.make<Array<EffectAcpSchema.SessionNotification>>([]);
         const noWakeReports = {
           reports: new Map<string, BackgroundWorkReport>(),
@@ -5316,16 +5317,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               turnKey: null,
             };
           }
-          const lastRoute = yield* Ref.get(lastTurnRoute);
           return {
             _tag: "Detached" as const,
             rootSessionId,
             policy: runtimePolicyForRootSession(rootSessionId),
             turnKey: null,
-            continuationRoute:
-              lastRoute !== null && lastRoute.nativeSessionId === rootSessionId
-                ? { threadId: lastRoute.threadId, providerThreadId: lastRoute.providerThreadId }
-                : null,
+            continuationRoute: (yield* Ref.get(turnRouteBySessionId)).get(rootSessionId) ?? null,
           };
         });
 
@@ -5344,14 +5341,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             return false;
           }
           const resolved = yield* resolveSessionRoute(sessionId);
-          const lastRoute = yield* Ref.get(lastTurnRoute);
           const targetRoute =
             resolved._tag === "Detached"
               ? resolved.continuationRoute
-              : resolved._tag === "ActiveTurn" &&
-                  resolved.context.finalized &&
-                  lastRoute?.nativeSessionId === resolved.rootSessionId
-                ? lastRoute
+              : resolved._tag === "ActiveTurn" && resolved.context.finalized
+                ? ((yield* Ref.get(turnRouteBySessionId)).get(resolved.rootSessionId) ?? null)
                 : null;
           if (targetRoute === null) return false;
           const pending = yield* continuationPermit.withPermit(
@@ -8229,7 +8223,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 yield* Ref.set(handledBackgroundTaskIdsInActiveTurn, new Set());
                 yield* Ref.set(carryoverSubagents, null);
                 yield* Ref.set(suppressPostSettleMonitorPrompt, false);
-                yield* Ref.set(lastTurnRoute, null);
+                yield* Ref.set(turnRouteBySessionId, new Map());
               }),
             );
           },
@@ -8881,7 +8875,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               yield* Ref.set(detachedBackgroundCommands, new Map());
               yield* Ref.set(midTurnUnreportedCompletedTaskIds, new Set());
               yield* Ref.set(carryoverSubagents, null);
-              yield* Ref.set(lastTurnRoute, null);
+              yield* Ref.set(turnRouteBySessionId, new Map());
             }),
           );
         });
@@ -9702,11 +9696,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               });
             }
             yield* validateModelSelection(turnInput.modelSelection);
-            yield* Ref.set(lastTurnRoute, {
-              threadId: turnInput.threadId,
-              providerThreadId: turnInput.providerThread.id,
-              nativeSessionId: requestedSessionId,
-            });
             yield* Ref.set(suppressPostSettleMonitorPrompt, false);
             yield* Ref.set(handledBackgroundTaskIdsInActiveTurn, new Set());
             const isAppOwnedWakeTurn = acpIsAppOwnedWakeTurn(turnInput.message);
@@ -9829,6 +9818,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 itemIdentityVersion = targetItemIdentityVersion;
                 confirmedRuntimePolicyBySessionId.set(requestedSessionId, turnInput.runtimePolicy);
                 yield* Ref.set(activeTurn, context);
+                yield* Ref.update(turnRouteBySessionId, (routes) =>
+                  new Map(routes).set(requestedSessionId, {
+                    threadId: turnInput.threadId,
+                    providerThreadId: turnInput.providerThread.id,
+                  }),
+                );
                 yield* Ref.set(stoppedRunQuarantine, false);
               }),
             );
