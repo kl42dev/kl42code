@@ -3869,7 +3869,27 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
       const original = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
       assert.equal(original.id, effectId);
       assert.isFalse(yield* outbox.succeed({ effectId, workerId }));
-      assert.deepEqual(yield* outbox.reconcileAfterProcessLoss, { requeued: 1, cancelled: 0 });
+      const fenceStatements: Array<ReturnType<Statement.Statement<unknown>["compile"]>> = [];
+      const observeFence: Statement.Transformer = (statement) => {
+        const compiled = statement.compile();
+        if (compiled[0].includes("UPDATE orchestration_v2_pi_durable_deliveries")) {
+          fenceStatements.push(compiled);
+        }
+        return Effect.succeed(statement);
+      };
+      assert.deepEqual(
+        yield* outbox.reconcileAfterProcessLoss.pipe(
+          Effect.provideService(Statement.CurrentTransformer, observeFence),
+        ),
+        { requeued: 1, cancelled: 0 },
+      );
+      assert.lengthOf(fenceStatements, 1);
+      const [query, params] = fenceStatements[0]!;
+      const plan = yield* sql.unsafe<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params);
+      assert.isTrue(
+        plan.some(({ detail }) => /^SEARCH orchestration_v2_pi_durable_deliveries\b/.test(detail)),
+        plan.map(({ detail }) => detail).join("\n"),
+      );
       const pending = Option.getOrThrow(yield* outbox.get(effectId));
       assert.equal(pending.status, "pending");
       assert.isNull(pending.leaseOwner);

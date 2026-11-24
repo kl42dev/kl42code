@@ -726,10 +726,9 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             yield* sql`
               UPDATE orchestration_v2_pi_durable_deliveries
               SET fence = COALESCE(fence, 'recovery')
-              WHERE EXISTS (
-                SELECT 1 FROM orchestration_v2_effect_outbox AS active
-                WHERE active.effect_id = orchestration_v2_pi_durable_deliveries.effect_id
-                  AND active.status IN ('pending', 'running')
+              WHERE effect_id IN (
+                SELECT effect_id FROM orchestration_v2_effect_outbox
+                WHERE status IN ('pending', 'running')
               )
             `;
             return yield* reconcile(true);
