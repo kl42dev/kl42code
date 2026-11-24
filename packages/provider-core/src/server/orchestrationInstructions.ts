@@ -142,6 +142,7 @@ const OPENCODE_BACKGROUND_WAIT_INSTRUCTIONS =
 export interface T3AcpInstructionState {
   readonly interactionMode: ProviderInteractionMode;
   readonly hasT3Mcp: boolean;
+  readonly hasBrowserTools: boolean;
   readonly hasDeviceTools: boolean;
   readonly linkedEnvironmentsEnabled?: boolean;
   /** Labs Active prompts block; resent with the rest whenever it changes. */
@@ -158,6 +159,7 @@ export function t3AcpPromptWithInstructions(
   sections = t3InstructionSections({
     driver: T3_INSTRUCTION_DRIVERS.acpRegistry,
     ...input.state,
+    browser: input.state.hasBrowserTools,
     device: input.state.hasDeviceTools,
   }),
 ): string {
@@ -166,6 +168,7 @@ export function t3AcpPromptWithInstructions(
   if (
     input.previousState?.interactionMode === input.state.interactionMode &&
     input.previousState.hasT3Mcp === input.state.hasT3Mcp &&
+    input.previousState.hasBrowserTools === input.state.hasBrowserTools &&
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
     input.previousState.linkedEnvironmentsEnabled === input.state.linkedEnvironmentsEnabled &&
     input.previousState.activePrompts === input.state.activePrompts
@@ -355,7 +358,9 @@ export function t3InstructionSections(
       plan ? "interaction-mode.plan" : "interaction-mode.default",
     );
     if (mcp) {
-      add("browser", channel, T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(), "provider", "t3-mcp");
+      if (input.browser === true) {
+        add("browser", channel, T3_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(), "provider", "t3-mcp");
+      }
       device(channel);
       orchestration(channel);
       add("acp.mcp-fallback", channel, T3_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS, "provider", "t3-mcp");

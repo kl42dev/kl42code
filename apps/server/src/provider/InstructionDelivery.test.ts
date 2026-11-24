@@ -127,6 +127,7 @@ const renderAcp = (
   const state = {
     interactionMode: "plan",
     hasT3Mcp: true,
+    hasBrowserTools: true,
     hasDeviceTools: true,
     linkedEnvironmentsEnabled: true,
     activePrompts,

@@ -2062,6 +2062,7 @@ export function buildAcpPromptInstructions(input: {
     driver: input.driver,
     ...input.overrides,
     ...input.state,
+    browser: input.state.hasBrowserTools,
     device: input.state.hasDeviceTools,
     model: input.model,
     runtimePolicy: input.runtimePolicy,
@@ -9068,6 +9069,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const instructionState = {
             interactionMode: turnInput.runtimePolicy.interactionMode,
             hasT3Mcp: mcpSession !== undefined,
+            hasBrowserTools: mcpSession?.browserToolsAvailable === true,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
             linkedEnvironmentsEnabled: mcpSession?.linkedEnvironmentsEnabled ?? false,
             ...(turnInput.activePrompts === undefined
