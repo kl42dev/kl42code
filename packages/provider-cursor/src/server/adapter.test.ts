@@ -782,6 +782,308 @@ describe("CursorAdapterV2", () => {
     ),
   );
 
+  it.effect("fences checkpoint policy measurements and projects observed Cursor compactions", () =>
+    Effect.gen(function* () {
+      assert.deepEqual(cursorStaticCapabilities.context?.autoCompaction, {
+        mode: "native",
+        threadPolicy: {
+          mode: "t3",
+          thresholds: 1,
+          canDisableRoutine: false,
+          scope: "thread",
+          applies: "turnBoundary",
+          nativeMayCompactEarlier: true,
+        },
+      });
+
+      const fileSystem = yield* FileSystem.FileSystem;
+      const workspace = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "cursor-v2-context-policy-",
+      });
+      const instanceId = ProviderInstanceId.make("cursor");
+      const threadId = ThreadId.make("cursor-policy-thread");
+      const providerSessionId = ProviderSessionId.make("cursor-policy-session");
+      const modelSelection = { instanceId, model: "composer-2.5" };
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: workspace,
+      });
+      const summarizeRequests: Array<boolean> = [];
+      let runCounter = 0;
+      let nextDeltas: ReadonlyArray<InteractionUpdate> = [];
+      let nextContextUsage: CursorAgentSdk.CursorContextUsage | undefined;
+
+      const adapter = yield* makeCursorAdapterV2({
+        instanceId,
+        environment: { HOME: workspace },
+      }).pipe(
+        Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
+          assertComplete: Effect.void,
+          open: () =>
+            Effect.succeed({
+              agentId: "native-cursor-policy",
+              listMessages: Effect.succeed([]),
+              readContextUsage: Effect.sync(() => nextContextUsage),
+              close: Effect.void,
+              send: (input) =>
+                Effect.sync(() => {
+                  runCounter += 1;
+                  summarizeRequests.push(input.summarize === true);
+                  const runId = `native-cursor-policy-run-${runCounter}`;
+                  const deltas = nextDeltas;
+                  nextDeltas = [];
+                  return {
+                    agentId: "native-cursor-policy",
+                    runId,
+                    wait: Effect.gen(function* () {
+                      for (const delta of deltas) {
+                        yield* input.onDelta!(delta).pipe(Effect.orDie);
+                      }
+                      return {
+                        id: runId,
+                        requestId: `native-request-${runCounter}`,
+                        status: "finished" as const,
+                        model: { id: "composer-2.5" },
+                        durationMs: 1,
+                      };
+                    }),
+                    cancel: Effect.void,
+                  };
+                }),
+            }),
+        }),
+        Effect.provide(TestProviderHost.layer({ cwd: workspace })),
+      );
+
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId,
+        modelSelection,
+        runtimePolicy,
+      });
+      let providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection,
+        runtimePolicy,
+      });
+      const now = yield* DateTime.now;
+      const appThread = {
+        id: threadId,
+        projectId: ProjectId.make("cursor-policy-project"),
+        createdBy: "user" as const,
+        creationSource: "web" as const,
+        title: "Cursor policy",
+        providerInstanceId: instanceId,
+        modelSelection,
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: providerThread.id,
+        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+        forkedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        lastVisitedAt: null,
+        deletedAt: null,
+      };
+      const attachment = {
+        providerSessionId,
+        providerThreadId: providerThread.id,
+        nativeThreadId: providerThread.nativeThreadRef!.nativeId!,
+        generation: "gen-cursor-1",
+      };
+      let ordinal = 0;
+      const executeTurn = Effect.fnUntraced(function* (options: {
+        readonly compact?: boolean;
+        readonly deltas?: ReadonlyArray<InteractionUpdate>;
+        readonly usage?: CursorAgentSdk.CursorContextUsage;
+      }) {
+        ordinal += 1;
+        nextDeltas = options.deltas ?? [];
+        nextContextUsage = options.usage;
+        const turnInput = {
+          threadId,
+          providerThread,
+          modelSelection,
+          runtimePolicy,
+          runId: RunId.make(`cursor-policy-run-${ordinal}`),
+          runOrdinal: ordinal,
+          providerTurnOrdinal: ordinal,
+          attemptId: RunAttemptId.make(`cursor-policy-attempt-${ordinal}`),
+          rootNodeId: NodeId.make(`cursor-policy-root-${ordinal}`),
+          appThread,
+          contextPolicyAttachment: attachment,
+          message: {
+            messageId: MessageId.make(`cursor-policy-message-${ordinal}`),
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            text: `Turn ${ordinal}`,
+            attachments: [],
+          },
+        };
+        yield* options.compact ? runtime.compactThread!(turnInput) : runtime.startTurn(turnInput);
+        const events = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+        );
+        const lastThread = events.findLast((event) => event.type === "provider_thread.updated");
+        assert(lastThread?.type === "provider_thread.updated");
+        providerThread = lastThread.providerThread;
+        const lastTurn = events.findLast(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
+        );
+        assert(lastTurn?.type === "provider_turn.updated");
+        const terminal = events.findLast((event) => event.type === "turn.terminal");
+        assert(terminal?.type === "turn.terminal");
+        const compactions = events.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+            ? [event.turnItem]
+            : [],
+        );
+        return {
+          providerThread: lastThread.providerThread,
+          providerTurn: lastTurn.providerTurn,
+          terminal,
+          compactions,
+        };
+      });
+
+      // 1. Fresh checkpoint belonging to run 1 qualifies on both turn and thread.
+      const turn1 = yield* executeTurn({
+        usage: {
+          usedTokens: 120_000,
+          maxTokens: 200_000,
+          checkpointId: "cp-1",
+          runId: "native-cursor-policy-run-1",
+        },
+      });
+      assert.equal(turn1.terminal.status, "completed");
+      assert.deepEqual(turn1.providerTurn.tokenUsage?.policyMeasurement, {
+        boundary: {
+          runId: RunId.make("cursor-policy-run-1"),
+          attemptId: RunAttemptId.make("cursor-policy-attempt-1"),
+          providerTurnId: turn1.providerTurn.id,
+        },
+        attachment,
+        basis: { modelSelection, windowTokens: 200_000 },
+        quality: "exact",
+        source: "checkpoint",
+        nativeHeadId: "cp-1",
+        sampleOrdinal: 1,
+      });
+      assert.deepEqual(
+        turn1.providerThread.contextUsage?.policyMeasurement,
+        turn1.providerTurn.tokenUsage?.policyMeasurement,
+      );
+
+      // 2. Stale checkpoint from run 1 cannot qualify on run 2 and strips Turn 1's measurement.
+      const turn2 = yield* executeTurn({
+        usage: {
+          usedTokens: 120_000,
+          maxTokens: 200_000,
+          checkpointId: "cp-1",
+          runId: "native-cursor-policy-run-1",
+        },
+      });
+      assert.equal(turn2.terminal.status, "completed");
+      assert.equal(turn2.providerTurn.tokenUsage?.usedTokens, 120_000);
+      assert.isUndefined(turn2.providerTurn.tokenUsage?.policyMeasurement);
+      assert.isUndefined(turn2.providerThread.contextUsage?.policyMeasurement);
+
+      // 3. Ordinary turn with observed failed auto-compaction projects running -> failed and still qualifies fresh cp-3.
+      const turn3 = yield* executeTurn({
+        deltas: [{ type: "summary-started" }, { type: "summary-completed", failed: true }],
+        usage: {
+          usedTokens: 150_000,
+          maxTokens: 200_000,
+          checkpointId: "cp-3",
+          runId: "native-cursor-policy-run-3",
+        },
+      });
+      assert.equal(turn3.terminal.status, "completed");
+      assert.deepEqual(
+        turn3.compactions.map((item) => item.status),
+        ["running", "failed"],
+      );
+      assert.isUndefined(turn3.compactions.at(-1)?.beforeTokenCount);
+      assert.isUndefined(turn3.compactions.at(-1)?.afterTokenCount);
+      assert.equal(turn3.providerTurn.tokenUsage?.policyMeasurement?.sampleOrdinal, 2);
+      assert.equal(turn3.providerTurn.tokenUsage?.policyMeasurement?.nativeHeadId, "cp-3");
+
+      // 4. Explicit compactThread observing summary failure fails the turn and does not qualify stale cp-3.
+      const turn4 = yield* executeTurn({
+        compact: true,
+        deltas: [{ type: "summary-started" }, { type: "summary-completed", failed: true }],
+        usage: {
+          usedTokens: 150_000,
+          maxTokens: 200_000,
+          checkpointId: "cp-3",
+          runId: "native-cursor-policy-run-3",
+        },
+      });
+      assert.equal(turn4.terminal.status, "failed");
+      assert.deepEqual(
+        turn4.compactions.map((item) => item.status),
+        ["running", "failed"],
+      );
+      assert.isUndefined(turn4.providerTurn.tokenUsage?.policyMeasurement);
+      assert.isUndefined(turn4.providerThread.contextUsage?.policyMeasurement);
+
+      // 5. Explicit compactThread observing summary completion with stale checkpoint clears thread contextUsage.
+      const turn5 = yield* executeTurn({
+        compact: true,
+        deltas: [{ type: "summary-started" }, { type: "summary-completed" }],
+        usage: {
+          usedTokens: 150_000,
+          maxTokens: 200_000,
+          checkpointId: "cp-3",
+          runId: "native-cursor-policy-run-3",
+        },
+      });
+      assert.equal(turn5.terminal.status, "completed");
+      assert.deepEqual(
+        turn5.compactions.map((item) => item.status),
+        ["running", "completed"],
+      );
+      assert.isUndefined(turn5.compactions.at(-1)?.beforeTokenCount);
+      assert.isUndefined(turn5.compactions.at(-1)?.afterTokenCount);
+      assert.isUndefined(turn5.providerTurn.tokenUsage?.policyMeasurement);
+      assert.isNull(turn5.providerThread.contextUsage);
+
+      // 6. Explicit compactThread with fresh post-compaction checkpoint qualifies at sampleOrdinal 3.
+      const turn6 = yield* executeTurn({
+        compact: true,
+        deltas: [{ type: "summary-started" }, { type: "summary-completed" }],
+        usage: {
+          usedTokens: 24_000,
+          maxTokens: 200_000,
+          checkpointId: "cp-6",
+          runId: "native-cursor-policy-run-6",
+        },
+      });
+      assert.equal(turn6.terminal.status, "completed");
+      assert.equal(turn6.providerTurn.tokenUsage?.usedTokens, 24_000);
+      assert.equal(turn6.providerTurn.tokenUsage?.policyMeasurement?.sampleOrdinal, 3);
+      assert.equal(turn6.providerTurn.tokenUsage?.policyMeasurement?.nativeHeadId, "cp-6");
+      assert.deepEqual(
+        turn6.providerThread.contextUsage?.policyMeasurement,
+        turn6.providerTurn.tokenUsage?.policyMeasurement,
+      );
+      assert.deepEqual(summarizeRequests, [false, false, false, true, true, true]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+      ),
+    ),
+  );
+
   it.effect("sends T3 instructions to each Cursor conversation that lacks them", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;

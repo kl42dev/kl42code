@@ -15,6 +15,8 @@ import {
   isOrchestrationV2WorkActive,
   defaultInstanceIdForDriver,
   type ChatAttachment,
+  type ContextPolicyCapability,
+  type ContextPolicyMeasurement,
   type ModelSelection,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
@@ -186,10 +188,23 @@ export const CursorProviderCapabilitiesV2 = {
   },
 } satisfies OrchestrationV2ProviderCapabilities;
 
+const CURSOR_THREAD_CONTEXT_POLICY = {
+  mode: "t3",
+  thresholds: 1,
+  canDisableRoutine: false,
+  scope: "thread",
+  applies: "turnBoundary",
+  nativeMayCompactEarlier: true,
+} as const satisfies ContextPolicyCapability;
+
 export const cursorStaticCapabilities = ProviderAdapter.makeStaticProviderCapabilities(
   CursorProviderCapabilitiesV2,
   {
-    context: { usageReporting: "per-turn", manualCompaction: true },
+    context: {
+      usageReporting: "per-turn",
+      manualCompaction: true,
+      autoCompaction: { mode: "native", threadPolicy: CURSOR_THREAD_CONTEXT_POLICY },
+    },
     usage: {
       tokens: { input: true, output: true, cacheRead: true, cacheWrite: true, reasoning: true },
       costSource: "none",
@@ -1014,7 +1029,12 @@ interface ActiveCursorTurn {
   readonly prompt: string | undefined;
   readonly message: string | SDKUserMessage;
   readonly runtimeInstructions: string | undefined;
+  readonly isSummarizeTurn: boolean;
   compacted: boolean;
+  compaction: { readonly nativeItemId: string; readonly startedAt: DateTime.Utc } | null;
+  compactions: number;
+  summaryCompleted: boolean;
+  summaryFailed: boolean;
   interrupted: boolean;
   finalized: boolean;
   /** The agent's latest turn ended and no new work has started since. */
@@ -1060,6 +1080,16 @@ const addCursorTurnUsage = (
     ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
   };
 };
+
+function stripPolicyMeasurement(
+  contextUsage: OrchestrationV2ProviderThread["contextUsage"],
+): OrchestrationV2ProviderThread["contextUsage"] {
+  if (contextUsage?.policyMeasurement === undefined) {
+    return contextUsage;
+  }
+  const { policyMeasurement: _discarded, ...displayUsage } = contextUsage;
+  return displayUsage;
+}
 
 interface CursorLiveAgent {
   readonly nativeThreadId: string;
@@ -1211,6 +1241,8 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
         let latestRunId: ProviderAdapter.ProviderAdapterV2TurnInput["runId"] | undefined;
         // A Stop or rollback bumps this, which drops wakes still queued behind another run.
         let wakeGeneration = 0;
+        let nextPolicySampleOrdinal = 0;
+        const seenCheckpointIds = new Set<string>();
         const publishedProviderThread = yield* Ref.make<OrchestrationV2ProviderThread | null>(null);
         const planIds = yield* Ref.make(new Map<string, OrchestrationV2PlanArtifact["id"]>());
 
@@ -1583,6 +1615,84 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           }
           yield* emitReasoning(parentTarget(context), context.reasoning.current, true);
           context.reasoning.current = null;
+        });
+
+        const emitCompaction = Effect.fnUntraced(function* (input: {
+          readonly context: ActiveCursorTurn;
+          readonly nativeItemId: string;
+          readonly startedAt: DateTime.Utc;
+          readonly status: "running" | "completed" | "failed" | "interrupted" | "cancelled";
+          readonly summary?: string;
+        }) {
+          const now = yield* DateTime.now;
+          const completedAt = input.status === "running" ? null : now;
+          const nodeId = idAllocator.derive.nodeFromProviderItem({
+            driver: CursorAgentSdk.CURSOR_PROVIDER,
+            nativeItemId: input.nativeItemId,
+          });
+          const turnItemId = idAllocator.derive.turnItemFromProviderItem({
+            driver: CursorAgentSdk.CURSOR_PROVIDER,
+            nativeItemId: input.nativeItemId,
+          });
+          const nativeItemRef = {
+            driver: CursorAgentSdk.CURSOR_PROVIDER,
+            nativeId: input.nativeItemId,
+            strength: "weak" as const,
+          };
+          const title =
+            input.status === "running"
+              ? "Compacting conversation"
+              : input.status === "completed"
+                ? "Conversation compacted"
+                : input.status === "failed"
+                  ? "Compaction failed"
+                  : input.status === "cancelled"
+                    ? "Compaction cancelled"
+                    : "Compaction interrupted";
+          yield* emitProviderEvent({
+            type: "node.updated",
+            driver: CursorAgentSdk.CURSOR_PROVIDER,
+            node: {
+              id: nodeId,
+              threadId: input.context.input.threadId,
+              runId: input.context.input.runId,
+              parentNodeId: input.context.input.rootNodeId,
+              rootNodeId: input.context.input.rootNodeId,
+              kind: "system",
+              status: input.status,
+              countsForRun: false,
+              providerThreadId: input.context.input.providerThread.id,
+              providerTurnId: input.context.providerTurnId,
+              nativeItemRef,
+              runtimeRequestId: null,
+              checkpointScopeId: null,
+              startedAt: input.startedAt,
+              completedAt,
+            },
+          });
+          yield* emitProviderEvent({
+            type: "turn_item.updated",
+            driver: CursorAgentSdk.CURSOR_PROVIDER,
+            turnItem: {
+              id: turnItemId,
+              threadId: input.context.input.threadId,
+              runId: input.context.input.runId,
+              nodeId,
+              providerThreadId: input.context.input.providerThread.id,
+              providerTurnId: input.context.providerTurnId,
+              nativeItemRef,
+              parentItemId: null,
+              ordinal: yield* resolveItemOrdinal(input.context, input.nativeItemId),
+              status: input.status,
+              title,
+              startedAt: input.startedAt,
+              completedAt,
+              updatedAt: now,
+              type: "compaction",
+              driver: CursorAgentSdk.CURSOR_PROVIDER,
+              ...(input.summary === undefined ? {} : { summary: input.summary }),
+            },
+          });
         });
 
         const emitToolArtifacts = Effect.fnUntraced(function* (input: {
@@ -2546,23 +2656,68 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               yield* completeAssistant(context);
               yield* completeReasoning(context);
               return;
-            case "summary-completed":
-              if (update.failed !== true) {
-                context.compacted = true;
-                yield* Ref.set(told, {
-                  agent: context.run.agentId,
-                  orchestration: false,
-                  device: false,
-                  backgroundWait: false,
-                  runtime: undefined,
+            case "summary-started":
+              yield* completeAssistant(context);
+              yield* completeReasoning(context);
+              if (context.compaction === null) {
+                context.compactions += 1;
+                context.compaction = {
+                  nativeItemId: `compaction:${context.run.runId}:${context.compactions}`,
+                  startedAt: yield* DateTime.now,
+                };
+                yield* emitCompaction({
+                  context,
+                  nativeItemId: context.compaction.nativeItemId,
+                  startedAt: context.compaction.startedAt,
+                  status: "running",
                 });
-                yield* Ref.update(interruptedPrompt, (current) =>
-                  current?.agent === context.run.agentId
-                    ? { ...current, runtimeInstructions: undefined }
-                    : current,
-                );
               }
               return;
+            case "summary-completed": {
+              yield* completeAssistant(context);
+              yield* completeReasoning(context);
+              const existingCompaction = context.compaction;
+              const nativeItemId =
+                existingCompaction?.nativeItemId ??
+                `compaction:${context.run.runId}:${++context.compactions}`;
+              const startedAt = existingCompaction?.startedAt ?? (yield* DateTime.now);
+              context.compaction = null;
+              if (update.failed === true) {
+                context.summaryFailed = true;
+                yield* emitCompaction({
+                  context,
+                  nativeItemId,
+                  startedAt,
+                  status: "failed",
+                  summary: "Cursor failed to compact the conversation.",
+                });
+                return;
+              }
+              context.compacted = true;
+              context.summaryCompleted = true;
+              yield* emitCompaction({
+                context,
+                nativeItemId,
+                startedAt,
+                status: "completed",
+                ...(update.fallback === true
+                  ? { summary: "Compacted with fallback summary." }
+                  : {}),
+              });
+              yield* Ref.set(told, {
+                agent: context.run.agentId,
+                orchestration: false,
+                device: false,
+                backgroundWait: false,
+                runtime: undefined,
+              });
+              yield* Ref.update(interruptedPrompt, (current) =>
+                current?.agent === context.run.agentId
+                  ? { ...current, runtimeInstructions: undefined }
+                  : current,
+              );
+              return;
+            }
             case "shell-output-delta": {
               const toolCallId = update.event.toolCallId;
               const shell =
@@ -2675,6 +2830,16 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           }
           yield* completeReasoning(input.context);
           yield* completeAssistant(input.context);
+          if (input.context.compaction !== null) {
+            const unfinishedCompaction = input.context.compaction;
+            input.context.compaction = null;
+            yield* emitCompaction({
+              context: input.context,
+              nativeItemId: unfinishedCompaction.nativeItemId,
+              startedAt: unfinishedCompaction.startedAt,
+              status: input.status === "completed" ? "interrupted" : input.status,
+            });
+          }
           // The turn's billed totals count every step; only the checkpoint knows the context fill.
           const contextUsage = yield* (
             input.context.session.readContextUsage ?? Effect.undefined
@@ -2686,6 +2851,65 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               }).pipe(Effect.as(undefined)),
             ),
           );
+          const attachment = input.context.input.contextPolicyAttachment;
+          const checkpointId = contextUsage?.checkpointId?.trim();
+          const checkpointKey =
+            checkpointId !== undefined && checkpointId.length > 0
+              ? `${input.context.run.agentId}:${checkpointId}`
+              : undefined;
+          let policyMeasurement: ContextPolicyMeasurement | undefined;
+          if (
+            input.status === "completed" &&
+            contextUsage !== undefined &&
+            contextUsage.maxTokens > 0 &&
+            attachment !== undefined &&
+            attachment.nativeThreadId === input.context.run.agentId &&
+            checkpointId !== undefined &&
+            checkpointKey !== undefined &&
+            contextUsage.runId === input.context.run.runId &&
+            !seenCheckpointIds.has(checkpointKey)
+          ) {
+            seenCheckpointIds.add(checkpointKey);
+            nextPolicySampleOrdinal += 1;
+            policyMeasurement = {
+              boundary: {
+                runId: input.context.input.runId,
+                attemptId: input.context.input.attemptId,
+                providerTurnId: input.context.providerTurnId,
+              },
+              attachment,
+              basis: {
+                modelSelection: input.context.input.modelSelection,
+                windowTokens: contextUsage.maxTokens,
+              },
+              quality: "exact",
+              source: "checkpoint",
+              nativeHeadId: checkpointId,
+              sampleOrdinal: nextPolicySampleOrdinal,
+            };
+          }
+          const completedAtIso = DateTime.formatIso(completedAt);
+          const turnTokenUsage =
+            contextUsage === undefined
+              ? undefined
+              : {
+                  usedTokens: contextUsage.usedTokens,
+                  maxTokens: contextUsage.maxTokens,
+                  updatedAt: completedAtIso,
+                  ...(policyMeasurement === undefined ? {} : { policyMeasurement }),
+                };
+          const threadContextUsage =
+            policyMeasurement !== undefined && turnTokenUsage !== undefined
+              ? turnTokenUsage
+              : input.context.summaryCompleted
+                ? null
+                : contextUsage !== undefined
+                  ? {
+                      usedTokens: contextUsage.usedTokens,
+                      maxTokens: contextUsage.maxTokens,
+                      updatedAt: completedAtIso,
+                    }
+                  : stripPolicyMeasurement(input.context.input.providerThread.contextUsage);
           yield* emitProviderEvent({
             type: "provider_turn.updated",
             driver: CursorAgentSdk.CURSOR_PROVIDER,
@@ -2693,19 +2917,12 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               context: input.context,
               status: input.status,
               completedAt,
-              ...(contextUsage === undefined
-                ? {}
-                : {
-                    tokenUsage: {
-                      usedTokens: contextUsage.usedTokens,
-                      maxTokens: contextUsage.maxTokens,
-                      updatedAt: DateTime.formatIso(completedAt),
-                    },
-                  }),
+              ...(turnTokenUsage === undefined ? {} : { tokenUsage: turnTokenUsage }),
             }),
           });
           yield* emitProviderThread({
             ...input.context.input.providerThread,
+            ...(threadContextUsage === undefined ? {} : { contextUsage: threadContextUsage }),
             providerSessionId: session.id,
             status: "active",
             firstRunOrdinal:
@@ -3165,7 +3382,12 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               prompt,
               message,
               runtimeInstructions,
+              isSummarizeTurn: compacted,
               compacted,
+              compaction: null,
+              compactions: 0,
+              summaryCompleted: false,
+              summaryFailed: false,
               interrupted: false,
               finalized: false,
               turnEnded: false,
@@ -3183,8 +3405,12 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 completedAt: null,
               }),
             });
+            const clearedContextUsage = stripPolicyMeasurement(
+              turnInput.providerThread.contextUsage,
+            );
             yield* emitProviderThread({
               ...turnInput.providerThread,
+              ...(clearedContextUsage === undefined ? {} : { contextUsage: clearedContextUsage }),
               providerSessionId: session.id,
               status: "active",
               updatedAt: startedAt,
@@ -3226,27 +3452,36 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                   }
                   if (context !== null) {
                     const transportFailure = context.assistantReply.failure;
+                    const observedSummaryFailure =
+                      context.isSummarizeTurn && context.summaryFailed && !context.summaryCompleted;
                     const status =
-                      transportFailure === undefined ? terminalStatus(context, result) : "failed";
+                      transportFailure !== undefined || observedSummaryFailure
+                        ? "failed"
+                        : terminalStatus(context, result);
                     yield* finalizeTurn({
                       context,
                       status,
                       ...(status === "failed"
                         ? {
                             failure:
-                              transportFailure === undefined
+                              transportFailure !== undefined
                                 ? makeProviderFailure({
-                                    cause: result.error,
-                                    // makeProviderFailure never reads a cause's own text.
-                                    message: result.error?.message,
-                                    class: CursorAgentSdk.isCursorUsageLimitError(result.error)
-                                      ? "usage_limit"
-                                      : "provider_error",
-                                  })
-                                : makeProviderFailure({
                                     message: transportFailure,
                                     class: "transport_error",
-                                  }),
+                                  })
+                                : observedSummaryFailure && result.status !== "error"
+                                  ? makeProviderFailure({
+                                      message: "Cursor failed to compact the conversation.",
+                                      class: "provider_error",
+                                    })
+                                  : makeProviderFailure({
+                                      cause: result.error,
+                                      // makeProviderFailure never reads a cause's own text.
+                                      message: result.error?.message,
+                                      class: CursorAgentSdk.isCursorUsageLimitError(result.error)
+                                        ? "usage_limit"
+                                        : "provider_error",
+                                    }),
                           }
                         : {}),
                     });
@@ -3643,6 +3878,12 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                   }),
                   Ref.set(interruptedPrompt, null),
                   Ref.set(resumedAgent, null),
+                  Effect.sync(() => {
+                    const prefix = `${agent}:`;
+                    for (const key of seenCheckpointIds) {
+                      if (key.startsWith(prefix)) seenCheckpointIds.delete(key);
+                    }
+                  }),
                   // A shell the discarded runs left running must not wake the rewound thread.
                   stopBackgroundShells(rollbackInput.providerThread.id),
                 ]);
@@ -3673,9 +3914,15 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 yield* forgetConversation(agent.nativeThreadId);
                 yield* agent.session.close.pipe(Effect.ignore);
                 yield* Ref.set(liveAgent, null);
+                const clearedRollbackUsage = stripPolicyMeasurement(
+                  rollbackInput.providerThread.contextUsage,
+                );
                 return {
                   providerThread: {
                     ...rollbackInput.providerThread,
+                    ...(clearedRollbackUsage === undefined
+                      ? {}
+                      : { contextUsage: clearedRollbackUsage }),
                     providerSessionId: input.providerSessionId,
                     status: "idle" as const,
                     updatedAt: now,
@@ -3696,6 +3943,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               return {
                 providerThread: {
                   ...rollbackInput.providerThread,
+                  contextUsage: null,
                   providerSessionId: input.providerSessionId,
                   nativeThreadRef: {
                     driver: CursorAgentSdk.CURSOR_PROVIDER,

@@ -209,6 +209,101 @@ describe("CursorAgentSdkRunner", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("fences checkpoint context usage to the run that wrote the latest checkpoint", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const workspace = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "cursor-usage-fence-",
+      });
+      const loaders = yield* Effect.promise(() =>
+        vi.importActual<typeof import("./sdk.ts")>("./sdk.ts"),
+      );
+      const sdk = loaders.loadCursorSdk();
+      const store = new sdk.JsonlLocalAgentStore(workspace);
+      const platform = yield* Effect.promise(() =>
+        sdk.createAgentPlatform({ localStore: store, workspaceRef: workspace }),
+      );
+      const encodeVarint = (value: number): Array<number> => {
+        const bytes: Array<number> = [];
+        let current = value >>> 0;
+        while (current > 0x7f) {
+          bytes.push((current & 0x7f) | 0x80);
+          current >>>= 7;
+        }
+        bytes.push(current);
+        return bytes;
+      };
+      const encodeCheckpointUsage = (usedTokens: number, maxTokens: number): Uint8Array => {
+        const details = new Uint8Array([
+          (1 << 3) | 0,
+          ...encodeVarint(usedTokens),
+          (2 << 3) | 0,
+          ...encodeVarint(maxTokens),
+        ]);
+        return new Uint8Array([(5 << 3) | 2, ...encodeVarint(details.length), ...details]);
+      };
+      const { agent, run: first } = yield* Effect.promise(() =>
+        platform.store.createAgent({ agentId: "agent-usage-fence", workspaceRef: workspace }),
+      );
+      const cp1 = yield* Effect.promise(async () => {
+        const checkpoint = await platform.checkpointStore.saveCheckpoint(agent.agentId, {
+          toBinary: () => encodeCheckpointUsage(64_000, 200_000),
+        });
+        await platform.store.patchCheckpoint(agent.agentId, first.runId, checkpoint);
+        await platform.store.markRunTerminal(agent.agentId, first.runId, { status: "FINISHED" });
+        return checkpoint;
+      });
+      const runner = yield* CursorAgentSdk.makeCursorAgentSdkRunner(() => undefined).pipe(
+        Effect.provideService(CursorSdk.CursorSdk, {
+          load: loaders.loadCursorSdk,
+          loadSqlite: loaders.loadCursorSqlite,
+        }),
+      );
+      const session = yield* runner.open({
+        operation: "resume",
+        agentId: agent.agentId,
+        storeCwd: workspace,
+        options: { apiKey: "synthetic-cursor-key", local: { cwd: workspace, store } },
+        threadId: ThreadId.make("usage-fence-thread"),
+        providerSessionId: ProviderSessionId.make("usage-fence-session"),
+      });
+
+      assert.deepStrictEqual(yield* session.readContextUsage!, {
+        usedTokens: 64_000,
+        maxTokens: 200_000,
+        checkpointId: cp1.blobId,
+        runId: first.runId,
+      });
+
+      // A follow-up run that has not checkpointed must not inherit the prior run's checkpoint.
+      const followUp = yield* Effect.promise(() =>
+        platform.store.createFollowUpRun(agent.agentId, {}),
+      );
+      assert.deepStrictEqual(yield* session.readContextUsage!, {
+        usedTokens: 64_000,
+        maxTokens: 200_000,
+        checkpointId: cp1.blobId,
+      });
+
+      const cp2 = yield* Effect.promise(async () => {
+        const checkpoint = await platform.checkpointStore.saveCheckpoint(agent.agentId, {
+          toBinary: () => encodeCheckpointUsage(96_000, 200_000),
+        });
+        await platform.store.patchCheckpoint(agent.agentId, followUp.runId, checkpoint);
+        await platform.store.markRunTerminal(agent.agentId, followUp.runId, { status: "FINISHED" });
+        return checkpoint;
+      });
+      assert.deepStrictEqual(yield* session.readContextUsage!, {
+        usedTokens: 96_000,
+        maxTokens: 200_000,
+        checkpointId: cp2.blobId,
+        runId: followUp.runId,
+      });
+
+      yield* session.close;
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("rewinds the agent to the state its first unwound run started from", () =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
