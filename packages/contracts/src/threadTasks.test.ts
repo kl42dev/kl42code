@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 import * as Schema from "effect/Schema";
-import { ThreadId } from "./baseSchemas.ts";
+import { NodeId, ThreadId } from "./baseSchemas.ts";
 import { ExecutionEnvironmentCapabilities } from "./environment.ts";
 import { OrchestrationV2PendingBackgroundTask } from "./orchestrationV2.ts";
 import {
@@ -123,6 +123,30 @@ describe("Tasks V1 codecs", () => {
       decode({ ...chunk, entries: Array.from({ length: 60 }, () => ({ kind: "row", row })) }),
     ).toThrow();
     expect(() => decode({ ...chunk, version: 2 })).toThrow();
+  });
+
+  it("decodes old and new native rows with optional bounded subagent navigation", () => {
+    const decodeRow = Schema.decodeUnknownSync(ThreadTasksRowV1);
+    const encodeRow = Schema.encodeSync(ThreadTasksRowV1);
+    const oldNativeRow = {
+      key,
+      kind: "native",
+      work: "subagent",
+      status: "running",
+      control: { kind: "readOnly", reason: "provider_unsupported" },
+    };
+    const newNativeRow = {
+      ...oldNativeRow,
+      navigation: { kind: "subagent", taskId: NodeId.make("subagent-1") },
+    };
+    expect(encodeRow(decodeRow(oldNativeRow))).toEqual(oldNativeRow);
+    expect(encodeRow(decodeRow(newNativeRow))).toEqual(newNativeRow);
+    expect(() =>
+      decodeRow({
+        ...oldNativeRow,
+        navigation: { kind: "subagent", taskId: "📋".repeat(45) },
+      }),
+    ).toThrow();
   });
 
   it("bounds the receipt page independently of its cursor", () => {

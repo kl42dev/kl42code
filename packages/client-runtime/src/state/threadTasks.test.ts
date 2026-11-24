@@ -197,6 +197,10 @@ describe("Thread Tasks cuts", () => {
     expect(team.complete).toBe(false);
     const targeted = read(fixtures.targeted);
     expect(selectThreadTaskAction(targeted, keys.held)).not.toBeNull();
+    expect(selectThreadTaskAction(targeted, keys.nativeChild)).toBeNull();
+    expect(
+      selectThreadTasks(targeted).rows.find((row) => row.key === keys.nativeChild)?.navigation,
+    ).toEqual({ kind: "subagent", taskId: "native-child" });
     expect(selectThreadTasks(targeted).stopAll).toBeNull();
   });
 

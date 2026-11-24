@@ -1,5 +1,6 @@
 import {
   EnvironmentId,
+  NodeId,
   RunId,
   RuntimeRequestId,
   ScheduledTaskId,
@@ -38,6 +39,7 @@ export const threadTasksFixtureKeys = {
   delegate: key(9),
   paused: key(10),
   unrelatedRequest: key(11),
+  nativeChild: key(13),
 } as const;
 const k = threadTasksFixtureKeys;
 
@@ -132,6 +134,15 @@ const rows: ReadonlyArray<ThreadTasksRowV1> = [
     status: "lastReported",
     control: { kind: "readOnly", reason: "owner_unknown" },
     sourceKey: k.unknown,
+  },
+  {
+    key: k.nativeChild,
+    kind: "native",
+    work: "subagent",
+    status: "running",
+    title: "Native research child",
+    control: { kind: "readOnly", reason: "provider_unsupported" },
+    navigation: { kind: "subagent", taskId: NodeId.make("native-child") },
   },
   {
     key: k.paused,
@@ -258,7 +269,11 @@ export const threadTasksFixtures = {
     sources: [sources[1], withheldSchedules],
     receipts,
   }),
-  targeted: cut({ owner, mode: "targeted", rows: rows.filter(({ key }) => key === k.held) }),
+  targeted: cut({
+    owner,
+    mode: "targeted",
+    rows: rows.filter(({ key }) => key === k.held || key === k.nativeChild),
+  }),
   idle: cut({ owner, mode: "direct", rows: [], epoch: nextEpoch }),
 };
 

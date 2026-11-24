@@ -385,6 +385,7 @@ const rowFields = {
       Schema.Struct({ kind: Schema.Literal("request"), requestId: RuntimeRequestId }),
       Schema.Struct({ kind: Schema.Literal("item"), itemId: TurnItemId }),
       Schema.Struct({ kind: Schema.Literal("schedule"), scheduleId: ScheduledTaskId }),
+      SubagentLocator,
       WatchLocator,
     ]),
   ),
