@@ -2385,6 +2385,7 @@ describe("MuseAdapterV2", () => {
           (e) => e.providerTurn.tokenUsage?.usedTokens === 95_000,
         );
         providerThread = lateQualifiedThread.providerThread;
+        assert.isTrue(lateQualifiedThread.sessionScoped);
         assert.strictEqual(
           lateQualifiedThread.providerThread.contextUsage?.policyMeasurement?.quality,
           "lowerBound",
@@ -2419,6 +2420,7 @@ describe("MuseAdapterV2", () => {
             (e) => e.providerTurn.tokenUsage?.usedTokens === usedTokens,
           );
           providerThread = updatedThread.providerThread;
+          assert.isUndefined(updatedThread.sessionScoped);
           assert.isUndefined(updatedThread.providerThread.contextUsage?.policyMeasurement);
           assert.isUndefined(updatedTurn.providerTurn.tokenUsage?.policyMeasurement);
         }

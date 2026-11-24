@@ -581,6 +581,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         | undefined;
       const updateThread = Effect.fnUntraced(function* (
         patch: Partial<OrchestrationV2ProviderThread>,
+        emitOptions?: { readonly sessionScoped?: boolean },
       ) {
         if (!thread) return;
         thread = { ...thread, ...patch, updatedAt: yield* DateTime.now };
@@ -588,6 +589,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           type: "provider_thread.updated",
           driver: MUSE_PROVIDER,
           providerThread: thread,
+          ...(emitOptions?.sessionScoped === true ? { sessionScoped: true } : {}),
         });
       });
       const itemIdentity = (turn: ActiveTurn, nativeId: string) =>
@@ -1703,8 +1705,15 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               }
             }
           } else if (
+            !broken &&
+            !closed &&
+            thread !== undefined &&
+            thread.appThreadId !== null &&
             lastCompletedBoundary !== undefined &&
             lastCompletedBoundary.expectedModelId !== undefined &&
+            thread.id === lastCompletedBoundary.attachment.providerThreadId &&
+            thread.nativeThreadRef?.nativeId === lastCompletedBoundary.attachment.nativeThreadId &&
+            session.id === lastCompletedBoundary.attachment.providerSessionId &&
             usage.sourceRange?.stream.kind === "run" &&
             usage.sourceRange.stream.id === lastCompletedBoundary.nativeId &&
             usage.windowTokens !== undefined &&
@@ -1748,7 +1757,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             updatedAt,
             ...(policyMeasurement === undefined ? {} : { policyMeasurement }),
           };
-          yield* updateThread({ contextUsage: tokenUsage });
+          yield* updateThread(
+            { contextUsage: tokenUsage },
+            !active && policyMeasurement !== undefined ? { sessionScoped: true } : undefined,
+          );
           if (currentTurn) {
             const updated = { ...currentTurn, tokenUsage };
             if (active) active.providerTurn = updated;
