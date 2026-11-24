@@ -727,6 +727,39 @@ it.effect("starts a second queued run first and resumes the rewound run on its n
   }).pipe(Effect.provide(layerQueue)),
 );
 
+it.effect("starts the linked follow-up on the original conversation after a fresh turn", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSinkV2;
+    const initial = message(stoppedThread, "original-conversation");
+    yield* orchestrator.dispatch(create(stoppedThread));
+    yield* orchestrator.dispatch(initial);
+    const first = yield* runFor(initial);
+    const original = yield* useFixtureReceipt(first, yield* claimStart(first.id), null, true);
+    assert.equal(yield* original.finish, "committed");
+
+    const fresh = { ...message(stoppedThread, "fresh-conversation"), freshContext: true };
+    yield* orchestrator.dispatch(fresh);
+    const second = yield* runFor(fresh);
+    const other = yield* useFixtureReceipt(second, yield* claimStart(second.id));
+    assert.notDeepEqual(other.binding, original.binding);
+    assert.equal(yield* other.finish, "committed");
+
+    const steer = {
+      ...message(stoppedThread, "stale-original-conversation"),
+      dispatchMode: { type: "steer_active", targetRunId: first.id },
+    } as const;
+    yield* orchestrator.dispatch(steer);
+    yield* orchestrator.resumeQueuedRuns;
+    const followUp = yield* runFor(steer);
+    assert.include(followUp, { status: "starting", providerThreadId: first.providerThreadId });
+    const effect = yield* claimStart(followUp.id);
+    const delivery = yield* sink.getPiDurableDelivery(effect.id);
+    assert.deepEqual(delivery?.binding, original.binding);
+    assert.isUndefined(delivery?.creation);
+  }).pipe(Effect.provide(layerQueue)),
+);
+
 const sendAfterUnsettle = Effect.fn("test.sendAfterUnsettle")(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   yield* orchestrator.dispatch({

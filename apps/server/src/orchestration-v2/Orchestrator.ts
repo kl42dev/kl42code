@@ -2790,7 +2790,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (candidate) => candidate.id === storedQueuedRun.userMessageId,
       );
       const continuation = storedQueuedRun.providerContinuation;
-      const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
+      const linkedSteer =
+        storedQueuedRun.activeAttemptId !== null &&
+        runUsesPiDurable(storedQueuedRun, projection.providerThreads)
+          ? yield* eventSink.getPiDurableLinkedSteerSeal(
+              storedQueuedRun.id,
+              storedQueuedRun.activeAttemptId,
+            )
+          : undefined;
+      const modelSelection =
+        linkedSteer === undefined
+          ? queuedRunModelSelection(projection, storedQueuedRun)
+          : storedQueuedRun.modelSelection;
       const queuedRun = {
         ...storedQueuedRun,
         modelSelection,
@@ -2960,7 +2971,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
       const followsCurrent =
-        continuation === undefined && followsCurrentConversation(queuedMessage);
+        linkedSteer === undefined &&
+        continuation === undefined &&
+        followsCurrentConversation(queuedMessage);
       const freshContext = queuedRun.freshContext === true;
       // A scheduled fresh run is a side conversation, so it must not drop the fork's context.
       const supersededForkTransfer =
@@ -2971,6 +2984,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const contextBoundary = freshContext ? ordinal : contextBoundaryOrdinal(projection);
       // A run queued before a fresh run started is bound to the conversation that run left behind.
       const followsLatestContext =
+        linkedSteer === undefined &&
         continuation === undefined &&
         !freshContext &&
         (followsCurrent || providerThreadPredatesBoundary(storedProviderThread, contextBoundary));
@@ -8071,7 +8085,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? projection.runs.find(
             (run) =>
               run.id === explicitSteerTarget &&
-              run.providerInstanceId === modelSelection.instanceId,
+              (command.modelSelection === undefined ||
+                run.providerInstanceId === command.modelSelection.instanceId),
           )
         : undefined;
     const protectedSourceThread = projection.providerThreads.find(
@@ -8110,6 +8125,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : undefined;
     if (localSteer !== undefined) {
       yield* ensureSteeringMessage(command, command);
+      if (modelSelection.instanceId !== localSteer.run.providerInstanceId) {
+        modelSelection = localSteer.run.modelSelection;
+      }
       dispatchMode = { type: "queue_after_active" };
     }
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
@@ -8675,6 +8693,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       const queueProviderThread =
+        localSteer?.ownerThread ??
         activeProviderThread ??
         projection.providerThreads.find(
           (candidate) => candidate.id === queueBehindRun?.providerThreadId,
