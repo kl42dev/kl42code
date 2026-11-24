@@ -26,6 +26,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import { renderRescueFrames } from "@t3tools/provider-core/server/rescueFrames";
 import { OmpAdapterV2Driver } from "@t3tools/provider-omp/server";
 import { OmpSettings } from "@t3tools/provider-omp/settings";
 import { materializeReplayTranscriptWorkspace } from "@t3tools/provider-testing/replayTranscript";
@@ -71,6 +72,7 @@ import {
   validateSoftSummary,
   buildShake,
   buildSnapcompact,
+  buildSnapcompactOutcome,
 } from "./ContextRescueSeeds.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import { provideDeterministicTestRuntime } from "./testkit/DeterministicRuntime.ts";
@@ -219,6 +221,36 @@ it("Snapcompact binds ordered PNGs and the exact sidecar to a fitting vision rou
       vision: { ...vision, frameLimits: { maxSidecarBytes: 10 } },
     }),
   ).toBeUndefined();
+
+  const concurrent = await Promise.all([
+    buildSnapcompact(archive, route),
+    buildSnapcompact(archive, route),
+  ]);
+  expect(concurrent[0]?.seed.method).toBe("snapcompact");
+  expect(concurrent[1]?.seed.method).toBe("snapcompact");
+
+  const abortController = new AbortController();
+  const running = buildSnapcompactOutcome(archive, route);
+  const queued = buildSnapcompactOutcome(archive, route, abortController.signal);
+  abortController.abort();
+  expect(await queued).toEqual({
+    status: "unavailable",
+    reason: "interrupted",
+    detail: "cancelled",
+  });
+  expect((await running).status).toBe("built");
+
+  // External direct renderer contention must report busy as busy, not prompt-incompatible.
+  const external = renderRescueFrames({
+    records: archive.map(({ itemId, text }) => ({ itemId, text })),
+  });
+  const contended = await buildSnapcompactOutcome(archive, route);
+  await external;
+  expect(contended).toEqual({
+    status: "unavailable",
+    reason: "busy",
+    detail: "busy",
+  });
 });
 
 it("Promotion chooses the smallest same-instance option that fits a complete 800,000-byte replay", () => {
@@ -810,6 +842,12 @@ describe("bounded rescue planning on long and oversized conversations", () => {
     name: string,
     turns: ReadonlyArray<{ readonly user: string; readonly assistant: string }>,
     knownCredentials: ReadonlyArray<string> = [],
+    options?: {
+      readonly frameLimits?: Readonly<{
+        readonly maxFrames?: number;
+        readonly maxSidecarBytes?: number;
+      }>;
+    },
   ) =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
@@ -1127,6 +1165,9 @@ describe("bounded rescue planning on long and oversized conversations", () => {
                           imageTokens: () => 40,
                           textTokens: (text: string) => Math.ceil(Buffer.byteLength(text) / 3),
                           frameOverheadBytes: 128,
+                          ...(options?.frameLimits === undefined
+                            ? {}
+                            : { frameLimits: options.frameLimits }),
                         },
                       },
                       promotions: [
@@ -1234,6 +1275,53 @@ describe("bounded rescue planning on long and oversized conversations", () => {
         expect(byMethod.get("soft")?.inputText).toContain("Latest goal [redacted]");
         expect(byMethod.get("soft")?.inputText).not.toContain("a1b2");
         expect(byMethod.get("promotion")?.candidate.disposition).toBe("unavailable");
+      }),
+  );
+
+  effectIt.effect(
+    "serializes concurrent Snapcompact plans and preserves renderer unavailability details",
+    () =>
+      Effect.gen(function* () {
+        const archiveTurns = [
+          {
+            user: "Fix the date export.\nConstraint: keep UTC.",
+            assistant: "Source fixture.ts\n".repeat(110) + "Use 年 and e\u0301 as canaries.",
+          },
+        ];
+        const [firstPlans, secondPlans] = yield* Effect.all(
+          [
+            planLongHistory("concurrent-snap-a", archiveTurns),
+            planLongHistory("concurrent-snap-b", archiveTurns),
+          ],
+          { concurrency: "unbounded" },
+        );
+        expect(
+          firstPlans.find((plan) => plan.candidate.method === "snapcompact")?.candidate.disposition,
+        ).toBe("available");
+        expect(
+          secondPlans.find((plan) => plan.candidate.method === "snapcompact")?.candidate
+            .disposition,
+        ).toBe("available");
+
+        const sidecarPlans = yield* planLongHistory("snap-sidecar-reason", archiveTurns, [], {
+          frameLimits: { maxSidecarBytes: 10 },
+        });
+        const sidecarSnap = sidecarPlans.find((plan) => plan.candidate.method === "snapcompact");
+        expect(sidecarSnap?.candidate).toMatchObject({
+          disposition: "unavailable",
+          reason: "prompt-incompatible",
+        });
+        expect(sidecarSnap?.privateInput).toMatchObject({ detail: "sidecar-budget" });
+
+        const frameBudgetPlans = yield* planLongHistory("snap-frame-reason", archiveTurns, [], {
+          frameLimits: { maxFrames: 0 },
+        });
+        const frameSnap = frameBudgetPlans.find((plan) => plan.candidate.method === "snapcompact");
+        expect(frameSnap?.candidate).toMatchObject({
+          disposition: "unavailable",
+          reason: "prompt-incompatible",
+        });
+        expect(frameSnap?.privateInput).toMatchObject({ detail: "frame-budget" });
       }),
   );
 });

@@ -122,41 +122,136 @@ function budget(destination: RescueDestination, format: ProviderContextRescueSee
   );
 }
 
-export async function buildSnapcompact(
+type FrameRenderWaiter = {
+  readonly resolve: () => void;
+  readonly signal: AbortSignal | undefined;
+  onAbort?: (() => void) | undefined;
+  cancelled: boolean;
+};
+
+// Packages/provider-core's frame renderer allows one encode at a time process-wide; serialize
+// callers here while letting Stop abort queued waiters immediately.
+let frameRenderActive = false;
+const frameRenderQueue: FrameRenderWaiter[] = [];
+
+function releaseFrameRenderSlot() {
+  while (frameRenderQueue.length > 0) {
+    const next = frameRenderQueue.shift()!;
+    if (next.signal !== undefined && next.onAbort !== undefined) {
+      next.signal.removeEventListener("abort", next.onAbort);
+    }
+    if (next.cancelled || next.signal?.aborted) continue;
+    next.resolve();
+    return;
+  }
+  frameRenderActive = false;
+}
+
+async function withSerializedFrameRender<A>(
+  signal: AbortSignal | undefined,
+  run: () => Promise<A>,
+  onCancelled: () => A,
+): Promise<A> {
+  if (signal?.aborted) return onCancelled();
+  if (frameRenderActive) {
+    const acquired = await new Promise<boolean>((resolve) => {
+      const waiter: FrameRenderWaiter = {
+        resolve: () => resolve(true),
+        signal,
+        cancelled: false,
+      };
+      if (signal !== undefined) {
+        const onAbort = () => {
+          waiter.cancelled = true;
+          const index = frameRenderQueue.indexOf(waiter);
+          if (index !== -1) frameRenderQueue.splice(index, 1);
+          resolve(false);
+        };
+        waiter.onAbort = onAbort;
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      frameRenderQueue.push(waiter);
+    });
+    if (!acquired) return onCancelled();
+  } else {
+    frameRenderActive = true;
+  }
+  try {
+    if (signal?.aborted) return onCancelled();
+    return await run();
+  } finally {
+    releaseFrameRenderSlot();
+  }
+}
+
+export type SnapcompactOutcome =
+  | { readonly status: "built"; readonly built: BuiltSeed }
+  | {
+      readonly status: "unavailable";
+      readonly reason: ContextRescueReason;
+      readonly detail: string;
+    };
+
+export async function buildSnapcompactOutcome(
   history: History,
   destination: RescueDestination,
   signal?: AbortSignal,
-) {
-  const goal = history.findLast((message) => message.role === "user");
+): Promise<SnapcompactOutcome> {
   const vision = destination.vision;
+  if (vision === undefined) {
+    return {
+      status: "unavailable",
+      reason: "unsupported",
+      detail: "vision-route-unqualified",
+    };
+  }
+  const goal = history.findLast((message) => message.role === "user");
   const budgetForFrames = budget(destination, "frames");
-  if (goal === undefined || vision === undefined || budgetForFrames === 0) return undefined;
-  const anchor = goal.text.split("\n", 1)[0] ?? "";
+  const anchor = goal?.text.split("\n", 1)[0] ?? "";
   if (
+    goal === undefined ||
+    budgetForFrames === 0 ||
     Buffer.byteLength(anchor) > 1_024 ||
     !Number.isSafeInteger(vision.frameOverheadBytes) ||
     vision.frameOverheadBytes < 0
   ) {
-    return undefined;
+    return {
+      status: "unavailable",
+      reason: "prompt-incompatible",
+      detail: LOCAL_FIT_REASONS.snapcompact,
+    };
   }
   const wireLimit = destination.maxWireBytes - destination.reservedWireBytes;
   const archive = history.map(({ itemId, role, text }) => ({
     itemId,
     text: `${role === "user" ? "User" : "Assistant"}\n${text}`,
   }));
-  const rendered = await renderRescueFrames({
-    records: archive,
-    limits: {
-      ...vision.frameLimits,
-      maxBase64Bytes: Math.min(
-        MAX_PAYLOAD_BYTES,
-        wireLimit,
-        vision.frameLimits?.maxBase64Bytes ?? Infinity,
-      ),
-    },
-    ...(signal === undefined ? {} : { signal }),
-  });
-  if (rendered.status !== "rendered") return undefined;
+  const rendered = await withSerializedFrameRender(
+    signal,
+    () =>
+      renderRescueFrames({
+        records: archive,
+        limits: {
+          ...vision.frameLimits,
+          maxBase64Bytes: Math.min(
+            MAX_PAYLOAD_BYTES,
+            wireLimit,
+            vision.frameLimits?.maxBase64Bytes ?? Infinity,
+          ),
+        },
+        ...(signal === undefined ? {} : { signal }),
+      }),
+    () => ({ status: "unavailable" as const, reason: "cancelled" as const }),
+  );
+  if (rendered.status !== "rendered") {
+    const reason: ContextRescueReason =
+      rendered.reason === "busy"
+        ? "busy"
+        : rendered.reason === "cancelled"
+          ? "interrupted"
+          : "prompt-incompatible";
+    return { status: "unavailable", reason, detail: rendered.reason };
+  }
 
   const { manifest, sidecar } = rendered;
   const index = manifest.frames
@@ -172,14 +267,23 @@ export async function buildSnapcompact(
   );
   if (
     [textTokens, equivalent, ...imageCosts].some((cost) => !Number.isSafeInteger(cost) || cost < 1)
-  )
-    return undefined;
+  ) {
+    return {
+      status: "unavailable",
+      reason: "prompt-incompatible",
+      detail: LOCAL_FIT_REASONS.snapcompact,
+    };
+  }
   const totalTokens = textTokens + imageCosts.reduce((sum, cost) => sum + cost, 0);
   if (
     totalTokens >= equivalent ||
     totalTokens > destination.windowTokens - destination.reservedContextTokens
   ) {
-    return undefined;
+    return {
+      status: "unavailable",
+      reason: "prompt-incompatible",
+      detail: LOCAL_FIT_REASONS.snapcompact,
+    };
   }
   const images = rendered.pngs.map((png, index) => ({
     number: index + 1,
@@ -200,16 +304,34 @@ export async function buildSnapcompact(
     manifest: frameManifest,
     readable: history.map(({ runStatus: _runStatus, ...record }) => record),
   };
-  if (wireBytes > wireLimit || rescuePayloadBytes(payload) > MAX_PAYLOAD_BYTES) return undefined;
+  if (wireBytes > wireLimit || rescuePayloadBytes(payload) > MAX_PAYLOAD_BYTES) {
+    return {
+      status: "unavailable",
+      reason: "prompt-incompatible",
+      detail: LOCAL_FIT_REASONS.snapcompact,
+    };
+  }
   return {
-    ...build("snapcompact", "frames", payload, history.length, 0),
-    framePlan: {
-      frames: frameManifest.frames,
-      sidecarBytes: manifest.sidecar.utf8Bytes,
-      wireBytes,
-      tokens: totalTokens,
+    status: "built",
+    built: {
+      ...build("snapcompact", "frames", payload, history.length, 0),
+      framePlan: {
+        frames: frameManifest.frames,
+        sidecarBytes: manifest.sidecar.utf8Bytes,
+        wireBytes,
+        tokens: totalTokens,
+      },
     },
   };
+}
+
+export async function buildSnapcompact(
+  history: History,
+  destination: RescueDestination,
+  signal?: AbortSignal,
+) {
+  const outcome = await buildSnapcompactOutcome(history, destination, signal);
+  return outcome.status === "built" ? outcome.built : undefined;
 }
 
 export function buildPromotion(
@@ -703,26 +825,33 @@ const make = Effect.gen(function* () {
       };
     }
 
-    const built: BuiltSeed | undefined =
-      method === "shake"
-        ? buildShake(history, fit.current, omittedBeforeWindow)
-        : method === "handoff"
-          ? buildHandoff(history, fit.current, omittedBeforeWindow)
-          : !complete
-            ? undefined
-            : method === "promotion"
-              ? buildPromotion(history, fit.current, fit.promotions)
-              : yield* Effect.promise((signal) => buildSnapcompact(history, fit.current, signal));
-    if (built === undefined)
-      return unavailable(
-        method,
-        method === "snapcompact" && fit.current.vision === undefined
-          ? "unsupported"
-          : "prompt-incompatible",
-        method === "snapcompact" && fit.current.vision === undefined
-          ? "vision-route-unqualified"
-          : LOCAL_FIT_REASONS[method],
+    let built: BuiltSeed | undefined;
+    if (method === "snapcompact") {
+      if (fit.current.vision === undefined) {
+        return unavailable(method, "unsupported", "vision-route-unqualified");
+      }
+      if (!complete) {
+        return unavailable(method, "prompt-incompatible", "input-budget");
+      }
+      const outcome = yield* Effect.promise((signal) =>
+        buildSnapcompactOutcome(history, fit.current, signal),
       );
+      if (outcome.status !== "built") {
+        return unavailable(method, outcome.reason, outcome.detail);
+      }
+      built = outcome.built;
+    } else {
+      built =
+        method === "shake"
+          ? buildShake(history, fit.current, omittedBeforeWindow)
+          : method === "handoff"
+            ? buildHandoff(history, fit.current, omittedBeforeWindow)
+            : !complete
+              ? undefined
+              : buildPromotion(history, fit.current, fit.promotions);
+    }
+    if (built === undefined)
+      return unavailable(method, "prompt-incompatible", LOCAL_FIT_REASONS[method]);
     const target = built.target ?? fit.current;
     const estimatedReplayPrice =
       method === "promotion" ? yield* quote(target.billing, built.coverage.bytes, 0) : undefined;
@@ -764,6 +893,9 @@ const make = Effect.gen(function* () {
     if (captured === undefined) return yield* stale();
     const snapshot = yield* load({ source, proof: captured.proof, generator: captured.generator });
     const current = yield* candidate(plan.candidate.method, snapshot);
+    if (current.preparation === "unavailable" && current.plan.candidate.reason === "busy") {
+      return { type: "refused", reason: "busy", transfer: "not-sent" } as const;
+    }
     if (
       current.preparation === "unavailable" ||
       contextRescueJsonDigest(decodePlan(current.plan)) !== contextRescueJsonDigest(plan) ||
