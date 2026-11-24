@@ -2352,6 +2352,59 @@ describe("CodexAdapterV2 native thread context policy", () => {
         assert.equal(changedWindow.at(-1)?.contextPolicyNegotiation?.basis.windowTokens, 80_000);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
+
+  it.effect(
+    "adopts existingProviderThread.id in ensureThread so contextPolicyBinding matches the placeholder row",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* openFixture();
+        const now = yield* DateTime.now;
+        const placeholderId = ProviderThreadId.make("provider-thread:codex:pending:run-1");
+        const existingProviderThread: OrchestrationV2ProviderThread = {
+          id: placeholderId,
+          driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+          providerInstanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+          providerSessionId: fixture.runtime.providerSessionId,
+          appThreadId: ThreadId.make("context-policy-first"),
+          ownerNodeId: null,
+          nativeThreadRef: null,
+          nativeConversationHeadRef: null,
+          status: "not_loaded",
+          firstRunOrdinal: null,
+          lastRunOrdinal: null,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        const policy = admitted("start", threshold(30_000), 200_000);
+        const loaded = yield* fixture.runtime.ensureThread({
+          threadId: existingProviderThread.appThreadId!,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          contextPolicy: policy,
+          existingProviderThread,
+        });
+        assert.equal(loaded.id, placeholderId);
+        assert.equal(loaded.contextPolicyBinding?.attachment.providerThreadId, placeholderId);
+        assert.deepEqual(loaded.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 30_000 },
+        });
+
+        const replaced = yield* fixture.runtime.ensureThread({
+          threadId: existingProviderThread.appThreadId!,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          contextPolicy: policy,
+          existingProviderThread: { ...loaded, nativeThreadRef: null },
+          forceNewNativeThread: true,
+        });
+        assert.equal(replaced.id, placeholderId);
+        assert.equal(replaced.contextPolicyBinding?.attachment.providerThreadId, placeholderId);
+        assert.notEqual(fixture.nativeId(replaced), fixture.nativeId(loaded));
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 });
 
 describe("CodexAdapterV2 process exit", () => {

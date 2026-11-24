@@ -8868,7 +8868,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               if (usageStateForThread(response.thread.id).pricing === undefined) {
                 rememberThreadServiceTier(response.thread.id, response.serviceTier);
               }
-              const providerThread = providerThreadFromCodexThread({
+              const created = providerThreadFromCodexThread({
                 appThreadId: threadInput.threadId,
                 idAllocator,
                 ownerNodeId: null,
@@ -8876,6 +8876,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 providerInstanceId: adapterOptions.instanceId,
                 thread: response.thread,
               });
+              const providerThread =
+                threadInput.existingProviderThread === undefined
+                  ? created
+                  : { ...created, id: threadInput.existingProviderThread.id };
               return yield* recordContextPolicyLoad(
                 providerThread,
                 plan,
