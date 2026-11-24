@@ -709,6 +709,36 @@ describe("WS Connect upgraded settings", () => {
     },
   );
 
+  it.each([
+    { supported: false, issue: "featureUnavailable" },
+    { supported: true, issue: "alreadyTeamMember" },
+  ])("never retries an add as a role change ($supported)", async ({ supported, issue }) => {
+    const { controller, fetch, registry } = fixture();
+    fetch
+      .mockResolvedValueOnce(
+        Response.json({ teamsV1: true, ...(supported && { teamMemberAddOnlyV1: true }) }),
+      )
+      .mockResolvedValueOnce(auth(member, firstToken))
+      .mockResolvedValueOnce(Response.json({ code: "already_team_member" }, { status: 409 }));
+    await controller.discoverSettings();
+    await controller.signIn(credentials);
+    const settings = registry.get(wsConnectSettingsSessionAtom)!;
+    expect(
+      await settings.putTeamMember(teamId, admin.userId, { role: "member", addOnly: true }),
+    ).toEqual({ status: "error", issue: { code: issue } });
+
+    const writes = fetch.mock.calls.slice(2);
+    expect(writes).toHaveLength(supported ? 1 : 0);
+    if (supported) {
+      const [url, init] = writes[0]!;
+      expect([String(url), init?.method, JSON.parse(String(init?.body))]).toEqual([
+        `${origin}/v1/ws-connect/teams/${teamId}/members/${admin.userId}`,
+        "PUT",
+        { role: "member", addOnly: true },
+      ]);
+    }
+  });
+
   it("cancels an older team read when a rename invalidates the list", async () => {
     const { controller, fetch, registry } = fixture();
     const started = Promise.withResolvers<AbortSignal | null | undefined>();

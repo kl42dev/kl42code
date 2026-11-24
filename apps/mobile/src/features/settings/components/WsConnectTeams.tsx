@@ -33,11 +33,13 @@ import {
 export function WsConnectTeams({
   settings,
   installationAdmin,
+  addMembersAvailable,
   auditAvailable,
   userId,
 }: {
   readonly settings: WsConnectSettingsSession;
   readonly installationAdmin: boolean;
+  readonly addMembersAvailable: boolean;
   readonly auditAvailable: boolean;
   readonly userId: string;
 }) {
@@ -141,6 +143,7 @@ export function WsConnectTeams({
             team={selected}
             label={labelFor(selected.id)}
             settings={settings}
+            addMembersAvailable={addMembersAvailable}
             userId={userId}
             onAccessLost={() => handleAccessLost(selected.id)}
             onSelfMembershipChanged={() => {
@@ -296,6 +299,7 @@ function TeamRoster({
   team,
   label,
   settings,
+  addMembersAvailable,
   userId,
   onSelfMembershipChanged,
   onAccessLost,
@@ -303,6 +307,7 @@ function TeamRoster({
   readonly team: WsConnectTeam;
   readonly label: WsConnectTeamLabel;
   readonly settings: WsConnectSettingsSession;
+  readonly addMembersAvailable: boolean;
   readonly userId: string;
   readonly onSelfMembershipChanged: () => void;
   readonly onAccessLost: () => void;
@@ -325,7 +330,7 @@ function TeamRoster({
     if (members?.some(({ userId }) => userId === id.toLowerCase())) {
       return { status: "error", issue: { code: "alreadyTeamMember" } } as const;
     }
-    const result = await settings.putTeamMember(team.id, id, { role: "member" });
+    const result = await settings.putTeamMember(team.id, id, { role: "member", addOnly: true });
     if (result.status === "ok") {
       setMembers((old) => prependWsConnectTeamMember(old ?? [], result.value.member));
       setAddedUsername(result.value.member.username);
@@ -371,7 +376,7 @@ function TeamRoster({
           loading={busy}
           onPress={() => void load()}
         />
-        {members ? (
+        {members && addMembersAvailable ? (
           <WsConnectTextAction
             label={gt("Add member")}
             title={gt("Add a member to {team}", { team: teamText })}

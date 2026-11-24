@@ -13,6 +13,7 @@ const teamPath = `${teamsPath}/:teamId` as const;
 export const WS_CONNECT_CAPABILITIES_PATH = "/v1/ws-connect/capabilities";
 export const WsConnectCapabilities = Schema.Struct({
   teamsV1: Schema.optionalKey(Schema.Boolean),
+  teamMemberAddOnlyV1: Schema.optionalKey(Schema.Boolean),
   accountAdminV2: Schema.optionalKey(Schema.Boolean),
   teamHostLinksV1: Schema.optionalKey(Schema.Boolean),
   auditV1: Schema.optionalKey(Schema.Boolean),
@@ -331,6 +332,7 @@ export const WsConnectPutTeamMemberRequest = Schema.Union([
   Schema.Struct({
     role: WsConnectTeamRole,
     recovery: Schema.optionalKey(Schema.Literal(false)),
+    addOnly: Schema.optionalKey(Schema.Literal(true)),
   }),
   Schema.Struct({
     role: Schema.Literal("admin"),
@@ -355,6 +357,7 @@ export const WsConnectErrorCode = Schema.Literals([
   "user_disabled",
   "team_not_found",
   "team_admin_required",
+  "already_team_member",
   "last_installation_admin",
   "last_team_admin",
   "rate_limited",

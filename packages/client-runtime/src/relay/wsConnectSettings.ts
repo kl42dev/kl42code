@@ -23,6 +23,7 @@ const refusalCodes = {
   user_disabled: "accountDisabled",
   team_not_found: "teamUnavailable",
   team_admin_required: "teamAdminRequired",
+  already_team_member: "alreadyTeamMember",
   last_installation_admin: "lastInstallationAdmin",
   last_team_admin: "lastTeamAdmin",
   rate_limited: "rateLimited",
@@ -42,7 +43,6 @@ const refusalCodes = {
 export interface WsConnectSettingsIssue {
   readonly code:
     | (typeof refusalCodes)[keyof typeof refusalCodes]
-    | "alreadyTeamMember"
     | "invalidResponse"
     | "featureUnavailable";
   readonly retryAfterSeconds?: number;
@@ -206,7 +206,7 @@ export function createWsConnectSettingsSession(
       input: Parameters<AuthClient["putTeamMember"]>[3],
     ) =>
       invoke(
-        "teamsV1",
+        "addOnly" in input && input.addOnly ? "teamMemberAddOnlyV1" : "teamsV1",
         "recovery" in input && input.recovery === true,
         (token) => client.putTeamMember(token, teamId, userId, input),
         teams.refreshAfterMutation,

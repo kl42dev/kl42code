@@ -328,6 +328,9 @@ const make = Effect.gen(function* () {
           if (subject?.state !== "active")
             return yield* new LocalAuthError({ code: "user_not_found" });
           const current = yield* membership(team.id, subject.userId);
+          if (current && !input.recovery && input.addOnly) {
+            return yield* new LocalAuthError({ code: "already_team_member" });
+          }
           const addsOrPromotes = !current || (input.role === "admin" && current.role !== "admin");
           if (!subject.enabled && (addsOrPromotes || input.recovery)) {
             return yield* new LocalAuthError({ code: "user_disabled" });

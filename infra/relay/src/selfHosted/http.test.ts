@@ -492,8 +492,9 @@ describe("self-hosted HTTP routes", () => {
       const discovery = yield* send(WS_CONNECT_CAPABILITIES_PATH);
       expect(discovery.status).toBe(200);
       expect(discovery.headers.get("cache-control")).toBe("no-store");
-      expect(yield* Effect.promise(() => discovery.json())).toEqual({
+      expect.soft(yield* Effect.promise(() => discovery.json())).toEqual({
         teamsV1: true,
+        teamMemberAddOnlyV1: true,
         accountAdminV2: true,
         auditV1: true,
       });
@@ -573,6 +574,19 @@ describe("self-hosted HTTP routes", () => {
 
       const putMember = (headers: Record<string, string>, role = "member", recovery = false) =>
         send(memberPath, { ...json({ role, recovery }, headers), method: "PUT" });
+      const addOnly = (role: "admin" | "member") =>
+        send(memberPath, { ...json({ role, addOnly: true }, actors.teamAdmin), method: "PUT" });
+      expect.soft((yield* addOnly("member")).status).toBe(200);
+      expect((yield* putMember(actors.teamAdmin, "admin")).status).toBe(200);
+      for (const role of ["member", "admin"] as const) {
+        const duplicate = yield* addOnly(role);
+        expect
+          .soft([duplicate.status, yield* read(duplicate)])
+          .toEqual([409, { code: "already_team_member" }]);
+      }
+      expect.soft(yield* read(yield* send(membersPath, { headers: actors.teamAdmin }))).toEqual({
+        members: expect.arrayContaining([{ ...member, role: "admin" }]),
+      });
       expect((yield* putMember(actors.teamAdmin)).status).toBe(200);
       expect((yield* putMember(actors.teamAdmin, "admin", true)).status).toBe(403);
 

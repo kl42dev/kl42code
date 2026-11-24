@@ -611,6 +611,7 @@ const layerCapabilities = (teamHostLinks: boolean) =>
     WS_CONNECT_CAPABILITIES_PATH,
     HttpServerResponse.jsonUnsafe({
       teamsV1: true,
+      teamMemberAddOnlyV1: true,
       accountAdminV2: true,
       auditV1: true,
       ...(teamHostLinks && { teamHostLinksV1: true }),

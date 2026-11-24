@@ -27,6 +27,7 @@ const teamsPath = "/v1/ws-connect/teams";
 async function fixture(
   handle: (url: URL, method: string | undefined) => Response,
   role: "member" | "admin" = "member",
+  addMembersAvailable = false,
 ) {
   const registry = AtomRegistry.make();
   const controller = createWsConnectSessionController({
@@ -35,7 +36,12 @@ async function fixture(
     fetch: async (input, init) => {
       const url = new URL(String(input));
       if (url.pathname.endsWith("/capabilities")) {
-        return Response.json({ accountAdminV2: true, teamsV1: true, auditV1: true });
+        return Response.json({
+          accountAdminV2: true,
+          teamsV1: true,
+          auditV1: true,
+          ...(addMembersAvailable && { teamMemberAddOnlyV1: true }),
+        });
       }
       if (url.pathname.endsWith("/login")) {
         return Response.json({
@@ -76,6 +82,7 @@ it("protects the last enabled team administrator and leaves disabled administrat
       settings={settings}
       userId={account.userId}
       installationAdmin={false}
+      addMembersAvailable={false}
       auditAvailable
     />,
     { router: false },
@@ -84,6 +91,7 @@ it("protects the last enabled team administrator and leaves disabled administrat
   await screen.getByRole("button", { name: "Load roster" }).click();
   const enabled = screen.getByRole("listitem").filter({ hasText: "rowan · Team administrator" });
   const paused = screen.getByRole("listitem").filter({ hasText: "paused · Team administrator" });
+  expect(screen.getByRole("button", { name: "Add member" }).query()).toBeNull();
   for (const name of ["Make member", "Remove member"]) {
     const control = enabled.getByRole("button", { name });
     await expect.element(control).toBeDisabled();
@@ -116,6 +124,7 @@ it("distinguishes same-name teams and their roster headings", async () => {
       settings={settings}
       userId={account.userId}
       installationAdmin={false}
+      addMembersAvailable={false}
       auditAvailable
     />,
     { router: false },
@@ -163,6 +172,7 @@ it.each([
       settings={settings}
       userId={account.userId}
       installationAdmin={false}
+      addMembersAvailable={false}
       auditAvailable
     />,
     { router: false },
@@ -201,6 +211,7 @@ it("drops a rejected action-record cursor so the next refresh starts from the fi
       settings={settings}
       userId={account.userId}
       installationAdmin={false}
+      addMembersAvailable={false}
       auditAvailable
     />,
     { router: false },
@@ -228,20 +239,25 @@ it("shows the name of an added member at the top of a roster longer than one pag
       enabled: true,
     })),
   ];
-  const settings = await fixture(({ pathname }, method) => {
-    if (pathname === teamsPath) return Response.json({ teams: [{ ...team, role: "admin" }] });
-    if (pathname === `${teamsPath}/${team.id}/members`) return Response.json({ members });
-    if (method === "PUT" && pathname === `${teamsPath}/${team.id}/members/${rory.userId}`) {
-      return Response.json({ member: { ...rory, role: "member" } });
-    }
-    return new Response(null, { status: 404 });
-  });
+  const settings = await fixture(
+    ({ pathname }, method) => {
+      if (pathname === teamsPath) return Response.json({ teams: [{ ...team, role: "admin" }] });
+      if (pathname === `${teamsPath}/${team.id}/members`) return Response.json({ members });
+      if (method === "PUT" && pathname === `${teamsPath}/${team.id}/members/${rory.userId}`) {
+        return Response.json({ member: { ...rory, role: "member" } });
+      }
+      return new Response(null, { status: 404 });
+    },
+    "member",
+    true,
+  );
   // The teams panel does not use route data.
   await using screen = await render(
     <WsConnectTeams
       settings={settings}
       userId={account.userId}
       installationAdmin={false}
+      addMembersAvailable
       auditAvailable
     />,
     { router: false },
@@ -272,7 +288,13 @@ it("shows the appointed administrator on the team row without requiring roster a
   }, "admin");
   // The teams panel does not use route data.
   await using screen = await render(
-    <WsConnectTeams settings={settings} userId={account.userId} installationAdmin auditAvailable />,
+    <WsConnectTeams
+      settings={settings}
+      userId={account.userId}
+      installationAdmin
+      addMembersAvailable={false}
+      auditAvailable
+    />,
     { router: false },
   );
   await screen.getByRole("button", { name: "Load installation teams" }).click();
