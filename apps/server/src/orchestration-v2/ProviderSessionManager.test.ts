@@ -527,9 +527,15 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly beforeOpen?: (
       input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
     ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+    readonly onEnsureThread?: (
+      input: ProviderAdapter.ProviderAdapterV2EnsureThreadInput,
+    ) => Effect.Effect<OrchestrationV2ProviderThread>;
     readonly onResumeThread?: (
       input: Parameters<ProviderAdapter.ProviderAdapterV2SessionRuntime["resumeThread"]>[0],
     ) => Effect.Effect<void>;
+    readonly onForkThread?: (
+      input: ProviderAdapter.ProviderAdapterV2ForkThreadInput,
+    ) => Effect.Effect<OrchestrationV2ProviderThread>;
     readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
     readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
     readonly backgroundTasksEndWithProcess?: boolean;
@@ -664,7 +670,10 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
             : {
                 hasPendingBackgroundWorkForThread: () => options.hasPendingBackgroundWorkForThread!,
               }),
-          ensureThread: () => unimplemented("ensureThread unused in test"),
+          ensureThread: (threadInput) =>
+            options.onEnsureThread === undefined
+              ? unimplemented("ensureThread unused in test")
+              : options.onEnsureThread(threadInput),
           resumeThread: (threadInput) =>
             Ref.update(state, (current) => ({
               ...current,
@@ -710,7 +719,10 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           respondToRuntimeRequest: () => Effect.void,
           readThreadSnapshot: () => unimplemented("readThreadSnapshot unused in test"),
           rollbackThread: () => unimplemented("rollbackThread unused in test"),
-          forkThread: () => unimplemented("forkThread unused in test"),
+          forkThread: (forkInput) =>
+            options.onForkThread === undefined
+              ? unimplemented("forkThread unused in test")
+              : options.onForkThread(forkInput),
         } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
       }),
   });
@@ -735,9 +747,15 @@ function layerTest(input: {
   readonly beforeOpen?: (
     input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
   ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+  readonly onEnsureThread?: (
+    input: ProviderAdapter.ProviderAdapterV2EnsureThreadInput,
+  ) => Effect.Effect<OrchestrationV2ProviderThread>;
   readonly onResumeThread?: (
     input: Parameters<ProviderAdapter.ProviderAdapterV2SessionRuntime["resumeThread"]>[0],
   ) => Effect.Effect<void>;
+  readonly onForkThread?: (
+    input: ProviderAdapter.ProviderAdapterV2ForkThreadInput,
+  ) => Effect.Effect<OrchestrationV2ProviderThread>;
   readonly failReleaseEventWrites?: boolean;
   readonly flakyReleaseWrites?: FlakyReleaseWrites;
   readonly pauseAttachWrite?: Parameters<typeof layerPausingAttachEventSink>[0];
@@ -798,7 +816,9 @@ function layerTest(input: {
         : { extensionStatuses: input.extensionStatuses }),
       ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
       ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
+      ...(input.onEnsureThread === undefined ? {} : { onEnsureThread: input.onEnsureThread }),
       ...(input.onResumeThread === undefined ? {} : { onResumeThread: input.onResumeThread }),
+      ...(input.onForkThread === undefined ? {} : { onForkThread: input.onForkThread }),
       ...(input.hasPendingBackgroundWork === undefined
         ? {}
         : { hasPendingBackgroundWork: input.hasPendingBackgroundWork }),
@@ -2524,6 +2544,18 @@ it.effect(
         attachment: "attached",
         delivery: "codex_split",
       } as const;
+      let nextEnsure:
+        | {
+            readonly returnedThread: OrchestrationV2ProviderThread;
+            readonly observation?: ProviderAdapter.ProviderThreadToolsObservation;
+          }
+        | undefined;
+      let nextFork:
+        | {
+            readonly returnedThread: OrchestrationV2ProviderThread;
+            readonly observation?: ProviderAdapter.ProviderThreadToolsObservation;
+          }
+        | undefined;
       let observeOnResume: ProviderAdapter.ProviderThreadToolsObservation | undefined;
       let observeLive: ProviderAdapter.ProviderAdapterV2OpenSessionInput["observeThreadTools"];
       let observeConfigured: ProviderAdapter.ProviderAdapterV2OpenSessionInput["observeConfiguredThreadTools"];
@@ -2666,6 +2698,121 @@ it.effect(
         yield* manager.open(open);
         const second = yield* peekLive(input);
         assert.notEqual(second?.incarnation, first?.incarnation);
+        // Adapter-derived ids on ensureThread must not hide a preallocated row's observation;
+        // replacing the native ref on the same row still evicts the stamped observation.
+        const reservedId = ProviderThreadId.make("codex:pending:run-reserved");
+        const preallocatedRow = {
+          ...makeProviderThread({ idAllocator, threadId, providerSessionId, now }),
+          id: reservedId,
+          nativeThreadRef: null,
+        };
+        const reservedFacts = { attachment: "attached", delivery: "codex_split" } as const;
+        nextEnsure = {
+          returnedThread: {
+            ...preallocatedRow,
+            id: ProviderThreadId.make("codex:adapter-derived-1"),
+            nativeThreadRef: {
+              driver: ProviderDriverKind.make("codex"),
+              nativeId: "native-reserved-1",
+              strength: "strong" as const,
+            },
+          },
+          observation: { threadId, cwd: policy.cwd, facts: reservedFacts },
+        };
+        const ensuredRuntime = yield* manager.open(open);
+        yield* ensuredRuntime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy: policy,
+          existingProviderThread: preallocatedRow,
+        });
+        const reservedInput = { ...input, providerThreadId: reservedId };
+        const ensuredPeek = yield* peekLive(reservedInput);
+        assert.deepEqual(ensuredPeek?.facts, reservedFacts);
+        assert.isDefined(ensuredPeek?.evidenceCredentialId);
+        // Cached resume with the same reserved id and native ref keeps incarnation and facts.
+        const resumesBeforeCacheHit = (yield* Ref.get(state)).resumeCount;
+        yield* ensuredRuntime.resumeThread({
+          threadId,
+          providerThread: {
+            ...preallocatedRow,
+            nativeThreadRef: {
+              driver: ProviderDriverKind.make("codex"),
+              nativeId: "native-reserved-1",
+              strength: "strong" as const,
+            },
+          },
+          modelSelection,
+          runtimePolicy: policy,
+        });
+        assert.equal((yield* Ref.get(state)).resumeCount, resumesBeforeCacheHit);
+        const cachedPeek = yield* peekLive(reservedInput);
+        assert.equal(cachedPeek?.incarnation, ensuredPeek?.incarnation);
+        assert.deepEqual(cachedPeek?.facts, reservedFacts);
+        assert.equal(cachedPeek?.evidenceCredentialId, ensuredPeek?.evidenceCredentialId);
+        // Replacing the native ref on the same reserved row id evicts the old stamped facts.
+        nextEnsure = {
+          returnedThread: {
+            ...preallocatedRow,
+            id: ProviderThreadId.make("codex:adapter-derived-2"),
+            nativeThreadRef: {
+              driver: ProviderDriverKind.make("codex"),
+              nativeId: "native-reserved-2",
+              strength: "strong" as const,
+            },
+          },
+        };
+        yield* ensuredRuntime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy: policy,
+          existingProviderThread: preallocatedRow,
+          forceNewNativeThread: true,
+        });
+        const replacedSameRow = yield* peekLive(reservedInput);
+        assert.notEqual(replacedSameRow?.incarnation, ensuredPeek?.incarnation);
+        assert.isUndefined(replacedSameRow?.facts);
+        assert.isUndefined(replacedSameRow?.evidenceCredentialId);
+        // Native fork stamps targetProviderThreadId even when the adapter invents its own id.
+        const forkThreadId = ThreadId.make("thread:tools-fork-target");
+        const forkReservedId = ProviderThreadId.make("codex:pending:run-fork-reserved");
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId: forkThreadId, now })],
+        });
+        const forkFacts = { attachment: "attached", delivery: "codex_split" } as const;
+        nextFork = {
+          returnedThread: {
+            ...makeProviderThread({ idAllocator, threadId: forkThreadId, providerSessionId, now }),
+            id: ProviderThreadId.make("codex:adapter-derived-fork"),
+            nativeThreadRef: {
+              driver: ProviderDriverKind.make("codex"),
+              nativeId: "native-fork-1",
+              strength: "strong" as const,
+            },
+          },
+          observation: { threadId: forkThreadId, cwd: policy.cwd, facts: forkFacts },
+        };
+        yield* ensuredRuntime.forkThread({
+          sourceProviderThread: {
+            ...preallocatedRow,
+            nativeThreadRef: {
+              driver: ProviderDriverKind.make("codex"),
+              nativeId: "native-reserved-2",
+              strength: "strong" as const,
+            },
+          },
+          targetThreadId: forkThreadId,
+          targetProviderThreadId: forkReservedId,
+          modelSelection,
+          runtimePolicy: policy,
+        });
+        const forkPeek = yield* peekLive({
+          ...input,
+          threadId: forkThreadId,
+          providerThreadId: forkReservedId,
+        });
+        assert.deepEqual(forkPeek?.facts, forkFacts);
+        assert.isDefined(forkPeek?.evidenceCredentialId);
       }).pipe(
         Effect.provide(
           layerTest({
@@ -2677,9 +2824,23 @@ it.effect(
                 observeConfigured = input.observeConfiguredThreadTools;
                 observeLive?.(liveObservation);
               }),
+            onEnsureThread: () =>
+              Effect.sync(() => {
+                const current = nextEnsure!;
+                nextEnsure = undefined;
+                if (current.observation !== undefined) observeLive?.(current.observation);
+                return current.returnedThread;
+              }),
             onResumeThread: () =>
               Effect.sync(() => {
                 if (observeOnResume !== undefined) observeLive?.(observeOnResume);
+              }),
+            onForkThread: () =>
+              Effect.sync(() => {
+                const current = nextFork!;
+                nextFork = undefined;
+                if (current.observation !== undefined) observeLive?.(current.observation);
+                return current.returnedThread;
               }),
           }),
         ),

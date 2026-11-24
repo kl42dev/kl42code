@@ -2102,24 +2102,30 @@ export const layerWithOptions = (
             linkedEnvironmentsByThread.set(input.threadId, input.linkedEnvironments);
           }
           const previousTools = entry.toolsIncarnations.get(input.threadId);
-          if (loadChanged && previousTools?.loaded !== undefined) {
-            const factsKey = toolFactsKey(entry.continuationGeneration, input.threadId);
-            const observation = threadToolFacts.get(factsKey);
-            if (
-              observation?.kind === "live" &&
-              observation.sample.providerThreadId !== undefined &&
-              (observation.sequence <= input.observedThrough ||
-                observation.sample.providerThreadId !== input.providerThreadId)
+          const factsKey = toolFactsKey(entry.continuationGeneration, input.threadId);
+          const observation = threadToolFacts.get(factsKey);
+          if (observation?.kind === "live") {
+            if (observation.sequence > input.observedThrough) {
+              // Stamp the app-owned row identity on observations produced by this load.
+              rememberToolFacts(factsKey, {
+                ...observation,
+                sample: { ...observation.sample, providerThreadId: input.providerThreadId },
+              });
+            } else if (
+              loadChanged &&
+              previousTools?.loaded !== undefined &&
+              observation.sample.providerThreadId !== undefined
             ) {
               threadToolFacts.delete(factsKey);
             }
           }
           const toolsIncarnations =
-            previousTools === undefined || !loadChanged
+            previousTools === undefined ||
+            (!loadChanged && previousTools.loaded?.providerThreadId === input.providerThreadId)
               ? entry.toolsIncarnations
               : new Map(entry.toolsIncarnations).set(input.threadId, {
                   incarnation:
-                    previousTools.loaded === undefined
+                    previousTools.loaded === undefined || !loadChanged
                       ? previousTools.incarnation
                       : ++toolsIncarnation,
                   loaded: {
@@ -2128,7 +2134,9 @@ export const layerWithOptions = (
                     cwd: input.cwd,
                   },
                   // The bearer can survive a native replacement, so its old lists cannot prove the new catalog.
-                  catalogMayBeShared: previousTools.loaded !== undefined,
+                  catalogMayBeShared:
+                    (previousTools.loaded !== undefined && loadChanged) ||
+                    previousTools.catalogMayBeShared === true,
                 });
           const updated = new Map(current);
           updated.set(key, {
@@ -2139,6 +2147,28 @@ export const layerWithOptions = (
           });
           return updated;
         });
+
+      const stampObservedThreadTools = (input: {
+        readonly providerSessionId: ProviderSessionId;
+        readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+        readonly threadId: ThreadId;
+        readonly providerThreadId: ProviderThreadId;
+        readonly observedThrough: number;
+      }) =>
+        Ref.get(sessions).pipe(
+          Effect.map((current) => {
+            const entry = current.get(sessionKey(input.providerSessionId));
+            if (entry?.runtime !== input.runtime) return;
+            const factsKey = toolFactsKey(entry.continuationGeneration, input.threadId);
+            const observation = threadToolFacts.get(factsKey);
+            if (observation?.kind === "live" && observation.sequence > input.observedThrough) {
+              rememberToolFacts(factsKey, {
+                ...observation,
+                sample: { ...observation.sample, providerThreadId: input.providerThreadId },
+              });
+            }
+          }),
+        );
 
       const loadNatively = <A, E>(load: Effect.Effect<A, E>) =>
         readLinkedEnvironments.pipe(
@@ -2773,7 +2803,7 @@ export const layerWithOptions = (
                   providerSessionId,
                   runtime,
                   threadId: input.threadId,
-                  providerThreadId: providerThread.id,
+                  providerThreadId: input.existingProviderThread?.id ?? providerThread.id,
                   cwd: input.runtimePolicy.cwd,
                   providerThreadKey: providerThreadLoadKey({
                     runtime,
@@ -2832,7 +2862,7 @@ export const layerWithOptions = (
                   providerSessionId,
                   runtime,
                   threadId,
-                  providerThreadId: providerThread.id,
+                  providerThreadId: input.providerThread.id,
                   cwd: input.runtimePolicy?.cwd,
                   providerThreadKey: providerThreadLoadKey({
                     runtime,
@@ -2859,7 +2889,7 @@ export const layerWithOptions = (
                   providerSessionId,
                   runtime,
                   threadId: input.targetThreadId,
-                  providerThreadId: providerThread.id,
+                  providerThreadId: input.targetProviderThreadId ?? providerThread.id,
                   cwd: input.runtimePolicy?.cwd,
                   providerThreadKey: providerThreadLoadKey({
                     runtime,
@@ -2927,7 +2957,22 @@ export const layerWithOptions = (
                     ),
                   ),
                   () =>
-                    runtime.startTurn(input).pipe(turnMetrics("send", input.modelSelection.model)),
+                    Effect.sync(() => toolObservationSequence).pipe(
+                      Effect.flatMap((observedThrough) =>
+                        runtime.startTurn(input).pipe(
+                          turnMetrics("send", input.modelSelection.model),
+                          Effect.tap(() =>
+                            stampObservedThreadTools({
+                              providerSessionId,
+                              runtime,
+                              threadId: input.threadId,
+                              providerThreadId: input.providerThread.id,
+                              observedThrough,
+                            }),
+                          ),
+                        ),
+                      ),
+                    ),
                   (_, exit) =>
                     Exit.isFailure(exit)
                       ? observeActivity(
@@ -2981,6 +3026,44 @@ export const layerWithOptions = (
                   .pipe(turnMetrics("runtime-request-response")),
               ),
             ),
+          readThreadSnapshot: (input) => {
+            const threadId = input.providerThread.appThreadId;
+            if (threadId === null) return runtime.readThreadSnapshot(input);
+            return Effect.sync(() => toolObservationSequence).pipe(
+              Effect.flatMap((observedThrough) =>
+                runtime.readThreadSnapshot(input).pipe(
+                  Effect.tap(() =>
+                    stampObservedThreadTools({
+                      providerSessionId,
+                      runtime,
+                      threadId,
+                      providerThreadId: input.providerThread.id,
+                      observedThrough,
+                    }),
+                  ),
+                ),
+              ),
+            );
+          },
+          rollbackThread: (input) => {
+            const threadId = input.providerThread.appThreadId;
+            if (threadId === null) return runtime.rollbackThread(input);
+            return Effect.sync(() => toolObservationSequence).pipe(
+              Effect.flatMap((observedThrough) =>
+                runtime.rollbackThread(input).pipe(
+                  Effect.tap(() =>
+                    stampObservedThreadTools({
+                      providerSessionId,
+                      runtime,
+                      threadId,
+                      providerThreadId: input.providerThread.id,
+                      observedThrough,
+                    }),
+                  ),
+                ),
+              ),
+            );
+          },
         };
         if (Option.isNone(libraryPreparation)) return decorated;
         const resumeTurn = decorated.resumeTurn;

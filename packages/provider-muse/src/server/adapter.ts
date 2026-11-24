@@ -2065,7 +2065,6 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               };
           input.observeThreadTools?.({
             threadId: args.threadId,
-            providerThreadId: thread.id,
             cwd: args.runtimePolicy.cwd,
             facts:
               config === undefined

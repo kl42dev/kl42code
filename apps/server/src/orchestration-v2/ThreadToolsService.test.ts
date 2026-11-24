@@ -3,12 +3,21 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
   AuthStandardClientScopes,
+  CheckpointScopeId,
+  CodexSettings,
+  ContextTransferId,
   EnvironmentId,
+  MessageId,
+  NodeId,
+  type OrchestrationV2ProviderThread,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
+  RunId,
   ThreadId,
   ThreadToolsSnapshot,
 } from "@t3tools/contracts";
@@ -16,39 +25,55 @@ import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as CodexClient from "effect-codex-app-server/client";
+import type * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import { HttpServer } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as NetAddress from "effect/net/NetAddress";
+import * as Predicate from "effect/Predicate";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Sink from "effect/Sink";
+import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerConfig from "../config.ts";
 import * as DeviceService from "../device/DeviceService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpCatalogEvidence from "../mcp/McpCatalogEvidence.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as CodexAdapterV2 from "./Adapters/CodexAdapterV2.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
+import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
+import * as ProviderTurnStartServiceTestkit from "./ProviderTurnStartService.testkit.ts";
+import * as RunExecutionService from "./RunExecutionService.ts";
+import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ThreadToolsService from "./ThreadToolsService.ts";
+import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 
 const threadId = ThreadId.make("thread:tools");
 const context = {
@@ -64,6 +89,7 @@ const context = {
 } satisfies ProjectionStore.ThreadToolsContext;
 const owner = { scopes: AuthStandardClientScopes };
 const encode = Schema.encodeSync(ThreadToolsSnapshot);
+const defaultCodexSettings = Schema.decodeSync(CodexSettings)({});
 
 type PeekAttachment =
   ProviderSessionManager.ProviderSessionManagerV2Shape["peekThreadToolsAttachment"];
@@ -854,6 +880,779 @@ it.effect(
         expect(afterAttach.attachment.state).toBe("unknown");
         expect(afterAttach.attachment.issued.browser).toBe("granted");
         expect(hasNotAttached(afterAttach)).toBe(false);
+      }).pipe(Effect.provide(fullLayer));
+    }),
+);
+
+it.effect(
+  "keeps preallocated provider-thread identity across managed Codex first turn, cached resume, native fork, and later source observations",
+  () =>
+    Effect.gen(function* () {
+      const driver = ProviderDriverKind.make("codex");
+      const instanceId = CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID;
+      const modelSelection = { instanceId, model: "gpt-5.4" } as const;
+      const cwd = process.cwd();
+      const projectId = ProjectId.make("project:tools-codex-identity");
+      const sourceThreadId = ThreadId.make("thread:tools-codex-source");
+      const forkThreadId = ThreadId.make("thread:tools-codex-fork");
+      const providerSessionId = ProviderSessionId.make("provider-session:tools-codex-shared");
+      const codexRequests: Array<string> = [];
+
+      const codexThreadResponse = (nativeId: string, forkedFromId: string | null) => ({
+        thread: {
+          id: nativeId,
+          sessionId: nativeId,
+          projectId: null,
+          forkedFromId,
+          preview: "",
+          ephemeral: false,
+          modelProvider: "openai",
+          createdAt: 1782622440,
+          updatedAt: 1782622440,
+          status: { type: "idle" },
+          historyMode: "paginated",
+          path: `/tmp/${nativeId}.jsonl`,
+          cwd,
+          cliVersion: "0.167.0",
+          source: "vscode",
+          threadSource: null,
+          agentNickname: null,
+          agentRole: null,
+          gitInfo: null,
+          name: null,
+          turns: [],
+        },
+        model: modelSelection.model,
+        modelProvider: "openai",
+        serviceTier: null,
+        cwd,
+        instructionSources: [],
+        approvalPolicy: "never",
+        approvalsReviewer: "user",
+        sandbox: { type: "dangerFullAccess" },
+        reasoningEffort: "medium",
+      });
+
+      const dbLayer = SqlitePersistence.layerMemory;
+      const storesLayer = Layer.mergeAll(
+        EventStore.layer,
+        ProjectionStore.layer,
+        TurnItemPositionStore.layer,
+      ).pipe(Layer.provide(dbLayer));
+      const eventSinkLayer = EventSink.layer.pipe(
+        Layer.provide(Layer.mergeAll(storesLayer, dbLayer)),
+      );
+      const serverConfigLayer = ServerConfig.layerTest(cwd, { prefix: "t3-tools-codex-" }).pipe(
+        Layer.provide(NodeServices.layer),
+      );
+      const mcpRegistryLayer = Layer.effect(
+        McpSessionRegistry.McpSessionRegistry,
+        McpSessionRegistry.__testing.make(),
+      ).pipe(
+        Layer.provide(
+          Layer.succeed(
+            HttpServer.HttpServer,
+            HttpServer.HttpServer.of({
+              address: NetAddress.inetAddressFromIpStringUnsafe("127.0.0.1", 43125),
+              serve: (() => Effect.void) as HttpServer.HttpServer["Service"]["serve"],
+            }),
+          ),
+        ),
+        Layer.provide(
+          Layer.succeed(
+            ServerEnvironment.ServerEnvironment,
+            ServerEnvironment.ServerEnvironment.of({
+              getEnvironmentId: Effect.succeed(EnvironmentId.make("env:tools-codex-identity")),
+              getDescriptor: Effect.die("unused"),
+            }),
+          ),
+        ),
+      );
+      const settingsLayer = ServerSettings.layerTest({
+        enableAgentBrowserAccess: true,
+        enableAgentDeviceAccess: false,
+      });
+      const codexAdapterRegistryLayer = Layer.unwrap(
+        Effect.gen(function* () {
+          const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
+            instanceId,
+            settings: defaultCodexSettings,
+            environment: {},
+            digest: yield* Digest.Digest,
+            fileSystem: yield* FileSystem.FileSystem,
+            idAllocator: yield* IdAllocator.IdAllocatorV2,
+            serverConfig: yield* ServerConfig.ServerConfig,
+            clientFactory: {
+              open: () =>
+                Effect.gen(function* () {
+                  const input = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+                  return yield* CodexClient.make(
+                    Stdio.make({
+                      args: Effect.succeed([]),
+                      stdin: Stream.fromQueue(input),
+                      stdout: () =>
+                        Sink.forEach((chunk: string | Uint8Array) => {
+                          const frame = JSON.parse(
+                            typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk),
+                          ) as {
+                            readonly id?: number;
+                            readonly method?: string;
+                            readonly params?: unknown;
+                          };
+                          if (frame.method === undefined) return Effect.void;
+                          codexRequests.push(frame.method);
+                          const result = (() => {
+                            switch (frame.method) {
+                              case "initialize":
+                                return {
+                                  userAgent: "T3 Code/0.167.0",
+                                  codexHome: "/tmp/codex-home",
+                                  platformFamily: "unix",
+                                  platformOs: "macos",
+                                };
+                              case "config/read":
+                                return { config: { mcp_servers: {} }, origins: {} };
+                              case "thread/start":
+                                return codexThreadResponse("codex-native-source", null);
+                              case "thread/resume": {
+                                const nativeId =
+                                  Predicate.hasProperty(frame.params, "threadId") &&
+                                  typeof frame.params.threadId === "string"
+                                    ? frame.params.threadId
+                                    : "codex-native-source";
+                                return codexThreadResponse(nativeId, null);
+                              }
+                              case "thread/fork":
+                                return codexThreadResponse(
+                                  "codex-native-fork",
+                                  "codex-native-source",
+                                );
+                              default:
+                                return {};
+                            }
+                          })();
+                          return frame.id === undefined
+                            ? Effect.void
+                            : Queue.offer(
+                                input,
+                                new TextEncoder().encode(
+                                  `${JSON.stringify({ id: frame.id, result })}\n`,
+                                ),
+                              );
+                        }),
+                      stderr: () => Sink.drain,
+                    }),
+                  );
+                }),
+            },
+          });
+          return ProviderAdapterRegistry.layerFromAdapters([adapter]);
+        }),
+      ).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            serverConfigLayer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      );
+      const ingestorLayer = ProviderEventIngestor.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+              getInstance: () => Effect.undefined,
+            }),
+            eventSinkLayer,
+            IdAllocator.layer,
+            storesLayer,
+            ThreadCommandExecutor.layer,
+            Layer.mock(GitVcsDriver.GitVcsDriver)({
+              resolveBranchName: () => Effect.succeed(null),
+            }),
+          ),
+        ),
+      );
+      const sessionManagerLayer = ProviderSessionManager.layerWithOptions({
+        idleTimeoutMs: 60_000,
+      }).pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            codexAdapterRegistryLayer,
+            CommandOutputHub.layer.pipe(Layer.provide(Layer.merge(eventSinkLayer, storesLayer))),
+            eventSinkLayer,
+            IdAllocator.layer,
+            ingestorLayer,
+            mcpRegistryLayer,
+            McpProviderSessions.layer,
+            storesLayer,
+            ProviderInstallationGate.layer,
+            settingsLayer,
+          ),
+        ),
+      );
+      const runExecutionLayer = Layer.effect(
+        RunExecutionService.RunExecutionServiceV2,
+        Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const idAllocator = yield* IdAllocator.IdAllocatorV2;
+          return RunExecutionService.RunExecutionServiceV2.of({
+            forkBaseline: () => Effect.succeed(Effect.void),
+            startRootRun: (runInput) =>
+              Effect.gen(function* () {
+                const completedAt = yield* DateTime.now;
+                const providerTurnId = ProviderTurnId.make(`provider-turn:${runInput.run.id}`);
+                yield* eventSink.write({
+                  events: [
+                    {
+                      id: yield* idAllocator.allocate.event({ threadId: runInput.appThread.id }),
+                      type: "provider-turn.updated",
+                      threadId: runInput.appThread.id,
+                      runId: runInput.run.id,
+                      nodeId: runInput.rootNode.id,
+                      driver,
+                      providerInstanceId: instanceId,
+                      occurredAt: completedAt,
+                      payload: {
+                        id: providerTurnId,
+                        providerThreadId: runInput.providerThread.id,
+                        nodeId: runInput.rootNode.id,
+                        runAttemptId: runInput.attempt.id,
+                        nativeTurnRef: {
+                          driver,
+                          nativeId: `native-turn:${runInput.run.id}`,
+                          strength: "strong",
+                        },
+                        ordinal: runInput.providerTurnOrdinal,
+                        status: "completed",
+                        startedAt: completedAt,
+                        completedAt,
+                      },
+                    },
+                    {
+                      id: yield* idAllocator.allocate.event({ threadId: runInput.appThread.id }),
+                      type: "run-attempt.updated",
+                      threadId: runInput.appThread.id,
+                      runId: runInput.run.id,
+                      nodeId: runInput.rootNode.id,
+                      providerInstanceId: instanceId,
+                      occurredAt: completedAt,
+                      payload: {
+                        ...runInput.attempt,
+                        providerTurnId,
+                        status: "completed",
+                        completedAt,
+                      },
+                    },
+                    {
+                      id: yield* idAllocator.allocate.event({ threadId: runInput.appThread.id }),
+                      type: "node.updated",
+                      threadId: runInput.appThread.id,
+                      runId: runInput.run.id,
+                      nodeId: runInput.rootNode.id,
+                      providerInstanceId: instanceId,
+                      occurredAt: completedAt,
+                      payload: {
+                        ...runInput.rootNode,
+                        status: "completed",
+                        completedAt,
+                      },
+                    },
+                    {
+                      id: yield* idAllocator.allocate.event({ threadId: runInput.appThread.id }),
+                      type: "run.updated",
+                      threadId: runInput.appThread.id,
+                      runId: runInput.run.id,
+                      nodeId: runInput.rootNode.id,
+                      providerInstanceId: instanceId,
+                      occurredAt: completedAt,
+                      payload: {
+                        ...runInput.run,
+                        status: "completed",
+                        completedAt,
+                      },
+                    },
+                  ],
+                });
+              }).pipe(Effect.orDie),
+          });
+        }),
+      ).pipe(Layer.provide(Layer.mergeAll(eventSinkLayer, IdAllocator.layer)));
+      const turnStartLayer = ProviderTurnStartService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ContextHandoffService.layer.pipe(Layer.provide(IdAllocator.layer)),
+            eventSinkLayer,
+            IdAllocator.layer,
+            storesLayer,
+            sessionManagerLayer,
+            Layer.mock(ProviderAuthService.ProviderAuthService)({
+              tryHandlePromptCommand: () => Effect.succeed(false),
+            }),
+            runExecutionLayer,
+            RuntimePolicy.layer,
+            serverConfigLayer,
+            settingsLayer,
+            ProviderTurnStartServiceTestkit.layer,
+          ),
+        ),
+      );
+      const toolsLayer = ThreadToolsService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            storesLayer,
+            sessionManagerLayer,
+            Layer.mock(ProviderRegistry.ProviderRegistry)({
+              peekThreadToolsProvider: () => Effect.succeed({ driver, backgroundWait: false }),
+            }),
+            Layer.mock(DeviceService.DeviceService)({
+              state: Effect.succeed({
+                hostStatus: "disabled",
+                hostStatuses: {},
+                hosts: [],
+                devices: [],
+                sessions: [],
+                onboardingCompleted: false,
+                agentAccessEnabled: false,
+                hubBasePath: "",
+                revision: 0,
+              }),
+            }),
+            McpCatalogEvidence.layer,
+            settingsLayer,
+          ),
+        ),
+      );
+      const fullLayer = Layer.mergeAll(
+        storesLayer,
+        eventSinkLayer,
+        IdAllocator.layer,
+        McpProviderSessions.layer,
+        McpCatalogEvidence.layer,
+        sessionManagerLayer,
+        turnStartLayer,
+        toolsLayer,
+      ).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const catalogEvidence = yield* McpCatalogEvidence.McpCatalogEvidence;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const turnStart = yield* ProviderTurnStartService.ProviderTurnStartServiceV2;
+        const tools = yield* ThreadToolsService.ThreadToolsService;
+        const now = yield* DateTime.now;
+
+        const recordServerList = (targetThreadId: ThreadId) =>
+          Effect.gen(function* () {
+            const config = yield* mcpSessions.read(targetThreadId, instanceId);
+            expect(config).toBeDefined();
+            const invocation = {
+              environmentId: EnvironmentId.make("env:tools-codex-identity"),
+              capabilities: new Set(["preview"] as const),
+              issuedAt: DateTime.toEpochMillis(now),
+              requestNamespace: `tools:${targetThreadId}`,
+              thread: {
+                threadId: targetThreadId,
+                providerSessionId: config!.providerSessionId,
+                providerInstanceId: instanceId,
+              },
+              client: undefined,
+              linkedEnvironments: false,
+            };
+            catalogEvidence.markListRequest(invocation, "plain");
+            catalogEvidence.observeList(
+              invocation,
+              ["preview_open", "preview_snapshot"],
+              DateTime.toEpochMillis(now),
+            );
+          });
+
+        const dispatchRun = (input: {
+          readonly threadId: ThreadId;
+          readonly runId: RunId;
+          readonly ordinal: number;
+          readonly providerThreadId: ProviderThreadId;
+          readonly preallocateRow?: {
+            readonly forkedFrom: OrchestrationV2ProviderThread["forkedFrom"];
+          };
+          readonly forkFrom?: {
+            readonly sourceThreadId: ThreadId;
+            readonly sourceRunId: RunId;
+          };
+          readonly createThread?: boolean;
+        }) =>
+          Effect.gen(function* () {
+            const messageId = MessageId.make(`message:${input.runId}`);
+            const attemptId = RunAttemptId.make(`attempt:${input.runId}`);
+            const rootNodeId = NodeId.make(`node:${input.runId}`);
+            const scopeId = CheckpointScopeId.make(`scope:${input.runId}`);
+            const events = [
+              ...(input.createThread === true
+                ? [
+                    {
+                      id: yield* idAllocator.allocate.event({ threadId: input.threadId }),
+                      type: "thread.created" as const,
+                      threadId: input.threadId,
+                      occurredAt: now,
+                      payload: {
+                        createdBy: "user" as const,
+                        creationSource: "web" as const,
+                        id: input.threadId,
+                        projectId,
+                        title: `Thread ${input.threadId}`,
+                        providerInstanceId: instanceId,
+                        modelSelection,
+                        runtimeMode: "full-access" as const,
+                        interactionMode: "default" as const,
+                        branch: null,
+                        worktreePath: cwd,
+                        activeProviderThreadId: null,
+                        lineage: {
+                          parentThreadId: null,
+                          relationshipToParent: null,
+                          rootThreadId: input.threadId,
+                        },
+                        forkedFrom:
+                          input.forkFrom === undefined
+                            ? null
+                            : {
+                                type: "run" as const,
+                                threadId: input.forkFrom.sourceThreadId,
+                                runId: input.forkFrom.sourceRunId,
+                              },
+                        createdAt: now,
+                        updatedAt: now,
+                        archivedAt: null,
+                        settledOverride: null,
+                        settledAt: null,
+                        lastVisitedAt: null,
+                        deletedAt: null,
+                      },
+                    },
+                  ]
+                : []),
+              {
+                id: yield* idAllocator.allocate.event({ threadId: input.threadId }),
+                type: "checkpoint-scope.created" as const,
+                threadId: input.threadId,
+                runId: input.runId,
+                nodeId: rootNodeId,
+                providerInstanceId: instanceId,
+                occurredAt: now,
+                payload: {
+                  id: scopeId,
+                  threadId: input.threadId,
+                  runId: input.runId,
+                  nodeId: rootNodeId,
+                  parentScopeId: null,
+                  providerThreadId: input.providerThreadId,
+                  kind: "root_run" as const,
+                  ordinalWithinParent: 0,
+                  advancesAppRunCount: true,
+                  cwd,
+                  createdAt: now,
+                },
+              },
+              ...(input.preallocateRow === undefined
+                ? []
+                : [
+                    {
+                      id: yield* idAllocator.allocate.event({ threadId: input.threadId }),
+                      type: "provider-thread.updated" as const,
+                      threadId: input.threadId,
+                      driver,
+                      providerInstanceId: instanceId,
+                      occurredAt: now,
+                      payload: {
+                        id: input.providerThreadId,
+                        driver,
+                        providerInstanceId: instanceId,
+                        providerSessionId,
+                        appThreadId: input.threadId,
+                        ownerNodeId: null,
+                        nativeThreadRef: null,
+                        nativeConversationHeadRef: null,
+                        status: "not_loaded" as const,
+                        firstRunOrdinal: input.ordinal,
+                        lastRunOrdinal: input.ordinal,
+                        handoffIds: [],
+                        forkedFrom: input.preallocateRow.forkedFrom,
+                        createdAt: now,
+                        updatedAt: now,
+                      },
+                    },
+                  ]),
+              ...(input.forkFrom === undefined
+                ? []
+                : [
+                    {
+                      id: yield* idAllocator.allocate.event({ threadId: input.threadId }),
+                      type: "context-transfer.updated" as const,
+                      threadId: input.threadId,
+                      runId: input.runId,
+                      providerInstanceId: instanceId,
+                      occurredAt: now,
+                      payload: {
+                        id: ContextTransferId.make(`transfer:${input.runId}`),
+                        type: "fork" as const,
+                        sourceThreadId: input.forkFrom.sourceThreadId,
+                        targetThreadId: input.threadId,
+                        sourcePoint: {
+                          type: "run" as const,
+                          threadId: input.forkFrom.sourceThreadId,
+                          runId: input.forkFrom.sourceRunId,
+                        },
+                        basePoint: null,
+                        sourceProviderInstanceId: instanceId,
+                        targetProviderInstanceId: instanceId,
+                        targetRunId: input.runId,
+                        status: "pending" as const,
+                        resolution: null,
+                        createdBy: "user" as const,
+                        error: null,
+                        createdAt: now,
+                        updatedAt: now,
+                        consumedAt: null,
+                      },
+                    },
+                  ]),
+              {
+                id: yield* idAllocator.allocate.event({ threadId: input.threadId }),
+                type: "message.updated" as const,
+                threadId: input.threadId,
+                runId: input.runId,
+                occurredAt: now,
+                payload: {
+                  id: messageId,
+                  threadId: input.threadId,
+                  runId: input.runId,
+                  nodeId: null,
+                  role: "user" as const,
+                  text: `Prompt for ${input.runId}`,
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "user" as const,
+                  creationSource: "web" as const,
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: yield* idAllocator.allocate.event({ threadId: input.threadId }),
+                type: "run.created" as const,
+                threadId: input.threadId,
+                runId: input.runId,
+                nodeId: rootNodeId,
+                providerInstanceId: instanceId,
+                occurredAt: now,
+                payload: {
+                  id: input.runId,
+                  threadId: input.threadId,
+                  ordinal: input.ordinal,
+                  providerInstanceId: instanceId,
+                  modelSelection,
+                  providerThreadId: input.providerThreadId,
+                  userMessageId: messageId,
+                  rootNodeId,
+                  activeAttemptId: attemptId,
+                  status: "starting" as const,
+                  requestedAt: now,
+                  startedAt: null,
+                  completedAt: null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: yield* idAllocator.allocate.event({ threadId: input.threadId }),
+                type: "run-attempt.created" as const,
+                threadId: input.threadId,
+                runId: input.runId,
+                nodeId: rootNodeId,
+                providerInstanceId: instanceId,
+                occurredAt: now,
+                payload: {
+                  id: attemptId,
+                  runId: input.runId,
+                  attemptOrdinal: 1,
+                  rootNodeId,
+                  providerInstanceId: instanceId,
+                  providerThreadId: input.providerThreadId,
+                  providerTurnId: null,
+                  reason: "initial" as const,
+                  status: "pending" as const,
+                  startedAt: null,
+                  completedAt: null,
+                },
+              },
+              {
+                id: yield* idAllocator.allocate.event({ threadId: input.threadId }),
+                type: "node.updated" as const,
+                threadId: input.threadId,
+                runId: input.runId,
+                nodeId: rootNodeId,
+                providerInstanceId: instanceId,
+                occurredAt: now,
+                payload: {
+                  id: rootNodeId,
+                  threadId: input.threadId,
+                  runId: input.runId,
+                  parentNodeId: null,
+                  rootNodeId,
+                  kind: "root_turn" as const,
+                  status: "pending" as const,
+                  countsForRun: true,
+                  providerThreadId: input.providerThreadId,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  runtimeRequestId: null,
+                  checkpointScopeId: scopeId,
+                  startedAt: null,
+                  completedAt: null,
+                },
+              },
+            ];
+            yield* eventSink.write({ events });
+          });
+
+        // 1) Managed Codex first turn with a preallocated pending:<runId> row.
+        const sourceRun1 = RunId.make("run:tools-codex:source:1");
+        const sourceProviderThreadId = idAllocator.derive.providerThread({
+          driver,
+          nativeThreadId: `pending:${sourceRun1}`,
+        });
+        yield* dispatchRun({
+          threadId: sourceThreadId,
+          runId: sourceRun1,
+          ordinal: 1,
+          providerThreadId: sourceProviderThreadId,
+          preallocateRow: { forkedFrom: null },
+          createThread: true,
+        });
+        yield* turnStart.start({ threadId: sourceThreadId, runId: sourceRun1 });
+        expect(codexRequests.filter((method) => method === "thread/start")).toHaveLength(1);
+        expect(codexRequests.filter((method) => method === "thread/resume")).toHaveLength(0);
+        expect(
+          (yield* projectionStore.findThreadToolsContext(sourceThreadId))?.providerThreadId,
+        ).toBe(sourceProviderThreadId);
+
+        yield* recordServerList(sourceThreadId);
+        const afterFirstTurn = yield* tools.read({ threadId: sourceThreadId }, owner);
+        expect(afterFirstTurn.attachment.state).toBe("attached");
+        expect(afterFirstTurn.attachment.issued.browser).toBe("granted");
+        expect(afterFirstTurn.catalog.provenance).toBe("server_list");
+        expect(afterFirstTurn.provider).toMatchObject({
+          visibility: "owner",
+          driver: "codex",
+          delivery: "codex_split",
+        });
+
+        // 2) Cached resume on the next turn keeps the same identity without reloading natively.
+        const sourceRun2 = RunId.make("run:tools-codex:source:2");
+        yield* dispatchRun({
+          threadId: sourceThreadId,
+          runId: sourceRun2,
+          ordinal: 2,
+          providerThreadId: sourceProviderThreadId,
+        });
+        yield* turnStart.start({ threadId: sourceThreadId, runId: sourceRun2 });
+        expect(codexRequests.filter((method) => method === "thread/resume")).toHaveLength(0);
+        const afterCachedResume = yield* tools.read({ threadId: sourceThreadId }, owner);
+        expect(afterCachedResume.attachmentGeneration).toBe(afterFirstTurn.attachmentGeneration);
+        expect(afterCachedResume.attachment.state).toBe("attached");
+        expect(afterCachedResume.attachment.issued.browser).toBe("granted");
+        expect(afterCachedResume.catalog.provenance).toBe("server_list");
+        expect(afterCachedResume.provider).toMatchObject({
+          visibility: "owner",
+          driver: "codex",
+          delivery: "codex_split",
+        });
+
+        // 3) Native fork read through the actual turn-start service and SQLite projection.
+        const forkRun1 = RunId.make("run:tools-codex:fork:1");
+        const forkProviderThreadId = idAllocator.derive.providerThread({
+          driver,
+          nativeThreadId: `pending:${forkRun1}`,
+        });
+        yield* dispatchRun({
+          threadId: forkThreadId,
+          runId: forkRun1,
+          ordinal: 1,
+          providerThreadId: forkProviderThreadId,
+          preallocateRow: {
+            forkedFrom: {
+              providerThreadId: sourceProviderThreadId,
+              providerTurnId: ProviderTurnId.make(`provider-turn:${sourceRun1}`),
+            },
+          },
+          forkFrom: { sourceThreadId, sourceRunId: sourceRun1 },
+          createThread: true,
+        });
+        yield* turnStart.start({ threadId: forkThreadId, runId: forkRun1 });
+        expect(codexRequests.filter((method) => method === "thread/fork")).toHaveLength(1);
+        expect(
+          (yield* projectionStore.findThreadToolsContext(forkThreadId))?.providerThreadId,
+        ).toBe(forkProviderThreadId);
+
+        yield* recordServerList(forkThreadId);
+        const afterFork = yield* tools.read({ threadId: forkThreadId }, owner);
+        expect(afterFork.attachment.state).toBe("attached");
+        expect(afterFork.attachment.issued.browser).toBe("granted");
+        expect(afterFork.catalog.provenance).toBe("server_list");
+        expect(afterFork.provider).toMatchObject({
+          visibility: "owner",
+          driver: "codex",
+          delivery: "codex_split",
+        });
+
+        // 4) A later observation on the source leaves the fork target's own facts intact.
+        const sourceProjection = yield* projectionStore.getThreadRecords(sourceThreadId, [
+          "providerThreads",
+        ]);
+        const sourceRow = sourceProjection.providerThreads.find(
+          (candidate) => candidate.id === sourceProviderThreadId,
+        );
+        expect(sourceRow).toBeDefined();
+        yield* manager.forgetLoadedProviderThread({
+          providerSessionId,
+          threadId: sourceThreadId,
+          providerThread: sourceRow!,
+          modelSelection,
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd },
+        });
+        yield* mcpSessions.clear(sourceThreadId);
+        const sourceRun3 = RunId.make("run:tools-codex:source:3");
+        yield* dispatchRun({
+          threadId: sourceThreadId,
+          runId: sourceRun3,
+          ordinal: 3,
+          providerThreadId: sourceProviderThreadId,
+        });
+        yield* turnStart.start({ threadId: sourceThreadId, runId: sourceRun3 });
+        expect(codexRequests.filter((method) => method === "thread/resume")).toHaveLength(1);
+
+        const sourceAfterLaterObservation = yield* tools.read({ threadId: sourceThreadId }, owner);
+        expect(sourceAfterLaterObservation.attachment.state).toBe("unattached");
+        expect(sourceAfterLaterObservation.provider).toMatchObject({
+          visibility: "owner",
+          driver: "codex",
+          delivery: "unknown",
+        });
+
+        const forkAfterSourceObservation = yield* tools.read({ threadId: forkThreadId }, owner);
+        expect(forkAfterSourceObservation.attachment.state).toBe("attached");
+        expect(forkAfterSourceObservation.attachment.issued.browser).toBe("granted");
+        expect(forkAfterSourceObservation.catalog.provenance).toBe("server_list");
+        expect(forkAfterSourceObservation.provider).toMatchObject({
+          visibility: "owner",
+          driver: "codex",
+          delivery: "codex_split",
+        });
       }).pipe(Effect.provide(fullLayer));
     }),
 );

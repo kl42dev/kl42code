@@ -802,6 +802,7 @@ export interface ProviderAdapterV2ForkThreadInput {
   readonly sourceProviderTurns?: ReadonlyArray<OrchestrationV2ProviderTurn>;
   readonly providerTurnId?: ProviderTurnId;
   readonly targetThreadId: ThreadId;
+  readonly targetProviderThreadId?: ProviderThreadId;
   readonly ownerNodeId?: NodeId;
   readonly modelSelection?: ModelSelection;
   readonly runtimePolicy?: ProviderAdapterV2RuntimePolicy;

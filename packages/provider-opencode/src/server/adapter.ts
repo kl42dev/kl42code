@@ -1905,7 +1905,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                     const status = response.data?.[name]?.status;
                     input.observeThreadTools({
                       threadId: turn.threadId,
-                      providerThreadId: state.providerThread.id,
+                      providerThreadId: turn.providerThreadId,
                       cwd: input.runtimePolicy.cwd,
                       facts: {
                         attachment: hasT3Mcp ? "attached" : "unattached",

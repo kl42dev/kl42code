@@ -520,7 +520,6 @@ describe("MuseAdapterV2", () => {
         assert.deepEqual(toolObservations, [
           {
             threadId: THREAD_ID,
-            providerThreadId: fresh.id,
             cwd: runtimePolicy.cwd,
             facts: { attachment: "unattached" },
           },

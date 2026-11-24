@@ -5425,9 +5425,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           providerThreadId,
         })),
         [
-          { threadId: harness.threadId, providerThreadId: harness.providerThread.id },
-          { threadId: harness.threadId, providerThreadId: harness.providerThread.id },
-          { threadId: explicitThreadId, providerThreadId: harness.providerThread.id },
+          { threadId: harness.threadId, providerThreadId: undefined },
+          { threadId: harness.threadId, providerThreadId: undefined },
+          { threadId: explicitThreadId, providerThreadId: undefined },
         ],
       );
     }).pipe(
@@ -11994,12 +11994,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         [
           {
             threadId: harness.threadId,
-            providerThreadId: harness.providerThread.id,
+            providerThreadId: undefined,
             facts: { attachment: "unattached" },
           },
           {
             threadId: ThreadId.make("thread-archived-fork-target"),
-            providerThreadId: forkedProviderThread.id,
+            providerThreadId: undefined,
             facts: { attachment: "unattached" },
           },
         ],
