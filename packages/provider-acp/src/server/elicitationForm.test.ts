@@ -1,6 +1,6 @@
 import { assert, describe, it } from "@effect/vitest";
 
-import { parseElicitationForm } from "./elicitationForm.ts";
+import { buildMcpApprovalElicitationForm, parseElicitationForm } from "./elicitationForm.ts";
 
 describe("parseElicitationForm", () => {
   for (const type of ["string", "array"] as const) {
@@ -103,5 +103,71 @@ describe("parseElicitationForm", () => {
       q0: ["Postgres"],
       q0__other: "SQLite",
     });
+  });
+});
+
+describe("buildMcpApprovalElicitationForm", () => {
+  it("matches Decline against every submitted value including multi-select while keeping typed validation on accept (R6 P2-3)", () => {
+    const parsed = parseElicitationForm(
+      {
+        type: "object",
+        properties: {
+          choices: {
+            type: "array",
+            items: { type: "string", enum: ["Remember choice", "Decline"] },
+            minItems: 1,
+          },
+        },
+        required: ["choices"],
+      },
+      "Approve tool?",
+    );
+    assert(parsed !== undefined);
+    const approval = buildMcpApprovalElicitationForm(parsed, "Approve tool?");
+    assert.deepStrictEqual(approval.respond({ choices: ["Remember choice", "Decline"] }), {
+      action: "decline",
+    });
+    assert.deepStrictEqual(approval.respond({ choices: ["Remember choice"] }), {
+      action: "accept",
+      content: { choices: ["Remember choice"] },
+    });
+    assert.deepStrictEqual(approval.respond({ choices: [] }), { action: "cancel" });
+  });
+
+  it("allocates a synthetic decision question id unused by any requested field (R6 P3-1)", () => {
+    const parsed = parseElicitationForm(
+      {
+        type: "object",
+        properties: {
+          decision: { type: "string" },
+          __t3_mcp_approval_decision: { type: "integer" },
+        },
+        required: ["decision", "__t3_mcp_approval_decision"],
+      },
+      "Approve tool?",
+    );
+    assert(parsed !== undefined);
+    const approval = buildMcpApprovalElicitationForm(parsed, "Approve tool?");
+    const ids = approval.questions.map((question) => question.id);
+    assert.strictEqual(ids.length, 3);
+    assert.strictEqual(new Set(ids).size, 3);
+    const decisionId = ids[2]!;
+    assert.deepStrictEqual(approval.respond({ [decisionId]: "decline" }), { action: "decline" });
+    assert.deepStrictEqual(
+      approval.respond({
+        decision: "ok",
+        __t3_mcp_approval_decision: "4",
+        [decisionId]: "accept",
+      }),
+      { action: "accept", content: { decision: "ok", __t3_mcp_approval_decision: 4 } },
+    );
+    assert.deepStrictEqual(
+      approval.respond({
+        decision: "ok",
+        __t3_mcp_approval_decision: "1.5",
+        [decisionId]: "accept",
+      }),
+      { action: "cancel" },
+    );
   });
 });
