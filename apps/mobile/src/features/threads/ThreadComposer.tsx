@@ -323,6 +323,10 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
     draftMessage.trim().length > 0 ||
     hasAttachments ||
     (queuedEdit?.existingAttachments.length ?? 0) > 0;
+  const stopThreadAccessibilityLabel =
+    props.serverConfig?.environment.capabilities.threadStop === true
+      ? gt("Stop thread")
+      : gt("Stop agent");
   const showStopAction = !hasContent && props.canStopThread && queuedEdit === null;
   const onResumeQueue = props.onResumeQueue;
   const [resumingQueue, setResumingQueue] = useState(false);
@@ -1128,7 +1132,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                 {showStopAction ? (
                   <ComposerActionButton
                     size={usesLargeControls ? "large" : "regular"}
-                    accessibilityLabel={gt("Stop agent")}
+                    accessibilityLabel={stopThreadAccessibilityLabel}
                     icon="stop.fill"
                     variant="danger"
                     disabled={!props.canOperateThread}
@@ -1196,7 +1200,7 @@ export const ThreadComposer = function ThreadComposer(props: ThreadComposerProps
                   {showStopAction ? (
                     <ComposerActionButton
                       size={usesLargeControls ? "large" : "regular"}
-                      accessibilityLabel={gt("Stop agent")}
+                      accessibilityLabel={stopThreadAccessibilityLabel}
                       icon="stop.fill"
                       variant="danger"
                       disabled={!props.canOperateThread}

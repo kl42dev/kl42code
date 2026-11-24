@@ -50,7 +50,6 @@ import type {
   ScopedThreadRef,
   ServerConfig as T3ServerConfig,
   UsageLimitsReport,
-  RunId,
 } from "@t3tools/contracts";
 import {
   appendCodexArtifactTemplateUsePrompt,
@@ -177,6 +176,22 @@ import {
 import { appAtomRegistry } from "../../state/atom-registry";
 import { threadStreamHaptics } from "./threadStreamHaptics";
 import { useAtomCommand } from "../../state/use-atom-command";
+import {
+  classifyThreadTaskStopSummary,
+  findThreadTaskRowForForceStop,
+  selectThreadTaskAction,
+  threadTaskSelectionPendingKey,
+} from "@t3tools/client-runtime/state/thread-tasks";
+import {
+  useApplyThreadTaskAction,
+  useTargetedThreadTasks,
+  useThreadTaskActionPending,
+  useThreadTaskActionPermission,
+} from "../../state/threadTasks";
+import {
+  threadTaskFeedbackMessage,
+  threadTaskReceiptSummaryLabel,
+} from "./threadTasksPresentation";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import type { PendingUserInputDraftAnswer } from "@t3tools/client-runtime/state/pending-user-input";
 import type { RunStopPresentation } from "@t3tools/client-runtime/state/thread-execution";
@@ -310,6 +325,7 @@ export interface ThreadDetailScreenProps {
   readonly onNativePasteImages: (uris: ReadonlyArray<string>) => Promise<boolean>;
   readonly onNativePasteText: (paste: ComposerTextPaste) => Promise<void>;
   readonly onRemoveDraftImage: (imageId: string) => void;
+  readonly onOpenTasksInspector?: (() => void) | undefined;
   readonly onStopThread: () => void;
   /** Present while the thread's queue is held. */
   readonly onResumeQueue: (() => Promise<void>) | null;
@@ -581,23 +597,86 @@ function ThreadDetailBody(
     anyRunStop?.background && props.selectedThread.pendingBackgroundTasks.length === 0
       ? null
       : anyRunStop;
+  const supportsTasks = props.serverConfig?.environment.capabilities.threadTasksV1 === true;
+  const supportsTaskActions =
+    props.serverConfig?.environment.capabilities.threadTaskActionsV1 === true;
+  const supportsThreadStop = props.serverConfig?.environment.capabilities.threadStop === true;
+  const forceBannerVisible =
+    runStop !== null && runStop.state === "unresponsive" && contentPresentationKind === "ready";
+  const forceRunId = runStop?.runId;
+  // Mount a narrow targeted Force subscription only while the unresponsive banner is shown.
+  const forceTasks = useTargetedThreadTasks(
+    forceBannerVisible && supportsTaskActions && forceRunId !== undefined
+      ? {
+          environmentId: props.environmentId,
+          threadId: props.selectedThread.id,
+          targets: [{ kind: "run", runId: forceRunId }],
+        }
+      : null,
+  );
+  const forceTaskRow =
+    forceBannerVisible && supportsTaskActions
+      ? findThreadTaskRowForForceStop(forceTasks.view, forceRunId)
+      : null;
+  const forceTaskAction =
+    forceTaskRow === null ? null : selectThreadTaskAction(forceTasks.state, forceTaskRow.key);
+  const forceSelection =
+    forceTaskAction?.selection.action === "forceStop" ? forceTaskAction.selection : null;
+  const canForceStopTasks = useThreadTaskActionPermission(
+    forceBannerVisible && supportsTaskActions ? props.environmentId : null,
+    forceSelection,
+  );
+  const forcePendingKey =
+    forceSelection === null
+      ? null
+      : threadTaskSelectionPendingKey(props.environmentId, forceSelection);
+  const forceTaskPending = useThreadTaskActionPending(forcePendingKey);
+  const applyTaskAction = useApplyThreadTaskAction();
+
   const forceStopThread = useAtomCommand(orchestrationEnvironment.forceStopThread, {
     reportFailure: false,
   });
-  const canForceStop =
+  const canForceStopLegacy =
     useAtomValue(orchestrationEnvironment.forceStopThread.permissionAtom(props.environmentId)) &&
-    props.serverConfig?.environment.capabilities.threadForceStop === true;
+    props.serverConfig?.environment.capabilities.threadForceStop === true &&
+    forceRunId !== undefined;
+  const canForceStop = supportsTaskActions
+    ? forceSelection !== null && canForceStopTasks
+    : canForceStopLegacy;
   const [forceStoppingKey, setForceStoppingKey] = useState<string | null>(null);
-  // The run that ignored Stop, so a confirmation left open cannot hit a newer run.
-  const forceStop = async (runId: RunId | undefined) => {
+  const forceStopping = supportsTaskActions
+    ? forceTaskPending
+    : forceStoppingKey === selectedThreadKey;
+  const forceStop = async () => {
+    if (supportsTaskActions) {
+      if (forceSelection === null || forceTaskPending) return;
+      const outcome = await applyTaskAction({
+        environmentId: props.environmentId,
+        threadId: props.selectedThread.id,
+        selection: forceSelection,
+      });
+      if (outcome.kind === "error") {
+        Dialog.alert(
+          gt("Could not force stop the agent"),
+          threadTaskFeedbackMessage({ kind: "error", reason: outcome.reason }, messages),
+        );
+      } else if (outcome.kind === "receipt") {
+        const status = classifyThreadTaskStopSummary(outcome.receipt);
+        if (status !== "confirmed" && status !== "accepted") {
+          Dialog.alert(
+            gt("Force stop update"),
+            threadTaskReceiptSummaryLabel(outcome.receipt, messages),
+          );
+        }
+      }
+      return;
+    }
+    if (forceRunId === undefined || forceStoppingKey === selectedThreadKey) return;
     const threadKey = selectedThreadKey;
     setForceStoppingKey(threadKey);
     const result = await forceStopThread({
       environmentId: props.environmentId,
-      input:
-        runId === undefined
-          ? { threadId: props.selectedThread.id }
-          : { threadId: props.selectedThread.id, runId },
+      input: { threadId: props.selectedThread.id, runId: forceRunId },
     });
     setForceStoppingKey((current) => (current === threadKey ? null : current));
     if (result._tag === "Failure") {
@@ -758,6 +837,9 @@ function ThreadDetailBody(
     : null;
   const backgroundLine = ((): ThreadStatusLineModel | null => {
     if (pendingBackgroundWork === null || contentPresentationKind !== "ready") return null;
+    const stopLabel = supportsThreadStop
+      ? gt("Stop thread")
+      : gt("Stop", { $context: "verb, button" });
     return {
       key: "background",
       icon: pendingBackgroundWork.waiting ? "person.2" : "terminal",
@@ -767,14 +849,18 @@ function ThreadDetailBody(
         .join(", ")}`,
       onOpen: () => {
         Keyboard.dismiss();
+        if (supportsTasks && props.onOpenTasksInspector) {
+          props.onOpenTasksInspector();
+          return;
+        }
         navigation.navigate("ThreadBackgroundWork", {
           environmentId: props.environmentId,
           threadId: props.selectedThread.id,
         });
       },
       action: {
-        label: statusPending ? gt("Stopping...") : gt("Stop", { $context: "verb, button" }),
-        accessibilityLabel: gt("Stop background work"),
+        label: statusPending ? gt("Stopping...") : stopLabel,
+        accessibilityLabel: supportsThreadStop ? gt("Stop thread") : gt("Stop background work"),
         disabled: !props.canOperateThread || statusPending,
         onPress: () => void runStatusAction("stop"),
       },
@@ -842,22 +928,10 @@ function ThreadDetailBody(
         action:
           unresponsive && canForceStop
             ? {
-                label:
-                  forceStoppingKey === selectedThreadKey
-                    ? gt("Force stopping...")
-                    : gt("Force stop"),
+                label: forceStopping ? gt("Force stopping...") : gt("Force stop"),
                 accessibilityLabel: gt("Force stop the agent"),
-                disabled: forceStoppingKey === selectedThreadKey,
-                onPress: () =>
-                  Dialog.confirm({
-                    title: gt("Force stop the agent?"),
-                    message: gt(
-                      "It has not answered Stop. Force stop ends the turn and kills the agent's processes, unless other working threads share them.",
-                    ),
-                    confirmText: gt("Force stop"),
-                    destructive: true,
-                    onConfirm: () => void forceStop(runStop.runId),
-                  }),
+                disabled: forceStopping,
+                onPress: () => void forceStop(),
               }
             : null,
       };

@@ -338,7 +338,26 @@ describe("resolveSubagentStopTarget", () => {
       kind: "workflow",
       input: { threadId: native.threadId, subagentId: native.id },
     });
+    expect(
+      resolveSubagentStopTarget({
+        ...native,
+        driver: ProviderDriverKind.make("omlx"),
+        nativeTaskRef: { ...native.nativeTaskRef, driver: ProviderDriverKind.make("omlx") },
+        workflow,
+      }),
+    ).toEqual({
+      kind: "workflow",
+      input: { threadId: native.threadId, subagentId: native.id },
+    });
     expect(resolveSubagentStopTarget({ ...native, workflow, status: "waiting" })).toBeNull();
+    expect(resolveSubagentStopTarget({ ...native, workflow, runId: null })).toBeNull();
+    expect(
+      resolveSubagentStopTarget({
+        ...native,
+        workflow,
+        nativeTaskRef: { ...native.nativeTaskRef, strength: "weak" },
+      }),
+    ).toBeNull();
     expect(resolveSubagentStopTarget({ ...stopAgent, workflow })).toBeNull();
     expect(resolveSubagentStopTarget({ ...native, workflow, nativeTaskRef: null })).toBeNull();
     expect(

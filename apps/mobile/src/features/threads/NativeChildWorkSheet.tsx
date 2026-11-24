@@ -1,31 +1,55 @@
-import * as Dialog from "../../components/ui/Dialog";
-import { threadEnvironment } from "../../state/threads";
-import { useState } from "react";
 import { useAtomValue } from "@effect/atom-react";
-import { useAtomCommand } from "../../state/use-atom-command";
-import type {
-  EnvironmentId,
-  NodeId,
-  OrchestrationV2GetNativeChildWorkResult,
-  OrchestrationV2NativeChildWork,
-  ThreadId,
+import {
+  classifyThreadTaskStopSummary,
+  findThreadTaskRowForSubagent,
+  selectThreadTaskAction,
+  threadTaskSelectionPendingKey,
+} from "@t3tools/client-runtime/state/thread-tasks";
+import {
+  AuthOrchestrationOperateScope,
+  type EnvironmentId,
+  type NodeId,
+  type OrchestrationV2GetNativeChildWorkResult,
+  type OrchestrationV2NativeChildWork,
+  type ThreadId,
+  type ThreadTaskRowSelectionV1,
+  type ThreadTasksRowV1,
 } from "@t3tools/contracts";
-import { T, useGT } from "gt-react-native";
-import { ScrollView, View, TextInput } from "react-native";
+import { T, useGT, useMessages } from "gt-react-native";
+import { useState } from "react";
+import { ScrollView, TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { Sheet } from "../../components/ui/Sheet";
+import { useEnvironmentServerConfig } from "../../state/entities";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
+import { useEnvironmentScope } from "../../state/session";
+import {
+  useApplyThreadTaskAction,
+  useTargetedThreadTasks,
+  useThreadTaskActionFeedback,
+  useThreadTaskActionPending,
+  useThreadTaskActionPermission,
+} from "../../state/threadTasks";
+import { threadEnvironment } from "../../state/threads";
+import { useAtomCommand } from "../../state/use-atom-command";
+import {
+  threadTaskActionBusyLabel,
+  threadTaskActionLabel,
+  threadTaskFeedbackMessage,
+  threadTaskNativeDisposesNestedWorkNote,
+  threadTaskOutcomeLabel,
+} from "./threadTasksPresentation";
 
 const stepLabel = (type: string) => {
   const words = type.toLowerCase().replaceAll("_", " ");
   return words.charAt(0).toUpperCase() + words.slice(1);
 };
 
-/** Mount only while open so hidden child transcripts do not load. */
+/** Mount only while open so hidden child transcripts and targeted Tasks cuts do not load. */
 export function NativeChildWorkSheet(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -34,6 +58,10 @@ export function NativeChildWorkSheet(props: {
 }) {
   const gt = useGT();
   const insets = useSafeAreaInsets();
+  const config = useEnvironmentServerConfig(props.environmentId);
+  const supportsTasks = config?.environment.capabilities.threadTasksV1 === true;
+  const supportsTaskActions = config?.environment.capabilities.threadTaskActionsV1 === true;
+
   const query = useEnvironmentQuery<OrchestrationV2GetNativeChildWorkResult, unknown>(
     orchestrationEnvironment.nativeChildWork({
       environmentId: props.environmentId,
@@ -43,7 +71,27 @@ export function NativeChildWorkSheet(props: {
       },
     }),
   );
+  const tasks = useTargetedThreadTasks(
+    props.subagentId !== undefined && (supportsTasks || supportsTaskActions)
+      ? {
+          environmentId: props.environmentId,
+          threadId: props.threadId,
+          targets: [{ kind: "subagent", taskId: props.subagentId }],
+        }
+      : null,
+  );
+  const taskRow =
+    props.subagentId !== undefined && (supportsTasks || supportsTaskActions)
+      ? findThreadTaskRowForSubagent(tasks.view, props.subagentId)
+      : null;
+  const taskAction =
+    supportsTaskActions && taskRow !== null
+      ? selectThreadTaskAction(tasks.state, taskRow.key)
+      : null;
+
   const children = query.data?.children;
+  const canSteerAny = children?.some((child) => child.canSteer) === true;
+
   return (
     <Sheet title={gt("Subagent work")} onClose={props.onClose}>
       <ScrollView
@@ -73,13 +121,26 @@ export function NativeChildWorkSheet(props: {
         ) : (
           children.map((child) => <NativeChild key={child.conversationId} child={child} />)
         )}
-        {props.subagentId !== undefined && children?.some((child) => child.canSteer) ? (
+        {props.subagentId !== undefined && canSteerAny ? (
           <NativeChildSteering
-            key={`${props.threadId}:${props.subagentId}`}
+            key={`steer:${props.threadId}:${props.subagentId}`}
             environmentId={props.environmentId}
             threadId={props.threadId}
             subagentId={props.subagentId}
             onSent={query.refresh}
+          />
+        ) : null}
+        {props.subagentId !== undefined ? (
+          <NativeChildStopControl
+            key={`stop:${props.threadId}:${props.subagentId}`}
+            environmentId={props.environmentId}
+            threadId={props.threadId}
+            subagentId={props.subagentId}
+            supportsTaskActions={supportsTaskActions}
+            taskRow={taskRow}
+            taskSelection={taskAction?.selection ?? null}
+            legacyStoppable={canSteerAny}
+            onRefreshTranscript={query.refresh}
           />
         ) : null}
         <View className="flex-row justify-end">
@@ -142,20 +203,20 @@ function NativeChild(props: { readonly child: OrchestrationV2NativeChildWork }) 
 }
 
 function NativeChildSteering(props: {
-  environmentId: EnvironmentId;
-  threadId: ThreadId;
-  subagentId: NodeId;
-  onSent: () => void;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly subagentId: NodeId;
+  readonly onSent: () => void;
 }) {
   const gt = useGT();
   const allowed = useAtomValue(
     orchestrationEnvironment.steerNativeChild.permissionAtom(props.environmentId),
   );
   const steer = useAtomCommand(orchestrationEnvironment.steerNativeChild);
-  const interrupt = useAtomCommand(threadEnvironment.interruptTurn);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [sending, setSending] = useState(false);
+
   const send = async () => {
     if (!allowed || sending || !message.trim()) return;
     setSending(true);
@@ -163,23 +224,16 @@ function NativeChildSteering(props: {
     const result = await steer({
       environmentId: props.environmentId,
       input: { threadId: props.threadId, subagentId: props.subagentId, message: message.trim() },
-    }).finally(() => setSending(false));
+    });
+    setSending(false);
     if (result._tag === "Success") {
       setMessage("");
       props.onSent();
-    } else if (result._tag === "Failure") setError(gt("Could not send the message."));
+    } else if (result._tag === "Failure") {
+      setError(gt("Could not send the message."));
+    }
   };
-  const stop = async () => {
-    if (!allowed || sending) return;
-    setSending(true);
-    setError(null);
-    const result = await interrupt({
-      environmentId: props.environmentId,
-      input: { threadId: props.threadId, subagentId: props.subagentId },
-    }).finally(() => setSending(false));
-    if (result._tag === "Failure") setError(gt("Could not stop the subagent."));
-    else props.onSent();
-  };
+
   return (
     <View className="gap-2">
       {error ? (
@@ -203,20 +257,148 @@ function NativeChildSteering(props: {
         disabled={!allowed || sending || !message.trim()}
         onPress={() => void send()}
       />
-      <Button
-        label={gt("Stop subagent")}
-        tone="danger"
-        disabled={!allowed || sending}
-        onPress={() =>
-          Dialog.confirm({
-            title: gt("Stop subagent?"),
-            message: gt("Stop this subagent?"),
-            confirmText: gt("Stop"),
-            destructive: true,
-            onConfirm: () => void stop(),
-          })
+    </View>
+  );
+}
+
+function NativeChildStopControl(props: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly subagentId: NodeId;
+  readonly supportsTaskActions: boolean;
+  readonly taskRow: ThreadTasksRowV1 | null;
+  readonly taskSelection: ThreadTaskRowSelectionV1 | null;
+  readonly legacyStoppable: boolean;
+  readonly onRefreshTranscript: () => void;
+}) {
+  const gt = useGT();
+  const messages = useMessages();
+  const canApplyTaskAction = useThreadTaskActionPermission(
+    props.supportsTaskActions ? props.environmentId : null,
+    props.taskSelection,
+  );
+  const currentPendingKey =
+    props.taskSelection === null
+      ? null
+      : threadTaskSelectionPendingKey(props.environmentId, props.taskSelection);
+  const [lastSubmittedKey, setLastSubmittedKey] = useState<string | null>(null);
+  const activeKey = currentPendingKey ?? lastSubmittedKey;
+  const taskPending = useThreadTaskActionPending(currentPendingKey);
+  const taskFeedback = useThreadTaskActionFeedback(activeKey);
+  const applyTaskAction = useApplyThreadTaskAction();
+
+  // Older servers check orchestration operate scope independently of steerNativeChild.
+  const canInterruptLegacy = useEnvironmentScope(
+    props.environmentId,
+    AuthOrchestrationOperateScope,
+  );
+  const interrupt = useAtomCommand(threadEnvironment.interruptTurn);
+  const [legacyStopping, setLegacyStopping] = useState(false);
+  const [legacyError, setLegacyError] = useState<string | null>(null);
+
+  const disposesNestedWork =
+    props.taskRow?.kind === "native" && props.taskRow.disposesNestedWork === true;
+  const showTaskStopButton =
+    props.supportsTaskActions && props.taskSelection !== null && canApplyTaskAction;
+  const showLegacyStopButton =
+    !props.supportsTaskActions && props.legacyStoppable && canInterruptLegacy;
+
+  const rowOutcome = props.taskRow?.stop?.outcome ?? null;
+  const feedbackNotice =
+    rowOutcome !== null
+      ? {
+          text: threadTaskOutcomeLabel(rowOutcome, messages),
+          danger:
+            rowOutcome.state === "failed" ||
+            rowOutcome.state === "refused" ||
+            rowOutcome.state === "unsupported",
         }
-      />
+      : taskFeedback !== null
+        ? {
+            text: threadTaskFeedbackMessage(taskFeedback, messages),
+            danger:
+              taskFeedback.kind === "error" ||
+              classifyThreadTaskStopSummary(taskFeedback.receipt) === "failed" ||
+              classifyThreadTaskStopSummary(taskFeedback.receipt) === "refused" ||
+              classifyThreadTaskStopSummary(taskFeedback.receipt) === "unsupported",
+          }
+        : legacyError !== null
+          ? { text: legacyError, danger: true }
+          : null;
+
+  if (!showTaskStopButton && !showLegacyStopButton && feedbackNotice === null) {
+    return null;
+  }
+
+  const stop = async () => {
+    if (props.supportsTaskActions) {
+      const selection = props.taskSelection;
+      if (selection === null || taskPending) return;
+      setLastSubmittedKey(threadTaskSelectionPendingKey(props.environmentId, selection));
+      const outcome = await applyTaskAction({
+        environmentId: props.environmentId,
+        threadId: props.threadId,
+        selection,
+      });
+      if (outcome.kind === "receipt") {
+        props.onRefreshTranscript();
+      }
+      return;
+    }
+    if (!showLegacyStopButton || legacyStopping) return;
+    setLegacyStopping(true);
+    setLegacyError(null);
+    const result = await interrupt({
+      environmentId: props.environmentId,
+      input: { threadId: props.threadId, subagentId: props.subagentId },
+    });
+    setLegacyStopping(false);
+    if (result._tag === "Failure") {
+      setLegacyError(gt("Could not stop the subagent."));
+    } else {
+      props.onRefreshTranscript();
+    }
+  };
+
+  const buttonLabel =
+    props.supportsTaskActions && props.taskSelection !== null
+      ? taskPending
+        ? threadTaskActionBusyLabel(props.taskSelection.action, messages)
+        : props.taskSelection.action === "stopNativeChild"
+          ? gt("Stop subagent")
+          : threadTaskActionLabel(props.taskSelection.action, messages)
+      : legacyStopping
+        ? gt("Stopping…")
+        : gt("Stop subagent");
+
+  const disposesNote = disposesNestedWork ? threadTaskNativeDisposesNestedWorkNote(messages) : null;
+
+  return (
+    <View className="gap-2">
+      {feedbackNotice !== null ? (
+        <Text
+          accessibilityRole={feedbackNotice.danger ? "alert" : undefined}
+          accessibilityLiveRegion="polite"
+          className={
+            feedbackNotice.danger
+              ? "text-sm text-danger-foreground"
+              : "text-sm text-foreground-secondary"
+          }
+        >
+          {feedbackNotice.text}
+        </Text>
+      ) : null}
+      {showTaskStopButton && disposesNote !== null ? (
+        <Text className="text-xs text-foreground-secondary">{disposesNote}</Text>
+      ) : null}
+      {showTaskStopButton || showLegacyStopButton ? (
+        <Button
+          label={buttonLabel}
+          tone="danger"
+          disabled={props.supportsTaskActions ? taskPending : legacyStopping}
+          onPress={() => void stop()}
+        />
+      ) : null}
     </View>
   );
 }
