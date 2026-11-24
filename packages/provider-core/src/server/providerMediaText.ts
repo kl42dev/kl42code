@@ -1,5 +1,9 @@
+import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
+
 const MAX_TEXT_BYTES = 16 * 1024 * 1024;
 const IMAGE_OMITTED = "[image omitted]";
+export const PROVIDER_DATA_OMITTED = "[data omitted]";
+const WEB_SNIPPET_MAX_CHARS = 8_000;
 
 const TEXT_TOKEN =
   /[\ud800-\udbff][\udc00-\udfff]|[^\x00-\x7f]|(?:(?<=\\(?:[nrt]|u000[9ad]))|\b)data:image\/[a-z0-9!#$&^.+-]{1,127}(?:;[a-z0-9!#$&^.+_=:%@*-]{1,127}){0,8},/gi;
@@ -58,4 +62,55 @@ export function scanProviderMediaText(
 
 export function stripProviderMediaText(value: string, budget = providerMediaTextBudget()): string {
   return scanProviderMediaText(value, budget) ?? value;
+}
+
+type WebDisplay = Pick<
+  Extract<OrchestrationV2TurnItem, { type: "web_search" }>,
+  "title" | "patterns" | "results"
+>;
+
+export function boundProviderWebSnippet(value: string, budget = providerMediaTextBudget()): string {
+  const availableBytes = budget.remainingBytes;
+  const text = scanProviderMediaText(value, budget);
+  if (text === undefined) return `${PROVIDER_DATA_OMITTED} (at least ${value.length} bytes)`;
+  if (text.length <= WEB_SNIPPET_MAX_CHARS) return text;
+  // Clip after scrubbing, so a media URL or a Unicode pair cannot be cut in the raw page.
+  const note = `\n${PROVIDER_DATA_OMITTED} (${availableBytes - budget.remainingBytes} bytes)`;
+  const limit = WEB_SNIPPET_MAX_CHARS - note.length;
+  const last = text.charCodeAt(limit - 1);
+  const end = last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
+  return text.slice(0, end) + note;
+}
+
+export function stripProviderWebDisplay(
+  display: WebDisplay,
+  budget = providerMediaTextBudget(),
+): WebDisplay {
+  const cleanText = (value: string) =>
+    scanProviderMediaText(value, budget) ?? PROVIDER_DATA_OMITTED;
+  const title = display.title === null ? null : cleanText(display.title);
+  const patterns = display.patterns?.map(cleanText);
+  const results = display.results?.flatMap((result) => {
+    const url =
+      result.url === undefined || scanProviderMediaText(result.url, budget) !== result.url
+        ? undefined
+        : result.url;
+    const title = result.title === undefined ? undefined : cleanText(result.title);
+    const snippet =
+      result.snippet === undefined ? undefined : boundProviderWebSnippet(result.snippet, budget);
+    return url === undefined && title === undefined && snippet === undefined
+      ? []
+      : [
+          {
+            ...(url === undefined ? {} : { url }),
+            ...(title === undefined ? {} : { title }),
+            ...(snippet === undefined ? {} : { snippet }),
+          },
+        ];
+  });
+  return {
+    title,
+    ...(patterns === undefined ? {} : { patterns }),
+    ...(results === undefined || results.length === 0 ? {} : { results }),
+  };
 }

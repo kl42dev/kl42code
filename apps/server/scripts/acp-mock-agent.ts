@@ -1417,8 +1417,13 @@ const program = Effect.gen(function* () {
             toolCallId: "grok-web-fetch",
             title: "Fetch: https://t3.codes",
             kind: "fetch",
-            status: "completed",
+            status: "in_progress",
             rawInput: { variant: "WebFetch", url: "https://t3.codes" },
+          },
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "grok-web-fetch",
+            status: "completed",
             rawOutput: {
               type: "WebFetch",
               Content: { url: "https://t3.codes", content: "T3 Code page" },
@@ -1426,7 +1431,10 @@ const program = Effect.gen(function* () {
             content: [
               {
                 type: "content",
-                content: { type: "text", text: "T3 Code page data:image/png;base64,QUNQRkVUQ0g=" },
+                content: {
+                  type: "text",
+                  text: `T3 Code page data:image/png;base64,QUNQRkVUQ0g= ${"x".repeat(8_000)}`,
+                },
               },
             ],
           },

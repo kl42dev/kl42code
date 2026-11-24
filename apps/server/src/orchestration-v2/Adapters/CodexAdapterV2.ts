@@ -8,6 +8,7 @@ import * as DocumentText from "../../provider/DocumentText.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
 import { revertCodexThread } from "../../provider/CodexThreadRevert.ts";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
+import { stripProviderWebDisplay } from "@t3tools/provider-core/server/providerMediaText";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
 import {
   CodexAppServerEventSink,
@@ -4423,12 +4424,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               parentItemId: null,
               ordinal,
               status,
-              title: null,
               startedAt,
               completedAt,
               updatedAt,
               type: "web_search",
-              ...(patterns.length === 0 ? {} : { patterns: [...patterns] }),
+              ...stripProviderWebDisplay({
+                title: null,
+                ...(patterns.length === 0 ? {} : { patterns }),
+              }),
             };
             return { node, turnItem };
           },

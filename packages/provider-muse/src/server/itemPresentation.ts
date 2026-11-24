@@ -1,4 +1,5 @@
 import type { OrchestrationV2TurnItem, OrchestrationV2TurnItemStatus } from "@t3tools/contracts";
+import { stripProviderWebDisplay } from "@t3tools/provider-core/server/providerMediaText";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -127,10 +128,13 @@ export function museToolPresentation(
     const results =
       hits ?? (output ? [{ ...(pageUrl ? { url: pageUrl } : {}), snippet: output }] : []);
     return {
-      ...shared,
+      status,
       type: "web_search",
-      ...(query ? { patterns: [query] } : {}),
-      ...(results.length ? { results } : {}),
+      ...stripProviderWebDisplay({
+        title: shared.title,
+        ...(query ? { patterns: [query] } : {}),
+        ...(results.length ? { results } : {}),
+      }),
     };
   }
   return {

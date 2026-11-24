@@ -78,7 +78,9 @@ import { makeAcpMcpOverAcpBridge, type AcpMcpOverAcpBridge } from "./mcpOverAcpB
 import { mcpToolPresentation } from "@t3tools/provider-core/server/mcpToolPresentation";
 import {
   providerMediaTextBudget,
+  scanProviderMediaText,
   stripProviderMediaText,
+  stripProviderWebDisplay,
   type ProviderMediaTextBudget,
 } from "@t3tools/provider-core/server/providerMediaText";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -1520,15 +1522,17 @@ function acpBackendWebSearch(
     const url = unknownRecord(source)?.url;
     if (typeof url !== "string") continue;
     const trimmed = url.trim();
-    if (trimmed && stripProviderMediaText(trimmed, budget) === trimmed) urls.add(trimmed);
+    if (trimmed) urls.add(trimmed);
   }
   if (urls.size === 0) {
-    for (const match of textFromUnknown(rawOutput)?.matchAll(/https?:\/\/[^\s<>"]+/gu) ?? []) {
+    const text = textFromUnknown(rawOutput);
+    const citations = text === undefined ? undefined : scanProviderMediaText(text, budget);
+    for (const match of citations?.matchAll(/https?:\/\/[^\s<>"]+/gu) ?? []) {
       urls.add(trimCitationUrl(match[0]));
     }
   }
   return {
-    query: query === undefined ? undefined : stripProviderMediaText(query, budget),
+    query,
     results: [...urls].map((url) => ({ url })),
   };
 }
@@ -4822,29 +4826,29 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   typeof toolCall.data.title === "string" ? toolCall.data.title : title,
                 );
                 if (backendSearch !== undefined) {
-                  const label = stripProviderMediaText(
-                    nonEmptyText(toolCall.data.title, title ?? "Web search")
-                      .replace(/:\s*$/u, "")
-                      // Antigravity titles the call "Running search_web".
-                      .replace(
-                        /^\s*(?:run(?:ning)?\s+)?(?:web_search|search_web)\s*$/iu,
-                        "Web search",
-                      ),
+                  const label = nonEmptyText(toolCall.data.title, title ?? "Web search")
+                    .replace(/:\s*$/u, "")
+                    // Antigravity titles the call "Running search_web".
+                    .replace(
+                      /^\s*(?:run(?:ning)?\s+)?(?:web_search|search_web)\s*$/iu,
+                      "Web search",
+                    );
+                  const display = stripProviderWebDisplay(
+                    {
+                      title: label,
+                      ...(backendSearch.query === undefined
+                        ? {}
+                        : { patterns: [backendSearch.query] }),
+                      results: backendSearch.results,
+                    },
                     budget,
                   );
+                  const query = display.patterns?.[0];
                   turnItem = {
                     ...base,
-                    title:
-                      backendSearch.query === undefined
-                        ? label
-                        : `${label}: ${backendSearch.query}`,
+                    ...display,
+                    title: query === undefined ? display.title : `${display.title}: ${query}`,
                     type: "web_search",
-                    ...(backendSearch.query === undefined
-                      ? {}
-                      : { patterns: [backendSearch.query] }),
-                    ...(backendSearch.results.length === 0
-                      ? {}
-                      : { results: backendSearch.results }),
                   };
                   break;
                 }
@@ -4908,26 +4912,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 // Grok rawOutput.Content is unreadable by textFromUnknown; bounded content blocks duplicate it.
                 const outputText =
                   textFromUnknown(toolCall.data.content) ?? textFromUnknown(rawOutput);
-                const budget = providerMediaTextBudget();
-                const pattern =
-                  path === undefined ? undefined : stripProviderMediaText(path, budget);
-                const snippet =
-                  outputText === undefined ? undefined : stripProviderMediaText(outputText, budget);
                 turnItem = {
                   ...base,
-                  title: title === null ? null : stripProviderMediaText(title, budget),
                   type: "web_search",
-                  ...(pattern === undefined ? {} : { patterns: [pattern] }),
-                  ...(path === undefined || (path !== pattern && snippet === undefined)
-                    ? {}
-                    : {
-                        results: [
-                          {
-                            ...(path === pattern ? { url: path } : {}),
-                            ...(snippet === undefined ? {} : { snippet }),
-                          },
-                        ],
-                      }),
+                  ...stripProviderWebDisplay({
+                    title,
+                    ...(path === undefined
+                      ? {}
+                      : {
+                          patterns: [path],
+                          results: [
+                            {
+                              url: path,
+                              ...(outputText === undefined ? {} : { snippet: outputText }),
+                            },
+                          ],
+                        }),
+                  }),
                 };
                 break;
               }
@@ -6310,7 +6311,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               break;
             }
             default: {
-              const parsed = parseSessionUpdateEvent(notification);
+              const parsed = parseSessionUpdateEvent(
+                notification,
+                update.sessionUpdate === "tool_call_update" && update.kind === undefined
+                  ? context.tools.get(update.toolCallId)?.kind
+                  : undefined,
+              );
               for (const event of parsed.events) {
                 if (event._tag === "ToolCallUpdated") {
                   yield* emitTool(context, event.toolCall, undefined, event.rawPayload);

@@ -1,7 +1,7 @@
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts";
 import {
-  providerMediaTextBudget,
   stripProviderMediaText,
+  stripProviderWebDisplay,
 } from "@t3tools/provider-core/server/providerMediaText";
 import { HTML_RENDER_TOOL_NAME } from "@t3tools/shared/htmlRender";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
@@ -208,31 +208,25 @@ export function openCodeToolTurnItem(
     case "web_search": {
       const pattern = recordString(input, "query", "url", "pattern");
       const url = recordString(input, "url")?.trim();
-      const budget = providerMediaTextBudget();
       const codeSearch = /^code_?search$/i.test(tool.name);
-      const display = (text: string | undefined) =>
-        text === undefined || codeSearch ? text : stripProviderMediaText(text, budget);
-      const displayPattern = display(pattern);
-      const cleanedUrl = url === pattern ? displayPattern : display(url);
-      const snippet = display(output);
-      return {
-        ...base,
-        title:
-          base.title === pattern
-            ? (displayPattern ?? null)
-            : (display(base.title ?? undefined) ?? null),
-        type: "web_search",
-        ...(displayPattern === undefined ? {} : { patterns: [displayPattern] }),
-        ...(!snippet?.trim()
+      const display = {
+        title: base.title,
+        ...(pattern === undefined ? {} : { patterns: [pattern] }),
+        ...(!output?.trim()
           ? {}
           : {
               results: [
                 {
-                  ...(url === undefined || cleanedUrl !== url ? {} : { url }),
-                  snippet: snippet.slice(0, SEARCH_PREVIEW_MAX_CHARS),
+                  ...(url === undefined ? {} : { url }),
+                  snippet: codeSearch ? output.slice(0, SEARCH_PREVIEW_MAX_CHARS) : output,
                 },
               ],
             }),
+      };
+      return {
+        ...base,
+        ...(codeSearch ? display : stripProviderWebDisplay(display)),
+        type: "web_search",
       };
     }
     case "dynamic_tool": {

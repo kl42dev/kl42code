@@ -11,6 +11,7 @@ import {
   mergeToolActivityData,
 } from "@t3tools/shared/toolActivity";
 import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
+import { boundProviderWebSnippet } from "@t3tools/provider-core/server/providerMediaText";
 import type {
   OrchestrationV2ProviderThreadNativeMetadata,
   ThreadTokenUsageSnapshot,
@@ -669,7 +670,10 @@ function boundToolCallOutputText(text: string): string {
 const RAW_OUTPUT_TEXT_FIELDS = ["content", "stdout", "stderr", "output"] as const;
 
 // rawOutput can duplicate cumulative output and bypass content limits.
-function boundToolCallRawOutput(rawOutput: unknown): unknown {
+function boundToolCallRawOutput(rawOutput: unknown, webFetch: boolean): unknown {
+  if (webFetch && typeof rawOutput === "string" && rawOutput.length > TOOL_CALL_CONTENT_MAX_CHARS) {
+    return boundProviderWebSnippet(rawOutput);
+  }
   if (!isRecord(rawOutput)) {
     return rawOutput;
   }
@@ -678,7 +682,7 @@ function boundToolCallRawOutput(rawOutput: unknown): unknown {
   for (const field of RAW_OUTPUT_TEXT_FIELDS) {
     const value = rawOutput[field];
     if (typeof value === "string" && value.length > TOOL_CALL_CONTENT_MAX_CHARS) {
-      bounded[field] = boundToolCallOutputText(value);
+      bounded[field] = webFetch ? boundProviderWebSnippet(value) : boundToolCallOutputText(value);
       changed = true;
     }
   }
@@ -721,6 +725,7 @@ function boundToolCallContentEntries(
 
 function extractTextContentFromToolCallContent(
   content: ReadonlyArray<EffectAcpSchema.ToolCallContent> | null | undefined,
+  webFetch: boolean,
 ): ExtractedToolCallContent {
   if (!content) {
     return { text: undefined, content: undefined };
@@ -736,6 +741,17 @@ function extractTextContentFromToolCallContent(
     return { text: undefined, content: boundToolCallContentEntries(content) };
   }
   const joined = chunks.join("\n");
+  if (webFetch && joined.length > TOOL_CALL_CONTENT_MAX_CHARS) {
+    // Tail clipping can remove a data URL's prefix and leave its payload behind.
+    const text = boundProviderWebSnippet(joined);
+    return {
+      text,
+      content: [
+        ...content.filter((entry) => toolCallContentText(entry) === undefined),
+        { type: "content", content: { type: "text", text } },
+      ],
+    };
+  }
   const tail = retainedToolCallOutputTail(joined);
   if (tail === undefined) {
     return { text: joined, content: boundToolCallContentEntries(content) };
@@ -837,6 +853,7 @@ function makeToolCallState(
   },
   options?: {
     readonly fallbackStatus?: "pending" | "inProgress" | "completed" | "failed";
+    readonly trackedKind?: string | undefined;
   },
 ): AcpToolCallState | undefined {
   const toolCallId = input.toolCallId.trim();
@@ -846,7 +863,8 @@ function makeToolCallState(
   const title = input.title?.trim() || undefined;
   const kind = normalizeToolKind(input.kind);
   const command = extractToolCallCommand(input.rawInput, title, kind);
-  const extractedContent = extractTextContentFromToolCallContent(input.content);
+  const webFetch = (input.kind === undefined ? options?.trackedKind : kind) === "fetch";
+  const extractedContent = extractTextContentFromToolCallContent(input.content, webFetch);
   const textContent = extractedContent.text;
   const normalizedTitle =
     title && title.toLowerCase() !== "terminal" && title.toLowerCase() !== "tool call"
@@ -885,7 +903,7 @@ function makeToolCallState(
     data.meta = input._meta;
   }
   if (input.rawOutput !== undefined) {
-    data.rawOutput = boundToolCallRawOutput(input.rawOutput);
+    data.rawOutput = boundToolCallRawOutput(input.rawOutput, webFetch);
   }
   if (input.content != null) {
     data.content = sanitizeAcpToolCallContent(extractedContent.content ?? input.content);
@@ -934,6 +952,7 @@ function parseTypedToolCallState(
   event: AcpToolCallUpdate,
   options?: {
     readonly fallbackStatus?: "pending" | "inProgress" | "completed" | "failed";
+    readonly trackedKind?: string | undefined;
   },
 ): AcpToolCallState | undefined {
   return makeToolCallState(
@@ -1432,7 +1451,10 @@ function boundToolCallRawPayload(
   };
 }
 
-export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotification): {
+export function parseSessionUpdateEvent(
+  params: EffectAcpSchema.SessionNotification,
+  trackedKind?: string,
+): {
   readonly modeId?: string;
   readonly events: ReadonlyArray<AcpParsedSessionEvent>;
 } {
@@ -1564,7 +1586,7 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
       break;
     }
     case "tool_call_update": {
-      const toolCall = parseTypedToolCallState(upd);
+      const toolCall = parseTypedToolCallState(upd, { trackedKind });
       if (toolCall) {
         events.push({
           _tag: "ToolCallUpdated",

@@ -8,6 +8,7 @@ import type {
   UserInputAttachmentAnswerPayload,
 } from "@t3tools/contracts";
 import {
+  PROVIDER_DATA_OMITTED as DATA_OMITTED,
   providerMediaTextBudget,
   scanProviderMediaText,
   stripProviderMediaText,
@@ -32,7 +33,6 @@ const MAX_DEPTH = 32;
 const MAX_NODES = 8_192;
 const PNG_SIGNATURE = Buffer.from("89504e470d0a1a0a", "hex");
 const PREVIEW_BASE64_BODY = /^[A-Za-z0-9+/_=\s-]*$/;
-const DATA_OMITTED = "[data omitted]";
 const DROP_IMAGE_BODY = Symbol("drop image body");
 
 type UnknownRecord = Record<string, unknown>;

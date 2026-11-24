@@ -4603,6 +4603,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       Effect.gen(function* () {
         const nativeThreadId = "unfinished-item-thread";
         const nativeTurnId = "unfinished-item-turn";
+        const imageUrl = "data:image/png;base64,Q09ERVhfUEFHRQ==";
         const error = {
           message: "Remote item stream disconnected",
           codexErrorInfo: "other",
@@ -4629,7 +4630,19 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                   item: {
                     type: itemType,
                     id,
-                    ...(itemType === "webSearch" ? { query: "T3 Code", action: null } : {}),
+                    ...(itemType === "webSearch"
+                      ? {
+                          query: "T3 Code",
+                          action:
+                            id === "unfinished-item"
+                              ? { type: "openPage", url: imageUrl }
+                              : {
+                                  type: "findInPage",
+                                  url: "https://acme.test/",
+                                  pattern: `find ${imageUrl}`,
+                                },
+                        }
+                      : {}),
                   },
                   ...timestamps,
                 },
@@ -4716,7 +4729,15 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         assert.equal(unfinished[0]?.id, unfinished[1]?.id);
         assert.deepEqual(unfinished[1]?.startedAt, DateTime.makeUnsafe(1782622443000));
         if (unfinished[1]?.type === "web_search") {
-          assert.deepEqual(unfinished[1].patterns, ["T3 Code"]);
+          assert.deepEqual(unfinished[1].patterns, ["[image omitted]", "T3 Code"]);
+          assert.deepEqual(
+            completed.filter((item) => item.type === "web_search").map((item) => item.patterns),
+            Array.from({ length: 2 }, () => [
+              "find [image omitted]",
+              "https://acme.test/",
+              "T3 Code",
+            ]),
+          );
           assert.deepEqual(
             harness.events.flatMap((event) =>
               event.type === "node.updated" &&
