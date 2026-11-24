@@ -2051,7 +2051,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                   liveId &&
                   !ompSessionIdentityMatches(data, current.sessionFile, current.sessionId)
                 ) {
-                  if (stable) approvalSession = null;
+                  approvalSession = null;
                   yield* publishExtensionUiRequest(prompt, null);
                   return;
                 }

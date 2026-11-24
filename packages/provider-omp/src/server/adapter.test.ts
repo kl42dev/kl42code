@@ -805,6 +805,100 @@ describe("OmpAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect.each(["a failed registration", "a cancelled rollback"] as const)(
+    "revokes an Omp grant when an identity mismatch completes during %s",
+    (transition) =>
+      Effect.gen(function* () {
+        const files = yield* FileSystem.FileSystem;
+        const dir = yield* files.makeTempDirectoryScoped();
+        const sourceId = "fixture-session";
+        const source = yield* writeApprovalSession(files, `${dir}/source.jsonl`, sourceId);
+        const fake = yield* makeFakeOmp;
+        fake.setNativeSession(sourceId, source);
+        fake.claimSessionOnTitle();
+        const { runtime, takeUiRequest, takeUiOutcome, respond } = yield* openRuntime(fake);
+        const thread = yield* runtime.ensureThread(approvalThreadInput);
+        const registering = transition === "a failed registration";
+        if (registering) {
+          yield* runtime.resumeThread({ providerThread: thread });
+        } else {
+          fake.setEntries({
+            entries: [
+              { id: "kept", type: "message", parentId: null },
+              { id: "discarded", type: "message", parentId: "kept" },
+            ],
+            leafId: "discarded",
+          });
+          fake.veto("fork");
+        }
+
+        yield* fake.emit(confirmation("first"));
+        yield* respond("first", (yield* takeUiRequest("first")).id);
+        fake.failNextStats("timeout");
+        yield* fake.emit(confirmation("checking"));
+        const probe = yield* fake.takeRequest("get_session_stats");
+        const command = registering ? "get_session_lease" : "fork";
+        fake.confirmDuring(command, "checking", false);
+        const operation = yield* Effect.gen(function* () {
+          if (registering) {
+            const copy = yield* writeApprovalSession(files, `${dir}/copy.jsonl`, sourceId);
+            const error = yield* runtime
+              .resumeThread({
+                providerThread: {
+                  ...thread,
+                  nativeThreadRef: { ...thread.nativeThreadRef!, nativeId: copy },
+                },
+              })
+              .pipe(Effect.flip);
+            assert.include(String(error.cause), "still owned by another process");
+            return;
+          }
+          const error = yield* runtime
+            .rollbackThread({
+              providerThread: thread,
+              target: {
+                type: "thread_start",
+                checkpointId: CheckpointId.make("approval-mismatch"),
+                appRunOrdinal: 0,
+              },
+              providerThreadTurns: [
+                {
+                  id: ProviderTurnId.make("discarded"),
+                  providerThreadId: thread.id,
+                  nodeId: NodeId.make("discarded"),
+                  runAttemptId: null,
+                  nativeTurnRef: {
+                    driver: thread.driver,
+                    strength: "strong",
+                    nativeId: "discarded",
+                  },
+                  ordinal: 1,
+                  status: "completed",
+                  startedAt: null,
+                  completedAt: null,
+                },
+              ],
+            })
+            .pipe(Effect.flip);
+          assert.include(String(error.cause), "cancelled the session fork");
+        }).pipe(Effect.forkScoped);
+        yield* fake.takeRequest(command);
+        yield* fake.emit({
+          type: "response",
+          id: probe["id"],
+          command: "get_session_stats",
+          success: true,
+          data: { sessionId: "other-session", sessionFile: `${dir}/other.jsonl` },
+        });
+        const checking = yield* takeUiOutcome("checking");
+        if (checking.type !== "new approval") assert.fail("A verified mismatch must ask");
+        yield* respond("checking", checking.request.id, "accept");
+        yield* Fiber.join(operation);
+        yield* fake.emit(confirmation("after"));
+        assert.equal((yield* takeUiOutcome("after")).type, "new approval");
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("expires an Omp grant when an identity notification arrives while unbound", () =>
     Effect.gen(function* () {
       const files = yield* FileSystem.FileSystem;
