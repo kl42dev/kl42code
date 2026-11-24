@@ -260,6 +260,8 @@ export interface BoundThreadScheduleSummary {
   readonly enabled: boolean;
   readonly trigger: "interval" | "fixed_time" | "once" | "webhook";
   readonly expired: boolean;
+  /** Exact UTC instant when a currently paused one-shot schedule transitions to expired. */
+  readonly expiresAt?: DateTime.Utc | null;
   readonly dispatching: boolean;
   readonly nextRunAt: DateTime.Utc | null;
   readonly updatedAt: DateTime.Utc;
@@ -1496,12 +1498,17 @@ export const layer = Layer.effect(
                 schedule.type === "once" &&
                 !enabled &&
                 nextRunAt({ enabled: true, schedule }, now) === null;
+              const expiresAt =
+                schedule.type === "once" && !enabled && !expired
+                  ? Option.getOrNull(DateTime.make(schedule.runAt))
+                  : null;
               return {
                 id: ScheduledTaskId.make(row.task_id),
                 title: row.title,
                 enabled,
                 trigger: schedule.type,
                 expired,
+                expiresAt,
                 dispatching: row.last_run_status === "running",
                 nextRunAt: nextRun,
                 updatedAt,

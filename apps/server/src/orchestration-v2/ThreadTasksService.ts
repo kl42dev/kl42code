@@ -44,6 +44,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
@@ -1642,6 +1643,7 @@ const make = Effect.gen(function* () {
     }
 
     // 11. Bound schedules (withheld for Team Host viewer and trusted-operator!)
+    let nearestScheduleExpiryAt: DateTime.Utc | null = null;
     if (needSchedules) {
       const schedulesSourceKey = threadTasksSha256([
         "source",
@@ -1687,6 +1689,15 @@ const make = Effect.gen(function* () {
             const scheduleFits = locatorFits(scheduleLocator);
             scheduleIdByRowKey.set(key, schedule.id);
             const status = schedule.enabled ? "enabled" : schedule.expired ? "expired" : "paused";
+            if (status === "paused" && schedule.expiresAt != null) {
+              if (
+                nearestScheduleExpiryAt === null ||
+                DateTime.toEpochMillis(schedule.expiresAt) <
+                  DateTime.toEpochMillis(nearestScheduleExpiryAt)
+              ) {
+                nearestScheduleExpiryAt = schedule.expiresAt;
+              }
+            }
             const title = sanitizeTasksTitle(schedule.title, { redactTeamHost: redact });
             const scheduleRow: ThreadTasksRowV1 = {
               key,
@@ -1754,6 +1765,7 @@ const make = Effect.gen(function* () {
       } satisfies ThreadTaskActiveWork,
       remotePeerGroups,
       localChildIds: Array.from(localChildTasks.keys()),
+      nearestScheduleExpiryAt,
       semanticKeys: [
         ...activeWork.runs.map((run) => EventSink.tasksRunSemanticKey(owner.threadId, run)),
         ...activeWork.attempts.map((attempt) =>
@@ -1962,21 +1974,57 @@ const make = Effect.gen(function* () {
           }
         });
 
+        let scheduleExpiryFiber: Fiber.Fiber<void, never> | undefined;
+        let scheduledExpiryMs: number | null = null;
+        const syncScheduleExpiryTimer = Effect.fnUntraced(function* (
+          expiryAt: DateTime.Utc | null,
+        ) {
+          const nextMs = expiryAt === null ? null : DateTime.toEpochMillis(expiryAt);
+          if (nextMs === scheduledExpiryMs) return;
+          if (scheduleExpiryFiber !== undefined) {
+            const previous = scheduleExpiryFiber;
+            scheduleExpiryFiber = undefined;
+            yield* Fiber.interrupt(previous);
+          }
+          scheduledExpiryMs = nextMs;
+          if (nextMs === null) return;
+          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          const delayMs = Math.min(Math.max(0, nextMs - nowMs), 2_147_483_647);
+          scheduleExpiryFiber = yield* Effect.forkIn(
+            Effect.sleep(Duration.millis(delayMs)).pipe(
+              Effect.andThen(
+                Effect.sync(() => {
+                  if (scheduledExpiryMs === nextMs) {
+                    scheduledExpiryMs = null;
+                    scheduleExpiryFiber = undefined;
+                  }
+                }),
+              ),
+              Effect.andThen(markDirty),
+            ),
+            parentScope,
+            { startImmediately: true },
+          );
+        });
+
         const loadCut = Effect.fnUntraced(function* () {
           const peerStates = yield* Ref.get(peerStatesRef);
-          const [{ activeWork, remotePeerGroups, localChildIds, semanticKeys }, receipts] =
-            yield* Effect.all([
-              assembleNormalized({ ...input, peerStates }),
-              receiptReader
-                .recent({ owner: input.owner, authority: input.authority })
-                .pipe(
-                  Effect.catchCause(() =>
-                    Effect.succeed([] as ReadonlyArray<ThreadTaskStopSummaryV1>),
-                  ),
+          const [
+            { activeWork, remotePeerGroups, localChildIds, nearestScheduleExpiryAt, semanticKeys },
+            receipts,
+          ] = yield* Effect.all([
+            assembleNormalized({ ...input, peerStates }),
+            receiptReader
+              .recent({ owner: input.owner, authority: input.authority })
+              .pipe(
+                Effect.catchCause(() =>
+                  Effect.succeed([] as ReadonlyArray<ThreadTaskStopSummaryV1>),
                 ),
-            ]);
+              ),
+          ]);
           yield* tasksReader.setWatchedChildren(localChildIds);
           yield* tasksReader.seedSemanticKeys(semanticKeys);
+          yield* syncScheduleExpiryTimer(nearestScheduleExpiryAt);
           yield* syncPeerObservers(remotePeerGroups);
           const refreshedPeerStates = yield* Ref.get(peerStatesRef);
           const finalWork =

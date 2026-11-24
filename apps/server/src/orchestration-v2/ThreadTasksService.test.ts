@@ -43,10 +43,14 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as Scheduler from "../scheduling/Scheduler.ts";
+import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -57,6 +61,7 @@ import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as ThreadTasksService from "./ThreadTasksService.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
@@ -2665,6 +2670,197 @@ describe("ThreadTasksService", () => {
           );
           yield* Fiber.interrupt(subFiber);
         }).pipe(Effect.provide(makeHarness()));
+      }),
+  );
+
+  it.effect(
+    "transitions a paused one-shot schedule to expired on an open stream when its runAt passes on a quiet thread",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:p31-paused-once");
+        const taskId = ScheduledTaskId.make("task:p31-once");
+        const owner = { environmentId: envId, threadId };
+        const runAt = DateTime.addDuration(now, "10 seconds");
+
+        const layerDb = Sqlite.layerMemory;
+        const layerInfra = Layer.mergeAll(
+          OrchestrationEventStore.layer,
+          OrchestrationCommandReceipts.layer,
+        ).pipe(Layer.provide(layerDb));
+        const layerEventStore = EventStore.layerFromOrchestrationEventStore.pipe(
+          Layer.provide(layerInfra),
+        );
+        const layerReceipts = CommandReceiptStore.layerFromApplicationReceipts.pipe(
+          Layer.provide(layerInfra),
+        );
+        const layerProjection = ProjectionStore.layer.pipe(Layer.provide(layerDb));
+        const layerProjects = ProjectStore.layer.pipe(Layer.provide(layerDb));
+        const layerOutbox = EffectOutbox.layer.pipe(Layer.provide(layerDb));
+        const layerPositions = TurnItemPositionStore.layer.pipe(Layer.provide(layerDb));
+        const layerEventSink = EventSink.layerFromStores.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              layerDb,
+              layerEventStore,
+              layerProjection,
+              layerProjects,
+              layerReceipts,
+              layerOutbox,
+              layerPositions,
+              ThreadViewers.layer,
+            ),
+          ),
+        );
+        const layerSessions = Layer.succeed(
+          ProviderSessionManager.ProviderSessionManagerV2,
+          ProviderSessionManager.ProviderSessionManagerV2.of({
+            readInstructionSessionContext: () => Effect.die("unused"),
+            shutdown: Effect.void,
+            open: () => Effect.die("unused"),
+            get: () => Effect.succeedNone,
+            peek: () => Effect.succeedNone,
+            sessionChanges: Stream.empty,
+            isLive: () => Effect.succeed(false),
+            close: () => Effect.void,
+            closeInstance: () => Effect.void,
+            release: () => Effect.void,
+            detach: () => Effect.void,
+            otherWorkingThreads: () => Effect.succeed([]),
+            releaseUnlessBusy: () => Effect.succeed(true),
+            forgetLoadedProviderThread: () => Effect.void,
+            subscribePromptSuggestion: () => Stream.empty,
+          }),
+        );
+        const layerSchedules = ScheduledTaskService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              layerDb,
+              ManagedPolicy.layerTest(),
+              Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                getThreadShell: () =>
+                  Effect.succeed({
+                    projectId,
+                    archivedAt: null,
+                    deletedAt: null,
+                  } as never),
+              }),
+              Layer.mock(SecretRequests.SecretRequests)({}),
+              Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+                namedProjectsRoot: "/projects",
+                isScratchProject: () => Effect.succeed(false),
+              }),
+              NodeCrypto.layer,
+              Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
+            ),
+          ),
+        );
+        const layerTasks = ThreadTasksService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              layerProjection,
+              layerEventSink,
+              layerOutbox,
+              layerSessions,
+              layerSchedules,
+              NodeCrypto.layer,
+            ),
+          ),
+        );
+        const testLayer = Layer.mergeAll(layerEventSink, layerSchedules, layerTasks);
+
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const schedules = yield* ScheduledTaskService.ScheduledTaskService;
+          const tasks = yield* ThreadTasksService.ThreadTasksService;
+
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("e:p31:thread"),
+                type: "thread.created",
+                threadId,
+                occurredAt: now,
+                payload: makeThread(threadId, now),
+              },
+            ],
+          });
+
+          // Create a paused one-shot schedule 10 seconds in the future bound to this thread.
+          yield* schedules.upsert({
+            id: taskId,
+            title: "One-shot reminder",
+            prompt: "Remind me",
+            enabled: false,
+            schedule: { type: "once", runAt: DateTime.formatIso(runAt) },
+            projectId,
+            threadId,
+            workspaceStrategy: { type: "root" },
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          });
+
+          const frames = yield* Queue.unbounded<ThreadTasksFrameV1>();
+          const readyRevisions = yield* Queue.unbounded<number>();
+          const subFiber = yield* tasks.subscribe({ owner, authority: ordinaryOperator }).pipe(
+            Stream.runForEach((frame) =>
+              Effect.gen(function* () {
+                yield* Queue.offer(frames, frame);
+                if (frame.kind === "ready") {
+                  yield* Queue.offer(readyRevisions, frame.revision);
+                }
+              }),
+            ),
+            Effect.forkScoped,
+          );
+
+          assert.strictEqual(yield* Queue.take(readyRevisions), 1);
+          const rev1Frames = yield* Queue.clear(frames);
+          const rev1ScheduleRow = rev1Frames
+            .flatMap((f) => (f.kind === "rows" ? f.entries : []))
+            .find((e) => e.kind === "row" && e.row.kind === "schedule");
+          assert.isDefined(rev1ScheduleRow);
+          assert.strictEqual(
+            rev1ScheduleRow?.kind === "row" && rev1ScheduleRow.row.kind === "schedule"
+              ? rev1ScheduleRow.row.status
+              : undefined,
+            "paused",
+            "initial stream cut reports paused before runAt",
+          );
+
+          // Advance TestClock past runAt + pacing floor with ZERO incoming writes on this quiet thread.
+          yield* TestClock.adjust("10 seconds");
+          yield* TestClock.adjust("300 millis");
+          assert.strictEqual(yield* Queue.take(readyRevisions), 2);
+          const rev2Frames = yield* Queue.clear(frames);
+          const rev2ScheduleRow = rev2Frames
+            .flatMap((f) => (f.kind === "patch" ? f.upserts : f.kind === "rows" ? f.entries : []))
+            .find((e) => e.kind === "row" && e.row.kind === "schedule");
+          assert.isDefined(
+            rev2ScheduleRow,
+            "quiet stream must automatically emit expired schedule patch when runAt passes",
+          );
+          assert.strictEqual(
+            rev2ScheduleRow?.kind === "row" && rev2ScheduleRow.row.kind === "schedule"
+              ? rev2ScheduleRow.row.status
+              : undefined,
+            "expired",
+          );
+          assert.deepStrictEqual(
+            rev2ScheduleRow?.kind === "row" && rev2ScheduleRow.row.kind === "schedule"
+              ? rev2ScheduleRow.row.control
+              : undefined,
+            { kind: "readOnly", reason: "schedule_expired" },
+          );
+
+          // One-shot timer must not keep polling after expiration.
+          yield* TestClock.adjust("60 seconds");
+          assert.lengthOf(yield* Queue.clear(frames), 0);
+
+          yield* Fiber.interrupt(subFiber);
+        }).pipe(Effect.provide(testLayer));
       }),
   );
 });
