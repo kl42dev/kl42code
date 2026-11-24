@@ -10792,7 +10792,9 @@ describe("AcpAdapterV2", () => {
       readonly forkSession?: (
         sessionId: string,
       ) => Effect.Effect<AcpSessionRuntime.AcpSessionRuntimeStartResult, EffectAcpErrors.AcpError>;
-      readonly setMode?: (mode: string) => Effect.Effect<unknown, EffectAcpErrors.AcpError>;
+      readonly setMode?: (
+        mode: string,
+      ) => Effect.Effect<EffectAcpSchema.SetSessionModeResponse, EffectAcpErrors.AcpError>;
       readonly prompt?: () => Effect.Effect<
         EffectAcpSchema.PromptResponse,
         EffectAcpErrors.AcpError
@@ -11119,14 +11121,18 @@ describe("AcpAdapterV2", () => {
                           { requestId: "req-inload-sess2", method: "session/request_permission" },
                         );
                         inLoadSess2Outcome = sess2Resp.outcome;
-                        const sess1Observed = yield* observeDetachedPermission(
-                          permHandlerB!,
-                          offerB,
-                          "sess-1",
-                          "req-inload-sess1",
+                        inLoadSess1State = yield* Effect.scoped(
+                          Effect.gen(function* () {
+                            const sess1Observed = yield* observeDetachedPermission(
+                              permHandlerB!,
+                              offerB,
+                              "sess-1",
+                              "req-inload-sess1",
+                            );
+                            yield* Fiber.interrupt(sess1Observed.fiber);
+                            return sess1Observed.state;
+                          }),
                         );
-                        inLoadSess1State = sess1Observed.state;
-                        yield* Fiber.interrupt(sess1Observed.fiber);
                         return yield* EffectAcpErrors.AcpRequestError.internalError("load failed");
                       }),
                   }),
@@ -11528,7 +11534,7 @@ describe("AcpAdapterV2", () => {
                 ? {
                     compactSession: {
                       supported: () => false,
-                      run: () => Effect.succeed({ stopReason: "end_turn" as const }),
+                      compact: () => Effect.void,
                     },
                   }
                 : {}),
@@ -11797,7 +11803,7 @@ describe("AcpAdapterV2", () => {
             read: () =>
               loadCompleted
                 ? Deferred.succeed(secondReadEntered, undefined).pipe(Effect.andThen(Effect.never))
-                : Effect.succeed(undefined),
+                : Effect.undefined,
           } as unknown as McpProviderSessions.McpProviderSessions["Service"]);
 
           const adapter = yield* makeAcpAdapterV2({
@@ -12210,7 +12216,9 @@ describe("AcpAdapterV2", () => {
             sourceProviderThread: t2,
             targetThreadId,
           });
-          const forkAskSid = forkFromAsk.nativeThreadRef!.nativeId;
+          const forkAskSid = forkFromAsk.nativeThreadRef?.nativeId;
+          if (typeof forkAskSid !== "string")
+            return yield* Effect.die("Expected forked session id");
           const onForkAsk = yield* observeDetachedPermission(permHandler!, offer, forkAskSid);
           assert.equal(onForkAsk.state, "waiting");
           yield* Fiber.interrupt(onForkAsk.fiber);
@@ -12221,7 +12229,9 @@ describe("AcpAdapterV2", () => {
             sourceProviderThread: t3,
             targetThreadId,
           });
-          const forkUnknownSid = forkFromUnknown.nativeThreadRef!.nativeId;
+          const forkUnknownSid = forkFromUnknown.nativeThreadRef?.nativeId;
+          if (typeof forkUnknownSid !== "string")
+            return yield* Effect.die("Expected forked session id");
           const onForkUnknown = yield* observeDetachedPermission(
             permHandler!,
             offer,
@@ -12236,7 +12246,9 @@ describe("AcpAdapterV2", () => {
             targetThreadId,
             runtimePolicy: askPolicy,
           });
-          const forkOverrideSid = forkWithOverride.nativeThreadRef!.nativeId;
+          const forkOverrideSid = forkWithOverride.nativeThreadRef?.nativeId;
+          if (typeof forkOverrideSid !== "string")
+            return yield* Effect.die("Expected forked session id");
           const onForkOverride = yield* observeDetachedPermission(
             permHandler!,
             offer,
@@ -12250,7 +12262,9 @@ describe("AcpAdapterV2", () => {
             sourceProviderThread: t1,
             targetThreadId,
           });
-          const forkFullSid = forkFromFull.nativeThreadRef!.nativeId;
+          const forkFullSid = forkFromFull.nativeThreadRef?.nativeId;
+          if (typeof forkFullSid !== "string")
+            return yield* Effect.die("Expected forked session id");
           const onForkFull = yield* observeDetachedPermission(permHandler!, offer, forkFullSid);
           assert.deepEqual(onForkFull.state, { outcome: "selected", optionId: "allow-once" });
           yield* Fiber.join(onForkFull.fiber);
@@ -12348,8 +12362,11 @@ describe("AcpAdapterV2", () => {
             },
             providerThreadTurns: [],
           });
-          const replacementSid = rolledBack.providerThread.nativeThreadRef!.nativeId;
+          const replacementSid = rolledBack.providerThread.nativeThreadRef?.nativeId;
           assert.equal(replacementSid, "sess-rollback");
+          if (typeof replacementSid !== "string") {
+            return yield* Effect.die("Expected rollback replacement session id");
+          }
 
           const immediateOutcome = yield* Deferred.make<
             EffectAcpSchema.RequestPermissionResponse["outcome"],

@@ -10222,17 +10222,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       }),
                     );
                   } else {
-                    yield* Effect.uninterruptible(
-                      Effect.gen(function* () {
-                        itemIdentityVersion = targetItemIdentityVersion;
-                        if (threadInput.runtimePolicy !== undefined) {
-                          confirmedRuntimePolicyBySessionId.set(
-                            sessionId,
-                            threadInput.runtimePolicy,
-                          );
-                        }
-                      }),
-                    );
+                    yield* Effect.sync(() => {
+                      itemIdentityVersion = targetItemIdentityVersion;
+                      if (threadInput.runtimePolicy !== undefined) {
+                        confirmedRuntimePolicyBySessionId.set(sessionId, threadInput.runtimePolicy);
+                      }
+                    });
                   }
                   const now = yield* DateTime.now;
                   return {
