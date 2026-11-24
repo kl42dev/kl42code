@@ -3432,17 +3432,36 @@ effectIt.effect(
       // Once a rescue is reserved on another thread, worker.runOnce picks it up and prepares it.
       const { threadId: rescueThreadId, events: rescueEvents } =
         yield* makeThread("reserved-wakes");
+      const store = yield* Store.ContextRescueStore;
+      const sql = yield* SqlClient.SqlClient;
       yield* sink.write({ events: rescueEvents });
       const cut = requiredCut(
         yield* service.preflight({ threadId: rescueThreadId, route: "fresh" }, human),
       );
-      yield* service.start(
+      const reservation = yield* service.start(
         { threadId: rescueThreadId, cut, requestId: CommandId.make("start-reserved-wakes") },
         human,
       );
+      const reserved = (yield* store.get(reservation.id))!;
+      const rollback = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            expect(
+              yield* store.update(reserved, {
+                ...reserved.record,
+                receipt: { ...reserved.record.receipt, phase: "preparing" },
+              }),
+            ).toBe(true);
+            return yield* Effect.fail("abort reservation transition" as const);
+          }),
+        )
+        .pipe(Effect.flip);
+      expect(rollback).toBe("abort reservation transition");
+      expect((yield* service.status({ threadId: rescueThreadId }, human))?.phase).toBe("reserved");
       expect(yield* worker.runOnce()).toBe(true);
       expect((yield* service.status({ threadId: rescueThreadId }, human))?.phase).toBe("prepared");
       // After draining reserved rescues, subsequent idle runOnce again hits zero rescue SQL.
+      yield* worker.drain();
       rescueSqlQueries.length = 0;
       expect(yield* worker.runOnce()).toBe(false);
       expect(rescueSqlQueries).toEqual([]);

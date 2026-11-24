@@ -49,7 +49,7 @@ const EMPTY_THREAD_STATE = {
 interface RescueStoreState {
   readonly trackedThreads: Set<ThreadId>;
   readonly stampedThreads: Set<ThreadId>;
-  pendingReservedCount: number;
+  pendingReservation: object | undefined;
 }
 
 const storeStates = new WeakMap<SqlClient.SqlClient, RescueStoreState>();
@@ -65,14 +65,14 @@ const make = Effect.gen(function* () {
       sql<{ readonly threadId: ThreadId }>`
         SELECT DISTINCT thread_id AS threadId FROM orchestration_v2_context_rescue_prompts
       `,
-      sql<{ readonly count: number }>`
-        SELECT COUNT(*) AS count FROM orchestration_v2_context_rescue_attempts WHERE phase = 'reserved'
+      sql`
+        SELECT 1 FROM orchestration_v2_context_rescue_attempts WHERE phase = 'reserved' LIMIT 1
       `,
     ]).pipe(Effect.orDie);
     state = {
       trackedThreads: new Set(initialThreads.map((row) => row.threadId)),
       stampedThreads: new Set(initialPromptThreads.map((row) => row.threadId)),
-      pendingReservedCount: initialReserved[0]?.count ?? 0,
+      pendingReservation: initialReserved.length > 0 ? {} : undefined,
     };
     storeStates.set(sql, state);
   }
@@ -200,13 +200,19 @@ const make = Effect.gen(function* () {
   });
 
   const nextReserved = Effect.fn("ContextRescueStore.nextReserved")(function* () {
-    if (hints.pendingReservedCount === 0) return undefined;
+    const observed = hints.pendingReservation;
+    if (observed === undefined) return undefined;
     const [row] = yield* sql<AttemptRow>`
       SELECT revision, payload_json
       FROM orchestration_v2_context_rescue_attempts WHERE phase = 'reserved' ORDER BY rowid LIMIT 1
     `;
     if (row === undefined) {
-      hints.pendingReservedCount = 0;
+      // An empty probe can clear only the hint it saw, and only if its transaction commits.
+      yield* sql.afterCommit(
+        Effect.sync(() => {
+          if (hints.pendingReservation === observed) hints.pendingReservation = undefined;
+        }),
+      );
       return undefined;
     }
     return yield* readAttempt(row);
@@ -227,7 +233,7 @@ const make = Effect.gen(function* () {
     `;
     if (inserted.length === 0) return false;
     hints.trackedThreads.add(receipt.threadId);
-    if (receipt.phase === "reserved") hints.pendingReservedCount += 1;
+    if (receipt.phase === "reserved") hints.pendingReservation = {};
     yield* sql`
       INSERT INTO orchestration_v2_context_rescue_threads (thread_id, queue_held, receipt_id)
       VALUES (${receipt.threadId}, ${receipt.queueHeld ? 1 : 0}, ${receipt.id})
@@ -251,9 +257,6 @@ const make = Effect.gen(function* () {
     `;
     if (rows.length === 0) return false;
     hints.trackedThreads.add(receipt.threadId);
-    if (expected.record.receipt.phase === "reserved" && receipt.phase !== "reserved") {
-      hints.pendingReservedCount = Math.max(0, hints.pendingReservedCount - 1);
-    }
     yield* sql`
       UPDATE orchestration_v2_context_rescue_threads SET queue_held = ${receipt.queueHeld ? 1 : 0}
       WHERE thread_id = ${receipt.threadId} AND receipt_id = ${receipt.id}
@@ -314,26 +317,17 @@ const make = Effect.gen(function* () {
       SELECT revision, payload_json FROM orchestration_v2_context_rescue_attempts
       WHERE phase IN ('reserved', 'preparing', 'issuing', 'claimed', 'delivering', 'prepared')
     `;
-    const decoded = yield* Effect.forEach(rows, readAttempt);
-    hints.pendingReservedCount = decoded.filter(
-      (row) => row?.record.receipt.phase === "reserved",
-    ).length;
-    return decoded;
+    return yield* Effect.forEach(rows, readAttempt);
   });
 
   const removeThread = Effect.fn("ContextRescueStore.removeThread")(function* (threadId: ThreadId) {
     if (!hints.trackedThreads.has(threadId) && !hints.stampedThreads.has(threadId)) return;
     yield* sql`DELETE FROM orchestration_v2_context_rescue_threads WHERE thread_id = ${threadId}`;
     yield* sql`DELETE FROM orchestration_v2_context_rescue_prompts WHERE thread_id = ${threadId}`;
-    const removedReserved = yield* sql<{ readonly id: string }>`
+    yield* sql`
       DELETE FROM orchestration_v2_context_rescue_attempts
       WHERE thread_id = ${threadId}
-      RETURNING CASE WHEN phase = 'reserved' THEN id ELSE NULL END AS id
     `;
-    const removedCount = removedReserved.filter((row) => row.id !== null).length;
-    if (removedCount > 0) {
-      hints.pendingReservedCount = Math.max(0, hints.pendingReservedCount - removedCount);
-    }
   });
 
   return {
@@ -344,7 +338,7 @@ const make = Effect.gen(function* () {
     invalidatePrompt,
     admitPrompt,
     hasStampedPrompts: (threadId: ThreadId) => hints.stampedThreads.has(threadId),
-    hasPendingReserved: () => hints.pendingReservedCount > 0,
+    hasPendingReserved: () => hints.pendingReservation !== undefined,
     removeThread,
     get,
     getByRequest,
