@@ -16,7 +16,9 @@ import {
   EnvironmentId,
   NodeId,
   ProviderInstanceId,
+  RuntimeRequestId,
   ScheduledTaskId,
+  ThreadId,
   type ThreadTaskStopPageV1,
 } from "@t3tools/contracts";
 import { Atom, AtomRegistry } from "effect/reactivity";
@@ -30,10 +32,15 @@ const { renderSlot, mocks } = vi.hoisted(() => ({
     navigate: vi.fn(),
     dispatch: vi.fn(),
     openThread: vi.fn(),
+    openLinkedThreadRead: vi.fn(),
+    requestPendingFocus: vi.fn(),
     startScheduleById: vi.fn(),
     connectLinked: vi.fn(),
     applyTaskAction: vi.fn(),
     canAct: true,
+    canEditSchedule: true,
+    ownConnectedEnvironments: new Set<string>(),
+    linkedPeerLabels: new Map<string, string>(),
     pending: false,
     feedback: null as ThreadTaskActionFeedback | null,
     receiptPages: [] as Array<unknown>,
@@ -56,6 +63,7 @@ const linkedPanelAtom = Atom.make<AgentPanel | null>(null).pipe(Atom.keepAlive);
 const feedbackByKeyAtom = Atom.make<ReadonlyMap<string, ThreadTaskActionFeedback>>(new Map()).pipe(
   Atom.keepAlive,
 );
+const canEditScheduleAtom = Atom.make(true).pipe(Atom.keepAlive);
 const clockNowAtom = Atom.make<number>(Date.UTC(2026, 0, 1, 10, 5, 0)).pipe(Atom.keepAlive);
 
 vi.mock("react-native", () => ({
@@ -149,8 +157,31 @@ vi.mock("./use-visible-second-clock", () => ({
     return enabled ? now : Date.UTC(2026, 0, 1, 10, 5, 0);
   },
 }));
-vi.mock("./useOpenLinkedThread", () => ({ useOpenLinkedThread: () => mocks.openThread }));
+vi.mock("./useOpenLinkedThread", () => ({
+  useOpenLinkedThread: () => mocks.openThread,
+  useOpenLinkedThreadRead: () => mocks.openLinkedThreadRead,
+}));
 vi.mock("./threadMessageJump", () => ({ requestThreadMessageJump: vi.fn() }));
+vi.mock("./threadRequestFocus", () => ({
+  requestThreadPendingRequestFocus: mocks.requestPendingFocus,
+}));
+vi.mock("../../state/environments", () => ({
+  useEnvironments: () => ({
+    presentationById: new Map(
+      [...mocks.ownConnectedEnvironments].map((id) => [id, { connection: { phase: "connected" } }]),
+    ),
+  }),
+}));
+vi.mock("../../state/peerLinks", () => ({
+  useLinkedEnvironments: () => new Map(mocks.linkedPeerLabels),
+}));
+vi.mock("../../state/server", () => ({
+  serverEnvironment: {
+    upsertScheduledTask: {
+      permissionAtom: () => canEditScheduleAtom,
+    },
+  },
+}));
 vi.mock("../layout/workspace-inspector-sheet", async () => {
   const { createContext } = await import("react");
   return {
@@ -259,15 +290,21 @@ beforeEach(() => {
   registry.set(directPanelAtom, null);
   registry.set(linkedPanelAtom, null);
   registry.set(feedbackByKeyAtom, new Map());
+  registry.set(canEditScheduleAtom, true);
   registry.set(clockNowAtom, Date.UTC(2026, 0, 1, 10, 5, 0));
   mocks.navigate.mockReset();
   mocks.dispatch.mockReset();
   mocks.openThread.mockReset();
+  mocks.openLinkedThreadRead.mockReset();
+  mocks.requestPendingFocus.mockReset();
   mocks.startScheduleById.mockReset();
   mocks.connectLinked.mockReset();
   mocks.applyTaskAction.mockReset();
   mocks.applyTaskAction.mockResolvedValue({ kind: "skipped" });
   mocks.canAct = true;
+  mocks.canEditSchedule = true;
+  mocks.ownConnectedEnvironments.clear();
+  mocks.linkedPeerLabels.clear();
   mocks.pending = false;
   mocks.feedback = null;
   mocks.receiptPages.length = 0;
@@ -279,7 +316,11 @@ beforeEach(() => {
   mocks.legendListWindowSize = Infinity;
   mocks.legendListMountCount = 0;
   mocks.clockSubCount = 0;
-  mocks.capabilities = { repositoryIdentity: false, threadStop: true };
+  mocks.capabilities = {
+    repositoryIdentity: false,
+    threadStop: true,
+    scheduledTaskThreadModes: true,
+  };
 });
 
 afterEach(() => {
@@ -959,6 +1000,233 @@ describe("AgentTasksSection fixtures and interactions", () => {
     );
     // Even after the row vanishes, immediate feedback updates to the settled typed disposition ("Removed").
     expect(container.textContent).toContain("Removed");
+  });
+
+  it("uses authorized linked/pairing child navigation, gates schedule Edit on grant and capability, and routes named requests from sheet and wide pane", () => {
+    const owner = threadTasksFixtures.local.owner;
+    const viaEnv = EnvironmentId.make("env-via");
+    const remoteOwner = threadTasksFixtures.linked.owner;
+    const unpairedEnv = EnvironmentId.make("env-unpaired");
+    const epoch = "d3b295b8-ed9c-4fda-a43d-dd447a8665d0";
+    const reqId = RuntimeRequestId.make("approval-42");
+
+    // 1. Linked Tasks child navigation: child on linked owner opens read-only via intermediary, never direct openThread;
+    //    unpaired remote child offers Connect (ConnectionsNew) rather than unavailable direct thread.
+    const linkedNavState = reduceThreadTasksFixture({
+      owner: remoteOwner,
+      mode: "linked",
+      frames: [
+        {
+          version: 1,
+          epoch,
+          revision: 1,
+          kind: "reset",
+          ownerAvailability: "complete",
+          totalCount: 2,
+        },
+        {
+          version: 1,
+          epoch,
+          revision: 1,
+          kind: "rows",
+          index: 0,
+          entries: [
+            {
+              kind: "row",
+              row: {
+                key: "1".repeat(64),
+                kind: "child",
+                status: "active",
+                title: "Linked child",
+                control: { kind: "readOnly", reason: "read_only" },
+                navigation: {
+                  kind: "thread",
+                  environmentId: remoteOwner.environmentId,
+                  threadId: ThreadId.make("child-on-remote"),
+                },
+              },
+            },
+            {
+              kind: "row",
+              row: {
+                key: "2".repeat(64),
+                kind: "child",
+                status: "active",
+                title: "Unpaired child",
+                control: { kind: "readOnly", reason: "read_only" },
+                navigation: {
+                  kind: "thread",
+                  environmentId: unpairedEnv,
+                  threadId: ThreadId.make("child-unpaired"),
+                },
+              },
+            },
+          ],
+        },
+        {
+          version: 1,
+          epoch,
+          revision: 1,
+          kind: "ready",
+          totalCount: 2,
+          finalChunkIndex: 0,
+        },
+      ],
+    });
+    registry.set(linkedStateAtom, linkedNavState);
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="linked"
+            viaEnvironmentId={viaEnv}
+            environmentId={remoteOwner.environmentId}
+            threadId={remoteOwner.threadId}
+            environmentLabel="Build host"
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+    act(() => buttonByLabel("Open thread Linked child")!.click());
+    expect(mocks.openThread).not.toHaveBeenCalled();
+    expect(mocks.openLinkedThreadRead).toHaveBeenCalledExactlyOnceWith(
+      {
+        environmentId: remoteOwner.environmentId,
+        threadId: ThreadId.make("child-on-remote"),
+      },
+      { viaEnvironmentId: viaEnv, label: "Build host" },
+      "Linked child",
+      { source: { environmentId: remoteOwner.environmentId, threadId: remoteOwner.threadId } },
+    );
+
+    act(() => buttonByLabel("Connect to open Unpaired child")!.click());
+    expect(mocks.openThread).not.toHaveBeenCalled();
+    expect(mocks.dispatch).toHaveBeenCalledWith({
+      type: "PUSH",
+      name: "ConnectionsNew",
+      params: { linked: unpairedEnv },
+    });
+
+    // 2. Direct schedule Edit requires BOTH upsertScheduledTask grant AND scheduledTaskThreadModes capability.
+    act(() => {
+      registry.set(canEditScheduleAtom, false);
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={owner.environmentId}
+            threadId={owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      );
+    });
+    expect(buttonByLabel("Edit schedule Daily review")).toBeUndefined();
+
+    mocks.capabilities = {
+      repositoryIdentity: false,
+      threadStop: true,
+      scheduledTaskThreadModes: false,
+    };
+    act(() => {
+      registry.set(canEditScheduleAtom, true);
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={owner.environmentId}
+            threadId={owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      );
+    });
+    expect(buttonByLabel("Edit schedule Daily review")).toBeUndefined();
+
+    // 3. Direct request row exposes Respond in BOTH wide pane (no InspectorSheetContext) and folded sheet, targeting named requestId.
+    const requestState = reduceThreadTasksFixture({
+      owner,
+      mode: "direct",
+      frames: [
+        {
+          version: 1,
+          epoch,
+          revision: 1,
+          kind: "reset",
+          ownerAvailability: "complete",
+          totalCount: 1,
+        },
+        {
+          version: 1,
+          epoch,
+          revision: 1,
+          kind: "rows",
+          index: 0,
+          entries: [
+            {
+              kind: "row",
+              row: {
+                key: "3".repeat(64),
+                kind: "request",
+                request: "approval",
+                title: "Run tests",
+                control: { kind: "readOnly", reason: "awaiting_input" },
+                navigation: { kind: "request", requestId: reqId },
+              },
+            },
+          ],
+        },
+        {
+          version: 1,
+          epoch,
+          revision: 1,
+          kind: "ready",
+          totalCount: 1,
+          finalChunkIndex: 0,
+        },
+      ],
+    });
+    // Unfolded wide pane (InspectorSheetContext = null)
+    act(() => {
+      registry.set(directStateAtom, requestState);
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={owner.environmentId}
+            threadId={owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      );
+    });
+    const wideRespond = buttonByLabel("Return to Run tests");
+    expect(wideRespond).toBeDefined();
+    act(() => wideRespond!.click());
+    expect(mocks.requestPendingFocus).toHaveBeenCalledWith(
+      `${owner.environmentId}:${owner.threadId}`,
+      reqId,
+    );
+
+    // Folded sheet (InspectorSheetContext provided): dismisses sheet AND targets named requestId.
+    mocks.requestPendingFocus.mockClear();
+    const closeSheet = vi.fn((then?: () => void) => then?.());
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <InspectorSheetContext value={closeSheet}>
+            <AgentTasksSection
+              mode="direct"
+              environmentId={owner.environmentId}
+              threadId={owner.threadId}
+            />
+          </InspectorSheetContext>
+        </RegistryContext.Provider>,
+      ),
+    );
+    act(() => buttonByLabel("Return to Run tests")!.click());
+    expect(closeSheet).toHaveBeenCalledTimes(1);
+    expect(mocks.requestPendingFocus).toHaveBeenCalledWith(
+      `${owner.environmentId}:${owner.threadId}`,
+      reqId,
+    );
   });
 });
 

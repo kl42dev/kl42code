@@ -1,3 +1,4 @@
+import { useAtomValue } from "@effect/atom-react";
 import { LegendList } from "@legendapp/list/react-native";
 import { StackActions, useNavigation } from "@react-navigation/native";
 import {
@@ -22,6 +23,7 @@ import type {
   ThreadTaskStopTargetV1,
 } from "@t3tools/contracts";
 import type * as DateTime from "effect/DateTime";
+import { Atom } from "effect/reactivity";
 import { T, useGT, useMessages } from "gt-react-native";
 import { use, useEffect, useRef, useState } from "react";
 import { Pressable, useWindowDimensions, View } from "react-native";
@@ -32,8 +34,11 @@ import { AppText as Text } from "../../components/ui/AppText";
 import { Button } from "../../components/ui/Button";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 import { useEnvironmentServerConfig } from "../../state/entities";
+import { useEnvironments } from "../../state/environments";
 import { useConnectLinkedEnvironment } from "../../state/linkedThread";
+import { useLinkedEnvironments } from "../../state/peerLinks";
 import { useEnvironmentQuery } from "../../state/query";
+import { serverEnvironment } from "../../state/server";
 import {
   threadTasksEnvironment,
   useApplyThreadTaskAction,
@@ -48,6 +53,7 @@ import { InspectorSheetContext } from "../layout/workspace-inspector-sheet";
 import { startScheduledTaskEditorById } from "../settings/scheduled-task-editor-state";
 import { NativeChildWorkSheet } from "./NativeChildWorkSheet";
 import { requestThreadMessageJump } from "./threadMessageJump";
+import { requestThreadPendingRequestFocus } from "./threadRequestFocus";
 import {
   formatThreadTaskElapsed,
   threadTaskActionBusyLabel,
@@ -66,7 +72,11 @@ import {
   threadTasksStopAllPolicyNote,
 } from "./threadTasksPresentation";
 import { useVisibleSecondClock } from "./use-visible-second-clock";
-import { useOpenLinkedThread } from "./useOpenLinkedThread";
+import { useOpenLinkedThread, useOpenLinkedThreadRead } from "./useOpenLinkedThread";
+
+const NO_SCHEDULE_EDIT_PERMISSION_ATOM = Atom.make(false).pipe(
+  Atom.withLabel("mobile-thread-tasks:schedule-edit:none"),
+);
 
 export type AgentTasksSectionProps =
   | {
@@ -119,6 +129,30 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
       : (savedConnection?.environmentLabel ?? config?.environment.label ?? props.environmentId);
   const supportsThreadStop =
     props.mode === "direct" && config?.environment.capabilities.threadStop === true;
+  const canUpsertSchedules = useAtomValue(
+    props.mode === "direct"
+      ? serverEnvironment.upsertScheduledTask.permissionAtom(props.environmentId)
+      : NO_SCHEDULE_EDIT_PERMISSION_ATOM,
+  );
+  const canEditSchedules =
+    props.mode === "direct" &&
+    canUpsertSchedules &&
+    config?.environment.capabilities.scheduledTaskThreadModes === true;
+  const { presentationById } = useEnvironments();
+  const hasForeignThreadNav = (() => {
+    const check = (row: ThreadTasksRowV1) =>
+      row.navigation?.kind === "thread" &&
+      row.navigation.environmentId !== props.environmentId &&
+      presentationById.get(row.navigation.environmentId)?.connection.phase !== "connected";
+    if (view.rows.some(check)) return true;
+    for (const children of view.childrenByParent.values()) {
+      if (children.some(check)) return true;
+    }
+    return false;
+  })();
+  const linkedSourceEnvironmentId =
+    props.mode === "linked" ? props.viaEnvironmentId : props.environmentId;
+  const linkedPeers = useLinkedEnvironments(hasForeignThreadNav ? linkedSourceEnvironmentId : null);
 
   const readAuthorityKey = threadTasksReadAuthorityKey(state);
   const hasReadAccess = readAuthorityKey !== null;
@@ -528,10 +562,14 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
               <View className={item.nested ? "border-l border-border pl-3" : undefined}>
                 <TaskRow
                   mode={props.mode}
+                  viaEnvironmentId={props.mode === "linked" ? props.viaEnvironmentId : undefined}
                   environmentId={props.environmentId}
                   threadId={props.threadId}
                   environmentLabel={environmentLabel}
                   authorityKey={readAuthorityKey}
+                  canEditSchedules={canEditSchedules}
+                  ownConnectedEnvironments={presentationById}
+                  linkedPeers={linkedPeers}
                   row={item.row}
                   selection={item.selection}
                   nested={item.nested}
@@ -664,10 +702,17 @@ function TaskRowElapsed(props: { readonly startedAt: DateTime.Utc }) {
 
 function TaskRow(props: {
   readonly mode: "direct" | "linked";
+  readonly viaEnvironmentId?: EnvironmentId | undefined;
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
   readonly environmentLabel: string;
   readonly authorityKey: string | null;
+  readonly canEditSchedules: boolean;
+  readonly ownConnectedEnvironments: ReadonlyMap<
+    EnvironmentId,
+    { readonly connection: { readonly phase: string } }
+  >;
+  readonly linkedPeers: ReadonlyMap<EnvironmentId, string>;
   readonly row: ThreadTasksRowV1;
   readonly selection: ThreadTaskRowSelectionV1 | null;
   readonly nested: boolean;
@@ -685,6 +730,7 @@ function TaskRow(props: {
   const messages = useMessages();
   const navigation = useNavigation();
   const openThread = useOpenLinkedThread();
+  const openLinkedThreadRead = useOpenLinkedThreadRead();
 
   const canAct = useThreadTaskActionPermission(
     props.mode === "direct" ? props.environmentId : null,
@@ -834,7 +880,7 @@ function TaskRow(props: {
           onPress: () => props.onInspectSubagent?.(nav.taskId),
         };
       case "schedule":
-        if (props.mode !== "direct") return null;
+        if (props.mode !== "direct" || !props.canEditSchedules) return null;
         return {
           label: gt("Edit"),
           accessibilityLabel: gt("Edit schedule {title}", { title }),
@@ -848,15 +894,77 @@ function TaskRow(props: {
               navigation.navigate("SettingsScheduledTaskEdit");
             }),
         };
-      case "thread":
+      case "thread": {
+        const ownConnected =
+          props.ownConnectedEnvironments.get(nav.environmentId)?.connection.phase === "connected";
+        if (
+          props.mode === "direct" &&
+          (nav.environmentId === props.environmentId || ownConnected)
+        ) {
+          return {
+            label: gt("Open"),
+            accessibilityLabel: gt("Open thread {title}", { title }),
+            onPress: () =>
+              navigateWithSheetDismiss(() => {
+                openThread({ environmentId: nav.environmentId, threadId: nav.threadId });
+              }),
+          };
+        }
+        if (props.mode === "linked" && nav.environmentId === props.environmentId) {
+          const viaEnvironmentId = props.viaEnvironmentId;
+          if (viaEnvironmentId === undefined) return null;
+          return {
+            label: gt("Open"),
+            accessibilityLabel: gt("Open thread {title}", { title }),
+            onPress: () =>
+              navigateWithSheetDismiss(() => {
+                openLinkedThreadRead(
+                  { environmentId: nav.environmentId, threadId: nav.threadId },
+                  { viaEnvironmentId, label: props.environmentLabel },
+                  title,
+                  { source: { environmentId: props.environmentId, threadId: props.threadId } },
+                );
+              }),
+          };
+        }
+        if (props.mode === "linked" && ownConnected) {
+          return {
+            label: gt("Open"),
+            accessibilityLabel: gt("Open thread {title}", { title }),
+            onPress: () =>
+              navigateWithSheetDismiss(() => {
+                openThread({ environmentId: nav.environmentId, threadId: nav.threadId });
+              }),
+          };
+        }
+        const linkedPeerLabel = props.linkedPeers.get(nav.environmentId);
+        const viaEnv = props.mode === "linked" ? props.viaEnvironmentId : props.environmentId;
+        if (linkedPeerLabel !== undefined && viaEnv !== undefined) {
+          return {
+            label: gt("Open"),
+            accessibilityLabel: gt("Open thread {title}", { title }),
+            onPress: () =>
+              navigateWithSheetDismiss(() => {
+                openLinkedThreadRead(
+                  { environmentId: nav.environmentId, threadId: nav.threadId },
+                  { viaEnvironmentId: viaEnv, label: linkedPeerLabel },
+                  title,
+                  { source: { environmentId: props.environmentId, threadId: props.threadId } },
+                );
+              }),
+          };
+        }
         return {
-          label: gt("Open"),
-          accessibilityLabel: gt("Open thread {title}", { title }),
+          label: gt("Connect"),
+          accessibilityLabel: gt("Connect to open {title}", { title }),
           onPress: () =>
             navigateWithSheetDismiss(() => {
-              openThread({ environmentId: nav.environmentId, threadId: nav.threadId });
+              navigation.dispatch(
+                StackActions.push("ConnectionsNew", { linked: nav.environmentId }),
+              );
             }),
         };
+      }
       case "watch":
         if (props.mode !== "direct") return null;
         return {
@@ -897,11 +1005,17 @@ function TaskRow(props: {
             }),
         };
       case "request":
-        if (props.mode !== "direct" || !props.closeInspectorSheet) return null;
+        if (props.mode !== "direct") return null;
         return {
           label: gt("Respond"),
           accessibilityLabel: gt("Return to {title}", { title }),
-          onPress: () => props.closeInspectorSheet?.(),
+          onPress: () =>
+            navigateWithSheetDismiss(() => {
+              requestThreadPendingRequestFocus(
+                scopedThreadKey(props.environmentId, props.threadId),
+                nav.requestId,
+              );
+            }),
         };
       case "item":
         return null;

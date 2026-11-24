@@ -162,9 +162,9 @@ function makeSubagent(index: number): OrchestrationV2Subagent {
     completedAt: null,
     updatedAt: now,
     nativeTaskRef: {
-      taskId: `native-${index}`,
+      driver: ProviderDriverKind.make("claudeAgent"),
+      nativeId: `native-${index}`,
       strength: "strong",
-      providerThreadId: "provider-thread-1",
     },
   };
 }

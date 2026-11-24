@@ -9,6 +9,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   type ServerConfig,
 } from "@t3tools/contracts";
@@ -53,6 +54,11 @@ const { Slot, mocks } = vi.hoisted(() => ({
         readonly disabled: boolean;
         readonly onPress: () => void;
       } | null;
+    } | null,
+    capturedUserInput: null as {
+      readonly requestId: RuntimeRequestId;
+      readonly collapsed: boolean;
+      readonly onToggleCollapsed: () => void;
     } | null,
   },
 }));
@@ -230,7 +236,20 @@ vi.mock("expo-crypto", () => ({ randomUUID: () => "00000000-0000-4000-8000-00000
 vi.mock("./ChildThreadApprovals", () => ({ ChildThreadApprovals: () => null }));
 vi.mock("./UsageLimitRecoveryCard", () => ({ UsageLimitRecoveryCard: () => null }));
 vi.mock("./PendingApprovalCard", () => ({ PendingApprovalCard: () => null }));
-vi.mock("./PendingUserInputCard", () => ({ PendingUserInputCard: () => null }));
+vi.mock("./PendingUserInputCard", () => ({
+  PendingUserInputCard: (props: {
+    readonly pendingUserInput: { readonly requestId: RuntimeRequestId };
+    readonly collapsed: boolean;
+    readonly onToggleCollapsed: () => void;
+  }) => {
+    mocks.capturedUserInput = {
+      requestId: props.pendingUserInput.requestId,
+      collapsed: props.collapsed,
+      onToggleCollapsed: props.onToggleCollapsed,
+    };
+    return null;
+  },
+}));
 vi.mock("./ProviderSubagentBar", () => ({ ProviderSubagentBar: () => null }));
 vi.mock("./ComposerErrorNotice", () => ({ ComposerErrorNotice: () => null }));
 vi.mock("./ManagedRuntimeModeNotice", () => ({ ManagedRuntimeModeNotice: () => null }));
@@ -257,6 +276,7 @@ vi.mock("@t3tools/client-runtime/state/thread-visits", () => ({
 }));
 
 import { ThreadDetailScreen, type ThreadDetailScreenProps } from "./ThreadDetailScreen";
+import { pendingThreadRequestFocus, requestThreadPendingRequestFocus } from "./threadRequestFocus";
 
 function makeProps(
   overrides: {
@@ -661,5 +681,50 @@ describe("ThreadDetailScreen retained Tasks controls", () => {
     );
     expect(mocks.capturedFloatingStatus?.kind).toBe("connection");
     expect(mocks.targetedCalls).toEqual([null]);
+  });
+
+  it("expands a collapsed user-input card when Tasks focuses that named request and clears on unmount", () => {
+    const reqId = RuntimeRequestId.make("req-focus-1");
+    const props: ThreadDetailScreenProps = {
+      ...makeProps(),
+      activePendingUserInput: {
+        requestId: reqId,
+        createdAt: "2026-10-22T00:00:00.000Z",
+        questions: [],
+        responseCapability: "live",
+      } as unknown as ThreadDetailScreenProps["activePendingUserInput"],
+    };
+    act(() => root.render(<ThreadDetailScreen {...props} />));
+    expect(mocks.capturedUserInput?.requestId).toBe(reqId);
+    expect(mocks.capturedUserInput?.collapsed).toBe(false);
+
+    // User collapses the card.
+    act(() => mocks.capturedUserInput!.onToggleCollapsed());
+    expect(mocks.capturedUserInput?.collapsed).toBe(true);
+
+    // Focusing a DIFFERENT request leaves this card collapsed.
+    act(() =>
+      requestThreadPendingRequestFocus(
+        `${props.environmentId}:${props.selectedThread.id}`,
+        RuntimeRequestId.make("req-other"),
+      ),
+    );
+    expect(mocks.capturedUserInput?.collapsed).toBe(true);
+
+    // Focusing THIS named request expands the card again.
+    act(() =>
+      requestThreadPendingRequestFocus(`${props.environmentId}:${props.selectedThread.id}`, reqId),
+    );
+    expect(mocks.capturedUserInput?.collapsed).toBe(false);
+
+    // User can still collapse it again afterward.
+    act(() => mocks.capturedUserInput!.onToggleCollapsed());
+    expect(mocks.capturedUserInput?.collapsed).toBe(true);
+
+    // Unmounting clears the thread's pending request focus.
+    act(() => root.unmount());
+    expect(
+      pendingThreadRequestFocus(`${props.environmentId}:${props.selectedThread.id}`),
+    ).toBeNull();
   });
 });

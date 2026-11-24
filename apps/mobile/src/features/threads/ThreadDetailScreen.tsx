@@ -164,6 +164,11 @@ import {
   subscribeThreadMessageJump,
 } from "./threadMessageJump";
 import {
+  finishThreadRequestFocus,
+  pendingThreadRequestFocusSnapshot,
+  subscribeThreadRequestFocus,
+} from "./threadRequestFocus";
+import {
   clearThreadComposerError,
   setThreadComposerError,
   threadComposerErrorsAtom,
@@ -1079,10 +1084,14 @@ function ThreadDetailBody(
     COMPOSER_COLLAPSED_CHROME +
       (!isProviderSubagent && (deviceType === "pad" || hasSidebarTabBar) ? 14 : 0) +
       composerBottomInset;
-  // The last collapse toggle; it only applies to the request it was made on.
+  const focusedRequest = useSyncExternalStore(subscribeThreadRequestFocus, () =>
+    pendingThreadRequestFocusSnapshot(selectedThreadKey),
+  );
+  // The last collapse toggle; it only applies to the request it was made on until re-focused.
   const [userInputToggle, setUserInputToggle] = useState<{
     readonly requestId: RuntimeRequestId;
     readonly collapsed: boolean;
+    readonly focusSequence: number;
   } | null>(null);
   const activeUserInputRequestId = props.activePendingUserInput?.requestId ?? null;
   const questionInFlow = Platform.OS === "android" && activeUserInputRequestId !== null;
@@ -1104,6 +1113,7 @@ function ThreadDetailBody(
     props.selectedThread.modelSelection.instanceId,
     props.selectedThread.latestRun?.runId ?? "",
     props.activePendingApproval?.requestId ?? props.activePendingUserInput?.requestId ?? "",
+    focusedRequest?.sequence ?? "",
   ].join(":");
   if (usageLimitsPanel !== null && usageLimitsPanel.key !== usageLimitsKey) {
     setUsageLimitsPanel(null);
@@ -1135,7 +1145,13 @@ function ThreadDetailBody(
       current !== null && current.threadKey === threadKey ? null : current,
     );
   const userInputToggled =
-    userInputToggle !== null && userInputToggle.requestId === activeUserInputRequestId;
+    userInputToggle !== null &&
+    userInputToggle.requestId === activeUserInputRequestId &&
+    !(
+      focusedRequest !== null &&
+      focusedRequest.requestId === activeUserInputRequestId &&
+      focusedRequest.sequence > userInputToggle.focusSequence
+    );
   const userInputCollapsed = userInputToggled && userInputToggle.collapsed;
   // A height React sets from keyboard state lags the sticky translation by a Yoga pass and
   // flashes over the nav header on the way up, so the usage panel reserves the keyboard instead.
@@ -1313,17 +1329,19 @@ function ThreadDetailBody(
       scope.abort();
       if (composerHeightSettle.current !== null) clearTimeout(composerHeightSettle.current);
       finishThreadMessageJump(selectedThreadKey);
+      finishThreadRequestFocus(selectedThreadKey);
     };
   }, [selectedThreadKey]);
   const handleToggleUserInputCollapsed = () => {
     if (activeUserInputRequestId === null) {
       return;
     }
+    const focusSequence = focusedRequest?.sequence ?? 0;
     if (userInputCollapsed) {
-      setUserInputToggle({ requestId: activeUserInputRequestId, collapsed: false });
+      setUserInputToggle({ requestId: activeUserInputRequestId, collapsed: false, focusSequence });
     } else {
       Keyboard.dismiss();
-      setUserInputToggle({ requestId: activeUserInputRequestId, collapsed: true });
+      setUserInputToggle({ requestId: activeUserInputRequestId, collapsed: true, focusSequence });
     }
   };
   const showContent = props.showContent ?? true;
