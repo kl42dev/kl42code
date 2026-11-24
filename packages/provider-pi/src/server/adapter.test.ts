@@ -4,6 +4,7 @@ import {
   CheckpointId,
   ChatAttachmentId,
   EnvironmentId,
+  MessageId,
   NodeId,
   ProviderInstanceId,
   ProviderSessionId,
@@ -591,6 +592,61 @@ const openRuntime = Effect.fnUntraced(function* (
       }
     });
   return { runtime, takeEvent };
+});
+
+const openApprovalRuntime = Effect.fnUntraced(function* (fake: FakePi, forkFake?: FakePi) {
+  const { runtime, takeEvent } = yield* openRuntime(
+    fake,
+    "default",
+    THREAD_ID,
+    SESSION_ID,
+    forkFake,
+  );
+  const threadInput = {
+    threadId: THREAD_ID,
+    modelSelection: modelSelection("default"),
+    runtimePolicy,
+  };
+  const providerThread = yield* runtime.ensureThread(threadInput);
+  const confirm = Effect.fnUntraced(function* (id: string, message = "Same requested action.") {
+    yield* fake.emit({
+      type: "extension_ui_request",
+      id,
+      method: "confirm",
+      title: "Proceed?",
+      message,
+    });
+    return yield* Effect.raceFirst(
+      takeEvent(
+        (event) =>
+          event.type === "runtime_request.updated" &&
+          event.runtimeRequest.nativeRequestRef?.nativeId === id &&
+          event.runtimeRequest.status === "pending",
+      ).pipe(
+        Effect.map((event) => {
+          if (event.type !== "runtime_request.updated") throw new Error("Expected approval");
+          return event.runtimeRequest.id;
+        }),
+      ),
+      fake.takeRequest("extension_ui_response").pipe(
+        Effect.map((response) => {
+          assert.deepEqual(response, { type: "extension_ui_response", id, confirmed: true });
+          return null;
+        }),
+      ),
+    );
+  });
+  const grant = Effect.fnUntraced(function* () {
+    const requestId = yield* confirm("initial-approval");
+    assert.isNotNull(requestId);
+    yield* runtime.respondToRuntimeRequest({ requestId: requestId!, decision: "acceptForSession" });
+    assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+      type: "extension_ui_response",
+      id: "initial-approval",
+      confirmed: true,
+    });
+  });
+  return { runtime, providerThread, threadInput, confirm, grant };
 });
 
 const makeAppThread = Effect.fnUntraced(function* (model: string, threadId = THREAD_ID) {
@@ -4950,55 +5006,175 @@ describe("PiAdapterV2", () => {
   it.effect("remembers session approvals only for identical confirmation content", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;
-      const { runtime, takeEvent } = yield* openRuntime(fake);
-      yield* runtime.ensureThread({
-        threadId: THREAD_ID,
-        modelSelection: modelSelection("default"),
-        runtimePolicy,
-      });
-      yield* fake.emit({
-        type: "extension_ui_request",
-        id: "ui-trust",
-        method: "confirm",
-        title: "Run project extensions?",
-        message: "This project has .pi/extensions.",
-      });
-      const pending = yield* takeEvent(
-        (event) =>
-          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+      const { runtime, providerThread, confirm, grant } = yield* openApprovalRuntime(fake);
+      yield* grant();
+      assert.isNull(yield* confirm("same-session"));
+      yield* runtime.resumeThread({ providerThread });
+      assert.isNull(yield* confirm("same-session-resume"));
+      assert.isNotNull(yield* confirm("different-content", "A different action."));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each([
+    "switch",
+    "new session",
+    "fork",
+    "rollback",
+    "resume",
+    "extension session change",
+  ] as const)("asks for approval again after a Pi %s", (boundary) =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const forkFake = boundary === "fork" ? yield* makeFakePi : undefined;
+      const { runtime, providerThread, threadInput, confirm, grant } = yield* openApprovalRuntime(
+        fake,
+        forkFake,
       );
-      const requestId =
-        pending.type === "runtime_request.updated" ? pending.runtimeRequest.id : undefined;
+      yield* grant();
+      const nextFile = "/fake/next-session.jsonl";
+      const nextThread = {
+        ...providerThread,
+        nativeThreadRef: { driver: PI_PROVIDER, nativeId: nextFile, strength: "strong" },
+      } satisfies OrchestrationV2ProviderThread;
+      switch (boundary) {
+        case "switch":
+        case "resume": {
+          fake.deferNextLifecycle("switch_session");
+          const switching = yield* (
+            boundary === "switch"
+              ? runtime.ensureThread({
+                  ...threadInput,
+                  existingProviderThread: nextThread,
+                })
+              : runtime.resumeThread({ providerThread: nextThread })
+          ).pipe(Effect.forkScoped);
+          const command = yield* fake.takeRequest("switch_session");
+          assert.equal(command["sessionPath"], nextFile);
+          fake.reloadExtensions(nextFile);
+          if (boundary === "switch") {
+            assert.isNotNull(
+              yield* confirm("switch-hook"),
+              "expected a new approval in the switch hook",
+            );
+          }
+          yield* fake.emit({
+            type: "response",
+            id: command["id"],
+            command: "switch_session",
+            success: true,
+            data: { cancelled: false },
+          });
+          assert.equal((yield* Fiber.join(switching)).nativeThreadRef?.nativeId, nextFile);
+          break;
+        }
+        case "new session": {
+          const created = yield* runtime.ensureThread({
+            ...threadInput,
+            threadId: ThreadId.make("new-pi-thread"),
+          });
+          assert.notEqual(created.nativeThreadRef?.nativeId, FAKE_SESSION_FILE);
+          break;
+        }
+        case "fork": {
+          forkFake!.queueState({ sessionFile: nextFile });
+          fake.queueState({ sessionFile: FAKE_SESSION_FILE });
+          fake.reloadExtensions(nextFile);
+          const forked = yield* runtime.forkThread({
+            sourceProviderThread: providerThread,
+            targetThreadId: ThreadId.make("forked-pi-thread"),
+          });
+          assert.equal(forked.nativeThreadRef?.nativeId, nextFile);
+          break;
+        }
+        case "rollback": {
+          fake.queueState({ sessionFile: nextFile });
+          const rolledBack = yield* runtime.rollbackThread({
+            providerThread,
+            target: {
+              type: "thread_start",
+              checkpointId: CheckpointId.make("approval-checkpoint"),
+              appRunOrdinal: 0,
+            },
+            providerThreadTurns: [uncapturedTurns(providerThread.id)[0]!],
+          });
+          assert.equal(rolledBack.providerThread.nativeThreadRef?.nativeId, nextFile);
+          fake.reloadExtensions(nextFile);
+          break;
+        }
+        case "extension session change":
+          fake.reloadExtensions(nextFile);
+          break;
+      }
+      assert.isNotNull(
+        yield* confirm("after-transition"),
+        "expected a new approval after the transition",
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["resume", "turn"] as const)(
+    "discards session approvals when a Pi %s applies a stricter runtime mode",
+    (entryPoint) =>
+      Effect.gen(function* () {
+        const fake = yield* makeFakePi;
+        const { runtime, providerThread, confirm, grant } = yield* openApprovalRuntime(fake);
+        yield* grant();
+        const restrictedPolicy = { ...runtimePolicy, runtimeMode: "approval-required" } as const;
+        if (entryPoint === "resume") {
+          yield* runtime.resumeThread({ providerThread, runtimePolicy: restrictedPolicy });
+        } else {
+          const appThread = yield* makeAppThread("default");
+          yield* runtime.startTurn({
+            appThread: { ...appThread, runtimeMode: restrictedPolicy.runtimeMode },
+            threadId: THREAD_ID,
+            runId: RunId.make("approval-run"),
+            runOrdinal: 1,
+            providerTurnOrdinal: 1,
+            attemptId: RunAttemptId.make("approval-attempt"),
+            rootNodeId: NodeId.make("approval-root"),
+            providerThread,
+            message: {
+              messageId: MessageId.make("approval-message"),
+              text: "Continue",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+            modelSelection: modelSelection("default"),
+            runtimePolicy: restrictedPolicy,
+          });
+        }
+        assert.isNotNull(
+          yield* confirm("under-stricter-mode"),
+          "expected approval under the stricter mode",
+        );
+        if (entryPoint === "resume") {
+          yield* runtime.resumeThread({ providerThread, runtimePolicy });
+          assert.isNotNull(
+            yield* confirm("after-relaxing-mode"),
+            "expected the old grant to stay revoked",
+          );
+        }
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("does not let a late approval grant permission in a replacement Pi session", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, threadInput, confirm } = yield* openApprovalRuntime(fake);
+      const requestId = yield* confirm("pending-on-old-session");
+      assert.isNotNull(requestId);
+      yield* runtime.ensureThread(threadInput);
       yield* runtime.respondToRuntimeRequest({
         requestId: requestId!,
         decision: "acceptForSession",
       });
-      const uiResponse = yield* fake.takeRequest("extension_ui_response");
-      assert.equal(uiResponse["id"], "ui-trust");
-      assert.equal(uiResponse["confirmed"], true);
-      yield* fake.emit({
-        type: "extension_ui_request",
-        id: "ui-trust-again",
-        method: "confirm",
-        title: "Run project extensions?",
-        message: "This project has .pi/extensions.",
+      assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+        type: "extension_ui_response",
+        id: "pending-on-old-session",
+        confirmed: true,
       });
-      assert.equal((yield* fake.takeRequest("extension_ui_response"))["id"], "ui-trust-again");
-      yield* fake.emit({
-        type: "extension_ui_request",
-        id: "ui-other",
-        method: "confirm",
-        title: "Run project extensions?",
-        message: "A different project.",
-      });
-      const other = yield* takeEvent(
-        (event) =>
-          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
-      );
-      assert.isTrue(
-        other.type === "runtime_request.updated" &&
-          other.runtimeRequest.nativeRequestRef?.nativeId === "ui-other",
-      );
+      assert.isNotNull(yield* confirm("new-session-after-late-answer"));
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
