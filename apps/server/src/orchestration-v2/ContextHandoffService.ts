@@ -61,6 +61,12 @@ const redactRescueText = (text: string) => {
     );
 };
 
+export interface RescueHistoryWindow {
+  readonly messages: ReadonlyArray<OrchestrationV2HistoricalMessage>;
+  readonly complete: boolean;
+  readonly omittedBeforeWindow: number;
+}
+
 export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHistory")(
   function* (input: {
     readonly threadId: ThreadId;
@@ -69,17 +75,21 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
     readonly nativeThreadId: string;
     readonly boundaryOrdinal: number;
     readonly knownCredentials: ReadonlyArray<string>;
-  }) {
+  }): Effect.fn.Return<RescueHistoryWindow | undefined, unknown, SqlClient.SqlClient> {
     const sql = yield* SqlClient.SqlClient;
     const rows = yield* sql<{
       readonly id: string;
       readonly run_id: string;
+      readonly ordinal: number;
       readonly type: "user_message" | "assistant_message";
+      readonly total_count: number;
       readonly text: string | null;
     }>`
-    WITH eligible AS MATERIALIZED (
+    WITH eligible_meta AS MATERIALIZED (
       SELECT item.turn_item_id AS id, item.run_id, item.ordinal, item.type,
-             json_extract(item.payload_json, '$.text') AS text
+             length(CAST(json_extract(item.payload_json, '$.text') AS BLOB)) +
+             length(CAST(item.turn_item_id AS BLOB)) +
+             length(CAST(item.run_id AS BLOB)) AS raw_bytes
       FROM orchestration_v2_projection_turn_items AS item
         INDEXED BY orchestration_v2_projection_turn_items_conversation_idx
       JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
@@ -168,36 +178,82 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
            ))
         )
         AND length(json_extract(item.payload_json, '$.text')) > 0
-      ORDER BY item.ordinal DESC, item.turn_item_id DESC
-      LIMIT ${MAX_RESCUE_RECORDS + 1}
+    ),
+    latest_user AS (
+      SELECT id FROM eligible_meta
+      WHERE type = 'user_message'
+      ORDER BY ordinal DESC, id DESC
+      LIMIT 1
+    ),
+    ranked AS (
+      SELECT id, run_id, ordinal, type, raw_bytes,
+             row_number() OVER (ORDER BY ordinal DESC, id DESC) AS rn,
+             CASE WHEN id = (SELECT id FROM latest_user) THEN 1 ELSE 0 END AS is_latest_user
+      FROM eligible_meta
+    ),
+    candidates AS (
+      SELECT id, run_id, ordinal, type, raw_bytes, is_latest_user
+      FROM ranked
+      WHERE rn <= ${MAX_RESCUE_RECORDS} OR is_latest_user = 1
+    ),
+    budgeted AS (
+      SELECT id, run_id, ordinal, type, raw_bytes, is_latest_user,
+             sum(CASE WHEN raw_bytes <= ${MAX_RESCUE_HISTORY_BYTES} THEN raw_bytes ELSE 0 END)
+               OVER (ORDER BY is_latest_user DESC, ordinal DESC, id DESC) AS running_bytes
+      FROM candidates
     )
-    SELECT id, run_id, type,
-           CASE WHEN count(*) OVER () <= ${MAX_RESCUE_RECORDS}
-                AND sum(length(CAST(text AS BLOB)) + length(CAST(id AS BLOB)) +
-                    length(CAST(run_id AS BLOB))) OVER () <= ${MAX_RESCUE_HISTORY_BYTES}
-                THEN text END AS text
-    FROM eligible ORDER BY ordinal ASC, id ASC
+    SELECT b.id, b.run_id, b.ordinal, b.type,
+           (SELECT count(*) FROM eligible_meta) AS total_count,
+           CASE WHEN b.raw_bytes <= ${MAX_RESCUE_HISTORY_BYTES}
+                 AND b.running_bytes <= ${MAX_RESCUE_HISTORY_BYTES}
+                THEN json_extract(item.payload_json, '$.text')
+           END AS text
+    FROM budgeted AS b
+    JOIN orchestration_v2_projection_turn_items AS item ON item.turn_item_id = b.id
+    ORDER BY b.is_latest_user DESC, b.ordinal DESC, b.id DESC
   `;
-    const messages: Array<OrchestrationV2HistoricalMessage> = [];
+    const totalCount = Number(rows[0]?.total_count ?? 0);
+    const kept: Array<{
+      readonly ordinal: number;
+      readonly message: OrchestrationV2HistoricalMessage;
+    }> = [];
     const redact = makeRescueRedactor(input.knownCredentials);
     let remainingBytes = MAX_RESCUE_HISTORY_BYTES;
     for (const row of rows) {
-      if (row.text === null || !row.text.isWellFormed()) return undefined;
+      if (row.text === null) continue;
+      if (!row.text.isWellFormed()) return undefined;
+      if (kept.length >= MAX_RESCUE_RECORDS) continue;
       const text = redact(row.text);
-      remainingBytes -= Buffer.byteLength(text);
-      if (remainingBytes < 0) return undefined;
-      messages.push({
-        itemId: TurnItemId.make(row.id),
-        threadId: input.threadId,
-        providerThreadId: input.providerThreadId,
-        runId: RunId.make(row.run_id),
-        role: row.type === "user_message" ? "user" : "assistant",
-        kind: row.type,
-        status: "completed",
-        text,
+      const cost =
+        Buffer.byteLength(text) + Buffer.byteLength(row.id) + Buffer.byteLength(row.run_id);
+      if (cost > remainingBytes) continue;
+      remainingBytes -= cost;
+      kept.push({
+        ordinal: row.ordinal,
+        message: {
+          itemId: TurnItemId.make(row.id),
+          threadId: input.threadId,
+          providerThreadId: input.providerThreadId,
+          runId: RunId.make(row.run_id),
+          role: row.type === "user_message" ? "user" : "assistant",
+          kind: row.type,
+          status: "completed",
+          text,
+        },
       });
     }
-    return messages;
+    kept.sort((left, right) =>
+      left.ordinal !== right.ordinal
+        ? left.ordinal - right.ordinal
+        : left.message.itemId.localeCompare(right.message.itemId),
+    );
+    const messages = kept.map(({ message }) => message);
+    const omittedBeforeWindow = Math.max(0, totalCount - messages.length);
+    return {
+      messages,
+      complete: omittedBeforeWindow === 0,
+      omittedBeforeWindow,
+    };
   },
 );
 

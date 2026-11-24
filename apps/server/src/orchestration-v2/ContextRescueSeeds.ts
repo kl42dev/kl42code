@@ -278,6 +278,7 @@ function build(
 export function buildShake(
   history: History,
   destination: RescueDestination,
+  omittedBeforeWindow = 0,
 ): BuiltSeed | undefined {
   const protectedRecords = protectedHistory(history);
   if (protectedRecords === undefined) return undefined;
@@ -287,6 +288,7 @@ export function buildShake(
     messages: history,
     coverage: HISTORY_CONTEXT,
     protectedItemIds: protectedRecords.ids,
+    omittedItems: omittedBeforeWindow,
     budget: limit,
   });
   const included = new Set(messages.map((message) => message.itemId));
@@ -315,6 +317,7 @@ const HANDOFF_SECTIONS = [
 export function buildHandoff(
   history: History,
   destination: RescueDestination,
+  omittedBeforeWindow = 0,
 ): BuiltSeed | undefined {
   const goal = history.findLast((message) => message.role === "user");
   if (goal === undefined) return undefined;
@@ -340,7 +343,7 @@ export function buildHandoff(
     });
     return `${heading}\n${lines.length > 0 ? lines.join("\n") : "Unknown."}`;
   });
-  const omitted = history.length - cited.size;
+  const omitted = omittedBeforeWindow + (history.length - cited.size);
   const text = [
     HISTORY_CONTEXT,
     `Last user goal\n[${goal.itemId}] ${goal.text}`,
@@ -378,7 +381,7 @@ const SOFT_INSTRUCTIONS = [
   "Cover each protected constraint. Cite the supplied source IDs for every fact. Preserve uncertainty and skip unsupported claims.",
 ].join("\n");
 
-export function planSoft(history: History, inputLimit: number) {
+export function planSoft(history: History, inputLimit: number, omittedBeforeWindow = 0) {
   const core = protectedHistory(history);
   if (
     core === undefined ||
@@ -423,7 +426,7 @@ export function planSoft(history: History, inputLimit: number) {
     goal,
     protectedConstraintIds: new Set<string>(protectedConstraints.map((message) => message.itemId)),
     sourceIds: new Set<string>(selected.keys()),
-    omitted: history.length - selected.size,
+    omitted: omittedBeforeWindow + (history.length - selected.size),
   };
 }
 
@@ -606,9 +609,17 @@ const make = Effect.gen(function* () {
       Effect.provideService(SqlClient.SqlClient, sql),
       Effect.orElseSucceed(() => undefined),
     );
-    if (history === undefined || !history.some((message) => message.role === "user"))
+    if (history === undefined || !history.messages.some((message) => message.role === "user"))
       return { reason: "source-unavailable" } as const;
-    return { fit, history, credentials, captured, thread };
+    return {
+      fit,
+      history: history.messages,
+      complete: history.complete,
+      omittedBeforeWindow: history.omittedBeforeWindow,
+      credentials,
+      captured,
+      thread,
+    };
   }, Effect.withTracerEnabled(false));
 
   const candidate = Effect.fn("ContextRescueSeeds.candidate")(function* (
@@ -616,7 +627,7 @@ const make = Effect.gen(function* () {
     snapshot: Effect.Success<ReturnType<typeof load>>,
   ): Effect.fn.Return<PlannedCandidate> {
     if ("reason" in snapshot) return unavailable(method, snapshot.reason);
-    const { fit, history, captured, thread } = snapshot;
+    const { fit, history, complete, omittedBeforeWindow, captured, thread } = snapshot;
     const base = {
       method,
       disposition: "available",
@@ -657,7 +668,7 @@ const make = Effect.gen(function* () {
       ) {
         return unavailable(method, "unsupported", "unqualified-summary-route");
       }
-      const input = planSoft(history, route.maxInputBytes);
+      const input = planSoft(history, route.maxInputBytes, omittedBeforeWindow);
       if (input === undefined)
         return unavailable(method, "prompt-incompatible", "summary-input-budget");
       const estimatedPrice = yield* quote(
@@ -694,12 +705,14 @@ const make = Effect.gen(function* () {
 
     const built: BuiltSeed | undefined =
       method === "shake"
-        ? buildShake(history, fit.current)
+        ? buildShake(history, fit.current, omittedBeforeWindow)
         : method === "handoff"
-          ? buildHandoff(history, fit.current)
-          : method === "promotion"
-            ? buildPromotion(history, fit.current, fit.promotions)
-            : yield* Effect.promise((signal) => buildSnapcompact(history, fit.current, signal));
+          ? buildHandoff(history, fit.current, omittedBeforeWindow)
+          : !complete
+            ? undefined
+            : method === "promotion"
+              ? buildPromotion(history, fit.current, fit.promotions)
+              : yield* Effect.promise((signal) => buildSnapcompact(history, fit.current, signal));
     if (built === undefined)
       return unavailable(
         method,
