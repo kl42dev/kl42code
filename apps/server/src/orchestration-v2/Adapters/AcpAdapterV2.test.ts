@@ -13197,6 +13197,139 @@ describe("ACP context policy negotiation and measurement", () => {
       }
     });
 
+  const openContextPolicyFixture = Effect.fnUntraced(function* (
+    options: {
+      supported?: boolean;
+      advertised?: boolean;
+      model?: string;
+      modelOptions?: Parameters<typeof makeInMemoryAcpRuntime>[0]["modelOptions"];
+      flavor?: Partial<AcpAdapterV2Flavor>;
+      hooks?: Parameters<typeof makeAcpAdapterV2>[0]["testHooks"];
+      runtime?: (fake: FakeAcpRuntimeControls) => FakeAcpRuntimeControls["runtime"];
+      onPrompt?: Parameters<typeof makeInMemoryAcpRuntime>[0]["onPrompt"];
+    } = {},
+  ) {
+    const instanceId = ProviderInstanceId.make("qa-g3f-independent");
+    const threadId = ThreadId.make("qa-g3f-independent");
+    const modelSelection = { instanceId, model: options.model ?? "default" };
+    const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      cwd: "/workspace",
+    });
+    const fake = makeInMemoryAcpRuntime({
+      initialSessionId: "probe-root",
+      initialCommands: options.advertised === false ? ["plan"] : ["compact"],
+      ...(options.modelOptions === undefined ? {} : { modelOptions: options.modelOptions }),
+      ...(options.onPrompt === undefined ? {} : { onPrompt: options.onPrompt }),
+    });
+    const adapter = yield* makeAcpAdapterV2({
+      instanceId,
+      selfInvocation: yield* resolveSelfInvocation(),
+      ...(options.hooks === undefined ? {} : { testHooks: options.hooks }),
+      flavor: {
+        driver: ACP_TEST_DRIVER,
+        capabilities: AcpProviderCapabilitiesV2,
+        compactViaAdvertisedCommand: options.supported !== false,
+        ...options.flavor,
+        makeRuntime: () => Effect.succeed(options.runtime?.(fake) ?? fake.runtime),
+      },
+    });
+    const session = yield* adapter.openSession({
+      continuationGeneration: "qa-attachment",
+      threadId,
+      providerSessionId: ProviderSessionId.make("qa-provider-session"),
+      modelSelection,
+      runtimePolicy,
+    });
+    const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+    yield* session.events.pipe(
+      Stream.runForEach((event) => Queue.offer(events, event)),
+      Effect.forkScoped,
+    );
+    const providerThread = yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
+    const now = yield* DateTime.now;
+    const turn = (
+      ordinal: number,
+      providerThread: OrchestrationV2ProviderThread,
+      model = modelSelection.model,
+    ) =>
+      makeTurnInput({
+        threadId,
+        runtimePolicy,
+        instanceId,
+        providerThread,
+        modelSelection: { instanceId, model },
+        messageText: `probe-${ordinal}`,
+        ordinal,
+        now,
+      });
+    const run = (ordinal: number, providerThread: OrchestrationV2ProviderThread, model?: string) =>
+      session.startTurn(turn(ordinal, providerThread, model)).pipe(
+        Effect.andThen(collectTurnEvents(events)),
+        Effect.map((batch) => ({
+          batch,
+          finalThread: batch.filter((event) => event.type === "provider_thread.updated").at(-1)!
+            .providerThread,
+        })),
+      );
+    return {
+      instanceId,
+      threadId,
+      session,
+      providerThread,
+      events,
+      fake,
+      modelSelection,
+      runtimePolicy,
+      now,
+      turn,
+      run,
+    };
+  });
+
+  const contextUsageUpdate = (used: number, size = 200_000): EffectAcpSchema.SessionUpdate => ({
+    sessionUpdate: "usage_update",
+    used,
+    size,
+  });
+
+  it.effect(
+    "keeps later display usage separate from policy evidence through deferred settlement",
+    () =>
+      Effect.gen(function* () {
+        const wireSettled = yield* Deferred.make<void>();
+        const probe = yield* openContextPolicyFixture({
+          hooks: {
+            afterPromptSettledWithBackgroundWork: () => Deferred.succeed(wireSettled, undefined),
+          },
+          flavor: {
+            deferFinalizeForBackgroundWork: true,
+            replyEndsWithUsageUpdate: true,
+            hasPendingReply: () =>
+              Deferred.isDone(wireSettled).pipe(Effect.map((settled) => !settled)),
+          },
+          onPrompt: ({ sessionId, sendUpdate }) =>
+            sendUpdate(sessionId, contextUsageUpdate(40_000, 200_000)).pipe(
+              Effect.as({ stopReason: "end_turn" as const }),
+            ),
+        });
+        yield* probe.session.startTurn(probe.turn(1, probe.providerThread));
+        yield* Deferred.await(wireSettled);
+        yield* probe.fake.sendUpdate("probe-root", contextUsageUpdate(170_000, 500_000));
+        yield* TestClock.adjust("3 seconds");
+        const batch = yield* collectTurnEvents(probe.events);
+        const rows = batch.filter((event) => event.type === "provider_thread.updated");
+        const late = rows.at(-2)?.providerThread.contextUsage;
+        const final = rows.at(-1)?.providerThread.contextUsage;
+        assert.equal(late?.usedTokens, 170_000);
+        assert.isUndefined(late?.policyMeasurement);
+        assert.equal(final?.usedTokens, 170_000);
+        assert.equal(final?.maxTokens, 500_000);
+        assert.isUndefined(final?.policyMeasurement);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
   it.effect(
     "negotiates per session on one instance, renegotiates on command/session/fork/restart changes, and refuses absent compact",
     () =>
