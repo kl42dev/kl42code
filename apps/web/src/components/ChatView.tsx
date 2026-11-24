@@ -2596,6 +2596,7 @@ export default function ChatView(props: ChatViewProps) {
     scrollToEnd,
     persistThreadSettingsForNextTurn,
     releaseSentInteractionMode: releaseComposerInteractionMode,
+    onOpenTasks: agentPanelAvailable ? addAgentSurfaceStable : undefined,
   });
   const activeThreadHasCompactableConversation = hasCompactableConversation({
     visibleTurnItems: serverVisibleTurnItems,

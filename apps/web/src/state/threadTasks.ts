@@ -364,7 +364,15 @@ export function useIsThreadTaskActionPending(
   selection: ThreadTaskSelectionV1 | null,
 ): boolean {
   const pending = useAtomValue(pendingThreadTaskActionsAtom);
-  return selection !== null && pending.has(threadTaskPendingKey(environmentId, selection));
+  return (
+    selection !== null &&
+    pending instanceof Set &&
+    pending.has(threadTaskPendingKey(environmentId, selection))
+  );
+}
+
+function isThreadTasksState(value: unknown): value is ThreadTasksState {
+  return typeof value === "object" && value !== null && "sync" in value && "cut" in value;
 }
 
 export function useDirectThreadTasks(
@@ -394,7 +402,9 @@ export function useDirectThreadTasks(
   const live = useAtomValue(liveAtom);
   return override?.getDirectState !== undefined
     ? override.getDirectState(environmentId, threadId)
-    : live;
+    : isThreadTasksState(live)
+      ? live
+      : initialThreadTasksState;
 }
 
 export function useLinkedThreadTasks(input: {
@@ -416,23 +426,36 @@ export function useLinkedThreadTasks(input: {
   const live = useAtomValue(liveAtom);
   return override?.getLinkedState !== undefined
     ? override.getLinkedState(input.viaEnvironmentId, input.environmentId, input.threadId)
-    : live;
+    : isThreadTasksState(live)
+      ? live
+      : initialThreadTasksState;
 }
 
 export function useTargetedThreadTasks(input: {
   readonly environmentId: EnvironmentId;
-  readonly threadId: ThreadId;
+  readonly threadId: ThreadId | null;
   readonly targets: ReadonlyArray<ThreadTaskLocator>;
   readonly enabled: boolean;
 }): ThreadTasksState {
   const override = useContext(ThreadTasksContext);
   const mountedFullCuts = useAtomValue(mountedFullCutCountsAtom);
-  const threadKey = scopedThreadKey(scopeThreadRef(input.environmentId, input.threadId));
+  const threadKey =
+    input.threadId === null
+      ? null
+      : scopedThreadKey(scopeThreadRef(input.environmentId, input.threadId));
   const boundedTargets =
-    input.enabled && input.targets.length > 0 ? input.targets.slice(0, MAX_TARGETED_LOCATORS) : [];
-  const hasFullCut = (mountedFullCuts.get(threadKey) ?? 0) > 0;
+    input.enabled && input.threadId !== null && input.targets.length > 0
+      ? input.targets.slice(0, MAX_TARGETED_LOCATORS)
+      : [];
+  const hasFullCut =
+    threadKey !== null &&
+    mountedFullCuts instanceof Map &&
+    (mountedFullCuts.get(threadKey) ?? 0) > 0;
+  const hasOverride =
+    override?.getTargetedState !== undefined ||
+    (hasFullCut && override?.getDirectState !== undefined);
   const liveAtom =
-    override?.getTargetedState !== undefined || boundedTargets.length === 0
+    hasOverride || boundedTargets.length === 0 || input.threadId === null
       ? EMPTY_TASKS_ATOM
       : hasFullCut
         ? directTasksStateAtom(
@@ -446,10 +469,14 @@ export function useTargetedThreadTasks(input: {
             }),
           );
   const live = useAtomValue(liveAtom);
-  if (boundedTargets.length === 0) return initialThreadTasksState;
-  return override?.getTargetedState !== undefined
-    ? override.getTargetedState(input.environmentId, input.threadId, boundedTargets)
-    : live;
+  if (boundedTargets.length === 0 || input.threadId === null) return initialThreadTasksState;
+  if (hasFullCut && override?.getDirectState !== undefined) {
+    return override.getDirectState(input.environmentId, input.threadId);
+  }
+  if (override?.getTargetedState !== undefined) {
+    return override.getTargetedState(input.environmentId, input.threadId, boundedTargets);
+  }
+  return isThreadTasksState(live) ? live : initialThreadTasksState;
 }
 
 export function useThreadTaskActionPermission(
@@ -465,7 +492,7 @@ export function useThreadTaskActionPermission(
   if (selection === null) return false;
   return override?.isActionAllowed !== undefined
     ? override.isActionAllowed(environmentId, selection)
-    : live;
+    : live === true;
 }
 
 export function useDispatchThreadTaskAction() {
@@ -549,26 +576,4 @@ export function useFetchThreadTaskStopPage() {
       message: error instanceof Error ? error.message : String(error),
     };
   };
-}
-
-const directTaskActionsSupportedAtom = Atom.family((environmentId: EnvironmentId) =>
-  Atom.make(
-    (get) =>
-      get(serverEnvironment.configValueAtom(environmentId))?.environment.capabilities
-        .threadTaskActionsV1 === true,
-  ).pipe(Atom.withLabel(`web-thread-tasks:actions-support:${environmentId}`)),
-);
-
-export function useSupportsDirectThreadTasks(environmentId: EnvironmentId): boolean {
-  const override = useContext(ThreadTasksContext);
-  const live = useAtomValue(directTasksSupportedAtom(environmentId)) === "supported";
-  return override?.getDirectState !== undefined ? true : live;
-}
-
-export function useSupportsDirectThreadTaskActions(environmentId: EnvironmentId): boolean {
-  const override = useContext(ThreadTasksContext);
-  const live = useAtomValue(directTaskActionsSupportedAtom(environmentId));
-  return override?.isActionAllowed !== undefined || override?.dispatchAction !== undefined
-    ? true
-    : live;
 }

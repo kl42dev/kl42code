@@ -1,8 +1,4 @@
-import { requestConfirmDialog } from "../../confirmDialog";
-import { threadEnvironment } from "../../state/threads";
 import { useAtomValue } from "@effect/atom-react";
-import { useAtomCommand } from "../../state/use-atom-command";
-import { Textarea } from "../ui/textarea";
 import type {
   EnvironmentId,
   NodeId,
@@ -10,13 +6,24 @@ import type {
   OrchestrationV2NativeChildStep,
   OrchestrationV2NativeChildWork,
   ThreadId,
+  ThreadTaskRowSelectionV1,
+  ThreadTaskStopSummaryV1,
+  ThreadTasksRowV1,
 } from "@t3tools/contracts";
-import { T, useGT } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 import { ListTreeIcon } from "lucide-react";
 import { useState, type ReactNode } from "react";
 
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
+import {
+  useDispatchThreadTaskAction,
+  useIsThreadTaskActionPending,
+  useTargetedThreadTasks,
+  useThreadTaskActionPermission,
+} from "../../state/threadTasks";
+import { useAtomCommand } from "../../state/use-atom-command";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import {
   Dialog,
@@ -27,6 +34,13 @@ import {
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog";
+import { Textarea } from "../ui/textarea";
+import {
+  presentThreadTaskActionLabel,
+  presentThreadTaskOutcome,
+  presentThreadTaskStopSummary,
+  resolveNativeChildDialogStop,
+} from "./agentTasks.logic";
 
 const stepLabel = (type: string) => {
   const words = type.toLowerCase().replaceAll("_", " ");
@@ -95,6 +109,20 @@ function NativeChildWorkContent(props: {
       },
     }),
   );
+  // Mounts narrow targeted Tasks only while the dialog is open for an explicit subagent.
+  const tasksState = useTargetedThreadTasks({
+    environmentId: props.environmentId,
+    threadId: props.threadId,
+    targets: props.subagentId === undefined ? [] : [{ kind: "subagent", taskId: props.subagentId }],
+    enabled: props.subagentId !== undefined,
+  });
+  const stopResolution = resolveNativeChildDialogStop({
+    state: tasksState,
+    subagentId: props.subagentId,
+  });
+  const sourceLabel = stopResolution.row?.sourceKey
+    ? tasksState.cut?.sources.get(stopResolution.row.sourceKey)?.label
+    : undefined;
   const children = query.data?.children;
   return (
     <>
@@ -119,6 +147,17 @@ function NativeChildWorkContent(props: {
           threadId={props.threadId}
           subagentId={props.subagentId}
           onSent={query.refresh}
+        />
+      ) : null}
+      {props.subagentId !== undefined ? (
+        <NativeChildStopControl
+          environmentId={props.environmentId}
+          threadId={props.threadId}
+          row={stopResolution.row}
+          selection={stopResolution.selection}
+          disposesNestedWork={stopResolution.disposesNestedWork}
+          sourceLabel={sourceLabel}
+          onStopped={query.refresh}
         />
       ) : null}
       <DialogFooter variant="bare">
@@ -182,18 +221,30 @@ function NativeChildStep(props: { readonly step: OrchestrationV2NativeChildStep 
   );
 }
 
+function outcomeBadgeVariant(tone: "neutral" | "success" | "warning" | "error") {
+  switch (tone) {
+    case "success":
+      return "success" as const;
+    case "warning":
+      return "warning" as const;
+    case "error":
+      return "error" as const;
+    default:
+      return "secondary" as const;
+  }
+}
+
 function NativeChildSteering(props: {
-  environmentId: EnvironmentId;
-  threadId: ThreadId;
-  subagentId: NodeId;
-  onSent: () => void;
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly subagentId: NodeId;
+  readonly onSent: () => void;
 }) {
   const gt = useGT();
   const allowed = useAtomValue(
     orchestrationEnvironment.steerNativeChild.permissionAtom(props.environmentId),
   );
   const steer = useAtomCommand(orchestrationEnvironment.steerNativeChild);
-  const interrupt = useAtomCommand(threadEnvironment.interruptTurn);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [sending, setSending] = useState(false);
@@ -209,22 +260,6 @@ function NativeChildSteering(props: {
       setMessage("");
       props.onSent();
     } else if (result._tag === "Failure") setError(gt("Could not send the message."));
-  };
-  const stop = async () => {
-    if (
-      !allowed ||
-      sending ||
-      !(await requestConfirmDialog("Stop this subagent?", { variant: "destructive" }))
-    )
-      return;
-    setSending(true);
-    setError(null);
-    const result = await interrupt({
-      environmentId: props.environmentId,
-      input: { threadId: props.threadId, subagentId: props.subagentId },
-    }).finally(() => setSending(false));
-    if (result._tag === "Failure") setError(gt("Could not stop the subagent."));
-    else props.onSent();
   };
   return (
     <DialogPanel>
@@ -250,14 +285,103 @@ function NativeChildSteering(props: {
         >
           {sending ? gt("Working…") : gt("Send message")}
         </Button>
-        <Button
-          size="sm"
-          variant="destructive-outline"
-          disabled={!allowed || sending}
-          onClick={() => void stop()}
-        >
-          {gt("Stop subagent")}
-        </Button>
+      </div>
+    </DialogPanel>
+  );
+}
+
+/** Independent exact Stop control bound to the rendered Tasks selection; never asks for confirmation. */
+function NativeChildStopControl(props: {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly row: ThreadTasksRowV1 | null;
+  readonly selection: ThreadTaskRowSelectionV1 | null;
+  readonly disposesNestedWork: boolean;
+  readonly sourceLabel: string | undefined;
+  readonly onStopped: () => void;
+}) {
+  const gt = useGT();
+  const resolve = useMessages();
+  const allowed = useThreadTaskActionPermission(props.environmentId, props.selection);
+  const pending = useIsThreadTaskActionPending(props.environmentId, props.selection);
+  const dispatchAction = useDispatchThreadTaskAction();
+  const [error, setError] = useState<string | null>(null);
+  const [receipt, setReceipt] = useState<ThreadTaskStopSummaryV1 | null>(null);
+
+  const selection = props.selection;
+  const canStop = selection !== null && allowed;
+  const outcomeView = props.row?.stop
+    ? presentThreadTaskOutcome(props.row.stop.outcome, resolve, props.sourceLabel)
+    : null;
+
+  if (
+    !canStop &&
+    !props.disposesNestedWork &&
+    outcomeView === null &&
+    receipt === null &&
+    error === null
+  ) {
+    return null;
+  }
+
+  const handleStop = async (capturedSelection: ThreadTaskRowSelectionV1) => {
+    setError(null);
+    const result = await dispatchAction({
+      environmentId: props.environmentId,
+      threadId: props.threadId,
+      selection: capturedSelection,
+    });
+    if (result === null) return;
+    if (result.status === "error") {
+      setError(result.errorMessage ?? gt("Could not stop the subagent."));
+      return;
+    }
+    if (result.receipt !== undefined) {
+      setReceipt(result.receipt);
+    }
+    props.onStopped();
+  };
+
+  return (
+    <DialogPanel>
+      <div className="flex flex-col gap-2">
+        {props.disposesNestedWork ? (
+          <p className="text-xs text-muted-foreground">
+            {gt("Stopping this subagent also disposes nested subagents it started.")}
+          </p>
+        ) : null}
+        {outcomeView ? (
+          <div>
+            <Badge variant={outcomeBadgeVariant(outcomeView.tone)} size="sm">
+              {outcomeView.text}
+            </Badge>
+          </div>
+        ) : null}
+        {receipt && outcomeView === null ? (
+          <p role="status" className="text-xs text-muted-foreground">
+            {presentThreadTaskStopSummary(receipt, resolve).counts}
+          </p>
+        ) : null}
+        {error ? (
+          <p role="alert" className="text-sm text-destructive-foreground">
+            {error}
+          </p>
+        ) : null}
+        {canStop && selection !== null ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="destructive-outline"
+            disabled={pending}
+            onClick={() => void handleStop(selection)}
+          >
+            {pending
+              ? gt("Stopping…")
+              : selection.action === "stopWorkflow"
+                ? presentThreadTaskActionLabel(selection.action, resolve)
+                : gt("Stop subagent")}
+          </Button>
+        ) : null}
       </div>
     </DialogPanel>
   );
