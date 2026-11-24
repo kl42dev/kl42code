@@ -22,10 +22,13 @@ import {
   acpContentBlockDisplayText,
   embeddedTerminalIdsFromSessionUpdate,
   extractMcpToolCallIdentity,
+  isAcpDefaultModelAlias,
+  liveAcpSessionModelId,
   mergeToolCallState,
   parsePermissionRequest,
   parseSessionModeState,
   parseSessionUpdateEvent,
+  resolveConfirmedAcpModelId,
   sessionModelStateFromInitialize,
   sessionUpdateCountsAsLoadReplayActivity,
   sessionUpdateIsReplay,
@@ -2018,5 +2021,107 @@ describe("ACP context policy helpers", () => {
       stripAcpContextPolicyMeasurement({ ...displayUsage, policyMeasurement: exact! }),
     ).toEqual(displayUsage);
     expect(stripAcpContextPolicyMeasurement(null)).toBeNull();
+  });
+
+  it("confirms ACP session model basis only with live or applied model evidence", () => {
+    const modelOption = (currentValue: string): EffectAcpSchema.SessionConfigOption => ({
+      type: "select",
+      id: "model",
+      name: "Model",
+      category: "model",
+      currentValue,
+      options: [
+        { value: "model-a", name: "Model A" },
+        { value: "model-b", name: "Model B" },
+      ],
+    });
+    expect(isAcpDefaultModelAlias("default")).toBe(true);
+    expect(isAcpDefaultModelAlias("auto")).toBe(true);
+    expect(isAcpDefaultModelAlias("  ")).toBe(true);
+    expect(isAcpDefaultModelAlias("model-a")).toBe(false);
+    expect(liveAcpSessionModelId({ configOptions: [modelOption("model-a")], models: null })).toBe(
+      "model-a",
+    );
+    expect(
+      liveAcpSessionModelId({
+        configOptions: [],
+        models: { currentModelId: "legacy-a", availableModels: [] },
+      }),
+    ).toBe("legacy-a");
+
+    // Explicit model without any setter path or live metadata is never confirmed.
+    expect(
+      resolveConfirmedAcpModelId({
+        requestedModel: "unapplied-model",
+        appliedModel: undefined,
+        configOptions: [],
+        models: null,
+        configured: true,
+        hasCustomModelApplier: false,
+        hasRequestedOptions: false,
+      }),
+    ).toEqual({ confirmed: false });
+
+    // Explicit model applied and matched by live config option is confirmed.
+    expect(
+      resolveConfirmedAcpModelId({
+        requestedModel: "model-b",
+        appliedModel: "model-b",
+        configOptions: [modelOption("model-b")],
+        models: null,
+        configured: true,
+        hasCustomModelApplier: false,
+        hasRequestedOptions: false,
+      }),
+    ).toEqual({ confirmed: true, confirmedModelId: "model-b" });
+
+    // Explicit model when agent silently keeps another live model is rejected.
+    expect(
+      resolveConfirmedAcpModelId({
+        requestedModel: "model-b",
+        appliedModel: "model-b",
+        configOptions: [modelOption("model-a")],
+        models: null,
+        configured: true,
+        hasCustomModelApplier: false,
+        hasRequestedOptions: false,
+      }),
+    ).toEqual({ confirmed: false });
+
+    // Unconfigured session (e.g., fork) confirms explicit model only if live surface matches and no options pending.
+    expect(
+      resolveConfirmedAcpModelId({
+        requestedModel: "model-a",
+        configOptions: [modelOption("model-a")],
+        models: null,
+        configured: false,
+        hasCustomModelApplier: false,
+        hasRequestedOptions: false,
+      }),
+    ).toEqual({ confirmed: true, confirmedModelId: "model-a" });
+    expect(
+      resolveConfirmedAcpModelId({
+        requestedModel: "model-b",
+        configOptions: [modelOption("model-a")],
+        models: null,
+        configured: false,
+        hasCustomModelApplier: false,
+        hasRequestedOptions: false,
+      }),
+    ).toEqual({ confirmed: false });
+
+    // Default alias after switching away from initial model without reverting is rejected on generic ACP.
+    expect(
+      resolveConfirmedAcpModelId({
+        requestedModel: "default",
+        appliedModel: undefined,
+        configOptions: [modelOption("model-b")],
+        models: null,
+        configured: true,
+        hasCustomModelApplier: false,
+        hasRequestedOptions: false,
+        initialModelId: "model-a",
+      }),
+    ).toEqual({ confirmed: false });
   });
 });

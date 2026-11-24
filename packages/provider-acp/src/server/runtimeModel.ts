@@ -1841,3 +1841,81 @@ export function stripAcpContextPolicyMeasurement(
   const { policyMeasurement: _measurement, ...displayUsage } = usage;
   return displayUsage;
 }
+
+export function isAcpDefaultModelAlias(model: string): boolean {
+  const trimmed = model.trim();
+  return trimmed.length === 0 || trimmed === "default" || trimmed === "auto";
+}
+
+export function liveAcpSessionModelId(input: {
+  readonly configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> | null | undefined;
+  readonly models: EffectAcpSchema.SessionModelState | null | undefined;
+}): string | undefined {
+  const modelOption = findModelConfigOption(input.configOptions);
+  if (modelOption?.type === "select") {
+    const value = modelOption.currentValue.trim();
+    return value.length > 0 ? value : undefined;
+  }
+  const legacyModelId = input.models?.currentModelId.trim();
+  return legacyModelId !== undefined && legacyModelId.length > 0 ? legacyModelId : undefined;
+}
+
+export function resolveConfirmedAcpModelId(input: {
+  readonly requestedModel: string;
+  readonly appliedModel?: string | undefined;
+  readonly configOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption> | null | undefined;
+  readonly models: EffectAcpSchema.SessionModelState | null | undefined;
+  readonly configured: boolean;
+  readonly hasCustomModelApplier: boolean;
+  readonly hasRequestedOptions: boolean;
+  readonly initialModelId?: string | undefined;
+}):
+  | { readonly confirmed: true; readonly confirmedModelId: string | undefined }
+  | { readonly confirmed: false } {
+  const requested = input.requestedModel.trim();
+  const isDefault = isAcpDefaultModelAlias(requested);
+  const liveModelId = liveAcpSessionModelId({
+    configOptions: input.configOptions,
+    models: input.models,
+  });
+  const applied = input.appliedModel?.trim() || undefined;
+  const hasLiveSurface =
+    findModelConfigOption(input.configOptions) !== undefined || input.models != null;
+
+  if (!isDefault) {
+    if (input.configured) {
+      if (applied === undefined) return { confirmed: false };
+      if (liveModelId !== undefined && liveModelId !== applied && liveModelId !== requested) {
+        return { confirmed: false };
+      }
+      return { confirmed: true, confirmedModelId: liveModelId ?? applied };
+    }
+    if (input.hasRequestedOptions) return { confirmed: false };
+    return hasLiveSurface && liveModelId === requested
+      ? { confirmed: true, confirmedModelId: liveModelId }
+      : { confirmed: false };
+  }
+
+  if (input.configured) {
+    if (applied !== undefined) {
+      if (liveModelId !== undefined && liveModelId !== applied && liveModelId !== requested) {
+        return { confirmed: false };
+      }
+      return { confirmed: true, confirmedModelId: liveModelId ?? applied };
+    }
+    if (
+      !input.hasCustomModelApplier &&
+      hasLiveSurface &&
+      input.initialModelId !== undefined &&
+      liveModelId !== undefined &&
+      liveModelId !== input.initialModelId &&
+      liveModelId !== requested
+    ) {
+      return { confirmed: false };
+    }
+    return { confirmed: true, confirmedModelId: liveModelId };
+  }
+
+  if (input.hasRequestedOptions) return { confirmed: false };
+  return { confirmed: true, confirmedModelId: liveModelId };
+}

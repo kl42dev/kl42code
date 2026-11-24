@@ -93,9 +93,12 @@ import {
   embeddedTerminalIdsFromSessionUpdate,
   extractMcpToolCallIdentity,
   findModelConfigOption,
+  isAcpDefaultModelAlias,
+  liveAcpSessionModelId,
   mergeToolCallState,
   parsePermissionRequest,
   parseSessionUpdateEvent,
+  resolveConfirmedAcpModelId,
   sessionUpdateIsReplay,
   stripAcpContextPolicyMeasurement,
   toolCallVisibleOutputChanged,
@@ -2484,7 +2487,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const advanceRuntimeCallbackGeneration = allocateRuntimeCallbackGeneration.pipe(
           Effect.tap((generation) => Ref.set(runtimeCallbackGeneration, generation)),
         );
-        const contextPolicySelectionBySessionId = new Map<string, ModelSelection>();
+        const confirmedContextPolicyBasis = yield* Ref.make<{
+          readonly generation: number;
+          readonly sessionId: string;
+          readonly modelSelection: ModelSelection;
+          readonly confirmedModelId: string | undefined;
+          readonly initialModelId: string | undefined;
+        } | null>(null);
         let contextPolicySampleOrdinal = 0;
         pruneSessionPolicyCommands = Effect.fnUntraced(function* (sessionId: string) {
           const generation = yield* Ref.get(runtimeCallbackGeneration);
@@ -2509,6 +2518,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const clearContextPolicyRuntimeState = Effect.gen(function* () {
           yield* SubscriptionRef.set(advertisedCommandNames, new Map());
           yield* Ref.set(contextUsageBySessionId, new Map());
+          yield* Ref.set(confirmedContextPolicyBasis, null);
         });
         const currentAdvertisedCommandsForSession = Effect.fnUntraced(function* (
           sessionId: string,
@@ -2517,15 +2527,74 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const entry = (yield* SubscriptionRef.get(advertisedCommandNames)).get(sessionId);
           return entry !== undefined && entry.generation === generation ? entry.names : undefined;
         });
+        const recordConfirmedContextPolicyBasis = Effect.fnUntraced(function* (params: {
+          readonly sessionId: string;
+          readonly setup: AcpSessionRuntime.AcpSessionRuntimeStartResult | null;
+          readonly modelSelection: ModelSelection | undefined;
+          readonly configured: boolean;
+          readonly appliedModel?: string | undefined;
+          readonly previousInitialModelId?: string | undefined;
+        }) {
+          if (
+            !negotiatesContextPolicy ||
+            params.modelSelection === undefined ||
+            params.setup === null
+          ) {
+            yield* Ref.set(confirmedContextPolicyBasis, null);
+            return;
+          }
+          const configOptions = yield* runtime.getConfigOptions;
+          const requestedModel =
+            flavor.resolveModelId?.(params.modelSelection) ?? params.modelSelection.model;
+          const resolved = resolveConfirmedAcpModelId({
+            requestedModel,
+            appliedModel: params.appliedModel,
+            configOptions,
+            models: params.setup.sessionSetupResult.models,
+            configured: params.configured,
+            hasCustomModelApplier: flavor.applyModelSelection !== undefined,
+            hasRequestedOptions: (params.modelSelection.options?.length ?? 0) > 0,
+            initialModelId: params.previousInitialModelId,
+          });
+          if (!resolved.confirmed) {
+            yield* Ref.set(confirmedContextPolicyBasis, null);
+            return;
+          }
+          const generation = yield* Ref.get(runtimeCallbackGeneration);
+          yield* Ref.set(confirmedContextPolicyBasis, {
+            generation,
+            sessionId: params.sessionId,
+            modelSelection: params.modelSelection,
+            confirmedModelId: resolved.confirmedModelId,
+            initialModelId:
+              params.previousInitialModelId ??
+              liveAcpSessionModelId({
+                configOptions: params.setup.sessionSetupResult.configOptions,
+                models: params.setup.sessionSetupResult.models,
+              }) ??
+              resolved.confirmedModelId,
+          });
+        });
         const applyContextPolicyNegotiation = Effect.fnUntraced(function* (
           providerThread: OrchestrationV2ProviderThread,
-          modelSelection: ModelSelection,
           generationOverride?: string,
         ) {
+          if (!negotiatesContextPolicy) {
+            return withAcpContextPolicyNegotiation(providerThread, undefined);
+          }
           const nativeId = providerThread.nativeThreadRef?.nativeId ?? null;
+          const currentGeneration = yield* Ref.get(runtimeCallbackGeneration);
+          const confirmedBasis = yield* Ref.get(confirmedContextPolicyBasis);
+          if (
+            nativeId === null ||
+            confirmedBasis === null ||
+            confirmedBasis.generation !== currentGeneration ||
+            confirmedBasis.sessionId !== nativeId
+          ) {
+            return withAcpContextPolicyNegotiation(providerThread, undefined);
+          }
           const setup = yield* Ref.get(activeSessionSetup);
-          const sessionAdvertisedCommands =
-            nativeId === null ? undefined : yield* currentAdvertisedCommandsForSession(nativeId);
+          const sessionAdvertisedCommands = yield* currentAdvertisedCommandsForSession(nativeId);
           const negotiation = buildAcpContextPolicyNegotiation({
             compactsContext: negotiatesContextPolicy,
             ...(flavor.compactSession === undefined
@@ -2544,29 +2613,22 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             providerThread,
             activeSessionId: yield* Ref.get(activeSessionId),
             generation: generationOverride ?? input.continuationGeneration,
-            modelSelection,
+            modelSelection: confirmedBasis.modelSelection,
           });
           return withAcpContextPolicyNegotiation(providerThread, negotiation);
         });
         const publishContextPolicyNegotiationIfChanged = Effect.fnUntraced(function* (
           sessionId: string,
         ) {
-          if (!compactsContext || flavor.compactViaAdvertisedCommand !== true) return;
+          if (!negotiatesContextPolicy) return;
           if ((yield* Ref.get(activeSessionId)) !== sessionId) return;
           const knownProviderThread = (yield* Ref.get(providerThreadByNativeSessionId)).get(
             sessionId,
           );
           if (knownProviderThread === undefined) return;
           const context = yield* Ref.get(activeTurn);
-          const modelSelection =
-            context?.nativeThreadId === sessionId
-              ? context.input.modelSelection
-              : (contextPolicySelectionBySessionId.get(sessionId) ??
-                (yield* Ref.get(activeSelection)) ??
-                input.modelSelection);
           const updated = yield* applyContextPolicyNegotiation(
             knownProviderThread,
-            modelSelection,
             context?.nativeThreadId === sessionId
               ? context.input.contextPolicyAttachment?.generation
               : undefined,
@@ -2592,6 +2654,46 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             providerThread,
             ...(context === null ? { sessionScoped: true } : {}),
           });
+        });
+        const reconcileConfirmedContextPolicyModel = Effect.fnUntraced(function* (
+          sessionId: string,
+          liveConfigOptions: ReadonlyArray<EffectAcpSchema.SessionConfigOption>,
+          liveModels: EffectAcpSchema.SessionModelState | null | undefined,
+        ) {
+          if (!negotiatesContextPolicy) return;
+          const currentGeneration = yield* Ref.get(runtimeCallbackGeneration);
+          const basis = yield* Ref.get(confirmedContextPolicyBasis);
+          if (
+            basis === null ||
+            basis.generation !== currentGeneration ||
+            basis.sessionId !== sessionId
+          ) {
+            return;
+          }
+          const nextLiveModelId = liveAcpSessionModelId({
+            configOptions: liveConfigOptions,
+            models: liveModels,
+          });
+          if (nextLiveModelId === undefined) return;
+          if (basis.confirmedModelId === undefined) {
+            const requested =
+              flavor.resolveModelId?.(basis.modelSelection) ?? basis.modelSelection.model;
+            if (isAcpDefaultModelAlias(requested)) {
+              yield* Ref.set(confirmedContextPolicyBasis, {
+                ...basis,
+                confirmedModelId: nextLiveModelId,
+                initialModelId: basis.initialModelId ?? nextLiveModelId,
+              });
+            }
+            return;
+          }
+          if (nextLiveModelId === basis.confirmedModelId) return;
+          yield* Ref.set(confirmedContextPolicyBasis, null);
+          const context = yield* Ref.get(activeTurn);
+          if (context !== null && context.nativeThreadId === sessionId && !context.finalized) {
+            context.turnUsageSample = undefined;
+          }
+          yield* publishContextPolicyNegotiationIfChanged(sessionId);
         });
         const invalidateIdleContextUsage = Effect.fnUntraced(function* (sessionId: string) {
           yield* Ref.update(contextUsageBySessionId, (current) => {
@@ -7422,18 +7524,32 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   });
                   return updated;
                 });
-                yield* publishContextPolicyNegotiationIfChanged(sessionId);
+                if (flavor.compactViaAdvertisedCommand === true) {
+                  yield* publishContextPolicyNegotiationIfChanged(sessionId);
+                }
                 yield* flavor.onAvailableCommandsUpdate?.(advertisedCommands) ?? Effect.void;
               }
               if (
                 notification.update.sessionUpdate === "config_option_update" ||
                 notification.update.sessionUpdate === "current_mode_update"
               ) {
+                const liveConfigOptions = yield* runtime.getConfigOptions;
+                const liveModels = (yield* Ref.get(activeSessionSetup))?.sessionSetupResult.models;
+                if (
+                  negotiatesContextPolicy &&
+                  notification.update.sessionUpdate === "config_option_update"
+                ) {
+                  yield* reconcileConfirmedContextPolicyModel(
+                    rawNotification.sessionId,
+                    liveConfigOptions,
+                    liveModels,
+                  );
+                }
                 yield* (
                   flavor.onSessionConfigurationUpdate?.(
-                    yield* runtime.getConfigOptions,
+                    liveConfigOptions,
                     yield* runtime.getModeState,
-                    (yield* Ref.get(activeSessionSetup))?.sessionSetupResult.models,
+                    liveModels,
                   ) ?? Effect.void
                 );
               }
@@ -8453,6 +8569,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
           unsetOptionDefaults: NonNullable<ModelSelection["options"]> = [],
         ) {
+          const previousBasis = yield* Ref.get(confirmedContextPolicyBasis);
+          const currentGeneration = yield* Ref.get(runtimeCallbackGeneration);
+          const previousInitialModelId =
+            previousBasis !== null &&
+            previousBasis.generation === currentGeneration &&
+            previousBasis.sessionId === startResult.sessionId
+              ? previousBasis.initialModelId
+              : undefined;
+          yield* Ref.set(confirmedContextPolicyBasis, null);
           yield* Ref.set(activeSelection, null);
           yield* validateModelSelection(modelSelection);
           const requestedModel = flavor.resolveModelId?.(modelSelection) ?? modelSelection.model;
@@ -8716,6 +8841,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           }
           yield* validateModelSelection(modelSelection);
           yield* Ref.set(configuredRuntimeMode, runtimePolicy.runtimeMode);
+          yield* recordConfirmedContextPolicyBasis({
+            sessionId: startResult.sessionId,
+            setup: (yield* Ref.get(activeSessionSetup)) ?? startResult,
+            modelSelection,
+            configured: true,
+            appliedModel,
+            previousInitialModelId,
+          });
           yield* (
             flavor.onSessionConfigurationUpdate?.(
               yield* runtime.getConfigOptions,
@@ -9029,9 +9162,17 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ? context.input.contextPolicyAttachment.generation
               : input.continuationGeneration;
           const displayContextUsage = stripAcpContextPolicyMeasurement(context.contextUsage);
+          const confirmedBasis = yield* Ref.get(confirmedContextPolicyBasis);
+          const currentRuntimeGeneration = yield* Ref.get(runtimeCallbackGeneration);
+          const basisConfirmed =
+            confirmedBasis !== null &&
+            confirmedBasis.generation === currentRuntimeGeneration &&
+            confirmedBasis.sessionId === context.nativeThreadId &&
+            modelSelectionsEqual(confirmedBasis.modelSelection, context.input.modelSelection);
           const policyMeasurement =
             settledStatus === "completed" &&
             threadDisposition !== "broken" &&
+            basisConfirmed &&
             displayContextUsage !== null &&
             context.turnUsageSample !== undefined &&
             context.turnUsageSample.promptSequence === context.promptSequence &&
@@ -9045,7 +9186,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   providerThreadId: context.input.providerThread.id,
                   nativeThreadId: context.nativeThreadId,
                   generation: attachmentGeneration,
-                  modelSelection: context.input.modelSelection,
+                  modelSelection: confirmedBasis.modelSelection,
                   usage: displayContextUsage,
                   followedByOutput: context.turnUsageSample.followedByOutput,
                   sampleOrdinal: context.turnUsageSample.sampleOrdinal,
@@ -9070,7 +9211,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               nativeMetadata: context.nativeMetadata,
               updatedAt: now,
             },
-            context.input.modelSelection,
             attachmentGeneration,
           );
           yield* Ref.update(providerThreadByNativeSessionId, (current) =>
@@ -9946,7 +10086,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               threadId: turnInput.threadId,
               providerTurn: runningTurn,
             });
-            contextPolicySelectionBySessionId.set(requestedSessionId, turnInput.modelSelection);
             const activeProviderThread = yield* applyContextPolicyNegotiation(
               {
                 ...turnInput.providerThread,
@@ -9956,7 +10095,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 nativeMetadata: context.nativeMetadata,
                 updatedAt: startedAt,
               },
-              turnInput.modelSelection,
               turnInput.contextPolicyAttachment?.generation,
             );
             yield* Ref.update(providerThreadByNativeSessionId, (current) =>
@@ -10401,12 +10539,25 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     ...(itemIdentityVersion === undefined ? {} : { itemIdentityVersion }),
                     now,
                   });
-                  contextPolicySelectionBySessionId.set(sessionId, threadInput.modelSelection);
+                  const existingBasis = yield* Ref.get(confirmedContextPolicyBasis);
+                  const currentGeneration = yield* Ref.get(runtimeCallbackGeneration);
+                  if (
+                    existingBasis === null ||
+                    existingBasis.generation !== currentGeneration ||
+                    existingBasis.sessionId !== sessionId ||
+                    !modelSelectionsEqual(existingBasis.modelSelection, threadInput.modelSelection)
+                  ) {
+                    yield* recordConfirmedContextPolicyBasis({
+                      sessionId,
+                      setup: yield* Ref.get(activeSessionSetup),
+                      modelSelection: threadInput.modelSelection,
+                      configured: false,
+                    });
+                  }
                   const providerThread = yield* applyContextPolicyNegotiation(
                     threadInput.forceNewNativeThread && threadInput.existingProviderThread
                       ? { ...created, id: threadInput.existingProviderThread.id }
                       : created,
-                    threadInput.modelSelection,
                   );
                   yield* Ref.update(providerThreadByNativeSessionId, (current) =>
                     new Map(current).set(sessionId, providerThread),
@@ -10468,23 +10619,35 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     yield* Ref.set(activeInteractionMode, nextRuntimePolicy.interactionMode);
                   }
                   const now = yield* DateTime.now;
-                  const resumeSelection =
-                    threadInput.modelSelection ??
-                    (yield* Ref.get(activeSelection)) ??
-                    input.modelSelection;
-                  contextPolicySelectionBySessionId.set(sessionId, resumeSelection);
-                  const resumed = yield* applyContextPolicyNegotiation(
-                    {
-                      ...threadInput.providerThread,
-                      providerSessionId: input.providerSessionId,
-                      contextUsage: stripAcpContextPolicyMeasurement(
-                        threadInput.providerThread.contextUsage ?? null,
-                      ),
-                      status: "idle" as const,
-                      updatedAt: now,
-                    },
-                    resumeSelection,
-                  );
+                  if (threadInput.modelSelection !== undefined) {
+                    const existingBasis = yield* Ref.get(confirmedContextPolicyBasis);
+                    const currentGeneration = yield* Ref.get(runtimeCallbackGeneration);
+                    if (
+                      existingBasis === null ||
+                      existingBasis.generation !== currentGeneration ||
+                      existingBasis.sessionId !== sessionId ||
+                      !modelSelectionsEqual(
+                        existingBasis.modelSelection,
+                        threadInput.modelSelection,
+                      )
+                    ) {
+                      yield* recordConfirmedContextPolicyBasis({
+                        sessionId,
+                        setup: yield* Ref.get(activeSessionSetup),
+                        modelSelection: threadInput.modelSelection,
+                        configured: false,
+                      });
+                    }
+                  }
+                  const resumed = yield* applyContextPolicyNegotiation({
+                    ...threadInput.providerThread,
+                    providerSessionId: input.providerSessionId,
+                    contextUsage: stripAcpContextPolicyMeasurement(
+                      threadInput.providerThread.contextUsage ?? null,
+                    ),
+                    status: "idle" as const,
+                    updatedAt: now,
+                  });
                   yield* Ref.update(providerThreadByNativeSessionId, (current) =>
                     new Map(current).set(sessionId, resumed),
                   );
@@ -11027,19 +11190,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       : [message];
                   });
                   const now = yield* DateTime.now;
-                  const snapshotSelection =
-                    contextPolicySelectionBySessionId.get(sessionId) ??
-                    (yield* Ref.get(activeSelection)) ??
-                    input.modelSelection;
-                  const snapshotProviderThread = yield* applyContextPolicyNegotiation(
-                    {
-                      ...snapshotInput.providerThread,
-                      providerSessionId: input.providerSessionId,
-                      status: "idle" as const,
-                      updatedAt: now,
-                    },
-                    snapshotSelection,
-                  );
+                  const snapshotProviderThread = yield* applyContextPolicyNegotiation({
+                    ...snapshotInput.providerThread,
+                    providerSessionId: input.providerSessionId,
+                    status: "idle" as const,
+                    updatedAt: now,
+                  });
                   return {
                     providerThread: snapshotProviderThread,
                     providerTurns: [...(yield* Ref.get(providerTurns)).values()],
@@ -11085,33 +11241,33 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       commitReplacementSession(rollbackInput.providerThread.appThreadId, candidate),
                   ).pipe(Effect.retry({ times: 1 }));
                   const now = yield* DateTime.now;
-                  const rollbackSelection =
-                    (yield* Ref.get(activeSelection)) ?? input.modelSelection;
-                  contextPolicySelectionBySessionId.set(replacement.sessionId, rollbackSelection);
+                  yield* recordConfirmedContextPolicyBasis({
+                    sessionId: replacement.sessionId,
+                    setup: replacement,
+                    modelSelection: input.modelSelection,
+                    configured: false,
+                  });
                   const {
                     contextPolicyBinding: _binding,
                     contextPolicyNegotiation: _negotiation,
                     ...rollbackBase
                   } = rollbackInput.providerThread;
-                  const rolledBackThread = yield* applyContextPolicyNegotiation(
-                    {
-                      ...rollbackBase,
-                      nativeThreadRef: {
-                        driver,
-                        nativeId: replacement.sessionId,
-                        strength: "strong" as const,
-                      },
-                      nativeConversationHeadRef: null,
-                      contextUsage: null,
-                      nativeMetadata: {
-                        ...rollbackInput.providerThread.nativeMetadata,
-                        itemIdentityVersion: 2 as const,
-                      },
-                      status: "idle" as const,
-                      updatedAt: now,
+                  const rolledBackThread = yield* applyContextPolicyNegotiation({
+                    ...rollbackBase,
+                    nativeThreadRef: {
+                      driver,
+                      nativeId: replacement.sessionId,
+                      strength: "strong" as const,
                     },
-                    rollbackSelection,
-                  );
+                    nativeConversationHeadRef: null,
+                    contextUsage: null,
+                    nativeMetadata: {
+                      ...rollbackInput.providerThread.nativeMetadata,
+                      itemIdentityVersion: 2 as const,
+                    },
+                    status: "idle" as const,
+                    updatedAt: now,
+                  });
                   yield* Ref.update(providerThreadByNativeSessionId, (current) =>
                     new Map(current).set(replacement.sessionId, rolledBackThread),
                   );
@@ -11182,8 +11338,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   yield* Ref.set(activeInteractionMode, null);
                   itemIdentityVersion = 2;
                   const now = yield* DateTime.now;
-                  const forkSelection = (yield* Ref.get(activeSelection)) ?? input.modelSelection;
-                  contextPolicySelectionBySessionId.set(forked.sessionId, forkSelection);
+                  yield* Ref.set(confirmedContextPolicyBasis, null);
+                  yield* recordConfirmedContextPolicyBasis({
+                    sessionId: forked.sessionId,
+                    setup: forked,
+                    modelSelection: forkInput.modelSelection,
+                    configured: false,
+                  });
                   const providerThread = yield* applyContextPolicyNegotiation(
                     makeProviderThread({
                       driver,
@@ -11204,7 +11365,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       },
                       now,
                     }),
-                    forkSelection,
                   );
                   yield* Ref.update(providerThreadByNativeSessionId, (current) =>
                     new Map(current).set(forked.sessionId, providerThread),

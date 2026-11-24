@@ -12974,6 +12974,7 @@ describe("ACP context policy negotiation and measurement", () => {
       sessionId: string,
       update: EffectAcpSchema.SessionUpdate,
     ) => Effect.Effect<void>;
+    readonly setLiveModelOption: (sessionId: string, value: string) => Effect.Effect<void>;
     readonly prompts: Array<{
       readonly sessionId: string;
       readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>;
@@ -12984,6 +12985,11 @@ describe("ACP context policy negotiation and measurement", () => {
     readonly initialSessionId?: string;
     readonly initialCommands?: ReadonlyArray<string>;
     readonly loadedSessionCommands?: Readonly<Record<string, ReadonlyArray<string> | undefined>>;
+    readonly modelOptions?: {
+      readonly currentValue: string;
+      readonly values: ReadonlyArray<string>;
+      readonly forkCurrentValue?: string;
+    };
     readonly initializeResult?: Partial<EffectAcpSchema.InitializeResponse>;
     readonly onPrompt?: (input: {
       readonly sessionId: string;
@@ -13003,6 +13009,20 @@ describe("ACP context policy negotiation and measurement", () => {
       | undefined;
     let activeSessionId = options.initialSessionId ?? "sess-1";
     let forkCounter = 0;
+    let currentModelValue = options.modelOptions?.currentValue;
+    const makeConfigOptions = (): ReadonlyArray<EffectAcpSchema.SessionConfigOption> =>
+      options.modelOptions === undefined || currentModelValue === undefined
+        ? []
+        : [
+            {
+              type: "select",
+              id: "model",
+              name: "Model",
+              category: "model",
+              currentValue: currentModelValue,
+              options: options.modelOptions.values.map((value) => ({ value, name: value })),
+            },
+          ];
     const prompts: Array<{
       readonly sessionId: string;
       readonly prompt: ReadonlyArray<EffectAcpSchema.ContentBlock>;
@@ -13020,6 +13040,15 @@ describe("ACP context policy negotiation and measurement", () => {
       sessionUpdateHandler === undefined
         ? Effect.void
         : sessionUpdateHandler({ sessionId, update }).pipe(Effect.ignore);
+    const setLiveModelOption = (sessionId: string, value: string) =>
+      Effect.suspend(() => {
+        currentModelValue = value;
+        const configOptions = makeConfigOptions();
+        return sendUpdate(sessionId, {
+          sessionUpdate: "config_option_update",
+          configOptions,
+        });
+      });
     const advertise = (sessionId: string, commands: ReadonlyArray<string> | undefined) =>
       commands === undefined
         ? Effect.void
@@ -13058,13 +13087,16 @@ describe("ACP context policy negotiation and measurement", () => {
           Effect.as({
             initializeResult,
             sessionId: activeSessionId,
-            sessionSetupResult: { sessionId: activeSessionId },
+            sessionSetupResult: {
+              sessionId: activeSessionId,
+              ...(options.modelOptions === undefined ? {} : { configOptions: makeConfigOptions() }),
+            },
           }),
         ),
       getEvents: () => Stream.empty,
       drainEvents: Effect.void,
       getModeState: Effect.undefined,
-      getConfigOptions: Effect.succeed([]),
+      getConfigOptions: Effect.sync(makeConfigOptions),
       configOptionChanges: Stream.empty,
       loadSession: (sessionId: string) =>
         Effect.sync(() => {
@@ -13074,7 +13106,10 @@ describe("ACP context policy negotiation and measurement", () => {
           Effect.as({
             initializeResult,
             sessionId,
-            sessionSetupResult: { sessionId },
+            sessionSetupResult: {
+              sessionId,
+              ...(options.modelOptions === undefined ? {} : { configOptions: makeConfigOptions() }),
+            },
           }),
         ),
       resumeSession: (sessionId: string) =>
@@ -13084,19 +13119,28 @@ describe("ACP context policy negotiation and measurement", () => {
           Effect.as({
             initializeResult,
             sessionId,
-            sessionSetupResult: { sessionId },
+            sessionSetupResult: {
+              sessionId,
+              ...(options.modelOptions === undefined ? {} : { configOptions: makeConfigOptions() }),
+            },
           }),
         ),
       forkSession: () =>
         Effect.sync(() => {
           forkCounter += 1;
           activeSessionId = `sess-fork-${forkCounter}`;
+          if (options.modelOptions?.forkCurrentValue !== undefined) {
+            currentModelValue = options.modelOptions.forkCurrentValue;
+          }
           return activeSessionId;
         }).pipe(
           Effect.map((sessionId) => ({
             initializeResult,
             sessionId,
-            sessionSetupResult: { sessionId },
+            sessionSetupResult: {
+              sessionId,
+              ...(options.modelOptions === undefined ? {} : { configOptions: makeConfigOptions() }),
+            },
           })),
         ),
       listSessions: () => Effect.succeed({ sessions: [] }),
@@ -13127,12 +13171,18 @@ describe("ACP context policy negotiation and measurement", () => {
       cancel: Effect.void,
       setMode: () => Effect.succeed({}),
       setSessionModel: () => Effect.succeed({}),
-      setConfigOption: () => Effect.succeed({ configOptions: [] }),
-      setModel: () => Effect.succeed({ configOptions: [] }),
+      setConfigOption: (configId: string, value: string | boolean) =>
+        Effect.sync(() => {
+          if (configId === "model" && typeof value === "string") {
+            currentModelValue = value;
+          }
+          return { configOptions: makeConfigOptions() };
+        }),
+      setModel: () => Effect.succeed({ configOptions: makeConfigOptions() }),
       request: (method: string, params: unknown) =>
         options.onRequest !== undefined ? options.onRequest(method, params) : Effect.succeed({}),
     } as unknown as AcpSessionRuntime.AcpSessionRuntime["Service"];
-    return { runtime, sendUpdate, prompts };
+    return { runtime, sendUpdate, setLiveModelOption, prompts };
   };
 
   const collectTurnEvents = (
@@ -13280,6 +13330,7 @@ describe("ACP context policy negotiation and measurement", () => {
         const forked = yield* session.forkThread!({
           sourceProviderThread: reloadedA,
           targetThreadId: ThreadId.make("thread-acp-policy-fork"),
+          modelSelection,
         });
         assert.equal(forked.contextPolicyNegotiation?.attachment.nativeThreadId, "sess-fork-1");
         assert.equal(forked.contextPolicyNegotiation?.canCompact, false);
@@ -13364,6 +13415,10 @@ describe("ACP context policy negotiation and measurement", () => {
                 fake = makeInMemoryAcpRuntime({
                   initialSessionId: "sess-usage",
                   initialCommands: ["compact"],
+                  modelOptions: {
+                    currentValue: "model-a",
+                    values: ["model-a", "model-b"],
+                  },
                   onPrompt: ({ sessionId, sendUpdate }) =>
                     Effect.gen(function* () {
                       step += 1;
@@ -13795,6 +13850,247 @@ describe("ACP context policy negotiation and measurement", () => {
         assert.isUndefined(
           turn4.finalThread.contextUsage?.policyMeasurement,
           "detached wake usage must remain display-only",
+        );
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "requires a confirmed live session model for policy negotiation and measurements, invalidates on native model drift, and isolates fork and resume model bases",
+    () =>
+      Effect.gen(function* () {
+        const selfInvocation = yield* resolveSelfInvocation();
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: "/workspace",
+        });
+
+        // 1. Empty model metadata: explicit "unapplied-model" has no setter path -> display-only.
+        const unappliedInstanceId = ProviderInstanceId.make("acp-policy-unapplied-model");
+        const unappliedSelection: ModelSelection = {
+          instanceId: unappliedInstanceId,
+          model: "unapplied-model",
+        };
+        const unappliedAdapter = yield* makeAcpAdapterV2({
+          instanceId: unappliedInstanceId,
+          selfInvocation,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            compactViaAdvertisedCommand: true,
+            makeRuntime: () =>
+              Effect.sync(
+                () =>
+                  makeInMemoryAcpRuntime({
+                    initialSessionId: "sess-unapplied",
+                    initialCommands: ["compact"],
+                    onPrompt: ({ sessionId, sendUpdate }) =>
+                      sendUpdate(sessionId, {
+                        sessionUpdate: "usage_update",
+                        used: 170_000,
+                        size: 200_000,
+                      }).pipe(Effect.as({ stopReason: "end_turn" as const })),
+                  }).runtime,
+              ),
+          },
+        });
+        const unappliedThreadId = ThreadId.make("thread-acp-policy-unapplied");
+        const unappliedSession = yield* unappliedAdapter.openSession({
+          continuationGeneration: "gen-unapplied-1",
+          threadId: unappliedThreadId,
+          providerSessionId: ProviderSessionId.make("ps-acp-policy-unapplied"),
+          modelSelection: unappliedSelection,
+          runtimePolicy,
+        });
+        const unappliedEvents = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* unappliedSession.events.pipe(
+          Stream.runForEach((event) => Queue.offer(unappliedEvents, event)),
+          Effect.forkScoped,
+        );
+        const unappliedThread = yield* unappliedSession.ensureThread({
+          threadId: unappliedThreadId,
+          modelSelection: unappliedSelection,
+          runtimePolicy,
+        });
+        assert.isUndefined(
+          unappliedThread.contextPolicyNegotiation,
+          "unconfirmed explicit model must not publish negotiation basis",
+        );
+        const now = yield* DateTime.now;
+        yield* unappliedSession.startTurn(
+          makeTurnInput({
+            threadId: unappliedThreadId,
+            providerThread: unappliedThread,
+            instanceId: unappliedInstanceId,
+            runtimePolicy,
+            now,
+            ordinal: 1,
+            modelSelection: unappliedSelection,
+            messageText: "prompt-1",
+          }),
+        );
+        const unappliedTurnEvents = yield* collectTurnEvents(unappliedEvents);
+        const unappliedFinal = unappliedTurnEvents
+          .filter(
+            (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
+              event.type === "provider_thread.updated",
+          )
+          .at(-1)!.providerThread;
+        assert.equal(unappliedFinal.contextUsage?.usedTokens, 170_000);
+        assert.isUndefined(
+          unappliedFinal.contextUsage?.policyMeasurement,
+          "usage under an unconfirmed model must stay display-only",
+        );
+
+        // 2. Confirmed model option, native config_option_update drift, fork & resume basis isolation.
+        const instanceId = ProviderInstanceId.make("acp-policy-model-confirm");
+        const modelA: ModelSelection = { instanceId, model: "model-a" };
+        const modelB: ModelSelection = { instanceId, model: "model-b" };
+        let fake!: FakeAcpRuntimeControls;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            compactViaAdvertisedCommand: true,
+            makeRuntime: () =>
+              Effect.sync(() => {
+                fake = makeInMemoryAcpRuntime({
+                  initialSessionId: "sess-confirmed",
+                  initialCommands: ["compact"],
+                  modelOptions: {
+                    currentValue: "model-a",
+                    values: ["model-a", "model-b"],
+                    forkCurrentValue: "model-a",
+                  },
+                  onPrompt: ({ sessionId, sendUpdate }) =>
+                    sendUpdate(sessionId, {
+                      sessionUpdate: "usage_update",
+                      used: 120_000,
+                      size: 200_000,
+                    }).pipe(Effect.as({ stopReason: "end_turn" as const })),
+                });
+                return fake.runtime;
+              }),
+          },
+        });
+        const threadId = ThreadId.make("thread-acp-policy-confirmed");
+        const session = yield* adapter.openSession({
+          continuationGeneration: "gen-confirmed-1",
+          threadId,
+          providerSessionId: ProviderSessionId.make("ps-acp-policy-confirmed"),
+          modelSelection: modelA,
+          runtimePolicy,
+        });
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(eventQueue, event)),
+          Effect.forkScoped,
+        );
+        let providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection: modelA,
+          runtimePolicy,
+        });
+        assert.equal(
+          providerThread.contextPolicyNegotiation?.basis.modelSelection.model,
+          "model-a",
+        );
+
+        const runWith = (ordinal: number, selection: ModelSelection) =>
+          Effect.gen(function* () {
+            yield* session.startTurn(
+              makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy,
+                now,
+                ordinal,
+                modelSelection: selection,
+                messageText: `prompt-${ordinal}`,
+              }),
+            );
+            const events = yield* collectTurnEvents(eventQueue);
+            const finalThread = events
+              .filter(
+                (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
+                  event.type === "provider_thread.updated",
+              )
+              .at(-1)!.providerThread;
+            providerThread = finalThread;
+            return finalThread;
+          });
+
+        // Turn 1: confirmed model-a qualifies.
+        const t1 = yield* runWith(1, modelA);
+        assert.equal(t1.contextUsage?.policyMeasurement?.basis.modelSelection.model, "model-a");
+
+        // Native config_option_update switches live model to model-b -> invalidates confirmed model-a basis.
+        yield* fake.setLiveModelOption("sess-confirmed", "model-b");
+        const drifted = yield* Queue.take(eventQueue);
+        assert.equal(drifted.type, "provider_thread.updated");
+        if (drifted.type === "provider_thread.updated") {
+          assert.isUndefined(
+            drifted.providerThread.contextPolicyNegotiation,
+            "native model drift must withdraw unconfirmed negotiation basis",
+          );
+        }
+
+        // Turn 2 requesting model-a (without re-confirming because activeSelection still thought model-a): display-only.
+        const t2 = yield* runWith(2, modelA);
+        assert.equal(t2.contextUsage?.usedTokens, 120_000);
+        assert.isUndefined(
+          t2.contextUsage?.policyMeasurement,
+          "turn after native model drift must not stamp stale model-a",
+        );
+
+        // Turn 3 switches explicitly to model-b -> configureSession confirms model-b -> qualifies.
+        const t3 = yield* runWith(3, modelB);
+        assert.equal(t3.contextUsage?.policyMeasurement?.basis.modelSelection.model, "model-b");
+
+        // Fork without forkInput.modelSelection or with mismatched forkInput.modelSelection (fork starts on model-a):
+        const forkWithoutSelection = yield* session.forkThread!({
+          sourceProviderThread: t3,
+          targetThreadId: ThreadId.make("thread-acp-fork-no-sel"),
+        });
+        assert.isUndefined(
+          forkWithoutSelection.contextPolicyNegotiation,
+          "fork without modelSelection must not fabricate basis from opener input",
+        );
+
+        const forkMismatched = yield* session.forkThread!({
+          sourceProviderThread: t3,
+          targetThreadId: ThreadId.make("thread-acp-fork-mismatch"),
+          modelSelection: modelB,
+        });
+        assert.isUndefined(
+          forkMismatched.contextPolicyNegotiation,
+          "fork whose live model is model-a must not claim forkInput model-b",
+        );
+
+        const forkMatched = yield* session.forkThread!({
+          sourceProviderThread: t3,
+          targetThreadId: ThreadId.make("thread-acp-fork-match"),
+          modelSelection: modelA,
+        });
+        assert.equal(
+          forkMatched.contextPolicyNegotiation?.basis.modelSelection.model,
+          "model-a",
+          "fork whose live model matches forkInput.modelSelection establishes its own basis",
+        );
+
+        // Resume on the already-active forked session with a different requested model does not call configureSession,
+        // so it must not claim model-b without confirmation.
+        const resumedMismatched = yield* session.resumeThread({
+          providerThread: forkMatched,
+          modelSelection: modelB,
+          runtimePolicy,
+        });
+        assert.isUndefined(
+          resumedMismatched.contextPolicyNegotiation,
+          "resume without reconfiguration must not claim mismatched model-b",
         );
       }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
