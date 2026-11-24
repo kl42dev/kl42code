@@ -39,6 +39,8 @@ import * as Claude from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import * as Codex from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as ManagedProviders from "../policy/managedProviders.ts";
 import * as CodexInstallation from "../provider/CodexInstallation.ts";
+import { CLAUDE_CONTEXT_FILES } from "../provider/Drivers/ClaudeDriver.ts";
+import { CODEX_CONTEXT_FILES } from "../provider/Drivers/CodexDriver.ts";
 import { resolveClaudeSdkExecutablePath } from "../provider/Drivers/ClaudeExecutable.ts";
 import { makeClaudeEnvironment } from "../provider/Drivers/ClaudeHome.ts";
 import { readClaudeSettingsEnv } from "../provider/Drivers/ClaudeSkills.ts";
@@ -552,6 +554,8 @@ export const create = Effect.fn("GatewayProviderInstance.create")(function* (
       streamChanges: SubscriptionRef.changes(state).pipe(Stream.drop(1)),
       applyUsageLimits: () => Effect.void,
     },
+    contextFiles: harness === "codex" ? CODEX_CONTEXT_FILES : CLAUDE_CONTEXT_FILES,
+    contextFilesConfig: { userConfigDir: homePath },
     orchestrationAdapter: {
       ...adapter,
       checksVersionAtHandshake: true,

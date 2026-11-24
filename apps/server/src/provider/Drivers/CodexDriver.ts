@@ -155,7 +155,7 @@ export type CodexDriverEnv =
   | CodexInstallation.CodexInstallation
   | CodexManagedTokenBroker.CodexManagedTokenBroker;
 
-const CODEX_CONTEXT_FILES: DriverContextFilesDeclaration = {
+export const CODEX_CONTEXT_FILES: DriverContextFilesDeclaration = {
   // App-server transcripts confirm $CODEX_HOME/AGENTS.md then ancestor AGENTS.md; limits/fallbacks are unconfirmed here.
   status: "partial",
   defaultUserConfigDir: ".codex",

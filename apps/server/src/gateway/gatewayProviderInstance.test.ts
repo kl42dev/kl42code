@@ -24,6 +24,10 @@ import {
   type GatewayPresetEntry,
   type OrchestrationV2ContextHandoff,
 } from "@t3tools/contracts";
+import {
+  resolveContextFiles,
+  UNKNOWN_CONTEXT_FILES_DECLARATION,
+} from "@t3tools/provider-core/server/contextFiles";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -61,6 +65,8 @@ import { deliverContextHandoffs } from "../orchestration-v2/ContextHandoffDelive
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as CodexInstallation from "../provider/CodexInstallation.ts";
+import { ClaudeDriver } from "../provider/Drivers/ClaudeDriver.ts";
+import { CodexDriver } from "../provider/Drivers/CodexDriver.ts";
 import { CODEX_ENDPOINT_CREDENTIAL_VARIABLE } from "../provider/providerProcessEnvironment.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 
@@ -2140,4 +2146,108 @@ it.live(
         ),
       );
     }),
+);
+
+it.live(
+  "exposes harness context-file declarations and isolated user config dirs for gateway presets",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-gateway-context-files-" });
+      const realRoot = yield* fs.realPath(root);
+      const hostHome = path.join(realRoot, "host-home");
+      const workspace = path.join(realRoot, "workspace");
+      const writeFile = (filePath: string, content: string) =>
+        fs
+          .makeDirectory(path.dirname(filePath), { recursive: true })
+          .pipe(Effect.andThen(fs.writeFileString(filePath, content)));
+
+      yield* fs.makeDirectory(path.join(workspace, ".git"), { recursive: true });
+      yield* writeFile(path.join(hostHome, ".claude", "CLAUDE.md"), "host claude");
+      yield* writeFile(path.join(hostHome, ".codex", "AGENTS.md"), "host codex");
+      yield* writeFile(path.join(workspace, "CLAUDE.md"), "workspace claude");
+      yield* writeFile(path.join(workspace, ".claude", "rules", "style.md"), "workspace rule");
+      yield* writeFile(path.join(workspace, "AGENTS.md"), "workspace agents");
+
+      yield* Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const platform = yield* HostProcess.Platform;
+        const cases = [
+          {
+            harness: "claudeAgent" as const,
+            entry: claudePreset,
+            expectedDeclaration: ClaudeDriver.contextFiles,
+            userFile: "CLAUDE.md",
+            expectedPaths: [
+              path.join(config.stateDir, "model-gateway", instanceId, "claudeAgent", "CLAUDE.md"),
+              path.join(workspace, "CLAUDE.md"),
+              path.join(workspace, ".claude", "rules", "style.md"),
+            ],
+          },
+          {
+            harness: "codex" as const,
+            entry: preset,
+            expectedDeclaration: CodexDriver.contextFiles,
+            userFile: "AGENTS.md",
+            expectedPaths: [
+              path.join(config.stateDir, "model-gateway", instanceId, "codex", "AGENTS.md"),
+              path.join(workspace, "AGENTS.md"),
+            ],
+          },
+        ] as const;
+
+        for (const item of cases) {
+          const expectedHome = path.join(
+            config.stateDir,
+            "model-gateway",
+            instanceId,
+            item.harness,
+          );
+          yield* writeFile(path.join(expectedHome, item.userFile), `preset ${item.harness}`);
+          const instance = yield* GatewayProviderInstance.create(instanceId, item.entry);
+          expect(instance.contextFiles).toBe(item.expectedDeclaration);
+          expect(instance.contextFilesConfig).toEqual({ userConfigDir: expectedHome });
+
+          const resolved = yield* resolveContextFiles({
+            cwd: workspace,
+            projectRoot: workspace,
+            homeDirectory: hostHome,
+            platform,
+            declaration: instance.contextFiles ?? UNKNOWN_CONTEXT_FILES_DECLARATION,
+            ...instance.contextFilesConfig,
+            includeHostEntries: true,
+          });
+          expect(resolved.files.map((file) => file.path)).toEqual(item.expectedPaths);
+        }
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            versionProbe(() => "codex-cli 0.171.0-alpha.13"),
+            ModelGateway.layer,
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            ProviderInstallationGate.layer,
+            PortScanner.layerTest,
+            Layer.mock(Codex.CodexAppServerClientFactory)({}),
+            Layer.mock(Claude.ClaudeAgentSdkQueryRunner)({}),
+            Layer.mock(CodexInstallation.CodexInstallation)({
+              managedDirectory: "/fixture/managed",
+            }),
+            GatewayCredentials.layer.pipe(Layer.provideMerge(ServerSecretStore.layer)),
+            ServerSettingsService.layerTest({
+              providerInstances: { [instanceId]: { ...preset, driver: MODEL_GATEWAY_DRIVER } },
+            }),
+            Layer.succeed(SpawnExecutableResolution, () => "/fixture/bin"),
+            Layer.succeed(HostProcess.Environment, {}),
+            Layer.succeed(HostProcess.HomeDirectory, hostHome),
+          ).pipe(
+            Layer.provideMerge(
+              ServerConfig.layerTest(realRoot, { prefix: "t3-gateway-ctx-state-" }),
+            ),
+            Layer.provideMerge(NodeCrypto.layer),
+          ),
+        ),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
