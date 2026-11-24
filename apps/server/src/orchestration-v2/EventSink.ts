@@ -1025,12 +1025,43 @@ const layerBase: Layer.Layer<
               });
             }
           }
-          const rescue =
-            input.commandType === "thread.stop" || input.expectedRescueStop !== undefined
-              ? yield* rescueStore.stop(input.threadId)
-              : input.commandType === "queue.resume"
-                ? yield* rescueStore.resume(input.threadId)
-                : undefined;
+          const stopLikeCommand =
+            input.commandType === "run.interrupt" ||
+            input.commandType === "thread.runtime-mode.set" ||
+            input.commandType === "thread.background-work.settle";
+          const stopsActiveRescue =
+            stopLikeCommand &&
+            (yield* Effect.gen(function* () {
+              const current = yield* rescueStore.getCurrent(input.threadId);
+              const phase = current?.record.receipt.phase;
+              const rescueRunId = current?.record.receipt.runId;
+              if (
+                (phase !== "claimed" && phase !== "delivering") ||
+                rescueRunId === null ||
+                rescueRunId === undefined
+              ) {
+                return false;
+              }
+              return normalized.some(
+                (event) =>
+                  (event.type === "run.updated" &&
+                    event.payload.id === rescueRunId &&
+                    (event.payload.status === "interrupted" ||
+                      event.payload.status === "cancelled")) ||
+                  (event.type === "turn-item.updated" &&
+                    event.payload.type === "run_interrupt_request" &&
+                    event.payload.runId === rescueRunId),
+              );
+            }));
+          const stopsRescue =
+            input.commandType === "thread.stop" ||
+            input.expectedRescueStop !== undefined ||
+            stopsActiveRescue;
+          const rescue = stopsRescue
+            ? yield* rescueStore.stop(input.threadId)
+            : input.commandType === "queue.resume"
+              ? yield* rescueStore.resume(input.threadId)
+              : undefined;
           const { storedEvents, outcomes } = yield* appendProjectedEvents(
             rescue === undefined
               ? normalized
@@ -1135,8 +1166,7 @@ const layerBase: Layer.Layer<
             outcomes,
             committed: true as const,
             cancelledEffectIds:
-              (input.commandType === "thread.stop" || input.expectedRescueStop !== undefined) &&
-              rescue !== undefined
+              stopsRescue && rescue !== undefined
                 ? [...cancelledEffectIds, contextRescueCancellationId(rescue.receipt.id)]
                 : cancelledEffectIds,
           };

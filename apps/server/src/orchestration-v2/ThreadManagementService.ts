@@ -61,6 +61,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as ContextRescueStore from "./ContextRescueStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
@@ -646,6 +647,9 @@ const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const worktreeRestore = yield* ThreadWorktreeRestore;
+  const rescueStore = Option.getOrUndefined(
+    yield* Effect.serviceOption(ContextRescueStore.ContextRescueStore),
+  );
 
   const assertProviderInstanceEnabled: ThreadManagementServiceShape["assertProviderInstanceEnabled"] =
     (input) =>
@@ -1462,6 +1466,28 @@ const make = Effect.gen(function* () {
                 providerTurnId: providerTurn.id,
                 reason: FORCE_STOP_REASON,
               });
+      }
+      if (rescueStore !== undefined) {
+        const rescue = yield* rescueStore
+          .readThread(input.threadId)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        if (
+          rescue?.phase === "reserved" ||
+          rescue?.phase === "preparing" ||
+          rescue?.phase === "issuing" ||
+          rescue?.phase === "prepared" ||
+          rescue?.phase === "claimed" ||
+          rescue?.phase === "delivering"
+        ) {
+          yield* orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make(
+              `server:force-stop:rescue:${input.threadId}:${yield* Clock.currentTimeMillis}`,
+            ),
+            threadId: input.threadId,
+            reason: FORCE_STOP_REASON,
+          });
+        }
       }
       const ownProviderThreadIds = records.providerThreads.flatMap((providerThread) =>
         providerThread.appThreadId === input.threadId ? [providerThread.id] : [],

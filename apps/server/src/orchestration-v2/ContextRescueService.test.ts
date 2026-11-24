@@ -9,6 +9,7 @@ import {
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
+  ProviderTurnId,
   RunAttemptId,
   NodeId,
   type ContextRescuePreflight,
@@ -41,7 +42,7 @@ import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { AuthenticatedComposerCommand } from "./ContextRescueComposer.ts";
 import * as ContextRescue from "./ContextRescueService.ts";
-import { contextRescueJsonDigest } from "./ContextRescueRecord.ts";
+import { contextRescueCancellationId, contextRescueJsonDigest } from "./ContextRescueRecord.ts";
 import * as Store from "./ContextRescueStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -1720,5 +1721,197 @@ effectIt.effect(
       );
       const afterStamp = yield* store.readThread(stampThreadId);
       expect(afterStamp.promptSequence).toBe(0);
+    }).pipe(Effect.provide(layerOrchestratorFixture())),
+);
+
+effectIt.effect(
+  "stop-like actions (run.interrupt, runtime-mode interrupt, forceStopThread) settle claimed, delivering, and reserved rescues",
+  () =>
+    Effect.gen(function* () {
+      const service = yield* ContextRescue.ContextRescueService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const sink = yield* EventSink.EventSinkV2;
+      const store = yield* Store.ContextRescueStore;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+      const claimSeed = (name: string) =>
+        Effect.gen(function* () {
+          const { threadId, events } = yield* makeThread(name);
+          yield* sink.write({ events });
+          const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+          yield* service.start(
+            { threadId, cut, requestId: CommandId.make(`start-${name}`) },
+            human,
+          );
+          expect(yield* service.runOne()).toBe(true);
+          yield* orchestrator.dispatch({
+            type: "queue.resume",
+            commandId: CommandId.make(`resume-${name}`),
+            threadId,
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`send-${name}`),
+            threadId,
+            messageId: MessageId.make(`msg-${name}`),
+            text: "First prompt claiming seed",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          const claimed = yield* service.status({ threadId }, human);
+          expect(claimed?.phase).toBe("claimed");
+          return { threadId, receiptId: claimed!.id, runId: claimed!.runId! };
+        });
+
+      const moveToDelivering = (threadId: ThreadId, runId: RunId) =>
+        Effect.gen(function* () {
+          const row = (yield* store.getCurrent(threadId))!;
+          const updated = yield* store.update(row, {
+            ...row.record,
+            receipt: {
+              ...row.record.receipt,
+              phase: "delivering",
+              seedTransfer: "unconfirmed",
+              runId,
+            },
+          });
+          expect(updated).toBe(true);
+        });
+
+      // 1. run.interrupt while claimed -> discarded + cancellation signal + thread not wedged.
+      const c1 = yield* claimSeed("stop-like-interrupt-claimed");
+      const cancel1 = outbox.awaitCancellation(contextRescueCancellationId(c1.receiptId));
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make("interrupt-claimed-1"),
+        threadId: c1.threadId,
+        runId: c1.runId,
+      });
+      expect(yield* service.status({ threadId: c1.threadId }, human)).toMatchObject({
+        phase: "discarded",
+        reason: "interrupted",
+        queueHeld: true,
+      });
+      yield* cancel1;
+      expect((yield* store.getCurrent(c1.threadId))?.record.seed).toBeUndefined();
+      // Subsequent preflight is not wedged at "busy".
+      const afterC1 = yield* service.preflight({ threadId: c1.threadId, route: "fresh" }, human);
+      expect(afterC1.blocked).toBeUndefined();
+
+      // 2. run.interrupt while delivering -> delivery-unconfirmed + cancellation signal.
+      const c2 = yield* claimSeed("stop-like-interrupt-delivering");
+      yield* moveToDelivering(c2.threadId, c2.runId);
+      const cancel2 = outbox.awaitCancellation(contextRescueCancellationId(c2.receiptId));
+      yield* orchestrator.dispatch({
+        type: "run.interrupt",
+        commandId: CommandId.make("interrupt-delivering-2"),
+        threadId: c2.threadId,
+        runId: c2.runId,
+      });
+      expect(yield* service.status({ threadId: c2.threadId }, human)).toMatchObject({
+        phase: "delivery-unconfirmed",
+        reason: "outcome-unknown",
+        queueHeld: true,
+      });
+      yield* cancel2;
+
+      // 3. thread.runtime-mode.set with apply: "interrupt" while claimed -> discarded.
+      const c3 = yield* claimSeed("stop-like-runtime-mode");
+      const cancel3 = outbox.awaitCancellation(contextRescueCancellationId(c3.receiptId));
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make("runtime-mode-interrupt-3"),
+        threadId: c3.threadId,
+        runtimeMode: "full-access",
+        apply: "interrupt",
+      });
+      expect(yield* service.status({ threadId: c3.threadId }, human)).toMatchObject({
+        phase: "discarded",
+        reason: "interrupted",
+        queueHeld: true,
+      });
+      yield* cancel3;
+
+      // 4a. forceStopThread while claimed (providerTurn === undefined -> run.interrupt path).
+      const c4a = yield* claimSeed("stop-like-force-claimed");
+      yield* threads.forceStopThread({ threadId: c4a.threadId });
+      expect(yield* service.status({ threadId: c4a.threadId }, human)).toMatchObject({
+        phase: "discarded",
+        reason: "interrupted",
+        queueHeld: true,
+      });
+
+      // 4b. forceStopThread while delivering with active providerTurn (thread.background-work.settle path).
+      const c4b = yield* claimSeed("stop-like-force-delivering");
+      yield* moveToDelivering(c4b.threadId, c4b.runId);
+      const c4bRecords = yield* projections.getThreadRecords(c4b.threadId, [
+        "runs",
+        "attempts",
+        "nodes",
+      ]);
+      const c4bRun = c4bRecords.runs.find((run) => run.id === c4b.runId)!;
+      const now = yield* DateTime.now;
+      const ptTurnId = ProviderTurnId.make("pturn-force-delivering");
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("evt-force-deliv-run"),
+            type: "run.updated",
+            threadId: c4b.threadId,
+            runId: c4bRun.id,
+            occurredAt: now,
+            payload: { ...c4bRun, status: "running", startedAt: now },
+          },
+          {
+            id: EventId.make("evt-force-deliv-turn"),
+            type: "provider-turn.updated",
+            threadId: c4b.threadId,
+            runId: c4bRun.id,
+            nodeId: c4bRun.rootNodeId!,
+            occurredAt: now,
+            payload: {
+              id: ptTurnId,
+              providerThreadId: c4bRun.providerThreadId!,
+              nodeId: c4bRun.rootNodeId!,
+              runAttemptId: c4bRun.activeAttemptId!,
+              nativeTurnRef: null,
+              ordinal: 1,
+              status: "running",
+              startedAt: now,
+              completedAt: null,
+            },
+          },
+        ],
+      });
+      yield* threads.forceStopThread({ threadId: c4b.threadId });
+      expect(yield* service.status({ threadId: c4b.threadId }, human)).toMatchObject({
+        phase: "delivery-unconfirmed",
+        reason: "outcome-unknown",
+        queueHeld: true,
+      });
+
+      // 4c. forceStopThread while reserved on an idle thread -> stopped.
+      const { threadId: idleThreadId, events: idleEvents } = yield* makeThread(
+        "stop-like-force-reserved",
+      );
+      yield* sink.write({ events: idleEvents });
+      const idleCut = requiredCut(
+        yield* service.preflight({ threadId: idleThreadId, route: "fresh" }, human),
+      );
+      yield* service.start(
+        { threadId: idleThreadId, cut: idleCut, requestId: CommandId.make("start-force-reserved") },
+        human,
+      );
+      expect((yield* service.status({ threadId: idleThreadId }, human))?.phase).toBe("reserved");
+      yield* threads.forceStopThread({ threadId: idleThreadId });
+      expect(yield* service.status({ threadId: idleThreadId }, human)).toMatchObject({
+        phase: "stopped",
+        reason: "interrupted",
+        queueHeld: true,
+      });
     }).pipe(Effect.provide(layerOrchestratorFixture())),
 );
