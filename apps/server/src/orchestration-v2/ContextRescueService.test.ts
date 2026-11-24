@@ -174,6 +174,7 @@ const layerFixture = (
     readonly plan?: ContextRescue.ContextRescueMethods["Service"]["plan"];
     readonly build?: ContextRescue.ContextRescueMethods["Service"]["prepare"];
     readonly authority?: ContextRescue.ContextRescueAuthority["Service"];
+    readonly checkReplayBudget?: ProviderAdapter.ProviderContextRescueFreshBinding["checkReplayBudget"];
   } = {},
 ) => {
   const port = {
@@ -192,7 +193,7 @@ const layerFixture = (
             type: "accepted",
             value: { kind: "confirmed", nativeThreadId: `fresh-${reservationId}` },
           })),
-      checkReplayBudget: () => Effect.succeed(true),
+      checkReplayBudget: options.checkReplayBudget ?? (() => Effect.succeed(true)),
     },
   } satisfies NonNullable<ProviderAdapter.ProviderAdapterV2["Service"]["contextRescue"]>;
   const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
@@ -251,9 +252,9 @@ const layerFixture = (
           : Layer.succeed(ContextRescue.ContextRescueAuthority, options.authority),
         ProviderAdapterRegistry.layerSingle(adapter),
         ThreadCommandExecutor.layer,
-        ServerSettings.layerTest(),
       ),
     ),
+    Layer.provideMerge(ServerSettings.layerTest()),
   );
   return EffectWorker.layer.pipe(
     Layer.provide(Layer.mock(EffectWorker.OrchestrationEffectExecutorV2)({})),
@@ -2231,6 +2232,8 @@ effectIt.effect(
   "deliver and recover fence corrupted seeds, classify authority/guard reasons, and clear claim ids on prepared",
   () => {
     let authorityAllowed = true;
+    let checkReplayBudget: ProviderAdapter.ProviderContextRescueFreshBinding["checkReplayBudget"] =
+      () => Effect.succeed(true);
     return Effect.gen(function* () {
       const service = yield* ContextRescue.ContextRescueService;
       const sink = yield* EventSink.EventSinkV2;
@@ -2465,9 +2468,57 @@ effectIt.effect(
       expect(status6?.runId).toBeUndefined();
       expect(status6?.messageId).toBeUndefined();
       expect(yield* service.getDelivery(d6.threadId, d6.runId)).toBeUndefined();
+
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const classified = [];
+      for (const reason of ["prompt-incompatible", "stale-cut"] as const) {
+        const pending = yield* setupClaimed(`locked-guard-${reason}`);
+        const enteredBudget = yield* Deferred.make<void>();
+        const finishBudget = yield* Deferred.make<void>();
+        checkReplayBudget = () =>
+          Deferred.succeed(enteredBudget, undefined).pipe(
+            Effect.andThen(Deferred.await(finishBudget)),
+            Effect.as(true),
+          );
+        const delivery = yield* service
+          .deliver(pending.turn, runtimeOk)
+          .pipe(Effect.flip, Effect.forkScoped);
+        yield* Deferred.await(enteredBudget);
+        if (reason === "stale-cut") {
+          yield* settings.updateSettings({
+            providerInstances: { [instanceId]: { driver, enabled: false } },
+          });
+        } else {
+          const updatedAt = yield* DateTime.now;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("change-frozen-delivery-selection"),
+                type: "thread.model-selection-updated",
+                threadId: pending.threadId,
+                occurredAt: updatedAt,
+                payload: {
+                  ...pending.turn.appThread,
+                  modelSelection: { ...selection, model: "changed-after-budget-started" },
+                  updatedAt,
+                },
+              },
+            ],
+          });
+        }
+        yield* Deferred.succeed(finishBudget, undefined);
+        const error = yield* Fiber.join(delivery);
+        const receipt = yield* service.status({ threadId: pending.threadId }, human);
+        classified.push([error.reason, receipt?.phase, receipt?.reason, receipt?.queueHeld]);
+      }
+      expect(classified).toEqual([
+        ["prompt-incompatible", "prepared", "prompt-incompatible", true],
+        ["stale-cut", "prepared", "stale-cut", true],
+      ]);
     }).pipe(
       Effect.provide(
         layerFixture({
+          checkReplayBudget: (input) => checkReplayBudget(input),
           authority: {
             capture: () => Effect.undefined,
             verify: () => Effect.sync(() => authorityAllowed),

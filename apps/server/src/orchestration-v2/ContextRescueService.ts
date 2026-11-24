@@ -1297,8 +1297,8 @@ const make = Effect.gen(function* () {
         const generation = (yield* store.readThread(threadId)).stopGeneration;
         const run = runs[0];
         const config = yield* settings.getSettings;
+        if (generation !== row.record.stopGeneration) return "interrupted" as const;
         if (
-          generation !== row.record.stopGeneration ||
           thread.activeProviderThreadId !== target.providerThreadId ||
           thread.deletedAt !== null ||
           thread.archivedAt !== null ||
@@ -1385,21 +1385,29 @@ const make = Effect.gen(function* () {
               { phase: "delivering", seedTransfer: "unconfirmed" },
               {
                 guard: makeGuard().pipe(
-                  Effect.map((result) => result === "ok"),
+                  Effect.flatMap((reason) =>
+                    reason === "ok"
+                      ? Effect.succeed(true)
+                      : Effect.fail(new ContextRescueError({ threadId, reason })),
+                  ),
                   asPublicError(threadId),
                 ),
               },
             );
             return locked === undefined
-              ? { status: "interrupted" as const }
+              ? { status: "stale-cut" as const }
               : { status: "ok" as const, row: locked };
-          }),
+          }).pipe(
+            Effect.catchTags({
+              ContextRescueError: ({ reason }) => Effect.succeed({ status: reason }),
+            }),
+          ),
         )
         .pipe(
           Effect.flatMap((entered) =>
             Effect.gen(function* () {
               if (entered.status !== "ok") {
-                const reason = entered.status === "forbidden" ? "forbidden" : "interrupted";
+                const reason = entered.status;
                 yield* releaseUnissued(threadId, runId, reason);
                 return yield* new ContextRescueError({ threadId, reason });
               }

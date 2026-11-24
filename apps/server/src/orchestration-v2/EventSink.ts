@@ -83,6 +83,7 @@ export class EventSinkStreamError extends Schema.TaggedError<EventSinkStreamErro
 
 export const EventSinkV2Error = Schema.Union([EventSinkWriteError, EventSinkStreamError]);
 export type EventSinkV2Error = typeof EventSinkV2Error.Type;
+const isContextRescueError = Schema.is(ContextRescueError);
 
 interface ProviderBatchPublication {
   readonly publish: Array<Effect.Effect<void>>;
@@ -222,7 +223,7 @@ export interface EventSinkV2Shape {
     readonly expected?: ContextRescueVersionedRecord;
     readonly guard?: Effect.Effect<boolean, E>;
     readonly events?: ReadonlyArray<OrchestrationV2DomainEvent>;
-  }) => Effect.Effect<boolean, EventSinkV2Error>;
+  }) => Effect.Effect<boolean, EventSinkV2Error | ContextRescueError>;
   readonly commitCommand: (input: {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
@@ -1570,12 +1571,10 @@ const layerBase: Layer.Layer<
         ),
       commitContextRescue: (input) =>
         commitContextRescue(input).pipe(
-          Effect.mapError(
-            (cause) =>
-              new EventSinkWriteError({
-                eventCount: input.events?.length ?? 0,
-                cause,
-              }),
+          Effect.mapError((cause) =>
+            isContextRescueError(cause)
+              ? cause
+              : new EventSinkWriteError({ eventCount: input.events?.length ?? 0, cause }),
           ),
         ),
       commitCommand: (input) =>
