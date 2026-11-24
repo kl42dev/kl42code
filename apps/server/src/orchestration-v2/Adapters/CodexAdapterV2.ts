@@ -8957,9 +8957,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 thread: response.thread,
               });
               const providerThread =
-                threadInput.existingProviderThread === undefined
-                  ? created
-                  : { ...created, id: threadInput.existingProviderThread.id };
+                threadInput.existingProviderThread !== undefined &&
+                threadInput.existingProviderThread.nativeThreadRef === null
+                  ? { ...created, id: threadInput.existingProviderThread.id }
+                  : created;
               return yield* recordContextPolicyLoad(
                 providerThread,
                 plan,

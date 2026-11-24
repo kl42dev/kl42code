@@ -2420,7 +2420,7 @@ describe("CodexAdapterV2 native thread context policy", () => {
   );
 
   it.effect(
-    "adopts existingProviderThread.id in ensureThread so contextPolicyBinding matches the placeholder row",
+    "adopts existingProviderThread.id in ensureThread only when its native reference is empty",
     () =>
       Effect.gen(function* () {
         const fixture = yield* openFixture();
@@ -2469,6 +2469,32 @@ describe("CodexAdapterV2 native thread context policy", () => {
         assert.equal(replaced.id, placeholderId);
         assert.equal(replaced.contextPolicyBinding?.attachment.providerThreadId, placeholderId);
         assert.notEqual(fixture.nativeId(replaced), fixture.nativeId(loaded));
+
+        // A populated row (e.g. permission-mode change) must start a distinct row so the earlier conversation keeps its ID.
+        const permissionModeReplacement = yield* fixture.runtime.ensureThread({
+          threadId: replaced.appThreadId!,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          existingProviderThread: { ...replaced, forkedFrom: null },
+        });
+        assert.notEqual(fixture.nativeId(permissionModeReplacement), fixture.nativeId(replaced));
+        assert.notEqual(permissionModeReplacement.id, replaced.id);
+
+        const unqualified = yield* openFixture("0.999.2");
+        const original = yield* unqualified.openThread();
+        const unqualifiedReplacement = yield* unqualified.runtime.ensureThread({
+          threadId: original.appThreadId!,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          existingProviderThread: { ...original, forkedFrom: null },
+        });
+        assert.isUndefined(original.contextPolicyBinding);
+        assert.isUndefined(unqualifiedReplacement.contextPolicyBinding);
+        assert.notEqual(
+          unqualified.nativeId(unqualifiedReplacement),
+          unqualified.nativeId(original),
+        );
+        assert.notEqual(unqualifiedReplacement.id, original.id);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
