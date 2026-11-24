@@ -37,6 +37,9 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import { AuthenticatedComposerCommand } from "./ContextRescueComposer.ts";
 import * as ContextRescue from "./ContextRescueService.ts";
 import { contextRescueJsonDigest } from "./ContextRescueRecord.ts";
 import * as Store from "./ContextRescueStore.ts";
@@ -44,9 +47,12 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
+import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import * as ThreadManagementService from "./ThreadManagementService.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
 import { isHumanRescueComposerPrompt } from "./ContextRescueComposer.ts";
 
@@ -1517,4 +1523,202 @@ effectIt.effect(
         }),
       ),
     ),
+);
+
+const layerOrchestratorFixture = (
+  options: {
+    readonly prepare?: ProviderAdapter.ProviderContextRescueFreshBinding["prepare"];
+    readonly native?: ProviderAdapter.ProviderContextRescueNative;
+  } = {},
+) => {
+  const port = {
+    inspect: (source) =>
+      Effect.succeed({
+        idle: true,
+        routeKey: "fixture",
+        historyHead: source.providerThread.nativeThreadRef?.nativeId ?? "missing",
+        diagnosis: "unknown",
+      }),
+    ...(options.native === undefined ? {} : { native: options.native }),
+    fresh: {
+      prepare:
+        options.prepare ??
+        (({ reservationId }) =>
+          Effect.succeed({
+            type: "accepted",
+            value: { kind: "confirmed", nativeThreadId: `fresh-${reservationId}` },
+          })),
+      checkReplayBudget: () => Effect.succeed(true),
+    },
+  } satisfies NonNullable<ProviderAdapter.ProviderAdapterV2["Service"]["contextRescue"]>;
+  const adapter = {
+    instanceId,
+    driver,
+    contextRescue: port,
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+    openSession: () => Effect.die("Orchestrator fixture runs never open a real provider."),
+  } as ProviderAdapter.ProviderAdapterV2["Service"];
+  const methods = Layer.succeed(ContextRescue.ContextRescueMethods, {
+    plan: ({ order }) =>
+      Effect.succeed(
+        order.map((method) => ({
+          candidate: {
+            method,
+            disposition: method === "soft" || method === "promotion" ? "available" : "unavailable",
+            ...(method === "promotion"
+              ? { targetSelection: { ...selection, model: "large-fixture" } }
+              : {}),
+          },
+          ...(method === "soft" ? { inputText: "Redacted fixture input." } : {}),
+        })),
+      ),
+    prepare: ({ plan, issue }) => {
+      const seed = Effect.succeed({
+        type: "accepted",
+        value: {
+          method: plan.candidate.method,
+          format: "text",
+          payload: "Fixture seed.",
+          digest: contextRescueJsonDigest("Fixture seed."),
+        },
+      } as const);
+      return plan.candidate.method === "soft" ? issue(seed) : seed;
+    },
+  });
+  const database = Sqlite.layerMemory;
+  const registry = ProviderAdapterRegistry.layerFromAdapters([adapter]);
+  const harness = ProviderReplayHarness.layerWithRegistry(
+    { name: "context-rescue-orchestrator" },
+    registry,
+    { databaseLayer: database, runEffectWorker: false },
+  );
+  const baseStores = Layer.mergeAll(
+    database,
+    Store.layer.pipe(Layer.provide(database)),
+    ProjectionStore.layer.pipe(Layer.provide(database)),
+    EventStore.layer.pipe(Layer.provide(database)),
+    CommandReceiptStore.layer.pipe(Layer.provide(database)),
+    harness,
+  );
+  const rescue = ContextRescue.layer.pipe(
+    Layer.provide(Layer.mergeAll(baseStores, methods, registry)),
+  );
+  return ThreadManagementService.layer.pipe(Layer.provideMerge(Layer.mergeAll(baseStores, rescue)));
+};
+
+effectIt.effect(
+  "queued-message.promote-to-steer honors rescue seed claim fence and invalidates composer prompt stamps",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const service = yield* ContextRescue.ContextRescueService;
+      const sink = yield* EventSink.EventSinkV2;
+      const store = yield* Store.ContextRescueStore;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+
+      // 1. Promote-to-steer is rejected while a rescue seed is claimed on the target run.
+      const { threadId, events } = yield* makeThread("promote-blocked");
+      yield* sink.write({ events });
+      const cut = requiredCut(yield* service.preflight({ threadId, route: "fresh" }, human));
+      yield* service.start({ threadId, cut, requestId: CommandId.make("start-promote-1") }, human);
+      expect(yield* service.runOne()).toBe(true);
+      expect((yield* service.status({ threadId }, human))?.phase).toBe("prepared");
+
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make("resume-promote-1"),
+        threadId,
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("send-seed-run"),
+        threadId,
+        messageId: MessageId.make("msg-seed-run"),
+        text: "First prompt claiming seed",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const claimedStatus = yield* service.status({ threadId }, human);
+      expect(claimedStatus?.phase).toBe("claimed");
+      const targetRunId = claimedStatus!.runId!;
+
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("queue-behind-seed"),
+        threadId,
+        messageId: MessageId.make("msg-behind-seed"),
+        text: "Follow up while seed is claimed",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const queuedRun = (yield* projections.getThreadRecords(threadId, ["runs"])).runs.find(
+        (run) => run.status === "queued",
+      )!;
+      const promoted = yield* orchestrator
+        .dispatch({
+          type: "queued-message.promote-to-steer",
+          commandId: CommandId.make("promote-during-claim"),
+          threadId,
+          queuedRunId: queuedRun.id,
+          targetRunId,
+        })
+        .pipe(Effect.flip);
+      expect(String(promoted.cause)).toContain("Context rescue is holding this thread's queue.");
+
+      // 2. Outside rescue hold, promoting a queued human composer message to steer invalidates its stamp.
+      const { threadId: stampThreadId, events: stampEvents } = yield* makeThread("promote-stamp");
+      yield* sink.write({ events: stampEvents });
+      yield* store.spend(stampThreadId, 1);
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("active-before-promote"),
+        threadId: stampThreadId,
+        messageId: MessageId.make("msg-active-before-promote"),
+        text: "Active turn",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const activeRun = (yield* projections.getThreadRecords(stampThreadId, ["runs"])).runs[0]!;
+      const queuedCommandId = CommandId.make("queued-composer-before-promote");
+      const queuedMessageId = MessageId.make("msg-queued-composer-before-promote");
+      yield* orchestrator
+        .dispatch({
+          type: "message.dispatch",
+          commandId: queuedCommandId,
+          threadId: stampThreadId,
+          messageId: queuedMessageId,
+          text: "Queued human message later promoted to steer",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        })
+        .pipe(Effect.provideService(AuthenticatedComposerCommand, queuedCommandId));
+      const stampedQueuedRun = (yield* projections.getThreadRecords(stampThreadId, [
+        "runs",
+      ])).runs.find((run) => run.userMessageId === queuedMessageId)!;
+      yield* orchestrator.dispatch({
+        type: "queued-message.promote-to-steer",
+        commandId: CommandId.make("promote-stamped-queued"),
+        threadId: stampThreadId,
+        queuedRunId: stampedQueuedRun.id,
+        targetRunId: activeRun.id,
+      });
+      const promotedMessage = (yield* projections.getMessagesById(stampThreadId, [
+        queuedMessageId,
+      ])).get(queuedMessageId);
+      yield* store.admitPrompt(
+        { ...stampedQueuedRun, status: "starting", steerWhenReadyRunId: undefined },
+        promotedMessage,
+      );
+      const afterStamp = yield* store.readThread(stampThreadId);
+      expect(afterStamp.promptSequence).toBe(0);
+    }).pipe(Effect.provide(layerOrchestratorFixture())),
 );

@@ -1082,6 +1082,13 @@ const layerBase: Layer.Layer<
                 input.commandType === "queued-message.promote-to-steer")
             ) {
               yield* rescueStore.invalidatePrompt(event.threadId, event.payload.id);
+            } else if (
+              input.commandType === "queued-message.promote-to-steer" &&
+              event.type === "run.updated" &&
+              (event.payload.steerWhenReadyRunId !== undefined ||
+                event.payload.status === "cancelled")
+            ) {
+              yield* rescueStore.invalidatePrompt(event.threadId, event.payload.userMessageId);
             }
           }
           const withRescueClaims = yield* claimRescueSeeds(

@@ -12552,6 +12552,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Thread ${command.threadId} is not active.`,
       });
     }
+    const rescue = yield* rescueStore.readThread(command.threadId).pipe(mapDispatchError(command));
+    if (
+      rescue.queueHeld ||
+      rescue.phase === "prepared" ||
+      rescue.phase === "claimed" ||
+      rescue.phase === "delivering" ||
+      (rescue.phase !== null && contextRescuePhaseBlocksQueue(rescue.phase))
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Context rescue is holding this thread's queue.",
+      });
+    }
     const queuedRun = projection.runs.find((candidate) => candidate.id === command.queuedRunId);
     if (queuedRun === undefined || queuedRun.status !== "queued") {
       return yield* new OrchestratorDispatchError({
