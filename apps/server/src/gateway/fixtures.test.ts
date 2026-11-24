@@ -476,61 +476,45 @@ it("translates representable Responses images to Messages and refuses captured h
   ]);
 });
 
-it.each(["system", "developer"])(
-  "keeps a late Responses %s between image-bearing Messages user blocks",
-  (role) => {
-    const { image_url } = flashImages.trailingAttachment;
-    const attachment = { type: "input_image", image_url };
-    const [, data] = image_url.split(",");
-    const image = { type: "image", source: { type: "base64", media_type: "image/jpeg", data } };
-    const encode = (content: unknown, support?: typeof images) => {
-      const decoded = Result.getOrThrow(
-        decodeResponsesRequest(
-          {
-            model: kimi,
-            input: [
-              { role: "developer", content: "Leading instruction." },
-              { role: "user", content },
-              { role, content: "Positional instruction." },
-              { role: "user", content: "After instruction." },
-            ],
-          },
-          "kimi",
-          support,
-        ),
-      );
-      return Result.getOrThrow(encodeUpstreamMessagesBody(kimi, decoded.request));
-    };
-    const media = encode([attachment], images);
-    expect(media.system).toEqual([{ type: "text", text: "Leading instruction." }]);
-    expect(media.messages).toEqual([
-      {
-        role: "user",
-        content: [
-          image,
-          { type: "text", text: "[System context]\nPositional instruction.\n[/System context]" },
-          { type: "text", text: "After instruction." },
-        ],
-      },
-    ]);
+it("keeps the Responses to Messages prefix when a later turn carries an image", () => {
+  const history = [
+    { role: "developer", content: "Leading instruction." },
+    { role: "user", content: "First user turn." },
+    { role: "developer", content: "Late developer instruction." },
+    { role: "assistant", content: "First assistant reply." },
+    { role: "user", content: "Second user turn." },
+    { role: "system", content: "Late system instruction." },
+    { role: "assistant", content: "Second assistant reply." },
+  ];
+  const { image_url } = flashImages.trailingAttachment;
+  const [, data] = image_url.split(",");
+  const encode = (content: readonly unknown[]) => {
+    const decoded = Result.getOrThrow(
+      decodeResponsesRequest(
+        { model: kimi, input: [...history, { role: "user", content }] },
+        "kimi",
+        images,
+      ),
+    );
+    return Result.getOrThrow(encodeUpstreamMessagesBody(kimi, decoded.request));
+  };
 
-    const legacy = encode("Before instruction.");
-    expect(encode("Before instruction.", images)).toEqual(legacy);
-    expect(legacy.system).toEqual([
-      { type: "text", text: "Leading instruction." },
-      { type: "text", text: "Positional instruction." },
-    ]);
-    expect(legacy.messages).toEqual([
-      {
-        role: "user",
-        content: [
-          { type: "text", text: "Before instruction." },
-          { type: "text", text: "After instruction." },
-        ],
-      },
-    ]);
-  },
-);
+  const text = { type: "text", text: "Third user turn." };
+  const inputText = { ...text, type: "input_text" };
+  const before = encode([inputText]);
+  const after = encode([inputText, { type: "input_image", image_url }]);
+  expect(before.system).toEqual([
+    { type: "text", text: "Leading instruction." },
+    { type: "text", text: "Late developer instruction." },
+    { type: "text", text: "Late system instruction." },
+  ]);
+  expect(after.system).toEqual(before.system);
+  expect(after.messages.slice(0, -1)).toEqual(before.messages.slice(0, -1));
+  expect(after.messages.at(-1)).toEqual({
+    role: "user",
+    content: [text, { type: "image", source: { type: "base64", media_type: "image/jpeg", data } }],
+  });
+});
 
 it("rebuilds Messages attachment and nested result bytes in order and treats cache hints as advisory", () => {
   const attachment = nativeMessages.nativeRequests.mixedAttachment.body;
