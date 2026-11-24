@@ -4274,24 +4274,27 @@ describe("ThreadTaskStopService integration", () => {
       }),
   );
 
+  // Note: this test runs head code on both sides and proves outbox table isolation on the
+  // migration-119 schema (not a cross-version rollback binary proof, which cannot run the
+  // baseline commit's migration runner/worker repeatably inside Vitest and stays a release gate).
   it.effect(
-    "downgrade isolation: a pre-119 outbox worker opening a migration-119 database runs unrelated general effects without touching or blocking on Tasks stop targets",
+    "outbox table isolation: an outbox-only EffectWorker without ThreadTaskStopWorker drains unrelated effects on a migration-119 database and head reopen settles unissued Tasks targets without replay",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem;
           const path = yield* Path.Path;
-          const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-wp2a-downgrade-" });
+          const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-wp2a-table-isolation-" });
           const dbFile = path.join(dir, "statev2.sqlite");
 
-          // Phase 1 (new binary with Migration 119): persist Tasks stop targets AND an unrelated outbox effect.
+          // Phase 1 (migration-119 store + outbox): persist a pending Tasks stop target AND an unrelated outbox effect.
           const newLayer = Layer.mergeAll(ThreadTaskStopStore.layer, EffectOutbox.layer).pipe(
             Layer.provideMerge(NodeSqliteClient.layer({ filename: dbFile })),
           );
 
           const opId = uuid(1601);
-          const unrelatedThread = ThreadId.make("thread:downgrade-unrelated");
-          const unrelatedEffectId = "effect:downgrade:title-gen";
+          const unrelatedThread = ThreadId.make("thread:isolation-unrelated");
+          const unrelatedEffectId = "effect:isolation:title-gen";
           yield* Effect.gen(function* () {
             yield* runMigrations();
             const stopStore = yield* ThreadTaskStopStore;
@@ -4322,7 +4325,7 @@ describe("ThreadTaskStopService integration", () => {
             yield* outbox.enqueue([
               {
                 id: unrelatedEffectId,
-                commandId: CommandId.make("cmd:downgrade:title"),
+                commandId: CommandId.make("cmd:isolation:title"),
                 threadId: unrelatedThread,
                 request: { type: "thread-title.generate", kind: { type: "regenerate" } },
               },
@@ -4338,29 +4341,40 @@ describe("ThreadTaskStopService integration", () => {
             );
           }).pipe(Effect.provide(newLayer));
 
-          // Phase 2 (simulated pre-119 rollback binary: ONLY EffectOutbox, zero ThreadTaskStopStore/Worker):
-          const rollbackLayer = EffectOutbox.layer.pipe(
-            Layer.provideMerge(NodeSqliteClient.layer({ filename: dbFile })),
+          // Phase 2 (outbox-only EffectWorker without ThreadTaskStopStore/Worker):
+          // drains unrelated general work through the real EffectWorker while leaving Tasks rows inert.
+          const executedEffects = yield* Ref.make<ReadonlyArray<string>>([]);
+          const outboxOnlyDb = NodeSqliteClient.layer({ filename: dbFile });
+          const outboxOnlyOutbox = EffectOutbox.layer.pipe(Layer.provide(outboxOnlyDb));
+          const outboxOnlyWorker = Layer.fresh(
+            EffectWorker.layerWithOptions({ workerId: "outbox-only-worker" }),
+          ).pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                outboxOnlyOutbox,
+                Layer.succeed(
+                  EffectWorker.OrchestrationEffectExecutorV2,
+                  EffectWorker.OrchestrationEffectExecutorV2.of({
+                    execute: (effect) => Ref.update(executedEffects, (ids) => [...ids, effect.id]),
+                  }),
+                ),
+              ),
+            ),
           );
+          const outboxOnlyLayer = Layer.mergeAll(outboxOnlyDb, outboxOnlyOutbox, outboxOnlyWorker);
           yield* Effect.gen(function* () {
             const outbox = yield* EffectOutbox.EffectOutboxV2;
+            const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
             const sql = yield* SqlClient.SqlClient;
 
             yield* outbox.reconcileAfterProcessLoss;
-            const claimed = yield* outbox.claimNext({ workerId: "old-binary-worker" });
-            if (Option.isNone(claimed)) return assert.fail("expected unrelated effect claim");
-            assert.strictEqual(claimed.value.id, unrelatedEffectId);
-            assert.isTrue(
-              yield* outbox.succeed({
-                effectId: claimed.value.id,
-                workerId: "old-binary-worker",
-              }),
-            );
-            assert.isTrue(
-              Option.isNone(yield* outbox.claimNext({ workerId: "old-binary-worker" })),
-            );
+            const drained = yield* worker.drain();
+            assert.strictEqual(drained, 1);
+            assert.deepStrictEqual(yield* Ref.get(executedEffects), [unrelatedEffectId]);
+            const effectRow = yield* outbox.get(unrelatedEffectId);
+            assert.strictEqual(Option.getOrThrow(effectRow).status, "succeeded");
 
-            // Tasks stop target rows remain untouched and inert across downgrade.
+            // Tasks stop target rows remain untouched at attempt 0.
             const targetRows = yield* sql<{
               readonly operation_id: string;
               readonly phase: string;
@@ -4373,7 +4387,35 @@ describe("ThreadTaskStopService integration", () => {
             assert.deepStrictEqual(targetRows, [
               { operation_id: opId, phase: "pending", attempt_count: 0 },
             ]);
-          }).pipe(Effect.provide(rollbackLayer));
+          }).pipe(Effect.provide(outboxOnlyLayer));
+
+          // Phase 3 (reopen with Tasks stop store): ordinary success stays intact and the unissued
+          // Tasks target settles as unissued_runtime_lost without replay.
+          const reopenLayer = Layer.mergeAll(ThreadTaskStopStore.layer, EffectOutbox.layer).pipe(
+            Layer.provideMerge(NodeSqliteClient.layer({ filename: dbFile })),
+          );
+          yield* Effect.gen(function* () {
+            const stopStore = yield* ThreadTaskStopStore;
+            const outbox = yield* EffectOutbox.EffectOutboxV2;
+
+            const reconciled = yield* stopStore.reconcileAfterProcessLoss();
+            assert.deepStrictEqual(reconciled, {
+              settledUnissued: 1,
+              markedLost: 0,
+              requeued: 0,
+            });
+            assert.isFalse(yield* stopStore.hasWorkForDrain());
+            const op = Option.getOrThrow(yield* stopStore.getOperation(opId));
+            assert.isTrue(op.operation.settled);
+            assert.strictEqual(op.targets[0]?.attemptCount, 0);
+            assert.deepStrictEqual(op.targets[0]?.outcome, {
+              state: "failed",
+              reason: "unissued_runtime_lost",
+              retryable: false,
+            });
+            const effectRow = yield* outbox.get(unrelatedEffectId);
+            assert.strictEqual(Option.getOrThrow(effectRow).status, "succeeded");
+          }).pipe(Effect.provide(reopenLayer));
         }),
       ).pipe(Effect.provide(NodeServices.layer)),
   );
