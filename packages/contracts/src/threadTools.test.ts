@@ -139,6 +139,30 @@ describe("thread Tools read contract", () => {
     });
   });
 
+  it("decodes the full v1 policy.edit vocabulary while emitting only read-only states", () => {
+    const readOnlyStates = ["read_only", "peer_origin", "unsupported", "unavailable"] as const;
+    for (const edit of readOnlyStates) {
+      const candidate = { ...wire, policy: { ...wire.policy, edit } };
+      const decoded = decodeSnapshot(candidate);
+      expect(decoded.policy.edit).toBe(edit);
+      expect(encodeSnapshot(decoded).policy.edit).toBe(edit);
+    }
+
+    for (const edit of ["editable", "off_only"] as const) {
+      const decoded = decodeSnapshot({ ...wire, policy: { ...wire.policy, edit } });
+      expect(decoded.policy.edit).toBe("read_only");
+      expect(encodeSnapshot(decoded).policy.edit).toBe("read_only");
+      expect(() =>
+        encodeSnapshot({
+          ...decoded,
+          policy: { ...decoded.policy, edit: edit as unknown as typeof decoded.policy.edit },
+        }),
+      ).toThrow();
+    }
+
+    expect(() => decodeSnapshot({ ...wire, policy: { ...wire.policy, edit: "admin" } })).toThrow();
+  });
+
   it("preserves the difference between an empty observation and missing evidence", () => {
     const provider = {
       ...ownerProvider,
@@ -333,7 +357,6 @@ describe("thread Tools read contract", () => {
   it.each([
     ["negative revision", { policy: { ...wire.policy, revision: -1 } }],
     ["oversized Off count", { policy: { ...wire.policy, unknownOffCount: 33 } }],
-    ["edit authority in a read-only snapshot", { policy: { ...wire.policy, edit: "editable" } }],
     ["unsafe integer incarnation", { attachmentGeneration: Number.MAX_SAFE_INTEGER + 1 }],
     [
       "private native identifier",

@@ -189,10 +189,20 @@ export const ToolkitPolicySummary = Schema.Struct({ ...Summary.fields, off: OffI
 );
 export type ToolkitPolicySummary = typeof ToolkitPolicySummary.Type;
 
+const ReadOnlyPolicyEdit = Schema.Literals([
+  "read_only",
+  "peer_origin",
+  "unsupported",
+  "unavailable",
+]);
+const PolicyEditOnWire = Schema.Literals(["editable", "off_only", ...ReadOnlyPolicyEdit.literals]);
 const Policy = Schema.Struct({
   ...policyFields,
-  edit: Schema.Literals(["read_only", "peer_origin", "unsupported", "unavailable"]),
+  edit: ReadOnlyPolicyEdit,
 });
+function decodePolicyEdit(edit: typeof PolicyEditOnWire.Type): typeof ReadOnlyPolicyEdit.Type {
+  return edit === "editable" || edit === "off_only" ? "read_only" : edit;
+}
 const CapabilityState = Schema.Literals(["granted", "withheld", "unknown"]);
 const AttachmentCapabilities = Schema.Struct({
   browser: CapabilityState,
@@ -379,7 +389,7 @@ const snapshotFields = {
 };
 const WireSnapshot = Schema.Struct({
   ...snapshotFields,
-  policy: Schema.Struct({ ...Policy.fields, off: OffIdsOnWire }),
+  policy: Schema.Struct({ ...Policy.fields, off: OffIdsOnWire, edit: PolicyEditOnWire }),
   groups: Schema.Array(ForwardCompatibleUnion([ForwardGroup], "id")).check(
     Schema.isMaxLength(MaxGroups),
   ),
@@ -426,7 +436,11 @@ export const ThreadToolsSnapshot = WireSnapshot.check(
       });
       return {
         ...snapshot,
-        policy: { ...snapshot.policy, ...decodeOffIds(snapshot.policy) },
+        policy: {
+          ...snapshot.policy,
+          ...decodeOffIds(snapshot.policy),
+          edit: decodePolicyEdit(snapshot.policy.edit),
+        },
         groups,
         unknownDescriptorCount,
       };
