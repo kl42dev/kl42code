@@ -5358,6 +5358,42 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             })),
           );
 
+        // Resolves an id-less recognized MCP approval form only when one native root can own it.
+        const singleVerifiedElicitationOwnerPolicy = Effect.fnUntraced(function* () {
+          const context = yield* Ref.get(activeTurn);
+          const wakeOwner = yield* Ref.get(continuationRequestedSessionId);
+          const candidateRoot =
+            context !== null
+              ? context.nativeThreadId
+              : wakeOwner !== null
+                ? policySessionIdFor(wakeOwner)
+                : null;
+          if (candidateRoot === null) return null;
+          const owners = new Set<string>([candidateRoot]);
+          const addOwner = (sessionId: string | null) => {
+            if (sessionId === null) return;
+            if (context?.subagentsBySessionId.has(sessionId) === true) {
+              owners.add(context.nativeThreadId);
+              return;
+            }
+            owners.add(policySessionIdFor(sessionId));
+          };
+          addOwner(yield* Ref.get(activeSessionId));
+          addOwner(yield* Ref.get(loadingSessionId));
+          addOwner(wakeOwner);
+          for (const sessionId of confirmedRuntimePolicyBySessionId.keys()) addOwner(sessionId);
+          for (const sessionId of (yield* Ref.get(turnRouteBySessionId)).keys()) {
+            addOwner(sessionId);
+          }
+          for (const sessionId of (yield* Ref.get(providerThreadByNativeSessionId)).keys()) {
+            addOwner(sessionId);
+          }
+          if (owners.size !== 1) return null;
+          return context !== null
+            ? context.input.runtimePolicy
+            : (confirmedRuntimePolicyBySessionId.get(candidateRoot) ?? restrictiveRuntimePolicy());
+        });
+
         const offerContinuationRun = Effect.fnUntraced(function* (sessionId: string) {
           if (continuationRequests === undefined) {
             return false;
@@ -7733,15 +7769,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 "sessionId" in params && typeof params.sessionId === "string"
                   ? params.sessionId
                   : undefined;
-              if (
+              const isRecognizedMcpApproval =
                 params.mode === "form" &&
                 (unknownRecord(params._meta)?.codex_approval_kind === "mcp_tool_call" ||
-                  transportRequestId.startsWith("mcp_tool_call_approval_"))
-              ) {
+                  transportRequestId.startsWith("mcp_tool_call_approval_"));
+              if (isRecognizedMcpApproval) {
                 const mcpApprovalDisposition = yield* runRuntimeCallbackAtGeneration(
                   handlerGeneration,
                   Effect.gen(function* () {
-                    let policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+                    let policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy | null;
                     if (elicitationSessionId !== undefined) {
                       const route = yield* resolveSessionRoute(elicitationSessionId);
                       if (route._tag === "Unmatched") {
@@ -7749,7 +7785,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       }
                       policy = route.policy;
                     } else {
-                      policy = (yield* activeContext).input.runtimePolicy;
+                      policy = yield* singleVerifiedElicitationOwnerPolicy();
+                      if (policy === null) {
+                        return (yield* Ref.get(activeTurn)) === null
+                          ? ("cancel" as const)
+                          : ("ask" as const);
+                      }
                     }
                     const disposition = acpMcpToolApprovalElicitationDisposition(
                       policy,
@@ -7828,17 +7869,56 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 nativeForm ??
                 (parsedForm === undefined
                   ? undefined
-                  : {
-                      questions: parsedForm.questions,
-                      respond: (
-                        answers: ProviderUserInputAnswers,
-                      ): EffectAcpSchema.CreateElicitationResponse => {
-                        const content = parsedForm.content(answers);
-                        return content === undefined
-                          ? { action: "cancel" }
-                          : { action: "accept", content };
-                      },
-                    });
+                  : parsedForm.questions.length === 0 && isRecognizedMcpApproval
+                    ? {
+                        questions: [
+                          {
+                            id: "decision",
+                            header: "Approve MCP tool",
+                            question:
+                              params.message.trim().length > 0
+                                ? params.message.trim()
+                                : "Approve this MCP tool call?",
+                            options: [
+                              {
+                                label: "Approve",
+                                description: "Allow this MCP tool call",
+                                value: "accept",
+                              },
+                              {
+                                label: "Decline",
+                                description: "Reject this MCP tool call",
+                                value: "decline",
+                              },
+                            ],
+                            allowCustomAnswer: false,
+                          },
+                        ] satisfies ReadonlyArray<OrchestrationV2UserInputQuestion>,
+                        respond: (
+                          answers: ProviderUserInputAnswers,
+                        ): EffectAcpSchema.CreateElicitationResponse => {
+                          const answer = answers.decision;
+                          const selected = Array.isArray(answer) ? answer[0] : answer;
+                          if (selected === "accept" || selected === "Approve") {
+                            return { action: "accept", content: {} };
+                          }
+                          if (selected === "decline" || selected === "Decline") {
+                            return { action: "decline" };
+                          }
+                          return { action: "cancel" };
+                        },
+                      }
+                    : {
+                        questions: parsedForm.questions,
+                        respond: (
+                          answers: ProviderUserInputAnswers,
+                        ): EffectAcpSchema.CreateElicitationResponse => {
+                          const content = parsedForm.content(answers);
+                          return content === undefined
+                            ? { action: "cancel" }
+                            : { action: "accept", content };
+                        },
+                      });
               if (form === undefined) return { action: "decline" } as const;
               const elicitationScopeId =
                 "sessionId" in params ? params.sessionId : `request:${params.requestId}`;

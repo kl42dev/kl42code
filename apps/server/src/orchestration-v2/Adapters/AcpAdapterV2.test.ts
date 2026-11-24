@@ -12773,7 +12773,7 @@ describe("AcpAdapterV2", () => {
     );
 
     it.effect(
-      "scopes named MCP approval elicitations by session route and keeps id-less forms on active turn policy (item 2)",
+      "routes id-less MCP approval forms to a single verified owner and asks a usable confirmation question when ambiguous (case 2)",
       () =>
         Effect.gen(function* () {
           const selfInvocation = yield* resolveSelfInvocation();
@@ -12794,28 +12794,31 @@ describe("AcpAdapterV2", () => {
           });
           let elicitHandler: StubElicitationHandler | undefined;
           let updateHandler: StubSessionUpdateHandler | undefined;
+          let acknowledgeResponse:
+            | ((requestId: string) => Effect.Effect<void, never, never>)
+            | undefined;
+          const offers: ProviderContinuationRequest[] = [];
           let holdNextPrompt = false;
-          const promptEntered = yield* Deferred.make<void>();
-          const releasePrompt = yield* Deferred.make<void>();
-          const idlessOutcome = yield* Deferred.make<
-            | {
-                readonly _tag: "replied";
-                readonly reply: EffectAcpSchema.CreateElicitationResponse;
-              }
-            | { readonly _tag: "published"; readonly threadId: ThreadId | undefined }
-          >();
+          let promptEntered = yield* Deferred.make<void>();
+          let releasePrompt = yield* Deferred.make<void>();
 
           const adapter = yield* makeAcpAdapterV2({
             instanceId,
             selfInvocation,
-            continuationRequests: { offer: () => Effect.void },
+            continuationRequests: {
+              offer: (offer) =>
+                Effect.sync(() => {
+                  offers.push(offer);
+                }),
+            },
             flavor: {
               driver: ACP_TEST_DRIVER,
               capabilities: AcpProviderCapabilitiesV2,
               followAgentWorkState: true,
-              makeRuntime: () =>
-                Effect.succeed(
-                  makeStubRuntime({
+              makeRuntime: (runtimeInput) =>
+                Effect.sync(() => {
+                  acknowledgeResponse = runtimeInput.onOutgoingResponse;
+                  return makeStubRuntime({
                     onPermissionHandler: () => {},
                     onElicitationHandler: (handler) => {
                       elicitHandler = handler;
@@ -12830,8 +12833,8 @@ describe("AcpAdapterV2", () => {
                             Effect.as({ stopReason: "end_turn" as const }),
                           )
                         : Effect.succeed({ stopReason: "end_turn" as const }),
-                  }),
-                ),
+                  });
+                }),
             },
           });
 
@@ -12846,12 +12849,89 @@ describe("AcpAdapterV2", () => {
             modelSelection,
             runtimePolicy: fullPolicy,
           });
+
+          // 1. Single verified owner with an attached full-access turn auto-accepts an id-less empty MCP form.
+          holdNextPrompt = true;
+          yield* runtime.startTurn(
+            makeTurnInput({
+              threadId: threadA,
+              providerThread: tA,
+              instanceId,
+              runtimePolicy: fullPolicy,
+              now,
+              ordinal: 1,
+            }),
+          );
+          yield* Deferred.await(promptEntered);
+
+          const singleOwnerReply = yield* elicitHandler!(
+            {
+              mode: "form",
+              requestId: "req-single-owner-mcp",
+              message: "Approve single-owner MCP tool?",
+              requestedSchema: { type: "object" as const, properties: {} },
+              _meta: { codex_approval_kind: "mcp_tool_call" },
+            } as unknown as EffectAcpSchema.CreateElicitationRequest,
+            { requestId: "mcp_tool_call_approval_single", method: "elicitation/create" },
+          );
+          assert.deepEqual(
+            singleOwnerReply,
+            { action: "accept", content: {} },
+            "single verified owner under full-access must auto-accept an id-less MCP approval form",
+          );
+          yield* acknowledgeResponse!("mcp_tool_call_approval_single");
+
+          // Settle turn 1 on sess-1 so only sess-1 is known.
+          yield* Deferred.succeed(releasePrompt, undefined);
+          yield* updateHandler!({
+            sessionId: "sess-1",
+            update: {
+              sessionUpdate: "user_message_chunk",
+              content: { type: "text", text: "settled" },
+            },
+          });
+          yield* updateHandler!({
+            sessionId: "sess-1",
+            update: { sessionUpdate: "state_update", state: "idle", stopReason: "end_turn" },
+          });
+          yield* runtime.events.pipe(
+            Stream.filter((event) => event.type === "turn.terminal"),
+            Stream.runHead,
+          );
+
+          // 2. Single verified owner with one accepted wake (no active turn yet) uses that wake owner's policy.
+          yield* updateHandler!({
+            sessionId: "sess-1",
+            update: { sessionUpdate: "state_update", state: "running" },
+          });
+          assert.equal(offers.length, 1);
+          assert.ok(Option.isSome(yield* offers[0]!.dispatchIfCurrent!(Effect.void)));
+          const wakeOwnerReply = yield* elicitHandler!(
+            {
+              mode: "form",
+              requestId: "req-single-wake-mcp",
+              message: "Approve wake-owner MCP tool?",
+              requestedSchema: { type: "object" as const, properties: {} },
+              _meta: { codex_approval_kind: "mcp_tool_call" },
+            } as unknown as EffectAcpSchema.CreateElicitationRequest,
+            { requestId: "mcp_tool_call_approval_wake", method: "elicitation/create" },
+          );
+          assert.deepEqual(
+            wakeOwnerReply,
+            { action: "accept", content: {} },
+            "single verified owner with an accepted wake must route to that owner's policy",
+          );
+          yield* acknowledgeResponse!("mcp_tool_call_approval_wake");
+          yield* offers[0]!.clearIfCurrent!();
+
+          // Introduce a second known native root (sess-2) under approval-required.
           const tB = {
             ...tA,
             id: ProviderThreadId.make("pt-p1-3-b"),
             appThreadId: threadB,
             nativeThreadRef: { ...tA.nativeThreadRef!, nativeId: "sess-2" },
           };
+          holdNextPrompt = false;
           yield* settleStubTurn(
             runtime,
             updateHandler!,
@@ -12861,33 +12941,15 @@ describe("AcpAdapterV2", () => {
               instanceId,
               runtimePolicy: askPolicy,
               now,
-              ordinal: 1,
+              ordinal: 2,
             }),
             "sess-2",
           );
 
-          const publishedEvents: Array<ThreadId | undefined> = [];
-          yield* runtime.events.pipe(
-            Stream.runForEach((event) =>
-              event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending"
-                ? Effect.sync(() => {
-                    publishedEvents.push(event.threadId);
-                  }).pipe(
-                    Effect.andThen(
-                      Deferred.succeed(idlessOutcome, {
-                        _tag: "published" as const,
-                        threadId: event.threadId,
-                      }),
-                    ),
-                    Effect.asVoid,
-                  )
-                : Effect.void,
-            ),
-            Effect.forkScoped,
-          );
-
-          // Active full-access turn on sess-1 (threadA).
+          // Active full-access turn on sess-1 (threadA) while sess-2 is also a known owner.
           holdNextPrompt = true;
+          promptEntered = yield* Deferred.make<void>();
+          releasePrompt = yield* Deferred.make<void>();
           yield* runtime.startTurn(
             makeTurnInput({
               threadId: threadA,
@@ -12895,7 +12957,7 @@ describe("AcpAdapterV2", () => {
               instanceId,
               runtimePolicy: fullPolicy,
               now,
-              ordinal: 2,
+              ordinal: 3,
             }),
           );
           yield* Deferred.await(promptEntered);
@@ -12907,7 +12969,7 @@ describe("AcpAdapterV2", () => {
             },
           };
 
-          // 1. Named MCP approval form for unmatched sess-2 still cancels and publishes nothing on threadA.
+          // 3. Named MCP approval form for unmatched sess-2 still cancels and publishes nothing.
           const crossSessionResponse = yield* elicitHandler!(
             {
               mode: "form",
@@ -12923,37 +12985,80 @@ describe("AcpAdapterV2", () => {
             { action: "cancel" },
             "MCP approval elicitation naming unmatched sess-2 must cancel instead of auto-accepting",
           );
-          assert.deepEqual(
-            publishedEvents,
-            [],
-            "MCP approval elicitation naming sess-2 must not publish on threadA",
+
+          // 4. Ambiguous id-less empty MCP approval form must NOT auto-accept; it must publish a usable
+          //    question on the active turn and honor both Approve and Decline replies.
+          const userInputEvents =
+            yield* Queue.unbounded<
+              Extract<
+                ProviderAdapter.ProviderAdapterV2Event,
+                { readonly type: "turn_item.updated" }
+              >
+            >();
+          yield* runtime.events.pipe(
+            Stream.runForEach((event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "user_input_request" &&
+              event.turnItem.status === "waiting"
+                ? Queue.offer(userInputEvents, event).pipe(Effect.asVoid)
+                : Effect.void,
+            ),
+            Effect.forkScoped({ startImmediately: true }),
           );
 
-          // 2. Id-less MCP approval form with two known owners under a full-access active turn
-          //    is accepted using the active turn's policy, matching the base adapter.
-          const idlessFiber = yield* elicitHandler!(
-            {
-              mode: "form",
-              requestId: "req-idless-mcp",
-              message: "Approve MCP tool?",
-              requestedSchema: { type: "object" as const, properties: {} },
-              _meta: { codex_approval_kind: "mcp_tool_call" },
-            } as unknown as EffectAcpSchema.CreateElicitationRequest,
-            { requestId: "mcp_tool_call_approval_idless", method: "elicitation/create" },
-          ).pipe(
-            Effect.tap((reply) =>
-              Deferred.succeed(idlessOutcome, { _tag: "replied" as const, reply }),
-            ),
-            Effect.forkScoped,
-          );
-          const observedIdless = yield* Deferred.await(idlessOutcome);
-          yield* Fiber.interrupt(idlessFiber);
-          assert.deepEqual(
-            observedIdless,
-            { _tag: "replied", reply: { action: "accept", content: {} } },
-            "id-less MCP approval form under a full-access active turn must auto-accept even with two known owners",
-          );
-          assert.deepEqual(publishedEvents, []);
+          for (const decision of ["accept", "decline"] as const) {
+            const transportId = `mcp_tool_call_approval_ambiguous_${decision}`;
+            const formFiber = yield* elicitHandler!(
+              {
+                mode: "form",
+                requestId: `req-idless-mcp-${decision}`,
+                message: "Approve this MCP tool?",
+                requestedSchema: { type: "object" as const, properties: {} },
+                _meta: { codex_approval_kind: "mcp_tool_call" },
+              } as unknown as EffectAcpSchema.CreateElicitationRequest,
+              { requestId: transportId, method: "elicitation/create" },
+            ).pipe(Effect.forkScoped({ startImmediately: true }));
+
+            const observed = yield* Effect.raceFirst(
+              Fiber.join(formFiber).pipe(
+                Effect.map((reply) => ({ _tag: "replied" as const, reply })),
+              ),
+              Queue.take(userInputEvents).pipe(
+                Effect.map((event) => ({ _tag: "published" as const, event })),
+              ),
+            );
+            assert.equal(
+              observed._tag,
+              "published",
+              `ambiguous id-less MCP form (${decision}) must ask the person instead of auto-accepting`,
+            );
+            if (observed._tag !== "published") return;
+            const event = observed.event;
+            assert.equal(event.type, "turn_item.updated");
+            assert.equal(event.turnItem.type, "user_input_request");
+            assert.equal(event.turnItem.threadId, threadA);
+            assert.equal(event.turnItem.questions.length, 1);
+            const question = event.turnItem.questions[0]!;
+            assert.equal(question.question, "Approve this MCP tool?");
+            const optionValues = question.options.map((option) => option.value ?? option.label);
+            assert.ok(optionValues.includes("accept"));
+            assert.ok(optionValues.includes("decline"));
+
+            const respondFiber = yield* runtime
+              .respondToRuntimeRequest({
+                requestId: event.turnItem.requestId,
+                answers: { [question.id]: decision },
+              })
+              .pipe(Effect.forkScoped);
+            const reply = yield* Fiber.join(formFiber);
+            assert.deepEqual(
+              reply,
+              decision === "accept" ? { action: "accept", content: {} } : { action: "decline" },
+            );
+            yield* acknowledgeResponse!(transportId);
+            yield* Fiber.join(respondFiber);
+          }
+
           yield* Deferred.succeed(releasePrompt, undefined);
         }).pipe(Effect.provide(layerTest)),
     );
