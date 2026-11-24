@@ -30,6 +30,14 @@ const decodeLegacyBackgroundTask = Schema.decodeUnknownSync(
   }),
 );
 
+const nativeRow = {
+  key,
+  kind: "native",
+  work: "subagent",
+  status: "running",
+  control: { kind: "readOnly", reason: "provider_unsupported" },
+};
+
 describe("Tasks V1 codecs", () => {
   it("keeps earlier roster records readable when owner coordinates are unavailable", () => {
     const decodeTaskOwner = Schema.decodeUnknownSync(OrchestrationV2TaskOwner);
@@ -135,39 +143,106 @@ describe("Tasks V1 codecs", () => {
   it("decodes old and new native rows with optional bounded subagent navigation", () => {
     const decodeRow = Schema.decodeUnknownSync(ThreadTasksRowV1);
     const encodeRow = Schema.encodeSync(ThreadTasksRowV1);
-    const oldNativeRow = {
-      key,
-      kind: "native",
-      work: "subagent",
-      status: "running",
-      control: { kind: "readOnly", reason: "provider_unsupported" },
-    };
     const newNativeRow = {
-      ...oldNativeRow,
+      ...nativeRow,
       navigation: { kind: "subagent", taskId: NodeId.make("subagent-1") },
     };
-    expect(encodeRow(decodeRow(oldNativeRow))).toEqual(oldNativeRow);
+    expect(encodeRow(decodeRow(nativeRow))).toEqual(nativeRow);
     expect(encodeRow(decodeRow(newNativeRow))).toEqual(newNativeRow);
     expect(() =>
       decodeRow({
-        ...oldNativeRow,
+        ...nativeRow,
         navigation: { kind: "subagent", taskId: "📋".repeat(45) },
       }),
     ).toThrow();
   });
 
+  const queueRow = {
+    key,
+    kind: "queue",
+    status: "waiting",
+    origin: "human",
+    ordinal: 1,
+    queuePosition: null,
+    requestedAt: "2026-01-01T10:00:00.000Z",
+    control: { kind: "readOnly", reason: "read_only" },
+  };
+  it.each([
+    {
+      field: "navigation",
+      incoming: { ...nativeRow, navigation: { kind: "futureView", id: "future-destination" } },
+      canonical: nativeRow,
+    },
+    {
+      field: "stop outcome",
+      incoming: {
+        ...nativeRow,
+        stop: { operationId: requestId, outcome: { state: "futureStop" } },
+      },
+      canonical: nativeRow,
+    },
+    {
+      field: "queue delivery",
+      incoming: { ...queueRow, delivery: "futureDelivery" },
+      canonical: queueRow,
+    },
+    {
+      field: "ended terminal status",
+      incoming: {
+        ...nativeRow,
+        stop: { operationId: requestId, outcome: { state: "ended", terminalStatus: "futureEnd" } },
+      },
+      canonical: { ...nativeRow, stop: { operationId: requestId, outcome: { state: "ended" } } },
+    },
+  ])(
+    "keeps the frame and row when the optional $field has a future variant",
+    ({ incoming, canonical }) => {
+      const known = {
+        kind: "row",
+        row: {
+          ...nativeRow,
+          key: generation,
+          navigation: { kind: "subagent", taskId: "known-child" },
+          stop: {
+            operationId: requestId,
+            outcome: { state: "ended", terminalStatus: "completed" },
+          },
+        },
+      };
+      const rows = {
+        version: 1,
+        epoch: requestId,
+        revision: 1,
+        kind: "rows",
+        index: 0,
+        entries: [known, { kind: "row", row: incoming }],
+      };
+      const expected = { ...rows, entries: [known, { kind: "row", row: canonical }] };
+      const decodeFrame = Schema.decodeUnknownSync(ThreadTasksFrameV1);
+      const decoded = decodeFrame(JSON.parse(JSON.stringify(rows)));
+      expect(decoded).toStrictEqual(decodeFrame(expected));
+      expect(encodeFrame(decoded)).toStrictEqual(expected);
+    },
+  );
+
+  it("rejects malformed known details and unknown required row and control kinds", () => {
+    const decodeRow = Schema.decodeUnknownSync(ThreadTasksRowV1);
+    expect(() => decodeRow({ ...nativeRow, navigation: { kind: "subagent" } })).toThrow();
+    expect(() => decodeRow({ ...nativeRow, navigation: { kind: 1 } })).toThrow();
+    expect(() =>
+      decodeRow({ ...nativeRow, stop: { operationId: "invalid", outcome: { state: "accepted" } } }),
+    ).toThrow();
+    expect(() => decodeRow({ ...queueRow, queuePosition: 0 })).toThrow();
+    expect(() => decodeRow({ ...queueRow, delivery: 1 })).toThrow();
+    expect(() => decodeRow({ ...nativeRow, kind: "futureRow" })).toThrow();
+    expect(() => decodeRow({ ...nativeRow, control: { kind: "futureControl" } })).toThrow();
+  });
+
   it("encodes optional OMP nested-work disposal scope only on native rows", () => {
     const decodeRow = Schema.decodeUnknownSync(ThreadTasksRowV1);
     const encodeRow = Schema.encodeSync(ThreadTasksRowV1);
-    const nonOmpNativeRow = {
-      key,
-      kind: "native",
-      work: "subagent",
-      status: "running",
-      control: { kind: "readOnly", reason: "provider_unsupported" },
-    };
     const ompNativeRow = {
-      ...nonOmpNativeRow,
+      ...nativeRow,
       navigation: { kind: "subagent", taskId: NodeId.make("omp-child") },
       control: {
         kind: "row",
@@ -177,11 +252,11 @@ describe("Tasks V1 codecs", () => {
       },
       disposesNestedWork: true,
     };
-    const decodedNonOmp = decodeRow(nonOmpNativeRow);
+    const decodedNonOmp = decodeRow(nativeRow);
     expect("disposesNestedWork" in decodedNonOmp).toBe(false);
-    expect(encodeRow(decodedNonOmp)).toEqual(nonOmpNativeRow);
+    expect(encodeRow(decodedNonOmp)).toEqual(nativeRow);
     expect(encodeRow(decodeRow(ompNativeRow))).toEqual(ompNativeRow);
-    expect(() => decodeRow({ ...nonOmpNativeRow, disposesNestedWork: false })).toThrow();
+    expect(() => decodeRow({ ...nativeRow, disposesNestedWork: false })).toThrow();
   });
 
   it("bounds the receipt page independently of its cursor", () => {
@@ -208,6 +283,9 @@ describe("Tasks V1 codecs", () => {
     expect(decode(page)).toEqual(page);
     expect(() =>
       decode({ ...page, targets: [...page.targets, { ...target, ordinal: 20 }] }),
+    ).toThrow();
+    expect(() =>
+      decode({ ...page, targets: [{ ...target, outcome: { state: "futureStop" } }] }),
     ).toThrow();
   });
 

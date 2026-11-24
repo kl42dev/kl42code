@@ -1,6 +1,9 @@
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 import {
   EnvironmentId,
+  hasUnknownUnionTag,
   MessageId,
   NodeId,
   NonNegativeInt,
@@ -177,6 +180,26 @@ export function resolveThreadTaskPermission(
   return audience === "ordinary" || trustedOperatorActions.has(action) ? { kind: "row" } : null;
 }
 
+const optionalDetail = <Value extends Schema.Top>(
+  value: Value,
+  isFutureVariant: (raw: unknown) => boolean,
+) =>
+  Schema.optionalKey(Schema.Unknown).pipe(
+    Schema.decodeTo(
+      Schema.optionalKey(value),
+      SchemaTransformation.transformOptional({
+        decode: (raw) => Option.filter(raw, (entry) => !isFutureVariant(entry)),
+        encode: (encoded) => encoded,
+      }),
+    ),
+  );
+
+const optionalDetailLiterals = <const Values extends ReadonlyArray<string>>(values: Values) => {
+  const schema = Schema.Literals(values);
+  const isKnown = Schema.is(schema);
+  return optionalDetail(schema, (raw) => typeof raw === "string" && !isKnown(raw));
+};
+
 export const ThreadTaskOutcomeV1 = Schema.Union([
   Schema.Struct({ state: Schema.Literal("accepted") }),
   Schema.Struct({
@@ -208,9 +231,14 @@ export const ThreadTaskOutcomeV1 = Schema.Union([
   }),
   Schema.Struct({
     state: Schema.Literal("ended"),
-    terminalStatus: Schema.optionalKey(
-      Schema.Literals(["completed", "failed", "cancelled", "interrupted", "removed", "promoted"]),
-    ),
+    terminalStatus: optionalDetailLiterals([
+      "completed",
+      "failed",
+      "cancelled",
+      "interrupted",
+      "removed",
+      "promoted",
+    ]),
   }),
   Schema.Struct({
     state: Schema.Literal("refused"),
@@ -361,33 +389,38 @@ const readOnlyControl = Schema.Struct({
     "schedule_expired",
   ]),
 });
+const rowNavigation = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("thread"),
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  }),
+  Schema.Struct({ kind: Schema.Literal("run"), runId: RunId }),
+  Schema.Struct({ kind: Schema.Literal("message"), messageId: MessageId }),
+  Schema.Struct({ kind: Schema.Literal("request"), requestId: RuntimeRequestId }),
+  Schema.Struct({ kind: Schema.Literal("item"), itemId: TurnItemId }),
+  Schema.Struct({ kind: Schema.Literal("schedule"), scheduleId: ScheduledTaskId }),
+  SubagentLocator,
+  WatchLocator,
+]);
+const hasNavigationKind = Schema.is(Schema.Struct({ kind: Schema.String }));
+const hasUnknownNavigationKind = hasUnknownUnionTag(rowNavigation.members, "kind");
+const rowStop = Schema.Struct({
+  operationId: ThreadTaskRequestId,
+  outcome: ThreadTaskOutcomeV1,
+});
+const hasStopState = Schema.is(Schema.Struct({ outcome: Schema.Struct({ state: Schema.String }) }));
+const hasUnknownOutcomeState = hasUnknownUnionTag(ThreadTaskOutcomeV1.members, "state");
 const rowFields = {
   key: ThreadTaskKey,
   sourceKey: Schema.optionalKey(ThreadTaskKey),
   title: Schema.optionalKey(title),
   startedAt: Schema.optionalKey(timestamp),
   control: Schema.Union([ThreadTaskRowSelectionV1, readOnlyControl]),
-  stop: Schema.optionalKey(
-    Schema.Struct({
-      operationId: ThreadTaskRequestId,
-      outcome: ThreadTaskOutcomeV1,
-    }),
-  ),
-  navigation: Schema.optionalKey(
-    Schema.Union([
-      Schema.Struct({
-        kind: Schema.Literal("thread"),
-        environmentId: EnvironmentId,
-        threadId: ThreadId,
-      }),
-      Schema.Struct({ kind: Schema.Literal("run"), runId: RunId }),
-      Schema.Struct({ kind: Schema.Literal("message"), messageId: MessageId }),
-      Schema.Struct({ kind: Schema.Literal("request"), requestId: RuntimeRequestId }),
-      Schema.Struct({ kind: Schema.Literal("item"), itemId: TurnItemId }),
-      Schema.Struct({ kind: Schema.Literal("schedule"), scheduleId: ScheduledTaskId }),
-      SubagentLocator,
-      WatchLocator,
-    ]),
+  stop: optionalDetail(rowStop, (raw) => hasStopState(raw) && hasUnknownOutcomeState(raw.outcome)),
+  navigation: optionalDetail(
+    rowNavigation,
+    (raw) => hasNavigationKind(raw) && hasUnknownNavigationKind(raw),
   ),
 };
 const activeItemStatus = Schema.Literals(["pending", "running", "waiting"]);
@@ -413,7 +446,7 @@ export const ThreadTasksRowV1 = Schema.Union([
     ordinal: PositiveInt,
     queuePosition: Schema.optionalKey(Schema.NullOr(PositiveInt)),
     requestedAt: timestamp,
-    delivery: Schema.optionalKey(Schema.Literals(["start", "send", "steer"])),
+    delivery: optionalDetailLiterals(["start", "send", "steer"]),
   }),
   Schema.Struct({
     ...rowFields,
