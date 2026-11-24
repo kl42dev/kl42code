@@ -1,0 +1,429 @@
+{
+  "schemaVersion": 1,
+  "protocolVersion": 1,
+  "profileFormatVersion": 1,
+  "capability": "managed-responses-gateway-v1",
+  "cliVerb": ["auth-gateway", "managed"],
+  "targetModel": "anthropic/claude-opus-5-5",
+  "codexAlias": "claude-opus-5-5",
+  "oauth": {
+    "callbackPort": 54545,
+    "callbackPath": "/callback",
+    "redirectUri": "http://localhost:54545/callback",
+    "sampleAuthorizeUrl": "https://claude.ai/oauth/authorize?response_type=code&client_id=synthetic-client&redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&scope=user%3Ainference&code_challenge=synthetic-challenge-0123456789&code_challenge_method=S256&state=synthetic-state-01",
+    "sampleExpectedState": "synthetic-state-01"
+  },
+  "parentFrames": {
+    "hello": {
+      "type": "hello",
+      "protocolVersion": 1,
+      "profileFormatVersion": 1,
+      "capability": "managed-responses-gateway-v1",
+      "childGeneration": 1,
+      "profileId": "model-gateway-claude-omp-fixture",
+      "allowedModel": "anthropic/claude-opus-5-5"
+    },
+    "statusGet": {
+      "type": "status.get",
+      "childGeneration": 1,
+      "requestId": "req-status-1"
+    },
+    "authStartLocal": {
+      "type": "auth.start",
+      "childGeneration": 1,
+      "requestId": "req-auth-1",
+      "flowId": "flow-local-1",
+      "mode": "local-callback",
+      "callbackPort": 54545,
+      "timeoutMs": 300000
+    },
+    "authStartManual": {
+      "type": "auth.start",
+      "childGeneration": 1,
+      "requestId": "req-auth-2",
+      "flowId": "flow-manual-1",
+      "mode": "manual-only",
+      "timeoutMs": 300000
+    },
+    "authManualInput": {
+      "type": "auth.manual_input",
+      "childGeneration": 1,
+      "requestId": "req-manual-1",
+      "flowId": "flow-manual-1",
+      "code": "synthetic-auth-code-01",
+      "state": "synthetic-state-01"
+    },
+    "authCancel": {
+      "type": "auth.cancel",
+      "childGeneration": 1,
+      "requestId": "req-cancel-1",
+      "flowId": "flow-local-1"
+    },
+    "authSignOut": {
+      "type": "auth.sign_out",
+      "childGeneration": 1,
+      "requestId": "req-signout-1"
+    },
+    "exchangeStartSse": {
+      "type": "exchange.start",
+      "childGeneration": 1,
+      "exchangeId": "ex-sse-1",
+      "credentialGeneration": 2,
+      "lineageTag": "lineage-fixture-a",
+      "targetModel": "anthropic/claude-opus-5-5",
+      "stream": true,
+      "initialCredits": 16,
+      "headerDeadlineMs": 30000,
+      "idleDeadlineMs": 120000,
+      "body": {
+        "model": "anthropic/claude-opus-5-5",
+        "store": false,
+        "stream": true,
+        "instructions": "Be concise.",
+        "input": [
+          { "role": "user", "content": [{ "type": "input_text", "text": "Reply with 42." }] }
+        ],
+        "max_output_tokens": 1024
+      }
+    },
+    "exchangePull": {
+      "type": "exchange.pull",
+      "childGeneration": 1,
+      "exchangeId": "ex-sse-1",
+      "credits": 8
+    },
+    "exchangeCancel": {
+      "type": "exchange.cancel",
+      "childGeneration": 1,
+      "exchangeId": "ex-sse-1",
+      "reason": "client-disconnected"
+    },
+    "drain": {
+      "type": "drain",
+      "childGeneration": 1,
+      "requestId": "req-drain-1",
+      "reason": "maintenance"
+    }
+  },
+  "childFrames": {
+    "readySignedOut": {
+      "type": "ready",
+      "protocolVersion": 1,
+      "profileFormatVersion": 1,
+      "capability": "managed-responses-gateway-v1",
+      "childGeneration": 1,
+      "profileId": "model-gateway-claude-omp-fixture",
+      "runtimeVersion": "19.1.0-ws.900012.1",
+      "ompCommit": "1111111111111111111111111111111111111111",
+      "t3Commit": "2222222222222222222222222222222222222222",
+      "allowedModels": ["anthropic/claude-opus-5-5"],
+      "account": {
+        "credentialGeneration": 0,
+        "state": "signed-out",
+        "accountLabel": null,
+        "lineageTag": null,
+        "authorizedAt": null,
+        "estimatedExpiresAt": null,
+        "invalidatedReason": null,
+        "refresherActive": false
+      }
+    },
+    "startupErrorLeaseHeld": {
+      "type": "startup_error",
+      "childGeneration": 1,
+      "code": "profile-lease-held"
+    },
+    "statusResultSignedIn": {
+      "type": "status.result",
+      "childGeneration": 1,
+      "requestId": "req-status-1",
+      "account": {
+        "credentialGeneration": 2,
+        "state": "signed-in",
+        "accountLabel": "fixture@example.invalid (Fixture Org)",
+        "lineageTag": "lineage-fixture-a",
+        "authorizedAt": "2026-11-01T00:00:00.000Z",
+        "estimatedExpiresAt": "2026-12-01T00:00:00.000Z",
+        "invalidatedReason": null,
+        "refresherActive": true
+      }
+    },
+    "accountUpdatedInvalidated": {
+      "type": "account.updated",
+      "childGeneration": 1,
+      "account": {
+        "credentialGeneration": 3,
+        "state": "invalidated",
+        "accountLabel": "fixture@example.invalid (Fixture Org)",
+        "lineageTag": "lineage-fixture-a",
+        "authorizedAt": "2026-11-01T00:00:00.000Z",
+        "estimatedExpiresAt": "2026-12-01T00:00:00.000Z",
+        "invalidatedReason": "token-exchange-failed",
+        "refresherActive": false
+      }
+    },
+    "authAuthorizeLocal": {
+      "type": "auth.authorize",
+      "childGeneration": 1,
+      "requestId": "req-auth-1",
+      "flowId": "flow-local-1",
+      "authorizationUrl": "https://claude.ai/oauth/authorize?response_type=code&client_id=synthetic-client&redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&scope=user%3Ainference&code_challenge=synthetic-challenge-0123456789&code_challenge_method=S256&state=synthetic-state-01",
+      "redirectUri": "http://localhost:54545/callback",
+      "listenerBound": true,
+      "expiresAt": "2026-11-24T17:05:00.000Z"
+    },
+    "authCallbackClosed": {
+      "type": "auth.callback_closed",
+      "childGeneration": 1,
+      "flowId": "flow-local-1",
+      "port": 54545
+    },
+    "authVerifying": {
+      "type": "auth.verifying",
+      "childGeneration": 1,
+      "flowId": "flow-local-1"
+    },
+    "authCompleted": {
+      "type": "auth.completed",
+      "childGeneration": 1,
+      "flowId": "flow-local-1",
+      "account": {
+        "credentialGeneration": 2,
+        "state": "signed-in",
+        "accountLabel": "fixture@example.invalid (Fixture Org)",
+        "lineageTag": "lineage-fixture-a",
+        "authorizedAt": "2026-11-01T00:00:00.000Z",
+        "estimatedExpiresAt": "2026-12-01T00:00:00.000Z",
+        "invalidatedReason": null,
+        "refresherActive": true
+      }
+    },
+    "authFailedPortInUse": {
+      "type": "auth.failed",
+      "childGeneration": 1,
+      "flowId": "flow-local-1",
+      "code": "port-in-use",
+      "listenerClosed": true
+    },
+    "authManualInputAccepted": {
+      "type": "auth.manual_input_result",
+      "childGeneration": 1,
+      "requestId": "req-manual-1",
+      "flowId": "flow-manual-1",
+      "accepted": true
+    },
+    "authCancelResult": {
+      "type": "auth.cancel_result",
+      "childGeneration": 1,
+      "requestId": "req-cancel-1",
+      "flowId": "flow-local-1",
+      "cancelled": true,
+      "listenerClosed": true
+    },
+    "authSignOutResult": {
+      "type": "auth.sign_out_result",
+      "childGeneration": 1,
+      "requestId": "req-signout-1",
+      "account": {
+        "credentialGeneration": 4,
+        "state": "signed-out",
+        "accountLabel": null,
+        "lineageTag": null,
+        "authorizedAt": null,
+        "estimatedExpiresAt": null,
+        "invalidatedReason": null,
+        "refresherActive": false
+      }
+    },
+    "exchangeHeadersSse": {
+      "type": "exchange.headers",
+      "childGeneration": 1,
+      "exchangeId": "ex-sse-1",
+      "status": 200,
+      "contentType": "text/event-stream",
+      "attestedModel": "anthropic/claude-opus-5-5",
+      "credentialGeneration": 2
+    },
+    "exchangeSseDelta": {
+      "type": "exchange.sse",
+      "childGeneration": 1,
+      "exchangeId": "ex-sse-1",
+      "seq": 0,
+      "event": "response.output_text.delta",
+      "data": {
+        "type": "response.output_text.delta",
+        "output_index": 0,
+        "content_index": 0,
+        "delta": "42",
+        "sequence_number": 0
+      }
+    },
+    "exchangeEnd": {
+      "type": "exchange.end",
+      "childGeneration": 1,
+      "exchangeId": "ex-sse-1",
+      "attestedModel": "anthropic/claude-opus-5-5",
+      "terminal": {
+        "status": "completed",
+        "stopReason": "end-turn",
+        "usage": {
+          "inputTokens": 24,
+          "outputTokens": 4,
+          "cachedInputTokens": 8
+        }
+      }
+    },
+    "exchangeJson": {
+      "type": "exchange.json",
+      "childGeneration": 1,
+      "exchangeId": "ex-json-1",
+      "attestedModel": "anthropic/claude-opus-5-5",
+      "body": {
+        "id": "resp_fixture_1",
+        "object": "response",
+        "status": "completed",
+        "model": "anthropic/claude-opus-5-5",
+        "output": [
+          {
+            "id": "msg_fixture_1",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{ "type": "output_text", "text": "42" }]
+          }
+        ],
+        "usage": {
+          "input_tokens": 24,
+          "output_tokens": 4,
+          "input_tokens_details": { "cached_tokens": 8 }
+        }
+      },
+      "terminal": {
+        "status": "completed",
+        "stopReason": "end-turn",
+        "usage": {
+          "inputTokens": 24,
+          "outputTokens": 4,
+          "cachedInputTokens": 8
+        }
+      }
+    },
+    "exchangeErrorRateLimited": {
+      "type": "exchange.error",
+      "childGeneration": 1,
+      "exchangeId": "ex-sse-1",
+      "phase": "pre-headers",
+      "code": "rate-limited",
+      "status": 429,
+      "retryAfterSeconds": 30
+    },
+    "drainAck": {
+      "type": "drain.ack",
+      "childGeneration": 1,
+      "requestId": "req-drain-1",
+      "refreshPersisted": true,
+      "storeClosed": true,
+      "leaseReleased": true
+    }
+  },
+  "ownerRuntimeStatuses": {
+    "missing": {
+      "revision": 0,
+      "phase": "missing",
+      "activeVersion": null,
+      "previousVersion": null,
+      "canInstall": true,
+      "canUpdate": false,
+      "canRollback": false,
+      "canDeactivate": false,
+      "deactivateBlockedReason": "not-installed",
+      "managedCapabilitySupported": false,
+      "reason": "missing",
+      "message": "Install WS OMP on this environment to use the Claude subscription preset."
+    },
+    "readyFirstInstall": {
+      "revision": 1,
+      "phase": "ready",
+      "activeVersion": "19.1.0-ws.900012.1",
+      "previousVersion": null,
+      "canInstall": false,
+      "canUpdate": true,
+      "canRollback": false,
+      "canDeactivate": true,
+      "deactivateBlockedReason": null,
+      "managedCapabilitySupported": true,
+      "reason": null,
+      "message": null
+    },
+    "readyWithRollback": {
+      "revision": 2,
+      "phase": "ready",
+      "activeVersion": "19.1.0-ws.900012.2",
+      "previousVersion": "19.1.0-ws.900012.1",
+      "canInstall": false,
+      "canUpdate": true,
+      "canRollback": true,
+      "canDeactivate": false,
+      "deactivateBlockedReason": "has-previous-receipt",
+      "managedCapabilitySupported": true,
+      "reason": null,
+      "message": null
+    },
+    "readySharedDeactivateBlocked": {
+      "revision": 3,
+      "phase": "ready",
+      "activeVersion": "19.1.0-ws.900012.1",
+      "previousVersion": null,
+      "canInstall": false,
+      "canUpdate": true,
+      "canRollback": false,
+      "canDeactivate": false,
+      "deactivateBlockedReason": "shared-with-omp-instance",
+      "managedCapabilitySupported": true,
+      "reason": null,
+      "message": null
+    },
+    "incompatible": {
+      "revision": 4,
+      "phase": "incompatible",
+      "activeVersion": "19.1.0-ws.900010.1",
+      "previousVersion": "19.1.0-ws.900012.1",
+      "canInstall": false,
+      "canUpdate": true,
+      "canRollback": true,
+      "canDeactivate": false,
+      "deactivateBlockedReason": "has-previous-receipt",
+      "managedCapabilitySupported": false,
+      "reason": "incompatible-runtime",
+      "message": "This WS OMP version cannot run the Claude subscription preset"
+    },
+    "changing": {
+      "revision": 5,
+      "phase": "changing",
+      "activeVersion": "19.1.0-ws.900012.1",
+      "previousVersion": null,
+      "canInstall": false,
+      "canUpdate": false,
+      "canRollback": false,
+      "canDeactivate": false,
+      "deactivateBlockedReason": "busy",
+      "managedCapabilitySupported": false,
+      "reason": "changing",
+      "message": "WS OMP runtime maintenance is in progress."
+    },
+    "hostUnsupported": {
+      "revision": 0,
+      "phase": "host-unsupported",
+      "activeVersion": null,
+      "previousVersion": null,
+      "canInstall": false,
+      "canUpdate": false,
+      "canRollback": false,
+      "canDeactivate": false,
+      "deactivateBlockedReason": "host-unsupported",
+      "managedCapabilitySupported": false,
+      "reason": "host-unsupported",
+      "message": "Install Python 3.12+ and authenticated GitHub CLI on this environment to manage WS OMP."
+    }
+  }
+}
