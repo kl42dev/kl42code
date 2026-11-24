@@ -30,7 +30,7 @@ import { makeCodingExecution } from "./codingTools.ts";
 import { serveHost } from "./main.ts";
 import { acquireHostOwnership } from "./ownership.ts";
 import { makeSessionProtocol } from "./sessionProtocol.ts";
-import { makeNativeSessions } from "./sessions.ts";
+import { makeNativeSessions, verifiesCurrentRunOnlyWriter } from "./sessions.ts";
 
 const live = it.live.skipIf(!hostSupported || process.env.T3_TEST_PI_DURABLE_REPLAY_ONLY === "1");
 const localStorage = it.live.skipIf(!hostSupported);
@@ -474,6 +474,7 @@ localStorage(
         },
       });
       const descriptor = { instanceModels: false, acknowledgeBoundStop: false };
+      expect(verifiesCurrentRunOnlyWriter(owner.record.runtime)).toBe(true);
       const closed = Promise.withResolvers<void>();
       let response: unknown;
       const peer: JsonlPeer = {

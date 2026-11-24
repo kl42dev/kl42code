@@ -13,6 +13,8 @@ import { makeInstructionStaging } from "./instructions.ts";
 import type { NativeFeed } from "./nativeState.ts";
 import { makeNativeSessions, type NativeRuntime } from "./sessions.ts";
 
+export { verifiesCurrentRunOnlyWriter } from "./sessions.ts";
+
 type Owner = Parameters<typeof makeNativeSessions>[0];
 type Subscription = {
   binding: PiDurableBinding;

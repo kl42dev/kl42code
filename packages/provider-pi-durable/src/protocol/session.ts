@@ -1,4 +1,5 @@
 import type { PiDurableVersionOffer } from "@t3tools/contracts/piDurableHost";
+import pin from "../../runtime/pin.json" with { type: "json" };
 
 import { V1_OFFER } from "./management.ts";
 
@@ -17,6 +18,7 @@ export const NATIVE_SESSIONS_FEATURE = "native-sessions";
 export const TURN_DELIVERY_FEATURE = "turn-delivery";
 export const ADMISSION_FINGERPRINTS_FEATURE = "admission-fingerprints";
 export const DURABLE_DELIVERY_FEATURE = "durable-delivery-v1";
+export const CURRENT_RUN_ONLY_FEATURE = pin.currentRunOnly.feature;
 export const NATIVE_SESSION_OFFER: PiDurableVersionOffer = {
   ...V1_OFFER,
   data: [
@@ -55,6 +57,7 @@ export const PI_DURABLE_CODING_OFFER: PiDurableVersionOffer = {
         BOUND_STOP_ACK_FEATURE,
         ADMISSION_FINGERPRINTS_FEATURE,
         DURABLE_DELIVERY_FEATURE,
+        CURRENT_RUN_ONLY_FEATURE,
       ],
     },
   ],

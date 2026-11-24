@@ -212,14 +212,19 @@ function workCounts(graph: TaskGraph): PiDurableWorkCounts {
   return counts;
 }
 
-export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
-  const { context, options } = runtime;
-  const writer = owner.record.runtime;
-  const currentRunOnly =
+export function verifiesCurrentRunOnlyWriter(writer: Owner["record"]["runtime"]) {
+  return (
     writer.storage.format === pin.protocol.storage.format &&
     writer.storage.writer === pin.currentRunOnly.writer &&
     writer.piDurableVersion === pin.libraries["@earendil-works/pi-durable"] &&
-    Reflect.get(NativeLibrary, "T3_CURRENT_RUN_ONLY") === pin.currentRunOnly.writer;
+    Reflect.get(NativeLibrary, "T3_CURRENT_RUN_ONLY") === pin.currentRunOnly.writer
+  );
+}
+
+export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
+  const { context, options } = runtime;
+  const writer = owner.record.runtime;
+  const currentRunOnly = verifiesCurrentRunOnlyWriter(writer);
   const slots = new Map<string, Slot>();
   const listeners = new Set<() => void>();
   let closing: Promise<void> | undefined;

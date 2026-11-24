@@ -40,6 +40,7 @@ import {
 } from "../protocol/peer.ts";
 import {
   BOUND_STOP_ACK_FEATURE,
+  CURRENT_RUN_ONLY_FEATURE,
   INSTANCE_MODELS_FEATURE,
   NATIVE_SESSIONS_FEATURE,
   NATIVE_SESSION_OFFER,
@@ -81,7 +82,7 @@ export async function serveHost(
   input: HostLaunchInput,
   {
     native,
-    offer = native === undefined
+    offer: requestedOffer = native === undefined
       ? V1_OFFER
       : native.configuration === undefined
         ? NATIVE_SESSION_OFFER
@@ -90,6 +91,16 @@ export async function serveHost(
   }: { offer?: PiDurableVersionOffer; work?: HostWork; native?: NativeRuntime } = {},
 ) {
   const nativeModule = native === undefined ? undefined : await import("./sessionProtocol.ts");
+  const verifiedWriter = nativeModule?.verifiesCurrentRunOnlyWriter(input.runtime) === true;
+  const offer = verifiedWriter
+    ? requestedOffer
+    : {
+        ...requestedOffer,
+        data: requestedOffer.data.map((version) => ({
+          ...version,
+          features: version.features.filter((feature) => feature !== CURRENT_RUN_ONLY_FEATURE),
+        })),
+      };
   const ownership = acquireHostOwnership(input, offer);
   const { paths, record, key } = ownership;
   const nativeProtocol =
@@ -299,6 +310,7 @@ export async function serveHost(
             ? nativeProtocol?.controller(peer, {
                 instanceModels: features.includes(INSTANCE_MODELS_FEATURE),
                 acknowledgeBoundStop: features.includes(BOUND_STOP_ACK_FEATURE),
+                currentRunOnly: features.includes(CURRENT_RUN_ONLY_FEATURE),
               })
             : undefined,
         };

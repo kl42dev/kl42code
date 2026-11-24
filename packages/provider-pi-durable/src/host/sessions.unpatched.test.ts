@@ -10,7 +10,7 @@ import {
   nativeStorageOwner,
   offlineRuntime,
 } from "../testkit/nativeFixture.ts";
-import { makeNativeSessions } from "./sessions.ts";
+import { makeNativeSessions, verifiesCurrentRunOnlyWriter } from "./sessions.ts";
 
 vi.mock("@earendil-works/pi-durable", async (load) => ({
   ...(await load<typeof import("@earendil-works/pi-durable")>()),
@@ -27,6 +27,7 @@ it.live.skipIf(!hostSupported)("rejects a patched writer claim without the nativ
         storage: { format: pin.protocol.storage.format, writer: pin.currentRunOnly.writer },
       },
     });
+    expect(verifiesCurrentRunOnlyWriter(owner.record.runtime)).toBe(false);
     const sessions = makeNativeSessions(owner, await offlineRuntime([]));
     try {
       await expect(sessions.create(fixtureStorageId)).rejects.toMatchObject({
