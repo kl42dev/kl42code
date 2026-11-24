@@ -20,7 +20,7 @@ import type {
 } from "@t3tools/contracts/piDurableHost";
 
 import { historyEntry, jsonBytes, taskOutcome } from "./history.ts";
-import { NativeBindings, publicReceipt } from "./nativeBinding.ts";
+import { isDeliveryBookkeeping, NativeBindings, publicReceipt } from "./nativeBinding.ts";
 import type { NativeSession } from "./sessions.ts";
 
 const MAX_REPLAY_FRAMES = 32;
@@ -156,7 +156,12 @@ async function restoreReceipts({ harness, conversation, context }: NativeSession
     for (const input of admitted) {
       if (input === undefined) continue;
       const record = await tx.submission(input.submissionId);
-      if (record !== undefined) receipts.push(publicReceipt(record));
+      if (record !== undefined) {
+        receipts.push({
+          ...publicReceipt(record),
+          deliveryId: input.admission.identity.deliveryId,
+        });
+      }
     }
     return receipts;
   }, context);
@@ -407,11 +412,7 @@ export async function makeNativeFeed(
         captured.high = Math.max(captured.high, change.value.id);
         relevant = true;
       } else if (change.type === "submission" && change.value.conversationId === id) {
-        if (
-          change.value.type === "write" &&
-          change.value.requestId?.startsWith("t3:steer-receipt:")
-        )
-          continue;
+        if (isDeliveryBookkeeping(change.value)) continue;
         remember(captured.receipts, change.value.id, publicReceipt(change.value));
       } else if (change.type === "task" && change.value.conversationId === id) {
         const task = change.value;

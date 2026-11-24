@@ -31,6 +31,7 @@ import {
   type PiDurableInput,
   type PiDurableMaintenanceInput,
   type PiDurableProtectedSteer,
+  type PiDurableSteerSeal,
   type PiDurableWorkCounts,
 } from "@t3tools/contracts/piDurableHost";
 import * as Schema from "effect/Schema";
@@ -658,10 +659,14 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
       policy?: PiDurableExecutionPolicy,
       instructions?: InstructionRevision,
       attachedMessageDigest?: string,
+      steerSeal?: PiDurableSteerSeal,
     ) =>
       use(
         binding,
         async ({ conversation, harness, instanceId }, storage) => {
+          if (steerSeal !== undefined && !currentRunOnly) {
+            throw new HostError({ code: "unsupported-operation" });
+          }
           const fingerprint = admissionFingerprint(instanceId, binding, input);
           const attachedMessageFingerprint =
             attachedMessageDigest === undefined
@@ -720,6 +725,7 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
               () => authorizeAdmission(model),
               content,
               instructions,
+              steerSeal === undefined ? undefined : { binding, steerSeal },
             );
             if (admitted && input.model !== undefined) {
               await configure(tx, conversation.id, { model: input.model });

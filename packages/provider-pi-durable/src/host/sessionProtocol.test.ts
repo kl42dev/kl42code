@@ -464,6 +464,7 @@ localStorage(
           secondEntered.resolve();
           return secondAnswer.promise;
         },
+        "A locally sealed follow-up answered.",
       ]);
       const owner = nativeStorageOwner({
         ...home.input,
@@ -526,6 +527,30 @@ localStorage(
         expect(await request("submit-protected-steer", { binding, steer })).toMatchObject({
           proof: { kind: "admission", receipt: { status: "queued" } },
         });
+        const linkedStart = {
+          ...start,
+          identity: {
+            deliveryId: "separate-start-effect",
+            runId: "follow-up-run",
+            attemptId: "follow-up-attempt",
+            providerTurnId: "follow-up-turn",
+            messageId: steer.identity.messageId,
+          },
+          text: "Edited queued input.",
+        };
+        const localSeal = {
+          version: 1,
+          kind: "steer-seal",
+          reason: "never-authorized",
+          revision: 1,
+          identity: steer.identity,
+          binding,
+          fingerprint: protectedSteerFingerprint(owner.record.instanceId, binding, steer),
+          linkedStartKey: piDurableLinkedStartKey(steer.identity.deliveryId),
+        };
+        await expect(
+          request("submit-linked-start", { binding, input: linkedStart, steerSeal: localSeal }),
+        ).rejects.toMatchObject({ code: "admission-conflict" });
         firstAnswer.resolve("First root answered.");
         await protocol.work.withSession(binding, ({ conversation, context }) =>
           conversation.waitForIdle(context),
@@ -543,6 +568,9 @@ localStorage(
             linkedStartKey: piDurableLinkedStartKey(steer.identity.deliveryId),
           },
         });
+        if (sealed.method !== "lookup-protected-steer" || sealed.proof?.kind !== "steer-seal") {
+          throw new Error("Expected the original native seal");
+        }
         await protocol.work.interruptAndClose();
         protocol = makeSessionProtocol(owner, runtime);
         await request("open", { binding });
@@ -556,20 +584,39 @@ localStorage(
         ).toMatchObject({
           proof: { kind: "steer-seal", reason: "idle" },
         });
-        await request("submit", {
-          binding,
-          input: {
-            ...start,
-            identity: {
-              deliveryId: "foreign-start",
-              runId: "foreign-run",
-              attemptId: "foreign-attempt",
-              providerTurnId: "foreign-turn",
-              messageId: "foreign-message",
-            },
-          },
-        });
+        const linked = { binding, input: linkedStart, steerSeal: sealed.proof };
+        const accepted = await request("submit-linked-start", linked);
         await secondEntered.promise;
+        expect(await request("submit-linked-start", linked)).toEqual(accepted);
+        const observed = await protocol.work.observe(binding);
+        try {
+          expect(observed.feed.subscribe()).toMatchObject({
+            status: "snapshot",
+            receipts: expect.arrayContaining([
+              expect.objectContaining({ deliveryId: linkedStart.identity.deliveryId }),
+            ]),
+          });
+        } finally {
+          await observed.release();
+        }
+        await expect(
+          request("submit-linked-start", {
+            ...linked,
+            input: {
+              ...linkedStart,
+              identity: { ...linkedStart.identity, deliveryId: "competing-start-effect" },
+            },
+          }),
+        ).rejects.toMatchObject({ code: "admission-conflict" });
+        expect(
+          await request("lookup-admission", {
+            binding,
+            deliveryId: linkedStart.identity.deliveryId,
+            fingerprint: admissionFingerprint(owner.record.instanceId, binding, linkedStart),
+          }),
+        ).toMatchObject({
+          receipt: { identity: linkedStart.identity, deliveryId: linkedStart.identity.deliveryId },
+        });
         const foreign = late("foreign-steer");
         expect(await request("submit-protected-steer", { binding, steer: foreign })).toMatchObject({
           proof: { kind: "steer-seal", reason: "foreign-owner" },
@@ -585,7 +632,41 @@ localStorage(
         await protocol.work.withSession(binding, ({ conversation, context }) =>
           conversation.waitForIdle(context),
         );
-        expect(runtime.calls()).toBe(2);
+        const localSteer = late("local-steer");
+        const neverAuthorized = {
+          ...localSeal,
+          identity: localSteer.identity,
+          fingerprint: protectedSteerFingerprint(owner.record.instanceId, binding, localSteer),
+          linkedStartKey: piDurableLinkedStartKey(localSteer.identity.deliveryId),
+        };
+        const localStart = {
+          ...linkedStart,
+          identity: {
+            deliveryId: "local-start-effect",
+            runId: "local-start-run",
+            attemptId: "local-start-attempt",
+            providerTurnId: "local-start-turn",
+            messageId: localSteer.identity.messageId,
+          },
+        };
+        expect(
+          await request("submit-linked-start", {
+            binding,
+            input: localStart,
+            steerSeal: neverAuthorized,
+          }),
+        ).toMatchObject({ receipt: { identity: localStart.identity } });
+        await protocol.work.withSession(binding, ({ conversation, context }) =>
+          conversation.waitForIdle(context),
+        );
+        expect(
+          await request("lookup-protected-steer", {
+            binding,
+            deliveryId: localSteer.identity.deliveryId,
+            fingerprint: neverAuthorized.fingerprint,
+          }),
+        ).toMatchObject({ proof: neverAuthorized });
+        expect(runtime.calls()).toBe(3);
       } finally {
         firstAnswer.resolve("Fixture cleanup.");
         secondAnswer.resolve("Fixture cleanup.");

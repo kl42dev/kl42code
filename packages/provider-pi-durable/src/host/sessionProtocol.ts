@@ -230,7 +230,8 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
               ),
             };
           }
-          case "submit": {
+          case "submit":
+          case "submit-linked-start": {
             const {
               binding,
               input,
@@ -239,15 +240,18 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
               instructionRevision,
               attachedMessageDigest,
             } = command.body;
+            const steerSeal =
+              command.method === "submit-linked-start" ? command.body.steerSeal : undefined;
             const receipt = await sessions.submit(
               binding,
               input,
-              guard,
+              steerSeal === undefined ? guard : protectedSteerGuard,
               admission,
               () => authorizeModel(modelRevision),
               policy,
               instructions.get(binding, instructionRevision),
               attachedMessageDigest,
+              steerSeal,
             );
             if (input.mode === "start" && instructionRevision !== undefined) {
               instructions.release(binding, instructionRevision);

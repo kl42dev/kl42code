@@ -709,6 +709,15 @@ export const PiDurableSessionCommand = Schema.Union([
     attachedMessageDigest: Schema.optionalKey(Digest),
     instructionRevision: Schema.optionalKey(UUID),
   }),
+  command("submit-linked-start", {
+    ...bindingField,
+    ...modelRevision,
+    ...policy,
+    input: Schema.Struct({ ...PiDurableInput.fields, mode: Schema.Literal("start") }),
+    steerSeal: PiDurableSteerSeal,
+    attachedMessageDigest: Schema.optionalKey(Digest),
+    instructionRevision: Schema.optionalKey(UUID),
+  }),
   command("lookup-admission", { ...bindingField, deliveryId: DeliveryId, fingerprint: Digest }),
   command("submit-protected-steer", {
     ...bindingField,
@@ -786,6 +795,7 @@ const SessionResult = Schema.Union([
   result("lookup-decision", { outcome: PiDurableDecisionResult }),
   result("deliver-decision", { outcome: PiDurableDecisionResult }),
   result("submit", { receipt: Admission }),
+  result("submit-linked-start", { receipt: Admission }),
   result("lookup-admission", { receipt: Schema.NullOr(Admission) }),
   result("submit-protected-steer", { proof: PiDurableDeliveryProof }),
   result("lookup-protected-steer", { proof: Schema.NullOr(PiDurableDeliveryProof) }),
