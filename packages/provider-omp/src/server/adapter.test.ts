@@ -726,6 +726,78 @@ describe("OmpAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect(
+    "keeps a qualified OMP runtime on baseline launch args and zero get_settings RPCs without a policy",
+    () =>
+      Effect.gen(function* () {
+        const baselineFake = yield* makeFakeOmp;
+        setContextWindow(baselineFake, 120_000);
+        const baselineAdapter = yield* makeAdapter(baselineFake);
+        yield* baselineAdapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          continuationGeneration: contextGeneration,
+          modelSelection: contextSelection,
+          runtimePolicy,
+        });
+
+        const fake = yield* makeFakeOmp;
+        setContextWindow(fake, 120_000);
+        fake.setCompactionSettings({ ...contextSettings });
+        const adapter = yield* makeAdapter(fake, "", fixtureContextCapability);
+        const runtime = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          continuationGeneration: contextGeneration,
+          modelSelection: contextSelection,
+          runtimePolicy,
+        });
+        const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* runtime.events.pipe(
+          Stream.runForEach((event) => Queue.offer(emitted, event)),
+          Effect.forkScoped,
+        );
+        const thread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: contextSelection,
+          runtimePolicy,
+        });
+        assert.deepEqual(fake.launchArgs[0], baselineFake.launchArgs[0]);
+        assert.isUndefined(thread.contextPolicyBinding);
+        yield* startTurn(
+          runtime,
+          thread,
+          contextSelection.model,
+          [],
+          "Hello without policy",
+          contextSelection,
+        );
+        const seenCommands: string[] = [];
+        while (true) {
+          const request = yield* fake.takeRequest(
+            "set_ask_dialog",
+            "set_subagent_subscription",
+            "get_state",
+            "get_available_models",
+            "get_entries",
+            "get_settings",
+            "set_model",
+            "set_session_name",
+            "prompt",
+          );
+          const type = String(request["type"]);
+          seenCommands.push(type);
+          if (type === "prompt") break;
+        }
+        assert.notInclude(seenCommands, "get_settings");
+        yield* fake.emit({ type: "prompt_result", status: "completed", sessionSettled: true });
+        while ((yield* Queue.take(emitted)).type !== "turn.terminal") {
+          // Wait for the turn to settle before checking idle reopen eligibility.
+        }
+        assert.isTrue(yield* runtime.contextPolicyReopen!.isIdle);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect.each([
     ["unsettled native work", { isSettled: false }, [], false, false],
     ["active compaction", { isCompacting: true }, [], false, false],

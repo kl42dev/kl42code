@@ -1158,6 +1158,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         const nativeThreadId = providerThread.nativeThreadRef?.nativeId;
         if (
           !policyQualified ||
+          policy === undefined ||
           generation === undefined ||
           nativeThreadId == null ||
           nativeSessionId === undefined ||
@@ -1167,8 +1168,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           return undefined;
         const sessionId = nativeSessionId;
         const settings = yield* readPolicySettings();
-        if (policy === undefined || sessionId !== nativeSessionId || closed || runtimeRetired)
-          return undefined;
+        if (sessionId !== nativeSessionId || closed || runtimeRetired) return undefined;
 
         const modelSelection = policy.basis.modelSelection;
         const latestState =
@@ -1316,7 +1316,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             owner?.providerThread.appThreadId !== input.threadId ||
             nativeId == null ||
             sessionId === undefined ||
-            quietMaintenance !== true ||
+            quietMaintenance === false ||
             !locallyIdle()
           )
             return false;
@@ -4687,7 +4687,10 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             );
             const requestedPolicy = turnInput.contextPolicy ?? admittedPolicy;
             const priorThread = state.providerThread;
-            const binding = yield* readPolicyBinding(priorThread, requestedPolicy, todoState);
+            const binding =
+              requestedPolicy === undefined && priorThread.contextPolicyBinding === undefined
+                ? undefined
+                : yield* readPolicyBinding(priorThread, requestedPolicy, todoState);
             const startedAt = yield* DateTime.now;
             const syntheticNativeTurnId = `${state.providerThread.id}:attempt:${turnInput.attemptId}`;
             const providerTurn: OrchestrationV2ProviderTurn = {
