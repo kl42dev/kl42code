@@ -86,6 +86,8 @@ import { PENDING_ATTACHMENT_THREAD_SEGMENT } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import { resolveRootCliCommand } from "../cli/invocation.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as ModelGateway from "../gateway/ModelGateway.ts";
+import { previewPortRefusal } from "../gateway/ModelGatewayPreviewPort.ts";
 import * as PreviewAutomationBroker from "../mcp/PreviewAutomationBroker.ts";
 import * as DesktopBrowserChannel from "./DesktopBrowserChannel.ts";
 import * as PreviewAgentActivity from "./PreviewAgentActivity.ts";
@@ -578,6 +580,7 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const host = { platform: yield* HostProcess.Platform, arch: yield* HostProcess.Architecture };
   const manager = yield* PreviewManager.PreviewManager;
+  const gateway = yield* ModelGateway.ModelGateway;
   const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const previewBrowser = yield* PreviewBrowser.PreviewBrowser;
@@ -761,6 +764,21 @@ const make = Effect.gen(function* () {
         tab.lastReport = input;
         runFork(manager.reportStatus(input).pipe(Effect.ignore));
       });
+  };
+
+  const refuseTabNavigation = (tab: ServerTab, url: string) => {
+    const refused = previewPortRefusal(gateway, url);
+    if (!refused) return undefined;
+    const failure = {
+      url: new URL(url).origin,
+      code: -20, // Chromium ERR_BLOCKED_BY_CLIENT
+      description: refused.message,
+    };
+    tab.loading = false;
+    tab.pendingInitialRequestUrl = null;
+    tab.loadError = failure;
+    report(tab, { _tag: "LoadFailed", title: "", ...failure });
+    return refused;
   };
 
   const reportLoaded = async (tab: ServerTab) => {
@@ -1389,13 +1407,15 @@ const make = Effect.gen(function* () {
       if (initialUrl) initialUrl.hash = "";
       tab.pendingInitialRequestUrl = initialUrl?.href ?? null;
       const options = { waitUntil: "commit", timeout: NAVIGATION_TIMEOUT_MS } as const;
-      tab.initialNavigation = (
-        (desktop || adopted) && page.url() === snapshot.navStatus.url
-          ? page.reload(options)
-          : page.goto(snapshot.navStatus.url, options)
-      ).then(constVoid, (cause: unknown) => {
-        throw ServerBrowserPage.toOperationError(cause, NAVIGATION_TIMEOUT_MS);
-      });
+      const refused = refuseTabNavigation(tab, snapshot.navStatus.url);
+      tab.initialNavigation = refused
+        ? Promise.reject(refused)
+        : ((desktop || adopted) && page.url() === snapshot.navStatus.url
+            ? page.reload(options)
+            : page.goto(snapshot.navStatus.url, options)
+          ).then(constVoid, (cause: unknown) => {
+            throw ServerBrowserPage.toOperationError(cause, NAVIGATION_TIMEOUT_MS);
+          });
 
       if (tab.control.agentId !== null) tab.control.track(tab.initialNavigation);
       else void tab.initialNavigation.catch(constVoid);
@@ -2195,6 +2215,8 @@ const make = Effect.gen(function* () {
     const startedAt = performance.now();
     const remaining = () => Math.max(1, timeout - (performance.now() - startedAt));
     await leaveBusyPage(tab, tab.cdp, timeout / 2);
+    const refused = previewPortRefusal(gateway, url);
+    if (refused) throw refused;
     const navigation = tab.page.goto(url, { timeout: remaining(), waitUntil: "commit" });
     if (readiness === "none") {
       tab.control.track(navigation);
@@ -2558,6 +2580,10 @@ const make = Effect.gen(function* () {
           });
         const open = input as PreviewAutomationOpenInput;
         const url = open.url === undefined ? undefined : normalizePreviewUrl(open.url);
+        if (url !== undefined) {
+          const refused = previewPortRefusal(gateway, url);
+          if (refused) throw refused;
+        }
         const reuse = open.reuseExistingTab ?? true;
         if (
           reuse &&
@@ -3167,6 +3193,7 @@ const make = Effect.gen(function* () {
           const url = normalizePreviewUrl(message.url);
           tab.pendingInitialRequestUrl = null;
           await leaveBusyPage(tab, session);
+          if (refuseTabNavigation(tab, url)) return;
           tab.control.trackUntilHandoff(tab.page.goto(url, VIEWER_NAVIGATION_OPTIONS));
         }
         return;
@@ -3190,12 +3217,13 @@ const make = Effect.gen(function* () {
       case "reload":
         tab.pendingInitialRequestUrl = null;
         if (tab.crash) {
-          tab.control.trackUntilHandoff(
-            tab.page.goto(tab.crashedUrl ?? tab.crash.url, VIEWER_NAVIGATION_OPTIONS),
-          );
+          const url = tab.crashedUrl ?? tab.crash.url;
+          if (refuseTabNavigation(tab, url)) return;
+          tab.control.trackUntilHandoff(tab.page.goto(url, VIEWER_NAVIGATION_OPTIONS));
           return;
         }
         await leaveBusyPage(tab, session);
+        if (refuseTabNavigation(tab, tab.page.url())) return;
         if (message.ignoreCache === true) {
           await session.send("Page.reload", { ignoreCache: true });
           return;

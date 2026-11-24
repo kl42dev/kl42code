@@ -29,6 +29,9 @@ import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 import { PreviewControlRequiredError } from "@t3tools/contracts";
 
+import * as ModelGateway from "../gateway/ModelGateway.ts";
+import { previewPortRefusal } from "../gateway/ModelGatewayPreviewPort.ts";
+
 export class PreviewManager extends Context.Service<
   PreviewManager,
   {
@@ -128,6 +131,7 @@ const currentIsoTimestamp = DateTime.now.pipe(Effect.map(DateTime.formatIso));
 /** @public */
 export const make = Effect.gen(function* PreviewManagerMake() {
   const random = yield* SecureRandom.SecureRandom;
+  const gateway = yield* ModelGateway.ModelGateway;
   const serverEpoch = yield* random.uuidV4();
   const stateRef = yield* SynchronizedRef.make<ManagerState>(initialState);
   const eventsPubSub = yield* PubSub.unbounded<PreviewEvent>();
@@ -191,15 +195,26 @@ export const make = Effect.gen(function* PreviewManagerMake() {
   const open: PreviewManager["Service"]["open"] = Effect.fn("PreviewManager.open")(
     function* (input) {
       const runtime = input.runtime;
+      let url: string | undefined;
+      if (input.url) {
+        url = yield* normalizeUrl(input.url);
+        const refused = runtime === "server" && previewPortRefusal(gateway, url);
+        if (refused) {
+          return yield* new PreviewInvalidUrlError({
+            inputLength: input.url.length,
+            reason: "unexpected",
+            refusedPort: refused.port,
+            cause: refused,
+          });
+        }
+      }
       // Persisted client surfaces must not bind to a different tab after a server restart.
       const tabId = `${newPreviewTabId()}${runtime === "server" ? `_${serverEpoch}` : ""}`;
       const updatedAt = yield* currentIsoTimestamp;
       const snapshot: PreviewSessionSnapshot = {
         threadId: input.threadId,
         tabId,
-        navStatus: input.url
-          ? { _tag: "Loading", url: yield* normalizeUrl(input.url), title: "" }
-          : { _tag: "Idle" },
+        navStatus: url ? { _tag: "Loading", url, title: "" } : { _tag: "Idle" },
         canGoBack: false,
         canGoForward: false,
         viewport: input.viewport ?? FILL_PREVIEW_VIEWPORT,

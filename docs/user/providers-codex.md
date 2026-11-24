@@ -52,6 +52,20 @@ Changes take effect the next time a Codex session starts. **Clear credential**
 keeps the URL. **Clear endpoint** removes the URL and saved credential so
 Codex uses its usual routing with the current isolation setting.
 
+## Use Kimi or GLM with Codex
+
+In **Settings > Providers**, choose the environment that runs Codex and select
+**Add gateway preset**. Choose Codex and Kimi or GLM. Enter the vendor's coding
+plan key if needed, then add the preset and select it in the model picker.
+The preset uses text and tools with the vendor's default reasoning. Images
+and app-generated text such as thread titles are unavailable.
+
+T3 Code stores one key per vendor on the selected environment. An agent with
+full access on that machine can reach the keys. Clearing a vendor's key stops
+all of its presets there. Removing a preset keeps its thread history and the
+shared key. After removing the vendor's last preset, you can still choose
+**Clear key** under that vendor in **Gateway presets**.
+
 ## Allow more time for provider checks
 
 If an authenticated Codex installation reports “Timed out while checking Codex

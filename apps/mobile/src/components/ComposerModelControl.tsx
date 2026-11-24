@@ -1,4 +1,9 @@
-import type { ModelSelection, ProviderDriverKind } from "@t3tools/contracts";
+import {
+  isModelGatewayInstanceId,
+  type ModelSelection,
+  type ProviderDriverKind,
+} from "@t3tools/contracts";
+import { gatewayImagesUnavailableMessage } from "@t3tools/client-runtime/model-gateway-settings";
 import { useGT, useMessages } from "gt-react-native";
 import {
   buildTraitsTriggerDisplay,
@@ -52,6 +57,10 @@ export function ComposerModelControl(props: {
       })
     : null;
   const shortLabel = props.modelOption?.shortName ?? label;
+  const gateway = props.selection !== null && isModelGatewayInstanceId(props.selection.instanceId);
+  const gatewayDetail = gateway
+    ? props.modelOption?.subtitle || m(gatewayImagesUnavailableMessage)
+    : undefined;
   return (
     <ComposerInlineControl
       accessibilityLabel={[
@@ -62,6 +71,8 @@ export function ComposerModelControl(props: {
       ]
         .filter(Boolean)
         .join(", ")}
+      accessibilityHint={gatewayDetail}
+      {...(gateway && props.modelOption?.isUnavailable ? { tone: "warning" } : {})}
       size={props.size}
       disabled={props.disabled}
       emphasized

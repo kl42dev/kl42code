@@ -24,6 +24,10 @@ export interface CodexEffectiveRuntime {
   readonly config: CodexSettings;
   readonly environment: NodeJS.ProcessEnv;
   readonly revision: string;
+  readonly gatewayGrant?: {
+    readonly revoked: Effect.Effect<void>;
+    readonly release: Effect.Effect<void>;
+  };
 }
 const decodeSettings = Schema.decodeSync(CodexSettings);
 const managedCodexLaunchArgs = (command: string, args: ReadonlyArray<string>) =>

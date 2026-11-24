@@ -1607,6 +1607,7 @@ export interface CodexAppServerClientFactoryShape {
     readonly providerSessionId: OrchestrationV2ProviderSession["id"];
     readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
     readonly settings: CodexSettings;
+    readonly gatewayGrant?: CodexEffectiveRuntime["gatewayGrant"];
     readonly environment: NodeJS.ProcessEnv;
   }) => Effect.Effect<
     CodexClient.CodexAppServerClient["Service"],
@@ -1947,7 +1948,12 @@ export const layerAppServerClientFactory: Layer.Layer<
         const command = yield* makeCodexAppServerSpawnCommand({
           command: input.settings.binaryPath || "codex",
           args: codexAppServerArgs(
-            resolveCodexLaunchArgs(input.settings.launchArgs, input.environment, input.settings),
+            resolveCodexLaunchArgs(
+              input.settings.launchArgs,
+              input.environment,
+              input.settings,
+              input.gatewayGrant === undefined ? undefined : true,
+            ),
           ),
           env: environment,
           threadId: input.threadId,
@@ -1963,6 +1969,15 @@ export const layerAppServerClientFactory: Layer.Layer<
               }),
           ),
         );
+        if (input.gatewayGrant !== undefined) {
+          yield* Effect.raceFirst(
+            handle.exitCode.pipe(Effect.ignore),
+            input.gatewayGrant.revoked.pipe(Effect.andThen(handle.kill().pipe(Effect.ignore))),
+          ).pipe(
+            Effect.ensuring(input.gatewayGrant.release),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+        }
         // Its shells carry each thread's T3CODE_THREAD_ID, so port discovery reads listeners' threads.
         yield* Effect.acquireRelease(Effect.sync(portDiscovery.trackAgent), (release) =>
           Effect.sync(release),
@@ -2155,6 +2170,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           providerSessionId: input.providerSessionId,
           runtimePolicy: input.runtimePolicy,
           settings,
+          ...(resolvedRuntime?.gatewayGrant === undefined
+            ? {}
+            : { gatewayGrant: resolvedRuntime.gatewayGrant }),
           environment: resolvedRuntime?.environment ?? adapterOptions.environment,
         });
         const codexZone = codexTimeZone(resolvedRuntime?.environment ?? adapterOptions.environment);

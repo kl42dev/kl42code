@@ -2,6 +2,7 @@ import { RegistryContext } from "@effect/atom-react";
 import {
   DEFAULT_UNIFIED_SETTINGS,
   EnvironmentId,
+  MODEL_GATEWAY_DRIVER,
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderAuthState,
@@ -250,6 +251,45 @@ async function setup() {
 }
 
 describe("EnvironmentProviderSettings routing", () => {
+  it("opens the existing provider card from a preset in its vendor section", async () => {
+    await setup();
+    const instanceId = ProviderInstanceId.make("model-gateway-fixture");
+    state.settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: {
+        [instanceId]: {
+          driver: MODEL_GATEWAY_DRIVER,
+          displayName: "Codex · Kimi",
+          enabled: true,
+          config: { version: 1, harness: "codex", preset: "kimi" },
+        },
+      },
+    };
+    await setProviders([
+      provider(),
+      {
+        ...provider(),
+        instanceId,
+        displayName: "Codex · Kimi",
+        gatewayStatus: { preset: "kimi", readiness: "ready", keyConfigured: true },
+      },
+    ]);
+    await using screen = await render(panel({ targetInstanceId: codexId }));
+    const summary = screen
+      .getByRole("heading", { name: "Gateway presets", exact: true })
+      .element()
+      .closest("section")!;
+    expect(summary.textContent).toContain("A key is set");
+    expect(summary.textContent).toContain(
+      "Ready. The environment has a key and a compatible harness.",
+    );
+    await userEvent.click(
+      page.elementLocator(summary).getByRole("button", { name: /Codex · Kimi/ }),
+    );
+    await expect.element(screen.getByText("T3 managed gateway", { exact: true })).toBeVisible();
+    expect(document.activeElement).toHaveAttribute("data-provider-detail");
+  });
+
   it("does not substitute another account when the requested instance was removed", async () => {
     await setup();
     await setProviders([provider()]);

@@ -62,6 +62,20 @@ The next Claude session uses the saved settings. **Clear credential** keeps the
 URL. **Clear endpoint** removes the URL and its credential so Claude uses its
 usual routing with the current isolation setting.
 
+## Use Kimi or GLM with Claude Code
+
+In **Settings > Providers**, choose the environment that runs Claude Code and
+select **Add gateway preset**. Choose Claude Code and Kimi or GLM. Enter the
+vendor's coding plan key if needed, then add the preset and select it in the
+model picker. The preset uses text and tools with the vendor's default
+reasoning. Images and app-generated text such as review guides are unavailable.
+
+T3 Code stores one key per vendor on the selected environment. An agent with
+full access on that machine can reach the keys. Clearing a vendor's key stops
+all of its presets there. Removing a preset keeps its thread history and the
+shared key. After removing the vendor's last preset, you can still choose
+**Clear key** under that vendor in **Gateway presets**.
+
 ## Compact long conversations
 
 Set **Auto-compact after** in the Claude provider settings to an integer between

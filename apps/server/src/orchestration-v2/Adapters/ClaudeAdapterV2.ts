@@ -770,6 +770,7 @@ export type ClaudeAgentSdkQueryOptions = Omit<
 } & ClaudeAgentSdkThreadIdentity;
 
 export interface ClaudeAgentSdkQueryOpenInput {
+  readonly gatewayManaged?: true;
   readonly redactDiagnostics?: <A>(value: A) => A;
   readonly onCapabilityObservation?: (
     kind: "mcp" | "plugins",
@@ -2216,6 +2217,7 @@ export const layerQueryRunner: Layer.Layer<
       ) {
         // A fresh ID may already have a transcript, so a fresh session retries under a new ID;
         // the adapter adopts it from the init message, as it does after /clear.
+        if (input.gatewayManaged === true) return yield* openQuery(input);
         return yield* openQuery(input).pipe(
           Effect.catchIf(
             (error) => isClaudeMcpRegistrationTimeoutError(error.cause),

@@ -1,3 +1,8 @@
+import * as ModelGatewayConfiguration from "./gateway/ModelGatewayConfiguration.ts";
+import * as ModelGatewayExchange from "./gateway/ModelGatewayExchange.ts";
+import * as GatewayCredentials from "./gateway/GatewayCredentials.ts";
+import { ModelGateway } from "./gateway/ModelGateway.ts";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import { deriveProviderInstanceConfigMap } from "./provider/ProviderInstanceRegistryHydration.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -80,6 +85,91 @@ const layerServerSettingsWithSecrets = () =>
     ),
   );
 
+const createGatewaySettingsFixture = {
+  operation: "createPreset",
+  preset: "glm",
+  harness: "codex",
+  label: "Work GLM",
+} as const;
+const gatewaySettingsFixtureSlot = "model-gateway-glm";
+
+const withGatewaySettingsFixture = <A, E, R>(
+  effect: Effect.Effect<A, E, R>,
+  options: {
+    readonly failSet?: () => boolean;
+    readonly failRemove?: () => boolean;
+    readonly beforeFailedCommit?: Effect.Effect<void>;
+    readonly onRevoke?: Effect.Effect<void>;
+  },
+) =>
+  Effect.gen(function* () {
+    const storage = new Map<string, Uint8Array>();
+    const secretStore = Layer.mock(ServerSecretStore.ServerSecretStore, {
+      has: (slot) => Effect.sync(() => (storage.get(slot)?.byteLength ?? 0) > 0),
+      get: (slot) => Effect.sync(() => Option.fromNullishOr(storage.get(slot))),
+      set: (slot, bytes) =>
+        Effect.suspend(() => {
+          if (slot === gatewaySettingsFixtureSlot && options.failSet?.()) {
+            return Effect.fail(
+              new ServerSecretStore.SecretStorePersistError({ resource: slot, cause: "EIO" }),
+            );
+          }
+          storage.set(slot, bytes);
+          return Effect.void;
+        }),
+      remove: (slot) =>
+        Effect.suspend(() => {
+          if (slot === gatewaySettingsFixtureSlot && options.failRemove?.()) {
+            return Effect.fail(
+              new ServerSecretStore.SecretStoreRemoveError({ resource: slot, cause: "EIO" }),
+            );
+          }
+          storage.delete(slot);
+          return Effect.void;
+        }),
+    });
+    const fs = yield* FileSystem.FileSystem;
+    const beforeFailedCommit = options.beforeFailedCommit;
+    const fileSystem = Layer.succeed(FileSystem.FileSystem, {
+      ...fs,
+      rename: (from, to) =>
+        beforeFailedCommit !== undefined &&
+        to.endsWith("settings.json") &&
+        storage.has(gatewaySettingsFixtureSlot)
+          ? beforeFailedCommit.pipe(
+              Effect.andThen(
+                Effect.fail(
+                  PlatformError.systemError({
+                    _tag: "PermissionDenied",
+                    module: "FileSystem",
+                    method: "rename",
+                    description: "Forced settings write failure.",
+                  }),
+                ),
+              ),
+            )
+          : fs.rename(from, to),
+    });
+    return yield* effect.pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          Layer.mock(ModelGateway, {
+            revokeRoutes: () => options.onRevoke ?? Effect.void,
+            boundPort: () => undefined,
+          }),
+          GatewayCredentials.layer,
+          ServerSettingsModule.layer,
+        ).pipe(
+          Layer.provideMerge(secretStore),
+          Layer.provide(ManagedPolicy.layerTest()),
+          Layer.provide(Layer.fresh(SqlitePersistence.layerMemory)),
+          Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-gateway-settings-" })),
+          Layer.provide(fileSystem),
+        ),
+      ),
+    );
+  });
+
 const layerFailingSecretStore = (cause: ServerSecretStore.SecretStoreError) =>
   Layer.succeed(
     ServerSecretStore.ServerSecretStore,
@@ -144,6 +234,190 @@ function strictSecretReferencePaths(
 }
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings", (it) => {
+  it.effect("fails closed when the initial gateway key cannot be rolled back", () =>
+    Effect.gen(function* () {
+      const revoked = yield* Deferred.make<void>();
+      yield* withGatewaySettingsFixture(
+        Effect.gen(function* () {
+          const credentials = yield* GatewayCredentials.GatewayCredentials;
+          const settings = yield* ServerSettingsModule.ServerSettingsService;
+          const store = yield* ServerSecretStore.ServerSecretStore;
+          const failure = yield* ModelGatewayConfiguration.configure({
+            ...createGatewaySettingsFixture,
+            key: Redacted.make(SecureRandom.uuidV4Unsafe()),
+          }).pipe(Effect.flip);
+
+          assert.deepEqual(Object.keys((yield* settings.getSettings).providerInstances), []);
+          assert.isTrue(Option.isSome(yield* store.get(gatewaySettingsFixtureSlot)));
+          assert.isFalse(yield* credentials.isConfigured("glm"));
+          assert.isTrue((yield* credentials.readForRequest("glm")) === undefined);
+          assert.isTrue(yield* Deferred.isDone(revoked));
+          assert.equal(failure.reason, "credential-store-unavailable");
+        }),
+        {
+          failRemove: () => true,
+          beforeFailedCommit: Effect.void,
+          onRevoke: Deferred.succeed(revoked, undefined).pipe(Effect.asVoid),
+        },
+      );
+    }),
+  );
+
+  it.effect("recovers gateway key availability on a successful initial write", () => {
+    let failWrites = true;
+    return withGatewaySettingsFixture(
+      Effect.gen(function* () {
+        const credentials = yield* GatewayCredentials.GatewayCredentials;
+        const failedReplace = yield* ModelGatewayConfiguration.configure({
+          operation: "replaceVendorKey",
+          vendor: "glm",
+          key: Redacted.make(SecureRandom.uuidV4Unsafe()),
+        }).pipe(Effect.flip);
+        assert.equal(failedReplace.reason, "credential-store-unavailable");
+        assert.isFalse(yield* credentials.isConfigured("glm"));
+
+        failWrites = false;
+        const key = Redacted.make(SecureRandom.uuidV4Unsafe());
+        const result = yield* ModelGatewayConfiguration.configure({
+          ...createGatewaySettingsFixture,
+          key,
+        });
+        assert.isDefined(result.instanceId);
+        assert.isTrue(yield* credentials.isConfigured("glm"));
+        const admitted = yield* credentials.readForRequest("glm");
+        assert.isTrue(admitted !== undefined && Redacted.value(admitted) === Redacted.value(key));
+      }),
+      { failSet: () => failWrites, failRemove: () => failWrites },
+    );
+  });
+
+  it.effect("makes gateway readers wait for initial key rollback", () =>
+    Effect.gen(function* () {
+      const commitStarted = yield* Deferred.make<void>();
+      const failCommit = yield* Deferred.make<void>();
+      yield* withGatewaySettingsFixture(
+        Effect.gen(function* () {
+          const credentials = yield* GatewayCredentials.GatewayCredentials;
+          const create = yield* ModelGatewayConfiguration.configure({
+            ...createGatewaySettingsFixture,
+            key: Redacted.make(SecureRandom.uuidV4Unsafe()),
+          }).pipe(Effect.flip, Effect.forkChild);
+          yield* Deferred.await(commitStarted);
+
+          const readCompleted = yield* Deferred.make<void>();
+          const read = yield* credentials.readForRequest("glm").pipe(
+            Effect.tap(() => Deferred.succeed(readCompleted, undefined)),
+            Effect.forkChild({ startImmediately: true }),
+          );
+          const readBeforeRollback = yield* Deferred.isDone(readCompleted);
+          yield* Deferred.succeed(failCommit, undefined);
+          const failure = yield* Fiber.join(create);
+          const admitted = yield* Fiber.join(read);
+
+          assert.isFalse(readBeforeRollback);
+          assert.isTrue(admitted === undefined);
+          assert.equal(failure.reason, "settings-unavailable");
+        }),
+        {
+          beforeFailedCommit: Deferred.succeed(commitStarted, undefined).pipe(
+            Effect.andThen(Deferred.await(failCommit)),
+          ),
+        },
+      );
+    }),
+  );
+
+  it.effect(
+    "creates, disables, re-enables and removes an opaque gateway preset with a shared key",
+    () =>
+      Effect.gen(function* () {
+        const settings = yield* ServerSettingsModule.ServerSettingsService;
+        const store = yield* ServerSecretStore.ServerSecretStore;
+        const gateway = yield* ModelGateway;
+        const key = SecureRandom.uuidV4Unsafe();
+        const create = {
+          operation: "createPreset",
+          preset: "glm",
+          harness: "codex",
+          label: "Work GLM",
+        } as const;
+        const created = yield* ModelGatewayConfiguration.configure({
+          ...create,
+          key: Redacted.make(key),
+        });
+        const instanceId = created.instanceId;
+        assert.isDefined(instanceId);
+        if (!instanceId) throw new Error("Missing gateway instance ID.");
+        const another = yield* ModelGatewayConfiguration.configure({
+          ...create,
+          label: "Claude GLM",
+          harness: "claudeAgent",
+        });
+        assert.notEqual(instanceId, another.instanceId);
+        assert.isTrue(Option.isSome(yield* store.get("model-gateway-glm")));
+        const initial = (yield* settings.getSettings).providerInstances[instanceId];
+        assert.deepEqual(initial, {
+          driver: ProviderDriverKind.make("modelGateway"),
+          displayName: "Work GLM",
+          enabled: true,
+          config: { version: 1, preset: "glm", harness: "codex" },
+        });
+        assert.isFalse(
+          (yield* encodeServerSettingsJson(yield* settings.getSettings)).includes(key),
+        );
+        assert.isUndefined(gateway.boundPort());
+
+        const duplicateKey = yield* ModelGatewayConfiguration.configure({
+          ...create,
+          key: Redacted.make(SecureRandom.uuidV4Unsafe()),
+        }).pipe(Effect.flip);
+        assert.equal(duplicateKey.reason, "key-already-configured");
+        const overwrite = yield* settings
+          .updateProviderInstance({
+            operation: "upsert",
+            instanceId,
+            instance: { driver: ProviderDriverKind.make("codex") },
+          })
+          .pipe(Effect.flip);
+        assert.equal(overwrite.operation, "write-gateway-provider");
+        const bulkRemoval = yield* settings
+          .updateSettings({ providerInstances: {} })
+          .pipe(Effect.flip);
+        assert.equal(bulkRemoval.operation, "write-gateway-provider");
+        const reservedId = yield* settings
+          .updateProviderInstance({
+            operation: "create",
+            instanceId: ProviderInstanceId.make("model-gateway-foreign"),
+            instance: { driver: ProviderDriverKind.make("codex") },
+          })
+          .pipe(Effect.flip);
+        assert.equal(reservedId.operation, "write-gateway-provider");
+        yield* ModelGatewayConfiguration.configure({
+          operation: "setPresetEnabled",
+          instanceId,
+          enabled: false,
+        });
+        assert.isFalse((yield* settings.getSettings).providerInstances[instanceId]?.enabled);
+        yield* ModelGatewayConfiguration.configure({
+          operation: "setPresetEnabled",
+          instanceId,
+          enabled: true,
+        });
+        assert.isTrue((yield* settings.getSettings).providerInstances[instanceId]?.enabled);
+        yield* ModelGatewayConfiguration.configure({ operation: "removePreset", instanceId });
+        assert.isUndefined((yield* settings.getSettings).providerInstances[instanceId]);
+        assert.isTrue(Option.isSome(yield* store.get("model-gateway-glm")));
+        assert.isUndefined(gateway.boundPort());
+      }).pipe(
+        Effect.provide(
+          ModelGatewayExchange.layer.pipe(
+            Layer.provideMerge(GatewayCredentials.layer),
+            Layer.provideMerge(layerServerSettingsWithSecrets()),
+          ),
+        ),
+      ),
+  );
+
   it.effect("serializes concurrent model preference edits without cancelling duplicate adds", () =>
     Effect.gen(function* () {
       const service = yield* ServerSettingsModule.ServerSettingsService;

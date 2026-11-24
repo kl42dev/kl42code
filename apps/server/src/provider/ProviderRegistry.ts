@@ -1,3 +1,4 @@
+import { isModelGatewayInstanceId } from "@t3tools/contracts";
 import { unknownCapabilityInventory } from "@t3tools/provider-core/server/capabilityInventory";
 import {
   activePromptCatalogCopyScope,
@@ -494,6 +495,7 @@ export const mergeProviderSnapshot = (
 ): ServerProvider => {
   if (
     !previousProvider ||
+    isModelGatewayInstanceId(nextProvider.instanceId) ||
     !sameProviderEndpoint(previousProvider.endpointStatus, nextProvider.endpointStatus)
   ) {
     return nextProvider;
@@ -641,6 +643,7 @@ export const layer = Layer.effect(
       bootSources,
       (source, index) =>
         Effect.gen(function* () {
+          if (isModelGatewayInstanceId(source.instanceId)) return undefined;
           const filePath = yield* resolveProviderStatusCachePath({
             cacheDir: config.providerStatusCacheDir,
             instanceId: source.instanceId,
@@ -689,11 +692,13 @@ export const layer = Layer.effect(
       provider: ServerProvider,
       manifest: ModelManifest.ModelManifestData,
     ) =>
-      applyProviderCompatibility(
-        provider,
-        manifest.compatibility,
-        ModelManifest.BUNDLED_MODEL_MANIFEST.compatibility,
-      );
+      isModelGatewayInstanceId(provider.instanceId)
+        ? provider
+        : applyProviderCompatibility(
+            provider,
+            manifest.compatibility,
+            ModelManifest.BUNDLED_MODEL_MANIFEST.compatibility,
+          );
     const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>(
       bootProviders.map((provider) => classifyCompatibility(provider, initialManifest)),
     );
@@ -791,6 +796,7 @@ export const layer = Layer.effect(
       provider: ServerProvider,
     ) {
       const key = snapshotInstanceKey(provider);
+      if (isModelGatewayInstanceId(key)) return;
       const filePath = yield* resolveProviderStatusCachePath({
         cacheDir: config.providerStatusCacheDir,
         instanceId: key,

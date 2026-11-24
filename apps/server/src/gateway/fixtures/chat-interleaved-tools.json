@@ -1,0 +1,93 @@
+{
+  "events": [
+    {
+      "id": "chatcmpl-interleaved-1",
+      "object": "chat.completion.chunk",
+      "created": 1,
+      "model": "glm-5.3-flash",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "index": 0,
+                "id": "call_a",
+                "type": "function",
+                "function": {
+                  "name": "fixture_echo",
+                  "arguments": "{\"value\":"
+                }
+              },
+              {
+                "index": 1,
+                "id": "call_b",
+                "type": "function",
+                "function": {
+                  "name": "fixture_echo",
+                  "arguments": "{\"value\":"
+                }
+              }
+            ]
+          },
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "chatcmpl-interleaved-1",
+      "object": "chat.completion.chunk",
+      "created": 1,
+      "model": "glm-5.3-flash",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {
+            "tool_calls": [
+              {
+                "index": 0,
+                "function": {
+                  "arguments": "\"first\"}"
+                }
+              },
+              {
+                "index": 1,
+                "function": {
+                  "arguments": "\"second\"}"
+                }
+              }
+            ]
+          },
+          "finish_reason": null
+        }
+      ]
+    },
+    {
+      "id": "chatcmpl-interleaved-1",
+      "object": "chat.completion.chunk",
+      "created": 1,
+      "model": "glm-5.3-flash",
+      "choices": [
+        {
+          "index": 0,
+          "delta": {},
+          "finish_reason": "tool_calls"
+        }
+      ]
+    },
+    {
+      "id": "chatcmpl-interleaved-1",
+      "object": "chat.completion.chunk",
+      "created": 1,
+      "model": "glm-5.3-flash",
+      "choices": [],
+      "usage": {
+        "prompt_tokens": 15,
+        "completion_tokens": 9,
+        "total_tokens": 24
+      }
+    },
+    "[DONE]"
+  ]
+}

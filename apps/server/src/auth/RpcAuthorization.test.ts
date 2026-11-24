@@ -32,6 +32,8 @@ import {
 import { TEAM_HOST_PERMISSIONS } from "@t3tools/contracts/teamHostAccess";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import * as RpcTest from "effect/rpc/RpcTest";
@@ -1146,4 +1148,49 @@ it.effect("requires provider management to send /logout through chat", () =>
       "manager",
     ]);
   }).pipe(Effect.scoped),
+);
+
+it.effect("requires provider management and settings write to configure the model gateway", () =>
+  Effect.gen(function* () {
+    const method = WS_METHODS.serverConfigureModelGateway;
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof method> => tag !== method,
+      ),
+    );
+    let handled = 0;
+    const handlers = group.toLayerHandler(method, () =>
+      Effect.sync(() => {
+        handled++;
+        return {};
+      }),
+    );
+    const input = {
+      operation: "replaceVendorKey" as const,
+      vendor: "glm" as const,
+      key: Redacted.make(SecureRandom.uuidV4Unsafe()),
+    };
+    for (const [granted, missing] of [
+      [AuthProvidersManageScope, AuthSettingsWriteScope],
+      [AuthSettingsWriteScope, AuthProvidersManageScope],
+    ] as const) {
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handlers, RpcAuthorization.layer([granted]))),
+      );
+      expect(yield* client[method](input).pipe(Effect.flip)).toMatchObject({
+        requiredPermission: missing,
+      });
+    }
+    expect(handled).toBe(0);
+    const authorized = yield* RpcTest.makeClient(group).pipe(
+      Effect.provide(
+        Layer.merge(
+          handlers,
+          RpcAuthorization.layer([AuthProvidersManageScope, AuthSettingsWriteScope]),
+        ),
+      ),
+    );
+    yield* authorized[method](input);
+    expect(handled).toBe(1);
+  }),
 );

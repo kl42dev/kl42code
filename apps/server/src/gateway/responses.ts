@@ -1,0 +1,697 @@
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import type * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import * as Sse from "effect/encoding/Sse";
+
+import { findGatewayRoute, type GatewayRoute, type GatewayVendor } from "./catalog.ts";
+import type {
+  GatewayEvent,
+  GatewayFailure,
+  GatewayInputMessage,
+  GatewayRequest,
+  GatewayTerminalEvent,
+  GatewayUpstream,
+  GatewayUsage,
+} from "./exchange.ts";
+
+const ToolName = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,64}$/));
+const ItemId = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,256}$/));
+const HistoryItem = {
+  id: Schema.optionalKey(ItemId),
+  status: Schema.optionalKey(Schema.Literal("completed")),
+};
+
+const TextPart = Schema.Union([
+  Schema.Struct({ type: Schema.Literal("input_text"), text: Schema.String }),
+  Schema.Struct({
+    type: Schema.Literal("output_text"),
+    text: Schema.String,
+    annotations: Schema.optionalKey(Schema.Array(Schema.Never)),
+  }),
+]);
+
+const InputItem = Schema.Union([
+  Schema.Struct({
+    ...HistoryItem,
+    type: Schema.optionalKey(Schema.Literal("message")),
+    role: Schema.Literals(["system", "developer", "user", "assistant"]),
+    content: Schema.Union([Schema.String, Schema.Array(TextPart)]),
+  }),
+  Schema.Struct({
+    ...HistoryItem,
+    type: Schema.Literal("function_call"),
+    call_id: ItemId,
+    name: ToolName,
+    arguments: Schema.String,
+  }),
+  Schema.Struct({
+    ...HistoryItem,
+    type: Schema.Literal("function_call_output"),
+    call_id: ItemId,
+    output: Schema.String,
+  }),
+]);
+
+const FunctionTool = Schema.Struct({
+  type: Schema.Literal("function"),
+  name: ToolName,
+  description: Schema.optionalKey(Schema.String),
+  parameters: Schema.JsonObject,
+  strict: Schema.optionalKey(Schema.Boolean),
+});
+
+const ClientMetadata = Schema.Struct({
+  turn_id: Schema.optionalKey(Schema.String),
+  thread_id: Schema.optionalKey(Schema.String),
+  root_turn_id: Schema.optionalKey(Schema.String),
+  "x-codex-installation-id": Schema.optionalKey(Schema.String),
+  "x-codex-turn-metadata": Schema.optionalKey(Schema.String),
+  session_id: Schema.optionalKey(Schema.String),
+  "x-codex-window-id": Schema.optionalKey(Schema.String),
+});
+
+const ResponsesRequest = Schema.Struct({
+  model: Schema.NonEmptyString,
+  input: Schema.Union([Schema.String, Schema.Array(InputItem)]),
+  instructions: Schema.optionalKey(Schema.String),
+  stream: Schema.optionalKey(Schema.Boolean),
+  store: Schema.optionalKey(Schema.Literal(false)),
+  tools: Schema.optionalKey(Schema.Array(FunctionTool)),
+  tool_choice: Schema.optionalKey(
+    Schema.Union([
+      Schema.Literals(["auto", "none", "required"]),
+      Schema.Struct({ type: Schema.Literal("function"), name: ToolName }),
+    ]),
+  ),
+  parallel_tool_calls: Schema.optionalKey(Schema.Boolean),
+  max_output_tokens: Schema.optionalKey(Schema.Unknown),
+  reasoning: Schema.optionalKey(Schema.Struct({ effort: Schema.Literal("none") })),
+  include: Schema.optionalKey(Schema.Tuple([Schema.Literal("reasoning.encrypted_content")])),
+  prompt_cache_key: Schema.optionalKey(Schema.String),
+  client_metadata: Schema.optionalKey(ClientMetadata),
+});
+
+const decodeRequest = Schema.decodeUnknownResult(ResponsesRequest, { onExcessProperty: "error" });
+const decodeArguments = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.JsonObject));
+const invalidInput = { code: "invalid-input" } as const satisfies GatewayFailure;
+const invalidUpstream = { code: "invalid-upstream-response" } as const satisfies GatewayFailure;
+
+type InputMessageDraft<Message extends GatewayInputMessage = GatewayInputMessage> =
+  Message extends GatewayInputMessage
+    ? { role: Message["role"]; content: Message["content"][number][] }
+    : never;
+
+function translateInput(
+  input: typeof ResponsesRequest.Type.input,
+  instructions: string | undefined,
+): Result.Result<readonly GatewayInputMessage[], GatewayFailure> {
+  const messages: InputMessageDraft[] = [];
+  if (instructions !== undefined) {
+    messages.push({ role: "system", content: [{ type: "text", text: instructions }] });
+  }
+  if (typeof input === "string") {
+    messages.push({ role: "user", content: [{ type: "text", text: input }] });
+    return Result.succeed(messages);
+  }
+
+  const seenCalls = new Set<string>();
+  const pendingCalls = new Set<string>();
+  let receivingResults = false;
+  for (const item of input) {
+    const previous = messages.at(-1);
+    switch (item.type) {
+      case "function_call": {
+        if (
+          receivingResults ||
+          seenCalls.has(item.call_id) ||
+          Result.isFailure(decodeArguments(item.arguments))
+        ) {
+          return Result.fail(invalidInput);
+        }
+        seenCalls.add(item.call_id);
+        pendingCalls.add(item.call_id);
+        const call = {
+          type: "tool-call" as const,
+          callId: item.call_id,
+          name: item.name,
+          argumentsJson: item.arguments,
+        };
+        if (previous?.role === "assistant") previous.content.push(call);
+        else messages.push({ role: "assistant", content: [call] });
+        break;
+      }
+      case "function_call_output": {
+        if (!pendingCalls.delete(item.call_id)) return Result.fail(invalidInput);
+        const result = { type: "tool-result" as const, callId: item.call_id, text: item.output };
+        if (receivingResults && previous?.role === "user") previous.content.push(result);
+        else messages.push({ role: "user", content: [result] });
+        receivingResults = pendingCalls.size > 0;
+        break;
+      }
+      default: {
+        if (pendingCalls.size > 0 && (receivingResults || item.role !== "assistant")) {
+          return Result.fail(invalidInput);
+        }
+        const content = [];
+        const parts =
+          typeof item.content === "string"
+            ? [{ type: "input_text" as const, text: item.content }]
+            : item.content;
+        for (const part of parts) {
+          if (part.type === "output_text" && item.role !== "assistant") {
+            return Result.fail(invalidInput);
+          }
+          content.push({ type: "text" as const, text: part.text });
+        }
+        if (pendingCalls.size > 0 && previous?.role === "assistant") {
+          for (const part of content) previous.content.push(part);
+        } else {
+          messages.push({ role: item.role, content });
+        }
+      }
+    }
+  }
+  return pendingCalls.size === 0 ? Result.succeed(messages) : Result.fail(invalidInput);
+}
+
+export function decodeResponsesRequest(
+  body: unknown,
+  vendor: GatewayVendor,
+): Result.Result<
+  { readonly route: GatewayRoute; readonly request: GatewayRequest; readonly stream: boolean },
+  GatewayFailure
+> {
+  const decoded = decodeRequest(body);
+  if (Result.isFailure(decoded)) return Result.fail({ code: "unsupported-input" });
+  const data = decoded.success;
+  // Codex asks for the encrypted projection even when reasoning is disabled.
+  if (data.include !== undefined && data.reasoning === undefined) {
+    return Result.fail({ code: "unsupported-input" });
+  }
+  const route = findGatewayRoute(vendor, data.model);
+  if (Result.isFailure(route)) return Result.fail({ code: "route-unavailable" });
+
+  const limit = data.max_output_tokens;
+  if (
+    limit !== undefined &&
+    (typeof limit !== "number" ||
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > route.success.maxOutputTokens)
+  ) {
+    return Result.fail(invalidInput);
+  }
+
+  const history = translateInput(data.input, data.instructions);
+  if (Result.isFailure(history)) return Result.fail(history.failure);
+
+  const tools = (data.tools ?? []).map(({ name, description, parameters, strict }) => ({
+    name,
+    inputSchema: parameters,
+    ...(description === undefined ? {} : { description }),
+    ...(strict === undefined ? {} : { strict }),
+  }));
+  const names = new Set(tools.map((tool) => tool.name));
+  const choice = data.tool_choice;
+  if (
+    names.size !== tools.length ||
+    (choice === "required" && names.size === 0) ||
+    (typeof choice === "object" && !names.has(choice.name))
+  ) {
+    return Result.fail(invalidInput);
+  }
+
+  return Result.succeed({
+    route: route.success,
+    stream: data.stream ?? false,
+    request: {
+      input: history.success,
+      tools,
+      ...(choice === undefined
+        ? {}
+        : { toolChoice: typeof choice === "object" ? { name: choice.name } : choice }),
+      ...(limit === undefined ? {} : { maxOutputTokens: limit }),
+      ...(data.parallel_tool_calls === undefined
+        ? {}
+        : { parallelToolCalls: data.parallel_tool_calls }),
+    },
+  });
+}
+
+const responseErrors = {
+  "invalid-input": [400, "invalid_request_error", "invalid_input", "The request is invalid."],
+  "unsupported-input": [
+    400,
+    "invalid_request_error",
+    "unsupported_input",
+    "The request uses unsupported Responses input.",
+  ],
+  "route-unavailable": [
+    404,
+    "invalid_request_error",
+    "model_not_found",
+    "The model is unavailable.",
+  ],
+  "missing-credential": [
+    503,
+    "server_error",
+    "missing_credential",
+    "The upstream credential is missing.",
+  ],
+  authentication: [
+    401,
+    "authentication_error",
+    "upstream_authentication",
+    "Upstream authentication failed.",
+  ],
+  entitlement: [
+    403,
+    "permission_error",
+    "upstream_entitlement",
+    "The upstream denied model access.",
+  ],
+  "rate-limited": [
+    429,
+    "rate_limit_error",
+    "rate_limit_exceeded",
+    "The upstream rate limit was reached.",
+  ],
+  "upstream-unavailable": [
+    502,
+    "server_error",
+    "upstream_unavailable",
+    "The upstream is unavailable.",
+  ],
+  "invalid-upstream-response": [
+    502,
+    "server_error",
+    "invalid_upstream_response",
+    "The upstream returned an invalid response.",
+  ],
+  timeout: [504, "server_error", "upstream_timeout", "The upstream request timed out."],
+} as const satisfies Record<GatewayFailure["code"], readonly [number, string, string, string]>;
+
+function isCount(value: number | undefined): value is number {
+  return value !== undefined && Number.isSafeInteger(value) && value >= 0;
+}
+
+function sanitizeFailure(failure: GatewayFailure): GatewayFailure {
+  if (!Object.hasOwn(responseErrors, failure.code)) return invalidUpstream;
+  if (failure.code === "rate-limited" && isCount(failure.retryAfterSeconds)) {
+    return { code: failure.code, retryAfterSeconds: failure.retryAfterSeconds };
+  }
+  return { code: failure.code };
+}
+
+export function encodeResponsesError(failure: GatewayFailure) {
+  const safe = sanitizeFailure(failure);
+  const [status, type, code, message] = responseErrors[safe.code];
+  const seconds = safe.code === "rate-limited" ? safe.retryAfterSeconds : undefined;
+  return {
+    status,
+    headers: seconds === undefined ? {} : { "retry-after": String(seconds) },
+    body: { error: { type, code, message } },
+  };
+}
+
+function encodeUsage(usage: GatewayUsage | undefined) {
+  if (usage === undefined) return Result.succeed(null);
+  const { inputTokens, outputTokens, cachedInputTokens, reasoningTokens, cacheCreationTokens } =
+    usage;
+  if (
+    [inputTokens, outputTokens, cachedInputTokens, reasoningTokens, cacheCreationTokens].some(
+      (value) => value !== undefined && !isCount(value),
+    ) ||
+    (cachedInputTokens !== undefined &&
+      inputTokens !== undefined &&
+      cachedInputTokens > inputTokens) ||
+    (reasoningTokens !== undefined && outputTokens !== undefined && reasoningTokens > outputTokens)
+  ) {
+    return Result.fail(invalidUpstream);
+  }
+  if (inputTokens === undefined || outputTokens === undefined) return Result.succeed(null);
+  const total = inputTokens + outputTokens;
+  if (!isCount(total)) return Result.fail(invalidUpstream);
+  return Result.succeed({
+    input_tokens: inputTokens,
+    ...(cachedInputTokens === undefined
+      ? {}
+      : { input_tokens_details: { cached_tokens: cachedInputTokens } }),
+    output_tokens: outputTokens,
+    ...(reasoningTokens === undefined
+      ? {}
+      : { output_tokens_details: { reasoning_tokens: reasoningTokens } }),
+    total_tokens: total,
+  });
+}
+
+interface ResponseMetadata {
+  readonly id: `resp_${string}`;
+  readonly createdAt: number;
+}
+
+type ResponseContext = ResponseMetadata & { readonly model: GatewayRoute["id"] };
+type ItemStatus = "in_progress" | "completed" | "incomplete";
+type FinalStatus = "completed" | "incomplete";
+type ResponseStatus = ItemStatus | "failed";
+
+type OutputBlock = {
+  readonly outputIndex: number;
+  readonly id: string;
+  content: string;
+  ended: boolean;
+} & (
+  | { readonly type: "text" }
+  | { readonly type: "tool"; readonly callId: string; readonly name: string }
+);
+
+function outputText(text: string) {
+  return { type: "output_text", text, annotations: [] } as const;
+}
+
+function outputItem(block: OutputBlock, status: ItemStatus) {
+  if (block.type === "tool") {
+    return {
+      type: "function_call",
+      id: block.id,
+      call_id: block.callId,
+      name: block.name,
+      arguments: block.content,
+      status,
+    } as const;
+  }
+  return {
+    type: "message",
+    id: block.id,
+    role: "assistant",
+    status,
+    content: status === "in_progress" ? [] : [outputText(block.content)],
+  } as const;
+}
+
+function responseObject<Status extends ResponseStatus>(
+  context: ResponseContext,
+  status: Status,
+  output: readonly ReturnType<typeof outputItem>[],
+  usage: Result.Result.Success<ReturnType<typeof encodeUsage>>,
+) {
+  return {
+    id: context.id,
+    object: "response",
+    created_at: context.createdAt,
+    model: context.model,
+    status,
+    incomplete_details: status === "incomplete" ? { reason: "max_output_tokens" } : null,
+    output,
+    usage,
+  } as const;
+}
+
+type OutputPosition = { readonly item_id: string; readonly output_index: number };
+type TextPosition = OutputPosition & { readonly content_index: 0 };
+type ResponseFrame =
+  | {
+      readonly type: "response.created" | "response.in_progress";
+      readonly response: ReturnType<typeof responseObject<"in_progress">>;
+    }
+  | {
+      readonly type: "response.completed" | "response.incomplete";
+      readonly response: ReturnType<typeof responseObject<FinalStatus>>;
+    }
+  | {
+      readonly type: "response.output_item.added" | "response.output_item.done";
+      readonly output_index: number;
+      readonly item: ReturnType<typeof outputItem>;
+    }
+  | (TextPosition & {
+      readonly type: "response.content_part.added" | "response.content_part.done";
+      readonly part: ReturnType<typeof outputText>;
+    })
+  | (TextPosition & { readonly type: "response.output_text.delta"; readonly delta: string })
+  | (TextPosition & { readonly type: "response.output_text.done"; readonly text: string })
+  | (OutputPosition & {
+      readonly type: "response.function_call_arguments.delta";
+      readonly delta: string;
+    })
+  | (OutputPosition & {
+      readonly type: "response.function_call_arguments.done";
+      readonly name: string;
+      readonly arguments: string;
+    });
+
+const maxOutputItems = 1_024;
+const maxDeltaChars = 256 * 1_024;
+const maxOutputChars = 4 * 1_024 * 1_024;
+const isItemId = Schema.is(ItemId);
+
+function translateFrames(
+  upstream: Stream.Stream<GatewayEvent>,
+  context: ResponseContext,
+  request: GatewayRequest,
+): Stream.Stream<ResponseFrame, GatewayFailure> {
+  return Stream.suspend(() => {
+    const blocks = new Map<number, OutputBlock>();
+    const toolIds = new Set<string>();
+    const toolNames = new Set(request.tools.map((tool) => tool.name));
+    const choice = request.toolChoice;
+    let outputChars = 0;
+    let terminal: Extract<GatewayTerminalEvent, { type: "completed" }> | undefined;
+
+    function startBlock(
+      event: Extract<GatewayEvent, { type: "text-start" | "tool-call-start" }>,
+    ): Result.Result<readonly ResponseFrame[], GatewayFailure> {
+      const outputIndex = blocks.size;
+      if (!isCount(event.index) || blocks.has(event.index) || outputIndex >= maxOutputItems) {
+        return Result.fail(invalidUpstream);
+      }
+      const suffix = `${context.id.slice(5)}_${outputIndex}`;
+      const base = { outputIndex, content: "", ended: false };
+      if (event.type === "tool-call-start") {
+        if (
+          !isItemId(event.callId) ||
+          toolIds.has(event.callId) ||
+          !toolNames.has(event.name) ||
+          choice === "none" ||
+          (typeof choice === "object" && choice.name !== event.name) ||
+          (request.parallelToolCalls === false && toolIds.size > 0)
+        ) {
+          return Result.fail(invalidUpstream);
+        }
+        toolIds.add(event.callId);
+        const block = {
+          ...base,
+          type: "tool",
+          id: `fc_${suffix}`,
+          callId: event.callId,
+          name: event.name,
+        } as const;
+        blocks.set(event.index, block);
+        return Result.succeed([
+          {
+            type: "response.output_item.added",
+            output_index: outputIndex,
+            item: outputItem(block, "in_progress"),
+          },
+        ]);
+      }
+      const block = { ...base, type: "text", id: `msg_${suffix}` } as const;
+      blocks.set(event.index, block);
+      return Result.succeed([
+        {
+          type: "response.output_item.added",
+          output_index: outputIndex,
+          item: outputItem(block, "in_progress"),
+        },
+        {
+          type: "response.content_part.added",
+          item_id: block.id,
+          output_index: outputIndex,
+          content_index: 0,
+          part: outputText(""),
+        },
+      ]);
+    }
+
+    function accept(event: GatewayEvent): Result.Result<readonly ResponseFrame[], GatewayFailure> {
+      if (terminal !== undefined) return Result.fail(invalidUpstream);
+      switch (event.type) {
+        case "failed":
+          return Result.fail(sanitizeFailure(event.failure));
+        case "completed":
+          terminal = event;
+          return Result.succeed([]);
+        case "text-start":
+        case "tool-call-start":
+          return startBlock(event);
+        case "continuation":
+          return Result.fail(invalidUpstream);
+      }
+
+      const block = blocks.get(event.index);
+      if (block === undefined || block.ended) return Result.fail(invalidUpstream);
+      const position = { item_id: block.id, output_index: block.outputIndex };
+      if (event.type === "block-end") {
+        block.ended = true;
+        if (block.type === "tool") return Result.succeed([]);
+        return Result.succeed([
+          { type: "response.output_text.done", ...position, content_index: 0, text: block.content },
+          {
+            type: "response.content_part.done",
+            ...position,
+            content_index: 0,
+            part: outputText(block.content),
+          },
+          {
+            type: "response.output_item.done",
+            output_index: block.outputIndex,
+            item: outputItem(block, "completed"),
+          },
+        ]);
+      }
+
+      const text = event.type === "text-delta";
+      const delta = text ? event.text : event.partialJson;
+      if (
+        text !== (block.type === "text") ||
+        typeof delta !== "string" ||
+        delta.length > maxDeltaChars ||
+        outputChars + delta.length > maxOutputChars
+      ) {
+        return Result.fail(invalidUpstream);
+      }
+      outputChars += delta.length;
+      block.content += delta;
+      return Result.succeed([
+        text
+          ? { type: "response.output_text.delta", ...position, content_index: 0, delta }
+          : { type: "response.function_call_arguments.delta", ...position, delta },
+      ]);
+    }
+
+    function finish(): Result.Result<readonly ResponseFrame[], GatewayFailure> {
+      if (terminal === undefined) return Result.fail(invalidUpstream);
+      const limited = terminal.stopReason === "max-output-tokens";
+      if (
+        !limited &&
+        (toolIds.size > 0 !== (terminal.stopReason === "tool-calls") ||
+          (toolIds.size === 0 && (choice === "required" || typeof choice === "object")))
+      ) {
+        return Result.fail(invalidUpstream);
+      }
+      const usage = encodeUsage(terminal.usage);
+      if (Result.isFailure(usage)) return Result.fail(usage.failure);
+
+      const output: ReturnType<typeof outputItem>[] = [];
+      const frames: ResponseFrame[] = [];
+      for (const block of blocks.values()) {
+        if (!limited && !block.ended) return Result.fail(invalidUpstream);
+        const incomplete = limited && (block.type === "tool" || !block.ended);
+        const item = outputItem(block, incomplete ? "incomplete" : "completed");
+        output.push(item);
+        if (block.type !== "tool" || incomplete) continue;
+
+        // Publish callable items only after the whole exchange and all its arguments validate.
+        if (Result.isFailure(decodeArguments(block.content))) return Result.fail(invalidUpstream);
+        frames.push(
+          {
+            type: "response.function_call_arguments.done",
+            item_id: block.id,
+            output_index: block.outputIndex,
+            name: block.name,
+            arguments: block.content,
+          },
+          { type: "response.output_item.done", output_index: block.outputIndex, item },
+        );
+      }
+      frames.push({
+        type: limited ? "response.incomplete" : "response.completed",
+        response: responseObject(
+          context,
+          limited ? "incomplete" : "completed",
+          output,
+          usage.success,
+        ),
+      });
+      return Result.succeed(frames);
+    }
+
+    const initial = responseObject(context, "in_progress", [], null);
+    return Stream.fromIterable<ResponseFrame>([
+      { type: "response.created", response: initial },
+      { type: "response.in_progress", response: initial },
+    ]).pipe(
+      Stream.concat(
+        upstream.pipe(
+          Stream.concat(Stream.succeed(undefined)),
+          Stream.mapEffect((event) =>
+            Effect.fromResult(event === undefined ? finish() : accept(event)),
+          ),
+          Stream.flattenIterable,
+        ),
+      ),
+      Stream.catchDefect(() => Stream.fail(invalidUpstream)),
+    );
+  });
+}
+
+export const openResponses = Effect.fn("GatewayResponses.open")(function* (
+  body: unknown,
+  options: {
+    readonly vendor: GatewayVendor;
+    readonly apiKey: Redacted.Redacted<string>;
+    readonly metadata: ResponseMetadata;
+    readonly upstream: GatewayUpstream;
+  },
+) {
+  const { route, request, stream } = yield* Effect.fromResult(
+    decodeResponsesRequest(body, options.vendor),
+  );
+  const upstream = yield* Effect.suspend(() =>
+    options.upstream(route.id, options.apiKey, request),
+  ).pipe(
+    Effect.mapError(sanitizeFailure),
+    Effect.catchDefect(() => Effect.fail(invalidUpstream)),
+  );
+  const context = { ...options.metadata, model: route.id };
+  const frames = translateFrames(upstream, context, request);
+  if (stream) {
+    const body = frames.pipe(
+      Stream.catch((failure) =>
+        Stream.succeed({
+          type: "response.failed",
+          response: {
+            ...responseObject(context, "failed", [], null),
+            ...encodeResponsesError(failure).body,
+          },
+        }),
+      ),
+      Stream.mapAccum(
+        () => 0,
+        (sequence, frame) => [
+          sequence + 1,
+          [
+            Sse.encoder.write({
+              _tag: "Event",
+              event: frame.type,
+              data: JSON.stringify({ ...frame, sequence_number: sequence }),
+              id: undefined,
+            }),
+          ],
+        ],
+      ),
+    );
+    return { kind: "sse", body } as const;
+  }
+
+  const last = yield* Stream.runLast(frames);
+  if (
+    Option.isNone(last) ||
+    (last.value.type !== "response.completed" && last.value.type !== "response.incomplete")
+  ) {
+    return yield* Effect.fail(invalidUpstream);
+  }
+  return { kind: "json", body: last.value.response } as const;
+});

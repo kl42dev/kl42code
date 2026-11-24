@@ -33,6 +33,8 @@ const reactTests = [
   "src/features/pull-requests/guide/useReviewGuide.test.tsx",
   "src/features/settings/SettingsServerControlsRouteScreen.test.tsx",
   "src/features/settings/SettingsScheduledTasksRouteScreen.test.tsx",
+  "src/features/settings/components/GatewayKeyField.test.tsx",
+  "src/features/settings/ModelGatewayPresetSettings.test.tsx",
   "src/features/settings/components/BranchNamingSettings.test.tsx",
   "src/features/settings/components/ConnectRegistryParts.test.tsx",
   "src/features/settings/components/WsConnectAccounts.test.tsx",

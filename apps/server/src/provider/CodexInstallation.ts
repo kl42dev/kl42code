@@ -146,6 +146,7 @@ export interface CodexExecutable {
 }
 interface CodexInstallationService {
   readonly managedDirectory: string;
+  readonly resolveManaged?: () => Effect.Effect<CodexExecutable, CodexInstallationError>;
   readonly resolve: () => Effect.Effect<CodexExecutable, CodexInstallationError>;
   readonly acquire: () => Effect.Effect<CodexExecutable, CodexInstallationError, Scope.Scope>;
   readonly compatibility: (
@@ -1049,6 +1050,7 @@ export const makeCodexInstallation = Effect.fn("makeCodexInstallation")(function
 
   return CodexInstallation.of({
     managedDirectory,
+    resolveManaged,
     resolve,
     acquire,
     compatibility,

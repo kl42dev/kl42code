@@ -1,3 +1,7 @@
+import {
+  gatewayImageBlockReason,
+  gatewayImagesUnavailableMessage,
+} from "@t3tools/client-runtime/model-gateway-settings";
 import { T, useGT, useMessages, Var } from "gt-react-native";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { DraftEnvironmentControl } from "./DraftEnvironmentControl";
@@ -652,6 +656,14 @@ export function NewTaskDraftScreen(props: {
         selectedProject.id,
       );
       Dialog.alert(title, detail);
+      return null;
+    }
+    const imageBlockReason = gatewayImageBlockReason(
+      modelSelection.instanceId,
+      draft.attachments.some((attachment) => attachment.type === "image"),
+    );
+    if (imageBlockReason) {
+      Dialog.alert(m(gatewayImagesUnavailableMessage), m(imageBlockReason));
       return null;
     }
     // Recovery may retain over-cap attachments; block send before uploading a turn the server would reject.

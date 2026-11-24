@@ -1,3 +1,5 @@
+import * as GatewayCredentials from "./gateway/GatewayCredentials.ts";
+import * as ModelGatewayConfiguration from "./gateway/ModelGatewayConfiguration.ts";
 import * as LibraryTransfer from "./library/LibraryTransfer.ts";
 import * as LibraryManagement from "./library/LibraryManagement.ts";
 import * as LibrarySources from "./library/LibrarySources.ts";
@@ -25,6 +27,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as NetAddress from "effect/net/NetAddress";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -40,6 +43,7 @@ import {
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
   AuthProvidersManageScope,
+  GatewayConfigurationError,
   type AuthEnvironmentScope,
   type ScheduledTaskListResult,
   AuthSessionId,
@@ -92,6 +96,7 @@ import {
   ProviderSetupError,
   RelayClientInstallFailedError,
   type RelayClientInstallProgressEvent,
+  type GatewayPreset,
   type ServerConfig as ClientServerConfig,
   type ServerConfigStreamEvent,
   type ServerLifecycleStreamEvent,
@@ -358,9 +363,16 @@ const resolveEditorConfig = Effect.fn("ws.resolveEditorConfig")(function* <E, R>
   };
 });
 
+type LiveConfigUpdate =
+  | ServerConfigStreamEvent
+  | {
+      readonly type: "gatewayConfiguredVendorsChanged";
+      readonly vendors: readonly GatewayPreset[];
+    };
+
 export const withLateConfigDiscovery = <E, R>(
   config: ClientServerConfig,
-  liveUpdates: Stream.Stream<ServerConfigStreamEvent, E, R>,
+  liveUpdates: Stream.Stream<LiveConfigUpdate, E, R>,
   launcher: EditorDiscovery,
   remoteOpenTargets: RemoteOpenTargets.RemoteOpenTargets["Service"],
   directEndpoints: Pick<DirectEndpoints.DirectEndpoints["Service"], "resolve">,
@@ -430,7 +442,14 @@ export const withLateConfigDiscovery = <E, R>(
           case "providerStatuses":
             return [{ ...current, providers: event.payload.providers }, [event]];
           case "settingsUpdated":
-            return [{ ...current, settings: event.payload.settings }, [event]];
+            return [{ ...current, ...event.payload }, [event]];
+          case "gatewayConfiguredVendorsChanged": {
+            const payload = {
+              settings: current.settings,
+              modelGatewayConfiguredVendors: event.vendors,
+            };
+            return [{ ...current, ...payload }, [{ version: 1, type: "settingsUpdated", payload }]];
+          }
           // Themes and usage-limit sources survive snapshots because snapshots never include them.
           default:
             return [current, [event]];
@@ -1475,7 +1494,10 @@ export const layerWsRpc = (
   clientAnalyticsProps: Readonly<Record<string, unknown>>,
   serverBrowser: ServerBrowser.ServerBrowser["Service"],
   reportProfiles: ServerBrowser.ProfileReporter,
-  settingsClient: { readonly secretReferences: boolean },
+  settingsClient: {
+    readonly secretReferences: boolean;
+    readonly trustedGatewayKeyTransport?: boolean;
+  },
 ) =>
   Layer.effectContext(
     Effect.gen(function* () {
@@ -1606,6 +1628,7 @@ export const layerWsRpc = (
       const storageCleanup = yield* StorageCleanup.StorageCleanup;
       const databaseStorage = yield* DatabaseStorage.DatabaseStorage;
       const serverSettings = yield* ServerSettings.ServerSettingsService;
+      const gatewayCredentials = yield* GatewayCredentials.GatewayCredentials;
       const isT3CreatedWorktree = yield* makeIsT3CreatedWorktree;
       const ompConfiguration = yield* makeOmpConfiguration;
       const secretResolver = yield* SecretResolver.SecretResolver;
@@ -1970,6 +1993,7 @@ export const layerWsRpc = (
             otlpLogsEnabled: config.otlpLogsUrl !== undefined,
           },
           settings,
+          modelGatewayConfiguredVendors: yield* gatewayCredentials.configuredVendors(),
           ...(serverSettings.managedPolicy === undefined
             ? {}
             : { managedPolicy: serverSettings.managedPolicy }),
@@ -2889,6 +2913,12 @@ export const layerWsRpc = (
               : serverSettings.updateProviderInstance(providerInstanceMutation, nextPatch);
             return ServerSettings.redactServerSettingsForClient(settings, settingsClient);
           }),
+        [WS_METHODS.serverConfigureModelGateway]: (input) =>
+          settingsClient.trustedGatewayKeyTransport !== true &&
+          (input.operation === "replaceVendorKey" ||
+            (input.operation === "createPreset" && input.key !== undefined))
+            ? Effect.fail(new GatewayConfigurationError({ reason: "insecure-transport" }))
+            : ModelGatewayConfiguration.configure(input),
         [WS_METHODS.serverDiscoverSourceControl]: (_input) => sourceControlDiscovery.discover,
         [WS_METHODS.serverCheckSecretSource]: (input) => secretCheck.check(input.source),
         [WS_METHODS.serverGetTraceDiagnostics]: (_input) =>
@@ -3619,6 +3649,7 @@ export const layerWsRpc = (
               // Buffer changes through discovery and the initial snapshot's send.
               const keybindingsChanges = yield* keybindings.subscribeChanges;
               const settingsChanges = yield* serverSettings.subscribeChanges;
+              const gatewayKeyChanges = yield* gatewayCredentials.subscribeChanges;
               const remoteTargets = yield* Effect.forkScoped(remoteOpenTargets.resolveTargets(), {
                 startImmediately: true,
               });
@@ -3717,13 +3748,20 @@ export const layerWsRpc = (
                   payload: { settings },
                 })),
               );
+              const gatewayPresenceUpdates = gatewayKeyChanges.pipe(
+                Stream.mapEffect(() => gatewayCredentials.configuredVendors()),
+                Stream.map((vendors) => ({
+                  type: "gatewayConfiguredVendorsChanged" as const,
+                  vendors,
+                })),
+              );
 
               const liveUpdates = Stream.merge(
                 keybindingsUpdates,
                 Stream.merge(
                   providerStatuses,
                   Stream.merge(
-                    settingsUpdates,
+                    Stream.merge(settingsUpdates, gatewayPresenceUpdates),
                     Stream.merge(environmentThemeUpdates, usageLimitSourceUpdates),
                   ),
                 ),
@@ -3855,6 +3893,18 @@ export const WS_RPC_SERVER_OPTIONS = {
   disableFatalDefects: true,
 } as const;
 
+function trustedGatewayKeyTransport(request: HttpServerRequest.HttpServerRequest, url: URL) {
+  const socket = NodeHttpServerRequest.toIncomingMessage(request).socket;
+  const address = NetAddress.ipFromString(socket?.remoteAddress ?? "");
+  const loopback =
+    address._tag === "Success" && NetAddress.isLoopback(NetAddress.toCanonical(address.success));
+  const forwardedProto = request.headers["x-forwarded-proto"];
+  if (loopback && forwardedProto !== undefined) {
+    return forwardedProto === "https" && url.protocol === "https:";
+  }
+  return loopback || (socket !== undefined && "encrypted" in socket && socket.encrypted === true);
+}
+
 const layerTeamHostRpcSerialization = Layer.succeed(RpcSerialization.RpcSerialization, {
   ...RpcSerialization.json,
   makeUnsafe: () => {
@@ -3970,13 +4020,10 @@ export const layer = Layer.unwrap(
           return httpEffect;
         }).pipe(
           Effect.provide(
-            layerWsRpc(
-              session,
-              clientAnalyticsProps,
-              serverBrowser,
-              reportProfiles,
-              readSettingsClient(url.value),
-            ).pipe(
+            layerWsRpc(session, clientAnalyticsProps, serverBrowser, reportProfiles, {
+              ...readSettingsClient(url.value),
+              trustedGatewayKeyTransport: trustedGatewayKeyTransport(request, url.value),
+            }).pipe(
               Layer.provideMerge(
                 teamHost === undefined ? RpcSerialization.layerJson : layerTeamHostRpcSerialization,
               ),

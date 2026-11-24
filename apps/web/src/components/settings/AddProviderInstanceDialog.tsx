@@ -1,6 +1,15 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { m as resolveMessage } from "~/i18n/messages";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
+import { useAtomValue } from "@effect/atom-react";
+import {
+  addGatewayPresetLabel,
+  availableGatewayHarnesses,
+  gatewayPresetRows,
+  gatewayReadOnlyMessage,
+  gatewayUnsupportedMessage,
+  modelGatewaySettingsAccess,
+} from "@t3tools/client-runtime/model-gateway-settings";
 
 import { Radio as RadioPrimitive } from "@base-ui/react/radio";
 import { CheckIcon, ChevronDownIcon } from "lucide-react";
@@ -33,6 +42,7 @@ import { cn } from "../../lib/utils";
 import { normalizeProviderAccentColor } from "../../providerInstances";
 import { managedInstanceLocks, useManagedPolicy } from "../../state/managedPolicy";
 import { readEnvironmentScope, useEnvironmentScope } from "../../state/session";
+import { providersIgnoringCheckedAtAtom, serverEnvironment } from "../../state/server";
 import { Button } from "../ui/button";
 import { ChatGptConnectionButton } from "./ChatGptConnectionButton";
 import { Dialog } from "../ui/dialog";
@@ -46,6 +56,7 @@ import { ProviderAccentColorPicker } from "./ProviderAccentColorPicker";
 import { SettingsGroup } from "./SettingsGroup";
 import { SettingsRow } from "./settingsLayout";
 import { ProviderSettingsForm, deriveProviderSettingsFields } from "./ProviderSettingsForm";
+import { ModelGatewayPresetCreateForm } from "./ModelGatewayPresetSection";
 import { WizardPanel, WizardPopup, WizardHeader, WizardFooter } from "../ui/wizard";
 import {
   ADD_PROVIDER_WIZARD_STEPS,
@@ -153,6 +164,7 @@ interface AddProviderInstanceDialogProps {
   readonly onCreated?: (instanceId: ProviderInstanceId, driver: ProviderDriverKind) => void;
   /** Opens with "Show more" expanded, so the ACP Registry search is in view. */
   readonly showMoreProviders?: boolean;
+  readonly initialGatewayPreset?: boolean;
 }
 
 export function AddProviderInstanceDialog({
@@ -162,6 +174,7 @@ export function AddProviderInstanceDialog({
   onOpenChange,
   onCreated,
   showMoreProviders: initialShowMoreProviders = false,
+  initialGatewayPreset = false,
 }: AddProviderInstanceDialogProps) {
   const gt = useGT();
   const m = useMessages();
@@ -169,11 +182,29 @@ export function AddProviderInstanceDialog({
   const secretSources = useSecretSources(environmentId);
   const persistProviderInstance = usePersistEnvironmentProviderInstanceMutation(environmentId);
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const supportsGatewayPresets = useAtomValue(
+    serverEnvironment.configValueAtom(environmentId),
+    (config) => config?.environment.capabilities.modelGatewayPresets === true,
+  );
+  const canConfigureGateway = useAtomValue(
+    serverEnvironment.configureModelGateway.permissionAtom(environmentId),
+  );
+  const gatewayProviders = useAtomValue(providersIgnoringCheckedAtAtom(environmentId));
+  const configuredVendors = useAtomValue(
+    serverEnvironment.configValueAtom(environmentId),
+    (config) => config?.modelGatewayConfiguredVendors,
+  );
+  const gatewayAccess = modelGatewaySettingsAccess(
+    { modelGatewayPresets: supportsGatewayPresets },
+    canConfigureGateway,
+  );
 
   const [wizardStep, setWizardStep] = useState(0);
   const [addingChatGptAccount, setAddingChatGptAccount] = useState(false);
+  const [addingGatewayPreset, setAddingGatewayPreset] = useState(initialGatewayPreset);
   // Drivers the administrator's policy leaves out are not offered at all.
   const managedPolicy = useManagedPolicy(environmentId);
+  const gatewayHarnessOptions = availableGatewayHarnesses(managedPolicy);
   const featuredDriverOptions = FEATURED_DRIVER_OPTIONS.filter((option) =>
     isManagedDriverAllowed(managedPolicy, option.driverKind),
   );
@@ -213,6 +244,7 @@ export function AddProviderInstanceDialog({
   const showRegistrySearch =
     !createdInstanceId &&
     !addingChatGptAccount &&
+    !addingGatewayPreset &&
     wizardStep === 0 &&
     !(isAcpRegistry && isManualAcpConfiguration);
   // Searches while Show more is closed, so the fold opens on results.
@@ -451,6 +483,49 @@ export function AddProviderInstanceDialog({
     );
   }
 
+  if (addingGatewayPreset) {
+    return (
+      <Dialog open={open} onOpenChange={onOpenChange}>
+        <WizardPopup size="wide">
+          <WizardHeader
+            title={m(addGatewayPresetLabel)}
+            description={gt("Add a preset on {environment}.", { environment: environmentLabel })}
+          />
+          <WizardPanel>
+            {open ? (
+              <ModelGatewayPresetCreateForm
+                target={{
+                  environmentId,
+                  environmentLabel,
+                  access: gatewayAccess,
+                  configuredVendors,
+                }}
+                presets={gatewayPresetRows(settings.providerInstances, gatewayProviders)}
+                harnesses={gatewayHarnessOptions}
+                onCreated={(id, harness) => {
+                  onCreated?.(id, ProviderDriverKind.make(harness));
+                  onOpenChange(false);
+                }}
+              />
+            ) : null}
+          </WizardPanel>
+          <WizardFooter>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                if (initialGatewayPreset) onOpenChange(false);
+                else setAddingGatewayPreset(false);
+              }}
+            >
+              {initialGatewayPreset ? gt("Cancel") : gt("Back to providers")}
+            </Button>
+          </WizardFooter>
+        </WizardPopup>
+      </Dialog>
+    );
+  }
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <WizardPopup size="wide">
@@ -506,6 +581,29 @@ export function AddProviderInstanceDialog({
                   aria-labelledby="add-instance-driver-label"
                 />
                 <MultipleAccountsNote environmentId={environmentId} driver={driver} />
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={gatewayAccess !== "editable" || gatewayHarnessOptions.length === 0}
+                    onClick={() => setAddingGatewayPreset(true)}
+                  >
+                    {m(addGatewayPresetLabel)}
+                  </Button>
+                  {gatewayAccess !== "editable" ? (
+                    <p className="text-xs text-muted-foreground">
+                      {m(
+                        gatewayAccess === "unsupported"
+                          ? gatewayUnsupportedMessage
+                          : gatewayReadOnlyMessage,
+                      )}
+                    </p>
+                  ) : gatewayHarnessOptions.length === 0 ? (
+                    <p className="text-xs text-muted-foreground">
+                      {gt("This environment's policy does not allow gateway presets.")}
+                    </p>
+                  ) : null}
+                </div>
               </div>
 
               {wizardStep === 0 && (moreDriverOptions.length > 0 || acpRegistryAllowed) ? (

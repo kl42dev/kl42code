@@ -7,6 +7,7 @@ import {
   AuthProvidersManageScope,
   type AuthEnvironmentScope,
 } from "./auth.ts";
+import { isModelGatewayInstanceId, MODEL_GATEWAY_DRIVER } from "./modelGateway.ts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Duration from "effect/Duration";
@@ -1854,10 +1855,16 @@ export const resolveProjectProviderInstanceEnabled = (
     projectId === null
       ? undefined
       : settings.projectSettingsOverrides[projectId]?.providerInstances?.[instanceId]?.enabled;
-  if (override !== undefined) return override;
   const instanceConfig = Object.hasOwn(settings.providerInstances, instanceId)
     ? settings.providerInstances[instanceId]
     : undefined;
+  if (
+    isModelGatewayInstanceId(instanceId) &&
+    (instanceConfig?.driver !== MODEL_GATEWAY_DRIVER ||
+      !resolveProviderInstanceEnabled(instanceConfig))
+  )
+    return false;
+  if (override !== undefined) return override;
   return instanceConfig !== undefined
     ? resolveProviderInstanceEnabled(instanceConfig)
     : isUnconfiguredDefaultInstanceEnabled(instanceId);
@@ -1938,6 +1945,9 @@ export const ServerSettingsOperation = Schema.Literals([
   "check-exists",
   "create-provider-instance",
   "write-provider-endpoint",
+  "write-gateway-provider",
+  "gateway-preset-not-found",
+  "gateway-key-already-configured",
   "read-file",
   "read-provider-history",
   "read-project-settings",
