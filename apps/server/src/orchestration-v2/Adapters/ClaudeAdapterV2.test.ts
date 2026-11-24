@@ -5415,6 +5415,81 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           assert.deepEqual(binding(second)?.result, { status: "parked", reason: "outOfRange" });
         }).pipe(Effect.provide(services)),
     );
+
+    it.effect.each([
+      { name: "thread reset", saved: undefined },
+      { name: "providerDefaults", saved: { mode: "providerDefaults" } as const },
+    ])(
+      "keeps previousApplied and displayed threshold when a busy $name is admitted without windowTokens",
+      ({ saved }) =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarnessWithOptions({
+            contextPolicyQualification: Effect.succeed(qualification),
+            readContextPolicy: () => Effect.succeed(enabled(model, 123_000, 90_000)),
+            freshQueueOnReopen: true,
+            close: Queue.shutdown,
+          });
+          const now = yield* DateTime.now;
+          const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+          yield* harness.runtime.startTurn(turn(harness, now, 1, policy(1, fixed(90_000), basis)));
+          yield* harness.offerAndWait(wakeTaskStarted);
+          // Empty modelUsage leaves Q1.contextPolicyWindow undefined, matching real zero/unmatched results.
+          yield* result(harness, 1);
+          assert.isTrue(yield* harness.hasPendingBackgroundWork);
+
+          const revision2 = CommandId.make("policy-edit-2");
+          const defaultsSnapshot: ContextPolicySnapshot = {
+            key:
+              saved === undefined
+                ? { source: "baseline" }
+                : { source: "thread", revision: revision2 },
+            threadRevision: revision2,
+            ...(saved === undefined ? {} : { policy: saved }),
+            basis: { modelSelection: CLAUDE_TEST_MODEL_SELECTION },
+            resolution: resolveContextPolicy({
+              policy: saved,
+              capability: undefined,
+              windowTokens: undefined,
+              sessionQualified: false,
+            }),
+          };
+          const priorTurnUpdates = harness.events.filter(
+            (event) =>
+              event.type === "provider_turn.updated" &&
+              event.providerTurn.tokenUsage?.autoCompactThreshold !== undefined,
+          ).length;
+          yield* harness.runtime.startTurn(turn(harness, now, 2, defaultsSnapshot));
+          yield* harness.offerAndWait(
+            makeAssistantTextFrame({
+              uuid: "00000000-0000-4000-8000-000000001202",
+              text: "Still using prior bound threshold.",
+              model,
+            }),
+          );
+          yield* result(harness, 2);
+
+          assert.lengthOf(harness.openedQueries, 1);
+          assert.deepEqual(binding(harness)?.result, { status: "pending", reason: "safeSession" });
+          assert.deepEqual(binding(harness)?.previousApplied?.target, {
+            mode: "threshold",
+            atTokens: 90_000,
+          });
+          assert.equal(binding(harness)?.previousApplied?.basis.windowTokens, 200_000);
+          const turnThresholds = harness.events
+            .filter(
+              (event) =>
+                event.type === "provider_turn.updated" &&
+                event.providerTurn.tokenUsage?.autoCompactThreshold !== undefined,
+            )
+            .slice(priorTurnUpdates)
+            .map((event) =>
+              event.type === "provider_turn.updated"
+                ? event.providerTurn.tokenUsage?.autoCompactThreshold
+                : undefined,
+            );
+          assert.equal(turnThresholds.at(-1), 90_000);
+        }).pipe(Effect.provide(services)),
+    );
   });
 
   describe("Claude Library session inputs", () => {

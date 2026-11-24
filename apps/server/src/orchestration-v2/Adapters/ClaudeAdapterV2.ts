@@ -14183,7 +14183,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             live.contextPolicyBinding !== undefined &&
             Equal.equals(live.contextPolicyBinding.attachment, identity.attachment) &&
             modelSelectionsEqual(previous.basis.modelSelection, identity.basis.modelSelection) &&
-            previous.basis.windowTokens === identity.basis.windowTokens
+            (previous.basis.windowTokens === identity.basis.windowTokens ||
+              (identity.basis.windowTokens === undefined &&
+                resolution.status === "ready" &&
+                resolution.target.mode === "defaults"))
               ? previous
               : undefined;
           let result: ContextPolicyBinding["result"];
@@ -14972,7 +14975,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const contextPolicyWindowTokens =
               liveBinding !== undefined &&
               modelSelectionsEqual(liveBinding.basis.modelSelection, turnInput.modelSelection)
-                ? liveBinding.basis.windowTokens
+                ? (liveBinding.basis.windowTokens ??
+                  previousClaudeThreshold(liveBinding)?.basis.windowTokens)
                 : undefined;
             const previousTarget = previousClaudeThreshold(liveBinding)?.target;
             const boundThreshold =
