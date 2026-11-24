@@ -2,6 +2,7 @@ import { useAtomValue } from "@effect/atom-react";
 import {
   classifyThreadTaskStopSummary,
   resolveExactSubagentTaskAction,
+  resolveThreadTaskRetryAction,
   threadTasksReadAuthorityKey,
   threadTaskSelectionPendingKey,
 } from "@t3tools/client-runtime/state/thread-tasks";
@@ -294,14 +295,20 @@ function NativeChildStopControl(props: {
   const [lastSubmitted, setLastSubmitted] = useState<{
     readonly authorityKey: string;
     readonly pendingKey: string;
+    readonly selection: ThreadTaskRowSelectionV1;
   } | null>(null);
-  const activeKey =
-    props.authorityKey === null
-      ? null
-      : (currentPendingKey ??
-        (lastSubmitted?.authorityKey === props.authorityKey ? lastSubmitted.pendingKey : null));
-  const taskPending = useThreadTaskActionPending(currentPendingKey);
-  const taskFeedback = useThreadTaskActionFeedback(activeKey);
+  const lastSubmittedMatchesAuthority =
+    props.authorityKey !== null && lastSubmitted?.authorityKey === props.authorityKey;
+  const currentFeedback = useThreadTaskActionFeedback(
+    props.authorityKey === null ? null : currentPendingKey,
+  );
+  const lastFeedback = useThreadTaskActionFeedback(
+    lastSubmittedMatchesAuthority ? lastSubmitted.pendingKey : null,
+  );
+  const taskFeedback = currentFeedback ?? lastFeedback;
+  const taskPending = useThreadTaskActionPending(
+    currentPendingKey ?? (lastSubmittedMatchesAuthority ? lastSubmitted.pendingKey : null),
+  );
   const applyTaskAction = useApplyThreadTaskAction();
 
   // Older servers check orchestration operate scope independently of steerNativeChild.
@@ -321,6 +328,25 @@ function NativeChildStopControl(props: {
     !props.supportsTaskActions && props.legacyStoppable && canInterruptLegacy;
 
   const rowOutcome = props.taskRow?.stop?.outcome ?? null;
+  const retryAction = props.supportsTaskActions
+    ? resolveThreadTaskRetryAction({
+        capturedSelection: lastSubmittedMatchesAuthority
+          ? lastSubmitted.selection
+          : props.taskSelection,
+        feedback: taskFeedback,
+        rowOutcome,
+      })
+    : null;
+  const canRetryTaskAction = useThreadTaskActionPermission(
+    props.supportsTaskActions ? props.environmentId : null,
+    retryAction?.selection ?? null,
+  );
+  const showRetryButton =
+    props.supportsTaskActions &&
+    props.authorityKey !== null &&
+    retryAction !== null &&
+    canRetryTaskAction &&
+    !taskPending;
   const feedbackNotice =
     rowOutcome !== null
       ? {
@@ -335,15 +361,16 @@ function NativeChildStopControl(props: {
             text: threadTaskFeedbackMessage(taskFeedback, messages),
             danger:
               taskFeedback.kind === "error" ||
-              classifyThreadTaskStopSummary(taskFeedback.receipt) === "failed" ||
-              classifyThreadTaskStopSummary(taskFeedback.receipt) === "refused" ||
-              classifyThreadTaskStopSummary(taskFeedback.receipt) === "unsupported",
+              (taskFeedback.kind === "receipt" &&
+                (classifyThreadTaskStopSummary(taskFeedback.receipt) === "failed" ||
+                  classifyThreadTaskStopSummary(taskFeedback.receipt) === "refused" ||
+                  classifyThreadTaskStopSummary(taskFeedback.receipt) === "unsupported")),
           }
         : legacyError !== null
           ? { text: legacyError, danger: true }
           : null;
 
-  if (!showTaskStopButton && !showLegacyStopButton && feedbackNotice === null) {
+  if (!showTaskStopButton && !showLegacyStopButton && !showRetryButton && feedbackNotice === null) {
     return null;
   }
 
@@ -354,6 +381,7 @@ function NativeChildStopControl(props: {
       setLastSubmitted({
         authorityKey: props.authorityKey,
         pendingKey: threadTaskSelectionPendingKey(props.environmentId, selection),
+        selection,
       });
       const outcome = await applyTaskAction({
         environmentId: props.environmentId,
@@ -376,6 +404,32 @@ function NativeChildStopControl(props: {
     if (result._tag === "Failure") {
       setLegacyError(gt("Could not stop the subagent."));
     } else {
+      props.onRefreshTranscript();
+    }
+  };
+
+  const retryStop = async () => {
+    if (
+      !props.supportsTaskActions ||
+      props.authorityKey === null ||
+      retryAction === null ||
+      retryAction.selection.kind !== "row" ||
+      !canRetryTaskAction ||
+      taskPending
+    )
+      return;
+    setLastSubmitted({
+      authorityKey: props.authorityKey,
+      pendingKey: threadTaskSelectionPendingKey(props.environmentId, retryAction.selection),
+      selection: retryAction.selection,
+    });
+    const outcome = await applyTaskAction({
+      environmentId: props.environmentId,
+      threadId: props.threadId,
+      selection: retryAction.selection,
+      ...(retryAction.mode === "replay" ? { requestId: retryAction.requestId } : {}),
+    });
+    if (outcome.kind === "receipt") {
       props.onRefreshTranscript();
     }
   };
@@ -418,6 +472,9 @@ function NativeChildStopControl(props: {
           disabled={props.supportsTaskActions ? taskPending : legacyStopping}
           onPress={() => void stop()}
         />
+      ) : null}
+      {showRetryButton ? (
+        <Button label={gt("Try again")} tone="secondary" onPress={() => void retryStop()} />
       ) : null}
     </View>
   );

@@ -2,6 +2,7 @@ import { StackActions, useNavigation } from "@react-navigation/native";
 import {
   canPageThreadTaskReceipts,
   classifyThreadTaskStopSummary,
+  resolveThreadTaskRetryAction,
   selectThreadTaskAction,
   threadTasksReadAuthorityKey,
   threadTaskSelectionPendingKey,
@@ -14,6 +15,7 @@ import type {
   ThreadId,
   ThreadTaskRequestId,
   ThreadTaskRowSelectionV1,
+  ThreadTaskSelectionV1,
   ThreadTasksRowV1,
   ThreadTaskStopSummaryV1,
   ThreadTaskStopTargetV1,
@@ -139,14 +141,31 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
   const [lastStopAll, setLastStopAll] = useState<{
     readonly authorityKey: string;
     readonly pendingKey: string;
+    readonly selection: ThreadTaskSelectionV1;
   } | null>(null);
-  const activeStopAllFeedbackKey =
-    readAuthorityKey === null
-      ? null
-      : (stopAllPendingKey ??
-        (lastStopAll?.authorityKey === readAuthorityKey ? lastStopAll.pendingKey : null));
-  const stopAllPending = useThreadTaskActionPending(stopAllPendingKey);
-  const stopAllFeedback = useThreadTaskActionFeedback(activeStopAllFeedbackKey);
+  const lastStopAllMatchesAuthority =
+    readAuthorityKey !== null && lastStopAll?.authorityKey === readAuthorityKey;
+  const currentStopAllFeedback = useThreadTaskActionFeedback(
+    readAuthorityKey === null ? null : stopAllPendingKey,
+  );
+  const lastStopAllFeedback = useThreadTaskActionFeedback(
+    lastStopAllMatchesAuthority ? lastStopAll.pendingKey : null,
+  );
+  const stopAllFeedback = currentStopAllFeedback ?? lastStopAllFeedback;
+  const stopAllRetry = resolveThreadTaskRetryAction({
+    capturedSelection: lastStopAllMatchesAuthority
+      ? lastStopAll.selection
+      : (stopAllAction?.selection ?? null),
+    feedback: stopAllFeedback,
+    rowOutcome: null,
+  });
+  const canRetryStopAll = useThreadTaskActionPermission(
+    props.mode === "direct" ? props.environmentId : null,
+    stopAllRetry?.selection ?? null,
+  );
+  const stopAllPending = useThreadTaskActionPending(
+    stopAllPendingKey ?? (lastStopAllMatchesAuthority ? lastStopAll.pendingKey : null),
+  );
   const applyTaskAction = useApplyThreadTaskAction();
 
   const handleStopAll = async () => {
@@ -162,11 +181,34 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
     setLastStopAll({
       authorityKey: readAuthorityKey,
       pendingKey: threadTaskSelectionPendingKey(props.environmentId, selection),
+      selection,
     });
     await applyTaskAction({
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection,
+    });
+  };
+
+  const handleRetryStopAll = async () => {
+    if (
+      props.mode !== "direct" ||
+      readAuthorityKey === null ||
+      stopAllRetry === null ||
+      !canRetryStopAll ||
+      stopAllPending
+    )
+      return;
+    setLastStopAll({
+      authorityKey: readAuthorityKey,
+      pendingKey: threadTaskSelectionPendingKey(props.environmentId, stopAllRetry.selection),
+      selection: stopAllRetry.selection,
+    });
+    await applyTaskAction({
+      environmentId: props.environmentId,
+      threadId: props.threadId,
+      selection: stopAllRetry.selection,
+      ...(stopAllRetry.mode === "replay" ? { requestId: stopAllRetry.requestId } : {}),
     });
   };
 
@@ -283,11 +325,14 @@ export function AgentTasksSection(props: AgentTasksSectionProps) {
           <Text className="min-w-0 flex-1 text-xs text-foreground">
             {threadTaskFeedbackMessage(stopAllFeedback, messages)}
           </Text>
-          {stopAllFeedback.kind === "error" && showStopAllButton ? (
+          {stopAllRetry !== null &&
+          props.mode === "direct" &&
+          canRetryStopAll &&
+          !stopAllPending ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={gt("Try Stop all again")}
-              onPress={() => void handleStopAll()}
+              onPress={() => void handleRetryStopAll()}
               className="min-h-[44px] justify-center px-2 active:opacity-70"
             >
               <Text className="font-t3-medium text-xs text-primary-text">{gt("Try again")}</Text>
@@ -541,16 +586,20 @@ function TaskRow(props: {
   const [lastSubmitted, setLastSubmitted] = useState<{
     readonly authorityKey: string;
     readonly pendingKey: string;
+    readonly selection: ThreadTaskRowSelectionV1;
   } | null>(null);
-  const activeFeedbackKey =
-    props.authorityKey === null
-      ? null
-      : (pendingKey ??
-        (lastSubmitted !== null && lastSubmitted.authorityKey === props.authorityKey
-          ? lastSubmitted.pendingKey
-          : null));
-  const pending = useThreadTaskActionPending(pendingKey);
-  const localFeedback = useThreadTaskActionFeedback(activeFeedbackKey);
+  const lastSubmittedMatchesAuthority =
+    props.authorityKey !== null && lastSubmitted?.authorityKey === props.authorityKey;
+  const currentFeedback = useThreadTaskActionFeedback(
+    props.authorityKey === null ? null : pendingKey,
+  );
+  const lastFeedback = useThreadTaskActionFeedback(
+    lastSubmittedMatchesAuthority ? lastSubmitted.pendingKey : null,
+  );
+  const localFeedback = currentFeedback ?? lastFeedback;
+  const pending = useThreadTaskActionPending(
+    pendingKey ?? (lastSubmittedMatchesAuthority ? lastSubmitted.pendingKey : null),
+  );
   const applyTaskAction = useApplyThreadTaskAction();
 
   const title = threadTaskRowTitle(row, messages);
@@ -583,15 +632,25 @@ function TaskRow(props: {
       ? outcome.state === "failed" || outcome.state === "refused" || outcome.state === "unsupported"
       : localFeedback !== null &&
         (localFeedback.kind === "error" ||
-          classifyThreadTaskStopSummary(localFeedback.receipt) === "failed" ||
-          classifyThreadTaskStopSummary(localFeedback.receipt) === "refused" ||
-          classifyThreadTaskStopSummary(localFeedback.receipt) === "unsupported");
+          (localFeedback.kind === "receipt" &&
+            (classifyThreadTaskStopSummary(localFeedback.receipt) === "failed" ||
+              classifyThreadTaskStopSummary(localFeedback.receipt) === "refused" ||
+              classifyThreadTaskStopSummary(localFeedback.receipt) === "unsupported")));
+  const retryAction = resolveThreadTaskRetryAction({
+    capturedSelection: lastSubmittedMatchesAuthority ? lastSubmitted.selection : selection,
+    feedback: localFeedback,
+    rowOutcome: outcome,
+  });
+  const canRetryPermission = useThreadTaskActionPermission(
+    props.mode === "direct" ? props.environmentId : null,
+    retryAction?.selection ?? null,
+  );
   const canRetry =
-    selection !== null &&
-    canAct &&
-    !pending &&
-    ((outcome !== null && outcome.state === "failed" && outcome.retryable) ||
-      localFeedback?.kind === "error");
+    props.mode === "direct" &&
+    props.authorityKey !== null &&
+    retryAction !== null &&
+    canRetryPermission &&
+    !pending;
 
   const runAction = async () => {
     if (
@@ -605,11 +664,35 @@ function TaskRow(props: {
     setLastSubmitted({
       authorityKey: props.authorityKey,
       pendingKey: threadTaskSelectionPendingKey(props.environmentId, selection),
+      selection,
     });
     await applyTaskAction({
       environmentId: props.environmentId,
       threadId: props.threadId,
       selection,
+    });
+  };
+
+  const runRetry = async () => {
+    if (
+      props.mode !== "direct" ||
+      props.authorityKey === null ||
+      retryAction === null ||
+      retryAction.selection.kind !== "row" ||
+      !canRetryPermission ||
+      pending
+    )
+      return;
+    setLastSubmitted({
+      authorityKey: props.authorityKey,
+      pendingKey: threadTaskSelectionPendingKey(props.environmentId, retryAction.selection),
+      selection: retryAction.selection,
+    });
+    await applyTaskAction({
+      environmentId: props.environmentId,
+      threadId: props.threadId,
+      selection: retryAction.selection,
+      ...(retryAction.mode === "replay" ? { requestId: retryAction.requestId } : {}),
     });
   };
 
@@ -810,7 +893,7 @@ function TaskRow(props: {
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={gt("Try again for {title}", { title })}
-              onPress={() => void runAction()}
+              onPress={() => void runRetry()}
               className="min-h-[44px] items-center justify-center rounded-full bg-secondary px-3.5 active:opacity-70"
             >
               <Text className="font-t3-medium text-xs text-secondary-foreground">

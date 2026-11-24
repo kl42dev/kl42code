@@ -531,9 +531,15 @@ export function threadTaskFeedbackMessage(
   feedback: ThreadTaskActionFeedback,
   resolve: MessageResolver = m,
 ): string {
-  return feedback.kind === "receipt"
-    ? threadTaskReceiptSummaryLabel(feedback.receipt, resolve)
-    : threadTaskErrorReasonLabel(feedback.reason, resolve);
+  if (feedback.kind === "receipt") {
+    return threadTaskReceiptSummaryLabel(feedback.receipt, resolve);
+  }
+  if (feedback.kind === "ambiguous") {
+    return resolve(
+      msg("Connection dropped before confirmation. It will check again on reconnect."),
+    );
+  }
+  return threadTaskErrorReasonLabel(feedback.reason, resolve);
 }
 
 export function threadTasksStopAllPolicyNote(

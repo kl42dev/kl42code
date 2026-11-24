@@ -162,7 +162,15 @@ export function SubagentStopButton(props: {
         threadId: props.subagent.threadId,
         selection: taskSelection,
       });
-      if (outcome.kind === "error") {
+      if (outcome.kind === "ambiguous") {
+        Dialog.alert(
+          workflow ? gt("Workflow stop update") : gt("Agent stop update"),
+          threadTaskFeedbackMessage(
+            { kind: "ambiguous", request: outcome.request, reason: outcome.reason },
+            messages,
+          ),
+        );
+      } else if (outcome.kind === "error") {
         const errorTitle =
           taskSelection.action === "removeQueuedDelegate" ||
           taskSelection.action === "removeQueuedRemoteDelegate"

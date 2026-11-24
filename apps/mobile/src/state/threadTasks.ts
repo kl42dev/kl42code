@@ -1,11 +1,13 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
+  classifyThreadTaskActionError,
   createThreadTasksEnvironmentAtoms,
   initialThreadTasksState,
   selectThreadTasks,
   sharedThreadTaskPendingStore,
   threadTaskSelectionPendingKey,
   type ThreadTaskActionFeedback,
+  type ThreadTaskCapturedRequest,
   type ThreadTasksState,
   type ThreadTasksView,
 } from "@t3tools/client-runtime/state/thread-tasks";
@@ -14,16 +16,13 @@ import {
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
 import {
-  EnvironmentAuthorizationError,
   ThreadTaskRequestId,
-  ThreadTasksError,
   type EnvironmentId,
   type ThreadId,
   type ThreadTaskLocator,
   type ThreadTaskSelectionV1,
   type ThreadTaskStopSummaryV1,
 } from "@t3tools/contracts";
-import * as Schema from "effect/Schema";
 import { Atom } from "effect/reactivity";
 import { useContext } from "react";
 
@@ -39,9 +38,6 @@ const IDLE_TASKS_STATE_ATOM = Atom.make<ThreadTasksState>(initialThreadTasksStat
 const NO_TASK_ACTION_PERMISSION_ATOM = Atom.make(false).pipe(
   Atom.withLabel("mobile-thread-tasks:permission:none"),
 );
-
-const isThreadTasksError = Schema.is(ThreadTasksError);
-const isEnvironmentAuthorizationError = Schema.is(EnvironmentAuthorizationError);
 
 export interface ThreadTasksHookResult {
   readonly state: ThreadTasksState;
@@ -106,15 +102,19 @@ export function useThreadTaskActionFeedback(key: string | null): ThreadTaskActio
 
 export type ApplyThreadTaskActionOutcome =
   | { readonly kind: "skipped" }
-  | { readonly kind: "interrupted" }
   | { readonly kind: "receipt"; readonly receipt: ThreadTaskStopSummaryV1 }
-  | { readonly kind: "error"; readonly reason: string | null; readonly error: unknown };
-
-function actionFailureReason(error: unknown): string | null {
-  if (isEnvironmentAuthorizationError(error)) return "permission_denied";
-  if (isThreadTasksError(error)) return error.reason;
-  return null;
-}
+  | {
+      readonly kind: "ambiguous";
+      readonly request: ThreadTaskCapturedRequest;
+      readonly reason: string | null;
+      readonly error?: unknown;
+    }
+  | {
+      readonly kind: "error";
+      readonly reason: string | null;
+      readonly retryable: boolean;
+      readonly error: unknown;
+    };
 
 export function useApplyThreadTaskAction() {
   const registry = useContext(RegistryContext);
@@ -126,17 +126,29 @@ export function useApplyThreadTaskAction() {
     readonly environmentId: EnvironmentId;
     readonly threadId: ThreadId;
     readonly selection: ThreadTaskSelectionV1;
+    readonly requestId?: ThreadTaskRequestId;
   }): Promise<ApplyThreadTaskActionOutcome> => {
     const key = threadTaskSelectionPendingKey(input.environmentId, input.selection);
     if (registry.get(sharedThreadTaskPendingStore.isPendingAtom(key))) {
       return { kind: "skipped" };
     }
+    const requestId =
+      input.requestId ??
+      sharedThreadTaskPendingStore.resolveRequestId(registry, key, input, () =>
+        ThreadTaskRequestId.make(uuidv4()),
+      );
+    const request: ThreadTaskCapturedRequest = {
+      environmentId: input.environmentId,
+      threadId: input.threadId,
+      selection: input.selection,
+      requestId,
+    };
     sharedThreadTaskPendingStore.begin(registry, key);
     const result = await applyAction({
       environmentId: input.environmentId,
       input: {
         threadId: input.threadId,
-        requestId: ThreadTaskRequestId.make(uuidv4()),
+        requestId,
         selection: input.selection,
       },
     });
@@ -145,16 +157,39 @@ export function useApplyThreadTaskAction() {
       sharedThreadTaskPendingStore.finish(registry, key, {
         kind: "receipt",
         receipt,
+        selection: input.selection,
       });
       return { kind: "receipt", receipt };
     }
     if (isAtomCommandInterrupted(result)) {
-      sharedThreadTaskPendingStore.clear(registry, key);
-      return { kind: "interrupted" };
+      sharedThreadTaskPendingStore.finish(registry, key, {
+        kind: "ambiguous",
+        request,
+        reason: "unavailable",
+      });
+      return { kind: "ambiguous", request, reason: "unavailable" };
     }
     const error = squashAtomCommandFailure(result);
-    const reason = actionFailureReason(error);
-    sharedThreadTaskPendingStore.finish(registry, key, { kind: "error", reason });
-    return { kind: "error", reason, error };
+    const classified = classifyThreadTaskActionError(error);
+    if (classified.kind === "ambiguous") {
+      sharedThreadTaskPendingStore.finish(registry, key, {
+        kind: "ambiguous",
+        request,
+        reason: classified.reason,
+      });
+      return { kind: "ambiguous", request, reason: classified.reason, error };
+    }
+    sharedThreadTaskPendingStore.finish(registry, key, {
+      kind: "error",
+      reason: classified.reason,
+      retryable: classified.retryable,
+      selection: input.selection,
+    });
+    return {
+      kind: "error",
+      reason: classified.reason,
+      retryable: classified.retryable,
+      error,
+    };
   };
 }

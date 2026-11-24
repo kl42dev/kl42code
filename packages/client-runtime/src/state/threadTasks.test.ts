@@ -22,7 +22,9 @@ import {
   RunId,
   SubscribeThreadTasksInputV1,
   ThreadId,
+  ThreadTaskRequestId,
   ThreadTaskStopPageV1,
+  ThreadTasksError,
   ThreadTasksFrameV1,
   WS_METHODS,
   type ServerConfig,
@@ -34,6 +36,7 @@ import type { RpcSession } from "../rpc/session.ts";
 import {
   canPageThreadTaskReceipts,
   canonicalThreadTaskTargets,
+  classifyThreadTaskActionError,
   classifyThreadTaskStopSummary,
   createThreadTaskPendingStore,
   createThreadTasksEnvironmentAtoms,
@@ -45,6 +48,7 @@ import {
   reduceThreadTasksFixture,
   resolveExactForceStopTaskAction,
   resolveExactSubagentTaskAction,
+  resolveThreadTaskRetryAction,
   selectThreadTaskAction,
   selectThreadTasks,
   threadTaskRowPendingKey,
@@ -727,6 +731,13 @@ describe("Thread Tasks environment atoms", () => {
       readonly getThreadTaskStop?: (
         input: unknown,
       ) => Effect.Effect<typeof threadTaskStopReceiptFixtures.history, unknown>;
+      readonly applyThreadTaskAction?: (input: unknown) => Effect.Effect<
+        {
+          readonly version: 1;
+          readonly receipt: (typeof threadTaskStopReceiptFixtures.history.receipts)[number];
+        },
+        unknown
+      >;
     } = {},
   ): RpcSession {
     let directAttempt = 0;
@@ -751,6 +762,12 @@ describe("Thread Tasks environment atoms", () => {
         [ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop]: (input: unknown) =>
           options.getThreadTaskStop?.(input) ??
           Effect.succeed(threadTaskStopReceiptFixtures.history),
+        [ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction]: (input: unknown) =>
+          options.applyThreadTaskAction?.(input) ??
+          Effect.succeed({
+            version: 1 as const,
+            receipt: threadTaskStopReceiptFixtures.history.receipts[0]!,
+          }),
       },
     } as unknown as RpcSession;
   }
@@ -759,6 +776,9 @@ describe("Thread Tasks environment atoms", () => {
     capabilities: ServerConfig["environment"]["capabilities"],
     options: Parameters<typeof makeSession>[1] & {
       readonly pendingStore?: ReturnType<typeof createThreadTaskPendingStore>;
+      readonly replayAction?: NonNullable<
+        Parameters<typeof createThreadTasksEnvironmentAtoms>[1]
+      >["replayAction"];
     } = {},
   ) {
     return Effect.gen(function* () {
@@ -793,10 +813,10 @@ describe("Thread Tasks environment atoms", () => {
         runtime,
         registry,
         sessionRef,
-        atoms: createThreadTasksEnvironmentAtoms(
-          runtime,
-          options.pendingStore ? { pendingStore: options.pendingStore } : undefined,
-        ),
+        atoms: createThreadTasksEnvironmentAtoms(runtime, {
+          ...(options.pendingStore ? { pendingStore: options.pendingStore } : {}),
+          ...(options.replayAction ? { replayAction: options.replayAction } : {}),
+        }),
       };
     });
   }
@@ -1433,6 +1453,216 @@ describe("Thread Tasks environment atoms", () => {
         unmountPage2();
         unmountPage1();
         unmountDirect();
+      }),
+  );
+
+  it.effect(
+    "replays ambiguous requests by requestId on authorized reconnect and keeps original generation for definite retries",
+    () =>
+      Effect.gen(function* () {
+        const pendingStore = createThreadTaskPendingStore();
+        const selectionA = {
+          kind: "row" as const,
+          action: "removeQueued" as const,
+          locator: { kind: "run" as const, runId: RunId.make("run-queued-a") },
+          expectedGeneration: "a".repeat(64),
+        };
+        const requestIdA = ThreadTaskRequestId.make("11111111-1111-4111-8111-111111111111");
+        const keyA = threadTaskSelectionPendingKey(local.owner.environmentId, selectionA);
+
+        // Lost transport response is classified ambiguous; definite errors distinguish retryable vs non-retryable.
+        expect(
+          classifyThreadTaskActionError(
+            new RpcClientError.RpcClientError({
+              reason: new RpcClientError.RpcClientDefect({
+                message: "socket closed",
+                cause: new Error("socket closed"),
+              }),
+            }),
+          ),
+        ).toEqual({ kind: "ambiguous", reason: "unavailable" });
+        expect(
+          classifyThreadTaskActionError(new ThreadTasksError({ reason: "unavailable" })),
+        ).toEqual({ kind: "definite", reason: "unavailable", retryable: true });
+        expect(
+          classifyThreadTaskActionError(new ThreadTasksError({ reason: "unsupported" })),
+        ).toEqual({ kind: "definite", reason: "unsupported", retryable: false });
+
+        const replayedInputs: Array<unknown> = [];
+        const replayDone = yield* Deferred.make<void>();
+        const confirmedReceipt = {
+          ...threadTaskStopReceiptFixtures.history.receipts[0]!,
+          operationId: requestIdA,
+          selectionKind: "row" as const,
+          settled: true,
+          totals: {
+            accepted: 0,
+            outstanding: 0,
+            confirmed: 1,
+            ended: 0,
+            refused: 0,
+            unsupported: 0,
+            failed: 0,
+          },
+        };
+
+        const { registry, sessionRef, atoms } = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true, threadTaskActionsV1: true },
+          {
+            directFrames: local.frames,
+            pendingStore,
+            replayAction: (_reg, target, session) =>
+              session.client[ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction](target.input),
+          },
+        );
+        const directAtom = atoms.directTasksAtom(local.owner);
+        const unmount = registry.mount(directAtom);
+        const state1 = yield* awaitAtom(
+          registry,
+          directAtom,
+          (state) => state.sync.kind === "ready",
+        );
+
+        // Record an ambiguous request (simulating a lost transport response for selectionA + requestIdA).
+        pendingStore.finish(registry, keyA, {
+          kind: "ambiguous",
+          request: {
+            environmentId: local.owner.environmentId,
+            threadId: local.owner.threadId,
+            selection: selectionA,
+            requestId: requestIdA,
+          },
+          reason: "unavailable",
+        });
+
+        // Replaying while ambiguous reuses the exact same requestId and original selection.
+        expect(
+          resolveThreadTaskRetryAction({
+            capturedSelection: selectionA,
+            feedback: registry.get(pendingStore.feedbackAtom(keyA)),
+            rowOutcome: null,
+          }),
+        ).toEqual({
+          mode: "replay",
+          requestId: requestIdA,
+          selection: selectionA,
+        });
+
+        // Definite retryable failure uses a new requestId with the original captured selection.
+        expect(
+          resolveThreadTaskRetryAction({
+            capturedSelection: selectionA,
+            feedback: {
+              kind: "error",
+              reason: "unavailable",
+              retryable: true,
+              selection: selectionA,
+            },
+            rowOutcome: null,
+          }),
+        ).toEqual({
+          mode: "new-request",
+          selection: selectionA,
+        });
+
+        // Definite stale refusal and unsupported outcomes are not retryable.
+        expect(
+          resolveThreadTaskRetryAction({
+            capturedSelection: selectionA,
+            feedback: {
+              kind: "receipt",
+              receipt: threadTaskStopReceiptFixtures.history.receipts[0]!,
+              selection: selectionA,
+            },
+            rowOutcome: { state: "refused", reason: "stale_generation" },
+          }),
+        ).toBeNull();
+        expect(
+          resolveThreadTaskRetryAction({
+            capturedSelection: selectionA,
+            feedback: null,
+            rowOutcome: { state: "unsupported", reason: "provider_unsupported" },
+          }),
+        ).toBeNull();
+
+        // Authorized reconnect replays the exact same requestId, threadId, and selection.
+        const session2 = makeSession(
+          { repositoryIdentity: false, threadTasksV1: true, threadTaskActionsV1: true },
+          {
+            directFrames: local.frames,
+            applyThreadTaskAction: (input) => {
+              replayedInputs.push(input);
+              return Deferred.succeed(replayDone, undefined).pipe(
+                Effect.as({ version: 1 as const, receipt: confirmedReceipt }),
+              );
+            },
+          },
+        );
+        yield* SubscriptionRef.set(sessionRef, Option.some(session2));
+        yield* awaitAtom(
+          registry,
+          directAtom,
+          (state) => state.sync.kind === "ready" && state.connectionId !== state1.connectionId,
+        );
+        yield* Deferred.await(replayDone);
+        const settledFeedback = yield* awaitAtom(
+          registry,
+          pendingStore.feedbackAtom(keyA),
+          (feedback) => feedback?.kind === "receipt",
+        );
+        expect(replayedInputs).toEqual([
+          {
+            threadId: local.owner.threadId,
+            requestId: requestIdA,
+            selection: selectionA,
+          },
+        ]);
+        expect(settledFeedback).toEqual({
+          kind: "receipt",
+          receipt: confirmedReceipt,
+          selection: selectionA,
+        });
+
+        // If the reconnected cut already contains the receipt for an ambiguous requestId, reconcile without re-sending.
+        const existingReceiptId = threadTaskStopReceiptFixtures.history.receipts[0]!.operationId;
+        const selectionB = {
+          kind: "row" as const,
+          action: "removeQueued" as const,
+          locator: { kind: "run" as const, runId: RunId.make("run-queued-b") },
+          expectedGeneration: "b".repeat(64),
+        };
+        const keyB = threadTaskSelectionPendingKey(local.owner.environmentId, selectionB);
+        pendingStore.finish(registry, keyB, {
+          kind: "ambiguous",
+          request: {
+            environmentId: local.owner.environmentId,
+            threadId: local.owner.threadId,
+            selection: selectionB,
+            requestId: existingReceiptId,
+          },
+          reason: "unavailable",
+        });
+        replayedInputs.length = 0;
+        const session3 = makeSession(
+          { repositoryIdentity: false, threadTasksV1: true, threadTaskActionsV1: true },
+          {
+            directFrames: local.frames,
+            applyThreadTaskAction: (input) => {
+              replayedInputs.push(input);
+              return Effect.succeed({ version: 1 as const, receipt: confirmedReceipt });
+            },
+          },
+        );
+        yield* SubscriptionRef.set(sessionRef, Option.some(session3));
+        const reconciledFromCut = yield* awaitAtom(
+          registry,
+          pendingStore.feedbackAtom(keyB),
+          (feedback) => feedback?.kind === "receipt",
+        );
+        expect(reconciledFromCut?.kind).toBe("receipt");
+        expect(replayedInputs).toEqual([]);
+
+        unmount();
       }),
   );
 });

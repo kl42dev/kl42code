@@ -50,6 +50,9 @@ const directStateAtom = Atom.make<ThreadTasksState>(initialThreadTasksState).pip
 const linkedStateAtom = Atom.make<ThreadTasksState>(initialThreadTasksState).pipe(Atom.keepAlive);
 const directPanelAtom = Atom.make<AgentPanel | null>(null).pipe(Atom.keepAlive);
 const linkedPanelAtom = Atom.make<AgentPanel | null>(null).pipe(Atom.keepAlive);
+const feedbackByKeyAtom = Atom.make<ReadonlyMap<string, ThreadTaskActionFeedback>>(new Map()).pipe(
+  Atom.keepAlive,
+);
 
 vi.mock("react-native", () => ({
   View: renderSlot,
@@ -180,7 +183,10 @@ vi.mock("../../state/threadTasks", () => ({
   },
   useThreadTaskActionPermission: () => mocks.canAct,
   useThreadTaskActionPending: () => mocks.pending,
-  useThreadTaskActionFeedback: (key: string | null) => (key === null ? null : mocks.feedback),
+  useThreadTaskActionFeedback: (key: string | null) => {
+    const byKey = useAtomValue(feedbackByKeyAtom);
+    return key === null ? null : (byKey.get(key) ?? mocks.feedback);
+  },
   useApplyThreadTaskAction: () => mocks.applyTaskAction,
 }));
 vi.mock("./agentPanel.logic", () => ({
@@ -217,6 +223,7 @@ beforeEach(() => {
   registry.set(linkedStateAtom, reduceThreadTasksFixture(threadTasksFixtures.linked));
   registry.set(directPanelAtom, null);
   registry.set(linkedPanelAtom, null);
+  registry.set(feedbackByKeyAtom, new Map());
   mocks.navigate.mockReset();
   mocks.dispatch.mockReset();
   mocks.openThread.mockReset();
@@ -506,6 +513,139 @@ describe("AgentTasksSection fixtures and interactions", () => {
     );
     expect(container.textContent).not.toContain("Changed before stop could run");
     expect(mocks.activeReceiptQueries).toEqual([]);
+  });
+
+  it("replays ambiguous requests by requestId and retries definite failures against original generation even after generation B arrives", async () => {
+    const owner = threadTasksFixtures.local.owner;
+    const initialState = reduceThreadTasksFixture(threadTasksFixtures.local);
+    const queuedRowA = selectThreadTasks(initialState).rows.find(
+      (row) => row.kind === "queue" && row.control.kind === "row",
+    );
+    expect(queuedRowA?.control.kind).toBe("row");
+    if (!queuedRowA || queuedRowA.control.kind !== "row") throw new Error("missing queued row");
+    const selectionA = queuedRowA.control;
+    const keyA = `row:${owner.environmentId}:${selectionA.expectedGeneration}:${selectionA.action}`;
+    const requestIdA = "11111111-1111-4111-8111-111111111111";
+
+    // Build a later cut where the same row has a newer generation B.
+    const selectionB = {
+      ...selectionA,
+      expectedGeneration: "b".repeat(64),
+    };
+    const nextFrames = threadTasksFixtures.local.frames.map((frame) => {
+      if (frame.kind !== "rows") return frame;
+      return {
+        ...frame,
+        entries: frame.entries.map((entry) =>
+          entry.kind === "row" && entry.row.key === queuedRowA.key
+            ? { ...entry, row: { ...entry.row, control: selectionB } }
+            : entry,
+        ),
+      };
+    });
+    const nextStateB = reduceThreadTasksFixture(
+      { ...threadTasksFixtures.local, frames: nextFrames },
+      "fixture",
+    );
+
+    // 1. Ambiguous lost transport reply on generation A, followed by generation B arriving.
+    registry.set(
+      feedbackByKeyAtom,
+      new Map([
+        [
+          keyA,
+          {
+            kind: "ambiguous",
+            request: {
+              environmentId: owner.environmentId,
+              threadId: owner.threadId,
+              selection: selectionA,
+              requestId: requestIdA as never,
+            },
+            reason: "unavailable",
+          } as ThreadTaskActionFeedback,
+        ],
+      ]),
+    );
+
+    act(() =>
+      root.render(
+        <RegistryContext.Provider value={registry}>
+          <AgentTasksSection
+            mode="direct"
+            environmentId={owner.environmentId}
+            threadId={owner.threadId}
+          />
+        </RegistryContext.Provider>,
+      ),
+    );
+
+    const queuedTitle = queuedRowA.title ?? "Scheduled message";
+    const removeLabel = `Remove ${queuedTitle}`;
+    await act(async () => buttonByLabel(removeLabel)!.click());
+    mocks.applyTaskAction.mockClear();
+
+    // Generation B arrives before the user taps Try again.
+    act(() => registry.set(directStateAtom, nextStateB));
+    const retryButton = buttonByLabel(`Try again for ${queuedTitle}`);
+    expect(retryButton).toBeDefined();
+    await act(async () => retryButton!.click());
+    expect(mocks.applyTaskAction).toHaveBeenCalledWith({
+      environmentId: owner.environmentId,
+      threadId: owner.threadId,
+      selection: selectionA,
+      requestId: requestIdA,
+    });
+
+    // 2. Definite retryable failure on generation A: Try again uses a new requestId with generation A (not B).
+    mocks.applyTaskAction.mockClear();
+    act(() =>
+      registry.set(
+        feedbackByKeyAtom,
+        new Map([
+          [
+            keyA,
+            {
+              kind: "error",
+              reason: "unavailable",
+              retryable: true,
+              selection: selectionA,
+            } as ThreadTaskActionFeedback,
+          ],
+        ]),
+      ),
+    );
+    await act(async () => buttonByLabel(`Try again for ${queuedTitle}`)!.click());
+    expect(mocks.applyTaskAction).toHaveBeenCalledWith({
+      environmentId: owner.environmentId,
+      threadId: owner.threadId,
+      selection: selectionA,
+    });
+
+    // 3. Definite stale refusal hides Try again; pressing main Remove uses the new generation B.
+    mocks.applyTaskAction.mockClear();
+    act(() =>
+      registry.set(
+        feedbackByKeyAtom,
+        new Map([
+          [
+            keyA,
+            {
+              kind: "receipt",
+              receipt: threadTaskStopReceiptFixtures.history.receipts[0]!,
+              selection: selectionA,
+            } as ThreadTaskActionFeedback,
+          ],
+        ]),
+      ),
+    );
+    expect(buttonByLabel(`Try again for ${queuedTitle}`)).toBeUndefined();
+    await act(async () => buttonByLabel(removeLabel)!.click());
+    expect(mocks.applyTaskAction).toHaveBeenCalledWith({
+      environmentId: owner.environmentId,
+      threadId: owner.threadId,
+      selection: selectionB,
+    });
   });
 });
 

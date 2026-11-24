@@ -672,7 +672,15 @@ function ThreadDetailBody(
         threadId: props.selectedThread.id,
         selection: forceSelection,
       });
-      if (outcome.kind === "error") {
+      if (outcome.kind === "ambiguous") {
+        Dialog.alert(
+          gt("Force stop update"),
+          threadTaskFeedbackMessage(
+            { kind: "ambiguous", request: outcome.request, reason: outcome.reason },
+            messages,
+          ),
+        );
+      } else if (outcome.kind === "error") {
         Dialog.alert(
           gt("Could not force stop the agent"),
           threadTaskFeedbackMessage({ kind: "error", reason: outcome.reason }, messages),
