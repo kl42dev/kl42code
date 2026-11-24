@@ -381,10 +381,40 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           )
         )
         OR (
-          candidate.effect_type IN ('scheduled-tasks.cleanup', 'terminal.cleanup', 'preview.cleanup', 'attachment.cleanup', 'delegated-tasks.stop')
+          candidate.effect_type IN ('scheduled-tasks.cleanup', 'terminal.cleanup', 'preview.cleanup', 'attachment.cleanup')
           AND NOT EXISTS (
             SELECT 1 FROM orchestration_v2_projection_threads AS live
             WHERE live.thread_id = candidate.thread_id AND live.deleted_at IS NULL
+          )
+        )
+        OR (
+          candidate.effect_type = 'delegated-tasks.stop'
+          AND EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_subagents AS child
+            WHERE child.thread_id = candidate.thread_id AND child.origin = 'app_owned'
+              AND (child.child_thread_id IS NOT NULL OR json_type(child.payload_json, '$.remoteChild') = 'object')
+          )
+        )
+        OR (
+          candidate.effect_type = 'runtime-request.respond' AND candidate.lease_owner IS NULL
+          AND EXISTS (
+            SELECT 1 FROM orchestration_v2_pi_durable_waits AS wait
+            JOIN orchestration_v2_pi_durable_deliveries AS response ON response.effect_id = wait.response_effect_id
+            JOIN orchestration_v2_pi_durable_deliveries AS parent ON parent.effect_id = wait.run_effect_id
+            WHERE wait.response_effect_id = candidate.effect_id AND wait.receipt_json IS NULL
+              AND wait.request_id = json_extract(candidate.payload_json, '$.requestId')
+              AND wait.wait_id = json_extract(wait.decision_json, '$.waitId')
+              AND candidate.effect_id = json_extract(wait.decision_json, '$.responseEffectId')
+              AND response.operation = 'decision' AND response.phase = 'reserved' AND response.fence IS NULL
+              AND response.thread_id = candidate.thread_id AND parent.thread_id = response.thread_id
+              AND parent.instance_id = response.instance_id AND parent.run_id = response.run_id
+              AND parent.attempt_id = response.attempt_id AND parent.storage_id = response.storage_id
+              AND response.conversation_id = json_extract(wait.wait_json, '$.binding.conversationId')
+              AND parent.phase IN ('admitted', 'terminal')
+              AND parent.owner_epoch IS NOT NULL AND parent.controller_generation IS NOT NULL
+              AND (response.owner_epoch IS NULL OR (
+                response.owner_epoch = parent.owner_epoch AND response.controller_generation = parent.controller_generation
+              ))
           )
         )
         OR (
