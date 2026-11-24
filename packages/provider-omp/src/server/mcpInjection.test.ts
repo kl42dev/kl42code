@@ -1,6 +1,14 @@
 import { OrchestrationV2UserInputQuestion } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
-import { buildOmpRpcLaunch, resolveOmpLaunchArgs } from "./mcpInjection.ts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import {
+  buildOmpRpcLaunch,
+  materializeOmpContextPolicy,
+  resolveOmpLaunchArgs,
+} from "./mcpInjection.ts";
 
 it.each([
   "--restore",
@@ -78,3 +86,21 @@ it("scopes verified Library roots to each launch and keeps native inputs and res
   );
   expect(buildOmpRpcLaunch(base).args).not.toContain("/verified/r1");
 });
+
+it.effect("removes the private read-only policy overlay when launch fails", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const platform = yield* HostProcess.Platform;
+    const scratch = yield* fs.makeTempDirectoryScoped();
+    const launchFailure = yield* Effect.scoped(
+      Effect.gen(function* () {
+        const overlay = yield* materializeOmpContextPolicy(scratch, 40_000);
+        if (platform !== "win32") expect((yield* fs.stat(overlay)).mode & 0o777).toBe(0o400);
+        return yield* Effect.fail(overlay);
+      }),
+    ).pipe(Effect.flip);
+    if (typeof launchFailure !== "string") return yield* launchFailure;
+    expect(yield* fs.exists(launchFailure)).toBe(false);
+    expect(yield* fs.readDirectory(scratch)).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

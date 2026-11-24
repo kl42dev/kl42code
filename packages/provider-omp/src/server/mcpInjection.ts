@@ -267,6 +267,38 @@ export const materializeOmpT3McpExtension = Effect.fn("materializeOmpT3McpExtens
   return dest;
 });
 
+const encodeContextOverlay = Schema.encodeSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      compaction: Schema.Struct({
+        thresholdTokens: Schema.Int,
+        modelThresholdsEnabled: Schema.Literal(false),
+      }),
+    }),
+  ),
+);
+
+export const materializeOmpContextPolicy = Effect.fn("materializeOmpContextPolicy")(function* (
+  cacheDir: string,
+  atTokens: number,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  yield* fs.makeDirectory(cacheDir, { recursive: true });
+  const directory = yield* fs.makeTempDirectoryScoped({
+    directory: cacheDir,
+    prefix: "omp-policy-",
+  });
+  const overlay = `${directory}/config.yml`;
+  yield* fs.writeFileString(
+    overlay,
+    encodeContextOverlay({
+      compaction: { thresholdTokens: atTokens, modelThresholdsEnabled: false },
+    }),
+    { flag: "wx", mode: 0o400 },
+  );
+  return overlay;
+});
+
 const OmpLibraryInput = Schema.Struct({
   harness: Schema.Literal("omp"),
   pluginDirs: Schema.Array(Schema.String.check(Schema.isPattern(/^\//))),
