@@ -1,7 +1,11 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import { McpSchema } from "effect/ai";
+
+import type { McpCapability, McpThreadInvocationScope } from "./McpInvocationContext.ts";
+import { DeviceScreenshotTool, DeviceStandardToolkit } from "./toolkits/device/tools.ts";
+import { PreviewSnapshotTool, PreviewStandardToolkit } from "./toolkits/preview/tools.ts";
+import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 
 export const TOOL_SEARCH = "tool_search";
 
@@ -13,6 +17,23 @@ const DIRECT_TOOLS: ReadonlySet<string> = new Set([
   TOOL_SEARCH,
 ]);
 
+const previewTools = new Set([
+  ...Object.keys(PreviewStandardToolkit.tools),
+  PreviewSnapshotTool.name,
+  ...Object.keys(PreviewControlsToolkit.tools),
+]);
+const deviceTools = new Set([
+  ...Object.keys(DeviceStandardToolkit.tools),
+  DeviceScreenshotTool.name,
+]);
+
+export const hasDiscoveryCapability = (
+  name: string,
+  capabilities: ReadonlySet<McpCapability> | undefined,
+): boolean =>
+  (!previewTools.has(name) || capabilities?.has("preview") === true) &&
+  (!deviceTools.has(name) || capabilities?.has("device") === true);
+
 const MAX_RESULTS = 10;
 // Sessions that ended are never reported here, so keep only the newest.
 const MAX_SESSIONS = 256;
@@ -22,40 +43,14 @@ export interface ListedTool {
   readonly description: string;
 }
 
-type ClientProfileContext = Pick<
-  McpSchema.McpRequestContext["Service"],
-  "protocolVersion" | "clientCapabilities" | "clientInfo"
->;
-
-const isToolEnabled = (
-  annotations: Context.Context<never>,
-  requestContext?: ClientProfileContext,
-): boolean => {
-  const enabledWhen = Context.getOrUndefined(annotations, McpSchema.EnabledWhen);
-  return (
-    enabledWhen === undefined ||
-    enabledWhen({
-      protocolVersion: requestContext?.protocolVersion ?? "",
-      capabilities: requestContext?.clientCapabilities ?? {},
-      clientInfo: requestContext?.clientInfo,
-    })
-  );
-};
-
-/** The MCP library applies `EnabledWhen` to `tools/list` and `tools/call`; search reads the same annotation. */
-const isSearchable = (
-  tool: { readonly name: string; readonly annotations: Context.Context<never> },
-  requestContext?: ClientProfileContext,
-): boolean => tool.name !== TOOL_SEARCH && isToolEnabled(tool.annotations, requestContext);
-
 export class McpToolExposure extends Context.Service<
   McpToolExposure,
   {
     /** Finds tools for the query and lists them to the session from now on. */
     readonly search: (
-      providerSessionId: string,
+      scope: McpThreadInvocationScope,
       query: string,
-    ) => Effect.Effect<ReadonlyArray<ListedTool>>;
+    ) => Effect.Effect<ReadonlyArray<ListedTool>, never, McpSchema.McpRequestContext>;
     readonly isListed: (providerSessionId: string, tool: string) => boolean;
   }
 >()("t3/mcp/McpToolExposure") {}
@@ -92,16 +87,22 @@ export const make = (
     }
   };
   return McpToolExposure.of({
-    search: Effect.fn("McpToolExposure.search")(function* (providerSessionId, query) {
-      const requestContext = Option.getOrUndefined(
-        yield* Effect.serviceOption(McpSchema.McpRequestContext),
-      );
+    search: Effect.fn("McpToolExposure.search")(function* (scope, query) {
+      const { protocolVersion, clientCapabilities, clientInfo } =
+        yield* McpSchema.McpRequestContext;
+      const profile = { protocolVersion, capabilities: clientCapabilities, clientInfo };
       const terms = query
         .toLowerCase()
         .split(/[^a-z0-9_]+/u)
         .filter(Boolean);
+      // List and call use the same registration predicate through the MCP library.
       const found = tools()
-        .filter((tool) => isSearchable(tool, requestContext))
+        .filter(
+          ({ name, annotations }) =>
+            name !== TOOL_SEARCH &&
+            hasDiscoveryCapability(name, scope.capabilities) &&
+            (Context.getOrUndefined(annotations, McpSchema.EnabledWhen)?.(profile) ?? true),
+        )
         .map((tool) => ({
           tool: { name: tool.name, description: tool.description },
           score: score(tool, terms),
@@ -112,7 +113,7 @@ export const make = (
         .map((match) => match.tool);
       if (found.length > 0) {
         load(
-          providerSessionId,
+          scope.thread.providerSessionId,
           found.map((tool) => tool.name),
         );
         yield* announceListChanged();
