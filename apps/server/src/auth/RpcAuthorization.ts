@@ -62,6 +62,9 @@ export const RPC_REQUIRED_SCOPES = {
   [ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: AuthOrchestrationReadScope,
+  [ORCHESTRATION_V2_WS_METHODS.contextRescuePreflight]: AuthOrchestrationReadScope,
+  [ORCHESTRATION_V2_WS_METHODS.contextRescueStatus]: AuthOrchestrationReadScope,
+  [ORCHESTRATION_V2_WS_METHODS.contextRescueDetails]: AuthFilesystemReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getTurnItem]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.launchThread]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: AuthOrchestrationReadScope,
@@ -369,6 +372,8 @@ const viewerMethods = new Set<string>([
   ORCHESTRATION_V2_WS_METHODS.getWorktreeThreadIds,
   ORCHESTRATION_V2_WS_METHODS.getOlderSettledThreads,
   ORCHESTRATION_V2_WS_METHODS.getThreadProjection,
+  ORCHESTRATION_V2_WS_METHODS.contextRescuePreflight,
+  ORCHESTRATION_V2_WS_METHODS.contextRescueStatus,
   ORCHESTRATION_V2_WS_METHODS.getTurnItem,
   ORCHESTRATION_V2_WS_METHODS.getTurnDiff,
   ORCHESTRATION_V2_WS_METHODS.getFullThreadDiff,
@@ -378,6 +383,9 @@ const viewerMethods = new Set<string>([
 ]);
 
 const trustedOperatorMethods = new Set<string>([
+  ORCHESTRATION_V2_WS_METHODS.contextRescueStart,
+  ORCHESTRATION_V2_WS_METHODS.contextRescueDiscard,
+  ORCHESTRATION_V2_WS_METHODS.contextRescueDetails,
   ORCHESTRATION_V2_WS_METHODS.launchThread,
   ORCHESTRATION_V2_WS_METHODS.forceStopThread,
   ORCHESTRATION_V2_WS_METHODS.stopWorkflow,
@@ -397,6 +405,7 @@ const trustedOperatorCommands = new Set<OrchestrationV2Command["type"]>([
   "thread.interaction-mode.set",
   "thread.model-selection.set",
   "thread.context-policy.set",
+  "thread.context-rescue-order.set",
   "provider.switch",
   "provider-session.detach",
   "message.dispatch",

@@ -81,6 +81,21 @@ describe("RPC authorization scopes", () => {
     }
   });
 
+  it("separates bounded rescue status and private content from operate scope", () => {
+    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.contextRescueStatus)).toBe(
+      AuthOrchestrationReadScope,
+    );
+    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.contextRescueDetails)).toBe(
+      AuthFilesystemReadScope,
+    );
+    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.contextRescueStart)).toBe(
+      AuthOrchestrationOperateScope,
+    );
+    expect(requiredScopeForRpcMethod(ORCHESTRATION_V2_WS_METHODS.contextRescueDiscard)).toBe(
+      AuthOrchestrationOperateScope,
+    );
+  });
+
   it("lets thread readers observe and refresh checkout branches", () => {
     for (const method of [
       WS_METHODS.subscribeVcsBranch,
@@ -253,6 +268,7 @@ it.effect.each(["viewer", "trusted-operator", "owner"] as const)(
           contextPolicy: { mode: "threshold", at: { unit: "tokens", value: 100_000 } },
         },
         { type: "thread.context-policy.set", threadId, commandId, contextPolicy: null },
+        { type: "thread.context-rescue-order.set", threadId, commandId, order: null },
         {
           type: "runtime-request.respond",
           threadId,

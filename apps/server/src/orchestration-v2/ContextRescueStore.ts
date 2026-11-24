@@ -1,6 +1,6 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off - synchronous digests bind transaction records.
-import * as NodeCrypto from "node:crypto";
 import type {
+  CommandId,
+  ContextRescuePhase,
   MessageId,
   OrchestrationV2ConversationMessage,
   OrchestrationV2Run,
@@ -9,12 +9,31 @@ import type {
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import {
+  ContextRescueRecord,
+  contextRescueJsonDigest,
+  type ContextRescueVersionedRecord,
+  stopContextRescue,
+} from "./ContextRescueRecord.ts";
+
+const payloadSchema = Schema.fromJsonString(ContextRescueRecord);
+const encodeAttempt = Schema.encodeEffect(payloadSchema);
+const decodeAttempt = Schema.decodeUnknownEffect(payloadSchema);
+type AttemptRow = { readonly revision: number; readonly payload_json: string };
+
+const readAttempt = Effect.fn("ContextRescueStore.decodeAttempt")(function* (
+  row: AttemptRow | undefined,
+) {
+  return row === undefined
+    ? undefined
+    : { revision: row.revision, record: yield* decodeAttempt(row.payload_json) };
+});
+
 const messageRevision = (message: OrchestrationV2ConversationMessage) =>
-  NodeCrypto.createHash("sha256")
-    .update(JSON.stringify([message.text, message.attachments, message.context]))
-    .digest("hex");
+  contextRescueJsonDigest([message.text, message.attachments, message.context]);
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -26,10 +45,15 @@ const make = Effect.gen(function* () {
       readonly stopGeneration: number;
       readonly queueHeld: number;
       readonly receiptId: string | null;
+      readonly phase: ContextRescuePhase | null;
+      readonly receiptRevision: number | null;
     }>`
-      SELECT spent_sequence AS spentSequence, prompt_sequence AS promptSequence,
-        stop_generation AS stopGeneration, queue_held AS queueHeld, receipt_id AS receiptId
-      FROM orchestration_v2_context_rescue_threads WHERE thread_id = ${threadId}
+      SELECT t.spent_sequence AS spentSequence, t.prompt_sequence AS promptSequence,
+        t.stop_generation AS stopGeneration, t.queue_held AS queueHeld, t.receipt_id AS receiptId,
+        a.phase, a.revision AS receiptRevision
+      FROM orchestration_v2_context_rescue_threads t
+      LEFT JOIN orchestration_v2_context_rescue_attempts a ON a.id = t.receipt_id
+      WHERE t.thread_id = ${threadId}
     `;
     return {
       spentSequence: row?.spentSequence ?? 0,
@@ -37,6 +61,8 @@ const make = Effect.gen(function* () {
       stopGeneration: row?.stopGeneration ?? 0,
       queueHeld: row?.queueHeld === 1,
       receiptId: row?.receiptId ?? null,
+      phase: row?.phase ?? null,
+      receiptRevision: row?.receiptRevision ?? null,
     };
   });
 
@@ -103,9 +129,127 @@ const make = Effect.gen(function* () {
     `;
   });
 
+  const get = Effect.fn("ContextRescueStore.get")(function* (id: string) {
+    const [row] = yield* sql<AttemptRow>`
+      SELECT revision, payload_json FROM orchestration_v2_context_rescue_attempts WHERE id = ${id}
+    `;
+    return yield* readAttempt(row);
+  });
+
+  const getByRequest = Effect.fn("ContextRescueStore.getByRequest")(function* (id: CommandId) {
+    const [row] = yield* sql<AttemptRow>`
+      SELECT revision, payload_json FROM orchestration_v2_context_rescue_attempts WHERE request_id = ${id}
+    `;
+    return yield* readAttempt(row);
+  });
+
+  const getCurrent = Effect.fn("ContextRescueStore.getCurrent")(function* (threadId: ThreadId) {
+    const [row] = yield* sql<AttemptRow>`
+      SELECT a.revision, a.payload_json
+      FROM orchestration_v2_context_rescue_threads AS t
+      JOIN orchestration_v2_context_rescue_attempts AS a ON a.id = t.receipt_id
+      WHERE t.thread_id = ${threadId}
+    `;
+    return yield* readAttempt(row);
+  });
+
+  const nextReserved = Effect.fn("ContextRescueStore.nextReserved")(function* () {
+    const [row] = yield* sql<AttemptRow>`
+      SELECT revision, payload_json
+      FROM orchestration_v2_context_rescue_attempts WHERE phase = 'reserved' ORDER BY rowid LIMIT 1
+    `;
+    return yield* readAttempt(row);
+  });
+
+  const reserve = Effect.fn("ContextRescueStore.reserve")(function* (record: ContextRescueRecord) {
+    const { receipt } = record;
+    const current = yield* readThread(receipt.threadId);
+    if (current.stopGeneration !== record.stopGeneration) return false;
+    if (receipt.actor === "agent" && current.spentSequence > current.promptSequence) return false;
+
+    const inserted = yield* sql`
+      INSERT INTO orchestration_v2_context_rescue_attempts
+        (id, request_id, cut_digest, thread_id, phase, payload_json)
+      VALUES (${receipt.id}, ${receipt.requestId}, ${record.cutDigest}, ${receipt.threadId},
+        ${receipt.phase}, ${yield* encodeAttempt(record)})
+      ON CONFLICT DO NOTHING RETURNING id
+    `;
+    if (inserted.length === 0) return false;
+    yield* sql`
+      INSERT INTO orchestration_v2_context_rescue_threads (thread_id, queue_held, receipt_id)
+      VALUES (${receipt.threadId}, ${receipt.queueHeld ? 1 : 0}, ${receipt.id})
+      ON CONFLICT(thread_id) DO UPDATE SET queue_held = excluded.queue_held, receipt_id = excluded.receipt_id
+    `;
+    return true;
+  });
+
+  const update = Effect.fn("ContextRescueStore.update")(function* (
+    expected: ContextRescueVersionedRecord,
+    next: ContextRescueRecord,
+  ) {
+    const { receipt } = next;
+    const rows = yield* sql`
+      UPDATE orchestration_v2_context_rescue_attempts
+      SET phase = ${receipt.phase}, payload_json = ${yield* encodeAttempt(next)}, revision = revision + 1
+      WHERE id = ${expected.record.receipt.id} AND revision = ${expected.revision} RETURNING id
+    `;
+    if (rows.length === 0) return false;
+    yield* sql`
+      UPDATE orchestration_v2_context_rescue_threads SET queue_held = ${receipt.queueHeld ? 1 : 0}
+      WHERE thread_id = ${receipt.threadId} AND receipt_id = ${receipt.id}
+    `;
+    return true;
+  });
+
+  const hasNativeBinding = Effect.fn("ContextRescueStore.hasNativeBinding")(function* (input: {
+    readonly driver: string;
+    readonly instanceId: string;
+    readonly nativeThreadId: string;
+  }) {
+    const rows = yield* sql`
+      SELECT 1 FROM orchestration_v2_projection_provider_threads
+      WHERE driver = ${input.driver} AND provider_instance_id = ${input.instanceId}
+        AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ${input.nativeThreadId}
+      LIMIT 1
+    `;
+    return rows.length > 0;
+  });
+
+  const stop = Effect.fn("ContextRescueStore.stop")(function* (threadId: ThreadId) {
+    yield* sql`
+      INSERT INTO orchestration_v2_context_rescue_threads (thread_id, stop_generation)
+      VALUES (${threadId}, 1)
+      ON CONFLICT(thread_id) DO UPDATE SET stop_generation = stop_generation + 1
+    `;
+    const current = yield* getCurrent(threadId);
+    if (current === undefined) return undefined;
+    const next = stopContextRescue(current.record);
+    if (next === undefined || !(yield* update(current, next))) return undefined;
+    return next;
+  });
+
+  const resume = Effect.fn("ContextRescueStore.resume")(function* (threadId: ThreadId) {
+    const current = yield* getCurrent(threadId);
+    if (current?.record.receipt.queueHeld !== true) return;
+    const next = {
+      ...current.record,
+      receipt: { ...current.record.receipt, queueHeld: false },
+    };
+    return (yield* update(current, next)) ? next : undefined;
+  });
+
+  const listUnsettled = Effect.fn("ContextRescueStore.listUnsettled")(function* () {
+    const rows = yield* sql<AttemptRow>`
+      SELECT revision, payload_json FROM orchestration_v2_context_rescue_attempts
+      WHERE phase IN ('reserved', 'preparing', 'issuing', 'claimed', 'delivering', 'prepared')
+    `;
+    return yield* Effect.forEach(rows, readAttempt);
+  });
+
   const removeThread = Effect.fn("ContextRescueStore.removeThread")(function* (threadId: ThreadId) {
     yield* sql`DELETE FROM orchestration_v2_context_rescue_threads WHERE thread_id = ${threadId}`;
     yield* sql`DELETE FROM orchestration_v2_context_rescue_prompts WHERE thread_id = ${threadId}`;
+    yield* sql`DELETE FROM orchestration_v2_context_rescue_attempts WHERE thread_id = ${threadId}`;
   });
 
   return {
@@ -116,6 +260,16 @@ const make = Effect.gen(function* () {
     invalidatePrompt,
     admitPrompt,
     removeThread,
+    get,
+    getByRequest,
+    getCurrent,
+    nextReserved,
+    reserve,
+    update,
+    hasNativeBinding,
+    stop,
+    resume,
+    listUnsettled,
   };
 });
 

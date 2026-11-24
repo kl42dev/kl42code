@@ -4,6 +4,7 @@ import { assert, it } from "@effect/vitest";
 import {
   ChatAttachmentId,
   CommandId,
+  ContextRescueMethod,
   EventId,
   GuestShareId,
   type GuestStreamEvent,
@@ -286,6 +287,98 @@ it.effect("starts a stream with the runs and items already in the thread", () =>
       "user_message",
     );
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("omits context rescue metadata and denies direct guest item access", () =>
+  Effect.gen(function* () {
+    const { guestShares, credential } = yield* shareThread;
+    const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const thread = yield* projections.getThread(threadId);
+    const now = yield* DateTime.now;
+    const rescueItemId = TurnItemId.make("context-rescue:guest-fixture");
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("guest-rescue-order"),
+          type: "thread.metadata-updated",
+          threadId,
+          occurredAt: now,
+          payload: { ...thread, contextRescueOrder: ContextRescueMethod.literals },
+        },
+        {
+          id: EventId.make("guest-hidden-rescue"),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: rescueItemId,
+            type: "system_notice",
+            status: "completed",
+            threadId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 10000,
+            title: null,
+            startedAt: null,
+            completedAt: now,
+            updatedAt: now,
+            message: "Context rescue started.",
+            contextRescue: {
+              version: 1,
+              id: "guest-fixture",
+              requestId: CommandId.make("guest-hidden-rescue"),
+              threadId,
+              actor: "human",
+              route: "fresh",
+              phase: "reserved",
+              order: ContextRescueMethod.literals,
+              candidates: [],
+              queueHeld: true,
+              replacementCommitted: false,
+              seedTransfer: "not-sent",
+            },
+          },
+        },
+      ],
+    });
+    const [, snapshot] = Array.from(
+      yield* Stream.runCollect(Stream.take(yield* guestShares.stream(session), 2)),
+    );
+    if (snapshot?.type !== "thread" || snapshot.item.kind !== "snapshot") {
+      return assert.fail("Expected the thread snapshot second.");
+    }
+    assert.isUndefined(snapshot.item.projection.thread.contextRescueOrder);
+    assert.notInclude(
+      snapshot.item.projection.visibleTurnItems.map(({ item }) => item.id),
+      rescueItemId,
+    );
+    assert.equal(
+      (yield* guestShares.item(session, rescueItemId).pipe(Effect.flip)).reason,
+      "unavailable",
+    );
+  }).pipe(
+    Effect.provide(
+      Layer.fresh(
+        GuestShareService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({ guestSharingEnabled: true }),
+              layerProviders,
+              layerConnect,
+              ServerSecretStore.layer,
+              DocumentText.layer,
+            ),
+          ),
+        ),
+      ).pipe(Layer.provideMerge(layerTest)),
+    ),
+  ),
 );
 
 it.effect("redeems only a short invite whose signature and share id are both current", () =>

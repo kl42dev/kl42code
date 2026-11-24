@@ -1200,6 +1200,7 @@ export function applyToProjection(
           (event.payload.providerInstanceId === base.thread.providerInstanceId ||
             (base.thread.activeProviderThreadId === null &&
               event.payload.nativeThreadRef === null)) &&
+          event.payload.contextRescueRetired !== true &&
           !isQueuedProviderThreadPlaceholder(event.payload)
             ? {
                 ...base.thread,
@@ -2980,7 +2981,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 ),
               );
               const payload = parseEncodedPayload(payloadJson);
-              yield* sql`
+              const written = yield* sql`
               INSERT INTO orchestration_v2_projection_provider_threads (
                 provider_thread_id,
                 thread_id,
@@ -3022,9 +3023,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 last_run_ordinal = excluded.last_run_ordinal,
                 updated_at = excluded.updated_at,
                 payload_json = excluded.payload_json
+              WHERE status <> 'closed' OR
+                json_extract(orchestration_v2_projection_provider_threads.payload_json, '$.contextRescueRetired') IS NOT 1
+              RETURNING provider_thread_id
             `;
               if (
+                written.length > 0 &&
                 event.payload.appThreadId !== null &&
+                event.payload.contextRescueRetired !== true &&
                 !isQueuedProviderThreadPlaceholder(event.payload)
               ) {
                 const threadRows = yield* sql<PayloadRow>`

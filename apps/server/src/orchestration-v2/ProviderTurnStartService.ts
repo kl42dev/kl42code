@@ -53,6 +53,7 @@ import { makeRestoreMissingWorktree } from "../workspace/restoreMissingWorktree.
 import type * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
+import * as ContextRescueService from "./ContextRescueService.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import {
   canForkBusySourceNatively,
@@ -310,6 +311,9 @@ export const layer: Layer.Layer<
     const projects = yield* ProjectService.ProjectService;
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+    const rescue = Option.getOrUndefined(
+      yield* Effect.serviceOption(ContextRescueService.ContextRescueService),
+    );
     const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
     const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
@@ -571,6 +575,15 @@ export const layer: Layer.Layer<
       const checkpointScope = projection.checkpointScopes.find(
         (candidate) => candidate.id === rootNode?.checkpointScopeId,
       );
+      const rescueRecord =
+        projection.thread.contextRescueBoundaryOrdinal === undefined || rescue === undefined
+          ? undefined
+          : yield* rescue.getDelivery(run.threadId, run.id);
+      const seedClaim =
+        rescueRecord?.record.receipt.phase === "claimed" ? rescueRecord.record.target : undefined;
+      const rescueBoundary = projection.thread.contextRescueBoundaryOrdinal ?? 0;
+      const predatesRescue = (handoff: OrchestrationV2ContextHandoff) =>
+        rescueBoundary > 0 && handoff.coveredRunOrdinals.from < rescueBoundary;
       // Older versions also stored subagent replies as history handoffs. Their
       // queued completion messages carry the results without a history budget.
       const subagentResultTransfers = new Set(
@@ -614,6 +627,8 @@ export const layer: Layer.Layer<
       const handoffs = projection.contextHandoffs.filter(
         (handoff) =>
           continuation === undefined &&
+          seedClaim === undefined &&
+          !predatesRescue(handoff) &&
           !isSideChatHandoff(handoff) &&
           (handoff.transferId == null || !subagentResultTransfers.has(handoff.transferId)) &&
           isPendingForRun(handoff),
@@ -624,6 +639,8 @@ export const layer: Layer.Layer<
       const carriedSideChatHandoffs = projection.contextHandoffs.filter(
         (handoff) =>
           continuation === undefined &&
+          seedClaim === undefined &&
+          !predatesRescue(handoff) &&
           isSideChatHandoff(handoff) &&
           handoff.delivery === undefined &&
           isPendingForRun(handoff, true),
@@ -689,7 +706,12 @@ export const layer: Layer.Layer<
         }
         continuationSession = session.value;
       }
-      if (providerThread === undefined || providerThread.providerSessionId === null) {
+      if (
+        providerThread === undefined ||
+        providerThread.providerSessionId === null ||
+        providerThread.contextRescueRetired === true ||
+        (rescueRecord !== undefined && seedClaim === undefined)
+      ) {
         return yield* new ProviderTurnStartError({
           runId,
           cause: `Run ${runId} is missing its execution projection state.`,
@@ -1410,7 +1432,11 @@ export const layer: Layer.Layer<
           });
           const createdAt = yield* DateTime.now;
           const history = yield* projectionStore.getTurnStartHistory(input.threadId);
-          const boundary = contextBoundaryOrdinal({ runs: projection.runs, turnItems: history });
+          const boundary = contextBoundaryOrdinal({
+            thread: projection.thread,
+            runs: projection.runs,
+            turnItems: history,
+          });
           const from = Math.max(1, boundary);
           const handoff = yield* contextHandoffService.prepareProviderHandoff({
             threadId: projection.thread.id,
@@ -1463,6 +1489,33 @@ export const layer: Layer.Layer<
       let portableForkFallback: OrchestrationV2ContextHandoff | undefined;
       let recoveryTurnItem: OrchestrationV2TurnItem | undefined;
       const loadedProviderThread = yield* Effect.gen(function* () {
+        if (seedClaim !== undefined) {
+          const loaded = yield* loadFromProvider(
+            session.resumeThread({
+              providerThread,
+              threadId: projection.thread.id,
+              modelSelection: run.modelSelection,
+              runtimePolicy: resolvedRuntimePolicy,
+              ...contextPolicy,
+              importedNativeSession: true,
+            }),
+          );
+          if (loaded?.nativeThreadRef?.nativeId !== seedClaim.nativeThreadId) {
+            if (rescue !== undefined)
+              yield* rescue.releaseUnissued(run.threadId, run.id, "binding-conflict");
+            if (loaded !== undefined)
+              yield* settleStartFailure({
+                signal: "context-rescue-binding-conflict",
+                title: "Provider turn failed to start",
+                error: new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver: session.driver,
+                  detail: "The prepared rescue binding no longer matches.",
+                }),
+              });
+            return undefined;
+          }
+          return loaded;
+        }
         if (continuationSession !== undefined) return providerThread;
         if (nativeForkTransfer !== undefined) {
           let sourceProjection = yield* projectionStore.getThreadRecords(
@@ -2343,6 +2396,20 @@ export const layer: Layer.Layer<
         appThread: projection.thread,
         providerSessionId,
         session: deliverySession,
+        ...(seedClaim === undefined || rescue === undefined
+          ? {}
+          : {
+              startRescueTurn: (turn) =>
+                rescue.deliver(turn, session).pipe(
+                  Effect.mapError(
+                    (failure) =>
+                      new ProviderAdapter.ProviderAdapterProtocolError({
+                        driver: session.driver,
+                        detail: failure.message,
+                      }),
+                  ),
+                ),
+            }),
         run: runningRun,
         rootNode: runningRootNode,
         checkpointScope,
@@ -2450,17 +2517,26 @@ export const layer: Layer.Layer<
             Effect.catchCauseIf(
               (cause) => !Cause.hasInterruptsOnly(cause),
               (cause) =>
-                Effect.fail(
-                  new ProviderTurnStartError({
-                    runId: input.runId,
-                    cause: Cause.squash(cause),
-                    ...(startingRun?.activeAttemptId == null || startingRun.rootNodeId == null
-                      ? {}
-                      : {
-                          attemptId: startingRun.activeAttemptId,
-                          rootNodeId: startingRun.rootNodeId,
-                        }),
-                  }),
+                (rescue === undefined
+                  ? Effect.void
+                  : rescue
+                      .releaseUnissued(input.threadId, input.runId, "pre-issue-refused")
+                      .pipe(Effect.ignore)
+                ).pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      new ProviderTurnStartError({
+                        runId: input.runId,
+                        cause: Cause.squash(cause),
+                        ...(startingRun?.activeAttemptId == null || startingRun.rootNodeId == null
+                          ? {}
+                          : {
+                              attemptId: startingRun.activeAttemptId,
+                              rootNodeId: startingRun.rootNodeId,
+                            }),
+                      }),
+                    ),
+                  ),
                 ),
             ),
           );

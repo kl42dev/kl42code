@@ -526,6 +526,19 @@ const make = Effect.gen(function* () {
    * The thread as the owner's thread subscription sends it: a bounded snapshot, then the same
    * wire events, batched the same way. Only the share's own state is added.
    */
+  const withoutGuestRescueMetadata = (thread: OrchestrationV2AppThread) => {
+    const {
+      contextRescueOrder: _order,
+      contextRescueOrderRevision: _orderRevision,
+      contextRescueBoundaryOrdinal: _boundary,
+      ...guest
+    } = thread;
+    return guest;
+  };
+  const visibleToGuest = (item: OrchestrationV2TurnItem) =>
+    item.type !== "system_notice" ||
+    (item.contextRescue === undefined && !item.id.startsWith("context-rescue:"));
+
   const stream = Effect.fn("GuestShareService.stream")(function* (session: string) {
     const { thread, share } = yield* authorize(session, "session");
     const snapshot = yield* orchestrator
@@ -558,7 +571,27 @@ const make = Effect.gen(function* () {
     const live = orchestrator
       .streamStoredEventsFrom({ threadId: thread.id, afterSequence: snapshot.snapshotSequence })
       .pipe(
-        Stream.map(threadStreamEventItem),
+        Stream.filter(
+          (item) => item.event.type !== "turn-item.updated" || visibleToGuest(item.event.payload),
+        ),
+        Stream.map((item) => {
+          const event = item.event;
+          if (event.type === "provider-thread.updated") {
+            const { contextRescueRetired: _retired, ...payload } = event.payload;
+            return threadStreamEventItem({ ...item, event: { ...event, payload } });
+          }
+          const thread = threadOf(event);
+          if (thread !== null) {
+            return threadStreamEventItem({
+              ...item,
+              event: {
+                ...event,
+                payload: withoutGuestRescueMetadata(thread),
+              } as OrchestrationV2DomainEvent,
+            });
+          }
+          return threadStreamEventItem(item);
+        }),
         // Ending the source here flushes what the coalescer holds, so `ended` is not held back.
         Stream.takeUntil((item) => endsShare(item.event)),
         coalesceThreadLiveStream,
@@ -585,7 +618,17 @@ const make = Effect.gen(function* () {
     );
     const openingSnapshot = buildBoundedThreadStreamSnapshot({
       snapshotSequence: snapshot.snapshotSequence,
-      projection: snapshot.projection,
+      projection: {
+        ...snapshot.projection,
+        thread: withoutGuestRescueMetadata(snapshot.projection.thread),
+        providerThreads: snapshot.projection.providerThreads.map(
+          ({ contextRescueRetired: _retired, ...providerThread }) => providerThread,
+        ),
+        turnItems: snapshot.projection.turnItems.filter(visibleToGuest),
+        visibleTurnItems: snapshot.projection.visibleTurnItems.filter(({ item }) =>
+          visibleToGuest(item),
+        ),
+      },
     });
     const opening: ReadonlyArray<GuestStreamEvent> = [
       { type: "view", view: initialView },
@@ -651,7 +694,7 @@ const make = Effect.gen(function* () {
             Effect.map((page) => page.items[0]?.item ?? null),
             Effect.mapError(() => unavailable),
           ));
-    return item === null ? yield* unavailable : { thread, item };
+    return item === null || !visibleToGuest(item) ? yield* unavailable : { thread, item };
   });
 
   const render = Effect.fn("GuestShareService.render")(function* (session: string, itemId: string) {
@@ -683,11 +726,12 @@ const make = Effect.gen(function* () {
     const page = yield* orchestrator
       .getThreadHistoryPage(thread.id, cursor)
       .pipe(Effect.mapError(() => unavailable));
+    const items = page.items.filter(({ item }) => visibleToGuest(item));
     rememberSent(
       share.id,
-      page.items.map((row) => row.item),
+      items.map((row) => row.item),
     );
-    return page;
+    return { ...page, items };
   });
 
   const commandOutput = Effect.fn("GuestShareService.commandOutput")(function* (

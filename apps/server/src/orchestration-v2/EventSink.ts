@@ -1,5 +1,6 @@
 import {
   CommandId,
+  ContextRescueError,
   type MessageId,
   type OrchestrationV2Run,
   OrchestrationV2DomainEvent,
@@ -38,6 +39,13 @@ import { isTerminalProviderTurn } from "./threadUsageTotals.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as ContextRescueStore from "./ContextRescueStore.ts";
+import {
+  contextRescueCancellationId,
+  contextRescueMarker,
+  rescuePromptMatches,
+  type ContextRescueRecord,
+  type ContextRescueVersionedRecord,
+} from "./ContextRescueRecord.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -207,6 +215,12 @@ export interface EventSinkV2Shape {
     },
     EventSinkV2Error
   >;
+  readonly commitContextRescue: <E>(input: {
+    readonly record: ContextRescueRecord;
+    readonly expected?: ContextRescueVersionedRecord;
+    readonly guard?: Effect.Effect<boolean, E>;
+    readonly events?: ReadonlyArray<OrchestrationV2DomainEvent>;
+  }) => Effect.Effect<boolean, EventSinkV2Error>;
   readonly commitCommand: (input: {
     readonly commandId: CommandId;
     readonly threadId: ThreadId;
@@ -219,6 +233,11 @@ export interface EventSinkV2Shape {
       readonly reason: string;
     };
     readonly rescueComposerMessageId?: MessageId;
+    readonly expectedRescueStop?: {
+      readonly stopGeneration: number;
+      readonly receiptId: string | null;
+      readonly receiptRevision: number | null;
+    };
     /** Like writeWithEffects' updateDelegatedCompletionOnly, for this run's run.updated only. */
     readonly updateDelegatedCompletionOnlyRunId?: RunId;
   }) => Effect.Effect<
@@ -538,6 +557,55 @@ const layerBase: Layer.Layer<
       }
     });
 
+    const claimRescueSeeds = Effect.fn("EventSink.claimRescueSeeds")(function* (
+      events: ReadonlyArray<OrchestrationV2StoredEvent>,
+      effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>,
+      commandId?: CommandId,
+    ) {
+      const markers: OrchestrationV2DomainEvent[] = [];
+      for (const { request, threadId } of effects) {
+        if (request.type !== "provider-turn.start") continue;
+        const admission = events.find(
+          ({ event }) =>
+            (event.type === "run.created" || event.type === "run.updated") &&
+            event.payload.id === request.runId &&
+            event.payload.status === "starting",
+        )?.event;
+        if (admission?.type !== "run.created" && admission?.type !== "run.updated") continue;
+        const run = admission.payload;
+        const control = yield* rescueStore.readThread(threadId);
+        if (control.queueHeld || control.phase === "claimed" || control.phase === "delivering") {
+          return yield* new ContextRescueError({ threadId, reason: "busy" });
+        }
+        if (control.phase !== "prepared") continue;
+        const row = yield* rescueStore.getCurrent(threadId);
+        if (row === undefined) continue;
+        const record = row.record;
+        const message = (yield* projectionStore.getMessagesById(threadId, [run.userMessageId])).get(
+          run.userMessageId,
+        );
+        if (!rescuePromptMatches(record, run, message)) {
+          return yield* new ContextRescueError({ threadId, reason: "prompt-incompatible" });
+        }
+        const next: ContextRescueRecord = {
+          ...record,
+          receipt: {
+            ...record.receipt,
+            phase: "claimed",
+            runId: run.id,
+            messageId: run.userMessageId,
+          },
+        };
+        if (!(yield* rescueStore.update(row, next))) {
+          return yield* new ContextRescueError({ threadId, reason: "stale-cut" });
+        }
+        markers.push(contextRescueMarker(next, admission.occurredAt));
+      }
+      if (markers.length === 0) return events;
+      const claimed = yield* appendProjectedEvents(markers, commandId);
+      return [...events, ...claimed.storedEvents];
+    });
+
     const writeEffect = Effect.fn("orchestrationV2.EventSink.write")(function* (
       input: Parameters<EventSinkV2Shape["writeWithEffects"]>[0],
     ) {
@@ -580,9 +648,14 @@ const layerBase: Layer.Layer<
             normalized,
             input.commandId,
           );
+          const withRescueClaims = yield* claimRescueSeeds(
+            committed,
+            input.effects,
+            input.commandId,
+          );
           yield* admitRescueComposerPrompts(committed, input.effects);
           yield* effectOutbox.enqueue(input.effects);
-          return { committed, outcomes };
+          return { committed: withRescueClaims, outcomes };
         }).pipe(Effect.withTracerEnabled(false)),
         ({ committed, outcomes }) =>
           Effect.gen(function* () {
@@ -835,6 +908,42 @@ const layerBase: Layer.Layer<
         return { receipt: existing.value, storedEvents };
       });
 
+    const commitContextRescue = Effect.fn("EventSink.commitContextRescue")(function* <E>(input: {
+      readonly record: ContextRescueRecord;
+      readonly expected?: ContextRescueVersionedRecord;
+      readonly guard?: Effect.Effect<boolean, E>;
+      readonly events?: ReadonlyArray<OrchestrationV2DomainEvent>;
+    }) {
+      const receipt = input.record.receipt;
+      const result = yield* commitThenPublish(
+        [receipt.threadId],
+        Effect.gen(function* () {
+          if (input.guard !== undefined && !(yield* input.guard)) return undefined;
+          const written =
+            input.expected === undefined
+              ? yield* rescueStore.reserve(input.record)
+              : yield* rescueStore.update(input.expected, input.record);
+          if (!written) return undefined;
+          const marker = contextRescueMarker(input.record, yield* DateTime.now);
+          const committed = yield* appendProjectedEvents([...(input.events ?? []), marker]);
+          const sequence = committed.storedEvents.at(-1)?.sequence;
+          if (input.expected === undefined && receipt.actor === "agent" && sequence !== undefined) {
+            yield* rescueStore.spend(receipt.threadId, sequence);
+          }
+          return committed;
+        }),
+        (committed) =>
+          committed === undefined
+            ? Effect.void
+            : publishStoredEvents(committed.storedEvents, committed.outcomes).pipe(
+                Effect.andThen(
+                  input.expected === undefined ? effectOutbox.notifyAvailable() : Effect.void,
+                ),
+              ),
+      );
+      return result !== undefined;
+    });
+
     const commitCommandEffect = Effect.fn("orchestrationV2.EventSink.commitCommand")(function* (
       input: Parameters<EventSinkV2Shape["commitCommand"]>[0],
     ) {
@@ -858,14 +967,15 @@ const layerBase: Layer.Layer<
           // Planning does not lock the source. Once deletion commits, maintenance
           // can remove its checkpoints, so a new fork must not revive that history.
           if (input.commandType === "thread.fork") {
-            for (const event of input.events) {
-              const sourceId =
-                event.type === "context-transfer.created" && event.payload.type === "fork"
-                  ? event.payload.sourceThreadId
-                  : event.type === "thread.created" && event.payload.forkedFrom?.type === "run"
-                    ? event.payload.forkedFrom.threadId
-                    : undefined;
-              if (sourceId === undefined) continue;
+            const transfer = input.events.find(({ type }) => type === "context-transfer.created");
+            const created = input.events.find(({ type }) => type === "thread.created");
+            const sourceId =
+              transfer?.type === "context-transfer.created" && transfer.payload.type === "fork"
+                ? transfer.payload.sourceThreadId
+                : created?.type === "thread.created" && created.payload.forkedFrom?.type === "run"
+                  ? created.payload.forkedFrom.threadId
+                  : undefined;
+            if (sourceId !== undefined) {
               const source = yield* sql`
                 SELECT 1 FROM orchestration_v2_projection_threads
                 WHERE thread_id = ${sourceId} AND deleted_at IS NULL
@@ -902,8 +1012,29 @@ const layerBase: Layer.Layer<
             (yield* rescueStore.isNewMessage(input.rescueComposerMessageId))
               ? input.rescueComposerMessageId
               : undefined;
+          if (input.expectedRescueStop !== undefined) {
+            const current = yield* rescueStore.readThread(input.threadId);
+            if (
+              current.stopGeneration !== input.expectedRescueStop.stopGeneration ||
+              current.receiptId !== input.expectedRescueStop.receiptId ||
+              current.receiptRevision !== input.expectedRescueStop.receiptRevision
+            ) {
+              return yield* new ContextRescueError({
+                threadId: input.threadId,
+                reason: "stale-cut",
+              });
+            }
+          }
+          const rescue =
+            input.commandType === "thread.stop" || input.expectedRescueStop !== undefined
+              ? yield* rescueStore.stop(input.threadId)
+              : input.commandType === "queue.resume"
+                ? yield* rescueStore.resume(input.threadId)
+                : undefined;
           const { storedEvents, outcomes } = yield* appendProjectedEvents(
-            normalized,
+            rescue === undefined
+              ? normalized
+              : [...normalized, contextRescueMarker(rescue, input.acceptedAt)],
             input.commandId,
           );
           if (composerMessageId !== undefined) {
@@ -918,6 +1049,7 @@ const layerBase: Layer.Layer<
             if (
               committedMessage?.event.type === "message.updated" &&
               committedRun?.event.type === "run.created" &&
+              committedRun.event.payload.steerWhenReadyRunId === undefined &&
               committedMessage.event.payload.role === "user" &&
               committedMessage.event.payload.runId === committedRun.event.payload.id
             ) {
@@ -952,11 +1084,19 @@ const layerBase: Layer.Layer<
               yield* rescueStore.invalidatePrompt(event.threadId, event.payload.id);
             }
           }
+          const withRescueClaims = yield* claimRescueSeeds(
+            storedEvents,
+            input.effects,
+            input.commandId,
+          );
           yield* admitRescueComposerPrompts(storedEvents, input.effects);
           // A Stop that changes nothing can still queue the stop of its delegated tasks.
           const sequence =
-            storedEvents.at(-1)?.sequence ??
-            (input.effects.length === 0
+            withRescueClaims.at(-1)?.sequence ??
+            (input.effects.length === 0 &&
+            input.commandType !== "thread.stop" &&
+            input.commandType !== "queue.resume" &&
+            input.expectedRescueStop === undefined
               ? undefined
               : yield* eventStore.latestSequence({ threadId: input.threadId }));
           if (sequence === undefined) {
@@ -982,7 +1122,17 @@ const layerBase: Layer.Layer<
                   threadId: input.threadId,
                   ...input.cancelUnsettledEffects,
                 });
-          return { receipt, storedEvents, outcomes, committed: true as const, cancelledEffectIds };
+          return {
+            receipt,
+            storedEvents: withRescueClaims,
+            outcomes,
+            committed: true as const,
+            cancelledEffectIds:
+              (input.commandType === "thread.stop" || input.expectedRescueStop !== undefined) &&
+              rescue !== undefined
+                ? [...cancelledEffectIds, contextRescueCancellationId(rescue.receipt.id)]
+                : cancelledEffectIds,
+          };
         }),
         (result) =>
           Effect.gen(function* () {
@@ -1349,6 +1499,16 @@ const layerBase: Layer.Layer<
         writeIfSubagentUnchangedEffect(input).pipe(
           Effect.mapError(
             (cause) => new EventSinkWriteError({ eventCount: input.events.length, cause }),
+          ),
+        ),
+      commitContextRescue: (input) =>
+        commitContextRescue(input).pipe(
+          Effect.mapError(
+            (cause) =>
+              new EventSinkWriteError({
+                eventCount: input.events?.length ?? 0,
+                cause,
+              }),
           ),
         ),
       commitCommand: (input) =>

@@ -30,6 +30,9 @@ import * as CheckpointService from "./CheckpointService.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CommandPolicy from "./CommandPolicy.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as ContextRescueClientAuthority from "./ContextRescueClientAuthority.ts";
+import * as ContextRescueService from "./ContextRescueService.ts";
+import * as ContextRescueStore from "./ContextRescueStore.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -105,6 +108,18 @@ const layerStores = Layer.mergeAll(
 // The server provides this same layer to thread subscriptions; memoized, they share one registry.
 export const layerEventSink = EventSink.layerFromStores.pipe(
   Layer.provide(Layer.merge(layerStores, ThreadViewers.layer)),
+);
+const layerContextRescueProvided = ContextRescueService.layer.pipe(
+  Layer.provide(
+    Layer.mergeAll(
+      ContextRescueStore.layer,
+      layerEventSink,
+      EffectOutbox.layer,
+      ProjectionStore.layer,
+      ThreadCommandExecutor.layer,
+      ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
+    ),
+  ),
 );
 const layerProjectionMaintenanceProvided = ProjectionMaintenance.layer.pipe(
   Layer.provide(layerStores),
@@ -200,6 +215,7 @@ const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pip
   Layer.provide(
     Layer.mergeAll(
       layerContextHandoffServiceProvided,
+      layerContextRescueProvided,
       layerEventSink,
       IdAllocator.layer,
       ProjectionStore.layer,
@@ -384,12 +400,15 @@ const layerEffectExecutorProvided = EffectWorker.layerExecutor.pipe(
   ),
 );
 const layerEffectWorkerProvided = EffectWorker.layer.pipe(
-  Layer.provide(Layer.merge(layerStores, layerEffectExecutorProvided)),
+  Layer.provide(
+    Layer.mergeAll(layerStores, layerEffectExecutorProvided, layerContextRescueProvided),
+  ),
 );
 const layerProviderRuntimeRecoveryProvided = ProviderRuntimeRecoveryService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
       layerEffectWorkerProvided,
+      layerContextRescueProvided,
       layerStores,
       layerEventSink,
       IdAllocator.layer,
@@ -415,6 +434,7 @@ const layerMcpSignInProvided = McpSignIn.layer.pipe(
 
 export const layer = Layer.mergeAll(
   layerCommandOutputHubProvided,
+  layerContextRescueProvided,
   layerOrchestratorProvided,
   layerMcpAppRequestsProvided,
   layerMcpSignInProvided,
@@ -476,4 +496,5 @@ export const layerProduction = Layer.mergeAll(
   Layer.provideMerge(layerProjectService),
   Layer.provide(Scheduler.layer),
   Layer.provideMerge(layerEventInfrastructure),
+  Layer.provide(ContextRescueClientAuthority.layer),
 );

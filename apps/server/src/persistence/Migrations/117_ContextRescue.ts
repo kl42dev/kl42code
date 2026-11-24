@@ -28,4 +28,24 @@ export default Effect.gen(function* () {
     CREATE INDEX orchestration_v2_context_rescue_prompts_thread_idx
     ON orchestration_v2_context_rescue_prompts(thread_id)
   `;
+
+  yield* sql`
+    CREATE TABLE orchestration_v2_context_rescue_attempts (
+      id TEXT PRIMARY KEY,
+      request_id TEXT NOT NULL UNIQUE,
+      cut_digest TEXT NOT NULL UNIQUE,
+      thread_id TEXT NOT NULL,
+      phase TEXT NOT NULL,
+      revision INTEGER NOT NULL DEFAULT 0,
+      payload_json TEXT NOT NULL
+    )
+  `;
+  yield* sql`
+    CREATE INDEX orchestration_v2_context_rescue_attempts_thread_idx
+    ON orchestration_v2_context_rescue_attempts(thread_id)
+  `;
+  yield* sql`
+    CREATE INDEX orchestration_v2_context_rescue_attempts_reserved_idx
+    ON orchestration_v2_context_rescue_attempts(phase) WHERE phase = 'reserved'
+  `;
 });

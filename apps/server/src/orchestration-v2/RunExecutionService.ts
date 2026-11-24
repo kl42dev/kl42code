@@ -640,6 +640,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly appThread: OrchestrationV2AppThread;
   readonly providerSessionId: ProviderSessionId;
   readonly session: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+  readonly startRescueTurn?: ProviderAdapter.ProviderAdapterV2SessionRuntime["startTurn"];
   readonly run: OrchestrationV2Run;
   readonly rootNode: OrchestrationV2ExecutionNode;
   readonly checkpointScope: OrchestrationV2CheckpointScope;
@@ -2311,7 +2312,13 @@ export const layer: Layer.Layer<
                   }),
                 ))
               : input.session.startTurn(turnInput);
-        yield* Effect.andThen(shouldStart, startTurn).pipe(
+        const startRescueTurn = input.startRescueTurn;
+        yield* Effect.andThen(
+          shouldStart,
+          startRescueTurn === undefined
+            ? startTurn
+            : Effect.suspend(() => startRescueTurn(turnInput)),
+        ).pipe(
           // Wait for acceptance so abandoned startup cannot leave a refresher
           // on the already-detached ingestion fiber.
           Effect.tap(() =>

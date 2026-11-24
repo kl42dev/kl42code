@@ -544,6 +544,7 @@ export function layerWithRegistry<Error>(
         ThreadForkService.layer,
       ),
     ),
+    Layer.provide(layerDatabase),
   );
   const layerThreadManagementProvided = Layer.unwrap(
     Effect.gen(function* () {

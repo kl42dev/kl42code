@@ -39,6 +39,8 @@ import {
   type AuthAccessStreamEvent,
   AuthFilesystemReadScope,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  ContextRescueError,
   AuthProvidersManageScope,
   type AuthEnvironmentScope,
   type ScheduledTaskListResult,
@@ -138,6 +140,7 @@ import * as EnvironmentTheme from "./environmentTheme.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
+import * as ContextRescueService from "./orchestration-v2/ContextRescueService.ts";
 import { AuthenticatedComposerCommand } from "./orchestration-v2/ContextRescueComposer.ts";
 import * as ThreadViewers from "./orchestration-v2/ThreadViewers.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
@@ -1649,6 +1652,29 @@ export const layerWsRpc = (
       const openedPullRequestRead = Effect.provideService(SourceControlRateLimit.Interactive, true);
       const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
       const sessions = yield* SessionStore.SessionStore;
+      const rescue = Option.getOrUndefined(
+        yield* Effect.serviceOption(ContextRescueService.ContextRescueService),
+      );
+      const rescueUnavailable = (threadId: ThreadId) =>
+        Effect.fail(new ContextRescueError({ threadId, reason: "unsupported" }));
+      const rescueAccess: ContextRescueService.ContextRescueAccess = {
+        principal: { kind: "human", key: currentSessionId },
+        authorize: (_threadId, operation) => {
+          const scope =
+            operation === "operate"
+              ? AuthOrchestrationOperateScope
+              : operation === "content"
+                ? AuthFilesystemReadScope
+                : AuthOrchestrationReadScope;
+          if (!currentSession.scopes.includes(scope)) return Effect.succeed(false);
+          if (teamHost === undefined) return Effect.succeed(true);
+          if (operation !== "read" && teamHost.profile !== "trusted-operator")
+            return Effect.succeed(false);
+          return sessions
+            .isTeamSessionActive(currentSessionId, teamHost.deadlineNanos)
+            .pipe(Effect.orElseSucceed(() => false));
+        },
+      };
       const processDiagnostics = yield* ProcessDiagnostics.ProcessDiagnostics;
       const triage = yield* TriageService.TriageService;
       const hostResources = yield* HostResources.HostResources;
@@ -2267,6 +2293,42 @@ export const layerWsRpc = (
               }),
             ),
           ),
+        [ORCHESTRATION_V2_WS_METHODS.contextRescuePreflight]: (input) =>
+          rescue?.preflight(input, rescueAccess) ?? rescueUnavailable(input.threadId),
+        [ORCHESTRATION_V2_WS_METHODS.contextRescueStart]: (input) =>
+          startup
+            .enqueueCommand(rescue?.start(input, rescueAccess) ?? rescueUnavailable(input.threadId))
+            .pipe(
+              Effect.catchTags({
+                ServerRuntimeStartupError: () =>
+                  Effect.fail(
+                    new ContextRescueError({
+                      threadId: input.threadId,
+                      reason: "source-unavailable",
+                    }),
+                  ),
+              }),
+            ),
+        [ORCHESTRATION_V2_WS_METHODS.contextRescueStatus]: (input) =>
+          rescue?.status(input, rescueAccess) ?? rescueUnavailable(input.threadId),
+        [ORCHESTRATION_V2_WS_METHODS.contextRescueDiscard]: (input) =>
+          startup
+            .enqueueCommand(
+              rescue?.discard(input, rescueAccess) ?? rescueUnavailable(input.threadId),
+            )
+            .pipe(
+              Effect.catchTags({
+                ServerRuntimeStartupError: () =>
+                  Effect.fail(
+                    new ContextRescueError({
+                      threadId: input.threadId,
+                      reason: "source-unavailable",
+                    }),
+                  ),
+              }),
+            ),
+        [ORCHESTRATION_V2_WS_METHODS.contextRescueDetails]: (input) =>
+          rescue?.details(input, rescueAccess) ?? rescueUnavailable(input.threadId),
         [ORCHESTRATION_V2_WS_METHODS.getThreadProjection]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(

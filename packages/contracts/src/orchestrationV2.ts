@@ -54,6 +54,7 @@ import {
   ContextRescueOrder,
   ThreadContextPolicy,
 } from "./contextPolicy.ts";
+import { ContextRescueReceipt, ThreadContextRescueOrderSet } from "./contextRescue.ts";
 import { ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
 import {
@@ -564,6 +565,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   contextPolicyGate: Schema.optionalKey(ContextPolicyGate),
   contextRescueOrder: Schema.optionalKey(ContextRescueOrder),
   contextRescueOrderRevision: Schema.optionalKey(CommandId),
+  contextRescueBoundaryOrdinal: Schema.optionalKey(PositiveInt),
   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
@@ -1308,6 +1310,7 @@ export const OrchestrationV2ProviderThread = Schema.Struct({
   contextUsage: Schema.optional(Schema.NullOr(ThreadTokenUsageSnapshot)).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  contextRescueRetired: Schema.optionalKey(Schema.Literal(true)),
   contextPolicyBinding: Schema.optionalKey(ContextPolicyBinding),
   contextPolicyNegotiation: Schema.optionalKey(ContextPolicyNegotiation),
   nativeMetadata: Schema.optional(Schema.NullOr(OrchestrationV2ProviderThreadNativeMetadata)).pipe(
@@ -2089,6 +2092,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("system_notice"),
+    contextRescue: Schema.optionalKey(ContextRescueReceipt),
     message: Schema.String,
     level: Schema.optional(OrchestrationV2SystemNoticeLevel),
     mcpSignIn: Schema.optional(OrchestrationV2McpSignIn),
@@ -2985,6 +2989,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("system_notice"),
+    contextRescue: Schema.optionalKey(ContextRescueReceipt),
     message: Schema.String,
     level: Schema.optional(OrchestrationV2SystemNoticeLevel),
     mcpSignIn: Schema.optional(OrchestrationV2McpSignIn),
@@ -3649,6 +3654,7 @@ export const OrchestrationV2Command = Schema.Union([
     ),
   }),
   ThreadContextPolicySetCommand,
+  ThreadContextRescueOrderSet,
   Schema.Struct({
     type: Schema.Literal("thread.model-selection.set"),
     commandId: CommandId,
@@ -4194,6 +4200,11 @@ export const ORCHESTRATION_V2_WS_METHODS = {
   getWorktreeThreadIds: "orchestration.getWorktreeThreadIds",
   getOlderSettledThreads: "orchestration.getOlderSettledThreads",
   getThreadProjection: "orchestration.getThreadProjection",
+  contextRescuePreflight: "orchestration.contextRescuePreflight",
+  contextRescueStart: "orchestration.contextRescueStart",
+  contextRescueStatus: "orchestration.contextRescueStatus",
+  contextRescueDiscard: "orchestration.contextRescueDiscard",
+  contextRescueDetails: "orchestration.contextRescueDetails",
   getWorkflowScript: "orchestration.getWorkflowScript",
   getNativeChildWork: "orchestration.getNativeChildWork",
   steerNativeChild: "orchestration.steerNativeChild",

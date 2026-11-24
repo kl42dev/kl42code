@@ -2703,6 +2703,14 @@ export const layerWithOptions = (
               Effect.map(({ loaded }) => loaded),
             ),
           resumeThread: (input) => {
+            if (input.providerThread.contextRescueRetired === true) {
+              return Effect.fail(
+                new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver: runtime.driver,
+                  detail: "The conversation was retired by context rescue.",
+                }),
+              );
+            }
             const threadId = input.threadId ?? input.providerThread.appThreadId;
             if (threadId === null || threadId === undefined) {
               return runtime.resumeThread(input);

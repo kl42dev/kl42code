@@ -6,6 +6,9 @@ import {
   type ContextPolicyAttachment,
   type ContextPolicyCapability,
   type ContextPolicySnapshot,
+  type ContextRescueMethod,
+  type ContextRescueReason,
+  type ContextRescueTransfer,
   CheckpointId,
   MessageId,
   ModelSelection,
@@ -876,6 +879,65 @@ export interface ProviderAdapterV2ContextPolicyReopen {
   readonly isIdle: Effect.Effect<boolean, ProviderAdapterV2Error>;
 }
 
+export interface ProviderContextRescueSource {
+  readonly thread: OrchestrationV2AppThread;
+  readonly providerThread: OrchestrationV2ProviderThread;
+  readonly providerSession: OrchestrationV2ProviderSession | undefined;
+}
+
+export interface ProviderContextRescueProof {
+  readonly idle: boolean;
+  readonly routeKey: string;
+  readonly historyHead: string;
+  readonly diagnosis: "unknown" | "length-refusal" | "compaction-failure";
+}
+
+export interface ProviderContextRescueSeed {
+  readonly method: ContextRescueMethod;
+  readonly format: "text" | "history" | "frames";
+  readonly payload: Schema.Json;
+  readonly digest: string;
+}
+
+export type ProviderContextRescueIssue<A> =
+  | { readonly type: "accepted"; readonly value: A }
+  | {
+      readonly type: "refused";
+      readonly reason: ContextRescueReason;
+      readonly transfer: "not-sent" | "rejected";
+    }
+  | { readonly type: "unknown" };
+
+export interface ProviderContextRescueFreshBinding {
+  readonly prepare: (input: {
+    readonly source: ProviderContextRescueSource;
+    readonly proof: ProviderContextRescueProof;
+    readonly selection: ModelSelection;
+    readonly reservationId: string;
+  }) => Effect.Effect<
+    ProviderContextRescueIssue<{
+      readonly nativeThreadId: string;
+      readonly providerSessionId?: ProviderSessionId;
+    }>,
+    ProviderAdapterV2Error
+  >;
+  readonly checkReplayBudget: (input: {
+    readonly seed: ProviderContextRescueSeed;
+    readonly turn: ProviderAdapterV2TurnInput;
+  }) => Effect.Effect<boolean>;
+}
+
+export interface ProviderContextRescueNative {
+  readonly run: (input: {
+    readonly source: ProviderContextRescueSource;
+    readonly proof: ProviderContextRescueProof;
+    readonly reservationId: string;
+  }) => Effect.Effect<
+    ProviderContextRescueIssue<{ readonly transfer: ContextRescueTransfer }>,
+    ProviderAdapterV2Error
+  >;
+}
+
 export interface ProviderAdapterV2SessionRuntime {
   readonly readInstructionOverrides?: ReadInstructionOverrides;
   readonly instanceId: ProviderInstanceId;
@@ -888,6 +950,14 @@ export interface ProviderAdapterV2SessionRuntime {
   readonly contextPolicyReopen?: ProviderAdapterV2ContextPolicyReopen;
   /** Set by the session manager for the live process generation. */
   readonly contextPolicyGeneration?: string;
+  readonly deliverRescueSeed?: (input: {
+    readonly receiptId: string;
+    readonly seed: ProviderContextRescueSeed;
+    readonly turn: ProviderAdapterV2TurnInput;
+  }) => Effect.Effect<
+    ProviderContextRescueIssue<{ readonly nativeThreadId: string }>,
+    ProviderAdapterV2Error
+  >;
   readonly events: Stream.Stream<ProviderAdapterV2Event, ProviderAdapterV2Error>;
   /** Manager runtimes broadcast independent subscriptions; adapters may expose only a single-consumer stream. */
   readonly subscribeEvents?: Effect.Effect<ProviderAdapterV2EventSubscription>;
@@ -1034,6 +1104,13 @@ export class ProviderAdapterV2 extends Context.Service<
     >;
     /** The same cached thread-policy declaration advertised in the instance snapshot. */
     readonly threadContextPolicy?: Effect.Effect<ContextPolicyCapability | undefined>;
+    readonly contextRescue?: {
+      readonly inspect: (
+        source: ProviderContextRescueSource,
+      ) => Effect.Effect<ProviderContextRescueProof | undefined, ProviderAdapterV2Error>;
+      readonly native?: ProviderContextRescueNative;
+      readonly fresh?: ProviderContextRescueFreshBinding;
+    };
     readonly planSelectionTransition: (
       input: ProviderSelectionTransitionInput,
     ) => Effect.Effect<ProviderSelectionTransitionPlan, ProviderAdapterV2Error>;
