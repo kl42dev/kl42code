@@ -256,6 +256,10 @@ export interface OmpGatewayProcessSpawnOptions {
   readonly controlTimeoutMs?: number;
   readonly deadlineFactory?: OmpGatewayDeadlineFactory;
   readonly processInspector?: ManagedGatewayProcessInspector;
+  readonly onCallbackClosed?: (event: {
+    readonly flowId: string;
+    readonly port: 54545;
+  }) => Effect.Effect<void>;
 }
 
 export type OmpGatewayAuthStartResult =
@@ -277,6 +281,7 @@ export interface OmpGatewayProcess {
   readonly ready: OmpGatewayReadyInfo;
   readonly currentAccount: Effect.Effect<OmpGatewayAccountSnapshot>;
   readonly accountUpdates: Stream.Stream<OmpGatewayAccountSnapshot>;
+  readonly callbackClosedEvents: Stream.Stream<{ readonly flowId: string; readonly port: 54545 }>;
   readonly activeExchangeCount: Effect.Effect<number>;
   readonly hasActiveAuthFlow: Effect.Effect<boolean>;
   readonly getStatus: (
@@ -668,6 +673,10 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
   const transportDown = yield* Deferred.make<never, OmpGatewayProcessError>();
   const readyDeferred = yield* Deferred.make<OmpGatewayReadyInfo, OmpGatewayProcessError>();
   const accountUpdatesPubSub = yield* PubSub.bounded<OmpGatewayAccountSnapshot>(64);
+  const callbackClosedPubSub = yield* PubSub.sliding<{
+    readonly flowId: string;
+    readonly port: 54545;
+  }>(64);
   const currentAccountRef = yield* SubscriptionRef.make<OmpGatewayAccountSnapshot>({
     credentialGeneration: 0,
     state: "signed-out",
@@ -684,6 +693,8 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
   const usedExchangeIds = new Set<string>();
   const cancelledExchangeIds = new Set<string>();
   const activeAuthFlows = new Map<string, ActiveAuthFlowState>();
+  const flowModes = new Map<string, "local-callback" | "manual-only">();
+  const authorizedFlowIds = new Set<string>();
   const usedAuthFlowIds = new Set<string>();
   const cancelledAuthFlowIds = new Set<string>();
   const completedAuthFlowIds = new Set<string>();
@@ -847,8 +858,23 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
         }
         if (frame.type === "auth.authorize") {
           const flow = activeAuthFlows.get(frame.flowId);
-          if (flow !== undefined && !flow.settled) {
-            flow.authorized = true;
+          if (flow === undefined || flow.settled) {
+            return yield* failProtocol();
+          }
+          const expectedBound = flow.mode === "local-callback";
+          if (frame.listenerBound !== expectedBound) {
+            return yield* failProtocol();
+          }
+          flow.authorized = true;
+          authorizedFlowIds.add(frame.flowId);
+        }
+        if (frame.type === "auth.cancel_result") {
+          const flowMode = flowModes.get(frame.flowId);
+          if (
+            (flowMode === "manual-only" || !authorizedFlowIds.has(frame.flowId)) &&
+            !frame.listenerClosed
+          ) {
+            return yield* failProtocol();
           }
         }
         pendingControls.delete(frame.requestId);
@@ -857,6 +883,17 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       }
 
       case "auth.callback_closed": {
+        if (
+          !authorizedFlowIds.has(frame.flowId) ||
+          flowModes.get(frame.flowId) !== "local-callback"
+        ) {
+          return yield* failProtocol();
+        }
+        const closedEvent = { flowId: frame.flowId, port: frame.port } as const;
+        yield* PubSub.publish(callbackClosedPubSub, closedEvent);
+        if (options.onCallbackClosed !== undefined) {
+          yield* options.onCallbackClosed(closedEvent).pipe(Effect.ignore);
+        }
         const flow = activeAuthFlows.get(frame.flowId);
         if (flow === undefined || flow.settled) return;
         Queue.offerUnsafe(flow.events, {
@@ -909,6 +946,13 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       }
 
       case "auth.failed": {
+        const failedFlowMode = flowModes.get(frame.flowId);
+        if (
+          (failedFlowMode === "manual-only" || !authorizedFlowIds.has(frame.flowId)) &&
+          !frame.listenerClosed
+        ) {
+          return yield* failProtocol();
+        }
         // An immediate port-in-use failure can arrive instead of auth.authorize for auth.start.
         let matchedStart = false;
         for (const [requestId, pending] of pendingControls) {
@@ -1309,6 +1353,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
         return yield* new OmpGatewayProcessError({ reason: "protocol-violation" });
       }
       usedAuthFlowIds.add(input.flowId);
+      flowModes.set(input.flowId, input.mode);
       const eventsQueue = yield* Queue.unbounded<
         OmpGatewayAuthFlowEvent,
         OmpGatewayProcessError | Cause.Done
@@ -1369,7 +1414,10 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
       if (reply.type !== "auth.authorize") {
         return yield* new OmpGatewayProcessError({ reason: "protocol-violation" });
       }
-      if (input.mode === "manual-only" && reply.listenerBound) {
+      if (
+        (input.mode === "manual-only" && reply.listenerBound) ||
+        (input.mode === "local-callback" && !reply.listenerBound)
+      ) {
         yield* failProtocol();
         return yield* new OmpGatewayProcessError({ reason: "protocol-violation" });
       }
@@ -1771,6 +1819,7 @@ export const spawnManagedOmpGatewayProcess = Effect.fn("OmpGatewayProcess.spawn"
     ready: readyInfo,
     currentAccount: SubscriptionRef.get(currentAccountRef),
     accountUpdates: Stream.fromPubSub(accountUpdatesPubSub),
+    callbackClosedEvents: Stream.fromPubSub(callbackClosedPubSub),
     activeExchangeCount: Effect.sync(() => activeExchanges.size),
     hasActiveAuthFlow: Effect.sync(() => activeAuthFlows.size > 0),
     getStatus,

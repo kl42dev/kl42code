@@ -2137,3 +2137,474 @@ it.live(
       }),
     ).pipe(Effect.provide(NodeServices.layer)),
 );
+
+const REAL_PORT_54545_CHILD_SOURCE = String.raw`
+import * as net from "node:net";
+
+const mode = process.env.PORT_MODE ?? "complete-before-close";
+const rendezvousPort = process.env.RENDEZVOUS_PORT ? Number(process.env.RENDEZVOUS_PORT) : 0;
+const donePort = process.env.DONE_PORT ? Number(process.env.DONE_PORT) : 0;
+let childGeneration = 1;
+let profileId = "preset-1";
+let credentialGeneration = 2;
+let callbackServer = null;
+
+function writeFrame(frame) {
+  process.stdout.write(JSON.stringify(frame) + "\n");
+}
+
+function account(overrides = {}) {
+  return {
+    credentialGeneration,
+    state: "signed-in",
+    accountLabel: "port-test@example.invalid",
+    lineageTag: "lineage-port",
+    authorizedAt: "2026-11-01T00:00:00.000Z",
+    estimatedExpiresAt: "2026-12-01T00:00:00.000Z",
+    invalidatedReason: null,
+    refresherActive: true,
+    ...overrides,
+  };
+}
+
+function rendezvous(port, tag, onGo) {
+  if (!port) {
+    if (onGo) onGo();
+    return;
+  }
+  const s = net.createConnection({ host: "127.0.0.1", port }, () => {
+    s.write(tag + "\n");
+  });
+  s.on("error", () => {});
+  if (onGo) {
+    let b = "";
+    s.on("data", (chunk) => {
+      b += chunk.toString("utf8");
+      if (b.includes("go\n")) {
+        s.end();
+        onGo();
+      }
+    });
+  }
+}
+
+function closeCallbackServer(cb) {
+  if (!callbackServer) {
+    cb();
+    return;
+  }
+  const srv = callbackServer;
+  callbackServer = null;
+  srv.close(() => cb());
+}
+
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  while (buf.includes("\n")) {
+    const idx = buf.indexOf("\n");
+    const line = buf.slice(0, idx);
+    buf = buf.slice(idx + 1);
+    const frame = JSON.parse(line);
+    if (frame.type === "hello") {
+      childGeneration = frame.childGeneration;
+      profileId = frame.profileId;
+      writeFrame({
+        type: "ready",
+        protocolVersion: 1,
+        profileFormatVersion: 1,
+        capability: "managed-responses-gateway-v1",
+        childGeneration,
+        profileId,
+        runtimeVersion: "19.1.0-ws.900012.1",
+        ompCommit: "1".repeat(40),
+        t3Commit: "2".repeat(40),
+        allowedModels: ["anthropic/claude-opus-5-5"],
+        account: account(),
+      });
+      continue;
+    }
+    if (frame.type === "auth.start") {
+      if (frame.mode === "manual-only") {
+        writeFrame({
+          type: "auth.authorize",
+          childGeneration,
+          requestId: frame.requestId,
+          flowId: frame.flowId,
+          authorizationUrl:
+            "https://claude.ai/oauth/authorize?response_type=code&client_id=synthetic&redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&code_challenge=synthetic-challenge-0123456789&code_challenge_method=S256&state=state-" +
+            frame.flowId,
+          redirectUri: "http://localhost:54545/callback",
+          listenerBound: false,
+          expiresAt: "2026-11-24T19:00:00.000Z",
+        });
+        continue;
+      }
+      // Bind REAL loopback socket at 127.0.0.1:54545 without fallback.
+      const srv = net.createServer();
+      srv.once("error", () => {
+        writeFrame({
+          type: "auth.failed",
+          childGeneration,
+          flowId: frame.flowId,
+          code: "port-in-use",
+          listenerClosed: true,
+        });
+      });
+      srv.listen(54545, "127.0.0.1", () => {
+        callbackServer = srv;
+        if (mode === "bind-then-hang-auth-start") {
+          rendezvous(rendezvousPort, "bound-holding-auth-start");
+          return;
+        }
+        writeFrame({
+          type: "auth.authorize",
+          childGeneration,
+          requestId: frame.requestId,
+          flowId: frame.flowId,
+          authorizationUrl:
+            "https://claude.ai/oauth/authorize?response_type=code&client_id=synthetic&redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&code_challenge=synthetic-challenge-0123456789&code_challenge_method=S256&state=state-" +
+            frame.flowId,
+          redirectUri: "http://localhost:54545/callback",
+          listenerBound: true,
+          expiresAt: "2026-11-24T19:00:00.000Z",
+        });
+        if (mode === "failed-listener-open-then-exit") {
+          writeFrame({
+            type: "auth.failed",
+            childGeneration,
+            flowId: frame.flowId,
+            code: "denied",
+            listenerClosed: false,
+          });
+          rendezvous(rendezvousPort, "failed-still-bound", () => {
+            closeCallbackServer(() => process.exit(0));
+          });
+        }
+      });
+      continue;
+    }
+    if (frame.type === "auth.manual_input") {
+      writeFrame({
+        type: "auth.manual_input_result",
+        childGeneration,
+        requestId: frame.requestId,
+        flowId: frame.flowId,
+        accepted: true,
+      });
+      if (mode === "complete-before-close") {
+        // Emit auth.completed BEFORE closing 127.0.0.1:54545 or sending auth.callback_closed.
+        credentialGeneration += 1;
+        writeFrame({
+          type: "auth.completed",
+          childGeneration,
+          flowId: frame.flowId,
+          account: account({ accountLabel: "after-complete@" + frame.flowId }),
+        });
+        rendezvous(rendezvousPort, "completed-still-bound:" + frame.flowId, () => {
+          closeCallbackServer(() => {
+            writeFrame({
+              type: "auth.callback_closed",
+              childGeneration,
+              flowId: frame.flowId,
+              port: 54545,
+            });
+            rendezvous(donePort, "callback-closed-sent:" + frame.flowId);
+          });
+        });
+      }
+      continue;
+    }
+    if (frame.type === "auth.cancel") {
+      closeCallbackServer(() => {
+        writeFrame({
+          type: "auth.cancel_result",
+          childGeneration,
+          requestId: frame.requestId,
+          flowId: frame.flowId,
+          cancelled: true,
+          listenerClosed: true,
+        });
+      });
+      continue;
+    }
+    if (frame.type === "exchange.start") {
+      writeFrame({
+        type: "exchange.headers",
+        childGeneration,
+        exchangeId: frame.exchangeId,
+        status: 200,
+        contentType: "application/json",
+        attestedModel: "anthropic/claude-opus-5-5",
+        credentialGeneration: frame.credentialGeneration,
+      });
+      writeFrame({
+        type: "exchange.json",
+        childGeneration,
+        exchangeId: frame.exchangeId,
+        attestedModel: "anthropic/claude-opus-5-5",
+        body: { ok: true },
+        terminal: { status: "completed", stopReason: "end-turn" },
+      });
+      continue;
+    }
+    if (frame.type === "drain") {
+      closeCallbackServer(() => {
+        writeFrame({
+          type: "drain.ack",
+          childGeneration,
+          requestId: frame.requestId,
+          refreshPersisted: true,
+          storeClosed: true,
+          leaseReleased: true,
+        });
+        process.exit(0);
+      });
+      continue;
+    }
+  }
+});
+process.stdin.on("end", () => closeCallbackServer(() => process.exit(0)));
+`;
+
+it.live(
+  "tracks port 54545 reservation across closure orderings, real bind conflicts, timeouts, manual-only quiescence, and listener mode checks",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+
+        const bindLoopback54545 = () =>
+          Effect.acquireRelease(
+            Effect.promise(
+              () =>
+                new Promise<NodeNet.Server>((resolve, reject) => {
+                  const srv = NodeNet.createServer();
+                  srv.once("error", reject);
+                  srv.listen(54545, "127.0.0.1", () => {
+                    srv.off("error", reject);
+                    resolve(srv);
+                  });
+                }),
+            ),
+            (srv) =>
+              Effect.promise(
+                () =>
+                  new Promise<void>((resolve) => {
+                    srv.close(() => resolve());
+                  }),
+              ),
+          );
+
+        const makePortScript = () =>
+          Effect.gen(function* () {
+            const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-port54545-" });
+            const scriptPath = path.join(baseDir, "port-child.mjs");
+            yield* fs.writeFileString(scriptPath, REAL_PORT_54545_CHILD_SOURCE);
+            yield* installReceiptFixture({ baseDir, version: "19.1.0-ws.900012.1" });
+            return { baseDir, scriptPath };
+          });
+
+        // 1. Real EADDRINUSE bind conflict on 127.0.0.1:54545 returns port-in-use and releases reservation.
+        {
+          const { baseDir, scriptPath } = yield* makePortScript();
+          const harness = makeHarness({
+            baseDir,
+            scriptPath,
+            extraEnv: { PORT_MODE: "complete-before-close" },
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const gateway = yield* ModelGateway.ModelGateway;
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                // External listener occupies real 127.0.0.1:54545 outside ModelGateway.
+                yield* bindLoopback54545();
+                const conflictErr = yield* owner
+                  .startSignIn({
+                    presetId: "preset-1",
+                    ownerSessionId: "s1",
+                    mode: "local-callback",
+                    flowId: "flow-real-eaddrinuse",
+                  })
+                  .pipe(Effect.flip);
+                expect(conflictErr.reason).toBe("port-in-use");
+                expect(gateway.reservedCallbackPorts().has(54545)).toBe(false);
+              }),
+            );
+          }).pipe(Effect.provide(harness));
+        }
+
+        // 2. auth.completed BEFORE auth.callback_closed keeps port 54545 reserved until callback_closed arrives.
+        {
+          const { baseDir, scriptPath } = yield* makePortScript();
+          const rdv = yield* startRendezvous();
+          const rdvClosed = yield* startRendezvous();
+          const harness = makeHarness({
+            baseDir,
+            scriptPath,
+            extraEnv: {
+              PORT_MODE: "complete-before-close",
+              RENDEZVOUS_PORT: String(rdv.port),
+              DONE_PORT: String(rdvClosed.port),
+            },
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const gateway = yield* ModelGateway.ModelGateway;
+            const started = yield* owner.startSignIn({
+              presetId: "preset-1",
+              ownerSessionId: "s1",
+              mode: "local-callback",
+              flowId: "flow-complete-first",
+            });
+            expect(gateway.reservedCallbackPorts().has(54545)).toBe(true);
+            expect(
+              yield* owner.submitManualCallback({
+                flowId: started.flowId,
+                ownerSessionId: "s1",
+                input: "code-ok",
+              }),
+            ).toEqual({ accepted: true });
+            expect(yield* rdv.arrived).toBe("completed-still-bound:flow-complete-first");
+            const outcome = yield* started.outcome;
+            expect(outcome.status).toBe("completed");
+            // Auth flow settled, YET real 127.0.0.1:54545 is still bound -> reservation MUST STAY HELD!
+            expect(gateway.reservedCallbackPorts().has(54545)).toBe(true);
+            const secondBlocked = yield* owner
+              .startSignIn({
+                presetId: "preset-1",
+                ownerSessionId: "s2",
+                mode: "local-callback",
+                flowId: "flow-second-while-held",
+              })
+              .pipe(Effect.flip);
+            expect(secondBlocked.reason).toBe("port-in-use");
+
+            // Release child to close 127.0.0.1:54545 and send auth.callback_closed, wait for confirmation, then run ordered barrier.
+            yield* rdv.release;
+            expect(yield* rdvClosed.arrived).toBe("callback-closed-sent:flow-complete-first");
+            yield* Effect.scoped(
+              owner.openExchange("preset-1", {
+                exchangeId: "ex-after-post-close",
+                credentialGeneration: 3,
+                lineageTag: "lineage-port",
+                stream: false,
+                body: { model: OMP_GATEWAY_PROTOCOL.targetModel, store: false, stream: false },
+              }),
+            );
+            expect(gateway.reservedCallbackPorts().has(54545)).toBe(false);
+            // Next local-callback sign-in can now bind real 127.0.0.1:54545 cleanly.
+            const nextFlow = yield* owner.startSignIn({
+              presetId: "preset-1",
+              ownerSessionId: "s2",
+              mode: "local-callback",
+              flowId: "flow-after-release",
+            });
+            expect(nextFlow.authorize.listenerBound).toBe(true);
+            yield* owner.cancelSignIn({ flowId: nextFlow.flowId, ownerSessionId: "s2" });
+            expect(gateway.reservedCallbackPorts().has(54545)).toBe(false);
+          }).pipe(Effect.provide(harness));
+        }
+
+        // 3. auth.failed { listenerClosed: false } keeps port 54545 held until confirmed OS exit.
+        {
+          const { baseDir, scriptPath } = yield* makePortScript();
+          const rdv = yield* startRendezvous();
+          const harness = makeHarness({
+            baseDir,
+            scriptPath,
+            extraEnv: {
+              PORT_MODE: "failed-listener-open-then-exit",
+              RENDEZVOUS_PORT: String(rdv.port),
+            },
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const gateway = yield* ModelGateway.ModelGateway;
+            const revocations = yield* Queue.unbounded<string>();
+            yield* owner.grantRevocations.pipe(
+              Stream.runForEach((ev) => Queue.offer(revocations, ev.reason)),
+              Effect.forkScoped,
+            );
+            const started = yield* owner.startSignIn({
+              presetId: "preset-1",
+              ownerSessionId: "s1",
+              mode: "local-callback",
+              flowId: "flow-failed-open",
+            });
+            expect(yield* rdv.arrived).toBe("failed-still-bound");
+            const outcome = yield* started.outcome;
+            expect(outcome).toEqual({ status: "failed", code: "denied" });
+            expect(gateway.reservedCallbackPorts().has(54545)).toBe(true);
+
+            // Release child to exit -> exitWatcher releases port 54545 after confirmed OS exit.
+            yield* rdv.release;
+            expect(yield* Queue.take(revocations)).toBe("child-exited");
+            expect(gateway.reservedCallbackPorts().has(54545)).toBe(false);
+          }).pipe(Effect.provide(harness));
+        }
+
+        // 4. auth.start control timeout after real bind terminates child & confirms OS exit before releasing 54545.
+        {
+          const { baseDir, scriptPath } = yield* makePortScript();
+          const rdv = yield* startRendezvous();
+          const controlDeadline = yield* Deferred.make<void>();
+          const harness = makeHarness({
+            baseDir,
+            scriptPath,
+            extraEnv: {
+              PORT_MODE: "bind-then-hang-auth-start",
+              RENDEZVOUS_PORT: String(rdv.port),
+            },
+            deadlineFactory: (kind) =>
+              kind === "control" ? Deferred.await(controlDeadline) : undefined,
+          });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const gateway = yield* ModelGateway.ModelGateway;
+            const startFiber = yield* owner
+              .startSignIn({
+                presetId: "preset-1",
+                ownerSessionId: "s1",
+                mode: "local-callback",
+                flowId: "flow-hang-start",
+              })
+              .pipe(Effect.flip, Effect.forkScoped);
+
+            expect(yield* rdv.arrived).toBe("bound-holding-auth-start");
+            expect(gateway.reservedCallbackPorts().has(54545)).toBe(true);
+            yield* Deferred.succeed(controlDeadline, undefined);
+            const err = yield* Fiber.join(startFiber);
+            expect(err.reason).toBe("child-failed");
+            expect(gateway.reservedCallbackPorts().has(54545)).toBe(false);
+            // Prove the OS socket on 127.0.0.1:54545 was truly released by child exit.
+            yield* Effect.scoped(bindLoopback54545());
+          }).pipe(Effect.provide(harness));
+        }
+
+        // 5. manual-only binds nothing on 127.0.0.1:54545 and keeps ModelGateway reservation empty.
+        {
+          const { baseDir, scriptPath } = yield* makePortScript();
+          const harness = makeHarness({ baseDir, scriptPath });
+          yield* Effect.gen(function* () {
+            const owner = yield* OmpGatewaySignIn.OmpGatewaySignIn;
+            const gateway = yield* ModelGateway.ModelGateway;
+            const manual = yield* owner.startSignIn({
+              presetId: "preset-1",
+              ownerSessionId: "s-manual",
+              mode: "manual-only",
+              flowId: "flow-manual-quiet",
+            });
+            expect(manual.authorize.listenerBound).toBe(false);
+            expect(gateway.reservedCallbackPorts().size).toBe(0);
+            // Prove port 54545 is completely free while manual-only flow is active.
+            yield* Effect.scoped(bindLoopback54545());
+            yield* owner.cancelSignIn({ flowId: manual.flowId, ownerSessionId: "s-manual" });
+          }).pipe(Effect.provide(harness));
+        }
+      }),
+    ).pipe(Effect.provide(NodeServices.layer)),
+);

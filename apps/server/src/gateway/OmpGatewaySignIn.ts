@@ -366,11 +366,16 @@ interface ActiveSignInRecord {
   readonly mode: "local-callback" | "manual-only";
   readonly expectedState: string;
   readonly flowScope: Scope.Closeable;
-  readonly portLeaseScope: Scope.Closeable | null;
   readonly completion: Deferred.Deferred<OmpGatewaySignInOutcome>;
-  portReleased: boolean;
   cancelled: boolean;
   settled: boolean;
+}
+
+interface HeldCallbackPortLease {
+  readonly flowId: string;
+  readonly childGeneration: number;
+  readonly scope: Scope.Closeable;
+  released: boolean;
 }
 
 interface StartingChildClaim {
@@ -454,6 +459,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
   const inFlightChildScopes = new Set<Scope.Closeable>();
   let activeSignIn: ActiveSignInRecord | null = null;
   let startingSignIn: StartingSignInClaim | null = null;
+  let heldCallbackPortLease: HeldCallbackPortLease | null = null;
   const activeRunLeases = new Set<symbol>();
   const profileFences = new Map<string, OmpGatewayProfileAdmissionState>();
   let maintenanceFence: "open" | "changing" | "drain-deferred" = "open";
@@ -607,10 +613,19 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     return path.join(config.stateDir, OMP_GATEWAY_PROTOCOL.privateProfileSubpath, presetId);
   });
 
-  const releaseSignInPort = Effect.fnUntraced(function* (flow: ActiveSignInRecord) {
-    if (flow.portReleased || flow.portLeaseScope === null) return;
-    flow.portReleased = true;
-    yield* Scope.close(flow.portLeaseScope, Exit.void).pipe(Effect.ignore);
+  const releaseCallbackPortLease = Effect.fnUntraced(function* (match?: {
+    readonly flowId?: string;
+    readonly childGeneration?: number;
+  }) {
+    const lease = heldCallbackPortLease;
+    if (lease === null || lease.released) return;
+    if (match?.flowId !== undefined && lease.flowId !== match.flowId) return;
+    if (match?.childGeneration !== undefined && lease.childGeneration !== match.childGeneration) {
+      return;
+    }
+    lease.released = true;
+    heldCallbackPortLease = null;
+    yield* Scope.close(lease.scope, Exit.void).pipe(Effect.ignore);
   });
 
   const retireRunningChild = Effect.fn("OmpGatewaySignIn.retireRunningChild")(function* (input: {
@@ -636,6 +651,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
       if (runningChild === child) {
         runningChild = null;
       }
+      yield* releaseCallbackPortLease({ childGeneration: child.childGeneration });
       return { ok: true as const };
     }
     if (input.terminateOnDrainFailure) {
@@ -647,6 +663,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
       if (runningChild === child) {
         runningChild = null;
       }
+      yield* releaseCallbackPortLease({ childGeneration: child.childGeneration });
       return { ok: true as const };
     }
     const failure = Cause.squash(drained.cause);
@@ -686,9 +703,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
           inFlightChildScopes.delete(pendingScope);
           yield* Scope.close(pendingScope, Exit.void).pipe(Effect.ignore);
         }
-        if (flow !== null) {
-          yield* releaseSignInPort(flow);
-        }
+        yield* releaseCallbackPortLease();
       });
     }).pipe(Effect.ignore, Effect.uninterruptible),
   );
@@ -794,7 +809,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
             if (wasActive) {
               runningChild = null;
             }
-            // If an active sign-in was bound to this exited child, fail it and release port 54545 now that the child exited.
+            // If an active sign-in was bound to this exited child, fail it.
             if (activeSignIn !== null && activeSignIn.childGeneration === childGeneration) {
               const flow = activeSignIn;
               activeSignIn = null;
@@ -804,8 +819,10 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
                 code: "profile-error",
               });
               yield* Scope.close(flow.flowScope, Exit.void).pipe(Effect.ignore);
-              yield* releaseSignInPort(flow);
             }
+            // Release any port 54545 lease owned by this child generation now that OS exit is confirmed,
+            // even if activeSignIn already settled earlier (e.g., auth.failed { listenerClosed: false }).
+            yield* releaseCallbackPortLease({ childGeneration });
             if (wasActive && !record.intentionalStop) {
               yield* emitGrantRevocation({
                 profileId,
@@ -1018,6 +1035,8 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
             ...(options.processInspector === undefined
               ? {}
               : { processInspector: options.processInspector }),
+            onCallbackClosed: ({ flowId }) =>
+              releaseCallbackPortLease({ flowId, childGeneration: generation }),
           }).pipe(
             Scope.provide(childScope),
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -1188,8 +1207,9 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     return yield* Effect.gen(function* () {
       const child = yield* ensureReadyChild(input.presetId);
 
-      // Reserve port 54545 BEFORE instructing the child to bind the local callback server.
-      let portLeaseScope: Scope.Closeable | null = null;
+      // Reserve port 54545 BEFORE instructing the child to bind the local callback server,
+      // and track the lease independently of activeSignIn so post-settlement closure is honored.
+      let heldLease: HeldCallbackPortLease | null = null;
       if (input.mode === "local-callback") {
         const leaseScope = yield* Scope.make();
         const reserved = yield* modelGateway
@@ -1199,7 +1219,13 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
           yield* Scope.close(leaseScope, Exit.void).pipe(Effect.ignore);
           return yield* new OmpGatewaySignInError({ reason: "port-in-use" });
         }
-        portLeaseScope = leaseScope;
+        heldLease = {
+          flowId,
+          childGeneration: child.childGeneration,
+          scope: leaseScope,
+          released: false,
+        };
+        heldCallbackPortLease = heldLease;
       }
 
       const flowScope = yield* Scope.make();
@@ -1213,8 +1239,12 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
 
       if (Exit.isFailure(startedExit)) {
         yield* Scope.close(flowScope, Exit.void).pipe(Effect.ignore);
-        if (portLeaseScope !== null) {
-          yield* Scope.close(portLeaseScope, Exit.void).pipe(Effect.ignore);
+        if (heldLease !== null) {
+          // auth.start may have bound port 54545 before timing out or breaking the pipe:
+          // confirm child OS exit BEFORE releasing the port 54545 reservation (R-AUTH-7).
+          yield* child.process.terminate;
+          yield* child.process.exited.pipe(Effect.ignore);
+          yield* releaseCallbackPortLease({ flowId, childGeneration: child.childGeneration });
         }
         return yield* new OmpGatewaySignInError({
           reason: "child-failed",
@@ -1225,12 +1255,14 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
       const started = startedExit.value;
       if (!started.ok) {
         yield* Scope.close(flowScope, Exit.void).pipe(Effect.ignore);
-        if (portLeaseScope !== null) {
-          if (!started.listenerClosed) {
+        if (heldLease !== null) {
+          if (started.listenerClosed) {
+            yield* releaseCallbackPortLease({ flowId, childGeneration: child.childGeneration });
+          } else {
             yield* child.process.terminate;
             yield* child.process.exited.pipe(Effect.ignore);
+            yield* releaseCallbackPortLease({ flowId, childGeneration: child.childGeneration });
           }
-          yield* Scope.close(portLeaseScope, Exit.void).pipe(Effect.ignore);
         }
         return yield* new OmpGatewaySignInError({
           reason: started.code === "port-in-use" ? "port-in-use" : "child-failed",
@@ -1250,9 +1282,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
         mode: input.mode,
         expectedState: started.authorize.expectedState,
         flowScope,
-        portLeaseScope,
         completion,
-        portReleased: false,
         cancelled: false,
         settled: false,
       };
@@ -1271,22 +1301,31 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
       );
 
       if (!installed) {
-        yield* child.process.cancelAuth(flowId).pipe(Effect.ignore);
+        const cancelResult = yield* child.process.cancelAuth(flowId).pipe(Effect.exit);
         yield* Scope.close(flowScope, Exit.void).pipe(Effect.ignore);
-        if (portLeaseScope !== null) {
-          yield* Scope.close(portLeaseScope, Exit.void).pipe(Effect.ignore);
+        if (heldLease !== null) {
+          if (Exit.isSuccess(cancelResult) && cancelResult.value.listenerClosed) {
+            yield* releaseCallbackPortLease({ flowId, childGeneration: child.childGeneration });
+          } else {
+            yield* child.process.terminate;
+            yield* child.process.exited.pipe(Effect.ignore);
+            yield* releaseCallbackPortLease({ flowId, childGeneration: child.childGeneration });
+          }
         }
         return yield* new OmpGatewaySignInError({
           reason: activeSignIn !== null ? "sign-in-in-progress" : "runtime-changing",
         });
       }
 
-      // Pump child auth events; release port 54545 ONLY on explicit listener close or child exit.
+      // Pump child auth events; port 54545 is released ONLY by explicit listener close or OS child exit.
       yield* started.events.pipe(
         Stream.runForEach((event) =>
           Effect.gen(function* () {
             if (event.type === "callback-closed") {
-              yield* releaseSignInPort(flowRecord);
+              yield* releaseCallbackPortLease({
+                flowId: event.flowId,
+                childGeneration: child.childGeneration,
+              });
               return;
             }
             if (event.type === "verifying") {
@@ -1331,7 +1370,10 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
             }
             if (event.type === "failed") {
               if (event.listenerClosed) {
-                yield* releaseSignInPort(flowRecord);
+                yield* releaseCallbackPortLease({
+                  flowId: event.flowId,
+                  childGeneration: child.childGeneration,
+                });
               }
               if (flowRecord.settled) return;
               flowRecord.settled = true;
@@ -1482,15 +1524,30 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
         .cancelAuth(target.flow.flowId)
         .pipe(Effect.exit);
       if (Exit.isSuccess(cancelReply) && cancelReply.value.listenerClosed) {
-        yield* releaseSignInPort(target.flow);
-      } else if (!target.flow.portReleased && target.flow.portLeaseScope !== null) {
-        // Ensure the child exits before releasing port 54545 when listener closure was not confirmed.
+        yield* releaseCallbackPortLease({
+          flowId: target.flow.flowId,
+          childGeneration: target.flow.childGeneration,
+        });
+      } else if (
+        Exit.isFailure(cancelReply) &&
+        heldCallbackPortLease !== null &&
+        heldCallbackPortLease.flowId === target.flow.flowId
+      ) {
+        // Ensure the child exits before releasing port 54545 when cancelAuth fails/times out.
         yield* target.child.process.terminate;
         yield* target.child.process.exited.pipe(Effect.ignore);
-        yield* releaseSignInPort(target.flow);
+        yield* releaseCallbackPortLease({
+          flowId: target.flow.flowId,
+          childGeneration: target.flow.childGeneration,
+        });
       }
-    } else if (!target.flow.portReleased && target.flow.portLeaseScope !== null) {
-      yield* releaseSignInPort(target.flow);
+      // If cancelReply succeeded with listenerClosed: false, keep heldCallbackPortLease held until
+      // onCallbackClosed or child OS exit releases it (R-AUTH-7).
+    } else {
+      yield* releaseCallbackPortLease({
+        flowId: target.flow.flowId,
+        childGeneration: target.flow.childGeneration,
+      });
     }
     yield* Scope.close(target.flow.flowScope, Exit.void).pipe(Effect.ignore);
   });
@@ -1508,7 +1565,10 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
     if (runningChild !== null && runningChild.childGeneration === flow.childGeneration) {
       const cancelled = yield* runningChild.process.cancelAuth(flow.flowId).pipe(Effect.exit);
       if (Exit.isSuccess(cancelled) && cancelled.value.listenerClosed) {
-        yield* releaseSignInPort(flow);
+        yield* releaseCallbackPortLease({
+          flowId: flow.flowId,
+          childGeneration: flow.childGeneration,
+        });
       }
     }
     yield* Scope.close(flow.flowScope, Exit.void).pipe(Effect.ignore);
@@ -1591,8 +1651,8 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
             terminateOnDrainFailure: true,
           });
         }
-        if (flow !== null && flow.profileId === presetId) {
-          yield* releaseSignInPort(flow);
+        if (flow !== null && flow.profileId === presetId && runningChild === null) {
+          yield* releaseCallbackPortLease({ flowId: flow.flowId });
         }
         if (activeProfileId === presetId) {
           activeProfileId = null;
@@ -1654,7 +1714,7 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
         const flow = activeSignIn;
         yield* cancelActiveFlowForLifecycle(presetId);
         if (flow !== null && flow.profileId === presetId && runningChild === null) {
-          yield* releaseSignInPort(flow);
+          yield* releaseCallbackPortLease({ flowId: flow.flowId });
         }
         if (runningChild !== null && runningChild.profileId === presetId) {
           const currentAccount = yield* runningChild.process.currentAccount;
@@ -1710,8 +1770,8 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
             terminateOnDrainFailure: true,
           });
         }
-        if (flow !== null && flow.profileId === presetId) {
-          yield* releaseSignInPort(flow);
+        if (flow !== null && flow.profileId === presetId && runningChild === null) {
+          yield* releaseCallbackPortLease({ flowId: flow.flowId });
         }
         yield* ensureManagedGatewayChildGone({
           profileDir,
@@ -1780,8 +1840,8 @@ const make = Effect.fn("OmpGatewaySignIn.make")(function* (options: OmpGatewaySi
             terminateOnDrainFailure: true,
           });
         }
-        if (flow !== null && flow.profileId === presetId) {
-          yield* releaseSignInPort(flow);
+        if (flow !== null && flow.profileId === presetId && runningChild === null) {
+          yield* releaseCallbackPortLease({ flowId: flow.flowId });
         }
         yield* ensureManagedGatewayChildGone({
           profileDir,

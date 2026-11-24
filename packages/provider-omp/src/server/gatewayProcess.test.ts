@@ -2322,3 +2322,266 @@ it.live("requires all three drain claims and exit code 0 within one combined dea
     }),
   ).pipe(Effect.provide(testLayer)),
 );
+
+const AUTH_LISTENER_MODE_CHILD_SOURCE = String.raw`
+const mode = process.env.AUTH_LISTENER_MODE ?? "local-listener-false";
+let childGeneration = 1;
+let profileId = "auth-mode-profile";
+function writeFrame(frame) {
+  process.stdout.write(JSON.stringify(frame) + "\n");
+}
+let buf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => {
+  buf += chunk;
+  while (buf.includes("\n")) {
+    const idx = buf.indexOf("\n");
+    const line = buf.slice(0, idx);
+    buf = buf.slice(idx + 1);
+    const frame = JSON.parse(line);
+    if (frame.type === "hello") {
+      childGeneration = frame.childGeneration;
+      profileId = frame.profileId;
+      writeFrame({
+        type: "ready",
+        protocolVersion: 1,
+        profileFormatVersion: 1,
+        capability: "managed-responses-gateway-v1",
+        childGeneration,
+        profileId,
+        runtimeVersion: "19.1.0-ws.900012.1",
+        ompCommit: "1".repeat(40),
+        t3Commit: "2".repeat(40),
+        allowedModels: ["anthropic/claude-opus-5-5"],
+        account: {
+          credentialGeneration: 0,
+          state: "signed-out",
+          accountLabel: null,
+          lineageTag: null,
+          authorizedAt: null,
+          estimatedExpiresAt: null,
+          invalidatedReason: null,
+          refresherActive: false,
+        },
+      });
+      continue;
+    }
+    if (frame.type === "auth.start") {
+      if (mode === "callback-closed-before-authorize") {
+        writeFrame({
+          type: "auth.callback_closed",
+          childGeneration,
+          flowId: frame.flowId,
+          port: 54545,
+        });
+        continue;
+      }
+      writeFrame({
+        type: "auth.authorize",
+        childGeneration,
+        requestId: frame.requestId,
+        flowId: frame.flowId,
+        authorizationUrl:
+          "https://claude.ai/oauth/authorize?response_type=code&client_id=synthetic&redirect_uri=http%3A%2F%2Flocalhost%3A54545%2Fcallback&code_challenge=synthetic-challenge-0123456789&code_challenge_method=S256&state=state-1",
+        redirectUri: "http://localhost:54545/callback",
+        listenerBound:
+          mode === "local-listener-false" ? false : frame.mode === "local-callback",
+        expiresAt: "2026-11-24T19:00:00.000Z",
+      });
+      if (mode === "manual-emits-callback-closed") {
+        writeFrame({
+          type: "auth.callback_closed",
+          childGeneration,
+          flowId: frame.flowId,
+          port: 54545,
+        });
+      }
+      if (mode === "completed-before-callback-closed") {
+        writeFrame({
+          type: "auth.completed",
+          childGeneration,
+          flowId: frame.flowId,
+          account: {
+            credentialGeneration: 1,
+            state: "signed-in",
+            accountLabel: "ordered@example.invalid",
+            lineageTag: "lineage-ord",
+            authorizedAt: "2026-11-01T00:00:00.000Z",
+            estimatedExpiresAt: "2026-12-01T00:00:00.000Z",
+            invalidatedReason: null,
+            refresherActive: true,
+          },
+        });
+        writeFrame({
+          type: "auth.callback_closed",
+          childGeneration,
+          flowId: frame.flowId,
+          port: 54545,
+        });
+      }
+      continue;
+    }
+    if (frame.type === "auth.cancel") {
+      writeFrame({
+        type: "auth.cancel_result",
+        childGeneration,
+        requestId: frame.requestId,
+        flowId: frame.flowId,
+        cancelled: true,
+        listenerClosed: mode === "manual-cancel-listener-false" ? false : true,
+      });
+      continue;
+    }
+    if (frame.type === "status.get") {
+      writeFrame({
+        type: "status.result",
+        childGeneration,
+        requestId: frame.requestId,
+        account: {
+          credentialGeneration: mode === "completed-before-callback-closed" ? 1 : 0,
+          state: mode === "completed-before-callback-closed" ? "signed-in" : "signed-out",
+          accountLabel: mode === "completed-before-callback-closed" ? "ordered@example.invalid" : null,
+          lineageTag: mode === "completed-before-callback-closed" ? "lineage-ord" : null,
+          authorizedAt: mode === "completed-before-callback-closed" ? "2026-11-01T00:00:00.000Z" : null,
+          estimatedExpiresAt: mode === "completed-before-callback-closed" ? "2026-12-01T00:00:00.000Z" : null,
+          invalidatedReason: null,
+          refresherActive: mode === "completed-before-callback-closed",
+        },
+      });
+      continue;
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`;
+
+it.live(
+  "enforces listener mode invariants in both directions and delivers post-settlement auth.callback_closed events",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-omp-gw-auth-mode-" });
+        const scriptPath = path.join(dir, "auth-mode-child.mjs");
+        yield* fs.writeFileString(scriptPath, AUTH_LISTENER_MODE_CHILD_SOURCE);
+
+        // 1. local-callback returning listenerBound: false MUST fail with protocol-violation.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const child = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: "auth-local-false",
+              profileDir: path.join(dir, "local-false"),
+              childGeneration: 1,
+              hostEnv: process.env,
+              extraEnv: { AUTH_LISTENER_MODE: "local-listener-false" },
+            });
+            const err = yield* child
+              .startAuth({ flowId: "flow-local-false", mode: "local-callback" })
+              .pipe(Effect.flip);
+            expect(err.reason).toBe("protocol-violation");
+          }),
+        );
+
+        // 2. auth.callback_closed before auth.authorize MUST fail with protocol-violation.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const child = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: "auth-closed-early",
+              profileDir: path.join(dir, "closed-early"),
+              childGeneration: 2,
+              hostEnv: process.env,
+              extraEnv: { AUTH_LISTENER_MODE: "callback-closed-before-authorize" },
+            });
+            const err = yield* child
+              .startAuth({ flowId: "flow-early", mode: "local-callback" })
+              .pipe(Effect.flip);
+            expect(err.reason).toBe("protocol-violation");
+          }),
+        );
+
+        // 3. manual-only receiving auth.callback_closed MUST fail with protocol-violation.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const child = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: "auth-manual-closed",
+              profileDir: path.join(dir, "manual-closed"),
+              childGeneration: 3,
+              hostEnv: process.env,
+              extraEnv: { AUTH_LISTENER_MODE: "manual-emits-callback-closed" },
+            });
+            yield* Effect.scoped(child.startAuth({ flowId: "flow-m-closed", mode: "manual-only" }));
+            const statusErr = yield* child.getStatus().pipe(Effect.flip);
+            expect(statusErr.reason).toBe("protocol-violation");
+          }),
+        );
+
+        // 4. manual-only receiving auth.cancel_result with listenerClosed: false MUST fail with protocol-violation.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const child = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: "auth-manual-cancel-false",
+              profileDir: path.join(dir, "manual-cancel-false"),
+              childGeneration: 4,
+              hostEnv: process.env,
+              extraEnv: { AUTH_LISTENER_MODE: "manual-cancel-listener-false" },
+            });
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                const started = yield* child.startAuth({
+                  flowId: "flow-m-cancel",
+                  mode: "manual-only",
+                });
+                expect(started.ok).toBe(true);
+                const cancelErr = yield* child.cancelAuth("flow-m-cancel").pipe(Effect.flip);
+                expect(cancelErr.reason).toBe("protocol-violation");
+              }),
+            );
+          }),
+        );
+
+        // 5. auth.callback_closed arriving AFTER auth.completed MUST still notify callbackClosedEvents!
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const closedFlows: Array<string> = [];
+            const child = yield* spawnManagedOmpGatewayProcess({
+              command: process.execPath,
+              args: [scriptPath],
+              profileId: "auth-post-complete-close",
+              profileDir: path.join(dir, "post-complete-close"),
+              childGeneration: 5,
+              hostEnv: process.env,
+              extraEnv: { AUTH_LISTENER_MODE: "completed-before-callback-closed" },
+              onCallbackClosed: ({ flowId }) =>
+                Effect.sync(() => {
+                  closedFlows.push(flowId);
+                }),
+            });
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                const started = yield* child.startAuth({
+                  flowId: "flow-post-close",
+                  mode: "local-callback",
+                });
+                expect(started.ok).toBe(true);
+                if (!started.ok) return;
+                const evs = yield* Stream.runCollect(started.events);
+                expect(evs.some((e) => e.type === "completed")).toBe(true);
+              }),
+            );
+            // Ordered barrier guarantees auth.callback_closed was dispatched before status.result.
+            expect((yield* child.getStatus()).state).toBe("signed-in");
+            expect(closedFlows).toEqual(["flow-post-close"]);
+          }),
+        );
+      }),
+    ).pipe(Effect.provide(testLayer)),
+);
