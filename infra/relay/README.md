@@ -131,11 +131,13 @@ the host approval and lease remain valid. Detaching the team's approval on the h
 exchanges and revokes its sessions.
 
 Installation administrators create, archive and restore teams. Team administrators manage their
-team's name, roster and roles. The relay requires an enabled administrator for the installation
-and for each active team. Archiving a team revokes its scoped host links, pending link challenges
-and grants and preserves its Library. To restore a scoped link, get a fresh approval from the host
-administrator and issue new grants. The first team's legacy anchor enrollment can receive new
-grants after restoration under the existing workflow. The API paths and schemas are in the
+team's name, roster and roles. An active team's administrators can list installation account
+identities and availability with `GET /v1/ws-connect/teams/:teamId/accounts`. The relay requires an
+enabled administrator for the installation and for each active team. Archiving a team revokes its
+scoped host links, pending link challenges and grants and preserves its Library. To restore a
+scoped link, get a fresh approval from the host administrator and issue new grants. The first team's
+legacy anchor enrollment can receive new grants after restoration under the existing workflow.
+The API paths and schemas are in the
 [WS Connect contract](../../packages/contracts/src/wsConnectAuth.ts) and the
 [Team Host relay contract](../../packages/contracts/src/teamHostRelay.ts).
 
