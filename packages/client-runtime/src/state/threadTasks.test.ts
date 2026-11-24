@@ -1,16 +1,45 @@
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { describe, expect, it } from "vite-plus/test";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
+import { Atom, AtomRegistry } from "effect/reactivity";
+import { describe, expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import {
+  EnvironmentId,
+  NodeId,
+  ORCHESTRATION_V2_WS_METHODS,
   OrchestrationV2GetNativeChildWorkInput,
+  RunId,
   SubscribeThreadTasksInputV1,
+  ThreadId,
   ThreadTaskStopPageV1,
   ThreadTasksFrameV1,
+  WS_METHODS,
+  type ServerConfig,
 } from "@t3tools/contracts";
+import { EnvironmentRegistry } from "../connection/registry.ts";
+import { EnvironmentSupervisor } from "../connection/supervisor.ts";
+import type { RpcSession } from "../rpc/session.ts";
 import {
+  canonicalThreadTaskTargets,
+  classifyThreadTaskStopSummary,
+  createThreadTaskPendingStore,
+  createThreadTasksEnvironmentAtoms,
+  findThreadTaskRowForForceStop,
+  findThreadTaskRowForSubagent,
   initialThreadTasksState,
   reduceThreadTasks,
+  reduceThreadTasksFixture,
   selectThreadTaskAction,
   selectThreadTasks,
+  threadTaskRowPendingKey,
+  threadTaskSelectionPendingKey,
+  threadTaskStopAllPendingKey,
 } from "./threadTasks.ts";
 import {
   threadTasksFixtureKeys as keys,
@@ -271,4 +300,339 @@ describe("Thread Tasks cuts", () => {
       { state: "unsupported", reason: "provider_unsupported" },
     ]);
   });
+
+  it("correlates subagents and force-stop targets without guessing across runs", () => {
+    const localView = selectThreadTasks(reduceThreadTasksFixture(local));
+    expect(findThreadTaskRowForSubagent(localView, NodeId.make("native-child"))?.key).toBe(
+      keys.nativeChild,
+    );
+    expect(findThreadTaskRowForSubagent(localView, NodeId.make("omp-read-only-child"))?.key).toBe(
+      keys.ompReadOnlyNativeChild,
+    );
+    expect(findThreadTaskRowForSubagent(localView, NodeId.make("omp-native-child"))?.key).toBe(
+      keys.ompNativeChild,
+    );
+    expect(findThreadTaskRowForSubagent(localView, NodeId.make("missing"))).toBeNull();
+
+    const forceRow = (run: string, keyValue: string) => ({
+      key: keyValue,
+      kind: "run" as const,
+      status: "unresponsive" as const,
+      control: {
+        kind: "row" as const,
+        action: "forceStop" as const,
+        locator: { kind: "run" as const, runId: RunId.make(run) },
+        expectedGeneration: keyValue,
+      },
+    });
+    const k1 = "1".repeat(64);
+    const k2 = "2".repeat(64);
+    const singleForceView = {
+      rows: [forceRow("run-a", k1)],
+      childrenByParent: new Map(),
+    };
+    expect(findThreadTaskRowForForceStop(singleForceView, RunId.make("run-a"))?.key).toBe(k1);
+    expect(findThreadTaskRowForForceStop(singleForceView, RunId.make("run-b"))).toBeNull();
+    expect(findThreadTaskRowForForceStop(singleForceView)?.key).toBe(k1);
+
+    const ambiguousForceView = {
+      rows: [forceRow("run-a", k1), forceRow("run-b", k2)],
+      childrenByParent: new Map(),
+    };
+    expect(findThreadTaskRowForForceStop(ambiguousForceView, RunId.make("run-b"))?.key).toBe(k2);
+    expect(findThreadTaskRowForForceStop(ambiguousForceView)).toBeNull();
+  });
+
+  it("scopes pending state and feedback to destination, row generation and action", () => {
+    const registry = AtomRegistry.make();
+    const store = createThreadTaskPendingStore();
+    const envA = EnvironmentId.make("env-a");
+    const envB = EnvironmentId.make("env-b");
+    const gen1 = "a".repeat(64);
+    const gen2 = "b".repeat(64);
+    const key1 = threadTaskSelectionPendingKey(envA, {
+      kind: "row",
+      locator: { kind: "subagent", taskId: NodeId.make("omp-native-child") },
+      action: "stopNativeChild",
+      expectedGeneration: gen1,
+    });
+    expect(key1).toBe(
+      threadTaskRowPendingKey(envA, {
+        action: "stopNativeChild",
+        expectedGeneration: gen1,
+      }),
+    );
+    const replacementKey = threadTaskRowPendingKey(envA, {
+      action: "stopNativeChild",
+      expectedGeneration: gen2,
+    });
+    const otherEnvKey = threadTaskRowPendingKey(envB, {
+      action: "stopNativeChild",
+      expectedGeneration: gen1,
+    });
+    const stopAllKey = threadTaskSelectionPendingKey(envA, {
+      kind: "all",
+      actionSetStamp: gen1,
+    });
+    expect(stopAllKey).toBe(threadTaskStopAllPendingKey(envA, gen1));
+
+    try {
+      store.begin(registry, key1);
+      expect(registry.get(store.isPendingAtom(key1))).toBe(true);
+      expect(registry.get(store.isPendingAtom(replacementKey))).toBe(false);
+      expect(registry.get(store.isPendingAtom(otherEnvKey))).toBe(false);
+      expect(registry.get(store.isPendingAtom(stopAllKey))).toBe(false);
+
+      const receipt = {
+        operationId: "94b1a75a-b872-4f90-ad16-88773835ae6e",
+        revision: 1,
+        selectionKind: "row" as const,
+        settled: true,
+        requestedAt: DateTime.makeUnsafe("2026-01-01T10:00:00Z"),
+        totals: {
+          accepted: 0,
+          outstanding: 0,
+          confirmed: 0,
+          ended: 0,
+          refused: 1,
+          unsupported: 0,
+          failed: 0,
+        },
+      };
+      store.finish(registry, key1, { kind: "receipt", receipt });
+      expect(registry.get(store.isPendingAtom(key1))).toBe(false);
+      expect(registry.get(store.feedbackAtom(key1))).toEqual({ kind: "receipt", receipt });
+      expect(registry.get(store.feedbackAtom(replacementKey))).toBeNull();
+      expect(classifyThreadTaskStopSummary(receipt)).toBe("refused");
+      expect(
+        canonicalThreadTaskTargets([
+          { kind: "subagent", taskId: NodeId.make("b") },
+          { kind: "subagent", taskId: NodeId.make("a") },
+          { kind: "subagent", taskId: NodeId.make("a") },
+        ]),
+      ).toEqual([
+        { kind: "subagent", taskId: NodeId.make("a") },
+        { kind: "subagent", taskId: NodeId.make("b") },
+      ]);
+    } finally {
+      registry.dispose();
+    }
+  });
+});
+
+describe("Thread Tasks environment atoms", () => {
+  function makeTestRuntime(
+    capabilities: ServerConfig["environment"]["capabilities"],
+    options: {
+      readonly directFrames?: ReadonlyArray<ThreadTasksFrameV1>;
+      readonly linkedFrames?: ReadonlyArray<ThreadTasksFrameV1>;
+      readonly onDirectSubscribe?: (input: unknown) => void;
+      readonly onLinkedSubscribe?: (input: unknown) => void;
+    } = {},
+  ) {
+    return Effect.gen(function* () {
+      const sessionRef = yield* SubscriptionRef.make<Option.Option<RpcSession>>(Option.none());
+      const session = {
+        initialConfig: Effect.succeed({
+          environment: { capabilities },
+        } as unknown as ServerConfig),
+        client: {
+          [ORCHESTRATION_V2_WS_METHODS.subscribeThreadTasks]: (input: unknown) => {
+            options.onDirectSubscribe?.(input);
+            return Stream.fromIterable(options.directFrames ?? []).pipe(
+              Stream.concat(Stream.never),
+            );
+          },
+          [WS_METHODS.peerLinksSubscribeThreadTasks]: (input: unknown) => {
+            options.onLinkedSubscribe?.(input);
+            return Stream.fromIterable(options.linkedFrames ?? []).pipe(
+              Stream.concat(Stream.never),
+            );
+          },
+        },
+      } as unknown as RpcSession;
+      const supervisor = {
+        target: { environmentId: local.owner.environmentId, label: "Local" },
+        session: sessionRef,
+      } as unknown as EnvironmentSupervisor["Service"];
+      const runtime = Atom.runtime(
+        Layer.succeed(EnvironmentRegistry, {
+          followStream: <A, E, R>(_id: EnvironmentId, stream: Stream.Stream<A, E, R>) =>
+            stream.pipe(Stream.provideService(EnvironmentSupervisor, supervisor)),
+        } as unknown as EnvironmentRegistry["Service"]),
+      );
+      const registry = AtomRegistry.make();
+      yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+      yield* SubscriptionRef.set(sessionRef, Option.some(session));
+      return { runtime, registry, sessionRef, atoms: createThreadTasksEnvironmentAtoms(runtime) };
+    });
+  }
+
+  function awaitAtom<A>(
+    registry: AtomRegistry.AtomRegistry,
+    atom: Atom.Atom<A>,
+    predicate: (value: A) => boolean,
+  ): Effect.Effect<A> {
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const current = registry.get(atom);
+        if (predicate(current)) return current;
+        const done = yield* Deferred.make<A>();
+        const cancel = registry.subscribe(atom, (value) => {
+          if (predicate(value)) Deferred.doneUnsafe(done, Effect.succeed(value));
+        });
+        yield* Effect.addFinalizer(() => Effect.sync(cancel));
+        const rechecked = registry.get(atom);
+        if (predicate(rechecked)) return rechecked;
+        return yield* Deferred.await(done);
+      }),
+    );
+  }
+
+  it.effect("marks unsupported without subscribing when the destination lacks Tasks flags", () =>
+    Effect.gen(function* () {
+      const directSubscribe = vi.fn();
+      const linkedSubscribe = vi.fn();
+      const { registry, atoms } = yield* makeTestRuntime(
+        { repositoryIdentity: false },
+        {
+          onDirectSubscribe: directSubscribe,
+          onLinkedSubscribe: linkedSubscribe,
+        },
+      );
+
+      const directAtom = atoms.directTasksAtom(local.owner);
+      yield* AtomRegistry.mount(registry, directAtom);
+      const directState = yield* awaitAtom(
+        registry,
+        directAtom,
+        (state) => state.sync.kind === "unavailable",
+      );
+      expect(selectThreadTasks(directState)).toMatchObject({
+        status: "unavailable",
+        reason: "unsupported",
+      });
+      expect(directSubscribe).not.toHaveBeenCalled();
+
+      const linkedAtom = atoms.linkedTasksAtom({
+        viaEnvironmentId: local.owner.environmentId,
+        environmentId: fixtures.linked.owner.environmentId,
+        threadId: fixtures.linked.owner.threadId,
+      });
+      yield* AtomRegistry.mount(registry, linkedAtom);
+      const linkedState = yield* awaitAtom(
+        registry,
+        linkedAtom,
+        (state) => state.sync.kind === "unavailable",
+      );
+      expect(selectThreadTasks(linkedState)).toMatchObject({
+        status: "unavailable",
+        reason: "unsupported",
+      });
+      expect(linkedSubscribe).not.toHaveBeenCalled();
+    }),
+  );
+
+  it.effect(
+    "streams direct and linked cuts when advertised, reuses an open full cut, and suspends controls offline",
+    () =>
+      Effect.gen(function* () {
+        const directSubscribe = vi.fn();
+        const linkedSubscribe = vi.fn();
+        const { registry, sessionRef, atoms } = yield* makeTestRuntime(
+          { repositoryIdentity: false, threadTasksV1: true, peerThreadTasksRelayV1: true },
+          {
+            directFrames: local.frames,
+            linkedFrames: fixtures.linked.frames,
+            onDirectSubscribe: directSubscribe,
+            onLinkedSubscribe: linkedSubscribe,
+          },
+        );
+
+        const directAtom = atoms.directTasksAtom(local.owner);
+        yield* AtomRegistry.mount(registry, directAtom);
+        const ready = yield* awaitAtom(
+          registry,
+          directAtom,
+          (state) => state.sync.kind === "ready",
+        );
+        expect(selectThreadTasks(ready).rowCount).toBe(14);
+        expect(directSubscribe).toHaveBeenCalledTimes(1);
+
+        // Mounting a targeted reader while the full cut is open reuses it without subscribing again.
+        const targetedAtom = atoms.targetedTasksAtom({
+          ...local.owner,
+          targets: [{ kind: "subagent", taskId: NodeId.make("omp-native-child") }],
+        });
+        yield* AtomRegistry.mount(registry, targetedAtom);
+        const targeted = registry.get(targetedAtom);
+        expect(selectThreadTasks(targeted).status).toBe("ready");
+        expect(directSubscribe).toHaveBeenCalledTimes(1);
+
+        // Linked read streams in read-only mode when peerThreadTasksRelayV1 is advertised.
+        const linkedAtom = atoms.linkedTasksAtom({
+          viaEnvironmentId: local.owner.environmentId,
+          environmentId: fixtures.linked.owner.environmentId,
+          threadId: fixtures.linked.owner.threadId,
+        });
+        yield* AtomRegistry.mount(registry, linkedAtom);
+        const linkedReady = yield* awaitAtom(
+          registry,
+          linkedAtom,
+          (state) => state.sync.kind === "ready",
+        );
+        expect(selectThreadTasks(linkedReady)).toMatchObject({
+          status: "ready",
+          rowCount: 14,
+          stopAll: null,
+        });
+        expect(selectThreadTaskAction(linkedReady, keys.held)).toBeNull();
+        expect(linkedSubscribe).toHaveBeenCalledTimes(1);
+
+        // Dropping the session retains the prior cut as stale with controls suspended.
+        yield* SubscriptionRef.set(sessionRef, Option.none());
+        const offline = yield* awaitAtom(
+          registry,
+          directAtom,
+          (state) => state.sync.kind === "unavailable",
+        );
+        expect(selectThreadTasks(offline)).toMatchObject({
+          status: "unavailable",
+          reason: "offline",
+          stale: true,
+          rowCount: 14,
+        });
+        expect(selectThreadTaskAction(offline, keys.held)).toBeNull();
+      }),
+  );
+
+  it.effect("opens a narrow targeted subscription when the full Tasks cut is closed", () =>
+    Effect.gen(function* () {
+      const directSubscribe = vi.fn();
+      const { registry, atoms } = yield* makeTestRuntime(
+        { repositoryIdentity: false, threadTasksV1: true },
+        { directFrames: fixtures.targeted.frames, onDirectSubscribe: directSubscribe },
+      );
+      const targetedAtom = atoms.targetedTasksAtom({
+        environmentId: fixtures.targeted.owner.environmentId,
+        threadId: fixtures.targeted.owner.threadId,
+        targets: [{ kind: "subagent", taskId: NodeId.make("native-child") }],
+      });
+      yield* AtomRegistry.mount(registry, targetedAtom);
+      const ready = yield* awaitAtom(
+        registry,
+        targetedAtom,
+        (state) => state.sync.kind === "ready",
+      );
+      expect(selectThreadTasks(ready)).toMatchObject({
+        status: "ready",
+        rowCount: 2,
+        stopAll: null,
+      });
+      expect(directSubscribe).toHaveBeenCalledExactlyOnceWith({
+        threadId: ThreadId.make("thread"),
+        targets: [{ kind: "subagent", taskId: NodeId.make("native-child") }],
+      });
+    }),
+  );
 });
