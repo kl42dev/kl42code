@@ -10,7 +10,7 @@ import {
   threadToolsRevisionFixture,
   type ThreadToolsReadFixture,
 } from "@t3tools/client-runtime/state/thread-tools-fixtures";
-import { act, type ReactNode } from "react";
+import { act, createContext, use, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 
@@ -21,6 +21,17 @@ import {
   type ThreadToolsDirectReadRequest,
 } from "./agentTools.logic";
 
+interface MockPaneSheetProps {
+  readonly isOpen: boolean;
+  readonly children?: ReactNode;
+  readonly onWillAppear?: () => void;
+  readonly onDidAppear?: () => void;
+  readonly onWillDisappear?: () => void;
+  readonly onDidDisappear?: () => void;
+  readonly onDismiss?: () => void;
+  readonly onNativeDismiss?: () => void;
+}
+
 const { mocks } = vi.hoisted(() => ({
   mocks: {
     directPanel: null as AgentPanel | null,
@@ -29,6 +40,7 @@ const { mocks } = vi.hoisted(() => ({
     linkedPanel: null as AgentPanel | null,
     linkedSummary: undefined as ToolkitPolicySummary | undefined,
     directPortCalls: [] as Array<ThreadToolsDirectReadRequest>,
+    lastPaneSheetProps: null as MockPaneSheetProps | null,
   },
 }));
 
@@ -105,6 +117,36 @@ vi.mock("../../components/ui/ScreenScrollView", () => ({
 }));
 vi.mock("../../lib/clock", () => ({ useDeadlinePassed: () => false }));
 vi.mock("../../lib/copyTextWithHaptic", () => ({ tryCopyTextWithHaptic: async () => true }));
+vi.mock("react-native-safe-area-context", () => ({
+  SafeAreaInsetsContext: createContext({ top: 0, right: 0, bottom: 0, left: 0 }),
+  useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }),
+}));
+vi.mock("../../native/sheet-surface", () => ({
+  formSheetDetents: (...detents: number[]) => detents,
+}));
+vi.mock("../../components/ui/PaneSheet", () => ({
+  PaneSheet: (props: MockPaneSheetProps) => {
+    mocks.lastPaneSheetProps = props;
+    return (
+      <div data-testid="pane-sheet" data-open={String(props.isOpen)}>
+        {props.children}
+      </div>
+    );
+  },
+}));
+vi.mock("../layout/inspector-host", () => ({
+  InspectorPanes: ({
+    content,
+  }: {
+    readonly content: {
+      readonly active: string;
+      readonly panes: ReadonlyArray<{ readonly key: string; readonly render: () => ReactNode }>;
+    } | null;
+  }) => {
+    const active = content?.panes.find((pane) => pane.key === content.active);
+    return <div data-testid="inspector-panes">{active?.render() ?? null}</div>;
+  },
+}));
 vi.mock("./agentPanel.logic", () => ({
   useMobileAgentPanel: (threadRef: { readonly threadId: ThreadId }) => ({
     panel: mocks.directPanel,
@@ -131,6 +173,11 @@ vi.mock("./agentPanel.logic", () => ({
   },
 }));
 
+import {
+  InspectorSheetContext,
+  InspectorSheetOpenContext,
+  WorkspaceInspectorSheet,
+} from "../layout/workspace-inspector-sheet";
 import { AgentInspector, LinkedAgentInspector } from "./AgentInspector";
 
 const samplePanel: AgentPanel = {
@@ -180,6 +227,7 @@ function setupMocks() {
   mocks.linkedPanel = samplePanel;
   mocks.linkedSummary = undefined;
   mocks.directPortCalls = [];
+  mocks.lastPaneSheetProps = null;
 
   const container = document.createElement("div");
   const root = createRoot(container);
@@ -258,7 +306,7 @@ it("mounts collapsed Tools at the bottom of AgentInspector, reads only on expand
   });
   expect(screen.container.textContent).toContain("@scope/name:connector");
 
-  // Marking the layout inactive (e.g., folded sheet closing as column opens) immediately disables reads.
+  // Marking the layout inactive (e.g., folded sheet closing) stops reads while keeping the last rendered body through exit.
   screen.render(
     <AgentInspector
       threadRef={threadRef}
@@ -270,7 +318,7 @@ it("mounts collapsed Tools at the bottom of AgentInspector, reads only on expand
     />,
   );
   expect(calls.at(-1)?.expanded).toBe(false);
-  expect(screen.container.textContent).not.toContain("@scope/name:connector");
+  expect(screen.container.textContent).toContain("@scope/name:connector");
 
   // Re-activating restores expanded view, then a grant downgrade in the shared query drops owner payload immediately.
   screen.render(
@@ -383,17 +431,142 @@ it("keeps folded sheet presentation mounted during dismissal while releasing an 
   expect(calls.at(-1)?.expanded).toBe(true);
   expect(screen.container.textContent).toContain("Loading thread tools…");
 
-  // Sheet close begins: AgentInspector stays mounted for the dismiss animation, but read releases immediately.
+  // Sheet close begins: AgentInspector stays mounted for the dismiss animation, read releases immediately,
+  // and the last rendered loading banner stays visible while late completion is ignored.
   renderInFoldedSheet(false);
   expect(released).toBe(true);
   expect(calls.at(-1)?.expanded).toBe(false);
   expect(screen.container.textContent).toContain("Session");
+  expect(screen.container.textContent).toContain("Loading thread tools…");
 
   // Deferred read settles late while the dismissing sheet is still mounted: closing view ignores it.
   inFlightState = threadToolsReadFixtures.ownerWarm.state;
   renderInFoldedSheet(false);
+  expect(screen.container.textContent).toContain("Loading thread tools…");
   expect(screen.container.textContent).not.toContain("@scope/name:connector");
   expect(screen.container.textContent).not.toContain("Active T3 tool connection");
+});
+
+it("stops reads at programmatic close and native dismissal start while preserving the body, restores on cancelled native dismissal or reopen, and keeps other panes working", () => {
+  using screen = setupMocks();
+  const threadRef = {
+    environmentId: EnvironmentId.make("tools-owner"),
+    threadId: ThreadId.make("thread-tools-fixture"),
+  };
+  const { port, calls, setFixture } = makeFixturePort(threadToolsReadFixtures.ownerWarm);
+
+  function SheetBoundAgentInspector() {
+    const inSheet = use(InspectorSheetContext) !== null;
+    const sheetOpen = use(InspectorSheetOpenContext);
+    const active = isAgentInspectorReadActive({
+      inSheet,
+      sheetOpen,
+      columnSupported: false,
+      auxiliaryPaneVisible: false,
+    });
+    return (
+      <AgentInspector
+        threadRef={threadRef}
+        projectPath="/repo"
+        compactDisabled={false}
+        onSendCommand={async () => null}
+        active={active}
+        directToolsPort={port}
+      />
+    );
+  }
+
+  let filesClose: ((then?: () => void) => void) | null = null;
+  function OtherInspectorPane() {
+    filesClose = use(InspectorSheetContext);
+    return <div>Files pane body</div>;
+  }
+
+  const onClose = vi.fn();
+  const renderSheet = (open: boolean, activePane: "agent" | "files" = "agent") =>
+    screen.render(
+      <WorkspaceInspectorSheet
+        open={open}
+        onClose={onClose}
+        content={{
+          active: activePane,
+          panes: [
+            { key: "agent", render: () => <SheetBoundAgentInspector /> },
+            { key: "files", render: () => <OtherInspectorPane /> },
+          ],
+        }}
+      />,
+    );
+
+  // Open folded sheet and expand Tools to load owner body.
+  renderSheet(true);
+  const disclosure = screen.container.querySelector(
+    'button[aria-label="Tools"]',
+  ) as HTMLButtonElement | null;
+  expect(disclosure).not.toBeNull();
+  act(() => disclosure!.click());
+  expect(calls.at(-1)?.expanded).toBe(true);
+  expect(screen.container.textContent).toContain("@scope/name:connector");
+
+  // Native iOS drag dismissal starts while `open` is still true: reads stop immediately, body stays visible.
+  expect(mocks.lastPaneSheetProps?.onWillDisappear).toBeTypeOf("function");
+  act(() => mocks.lastPaneSheetProps!.onWillDisappear!());
+  expect(calls.at(-1)?.expanded).toBe(false);
+  expect(screen.container.textContent).toContain("@scope/name:connector");
+
+  // Native drag dismissal is cancelled: sheet reappears, reads resume, and live updates apply.
+  expect(mocks.lastPaneSheetProps?.onWillAppear).toBeTypeOf("function");
+  act(() => mocks.lastPaneSheetProps!.onWillAppear!());
+  expect(calls.at(-1)?.expanded).toBe(true);
+  setFixture(threadToolsReadFixtures.withoutReadScope);
+  renderSheet(true);
+  expect(screen.container.textContent).toContain("This session cannot read thread tools.");
+  expect(screen.container.textContent).not.toContain("@scope/name:connector");
+
+  // Restore warm fixture, then trigger programmatic close: reads stop immediately while body stays until onDismiss.
+  setFixture(threadToolsReadFixtures.ownerWarm);
+  renderSheet(true);
+  expect(screen.container.textContent).toContain("@scope/name:connector");
+  renderSheet(false);
+  expect(calls.at(-1)?.expanded).toBe(false);
+  expect(screen.container.textContent).toContain("@scope/name:connector");
+  act(() => mocks.lastPaneSheetProps!.onDismiss!());
+  expect(screen.container.querySelector('[data-testid="pane-sheet"]')).toBeNull();
+
+  // Reopen after dismissal finishes: fresh session starts collapsed with zero reads, then expands cleanly.
+  const callsBeforeReopen = calls.length;
+  renderSheet(true);
+  expect(calls.slice(callsBeforeReopen).every((call) => call.expanded === false)).toBe(true);
+  const freshDisclosure = screen.container.querySelector(
+    'button[aria-label="Tools"]',
+  ) as HTMLButtonElement | null;
+  expect(freshDisclosure).not.toBeNull();
+  act(() => freshDisclosure!.click());
+  expect(calls.at(-1)?.expanded).toBe(true);
+  expect(screen.container.textContent).toContain("@scope/name:connector");
+
+  // Complete a native dismissal on the reopened sheet: onWillDisappear stops reads, onNativeDismiss notifies onClose and unmounts.
+  act(() => mocks.lastPaneSheetProps!.onWillDisappear!());
+  expect(calls.at(-1)?.expanded).toBe(false);
+  expect(screen.container.textContent).toContain("@scope/name:connector");
+  act(() => mocks.lastPaneSheetProps!.onNativeDismiss!());
+  expect(onClose).toHaveBeenCalledTimes(1);
+  renderSheet(false);
+  expect(screen.container.querySelector('[data-testid="pane-sheet"]')).toBeNull();
+
+  // Other inspector panes keep their existing close(then) callback behavior.
+  renderSheet(true, "files");
+  expect(screen.container.textContent).toContain("Files pane body");
+  const afterClose = vi.fn();
+  expect(filesClose).toBeTypeOf("function");
+  act(() => filesClose!(afterClose));
+  expect(onClose).toHaveBeenCalledTimes(2);
+  expect(afterClose).not.toHaveBeenCalled();
+  renderSheet(false, "files");
+  expect(screen.container.textContent).toContain("Files pane body");
+  act(() => mocks.lastPaneSheetProps!.onDismiss!());
+  expect(afterClose).toHaveBeenCalledOnce();
+  expect(screen.container.querySelector('[data-testid="pane-sheet"]')).toBeNull();
 });
 
 it("queries the owning thread for a provider-native child and shows unknown when attribution is unavailable", () => {

@@ -6,7 +6,8 @@ import {
   type AgentPanel,
   selectAgentPanelCompaction,
 } from "@t3tools/client-runtime/state/threads";
-import type { MessageId, ScopedThreadRef } from "@t3tools/contracts";
+import type { ThreadToolsReadState } from "@t3tools/client-runtime/state/thread-tools-fixtures";
+import type { MessageId, ScopedThreadRef, ToolkitPolicySummary } from "@t3tools/contracts";
 import { useGT, useLocale, useMessages } from "gt-react-native";
 import { useState, type ReactNode } from "react";
 import { View, useWindowDimensions } from "react-native";
@@ -160,6 +161,54 @@ function InspectorStats({
   );
 }
 
+function sameThreadToolsSnapshot(
+  left: Extract<ThreadToolsReadState, { readonly status: "ready" }>["snapshot"] | undefined,
+  right: Extract<ThreadToolsReadState, { readonly status: "ready" }>["snapshot"] | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined) return false;
+  return (
+    left.threadId === right.threadId &&
+    left.sampledAt === right.sampledAt &&
+    left.attachmentGeneration === right.attachmentGeneration &&
+    left.attachment.state === right.attachment.state &&
+    left.policy.revision === right.policy.revision &&
+    left.policy.edit === right.policy.edit &&
+    left.policy.restrictedWork === right.policy.restrictedWork &&
+    left.policy.off.length === right.policy.off.length &&
+    left.policy.unknownOffCount === right.policy.unknownOffCount &&
+    left.deviceReadiness === right.deviceReadiness &&
+    left.provider.visibility === right.provider.visibility &&
+    left.groups.length === right.groups.length
+  );
+}
+
+function sameThreadToolsReadState(
+  left: ThreadToolsReadState,
+  right: ThreadToolsReadState,
+): boolean {
+  if (left === right) return true;
+  if (left.status !== right.status) return false;
+  switch (left.status) {
+    case "collapsed":
+    case "unsupported":
+    case "forbidden":
+      return true;
+    case "loading":
+      return sameThreadToolsSnapshot(left.previous, (right as typeof left).previous);
+    case "ready":
+    case "stale":
+      return sameThreadToolsSnapshot(left.snapshot, (right as typeof left).snapshot);
+    case "error":
+      return (
+        left.reason === (right as typeof left).reason &&
+        sameThreadToolsSnapshot(left.previous, (right as typeof left).previous)
+      );
+    case "linked":
+      return left.summary === (right as typeof left).summary;
+  }
+}
+
 export function AgentInspector({
   threadRef,
   projectPath,
@@ -184,16 +233,48 @@ export function AgentInspector({
   const toolsTargetKey = `${threadRef.environmentId}:${threadRef.threadId}:${attributionUnavailable ? "unknown" : targetThreadId}`;
   const [expandedTargetKey, setExpandedTargetKey] = useState<string | null>(null);
   const toolsExpanded = expandedTargetKey === toolsTargetKey;
-  const effectiveToolsExpanded = active && toolsExpanded;
+  const mayReadTools = active && !attributionUnavailable && toolsExpanded;
   const toolsRequest: ThreadToolsDirectReadRequest = {
     environmentId: threadRef.environmentId,
     threadId: targetThreadId,
-    expanded: !attributionUnavailable && effectiveToolsExpanded,
+    expanded: mayReadTools,
   };
   const defaultTools = useDirectThreadTools(
     directToolsPort === undefined ? toolsRequest : { ...toolsRequest, expanded: false },
   );
   const tools = directToolsPort === undefined ? defaultTools : directToolsPort(toolsRequest);
+  const [retainedToolsDisplay, setRetainedToolsDisplay] = useState<{
+    readonly key: string;
+    readonly expanded: boolean;
+    readonly state: ThreadToolsReadState;
+    readonly collapsedSummary: ToolkitPolicySummary | undefined;
+  } | null>(null);
+  if (
+    active &&
+    (retainedToolsDisplay === null ||
+      retainedToolsDisplay.key !== toolsTargetKey ||
+      retainedToolsDisplay.expanded !== toolsExpanded ||
+      !sameThreadToolsReadState(retainedToolsDisplay.state, tools.state) ||
+      retainedToolsDisplay.collapsedSummary !== collapsedToolsSummary)
+  ) {
+    setRetainedToolsDisplay({
+      key: toolsTargetKey,
+      expanded: toolsExpanded,
+      state: tools.state,
+      collapsedSummary: collapsedToolsSummary,
+    });
+  }
+  const retainedForTarget =
+    retainedToolsDisplay !== null && retainedToolsDisplay.key === toolsTargetKey
+      ? retainedToolsDisplay
+      : null;
+  const displayedToolsExpanded = active ? toolsExpanded : (retainedForTarget?.expanded ?? false);
+  const displayedToolsState: ThreadToolsReadState = active
+    ? tools.state
+    : (retainedForTarget?.state ?? { status: "collapsed" });
+  const displayedCollapsedSummary = active
+    ? collapsedToolsSummary
+    : (retainedForTarget?.collapsedSummary ?? collapsedToolsSummary);
   const compaction = selectAgentPanelCompaction(
     panel,
     compactTarget,
@@ -229,15 +310,16 @@ export function AgentInspector({
         toolsSection={
           <AgentToolsSection
             key={toolsTargetKey}
-            state={tools.state}
-            expanded={effectiveToolsExpanded}
-            onToggleExpanded={() =>
+            state={displayedToolsState}
+            expanded={displayedToolsExpanded}
+            onToggleExpanded={() => {
+              if (!active) return;
               setExpandedTargetKey((current) =>
                 current === toolsTargetKey ? null : toolsTargetKey,
-              )
-            }
-            onRefresh={attributionUnavailable ? undefined : tools.refresh}
-            collapsedSummary={collapsedToolsSummary}
+              );
+            }}
+            onRefresh={!active || attributionUnavailable ? undefined : tools.refresh}
+            collapsedSummary={displayedCollapsedSummary}
             environmentLabel={environmentLabel}
             isNativeChild={toolsTarget.isNativeChild}
             attributionUnavailable={attributionUnavailable}

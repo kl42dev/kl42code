@@ -13,7 +13,7 @@ import type { InspectorContent } from "./inspector-panes";
  * presented over a sheet that isn't one of the stack's own would race its dismissal.
  */
 export const InspectorSheetContext = createContext<((then?: () => void) => void) | null>(null);
-/** True while the inspector sheet is logically open; flips false as soon as dismissal starts. */
+/** True while the inspector sheet may stay active; flips false on programmatic close or native dismissal start. */
 export const InspectorSheetOpenContext = createContext<boolean>(false);
 
 /** The inspector where the window has no column for it. Its panes draw their own bars. */
@@ -28,18 +28,20 @@ export function WorkspaceInspectorSheet(props: {
   const [presented, setPresented] = useState({
     open: props.open,
     mounted: props.open,
+    nativeDismissing: false,
     session: 0,
   });
   if (presented.open !== props.open) {
     setPresented({
       open: props.open,
       mounted: presented.mounted || props.open,
+      nativeDismissing: false,
       session: props.open ? presented.session + 1 : presented.session,
     });
   }
   const afterClose = useRef<(() => void) | null>(null);
   const closed = () => {
-    setPresented((current) => ({ ...current, mounted: false }));
+    setPresented((current) => ({ ...current, mounted: false, nativeDismissing: false }));
     const then = afterClose.current;
     afterClose.current = null;
     then?.();
@@ -49,13 +51,24 @@ export function WorkspaceInspectorSheet(props: {
     props.onClose();
   };
   if (!presented.mounted) return null;
+  const session = presented.session;
+  const sheetActive = props.open && !presented.nativeDismissing;
+  const markNativeDismissing = (nativeDismissing: boolean) =>
+    setPresented((current) =>
+      current.session !== session || current.nativeDismissing === nativeDismissing
+        ? current
+        : { ...current, nativeDismissing },
+    );
   return (
     <PaneSheet
-      key={presented.session}
+      key={session}
       isOpen={props.open}
       detents={formSheetDetents(0.6, 0.95)}
       // The inspector's bar holds its actions, so the Duo needs no rail inside this sheet.
       prefersHorizontalBars
+      onWillDisappear={() => markNativeDismissing(true)}
+      onWillAppear={() => markNativeDismissing(false)}
+      onDidAppear={() => markNativeDismissing(false)}
       onDismiss={closed}
       onNativeDismiss={() => {
         props.onClose();
@@ -63,7 +76,7 @@ export function WorkspaceInspectorSheet(props: {
       }}
     >
       <InspectorSheetContext value={close}>
-        <InspectorSheetOpenContext value={props.open}>
+        <InspectorSheetOpenContext value={sheetActive}>
           <RoutedFormSheetContext value={false}>
             {/* The sheet starts below the status bar. */}
             <SafeAreaInsetsContext value={{ ...insets, top: 0 }}>
