@@ -38,6 +38,7 @@ import {
   ClaudeSettings,
   CommandId,
   type ContextPolicyBasis,
+  type ContextPolicyBinding,
   type ContextPolicySnapshot,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
@@ -5036,6 +5037,110 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       }).pipe(Effect.provide(services)),
     );
 
+    it.effect("supplies an attachment-qualified decision for legacy idle compaction", () =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions({
+          contextPolicyQualification: Effect.succeed(qualification),
+          readContextPolicy: () => Effect.succeed(enabled(model, 133_000, 100_000)),
+        });
+        const basis = { modelSelection: CLAUDE_TEST_MODEL_SELECTION, windowTokens: 200_000 };
+        const desired = policy(1, fixed(100_000), basis);
+        yield* harness.runtime.startTurn(turn(harness, yield* DateTime.now, 1, desired));
+        yield* result(harness, 1);
+        const applied = binding(harness);
+        assert.isDefined(applied);
+        const matched = {
+          driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+          desired,
+          providerThread: { ...harness.providerThread, contextPolicyBinding: applied! },
+          liveGeneration: "context-policy-fixture",
+        };
+        const inheritedKey = {
+          source: "project",
+          projectId: ProjectId.make("policy-project"),
+          revision: "project-policy",
+        } as const;
+        const suppressed = ClaudeAdapterV2.suppressesClaudeLegacyIdleCompaction;
+        assert.isFunction(suppressed);
+        assert.isTrue(suppressed(matched));
+        assert.isFalse(suppressed({ ...matched, driver: T3_INSTRUCTION_DRIVERS.omlx }));
+        assert.isFalse(suppressed({ ...matched, liveGeneration: "detached-generation" }));
+        assert.isFalse(suppressed({ ...matched, desired: policy(2, fixed(100_000), basis) }));
+        assert.isFalse(
+          suppressed({
+            ...matched,
+            desired: policy(1, fixed(100_000), { ...basis, windowTokens: 400_000 }),
+          }),
+        );
+        assert.isFalse(
+          suppressed({
+            ...matched,
+            desired: policy(1, fixed(100_000), {
+              ...basis,
+              modelSelection: CLAUDE_TEST_RESTART_MODEL_SELECTION,
+            }),
+          }),
+        );
+        assert.isFalse(
+          suppressed({
+            ...matched,
+            providerThread: {
+              ...matched.providerThread,
+              nativeThreadRef: {
+                driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+                nativeId: "superseded",
+                strength: "strong",
+              },
+            },
+          }),
+        );
+        const reasons = [
+          { status: "pending", reason: "safeSession" },
+          { status: "parked", reason: "providerDisabled" },
+          { status: "failed", reason: "bindingFailed" },
+        ] satisfies ReadonlyArray<ContextPolicyBinding["result"]>;
+        for (const result of reasons) {
+          assert.isFalse(
+            suppressed({
+              ...matched,
+              providerThread: {
+                ...matched.providerThread,
+                contextPolicyBinding: {
+                  ...applied!,
+                  result,
+                  previousApplied: {
+                    key: desired.key,
+                    basis,
+                    target: { mode: "threshold", atTokens: 100_000 },
+                  },
+                },
+              },
+            }),
+          );
+        }
+        const inherited = {
+          ...matched,
+          desired: { ...desired, key: inheritedKey },
+          providerThread: {
+            ...matched.providerThread,
+            contextPolicyBinding: { ...applied!, key: inheritedKey },
+          },
+        };
+        assert.isTrue(suppressed(inherited));
+        for (const key of [desired.key, inheritedKey]) {
+          assert.isTrue(
+            suppressed({
+              driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+              desired: { ...policy(2, { mode: "off" }, basis), key },
+            }),
+          );
+        }
+        assert.isFalse(
+          suppressed({ ...inherited, desired: policy(2, { mode: "providerDefaults" }, basis) }),
+        );
+        assert.isFalse(suppressed({ ...matched, desired: policy(2, undefined, basis) }));
+      }).pipe(Effect.provide(services)),
+    );
   });
 
   describe("Claude Library session inputs", () => {

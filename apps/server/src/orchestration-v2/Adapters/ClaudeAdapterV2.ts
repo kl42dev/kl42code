@@ -154,6 +154,7 @@ import {
   type ProviderThreadId,
   type RunId,
   type ThreadId,
+  resolveContextPoint,
   resolveContextPolicy,
   resolveIdleCompaction,
   isDelegatedAppThread,
@@ -382,6 +383,34 @@ function previousClaudeThreshold(binding: ContextPolicyBinding | undefined) {
     return result.target.mode === "threshold" ? { ...identity, target: result.target } : undefined;
   }
   return binding?.previousApplied;
+}
+
+export function suppressesClaudeLegacyIdleCompaction(input: {
+  readonly driver: ProviderDriverKind;
+  readonly desired: Pick<ContextPolicySnapshot, "policy" | "key" | "threadRevision" | "basis">;
+  readonly providerThread?: OrchestrationV2ProviderThread;
+  readonly liveGeneration?: string;
+}): boolean {
+  if (input.driver !== CLAUDE_PROVIDER) return false;
+  const { policy, key, threadRevision, basis } = input.desired;
+  if (policy?.mode === "off") return true;
+  const thread = input.providerThread;
+  const binding = thread?.contextPolicyBinding;
+  return (
+    policy?.mode === "threshold" &&
+    thread?.driver === CLAUDE_PROVIDER &&
+    thread.providerInstanceId === basis.modelSelection.instanceId &&
+    binding?.result.status === "applied" &&
+    binding.result.target.mode === "threshold" &&
+    binding.attachment.generation === input.liveGeneration &&
+    matchesContextPolicyAttachment(binding.attachment, thread) &&
+    Equal.equals(binding.key, key) &&
+    binding.threadRevision === threadRevision &&
+    modelSelectionsEqual(binding.basis.modelSelection, basis.modelSelection) &&
+    basis.windowTokens !== undefined &&
+    binding.basis.windowTokens === basis.windowTokens &&
+    binding.result.target.atTokens === resolveContextPoint(policy.at, basis.windowTokens)
+  );
 }
 
 // Claude Code's isEnvTruthy.
