@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
+  ChatAttachmentId,
   CommandId,
   EventId,
   MessageId,
@@ -19,6 +20,7 @@ import {
   type AcpAdapterV2RuntimeInput,
 } from "@t3tools/provider-acp/server/adapter";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
+import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -1845,5 +1847,60 @@ it.effect(
         yield* validFixture.acknowledge("route-permission");
         yield* Fiber.join(response);
       }
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "keeps a parked approval and its offer when a user turn on the same root is refused for its image",
+  () =>
+    Effect.gen(function* () {
+      const offered = yield* Deferred.make<ProviderContinuationRequest>();
+      const fixture = yield* open({
+        wakesOnDetachedPermission: true,
+        onOffer: (offer) => Deferred.succeed(offered, offer).pipe(Effect.asVoid),
+      });
+      yield* fixture.runtime.startTurn(fixture.turnInput(fixture.thread, 1));
+      assert.ok(
+        Option.isSome(
+          yield* fixture.runtime.events.pipe(
+            Stream.filter((event) => event.type === "turn.terminal"),
+            Stream.runHead,
+          ),
+        ),
+      );
+      const request = yield* fixture
+        .requestApproval("sess-a")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      const offer = yield* Deferred.await(offered);
+      assert.equal(request.pollUnsafe(), undefined);
+      assert.ok(Option.isSome(yield* offer.dispatchIfCurrent!(Effect.void)));
+
+      const next = fixture.turnInput(fixture.thread, 2);
+      const refused = yield* Effect.exit(
+        fixture.runtime.startTurn({
+          ...next,
+          message: {
+            ...next.message,
+            attachments: [
+              {
+                type: "image",
+                id: ChatAttachmentId.make("refused-acp-image"),
+                name: "refused.png",
+                mimeType: "image/png",
+                sizeBytes: 1,
+              },
+            ],
+          },
+        }),
+      );
+      assert.ok(Exit.isFailure(refused));
+      assert.match(
+        knownProviderFailureMessage(Cause.squash(refused.cause)) ?? "",
+        /image attachments.*not supported/i,
+      );
+
+      assert.ok(Option.isSome(yield* offer.dispatchIfCurrent!(Effect.void)));
+      assert.equal(request.pollUnsafe(), undefined);
+      yield* Fiber.interrupt(request);
     }).pipe(Effect.provide(layer)),
 );

@@ -10352,7 +10352,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             effect.pipe(
               Effect.onExit((exit) => {
                 const sessionId = turnInput.providerThread.nativeThreadRef?.nativeId;
-                return Exit.isFailure(exit) && sessionId != null
+                // Only the wake's own start owns the offer; a refused user turn must leave it parked.
+                return Exit.isFailure(exit) &&
+                  sessionId != null &&
+                  acpIsProviderContinuationMessage(turnInput.message)
                   ? Effect.gen(function* () {
                       if ((yield* Ref.get(activeTurn)) !== null) return;
                       yield* cancelContinuationForSession(sessionId);
