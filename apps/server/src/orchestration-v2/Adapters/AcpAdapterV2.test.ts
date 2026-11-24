@@ -11091,10 +11091,13 @@ describe("AcpAdapterV2", () => {
             instanceId: ProviderInstanceId.make("acp-provisional-scope"),
             selfInvocation,
             continuationRequests: {
-              offer: () =>
+              offer: (request) =>
                 offerB.current === null
                   ? Effect.void
-                  : Deferred.succeed(offerB.current, "waiting").pipe(Effect.asVoid),
+                  : (request.clearIfCurrent?.() ?? Effect.void).pipe(
+                      Effect.andThen(Deferred.succeed(offerB.current, "waiting")),
+                      Effect.asVoid,
+                    ),
             },
             flavor: {
               driver: ACP_TEST_DRIVER,
@@ -11945,10 +11948,13 @@ describe("AcpAdapterV2", () => {
             instanceId,
             selfInvocation,
             continuationRequests: {
-              offer: () =>
+              offer: (request) =>
                 offer.current === null
                   ? Effect.void
-                  : Deferred.succeed(offer.current, "waiting").pipe(Effect.asVoid),
+                  : (request.clearIfCurrent?.() ?? Effect.void).pipe(
+                      Effect.andThen(Deferred.succeed(offer.current, "waiting")),
+                      Effect.asVoid,
+                    ),
             },
             flavor: {
               driver: ACP_TEST_DRIVER,
@@ -12114,10 +12120,13 @@ describe("AcpAdapterV2", () => {
             instanceId,
             selfInvocation,
             continuationRequests: {
-              offer: () =>
+              offer: (request) =>
                 offer.current === null
                   ? Effect.void
-                  : Deferred.succeed(offer.current, "waiting").pipe(Effect.asVoid),
+                  : (request.clearIfCurrent?.() ?? Effect.void).pipe(
+                      Effect.andThen(Deferred.succeed(offer.current, "waiting")),
+                      Effect.asVoid,
+                    ),
             },
             flavor: {
               driver: ACP_TEST_DRIVER,
