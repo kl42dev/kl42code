@@ -1449,7 +1449,8 @@ it.effect("reserves a protected chat steer without a live provider session", () 
     const { finish } = yield* useFixtureReceipt(parent, start, null, true, "failed", "no_model");
     const steer = {
       ...message(stoppedThread, "reconnecting-steer"),
-      dispatchMode: { type: "steer_active", targetRunId: parent.id },
+      deliveryIntent: "steer",
+      dispatchMode: { type: "start_immediately" },
     } as const;
     yield* orchestrator.dispatch(steer);
     const waiting = {
@@ -2007,11 +2008,13 @@ it.effect.each(["placed", "withdrawn", "follow-up"] as const)(
 );
 
 it.effect.each([
-  { terminalStatus: "completed", stop: true },
-  { terminalStatus: "failed", stop: false },
+  { terminalStatus: "completed", stop: true, intent: "target" },
+  { terminalStatus: "failed", stop: false, intent: "target" },
+  { terminalStatus: "completed", stop: true, intent: "explicit" },
+  { terminalStatus: "completed", stop: true, intent: "agent-auto" },
 ] as const)(
-  "holds a stale protected steer after a $terminalStatus predecessor",
-  ({ terminalStatus, stop }) =>
+  "holds a stale protected steer after a $terminalStatus predecessor ($intent)",
+  ({ terminalStatus, stop, intent }) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const sink = yield* EventSinkV2;
@@ -2020,14 +2023,39 @@ it.effect.each([
       yield* orchestrator.dispatch(initial);
       const target = yield* runFor(initial);
       const start = yield* claimStart(target.id);
-      const receipt = yield* useFixtureReceipt(target, start, null, true, terminalStatus);
+      const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const session =
+        intent === "agent-auto"
+          ? yield* sessions.open({
+              threadId: stoppedThread,
+              providerSessionId: ProviderSessionId.make("session:agent-steer-after-stop"),
+              modelSelection: target.modelSelection,
+              runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+            })
+          : undefined;
+      const receipt = yield* useFixtureReceipt(
+        target,
+        start,
+        session?.providerSessionId ?? null,
+        true,
+        terminalStatus,
+      );
       if (stop) yield* orchestrator.withProviderQueuesHeld(instanceId, Effect.void);
-      assert.equal(yield* receipt.finish, "committed");
+      if (intent !== "agent-auto") assert.equal(yield* receipt.finish, "committed");
       const steer = {
         ...message(stoppedThread, "stale-protected-steer"),
-        dispatchMode: { type: "steer_active", targetRunId: target.id },
+        dispatchMode:
+          intent === "target"
+            ? ({ type: "steer_active", targetRunId: target.id } as const)
+            : ({ type: "start_immediately" } as const),
+        ...(intent === "explicit"
+          ? ({ deliveryIntent: "steer" } as const)
+          : intent === "agent-auto"
+            ? ({ deliveryIntent: "auto", createdBy: "agent", creationSource: "mcp" } as const)
+            : {}),
       } as const;
       yield* orchestrator.dispatch(steer);
+      if (intent === "agent-auto") assert.equal(yield* receipt.finish, "committed");
       yield* orchestrator.resumeQueuedRuns;
       assert.isTrue((yield* orchestrator.dispatch(steer)).replayed);
       const queued = yield* runFor(steer);

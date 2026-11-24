@@ -8236,97 +8236,68 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .firstSteer(command.threadId, command.messageId)
           .pipe(mapDispatchError(command)),
       );
-      const original =
-        originalEffect === undefined
-          ? undefined
-          : yield* eventSink
-              .getPiDurableDelivery(originalEffect.id)
-              .pipe(mapDispatchError(command));
-      const seal = original?.proof;
       const reserved =
         originalEffect === undefined
           ? undefined
           : yield* eventSink
               .getPiDurableProtectedSteer(originalEffect.id)
               .pipe(mapDispatchError(command));
-      if (reserved !== undefined) {
-        const recordedOffer = recordedMessage.delegatedCompletion;
+      const original =
+        reserved?.delivery ??
+        (originalEffect === undefined
+          ? undefined
+          : yield* eventSink
+              .getPiDurableDelivery(originalEffect.id)
+              .pipe(mapDispatchError(command)));
+      const seal = original?.proof;
+      if (
+        original !== undefined &&
+        (reserved !== undefined ||
+          (seal?.kind === "steer-seal" && seal.reason === "never-authorized"))
+      ) {
+        const offer = recordedMessage.delegatedCompletion;
+        const replayText = withMessageSenderNote(
+          command,
+          projectComposerContextForProvider({
+            text:
+              offer === undefined
+                ? command.text
+                : delegatedCompletionWakeDetail(offer.taskIds, projection.subagents),
+            records: command.context?.records ?? [],
+          }),
+        );
+        const source =
+          reserved !== undefined
+            ? reserved.source
+            : yield* eventSink
+                .getPiDurableAdmittedStart(command.threadId, original.runId, original.attemptId)
+                .pipe(mapDispatchError(command));
+        const matchesInput =
+          reserved !== undefined
+            ? replayText === reserved.request.text
+            : seal?.kind === "steer-seal" &&
+              source?.envelope !== undefined &&
+              protectedSteerFingerprint(source.instanceId, seal.binding, {
+                version: 1,
+                identity: seal.identity,
+                text: replayText,
+                target: { deliveryId: source.effectId, fingerprint: source.envelope.fingerprint },
+              }) === seal.fingerprint;
         if (
           (command.dispatchMode.type !== "steer_active" &&
+            command.deliveryIntent !== "steer" &&
             command.deliveryIntent !== "auto" &&
             command.delegatedCompletion === undefined) ||
           (command.dispatchMode.type === "steer_active" &&
-            command.dispatchMode.targetRunId !== reserved.delivery.runId) ||
+            command.dispatchMode.targetRunId !== original.runId) ||
           (command.modelSelection !== undefined &&
-            command.modelSelection.instanceId !== reserved.delivery.instanceId) ||
+            command.modelSelection.instanceId !== original.instanceId) ||
           command.freshContext === true ||
           command.outputSchema !== undefined ||
           command.attachments.length > 0 ||
-          command.delegatedCompletion?.parentRunId !== recordedOffer?.parentRunId ||
-          command.delegatedCompletion?.generation !== recordedOffer?.generation ||
-          withMessageSenderNote(
-            command,
-            projectComposerContextForProvider({
-              text:
-                recordedOffer === undefined
-                  ? command.text
-                  : delegatedCompletionWakeDetail(recordedOffer.taskIds, projection.subagents),
-              records: command.context?.records ?? [],
-            }),
-          ) !== reserved.request.text
-        ) {
-          return yield* new OrchestratorCommandRejectedError({
-            commandId: command.commandId,
-            commandType: command.type,
-            cause: "This message ID already belongs to a different protected steer.",
-          });
-        }
-        yield* emit(
-          events,
-          command,
-        )({
-          type: "thread.metadata-updated",
-          threadId: command.threadId,
-          occurredAt: yield* DateTime.now,
-          payload: projection.thread,
-        });
-        return;
-      }
-      if (
-        original !== undefined &&
-        seal?.kind === "steer-seal" &&
-        seal.reason === "never-authorized"
-      ) {
-        const source = yield* eventSink
-          .getPiDurableAdmittedStart(command.threadId, original.runId, original.attemptId)
-          .pipe(mapDispatchError(command));
-        const recordedOffer = recordedMessage.delegatedCompletion;
-        if (
-          source?.envelope === undefined ||
-          command.dispatchMode.type !== "steer_active" ||
-          command.dispatchMode.targetRunId !== seal.identity.runId ||
-          (command.modelSelection !== undefined &&
-            command.modelSelection.instanceId !== source.instanceId) ||
-          command.freshContext === true ||
-          command.outputSchema !== undefined ||
-          command.attachments.length > 0 ||
-          command.delegatedCompletion?.parentRunId !== recordedOffer?.parentRunId ||
-          command.delegatedCompletion?.generation !== recordedOffer?.generation ||
-          protectedSteerFingerprint(source.instanceId, seal.binding, {
-            version: 1,
-            identity: seal.identity,
-            text: withMessageSenderNote(
-              command,
-              projectComposerContextForProvider({
-                text:
-                  recordedOffer === undefined
-                    ? command.text
-                    : delegatedCompletionWakeDetail(recordedOffer.taskIds, projection.subagents),
-                records: command.context?.records ?? [],
-              }),
-            ),
-            target: { deliveryId: source.effectId, fingerprint: source.envelope.fingerprint },
-          }) !== seal.fingerprint
+          command.delegatedCompletion?.parentRunId !== offer?.parentRunId ||
+          command.delegatedCompletion?.generation !== offer?.generation ||
+          !matchesInput
         ) {
           return yield* new OrchestratorCommandRejectedError({
             commandId: command.commandId,
@@ -8696,12 +8667,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       goalCommand === null
         ? resolveMessageDispatch(projection, command)
         : resolveMessageDispatchIntent(projection, command.dispatchMode, command.deliveryIntent);
+    const explicitlySteering =
+      command.dispatchMode.type === "steer_active" || command.deliveryIntent === "steer";
     const explicitSteerTarget =
       command.dispatchMode.type === "steer_active"
         ? command.dispatchMode.targetRunId
-        : dispatchMode.type === "steer_active" && !isClientUserMessage(command)
+        : dispatchMode.type === "steer_active" &&
+            (explicitlySteering || !isClientUserMessage(command))
           ? dispatchMode.targetRunId
-          : undefined;
+          : command.deliveryIntent === "steer" &&
+              dispatchMode.type === "start_immediately" &&
+              !isSlashCommand(command)
+            ? latestExecutedRun(projection.runs)?.id
+            : undefined;
     const protectedSourceRun =
       goalCommand === null &&
       explicitSteerTarget !== undefined &&
@@ -9137,7 +9115,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection.thread.runtimeModeChange != null &&
       projection.thread.runtimeModeChange.status !== "applied";
     if (runtimeModePending) dispatchMode = { type: "queue_after_active" };
-    const sentByUserFromClient = localSteer === undefined && isClientUserMessage(command);
+    const sentByUserFromClient =
+      localSteer === undefined &&
+      isClientUserMessage(command) &&
+      !(explicitlySteering && protectedStart?.envelope?.currentRunOnly === true);
     const managedQueueBarrier = sentByUserFromClient
       ? undefined
       : yield* heldManagedRun(projection, modelSelection.instanceId);
@@ -18222,6 +18203,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.type === "queued-run.start" ||
         (command.type === "message.dispatch" &&
           command.createdBy === "user" &&
+          command.deliveryIntent !== "steer" &&
           command.dispatchMode.type !== "steer_active" &&
           command.dispatchMode.type !== "restart_active")
           ? { resetPiDurableAllowance: true as const }
