@@ -25,6 +25,7 @@ import {
   type PiDurableHistoryEntry,
   type PiDurableSessionCommand,
   type PiDurableSessionResult,
+  type PiDurableSteerSeal,
 } from "@t3tools/contracts/piDurableHost";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { stableStringify } from "@t3tools/shared/relaySigning";
@@ -41,7 +42,7 @@ import type {
   PiDurableRecoveryOwner,
   PiDurableUnitBoundary,
 } from "@t3tools/contracts/piDurableHost";
-import { DURABLE_DELIVERY_FEATURE } from "../protocol/session.ts";
+import { CURRENT_RUN_ONLY_FEATURE, DURABLE_DELIVERY_FEATURE } from "../protocol/session.ts";
 import type * as Core from "../../../provider-core/src/server/ProviderAdapter.ts";
 import { admissionFingerprint, maintenanceFingerprint } from "../protocol/admissionFingerprint.ts";
 import { HostError, isHostError } from "../protocol/management.ts";
@@ -155,6 +156,20 @@ export const piDurableCapabilities = {
 
 type SubmitReply = Extract<PiDurableSessionResult, { method: "submit" }>;
 type SubmitBody = Extract<PiDurableSessionCommand, { method: "submit" }>["body"];
+
+function supportsLinkedStart(
+  peer: PiDurablePeer,
+  binding: PiDurableBinding,
+  seal: PiDurableSteerSeal,
+) {
+  const { data } = peer.agreement;
+  return (
+    data.state === "compatible" &&
+    data.version.features.includes(CURRENT_RUN_ONLY_FEATURE) &&
+    binding.storageId === seal.binding.storageId &&
+    binding.conversationId === seal.binding.conversationId
+  );
+}
 type AdmissionPolicy = Pick<SubmitBody, "modelRevision" | "policy">;
 type Subscribe = Extract<PiDurableSessionResult, { method: "subscribe"; status: "snapshot" }>;
 type Projector = ReturnType<typeof makeNativeStateProjector>;
@@ -1241,12 +1256,29 @@ export const makePiDurableSessionRuntime = Object.assign(
       lookupFirst: boolean,
       knownReceipt?: SubmitReply["receipt"],
       allowResend = true,
+      linkedSteerSeal?: PiDurableSteerSeal,
     ) {
       let feed = original;
       const binding = feed.binding;
       const { input, attachedMessageDigest } = body;
       const submit = () =>
-        hostRequest(() => feed.peer.request({ method: "submit", body: { binding, ...body } }));
+        hostRequest(async () => {
+          if (linkedSteerSeal === undefined) {
+            return feed.peer.request({ method: "submit", body: { binding, ...body } });
+          }
+          if (!supportsLinkedStart(feed.peer, binding, linkedSteerSeal) || input.mode !== "start") {
+            throw new HostError({ code: "incompatible-data" });
+          }
+          return feed.peer.request({
+            method: "submit-linked-start",
+            body: {
+              ...body,
+              binding,
+              input: { ...input, mode: "start" },
+              steerSeal: linkedSteerSeal,
+            },
+          });
+        });
       const lookup = Effect.gen(function* () {
         if (feed.peer.isClosed()) feed = yield* reconnect(feed);
         return yield* hostRequest(() =>
@@ -1678,6 +1710,13 @@ export const makePiDurableSessionRuntime = Object.assign(
         let feed = reusable
           ? existing
           : yield* hostRequest(() => subscribe(resource.peer, resource.binding));
+        const linkedSteerSeal = turn.piDurableDelivery?.linkedSteerSeal;
+        if (
+          linkedSteerSeal !== undefined &&
+          (compact || !supportsLinkedStart(feed.peer, resource.binding, linkedSteerSeal))
+        ) {
+          return yield* unknown(turn.providerThread);
+        }
         const knownReceipt =
           coding === undefined || compact
             ? undefined
@@ -1794,6 +1833,7 @@ export const makePiDurableSessionRuntime = Object.assign(
               false,
               knownReceipt,
               durableOwner === undefined,
+              linkedSteerSeal,
             );
           }).pipe(Effect.result);
           return { pending, delivery };

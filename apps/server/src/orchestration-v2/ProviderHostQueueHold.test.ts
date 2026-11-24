@@ -862,5 +862,6 @@ it.effect("commits a local never-authorized seal and rejects a different queue s
     assert.isUndefined(sealed?.owner);
     assert.isUndefined(sealed?.envelope);
     assert.deepEqual(sealed?.proof, proof);
+    assert.deepEqual(yield* sink.getPiDurableLinkedSteerSeal(queued.id, handoff.attemptId), proof);
   }).pipe(Effect.provide(layerQueue)),
 );

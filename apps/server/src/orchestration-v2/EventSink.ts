@@ -160,6 +160,12 @@ export interface EventSinkV2Shape {
     Effect.Success<ReturnType<typeof PiDurableDeliveryStore.getDelivery>>,
     EventSinkV2Error
   >;
+  readonly getPiDurableLinkedSteerSeal: (
+    ...args: Parameters<typeof PiDurableDeliveryStore.getLinkedSteerSeal>
+  ) => Effect.Effect<
+    Effect.Success<ReturnType<typeof PiDurableDeliveryStore.getLinkedSteerSeal>>,
+    EventSinkV2Error
+  >;
   readonly getPiDurableWait: (
     ...args: Parameters<typeof PiDurableDeliveryStore.getWait>
   ) => Effect.Effect<
@@ -1368,6 +1374,11 @@ const layerBase: Layer.Layer<
               input.boundary.owner,
               input.proof,
             ).pipe(Effect.mapError(writerError));
+            if (input.handoff !== undefined) {
+              yield* PiDurableDeliveryStore.recordLinkedSteerStart(input.handoff).pipe(
+                Effect.mapError(writerError),
+              );
+            }
             if (settled) {
               const batch = yield* CurrentProviderBatch;
               batch?.publish.push(
@@ -1522,6 +1533,11 @@ const layerBase: Layer.Layer<
         ),
       getPiDurableDelivery: (effectId) =>
         PiDurableDeliveryStore.getDelivery(effectId).pipe(
+          Effect.provideService(SqlClient.SqlClient, sql),
+          Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
+        ),
+      getPiDurableLinkedSteerSeal: (...args) =>
+        PiDurableDeliveryStore.getLinkedSteerSeal(...args).pipe(
           Effect.provideService(SqlClient.SqlClient, sql),
           Effect.mapError((cause) => new EventSinkWriteError({ eventCount: 0, cause })),
         ),

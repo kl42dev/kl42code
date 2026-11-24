@@ -50,6 +50,7 @@ import {
   type PiDurableBinding,
   type PiDurableCreationReservation,
   type PiDurablePreparedDelivery,
+  type PiDurableSteerSeal,
   type PiDurableRecoveryOwner,
 } from "@t3tools/contracts/piDurableHost";
 import * as Context from "effect/Context";
@@ -710,6 +711,7 @@ export interface ProviderAdapterV2OpenSessionInput {
 
 export interface ProviderAdapterV2PiDurableDelivery {
   readonly frozen?: PiDurablePreparedDelivery;
+  readonly linkedSteerSeal?: PiDurableSteerSeal;
   readonly authorize: (
     owner: PiDurableRecoveryOwner,
     envelope: PiDurablePreparedDelivery,

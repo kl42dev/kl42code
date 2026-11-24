@@ -547,8 +547,11 @@ export const layer: Layer.Layer<
         readonly envelope: PiDurablePreparedDelivery;
         readonly projection: Effect.Success<ReturnType<typeof projectionStore.getTurnStartContext>>;
         readonly run: OrchestrationV2Run;
+        readonly linkedSteerSeal?: NonNullable<
+          ProviderAdapter.ProviderAdapterV2PiDurableDelivery["linkedSteerSeal"]
+        >;
       }) {
-        const { claim, envelope, projection, run } = input;
+        const { claim, envelope, projection, run, linkedSteerSeal } = input;
         const attempt = projection.attempts.find((item) => item.id === run.activeAttemptId);
         const rootNode = projection.nodes.find((item) => item.id === run.rootNodeId);
         const providerThread = projection.providerThreads.find(
@@ -643,6 +646,7 @@ export const layer: Layer.Layer<
           },
           piDurableDelivery: {
             frozen: envelope,
+            ...(linkedSteerSeal === undefined ? {} : { linkedSteerSeal }),
             authorize: (owner, prepared) =>
               eventSink
                 .writeIfRunCurrent({
@@ -705,6 +709,10 @@ export const layer: Layer.Layer<
       ) {
         return;
       }
+      const linkedSteerSeal =
+        durable === undefined
+          ? undefined
+          : yield* eventSink.getPiDurableLinkedSteerSeal(run.id, durable.attemptId);
       if (
         run.status === "running" &&
         piDurableClaim !== undefined &&
@@ -715,6 +723,7 @@ export const layer: Layer.Layer<
           envelope: durable.envelope,
           projection,
           run,
+          ...(linkedSteerSeal === undefined ? {} : { linkedSteerSeal }),
         });
       }
       if (run.status !== "starting") return;
@@ -2336,6 +2345,7 @@ export const layer: Layer.Layer<
         piDurableClaim === undefined
           ? undefined
           : {
+              ...(linkedSteerSeal === undefined ? {} : { linkedSteerSeal }),
               authorize: (owner, envelope) =>
                 eventSink
                   .writeIfRunCurrent({

@@ -231,6 +231,14 @@ export const reserveStart = Effect.fn("PiDurableDeliveryStore.reserveStart")(fun
   if (run.attempt_id === null)
     return yield* new PiDurableDeliveryConflict({ effectId: input.effectId });
   const existing = run.fresh_context === 1 ? undefined : parseBinding(run.native_id);
+  const linked = yield* getLinkedSteerSeal(input.runId, RunAttemptId.make(run.attempt_id));
+  if (
+    linked !== undefined &&
+    (existing?.storageId !== linked.binding.storageId ||
+      existing.conversationId !== linked.binding.conversationId)
+  ) {
+    return yield* new PiDurableDeliveryConflict({ effectId: input.effectId });
+  }
   if (run.native_id !== null && existing === undefined && run.fresh_context !== 1)
     return yield* new PiDurableDeliveryConflict({ effectId: input.effectId });
   const binding = existing ?? { storageId: NodeCrypto.randomUUID(), conversationId: 1 };
@@ -559,6 +567,45 @@ export const checkHandoff = Effect.fn("PiDurableDeliveryStore.checkHandoff")(fun
   if (queued.length !== 1) return yield* new PiDurableDeliveryConflict({ effectId });
 });
 
+export const recordLinkedSteerStart = Effect.fn("PiDurableDeliveryStore.recordLinkedSteerStart")(
+  function* (handoff: PiDurableQueuedFollowUp) {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql`
+      INSERT INTO orchestration_v2_pi_durable_steer_handoffs (run_id, attempt_id, steer_effect_id)
+      VALUES (${handoff.runId}, ${handoff.attemptId}, ${handoff.steerEffectId})
+      ON CONFLICT(run_id) DO UPDATE SET run_id = excluded.run_id
+      WHERE attempt_id = excluded.attempt_id AND steer_effect_id = excluded.steer_effect_id
+      RETURNING run_id
+    `;
+    if (rows.length !== 1)
+      return yield* new PiDurableDeliveryConflict({ effectId: handoff.steerEffectId });
+  },
+);
+
+export const getLinkedSteerSeal = Effect.fn("PiDurableDeliveryStore.getLinkedSteerSeal")(function* (
+  runId: RunId,
+  attemptId: RunAttemptId,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const [row] = yield* sql<{
+    readonly steer_effect_id: string;
+    readonly attempt_id: string;
+    readonly proof_json: string | null;
+  }>`
+      SELECT link.steer_effect_id, link.attempt_id, steer.proof_json
+      FROM orchestration_v2_pi_durable_steer_handoffs AS link
+      LEFT JOIN orchestration_v2_pi_durable_deliveries AS steer
+        ON steer.effect_id = link.steer_effect_id AND steer.operation = 'steer' AND steer.phase = 'terminal'
+      WHERE link.run_id = ${runId}
+    `.pipe(NodeSqliteClient.readOnly);
+  if (row === undefined) return undefined;
+  const proof = row.proof_json === null ? undefined : yield* decodeProof(row.proof_json);
+  if (row.attempt_id !== attemptId || proof?.kind !== "steer-seal") {
+    return yield* new PiDurableDeliveryConflict({ effectId: row.steer_effect_id });
+  }
+  return proof;
+});
+
 export const sealNeverAuthorizedSteer = Effect.fn(
   "PiDurableDeliveryStore.sealNeverAuthorizedSteer",
 )(function* ({
@@ -636,6 +683,7 @@ export const sealNeverAuthorizedSteer = Effect.fn(
         'terminal', ${encoded}, 1)
     `;
   yield* checkHandoff(proof, handoff);
+  yield* recordLinkedSteerStart(handoff);
   return true;
 });
 

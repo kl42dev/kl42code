@@ -15,4 +15,11 @@ export default Effect.gen(function* () {
     CREATE INDEX orchestration_v2_pi_durable_pending_rechecks
     ON orchestration_v2_pi_durable_queue_rechecks(thread_id) WHERE revision > consumed_revision
   `;
+  yield* sql`
+    CREATE TABLE orchestration_v2_pi_durable_steer_handoffs (
+      run_id TEXT PRIMARY KEY NOT NULL,
+      attempt_id TEXT NOT NULL,
+      steer_effect_id TEXT NOT NULL UNIQUE
+    ) WITHOUT ROWID
+  `;
 });
