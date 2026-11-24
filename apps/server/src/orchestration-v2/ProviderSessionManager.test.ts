@@ -531,6 +531,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
       input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
     ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
     readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
+    readonly canResumeAfterRestart?: boolean;
     readonly contextPolicyReopen?: (
       input: ProviderAdapter.ProviderAdapterV2OpenSessionInput,
     ) => ProviderAdapter.ProviderAdapterV2ContextPolicyReopen;
@@ -629,12 +630,12 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
             ? {}
             : { readInstructionOverrides: options.runtimeOverrides }),
           providerSessionId: input.providerSessionId,
+          ...(options.canResumeAfterRestart === undefined
+            ? {}
+            : { canResumeAfterRestart: options.canResumeAfterRestart }),
           ...(options.contextPolicyReopen === undefined
             ? {}
-            : {
-                canResumeAfterRestart: true,
-                contextPolicyReopen: options.contextPolicyReopen(input),
-              }),
+            : { contextPolicyReopen: options.contextPolicyReopen(input) }),
           ...(options.normalizeThreadLoadModelSelection === undefined
             ? {}
             : { normalizeThreadLoadModelSelection: options.normalizeThreadLoadModelSelection }),
@@ -759,6 +760,7 @@ function layerTest(input: {
     readonly paused: Deferred.Deferred<void>;
   };
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
+  readonly canResumeAfterRestart?: boolean;
   readonly contextPolicyReopen?: Parameters<typeof makeProviderAdapter>[1]["contextPolicyReopen"];
   readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
   readonly backgroundTasksEndWithProcess?: boolean;
@@ -810,6 +812,9 @@ function layerTest(input: {
         : { extensionStatuses: input.extensionStatuses }),
       ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
       ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
+      ...(input.canResumeAfterRestart === undefined
+        ? {}
+        : { canResumeAfterRestart: input.canResumeAfterRestart }),
       ...(input.contextPolicyReopen === undefined
         ? {}
         : { contextPolicyReopen: input.contextPolicyReopen }),
@@ -7067,6 +7072,7 @@ it.effect.each([
   "native-work",
   "unconfirmed",
   "wrong-conversation",
+  "cannot-resume",
 ] as const)(
   "reopens an owned runtime for a changed context policy only with a safe idle cut (%s)",
   (stateKind) =>
@@ -7269,6 +7275,7 @@ it.effect.each([
               Effect.sync(() => {
                 opened.push(input);
               }),
+            ...(stateKind === "cannot-resume" ? { canResumeAfterRestart: false } : {}),
             contextPolicyReopen: (input) => ({
               launchKey: launchKeyFor(input),
               launchKeyFor,

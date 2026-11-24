@@ -2562,7 +2562,7 @@ export const layerWithOptions = (
           if (
             input.contextPolicyAdmission !== true ||
             entry.supportsMultipleProviderThreads ||
-            entry.runtime.canResumeAfterRestart !== true ||
+            entry.runtime.canResumeAfterRestart === false ||
             !entry.attachedThreadIds.has(input.threadId) ||
             entry.runtime.instanceId !== input.modelSelection.instanceId ||
             nativeThreadId === undefined ||
