@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Watch generation hashes command identity synchronously in pure reducers.
+import * as NodeCrypto from "node:crypto";
 import type {
   OrchestrationV2ThreadLinkMetadata,
   GuestShareId,
@@ -938,6 +940,27 @@ function withPullRequestWatch(
   return ended === undefined ? rest : { ...rest, endedWatch: ended };
 }
 
+function watchGenerationForNewWatch(
+  commandId: CommandId,
+  key: { readonly host: string; readonly repository: string; readonly number: number },
+): string {
+  return NodeCrypto.createHash("sha256")
+    .update(`pr-watch:v1:${commandId}:${key.host}:${key.repository}:${key.number}`)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+function pullRequestWatchMatchesIdentity(
+  current: ThreadPullRequestWatch | undefined,
+  expected: { readonly startedAt: string; readonly watchGeneration?: string | undefined },
+): boolean {
+  if (current === undefined || current.startedAt !== expected.startedAt) return false;
+  if (current.watchGeneration !== undefined) {
+    return expected.watchGeneration === current.watchGeneration;
+  }
+  return expected.watchGeneration === undefined;
+}
+
 function syncedPullRequestWatch(
   existing: ThreadPullRequestWatch | undefined,
   command: {
@@ -947,7 +970,11 @@ function syncedPullRequestWatch(
 ): ThreadPullRequestWatch | undefined {
   if (command.watch === null) return undefined;
   // Only the agent sets `until`, so a read in flight keeps what the watch has now.
-  const watch = withUntil(command.watch, existing?.until ?? "checks");
+  const base = withUntil(command.watch, existing?.until ?? "checks");
+  const watch =
+    existing?.watchGeneration !== undefined && base.watchGeneration !== existing.watchGeneration
+      ? { ...base, watchGeneration: existing.watchGeneration }
+      : base;
   // A push cleared the answer while this read was in flight, so its answer is the old head's.
   if (command.checksPendingBefore === undefined || existing?.checksPending !== undefined) {
     return watch;
@@ -1183,6 +1210,16 @@ function monitorPullRequestStamps(
   return [source.pullRequest, ...(source.otherPullRequests ?? [])];
 }
 
+function stampMatchesWatch(
+  watch: ThreadPullRequestWatch | undefined,
+  stamp: MonitorPullRequestStamp,
+): boolean {
+  return pullRequestWatchMatchesIdentity(watch, {
+    startedAt: stamp.watchStartedAt,
+    watchGeneration: stamp.watchGeneration,
+  });
+}
+
 function isStalePullRequestWatchStamp(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages">,
   stamp: MonitorPullRequestStamp,
@@ -1195,7 +1232,7 @@ function isStalePullRequestWatchStamp(
   if (stamp.watchEnded === true) {
     // The final notice outlives its watch, but a replacement watch supersedes it.
     const latestWatch = link.watch ?? link.endedWatch;
-    return latestWatch?.startedAt !== stamp.watchStartedAt;
+    return !stampMatchesWatch(latestWatch, stamp);
   }
   if (link.watch === undefined) {
     // A watch the server ended with a final notice still owes the wakes it queued before it.
@@ -1204,17 +1241,18 @@ function isStalePullRequestWatchStamp(
         (ending) =>
           ending.watchEnded === true &&
           ending.watchStartedAt === stamp.watchStartedAt &&
+          ending.watchGeneration === stamp.watchGeneration &&
           threadPullRequestKeysEqual(ending, stamp),
       ),
     );
     return (
       !endedWithNotice ||
-      link.endedWatch?.startedAt !== stamp.watchStartedAt ||
+      !stampMatchesWatch(link.endedWatch, stamp) ||
       pullRequestSnapshotEndsWatch(link.snapshot, stamp.watchStartedAt)
     );
   }
   return (
-    link.watch.startedAt !== stamp.watchStartedAt ||
+    !stampMatchesWatch(link.watch, stamp) ||
     (stamp.headSha !== null && link.watch.headSha !== stamp.headSha) ||
     pullRequestSnapshotEndsWatch(link.snapshot, link.watch.startedAt)
   );
@@ -4370,7 +4408,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           pullRequestSnapshotEndsWatch(link?.snapshot ?? null, entry.startedAt),
       );
       if (
-        entries.some(({ entry, link }) => link?.watch?.startedAt !== entry.startedAt) ||
+        entries.some(({ entry, link }) => !pullRequestWatchMatchesIdentity(link?.watch, entry)) ||
         (wake && inactive) ||
         // One wake cannot drop the news of just some of its pull requests; the sender splits it.
         (entries.length > 1 && outdated.some(Boolean))
@@ -4387,9 +4425,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       if (wake === undefined || outdated[0]) return;
       const { sections, ...wakeMessage } = wake;
-      const stamps = entries.map(({ entry, key }, index) => ({
+      const stamps = entries.map(({ entry, key, link }, index) => ({
         ...key,
         watchStartedAt: entry.startedAt,
+        ...(link?.watch?.watchGeneration !== undefined
+          ? { watchGeneration: link.watch.watchGeneration }
+          : entry.watchGeneration !== undefined
+            ? { watchGeneration: entry.watchGeneration }
+            : {}),
         headSha: entry.includesRemarks === true ? null : (entry.watch?.headSha ?? null),
         ...(entry.watch === null ? { watchEnded: true } : {}),
         ...(entries.length > 1 && sections?.[index] !== undefined
@@ -5542,13 +5585,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         case "thread.pull-request-watch.checks-reopen": {
           const linked = threadPullRequestsOf(thread);
-          if (!linked.some((link) => link.watch?.checksPending !== undefined)) return thread;
+          const targets = command.watches?.map((entry) => ({
+            key: normalizeThreadPullRequestKey(entry),
+            startedAt: entry.startedAt,
+            watchGeneration: entry.watchGeneration,
+          }));
+          const shouldReopen = (link: ThreadPullRequestLink): boolean => {
+            if (link.watch?.checksPending === undefined) return false;
+            if (targets === undefined) {
+              // Tagged watches reject unstamped reopen commands; legacy untagged watches still reopen.
+              return link.watch.watchGeneration === undefined;
+            }
+            return targets.some(
+              (target) =>
+                threadPullRequestKeysEqual(link, target.key) &&
+                pullRequestWatchMatchesIdentity(link.watch, target),
+            );
+          };
+          if (!linked.some(shouldReopen)) return thread;
           return {
             ...thread,
             pullRequests: linked.map((link) =>
-              link.watch?.checksPending === undefined
-                ? link
-                : { ...link, watch: withoutChecksAnswer(link.watch) },
+              shouldReopen(link) && link.watch !== undefined
+                ? { ...link, watch: withoutChecksAnswer(link.watch) }
+                : link,
             ),
           };
         }
@@ -5587,7 +5647,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           if (existing === undefined) return thread;
           const watch =
             command.type === "thread.pull-request-watch.sync"
-              ? existing.watch?.startedAt === command.startedAt
+              ? pullRequestWatchMatchesIdentity(existing.watch, command)
                 ? syncedPullRequestWatch(existing.watch, command)
                 : existing.watch
               : !command.watching
@@ -5595,6 +5655,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 : withUntil(
                     existing.watch ?? {
                       startedAt,
+                      watchGeneration: watchGenerationForNewWatch(command.commandId, key),
                       headSha: null,
                       failedChecks: [],
                       passed: false,

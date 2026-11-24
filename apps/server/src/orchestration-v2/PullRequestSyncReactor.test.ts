@@ -2058,6 +2058,7 @@ describe("PullRequestSyncReactor", () => {
       yield* TestClock.setTime(Date.parse(NOW));
       const watch = {
         startedAt: NOW,
+        watchGeneration: "watch-gen-7",
         headSha: "aaaaaaaaaa",
         failedChecks: [],
         passed: true,
@@ -2093,8 +2094,20 @@ describe("PullRequestSyncReactor", () => {
         for (const item of ["push", "stack"]) {
           const command = yield* Queue.take(fixture.reopenCommands);
           assert.deepStrictEqual(
-            [command.threadId, command.commandId],
-            [agent, `server:pr-push-checks:agent:item:agent:${item}`],
+            [command.threadId, command.commandId, command.watches],
+            [
+              agent,
+              `server:pr-push-checks:agent:item:agent:${item}`,
+              [
+                {
+                  host: "github.com",
+                  repository: "owner/repository",
+                  number: 7,
+                  startedAt: NOW,
+                  watchGeneration: "watch-gen-7",
+                },
+              ],
+            ],
           );
         }
       }).pipe(Effect.provide(fixture.layer));

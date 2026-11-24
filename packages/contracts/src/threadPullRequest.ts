@@ -123,6 +123,8 @@ export const ThreadPullRequestWatch = Schema.Struct({
   checksPending: Schema.optional(Schema.Boolean),
   /** How long the watch holds its thread. Absent means until every check finished. */
   until: Schema.optional(Schema.Literal("merged")),
+  /** Server-stamped generation for this watch; replacement watches get a new value. */
+  watchGeneration: Schema.optional(TrimmedNonEmptyString),
 });
 export type ThreadPullRequestWatch = typeof ThreadPullRequestWatch.Type;
 

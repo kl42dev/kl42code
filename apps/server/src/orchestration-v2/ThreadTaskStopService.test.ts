@@ -71,7 +71,7 @@ describe("ThreadTaskStopStore", () => {
             },
           ],
         });
-        assert.strictEqual(first.kind, "inserted");
+        if (first.kind !== "inserted") return assert.fail("expected inserted");
         assert.isTrue(first.hasPendingWork);
 
         const second = yield* store.insertOperation({
@@ -96,13 +96,13 @@ describe("ThreadTaskStopStore", () => {
             },
           ],
         });
-        assert.strictEqual(second.kind, "inserted");
+        if (second.kind !== "inserted") return assert.fail("expected inserted");
         assert.isFalse(second.hasPendingWork);
         assert.deepStrictEqual(second.targets[0]?.leader, { operationId: op1, ordinal: 0 });
 
         // Claim returns only the leader; follower is never claimed independently.
         const claimed = yield* store.claimNextTarget({ workerId: "w-1" });
-        assert.isTrue(Option.isSome(claimed));
+        if (Option.isNone(claimed)) return assert.fail("expected claimed leader");
         assert.strictEqual(claimed.value.target.operationId, op1);
         assert.isTrue(Option.isNone(yield* store.claimNextTarget({ workerId: "w-1" })));
 
@@ -138,7 +138,7 @@ describe("ThreadTaskStopStore", () => {
 
         // Follower settled automatically with the leader's evidence.
         const loadedFollower = yield* store.getOperation(op2);
-        assert.isTrue(Option.isSome(loadedFollower));
+        if (Option.isNone(loadedFollower)) return assert.fail("expected follower");
         assert.isTrue(loadedFollower.value.operation.settled);
         assert.deepStrictEqual(loadedFollower.value.targets[0]?.outcome, {
           state: "confirmed",
@@ -247,7 +247,7 @@ describe("ThreadTaskStopStore", () => {
           audience: "trusted-operator",
           page: { kind: "history" },
         });
-        assert.strictEqual(page1.kind, "history");
+        if (page1.kind !== "history") return assert.fail("expected history page");
         assert.strictEqual(page1.receipts.length, 20);
         assert.isDefined(page1.cursor);
         assert.isAtMost(threadTasksJsonBytes(encodePage(page1)), THREAD_TASKS_MAX_FRAME_BYTES);
@@ -257,7 +257,7 @@ describe("ThreadTaskStopStore", () => {
           audience: "trusted-operator",
           page: { kind: "history", cursor: page1.cursor },
         });
-        assert.strictEqual(page2.kind, "history");
+        if (page2.kind !== "history") return assert.fail("expected history page");
         assert.strictEqual(page2.receipts.length, 5);
         assert.isUndefined(page2.cursor);
 
@@ -302,7 +302,7 @@ describe("ThreadTaskStopStore", () => {
               ...(nextCursor !== undefined ? { cursor: nextCursor } : {}),
             },
           });
-          assert.strictEqual(targetPage.kind, "targets");
+          if (targetPage.kind !== "targets") return assert.fail("expected targets page");
           assert.isAtMost(targetPage.targets.length, 20);
           assert.isAtMost(
             threadTasksJsonBytes(encodePage(targetPage)),
@@ -372,20 +372,20 @@ describe("ThreadTaskStopStore", () => {
         // claim ordinal 2 (local_delegate) -> leave claimed; leave ordinal 3 pending.
         // Actually let's test unissued provider too by claiming 1,2,3 in order? Wait: order is 0,1,2,3.
         const c0 = yield* store.claimNextTarget({ workerId: "old" });
-        assert.isTrue(Option.isSome(c0));
+        if (Option.isNone(c0)) return assert.fail("expected c0");
         assert.strictEqual(c0.value.target.ordinal, 0);
         assert.isTrue(yield* store.markIssued({ operationId: op, ordinal: 0, workerId: "old" }));
 
         const c1 = yield* store.claimNextTarget({ workerId: "old" });
-        assert.isTrue(Option.isSome(c1));
+        if (Option.isNone(c1)) return assert.fail("expected c1");
         assert.strictEqual(c1.value.target.ordinal, 1);
 
         const c2 = yield* store.claimNextTarget({ workerId: "old" });
-        assert.isTrue(Option.isSome(c2));
+        if (Option.isNone(c2)) return assert.fail("expected c2");
         assert.strictEqual(c2.value.target.ordinal, 2);
 
         const c3 = yield* store.claimNextTarget({ workerId: "old" });
-        assert.isTrue(Option.isSome(c3));
+        if (Option.isNone(c3)) return assert.fail("expected c3");
         assert.strictEqual(c3.value.target.ordinal, 3);
 
         // Also insert an unissued pending local provider target in a second op.
@@ -419,7 +419,7 @@ describe("ThreadTaskStopStore", () => {
         });
 
         const afterOp = yield* store.getOperation(op);
-        assert.isTrue(Option.isSome(afterOp));
+        if (Option.isNone(afterOp)) return assert.fail("expected op");
         assert.deepStrictEqual(afterOp.value.targets[0]?.outcome, {
           state: "outstanding",
           reason: "original_runtime_lost",
@@ -436,7 +436,7 @@ describe("ThreadTaskStopStore", () => {
         assert.strictEqual(afterOp.value.targets[3]?.phase, "pending");
 
         const afterUnissued = yield* store.getOperation(opUnissued);
-        assert.isTrue(Option.isSome(afterUnissued));
+        if (Option.isNone(afterUnissued)) return assert.fail("expected opUnissued");
         assert.isTrue(afterUnissued.value.operation.settled);
         assert.deepStrictEqual(afterUnissued.value.targets[0]?.outcome, {
           state: "failed",
@@ -448,8 +448,9 @@ describe("ThreadTaskStopStore", () => {
         const next1 = yield* store.claimNextTarget({ workerId: "new" });
         const next2 = yield* store.claimNextTarget({ workerId: "new" });
         const next3 = yield* store.claimNextTarget({ workerId: "new" });
-        assert.isTrue(Option.isSome(next1));
-        assert.isTrue(Option.isSome(next2));
+        if (Option.isNone(next1) || Option.isNone(next2)) {
+          return assert.fail("expected two requeued targets");
+        }
         assert.isTrue(Option.isNone(next3));
         assert.deepStrictEqual(
           [next1.value.target.ordinal, next2.value.target.ordinal].toSorted((a, b) => a - b),
