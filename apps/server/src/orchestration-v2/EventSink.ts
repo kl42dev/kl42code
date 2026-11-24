@@ -1702,7 +1702,11 @@ const layerBase: Layer.Layer<
                 effects: [],
               }).pipe(Effect.mapError(writerError));
             }
-            if (targets.length > 0) yield* publishProtectedSteerProgress(effectId, false, true);
+            const released = yield* PiDurableDeliveryStore.releaseUnsentSteersForTerminalStart(
+              effectId,
+            ).pipe(Effect.mapError(writerError));
+            if (targets.length > 0 || released)
+              yield* publishProtectedSteerProgress(effectId, false, true);
           }
           return "committed" as const;
         }).pipe(Effect.provideService(SqlClient.SqlClient, sql)),

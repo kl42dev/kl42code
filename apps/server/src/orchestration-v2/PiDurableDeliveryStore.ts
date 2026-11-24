@@ -964,6 +964,28 @@ export const failedLinkedFollowUps = Effect.fn("PiDurableDeliveryStore.failedLin
   },
 );
 
+export const releaseUnsentSteersForTerminalStart = Effect.fn(
+  "PiDurableDeliveryStore.releaseUnsentSteersForTerminalStart",
+)(function* (sourceEffectId: string) {
+  const sql = yield* SqlClient.SqlClient;
+  const released = yield* sql`
+      UPDATE orchestration_v2_pi_durable_deliveries AS steer SET fence = NULL
+      WHERE steer.operation = 'steer' AND steer.phase = 'reserved' AND steer.envelope_json IS NULL
+        AND steer.fence = 'recovery' AND EXISTS (
+          SELECT 1 FROM orchestration_v2_pi_durable_protected_steers AS reserved
+          JOIN orchestration_v2_pi_durable_deliveries AS source ON source.effect_id = reserved.source_effect_id
+          JOIN orchestration_v2_effect_outbox AS effect ON effect.effect_id = steer.effect_id
+          WHERE reserved.effect_id = steer.effect_id AND reserved.disposition IS NULL
+            AND source.effect_id = ${sourceEffectId} AND source.phase = 'terminal' AND source.operation = 'start'
+            AND source.thread_id = steer.thread_id AND source.run_id = steer.run_id AND source.attempt_id = steer.attempt_id
+            AND source.storage_id = steer.storage_id AND source.conversation_id = steer.conversation_id
+            AND effect.status = 'pending' AND effect.lease_owner IS NULL
+        )
+      RETURNING effect_id
+    `;
+  return released.length > 0;
+});
+
 export const getLinkedSteerSeal = Effect.fn("PiDurableDeliveryStore.getLinkedSteerSeal")(function* (
   runId: RunId,
   attemptId: RunAttemptId,

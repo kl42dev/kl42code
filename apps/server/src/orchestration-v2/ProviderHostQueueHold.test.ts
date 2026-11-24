@@ -1476,6 +1476,45 @@ it.effect("reserves a protected chat steer without a live provider session", () 
   }).pipe(Effect.provide(layerQueue)),
 );
 
+it.effect("reclaims a fenced never-sent steer after the checked original terminal", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSinkV2;
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const worker = yield* OrchestrationEffectWorkerV2;
+    yield* orchestrator.dispatch(create(stoppedThread));
+    const original = message(stoppedThread, "unreachable-steer-source");
+    yield* orchestrator.dispatch(original);
+    const parent = yield* runFor(original);
+    const { finish } = yield* useFixtureReceipt(parent, yield* claimStart(parent.id), null, true);
+    const steer = {
+      ...message(stoppedThread, "unreachable-steer"),
+      dispatchMode: { type: "steer_active", targetRunId: parent.id },
+    } as const;
+    yield* orchestrator.dispatch(steer);
+    yield* worker.drain();
+    const [pending] = yield* outbox.listByCommandId(steer.commandId);
+    assert.include(yield* sink.getPiDurableDelivery(pending!.id), {
+      phase: "reserved",
+      fence: "recovery",
+    });
+    assert.equal(yield* finish, "committed");
+    const claim = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
+    assert.equal(claim.id, pending!.id);
+    assert.isTrue(
+      yield* orchestrator.sealUnsentProtectedSteer(stoppedThread, {
+        effectId: claim.id,
+        attemptCount: claim.attemptCount,
+        workerId,
+      }),
+    );
+    const linked = yield* runFor(steer);
+    assert.include(yield* sink.getPiDurableLinkedSteerSeal(linked.id, linked.activeAttemptId!), {
+      reason: "never-authorized",
+    });
+  }).pipe(Effect.provide(layerQueue)),
+);
+
 it.effect.each(["placed", "withdrawn", "linked"] as const)(
   "settles only the proved delegated offer on protected %s",
   (disposition) =>
