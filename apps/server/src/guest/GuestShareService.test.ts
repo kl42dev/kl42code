@@ -14,6 +14,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderThreadId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -45,6 +46,9 @@ import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CommandOutputHub from "../orchestration-v2/CommandOutputHub.ts";
+import { contextRescueJsonDigest } from "../orchestration-v2/ContextRescueRecord.ts";
+import * as ContextRescueService from "../orchestration-v2/ContextRescueService.ts";
+import * as ContextRescueStore from "../orchestration-v2/ContextRescueStore.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -52,6 +56,7 @@ import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ResourceCleanupService from "../orchestration-v2/ResourceCleanupService.ts";
+import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -66,6 +71,23 @@ const adapter = {
   getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
   openSession: () => Effect.die("No provider process needed for guest shares"),
+  contextRescue: {
+    inspect: (source) =>
+      Effect.succeed({
+        idle: true,
+        routeKey: "guest-fixture",
+        historyHead: source.providerThread.nativeThreadRef?.nativeId ?? "missing",
+        diagnosis: "unknown" as const,
+      }),
+    fresh: {
+      prepare: ({ reservationId }) =>
+        Effect.succeed({
+          type: "accepted" as const,
+          value: { kind: "confirmed" as const, nativeThreadId: `fresh-guest-${reservationId}` },
+        }),
+      checkReplayBudget: () => Effect.succeed(true),
+    },
+  },
 } as ProviderAdapter.ProviderAdapterV2["Service"];
 const layerDatabase = SqlitePersistence.layerMemory;
 const layerOrchestration = Layer.mergeAll(
@@ -295,11 +317,45 @@ it.effect("omits context rescue metadata and denies direct guest item access", (
     const { token: session } = yield* guestShares.redeem({ credential, name: "Sam" });
     const sink = yield* EventSink.EventSinkV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const rescue = yield* ContextRescueService.ContextRescueService;
     const thread = yield* projections.getThread(threadId);
     const now = yield* DateTime.now;
     const rescueItemId = TurnItemId.make("context-rescue:guest-fixture");
+    const secretSoftInput = "SECRET_SOFT_INPUT_TEXT_GUEST_MUST_NOT_SEE";
+    const secretSeedPayload = "SECRET_RESCUE_SEED_PAYLOAD_GUEST_MUST_NOT_SEE";
+
+    // Seed a real provider thread, older rescue marker + 30 user items (for history pagination),
+    // and execute a real ContextRescueService attempt holding private inputText + seed.
+    const sourcePtId = ProviderThreadId.make("guest-source-pt");
     yield* sink.write({
       events: [
+        {
+          id: EventId.make("guest-pt-native"),
+          type: "provider-thread.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: sourcePtId,
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: instanceId,
+            providerSessionId: null,
+            appThreadId: threadId,
+            ownerNodeId: null,
+            nativeThreadRef: {
+              driver: ProviderDriverKind.make("codex"),
+              nativeId: "native-guest-source",
+              strength: "strong",
+            },
+            nativeConversationHeadRef: null,
+            status: "idle",
+            firstRunOrdinal: null,
+            lastRunOrdinal: null,
+            handoffIds: [],
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+          },
+        },
         {
           id: EventId.make("guest-rescue-order"),
           type: "thread.metadata-updated",
@@ -307,6 +363,7 @@ it.effect("omits context rescue metadata and denies direct guest item access", (
           occurredAt: now,
           payload: {
             ...thread,
+            activeProviderThreadId: sourcePtId,
             contextRescueOrder: ContextRescueMethod.literals,
             contextRescueOrderRevision: CommandId.make("rescue-order-rev-1"),
             contextRescueBoundaryOrdinal: 2,
@@ -328,7 +385,7 @@ it.effect("omits context rescue metadata and denies direct guest item access", (
             providerTurnId: null,
             nativeItemRef: null,
             parentItemId: null,
-            ordinal: 10000,
+            ordinal: 1,
             title: null,
             startedAt: null,
             completedAt: now,
@@ -350,15 +407,64 @@ it.effect("omits context rescue metadata and denies direct guest item access", (
             },
           },
         },
+        ...Array.from({ length: 30 }, (_, index) => ({
+          id: EventId.make(`guest-history-msg-${index}`),
+          type: "turn-item.updated" as const,
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make(`guest-history-item-${index}`),
+            type: "user_message" as const,
+            threadId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: index + 2,
+            status: "completed" as const,
+            title: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            messageId: MessageId.make(`guest-history-m-${index}`),
+            text: `Visible history ask ${index}`,
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            inputIntent: "turn_start" as const,
+            attachments: [],
+          },
+        })),
       ],
     });
+    const access: ContextRescueService.ContextRescueAccess = {
+      principal: { kind: "human", key: "owner-guest-test" },
+      authorize: () => Effect.succeed(true),
+    };
+    const preflight = yield* rescue.preflight({ threadId, route: "fresh" }, access);
+    assert.isDefined(preflight.cut);
+    const realReceipt = yield* rescue.start(
+      { threadId, cut: preflight.cut!, requestId: CommandId.make("guest-real-rescue") },
+      access,
+    );
+    assert.isTrue(yield* rescue.runOne());
+    const realRescueItemId = TurnItemId.make(`context-rescue:${realReceipt.id}`);
     assert.equal(
       (yield* guestShares.item(session, rescueItemId).pipe(Effect.flip)).reason,
+      "unavailable",
+    );
+    assert.equal(
+      (yield* guestShares.item(session, realRescueItemId).pipe(Effect.flip)).reason,
       "unavailable",
     );
 
     const events = yield* guestShares.stream(session);
     const updatedThread = yield* projections.getThread(threadId);
+    const updatedPts = (yield* projections.getThreadRecords(threadId, ["providerThreads"]))
+      .providerThreads;
+    const retiredPt = updatedPts.find((pt) => pt.contextRescueRetired === true);
+    assert.isDefined(retiredPt);
     const liveRescueItemId = TurnItemId.make("context-rescue:guest-live");
     yield* sink.write({
       events: [
@@ -391,6 +497,13 @@ it.effect("omits context rescue metadata and denies direct guest item access", (
           payload: { ...updatedThread, pinnedAt: now },
         },
         {
+          id: EventId.make("guest-live-retired-pt"),
+          type: "provider-thread.updated",
+          threadId,
+          occurredAt: now,
+          payload: retiredPt!,
+        },
+        {
           id: EventId.make("guest-live-rescue-item"),
           type: "turn-item.updated",
           threadId,
@@ -416,6 +529,30 @@ it.effect("omits context rescue metadata and denies direct guest item access", (
         },
       ],
     });
+    // Exercise paginated guestShares.history() before closing the share.
+    const [, opening] = Array.from(
+      yield* Stream.runCollect(Stream.take(yield* guestShares.stream(session), 2)),
+    );
+    if (opening?.type !== "thread" || opening.item.kind !== "snapshot") {
+      return assert.fail("Expected opening snapshot for history check.");
+    }
+    let cursor = opening.item.historyCursor ?? null;
+    assert.isNotNull(cursor);
+    const historyItemIds: Array<string> = [];
+    while (cursor !== null) {
+      const page: OrchestrationV2ThreadHistoryPage = yield* guestShares.history(session, cursor);
+      const serializedPage = JSON.stringify(page);
+      assert.notInclude(serializedPage, secretSoftInput);
+      assert.notInclude(serializedPage, secretSeedPayload);
+      assert.notInclude(serializedPage, rescueItemId);
+      assert.notInclude(serializedPage, realRescueItemId);
+      historyItemIds.push(...page.items.map((row) => row.item.id));
+      cursor = page.hasMoreHistory ? page.nextCursor : null;
+    }
+    assert.include(historyItemIds, "guest-history-item-0");
+    assert.notInclude(historyItemIds, rescueItemId);
+    assert.notInclude(historyItemIds, realRescueItemId);
+
     yield* orchestrator.dispatch({
       type: "thread.guest-share.close",
       commandId: CommandId.make("close-after-rescue-live"),
@@ -430,16 +567,31 @@ it.effect("omits context rescue metadata and denies direct guest item access", (
     assert.isUndefined(snapshot.item.projection.thread.contextRescueOrder);
     assert.isUndefined(snapshot.item.projection.thread.contextRescueOrderRevision);
     assert.isUndefined(snapshot.item.projection.thread.contextRescueBoundaryOrdinal);
+    for (const pt of snapshot.item.projection.providerThreads) {
+      assert.isUndefined(pt.contextRescueRetired);
+    }
+    const serializedSnapshot = JSON.stringify(snapshot.item.projection);
+    assert.notInclude(serializedSnapshot, secretSoftInput);
+    assert.notInclude(serializedSnapshot, secretSeedPayload);
+    assert.notInclude(serializedSnapshot, "contextRescueRetired");
     assert.notInclude(
       snapshot.item.projection.turnItems.map((item) => item.id),
       rescueItemId,
     );
     assert.notInclude(
+      snapshot.item.projection.turnItems.map((item) => item.id),
+      realRescueItemId,
+    );
+    assert.notInclude(
       snapshot.item.projection.visibleTurnItems.map(({ item }) => item.id),
       rescueItemId,
     );
+    assert.notInclude(
+      snapshot.item.projection.visibleTurnItems.map(({ item }) => item.id),
+      realRescueItemId,
+    );
     const liveEvents = received.slice(2, -1);
-    assert.isAtLeast(liveEvents.length, 4);
+    assert.isAtLeast(liveEvents.length, 5);
     for (const item of liveEvents) {
       if (item.type !== "thread" || item.item.kind !== "event") continue;
       const serialized = JSON.stringify(item.item.event);
@@ -447,18 +599,61 @@ it.effect("omits context rescue metadata and denies direct guest item access", (
       assert.notInclude(serialized, "contextRescueBoundaryOrdinal");
       assert.notInclude(serialized, "contextRescueRetired");
       assert.notInclude(serialized, liveRescueItemId);
+      assert.notInclude(serialized, realRescueItemId);
+      assert.notInclude(serialized, secretSoftInput);
+      assert.notInclude(serialized, secretSeedPayload);
     }
   }).pipe(
     Effect.provide(
       Layer.fresh(
-        GuestShareService.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              ServerSettings.layerTest({ guestSharingEnabled: true }),
-              layerProviders,
-              layerConnect,
-              ServerSecretStore.layer,
-              DocumentText.layer,
+        Layer.mergeAll(
+          GuestShareService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ServerSettings.layerTest({ guestSharingEnabled: true }),
+                layerProviders,
+                layerConnect,
+                ServerSecretStore.layer,
+                DocumentText.layer,
+              ),
+            ),
+          ),
+          ContextRescueService.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ContextRescueStore.layer,
+                ProviderAdapterRegistry.layerFromAdapters([adapter]),
+                ThreadCommandExecutor.layer,
+                ServerSettings.layerTest({ guestSharingEnabled: true }),
+                Layer.succeed(ContextRescueService.ContextRescueMethods, {
+                  plan: ({ order }) =>
+                    Effect.succeed(
+                      order.map((method) => ({
+                        candidate: {
+                          method,
+                          disposition: method === "soft" ? "available" : "unavailable",
+                        },
+                        ...(method === "soft"
+                          ? { inputText: "SECRET_SOFT_INPUT_TEXT_GUEST_MUST_NOT_SEE" }
+                          : {}),
+                      })),
+                    ),
+                  prepare: ({ plan, issue }) =>
+                    issue(
+                      Effect.succeed({
+                        type: "accepted" as const,
+                        value: {
+                          method: plan.candidate.method,
+                          format: "text" as const,
+                          payload: "SECRET_RESCUE_SEED_PAYLOAD_GUEST_MUST_NOT_SEE",
+                          digest: contextRescueJsonDigest(
+                            "SECRET_RESCUE_SEED_PAYLOAD_GUEST_MUST_NOT_SEE",
+                          ),
+                        },
+                      }),
+                    ),
+                }),
+              ),
             ),
           ),
         ),
