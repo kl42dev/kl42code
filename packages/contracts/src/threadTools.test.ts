@@ -386,10 +386,15 @@ describe("shared Tools fixtures", () => {
     );
   });
 
-  it("preserves both revision samples on the same attachment", () => {
+  it("preserves the same attachment across revisions and retires old list evidence", () => {
     const { previous, current } = threadToolsRevisionFixture;
     expect(current.key.attachmentGeneration).toBe(previous.key.attachmentGeneration);
     expect(decodeSnapshot(encodeSnapshot(previous.snapshot)).policy.revision).toBe(0);
-    expect(decodeSnapshot(encodeSnapshot(current.snapshot)).policy.revision).toBe(2);
+    const newer = decodeSnapshot(encodeSnapshot(current.snapshot));
+    expect(newer.policy.revision).toBe(2);
+    expect(newer.catalog).toEqual({ mode: "unknown", model: "unconfirmed", provenance: "unknown" });
+    expect(
+      newer.groups.flatMap((group) => group.tools.map((tool) => tool.serverListEvidence)),
+    ).toEqual(["unknown", "unknown"]);
   });
 });

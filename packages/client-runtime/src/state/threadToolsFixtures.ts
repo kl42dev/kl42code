@@ -173,6 +173,7 @@ const unknownCapabilities = {
   devices: "unknown",
   backgroundWait: "unknown",
 } as const;
+const unknownCatalog = { mode: "unknown", provenance: "unknown", model: "unconfirmed" } as const;
 const summary = {
   version: 1,
   revision: 2,
@@ -182,6 +183,7 @@ const summary = {
 } as const satisfies ToolkitPolicySummary;
 const revisionTwo = {
   ...ownerWarm,
+  sampledAt: sampledAt + 1,
   policy: {
     ...ownerWarm.policy,
     revision: summary.revision,
@@ -189,7 +191,16 @@ const revisionTwo = {
     unknownOffCount: summary.unknownOffCount,
     restrictedWork: summary.restrictedWork,
   },
-  groups: [{ ...ownerWarm.groups[0], choice: "off" }, ownerWarm.groups[1]],
+  catalog: unknownCatalog,
+  groups: ownerWarm.groups.map((group) => ({
+    ...group,
+    choice: group.id === "browser" ? "off" : group.choice,
+    tools: group.tools.map(({ callGate: _, ...tool }) => ({
+      ...tool,
+      protocolListing: "unknown",
+      serverListEvidence: "unknown",
+    })),
+  })),
 } as const satisfies ThreadToolsSnapshot;
 
 export const threadToolsReadFixtures = {
@@ -206,6 +217,7 @@ export const threadToolsReadFixtures = {
       status: "ready",
       snapshot: {
         ...ownerWarm,
+        attachmentGeneration: 5,
         attachment: {
           state: "unattached",
           issued: unknownCapabilities,
@@ -213,7 +225,7 @@ export const threadToolsReadFixtures = {
         },
         forge: { state: "unknown" },
         deviceReadiness: "unknown",
-        catalog: { mode: "unknown", provenance: "unknown", model: "unconfirmed" },
+        catalog: unknownCatalog,
         groups: ownerWarm.groups.map((group) => ({
           ...group,
           tools: group.tools.map(({ callGate: _, ...tool }) => ({
