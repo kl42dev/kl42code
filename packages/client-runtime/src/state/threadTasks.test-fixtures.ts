@@ -41,8 +41,11 @@ export const threadTasksFixtureKeys = {
   unrelatedRequest: key(11),
   nativeChild: key(13),
   ompNativeChild: key(14),
+  ompReadOnlyNativeChild: key(15),
 } as const;
 const k = threadTasksFixtureKeys;
+const ompChild = { kind: "subagent", taskId: NodeId.make("omp-native-child") } as const;
+const ompReadOnlyChild = { kind: "subagent", taskId: NodeId.make("omp-read-only-child") } as const;
 
 const readOnly = { kind: "readOnly", reason: "read_only" } as const;
 const queue = { kind: "queue", control: readOnly } as const;
@@ -143,7 +146,17 @@ const rows: ReadonlyArray<ThreadTasksRowV1> = [
     status: "running",
     title: "Native research child",
     control: { kind: "readOnly", reason: "provider_unsupported" },
-    navigation: { kind: "subagent", taskId: NodeId.make("native-child") },
+    subagent: { kind: "subagent", taskId: NodeId.make("native-child") },
+  },
+  {
+    key: k.ompReadOnlyNativeChild,
+    kind: "native",
+    work: "subagent",
+    status: "running",
+    title: "OMP child for inspection",
+    control: { kind: "readOnly", reason: "unproven_binding" },
+    subagent: ompReadOnlyChild,
+    navigation: ompReadOnlyChild,
   },
   {
     key: k.ompNativeChild,
@@ -152,11 +165,12 @@ const rows: ReadonlyArray<ThreadTasksRowV1> = [
     status: "running",
     title: "OMP native child",
     disposesNestedWork: true,
-    navigation: { kind: "subagent", taskId: NodeId.make("omp-native-child") },
+    subagent: ompChild,
+    navigation: ompChild,
     control: {
       kind: "row",
       action: "stopNativeChild",
-      locator: { kind: "subagent", taskId: NodeId.make("omp-native-child") },
+      locator: ompChild,
       expectedGeneration: key(103),
     },
   },
@@ -260,13 +274,20 @@ function cut(input: {
   };
 }
 
+const readOnlyRows = (rows: ReadonlyArray<ThreadTasksRowV1>): ReadonlyArray<ThreadTasksRowV1> =>
+  rows.map(({ navigation, ...row }) => ({
+    ...row,
+    control: readOnly,
+    ...(navigation === undefined || navigation.kind === "subagent" ? {} : { navigation }),
+  }));
+
 const teamRows = rows.filter((row) => row.kind !== "schedule" && row.sourceKey !== k.child);
 export const threadTasksFixtures = {
   local: cut({ owner, mode: "direct", rows, sources, receipts, stopAll }),
   linked: cut({
     owner: linkedOwner,
     mode: "linked",
-    rows: rows.map((row) => ({ ...row, control: readOnly })),
+    rows: readOnlyRows(rows),
     sources,
     receipts,
   }),
@@ -281,7 +302,7 @@ export const threadTasksFixtures = {
   teamHostViewer: cut({
     owner,
     mode: "direct",
-    rows: teamRows.map((row) => ({ ...row, control: readOnly })),
+    rows: readOnlyRows(teamRows),
     sources: [sources[1], withheldSchedules],
     receipts,
   }),

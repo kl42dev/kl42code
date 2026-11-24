@@ -1,6 +1,11 @@
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
-import { ThreadTaskStopPageV1, ThreadTasksFrameV1 } from "@t3tools/contracts";
+import {
+  OrchestrationV2GetNativeChildWorkInput,
+  SubscribeThreadTasksInputV1,
+  ThreadTaskStopPageV1,
+  ThreadTasksFrameV1,
+} from "@t3tools/contracts";
 import {
   initialThreadTasksState,
   reduceThreadTasks,
@@ -17,6 +22,8 @@ const encodeFrame = Schema.encodeSync(ThreadTasksFrameV1);
 const decodeFrame = Schema.decodeSync(ThreadTasksFrameV1);
 const encodePage = Schema.encodeSync(ThreadTaskStopPageV1);
 const decodePage = Schema.decodeSync(ThreadTaskStopPageV1);
+const decodeSubscription = Schema.decodeSync(SubscribeThreadTasksInputV1);
+const decodeNativeChildWorkInput = Schema.decodeSync(OrchestrationV2GetNativeChildWorkInput);
 const local = fixtures.local;
 
 const open = (fixture = local, connectionId = "first") =>
@@ -204,10 +211,55 @@ describe("Thread Tasks cuts", () => {
     const targeted = read(fixtures.targeted);
     expect(selectThreadTaskAction(targeted, keys.held)).not.toBeNull();
     expect(selectThreadTaskAction(targeted, keys.nativeChild)).toBeNull();
-    expect(
-      selectThreadTasks(targeted).rows.find((row) => row.key === keys.nativeChild)?.navigation,
-    ).toEqual({ kind: "subagent", taskId: "native-child" });
+    const target = decodeSubscription({
+      threadId: fixtures.targeted.owner.threadId,
+      targets: [{ kind: "subagent", taskId: "native-child" }],
+    });
+    const nonOmp = selectThreadTasks(targeted).rows.find((row) => row.key === keys.nativeChild);
+    expect(nonOmp).toMatchObject({
+      subagent: target.targets?.[0],
+      control: { kind: "readOnly", reason: "provider_unsupported" },
+    });
+    expect(nonOmp).not.toHaveProperty("navigation");
     expect(selectThreadTasks(targeted).stopAll).toBeNull();
+  });
+
+  it.each([
+    { audience: "ordinary direct", fixture: local },
+    { audience: "Team Host trusted operator", fixture: fixtures.teamHost },
+  ])("offers a read-only OMP inspection for $audience without an exact Stop", ({ fixture }) => {
+    const state = read(fixture);
+    const child = selectThreadTasks(state).rows.find(
+      (row) =>
+        row.kind === "native" &&
+        row.control.kind === "readOnly" &&
+        row.navigation?.kind === "subagent",
+    );
+    const navigation = child?.navigation;
+    const input = decodeNativeChildWorkInput({
+      threadId: fixture.owner.threadId,
+      ...(navigation?.kind === "subagent" ? { subagentId: navigation.taskId } : {}),
+    });
+    expect(input).toEqual({ threadId: "thread", subagentId: "omp-read-only-child" });
+    expect(selectThreadTaskAction(state, child!.key)).toBeNull();
+    expect(selectThreadTaskAction(state, keys.ompNativeChild)?.selection.action).toBe(
+      "stopNativeChild",
+    );
+  });
+
+  it.each([
+    { audience: "linked", fixture: fixtures.linked },
+    { audience: "Team Host viewer", fixture: fixtures.teamHostViewer },
+  ])("keeps OMP child identity without an unsupported inspection for $audience", ({ fixture }) => {
+    const rows = selectThreadTasks(read(fixture)).rows;
+    expect(rows.some((row) => row.navigation?.kind === "subagent")).toBe(false);
+    expect(rows).toContainEqual(
+      expect.objectContaining({
+        kind: "native",
+        subagent: { kind: "subagent", taskId: "omp-read-only-child" },
+        control: { kind: "readOnly", reason: "read_only" },
+      }),
+    );
   });
 
   it("retains stale and unsupported typed outcomes after their inventory rows are gone", () => {

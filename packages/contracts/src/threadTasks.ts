@@ -424,6 +424,8 @@ const rowFields = {
   ),
 };
 const activeItemStatus = Schema.Literals(["pending", "running", "waiting"]);
+// Targeted cuts correlate this locator independently of inspection access.
+const subagentIdentity = Schema.optionalKey(SubagentLocator);
 
 export const ThreadTasksRowV1 = Schema.Union([
   Schema.Struct({
@@ -471,6 +473,7 @@ export const ThreadTasksRowV1 = Schema.Union([
     kind: Schema.Literal("native"),
     work: Schema.Literals(["subagent", "workflow"]),
     status: activeItemStatus,
+    subagent: subagentIdentity,
     phase: Schema.optionalKey(title),
     disposesNestedWork: Schema.optionalKey(Schema.Literal(true)),
   }),
@@ -482,6 +485,7 @@ export const ThreadTasksRowV1 = Schema.Union([
   Schema.Struct({
     ...rowFields,
     kind: Schema.Literal("delegate"),
+    subagent: subagentIdentity,
     parentKey: Schema.optionalKey(ThreadTaskKey),
     status: Schema.Literals(["queued", "starting", "running", "waiting", "owedStop", "unknown"]),
   }),
