@@ -104,7 +104,7 @@ describe("Muse item presentation", () => {
         {
           url: "https://nodejs.org/en/about",
           snippet:
-            "<html><body>About Node.js\n[image omitted]\n[image omitted]\nInstallation guide</body></html>",
+            "<html><body>About Node.js\n[image omitted]\n<svg><desc>Icon</desc></svg>\nInstallation guide</body></html>",
         },
       ],
     });

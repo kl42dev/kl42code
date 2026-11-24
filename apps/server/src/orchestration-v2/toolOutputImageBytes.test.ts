@@ -531,66 +531,69 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
   });
 
   it.each([
-    ["<html><SVG><RECT/></SVG></html>", "<html>[image omitted]</html>"],
-    ['<?xml version="1.0"?><svg/>', '<?xml version="1.0"?>[image omitted]'],
     [
-      '<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg><rect/></svg>',
-      '<?xml version="1.0"?><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">[image omitted]',
-    ],
-    ["<!-- cached -->\n<!doctype html><svg/>", "<!-- cached -->\n<!doctype html>[image omitted]"],
-    [
-      "<html><p>Use <svg when drawing.</p><svg><rect/></svg><p>Keep</p></html>",
-      "<html><p>Use <svg when drawing.</p>[image omitted]<p>Keep</p></html>",
-    ],
-    ['data:image/svg+xml,<svg aria-label="What\'s new"><rect/></svg>', "[image omitted]"],
-    [
-      "data:image/svg+xml,<svg style=\"font-family: 'Inter', sans-serif\"><text>hello</text></svg>",
-      "[image omitted]",
+      "split SVG string literals across lines",
+      '```js\nconst start = "data:image/svg+xml,<svg>";\nconst end = "</svg>";\n```',
+      '```js\nconst start = "data:image/svg+xml,<svg>";\nconst end = "</svg>";\n```',
     ],
     [
-      "See (data:image/svg+xml,<svg><text>(2026)</text></svg>) for details.",
-      "See ([image omitted]) for details.",
+      "inline SVG in fetched HTML",
+      "<html><body><svg><rect/></svg><p>Keep</p></body></html>",
+      "<html><body><svg><rect/></svg><p>Keep</p></body></html>",
     ],
     [
-      "Image (data:image/svg+xml,<svg><rect transform='rotate(45)'/></svg>)",
-      "Image ([image omitted])",
+      "inline SVG alongside an encoded data URL in fetched HTML",
+      `<html><svg><rect/></svg><img src="data:image/png;base64,${PNG_FIXTURE}"></html>`,
+      '<html><svg><rect/></svg><img src="[image omitted]"></html>',
     ],
     [
-      "<p>Don't miss <img src=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg'><rect width='10'/></svg>\"></p>",
-      '<p>Don\'t miss <img src="[image omitted]"></p>',
+      "percent-encoded SVG data URL in a fetched page",
+      "Icon: data:image/svg+xml,%3Csvg%2F%3E",
+      "Icon: [image omitted]",
     ],
     [
-      'data:image/svg+xml,<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg><rect/></svg>',
-      "[image omitted]",
+      "unencoded SVG data URL in a fetched page",
+      'See <img src="data:image/svg+xml,<svg><rect/></svg>"> for details.',
+      'See <img src="data:image/svg+xml,<svg><rect/></svg>"> for details.',
     ],
-    ["data:image/svg+xml,<!-- icon --><svg><rect/></svg>", "[image omitted]"],
-    ["data:image/svg+xml,<SVG><RECT/></SVG>", "[image omitted]"],
-    ["data:image/svg+xml,<svg><rect/>", "data:image/svg+xml,<svg><rect/>"],
-    [
-      '<!DOCTYPE svg [<!ENTITY label "Hello">]><svg><text>&label;</text></svg>',
-      '<!DOCTYPE svg [<!ENTITY label "Hello">]><svg><text>&label;</text></svg>',
-    ],
-    [
-      "data:image/svg+xml,<!DOCTYPE svg []><svg><rect/></svg>",
-      "data:image/svg+xml,<!DOCTYPE svg []><svg><rect/></svg>",
-    ],
-  ])("strips inline SVG from a fetched page: %s", (input, expected) => {
+  ])("handles %s in boundProviderWebSnippet", (_label, input, expected) => {
     expect(boundProviderWebSnippet(input)).toBe(expected);
   });
 
-  it("strips unencoded SVG in web display titles and omits tainted web URLs", () => {
-    const svgUrl = 'data:image/svg+xml,<svg aria-label="What\'s new"><rect/></svg>';
-    expect(
-      stripProviderWebDisplay({
-        title: `Fetch ${svgUrl}`,
-        patterns: [`find ${svgUrl}`],
-        results: [{ url: svgUrl, title: `Hit ${svgUrl}`, snippet: `Body ${svgUrl}` }],
-      }),
-    ).toEqual({
-      title: "Fetch [image omitted]",
-      patterns: ["find [image omitted]"],
-      results: [{ title: "Hit [image omitted]", snippet: "Body [image omitted]" }],
+  it("keeps unencoded SVG in web displays while bounding oversized pages and stripping encoded data URLs", () => {
+    const encodedPng = `data:image/png;base64,${PNG_FIXTURE}`;
+    const encodedSvg = "data:image/svg+xml,%3Csvg%2F%3E";
+    const literalQuery = "<svg><rect/></svg> viewBox example";
+    const hugeInlineSvgPage = `<html><svg><path d="${"M0 0".repeat(3_000)}"/></svg></html>`;
+    const display = stripProviderWebDisplay({
+      title: `Search ${literalQuery} ${encodedPng}`,
+      patterns: [literalQuery, `find ${encodedSvg}`],
+      results: [
+        {
+          url: encodedPng,
+          title: `Hit ${encodedSvg}`,
+          snippet: `Body ${encodedPng}`,
+        },
+        {
+          url: "https://example.test/svg",
+          title: `Guide ${literalQuery}`,
+          snippet: hugeInlineSvgPage,
+        },
+      ],
     });
+    expect(display.title).toBe(`Search ${literalQuery} [image omitted]`);
+    expect(display.patterns).toEqual([literalQuery, "find [image omitted]"]);
+    expect(display.results?.[0]).toEqual({
+      title: "Hit [image omitted]",
+      snippet: "Body [image omitted]",
+    });
+    expect(display.results?.[1]?.url).toBe("https://example.test/svg");
+    expect(display.results?.[1]?.title).toBe(`Guide ${literalQuery}`);
+    expect(display.results?.[1]?.snippet?.startsWith('<html><svg><path d="M0 0')).toBe(true);
+    expect(display.results?.[1]?.snippet?.length).toBeLessThanOrEqual(8_000);
+    expect(display.results?.[1]?.snippet).toContain(
+      `\n[data omitted] (${Buffer.byteLength(hugeInlineSvgPage)} bytes)`,
+    );
   });
 
   it.each([

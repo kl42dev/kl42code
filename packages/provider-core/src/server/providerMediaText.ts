@@ -16,31 +16,7 @@ const TEXT_TOKEN = new RegExp(
     .source + IMAGE_URL_PARAMETERS,
   "gi",
 );
-const PAGE_TEXT_TOKEN = new RegExp(TEXT_TOKEN.source + /|<svg(?=[\s/>])/.source, "gi");
-const PAGE_MARKUP =
-  /\s*<(?:!doctype\s+(?:html\b|svg(?:[\t\r\n ][^<>[]*)?>)|(?:html|head|body|svg)\b)/iy;
-const PAGE_PREAMBLE = /\s*(<!--|<\?xml\b)/iy;
-
-function isPageMarkup(value: string): boolean {
-  let index = 0;
-  for (;;) {
-    PAGE_PREAMBLE.lastIndex = index;
-    const prefix = PAGE_PREAMBLE.exec(value);
-    if (prefix === null) break;
-    const closer = prefix[1] === "<!--" ? "-->" : "?>";
-    const end = value.indexOf(closer, PAGE_PREAMBLE.lastIndex);
-    if (end === -1) return false;
-    index = end + closer.length;
-  }
-  PAGE_MARKUP.lastIndex = index;
-  return PAGE_MARKUP.test(value);
-}
-const RAW_SVG_HEADER = /^data:image\\?\/svg\+xml[;,]/i;
 const SVG_START = /[\t\r\n \ufeff]*(?=<(?:svg\b|\?xml\b|!--|!doctype\s+svg\b))/iy;
-const NEXT_RAW_SVG_URL = new RegExp(
-  /data:image\\?\/svg\+xml/.source + IMAGE_URL_PARAMETERS + SVG_START.source,
-  "gi",
-);
 const IMAGE_URL_START = /data:image\\?\//iy;
 const URL_BODY = /(?:[a-z0-9+/_=~&$#@*-]|%[0-9a-f]{2}|\.(?=[a-z0-9+/_=~&$#@*-]|%[0-9a-f]{2}))+/iy;
 
@@ -66,65 +42,31 @@ export function scanProviderMediaText(
   value: string,
   budget: ProviderMediaTextBudget,
   inspectedUntil = 0,
-  webSnippet = false,
 ): string | undefined {
   // String length is the ASCII cost; the same token scan counts any extra UTF-8 bytes.
   if (value.length > budget.remainingBytes) return undefined;
   budget.remainingBytes -= value.length;
-  const token = webSnippet ? PAGE_TEXT_TOKEN : TEXT_TOKEN;
-  token.lastIndex = inspectedUntil;
+  TEXT_TOKEN.lastIndex = inspectedUntil;
   let segments: string[] | undefined;
   let copiedUntil = 0;
-  let pageMarkup: boolean | undefined;
-  let nestedSvgEnds: Map<number, number | undefined> | undefined;
-  for (let match = token.exec(value); match !== null; match = token.exec(value)) {
+  for (let match = TEXT_TOKEN.exec(value); match !== null; match = TEXT_TOKEN.exec(value)) {
     if (match[0].charCodeAt(0) > 0x7f) {
       budget.remainingBytes -= extraUtf8Bytes(match[0].codePointAt(0)!);
     } else {
-      const bodyStart = token.lastIndex;
-      const inlineMarkup = match[0].charCodeAt(0) === 60;
-      let end: number | undefined;
-      if (inlineMarkup) {
-        pageMarkup ??= isPageMarkup(value);
-        if (pageMarkup) {
-          nestedSvgEnds ??= new Map();
-          if (nestedSvgEnds.has(match.index)) {
-            end = nestedSvgEnds.get(match.index);
-            nestedSvgEnds.delete(match.index);
-          } else {
-            nestedSvgEnds.clear();
-            end = rawSvgEnd(value, match.index, value.length, nestedSvgEnds);
-          }
+      const bodyStart = TEXT_TOKEN.lastIndex;
+      IMAGE_URL_START.lastIndex = bodyStart;
+      if (!IMAGE_URL_START.test(value)) {
+        URL_BODY.lastIndex = bodyStart;
+        if (URL_BODY.exec(value) !== null) {
+          const end = URL_BODY.lastIndex;
+          TEXT_TOKEN.lastIndex = end;
+          segments ??= [];
+          segments.push(
+            value.slice(copiedUntil, match.index),
+            end - match.index < IMAGE_OMITTED.length ? "[image]" : IMAGE_OMITTED,
+          );
+          copiedUntil = end;
         }
-      } else {
-        if (webSnippet && RAW_SVG_HEADER.test(match[0])) {
-          SVG_START.lastIndex = bodyStart;
-          if (SVG_START.test(value)) {
-            NEXT_RAW_SVG_URL.lastIndex = SVG_START.lastIndex;
-            const limit = NEXT_RAW_SVG_URL.exec(value)?.index ?? value.length;
-            end = rawSvgEnd(value, SVG_START.lastIndex, limit);
-          }
-        }
-        if (end === undefined) {
-          IMAGE_URL_START.lastIndex = bodyStart;
-          if (!IMAGE_URL_START.test(value)) {
-            URL_BODY.lastIndex = bodyStart;
-            if (URL_BODY.exec(value) !== null) end = URL_BODY.lastIndex;
-          }
-        }
-      }
-      if (end !== undefined) {
-        if (inlineMarkup || (value.charCodeAt(end - 1) === 62 && end > bodyStart)) {
-          const markup = value.slice(inlineMarkup ? match.index : bodyStart, end);
-          budget.remainingBytes -= Buffer.byteLength(markup) - markup.length;
-        }
-        token.lastIndex = end;
-        segments ??= [];
-        segments.push(
-          value.slice(copiedUntil, match.index),
-          !inlineMarkup && end - match.index < IMAGE_OMITTED.length ? "[image]" : IMAGE_OMITTED,
-        );
-        copiedUntil = end;
       }
     }
     if (budget.remainingBytes < 0) {
@@ -186,7 +128,7 @@ function webSnippetGraphemeEnd(text: string, limit: number): number {
 
 export function boundProviderWebSnippet(value: string, budget = providerMediaTextBudget()): string {
   const availableBytes = budget.remainingBytes;
-  const text = scanProviderMediaText(value, budget, 0, true);
+  const text = scanProviderMediaText(value, budget);
   if (text === undefined) return `${PROVIDER_DATA_OMITTED} (at least ${value.length} bytes)`;
   if (text.length <= WEB_SNIPPET_MAX_CHARS) return text;
   // Clip after scrubbing, so the page limit never cuts through the original media body.
@@ -200,13 +142,12 @@ export function stripProviderWebDisplay(
   display: WebDisplay,
   budget = providerMediaTextBudget(),
 ): WebDisplay {
-  const cleanText = (value: string) =>
-    scanProviderMediaText(value, budget, 0, true) ?? PROVIDER_DATA_OMITTED;
+  const cleanText = (value: string) => stripProviderMediaText(value, budget);
   const title = display.title === null ? null : cleanText(display.title);
   const patterns = display.patterns?.map(cleanText);
   const results = display.results?.flatMap((result) => {
     const url =
-      result.url === undefined || scanProviderMediaText(result.url, budget, 0, true) !== result.url
+      result.url === undefined || scanProviderMediaText(result.url, budget) !== result.url
         ? undefined
         : result.url;
     const title = result.title === undefined ? undefined : cleanText(result.title);
