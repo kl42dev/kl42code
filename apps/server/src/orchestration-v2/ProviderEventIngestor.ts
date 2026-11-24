@@ -831,11 +831,16 @@ export const layer: Layer.Layer<
                     input.event.failure.class !== "usage_limit"
                   )
                     return;
-                  const instance = yield* instances.getInstance(input.providerInstanceId);
-                  if (!instance?.snapshot.refreshUsage) return;
-                  yield* instance.snapshot.refreshUsage.pipe(
-                    Effect.ignoreCause({ log: true }),
-                    Effect.forkIn(scope, { startImmediately: true }),
+                  yield* EventSink.runAfterPiDurableCommit(
+                    eventSink,
+                    Effect.gen(function* () {
+                      const instance = yield* instances.getInstance(input.providerInstanceId);
+                      if (!instance?.snapshot.refreshUsage) return;
+                      yield* instance.snapshot.refreshUsage.pipe(
+                        Effect.ignoreCause({ log: true }),
+                        Effect.forkIn(scope, { startImmediately: true }),
+                      );
+                    }),
                   );
                 }),
               ),
@@ -894,7 +899,7 @@ export const layer: Layer.Layer<
                 Effect.gen(function* () {
                   if (storedEvents.length === 0 || input.event.type !== "provider_turn.updated")
                     return;
-                  const providerTurn = input.event.providerTurn;
+                  const { driver, providerTurn } = input.event;
                   if (
                     providerTurn.status !== "completed" &&
                     providerTurn.status !== "failed" &&
@@ -902,20 +907,25 @@ export const layer: Layer.Layer<
                     providerTurn.status !== "cancelled"
                   )
                     return;
-                  const key = `${input.providerInstanceId}:${providerTurn.id}`;
-                  if (completedTurnAnalytics.has(key)) return;
-                  completedTurnAnalytics.add(key);
-                  if (completedTurnAnalytics.size > 4096) {
-                    const oldest = completedTurnAnalytics.values().next().value;
-                    if (oldest !== undefined) completedTurnAnalytics.delete(oldest);
-                  }
-                  yield* analytics.turnCompleted({
-                    driver: input.event.driver,
-                    providerTurn,
-                    ...(input.analyticsContext === undefined
-                      ? {}
-                      : { context: input.analyticsContext }),
-                  });
+                  yield* EventSink.runAfterPiDurableCommit(
+                    eventSink,
+                    Effect.gen(function* () {
+                      const key = `${input.providerInstanceId}:${providerTurn.id}`;
+                      if (completedTurnAnalytics.has(key)) return;
+                      completedTurnAnalytics.add(key);
+                      if (completedTurnAnalytics.size > 4096) {
+                        const oldest = completedTurnAnalytics.values().next().value;
+                        if (oldest !== undefined) completedTurnAnalytics.delete(oldest);
+                      }
+                      yield* analytics.turnCompleted({
+                        driver,
+                        providerTurn,
+                        ...(input.analyticsContext === undefined
+                          ? {}
+                          : { context: input.analyticsContext }),
+                      });
+                    }),
+                  );
                 }),
               ),
               (effect) =>

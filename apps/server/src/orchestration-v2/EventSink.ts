@@ -90,6 +90,12 @@ export const InPiDurableUnit = Context.Reference<boolean>(
   "t3/orchestration-v2/EventSink/InPiDurableUnit",
   { defaultValue: () => false },
 );
+
+export function runAfterPiDurableCommit(sink: EventSinkV2Shape, work: Effect.Effect<void>) {
+  return Effect.flatMap(InPiDurableUnit, (inUnit) =>
+    inUnit ? sink.afterPiDurableCommit(work) : work,
+  );
+}
 const CurrentProviderBatch = Context.Reference<ProviderBatchPublication | undefined>(
   "t3/orchestration-v2/EventSink/CurrentProviderBatch",
   { defaultValue: () => undefined },

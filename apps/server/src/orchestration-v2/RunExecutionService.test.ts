@@ -3122,28 +3122,35 @@ it.effect("omits interrupt results and subagent cascade for a superseded attempt
   }),
 );
 
-it.effect("emits run_interrupt_result when superseded attempt still has a hard-stop request", () =>
-  Effect.gen(function* () {
-    const { written, observed } = yield* captureRootRunTermination({
-      key: "stop-then-steer-supersede",
-      shouldFinalizeRun: () => Effect.succeed(false),
-      hasUnpairedRunInterruptRequest: () => Effect.succeed(true),
-    });
-    assert.deepEqual(
-      written.map((item) => item.type),
-      ["run_interrupt_result"],
-    );
-    assert.deepEqual(observed, ["pull-requests-refreshed"]);
-    const ids = backgroundScenarioIds("stop-then-steer-supersede");
-    const expectedRequestId = yield* Effect.gen(function* () {
-      const idAllocator = yield* IdAllocator.IdAllocatorV2;
-      return idAllocator.derive.runSignalTurnItem({
-        runId: ids.runId,
-        signal: "interrupt-request",
+it.effect.each(["ordinary", "durable commit", "durable rollback"] as const)(
+  "emits an interrupt result for a superseded hard-stop request (%s)",
+  (boundary) =>
+    Effect.gen(function* () {
+      const { written, observed, observedBeforeCommit } = yield* captureRootRunTermination({
+        key: "stop-then-steer-supersede",
+        shouldFinalizeRun: () => Effect.succeed(false),
+        hasUnpairedRunInterruptRequest: () => Effect.succeed(true),
+        ...(boundary === "ordinary" ? {} : { durableBoundary: boundary }),
       });
-    }).pipe(Effect.provide(IdAllocator.layer));
-    assert.equal(written[0]?.parentItemId, expectedRequestId);
-  }),
+      assert.deepEqual(
+        written.map((item) => item.type),
+        ["run_interrupt_result"],
+      );
+      if (boundary !== "ordinary") assert.isEmpty(observedBeforeCommit);
+      assert.deepEqual(
+        observed,
+        boundary === "durable rollback" ? [] : ["pull-requests-refreshed"],
+      );
+      const ids = backgroundScenarioIds("stop-then-steer-supersede");
+      const expectedRequestId = yield* Effect.gen(function* () {
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        return idAllocator.derive.runSignalTurnItem({
+          runId: ids.runId,
+          signal: "interrupt-request",
+        });
+      }).pipe(Effect.provide(IdAllocator.layer));
+      assert.equal(written[0]?.parentItemId, expectedRequestId);
+    }),
 );
 
 it.effect("keeps a Stop that commits while a workspace handoff completes the run", () =>
@@ -4076,6 +4083,7 @@ function captureRootRunTermination(input: {
     error: RunExecutionService.RunExecutionServiceV2Error,
   ) => Effect.Effect<void>;
   readonly refreshAfterTurn?: Effect.Effect<void>;
+  readonly durableBoundary?: "durable commit" | "durable rollback";
   readonly onSubscriptionClose?: Effect.Effect<void>;
   readonly shouldStartProviderTurn?: RunExecutionService.RunExecutionServiceV2StartRootRunInput["shouldStartProviderTurn"];
   readonly appContext?: ReturnType<McpAppModelContext.McpAppModelContext["Service"]["forThread"]>;
@@ -4093,6 +4101,7 @@ function captureRootRunTermination(input: {
 }) {
   return Effect.gen(function* () {
     const ids = backgroundScenarioIds(input.key);
+    const afterCommit: Effect.Effect<void>[] = [];
     // The rows the provider's events stored, which the run reads back when its runtime is lost.
     const stored = {
       subagents: new Map<string, OrchestrationV2Subagent>(),
@@ -4154,6 +4163,10 @@ function captureRootRunTermination(input: {
           Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
           layerTurnItemPositionsTest,
           mockEventSink({
+            afterPiDurableCommit: (effect) =>
+              Effect.sync(() => {
+                afterCommit.push(effect);
+              }),
             write: (payload) =>
               Effect.gen(function* () {
                 for (const event of payload.events) {
@@ -4327,20 +4340,27 @@ function captureRootRunTermination(input: {
           },
         },
       });
-      yield* start.pipe(
-        Effect.catch((error) => input.onStartFailure?.(error) ?? Effect.fail(error)),
-      );
+      yield* (
+        input.durableBoundary === undefined
+          ? start
+          : start.pipe(Effect.provideService(EventSink.InPiDurableUnit, true))
+      ).pipe(Effect.catch((error) => input.onStartFailure?.(error) ?? Effect.fail(error)));
       yield* input.afterStart?.(ingestionDone) ?? Effect.void;
       yield* Deferred.await(ingestionDone);
       const activity = yield* PreviewAgentActivity.PreviewAgentActivity;
       return !(yield* activity.active(ids.threadId));
     }).pipe(Effect.provide(layerTest));
 
+    const observedBeforeCommit = yield* Ref.get(observed);
+    if (input.durableBoundary === "durable commit") {
+      yield* Effect.forEach(afterCommit, (effect) => effect, { discard: true });
+    }
     return {
       previewActivityEnded,
       written: yield* Ref.get(writtenItems),
       finalEvents: yield* Ref.get(finalEvents),
       observed: yield* Ref.get(observed),
+      observedBeforeCommit,
       submittedEffects: yield* Ref.get(submittedEffects),
       committedEffects: yield* Ref.get(committedEffects),
     };

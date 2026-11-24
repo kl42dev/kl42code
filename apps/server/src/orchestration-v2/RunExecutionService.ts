@@ -800,7 +800,7 @@ export const layer: Layer.Layer<
                   },
                 ],
               });
-              yield* input.refreshAfterTurn;
+              yield* EventSink.runAfterPiDurableCommit(eventSink, input.refreshAfterTurn);
             }
           }
           return false;
@@ -1060,9 +1060,7 @@ export const layer: Layer.Layer<
             childrenRunning: hasOpenSubagentProjection && cascadedSubagentEvents.length === 0,
           })
           .pipe(Effect.andThen(input.refreshAfterTurn));
-        yield* (yield* EventSink.InPiDurableUnit)
-          ? eventSink.afterPiDurableCommit(afterTurn)
-          : afterTurn;
+        yield* EventSink.runAfterPiDurableCommit(eventSink, afterTurn);
         return true;
       },
     );
