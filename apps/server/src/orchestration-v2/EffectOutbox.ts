@@ -497,9 +497,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           if (effects.length === 0) return;
           const now = yield* DateTime.now;
           const nowIso = DateTime.formatIso(now);
-          const persist = Effect.forEach(
-            effects,
-            (effect) => sql`
+          const persist = (effect: PendingOrchestrationEffectV2) => sql`
               INSERT INTO orchestration_v2_effect_outbox (
                 effect_id,
                 command_id,
@@ -525,44 +523,36 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 ${nowIso}
               )
               ON CONFLICT(effect_id) DO NOTHING
-            `,
-            { concurrency: 1, discard: true },
-          );
-          const protectedEffects = effects.filter(
+            `;
+          const needsReservations = effects.some(
             (effect) =>
               effect.request.type === "provider-turn.start" ||
               effect.piDurableDecision !== undefined,
           );
-          if (protectedEffects.length === 0) return yield* persist;
-          const withReservations = persist.pipe(
-            Effect.andThen(
-              Effect.forEach(
-                protectedEffects,
-                ({ id, threadId, request, piDurableDecision }) => {
-                  if (request.type === "provider-turn.start") {
-                    return PiDurableDeliveryStore.reserveStart({
-                      effectId: id,
-                      threadId,
-                      runId: request.runId,
-                    }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
-                  }
-                  if (
-                    request.type === "runtime-request.respond" &&
-                    piDurableDecision !== undefined
-                  ) {
-                    return PiDurableDeliveryStore.reserveDecision({
-                      effectId: id,
-                      threadId,
-                      requestId: request.requestId,
-                      decision: piDurableDecision,
-                    }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
-                  }
-                  return Effect.void;
-                },
-                { discard: true },
-              ),
-            ),
-          );
+          if (!needsReservations) return yield* Effect.forEach(effects, persist, { discard: true });
+          const withReservations = Effect.gen(function* () {
+            for (const effect of effects) {
+              const { id, threadId, request, piDurableDecision } = effect;
+              if (
+                request.type === "provider-turn.start" &&
+                (yield* PiDurableDeliveryStore.reserveStart({
+                  effectId: id,
+                  threadId,
+                  runId: request.runId,
+                }))
+              )
+                continue;
+              yield* persist(effect);
+              if (request.type === "runtime-request.respond" && piDurableDecision !== undefined) {
+                yield* PiDurableDeliveryStore.reserveDecision({
+                  effectId: id,
+                  threadId,
+                  requestId: request.requestId,
+                  decision: piDurableDecision,
+                });
+              }
+            }
+          }).pipe(Effect.provideService(SqlClient.SqlClient, sql));
           const transaction = yield* Effect.serviceOption(sql.transactionService);
           yield* Option.isSome(transaction)
             ? withReservations
