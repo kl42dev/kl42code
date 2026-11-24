@@ -394,4 +394,24 @@ describe("agentTools.logic", () => {
     );
     expect(describeToolsReadAnnouncement({ status: "collapsed" }, m)).toBeNull();
   });
+
+  it("handles codec-accepted out-of-range timestamps locally without throwing", () => {
+    const outOfRange = 8_640_000_000_000_001;
+    const decoded = decodeSnapshot({
+      ...threadToolsFutureDescriptorFixture.wire,
+      sampledAt: outOfRange,
+      forge: { state: "available", observedAt: outOfRange },
+      catalog: {
+        ...threadToolsFutureDescriptorFixture.wire.catalog,
+        listReturnedAt: outOfRange,
+      },
+    });
+
+    const view = presentDirectToolsSnapshot(decoded, "en", m);
+    expect(view.sampledAtLabel).toBe("Sample time unknown");
+    expect(view.forgeLabel).toBe("Available");
+    expect(view.catalogListTimeLabel).toBeNull();
+    expect(view.groups.map((group) => group.id)).toEqual(["browser", "devices"]);
+    expect(view.provider?.driverLabel).toBe("Claude Code");
+  });
 });

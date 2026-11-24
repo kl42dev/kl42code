@@ -292,15 +292,21 @@ const PLUGIN_STATE_LABELS = {
   unknown: msg("Unknown"),
 } as const satisfies Record<DirectProvider["extensions"]["plugins"][number]["state"], string>;
 
+const MAX_ECMA_TIME_MS = 8_640_000_000_000_000;
 const dateFormatters = new Map<string, Intl.DateTimeFormat>();
 
-function formatTimestamp(epochMs: number, locale: string): string {
+function tryFormatTimestamp(epochMs: number, locale: string): string | null {
+  if (!Number.isFinite(epochMs) || Math.abs(epochMs) > MAX_ECMA_TIME_MS) return null;
   let formatter = dateFormatters.get(locale);
   if (formatter === undefined) {
     formatter = new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" });
     dateFormatters.set(locale, formatter);
   }
-  return formatter.format(epochMs);
+  try {
+    return formatter.format(epochMs);
+  } catch {
+    return null;
+  }
 }
 
 export function shouldStackToolsRow(width: number, fontScale: number): boolean {
@@ -584,22 +590,34 @@ export function presentDirectToolsSnapshot(
   });
 
   const forgeState = resolve(FORGE_STATE_LABELS[snapshot.forge.state]);
-  const forgeLabel =
+  const forgeObservedTime =
     snapshot.forge.observedAt === undefined
+      ? null
+      : tryFormatTimestamp(snapshot.forge.observedAt, locale);
+  const forgeLabel =
+    forgeObservedTime === null
       ? forgeState
       : resolve(
           msg("{state} · Observed {time}", {
             state: forgeState,
-            time: formatTimestamp(snapshot.forge.observedAt, locale),
+            time: forgeObservedTime,
           }),
         );
+  const sampledTime = tryFormatTimestamp(snapshot.sampledAt, locale);
+  const catalogListTime =
+    snapshot.catalog.listReturnedAt === undefined
+      ? null
+      : tryFormatTimestamp(snapshot.catalog.listReturnedAt, locale);
 
   return {
-    sampledAtLabel: resolve(
-      msg("Sampled {time}", {
-        time: formatTimestamp(snapshot.sampledAt, locale),
-      }),
-    ),
+    sampledAtLabel:
+      sampledTime === null
+        ? resolve(msg("Sample time unknown"))
+        : resolve(
+            msg("Sampled {time}", {
+              time: sampledTime,
+            }),
+          ),
     policyReadOnlyNote: resolve(POLICY_EDIT_LABELS[snapshot.policy.edit]),
     policyUnavailable: snapshot.policy.edit === "unavailable",
     nativeChildNote:
@@ -620,11 +638,11 @@ export function presentDirectToolsSnapshot(
     catalogModeLabel: resolve(CATALOG_MODE_LABELS[snapshot.catalog.mode]),
     catalogProvenanceLabel: resolve(CATALOG_PROVENANCE_LABELS[snapshot.catalog.provenance]),
     catalogListTimeLabel:
-      snapshot.catalog.listReturnedAt === undefined
+      catalogListTime === null
         ? null
         : resolve(
             msg("List observed {time}", {
-              time: formatTimestamp(snapshot.catalog.listReturnedAt, locale),
+              time: catalogListTime,
             }),
           ),
     catalogCaution: resolve(THREAD_TOOLS_COPY.catalog_unconfirmed),
