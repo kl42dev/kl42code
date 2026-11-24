@@ -7308,6 +7308,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           // options, so the next turn re-applies it against the real ones.
           yield* Ref.set(activeSelection, null);
           yield* Ref.set(activeInteractionMode, null);
+          yield* Ref.set(configuredRuntimeMode, null);
           // A build snapshot saved before the adoption was seen holds the
           // provisional state; one saved by a deferred openSession
           // configuration already read the adopted options and stays.
@@ -7870,14 +7871,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           threadId: ThreadId | null,
           resumeSessionId?: string,
         ) {
-          if (resumeSessionId !== undefined) yield* Ref.set(loadingSessionId, resumeSessionId);
-          const startup = Effect.gen(function* () {
-            yield* spawnAcpRuntime(threadId, resumeSessionId);
-            yield* wireAcpRuntimeHandlers(runtime, yield* Ref.get(runtimeCallbackGeneration));
-            return yield* runtime.start();
-          });
-          return yield* (flavor.withRuntimeStartup?.(startup) ?? startup).pipe(
-            Effect.onError(() => Ref.set(loadingSessionId, null)),
+          return yield* Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function* () {
+              if (resumeSessionId !== undefined) yield* Ref.set(loadingSessionId, resumeSessionId);
+              const startup = Effect.gen(function* () {
+                yield* spawnAcpRuntime(threadId, resumeSessionId);
+                yield* wireAcpRuntimeHandlers(runtime, yield* Ref.get(runtimeCallbackGeneration));
+                return yield* runtime.start();
+              });
+              return yield* restore(flavor.withRuntimeStartup?.(startup) ?? startup).pipe(
+                Effect.onError(() => Ref.set(loadingSessionId, null)),
+              );
+            }),
           );
         });
 
@@ -8153,6 +8158,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const canLoadSession = started.initializeResult.agentCapabilities?.loadSession === true;
         const canResumeSession =
           started.initializeResult.agentCapabilities?.sessionCapabilities?.resume != null;
+        const commitActivatedSession = Effect.fnUntraced(function* (
+          activated: AcpSessionRuntime.AcpSessionRuntimeStartResult,
+          targetItemIdentityVersion: 2 | undefined,
+          deferWorkReset = false,
+        ) {
+          yield* Effect.uninterruptible(
+            Effect.gen(function* () {
+              itemIdentityVersion = targetItemIdentityVersion;
+              itemIdentityVersionBySessionId.set(activated.sessionId, targetItemIdentityVersion);
+              yield* Ref.set(activeSessionId, activated.sessionId);
+              yield* Ref.set(loadingSessionId, null);
+              yield* setActiveSessionSetup(activated, deferWorkReset);
+              yield* Ref.set(activeSelection, null);
+              yield* Ref.set(activeInteractionMode, null);
+              yield* Ref.set(configuredRuntimeMode, null);
+            }),
+          );
+        });
         const activateSession = Effect.fnUntraced(function* (
           sessionId: string,
           threadId: ThreadId | null,
@@ -8166,19 +8189,105 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const mcpContext = yield* readMcpContext(threadId);
           const activationOptions = acpMcpActivation(mcpContext);
           prepareTerminalEnvironment(mcpContext, sessionId);
-          yield* Ref.set(loadingSessionId, sessionId);
-          const activated = yield* Effect.gen(function* () {
-            return canLoadSession
-              ? yield* runtime.loadSession(sessionId, activationOptions)
-              : canResumeSession
-                ? yield* runtime.resumeSession(sessionId, activationOptions)
-                : yield* new ProviderAdapter.ProviderAdapterProtocolError({
-                    driver,
-                    detail: `ACP driver cannot load or resume session ${sessionId}`,
-                  });
-          }).pipe(Effect.onError(() => Ref.set(loadingSessionId, null)));
-          rememberTerminalEnvironment(activated.sessionId, yield* readMcpContext(threadId));
-          return activated;
+          return yield* Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function* () {
+              yield* Ref.set(loadingSessionId, sessionId);
+              return yield* restore(
+                Effect.gen(function* () {
+                  const activated = canLoadSession
+                    ? yield* runtime.loadSession(sessionId, activationOptions)
+                    : canResumeSession
+                      ? yield* runtime.resumeSession(sessionId, activationOptions)
+                      : yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                          driver,
+                          detail: `ACP driver cannot load or resume session ${sessionId}`,
+                        });
+                  rememberTerminalEnvironment(activated.sessionId, yield* readMcpContext(threadId));
+                  return activated;
+                }),
+              ).pipe(Effect.onError(() => Ref.set(loadingSessionId, null)));
+            }),
+          );
+        });
+        const activateAndCommitSession = Effect.fnUntraced(function* (activation: {
+          readonly sessionId: string;
+          readonly threadId: ThreadId | null;
+          readonly targetItemIdentityVersion: 2 | undefined;
+          readonly deferWorkReset?: boolean;
+          readonly provisionalPolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+          readonly loadOnly?: boolean;
+        }) {
+          const previousItemIdentityVersion = itemIdentityVersion;
+          return yield* Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function* () {
+              const previousProvisional = provisionalRuntimePolicy;
+              if (activation.provisionalPolicy !== undefined) {
+                provisionalRuntimePolicy = {
+                  sessionId: activation.sessionId,
+                  policy: activation.provisionalPolicy,
+                };
+              }
+              itemIdentityVersion = activation.targetItemIdentityVersion;
+              let committed = false;
+              return yield* restore(
+                Effect.gen(function* () {
+                  if (!activation.loadOnly) {
+                    const initialFailure = yield* Ref.modify(
+                      initialSessionActivationFailure,
+                      (failure) =>
+                        failure?.sessionId === activation.sessionId
+                          ? [failure.error, null]
+                          : [undefined, failure],
+                    );
+                    if (initialFailure !== undefined) {
+                      return yield* initialFailure;
+                    }
+                  }
+                  const mcpContext = yield* readMcpContext(activation.threadId);
+                  const activationOptions = acpMcpActivation(mcpContext);
+                  prepareTerminalEnvironment(mcpContext, activation.sessionId);
+                  yield* Ref.set(loadingSessionId, activation.sessionId);
+                  const loaded = activation.loadOnly
+                    ? yield* runtime.loadSession(activation.sessionId, activationOptions)
+                    : canLoadSession
+                      ? yield* runtime.loadSession(activation.sessionId, activationOptions)
+                      : canResumeSession
+                        ? yield* runtime.resumeSession(activation.sessionId, activationOptions)
+                        : yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                            driver,
+                            detail: `ACP driver cannot load or resume session ${activation.sessionId}`,
+                          });
+                  rememberTerminalEnvironment(
+                    loaded.sessionId,
+                    yield* readMcpContext(activation.threadId),
+                  );
+                  return loaded;
+                }),
+              ).pipe(
+                // Commit runs uninterruptibly right after activation succeeds, separate from cleanup.
+                Effect.tap((activated) =>
+                  Effect.gen(function* () {
+                    yield* commitActivatedSession(
+                      activated,
+                      activation.targetItemIdentityVersion,
+                      activation.deferWorkReset,
+                    );
+                    committed = true;
+                  }),
+                ),
+                // Cleanup always drops the provisional policy and resets uncommitted activation state.
+                Effect.ensuring(
+                  Effect.gen(function* () {
+                    provisionalRuntimePolicy = previousProvisional;
+                    if (!committed) {
+                      yield* Ref.set(loadingSessionId, null);
+                      itemIdentityVersion = previousItemIdentityVersion;
+                    }
+                  }),
+                ),
+              );
+            }),
+          );
         });
 
         const validateModelSelection = Effect.fn("AcpAdapterV2.validateModelSelection")(function* (
@@ -9140,6 +9249,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* Ref.set(activeSessionSetup, null);
           yield* Ref.set(activeSelection, null);
           yield* Ref.set(activeInteractionMode, null);
+          yield* Ref.set(configuredRuntimeMode, null);
+          yield* Ref.set(configuredRuntimeMode, null);
           // A failed prompt may have been dropped, so the fresh runtime sends T3's notes again.
           yield* Ref.set(promptInstructionStates, new Map());
           yield* Ref.set(promptRuntimeInstructions, new Map());
@@ -9406,45 +9517,21 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const hasImages = turnInput.message.attachments.some(isImageAttachment);
             const targetItemIdentityVersion =
               turnInput.providerThread.nativeMetadata?.itemIdentityVersion;
-            const previousIdentityVersion = itemIdentityVersion;
-            const { requestedSessionId, activated } = yield* Effect.gen(function* () {
-              const requestedSessionId = yield* nativeThreadId(driver, turnInput.providerThread);
-              const restartAfterInterrupt = yield* restartRuntimeAfterTeardownIfRequired(
-                turnInput.threadId,
-              );
-              if (
-                (yield* Ref.get(activeSessionId)) === requestedSessionId &&
-                !restartAfterInterrupt
-              )
-                return { requestedSessionId, activated: undefined };
-              // Load/resume can invoke client methods under the incoming policy for this session.
-              useProviderThreadIdentity(turnInput.providerThread);
-              const activated = yield* withProvisionalRuntimePolicy(
-                requestedSessionId,
-                turnInput.runtimePolicy,
-                activateSession(requestedSessionId, turnInput.threadId),
-              );
-              return { requestedSessionId, activated };
-            }).pipe(
-              Effect.onExit((exit) =>
-                Effect.gen(function* () {
-                  if (Exit.isFailure(exit)) {
-                    itemIdentityVersion = previousIdentityVersion;
-                  }
-                  const activated = Exit.isSuccess(exit) ? exit.value.activated : undefined;
-                  if (activated === undefined) return;
-                  itemIdentityVersion = targetItemIdentityVersion;
-                  itemIdentityVersionBySessionId.set(
-                    activated.sessionId,
-                    targetItemIdentityVersion,
-                  );
-                  yield* Ref.set(activeSessionId, activated.sessionId);
-                  yield* Ref.set(loadingSessionId, null);
-                  yield* setActiveSessionSetup(activated, hasImages);
-                  if (hasImages) yield* Ref.set(activeSelection, null);
-                }),
-              ),
+            const requestedSessionId = yield* nativeThreadId(driver, turnInput.providerThread);
+            const restartAfterInterrupt = yield* restartRuntimeAfterTeardownIfRequired(
+              turnInput.threadId,
             );
+            const activated =
+              (yield* Ref.get(activeSessionId)) === requestedSessionId && !restartAfterInterrupt
+                ? undefined
+                : // Load/resume can invoke client methods under the incoming policy for this session.
+                  yield* activateAndCommitSession({
+                    sessionId: requestedSessionId,
+                    threadId: turnInput.threadId,
+                    targetItemIdentityVersion,
+                    deferWorkReset: hasImages,
+                    provisionalPolicy: turnInput.runtimePolicy,
+                  });
             // Continuations consume existing wake traffic without re-prompting ACP.
             const isContinuationTurn =
               (postSettleContinuationEnabled || followsAgentWorkState) &&
