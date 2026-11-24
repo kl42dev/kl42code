@@ -884,4 +884,114 @@ describe("Tasks command permissions", () => {
         expect(registry.get(task.permissionAtom(env))).toBe(false);
       }),
   );
+
+  it.effect(
+    "keeps controls enabled during a same-socket SWR refresh, disables on authority loss, and waits on socket replacement",
+    () =>
+      Effect.gen(function* () {
+        const registry = yield* setup;
+        const target = new BearerConnectionTarget({
+          environmentId: env,
+          label: "target",
+          connectionId: "tasks-swr",
+        });
+        const makeSocket = () =>
+          ({
+            initialConfig: Effect.succeed({
+              environment: { capabilities: { threadTaskActionsV1: true } },
+            } as ServerConfig),
+          }) as unknown as RpcSession;
+        const socket1 = makeSocket();
+        const socket2 = makeSocket();
+        const socket3 = makeSocket();
+        const prepared = { target, httpAuthorization: null } as PreparedConnection;
+        const sessionRef = yield* SubscriptionRef.make(Option.some(socket1));
+        const preparedRef = yield* SubscriptionRef.make(Option.some(prepared));
+        const supervisor = {
+          target,
+          session: sessionRef,
+          prepared: preparedRef,
+        } as unknown as EnvironmentSupervisor["Service"];
+        const makeTasksRuntime = () =>
+          Atom.runtime(
+            Layer.succeed(EnvironmentRegistry, {
+              followStream: (
+                _id: EnvironmentId,
+                stream: Stream.Stream<unknown, unknown, EnvironmentSupervisor>,
+              ) => stream.pipe(Stream.provideService(EnvironmentSupervisor, supervisor)),
+            } as unknown as EnvironmentRegistry["Service"]),
+          );
+
+        const ordinary = grant(true);
+        // Settled session followed by a routine same-socket SWR refresh.
+        const task = createCommandPermissions(makeTasksRuntime(), taskTag);
+        const removeAtom = task.permissionAtom(env, remove);
+        registry.set(sessions(env), AsyncResult.success(ordinary));
+        registry.mount(removeAtom);
+        yield* task.authorize(registry, env, remove);
+        expect(registry.get(removeAtom)).toBe(true);
+
+        registry.set(sessions(env), AsyncResult.waiting(AsyncResult.success(ordinary)));
+        expect(registry.get(removeAtom)).toBe(true);
+        yield* task.authorize(registry, env, remove);
+
+        // First mount while SWR revalidateOnMount is already in flight on the current socket.
+        const firstMount = createCommandPermissions(makeTasksRuntime(), taskTag);
+        const firstMountAtom = firstMount.permissionAtom(env, remove);
+        registry.mount(firstMountAtom);
+        yield* firstMount.authorize(registry, env, remove);
+        expect(registry.get(firstMountAtom)).toBe(true);
+
+        // Real loss of authority disables controls and denies authorize immediately.
+        registry.set(sessions(env), AsyncResult.success({ ...ordinary, authenticated: false }));
+        expect(registry.get(removeAtom)).toBe(false);
+        expect((yield* task.authorize(registry, env, remove).pipe(Effect.flip))._tag).toBe(
+          "EnvironmentAuthorizationError",
+        );
+        registry.set(
+          sessions(env),
+          AsyncResult.waiting(AsyncResult.failure(Cause.fail("offline"))),
+        );
+        expect(registry.get(removeAtom)).toBe(false);
+        expect((yield* task.authorize(registry, env, remove).pipe(Effect.flip))._tag).toBe(
+          "EnvironmentAuthorizationError",
+        );
+
+        // Recover on socket1, then replace the socket: cached session must not leak onto socket2.
+        registry.set(sessions(env), AsyncResult.success(ordinary));
+        expect(registry.get(removeAtom)).toBe(true);
+        yield* SubscriptionRef.set(sessionRef, Option.some(socket2));
+        registry.set(sessions(env), AsyncResult.waiting(AsyncResult.success(ordinary)));
+        yield* Effect.yieldNow;
+        expect(registry.get(removeAtom)).toBe(false);
+        const deniedAfterReplace = yield* task
+          .authorize(registry, env, remove)
+          .pipe(Effect.flip, Effect.forkChild);
+        yield* Effect.yieldNow;
+        expect(deniedAfterReplace.pollUnsafe()).toBeUndefined();
+        registry.set(
+          sessions(env),
+          AsyncResult.success({
+            ...ordinary,
+            teamHost: { enrollmentId: TeamHostEnrollmentId.make("team"), profile: "viewer" },
+          }),
+        );
+        expect((yield* Fiber.join(deniedAfterReplace))._tag).toBe("EnvironmentAuthorizationError");
+        expect(registry.get(removeAtom)).toBe(false);
+
+        // Replace again with socket3 and settle with an operating grant.
+        yield* SubscriptionRef.set(sessionRef, Option.some(socket3));
+        registry.set(sessions(env), AsyncResult.waiting(AsyncResult.success(ordinary)));
+        yield* Effect.yieldNow;
+        expect(registry.get(removeAtom)).toBe(false);
+        const allowedAfterReplace = yield* task
+          .authorize(registry, env, remove)
+          .pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        expect(allowedAfterReplace.pollUnsafe()).toBeUndefined();
+        registry.set(sessions(env), AsyncResult.success(ordinary));
+        yield* Fiber.join(allowedAfterReplace);
+        expect(registry.get(removeAtom)).toBe(true);
+      }),
+  );
 });

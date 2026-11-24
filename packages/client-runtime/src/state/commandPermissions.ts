@@ -25,6 +25,7 @@ import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import { followStreamInEnvironment } from "./environmentStreams.ts";
 import { scopeRequiredError } from "../rpc/client.ts";
+import type { RpcSession } from "../rpc/session.ts";
 import { createEnvironmentSessionAtoms } from "./session.ts";
 
 const applyTasks = ORCHESTRATION_V2_WS_METHODS.applyThreadTaskAction;
@@ -52,23 +53,43 @@ function makeTaskPermissions<R, E>(runtime: Atom.AtomRuntime<EnvironmentRegistry
       ),
     ),
   );
-  const authority = Atom.family((environmentId: EnvironmentId) =>
-    runtime.atom((get) => {
+  const authority = Atom.family((environmentId: EnvironmentId) => {
+    let observedSocket: RpcSession | null = null;
+    let settledResult: AsyncResult.AsyncResult<AuthSessionState, unknown> | null = null;
+    let awaitingFreshSession = false;
+    let supportedSocket: RpcSession | null = null;
+    let supportedActions = false;
+    return runtime.atom((get) => {
       const live = get(connections(environmentId));
       if (live._tag === "Initial") return Effect.never;
-      if (live._tag === "Failure") return Effect.succeed(null);
+      if (live._tag === "Failure") {
+        if (observedSocket !== null) awaitingFreshSession = true;
+        observedSocket = null;
+        return Effect.succeed(null);
+      }
       const [socket, route] = live.value;
-      if (Option.isNone(socket) || Option.isNone(route)) return Effect.succeed(null);
+      if (Option.isNone(socket) || Option.isNone(route)) {
+        if (observedSocket !== null) awaitingFreshSession = true;
+        observedSocket = null;
+        return Effect.succeed(null);
+      }
 
+      const currentSocket = socket.value;
       const checkSupport = (audience: ThreadTaskAudience) =>
-        socket.value.initialConfig.pipe(
-          Effect.map((config) =>
-            config.environment.capabilities.threadTaskActionsV1 === true ? audience : null,
-          ),
-          Effect.orElseSucceed(() => null),
-        );
+        supportedSocket === currentSocket
+          ? Effect.succeed(supportedActions ? audience : null)
+          : currentSocket.initialConfig.pipe(
+              Effect.map((config) => {
+                supportedSocket = currentSocket;
+                supportedActions = config.environment.capabilities.threadTaskActionsV1 === true;
+                return supportedActions ? audience : null;
+              }),
+              Effect.orElseSucceed(() => null),
+            );
 
       if (route.value.target._tag === "TeamHostConnectionTarget") {
+        if (observedSocket !== null) awaitingFreshSession = true;
+        observedSocket = null;
         const lease = route.value.httpAuthorization;
         const profile =
           lease?._tag === "TeamHost" ? teamHostProfileForPermissions(lease.permissions) : undefined;
@@ -80,14 +101,26 @@ function makeTaskPermissions<R, E>(runtime: Atom.AtomRuntime<EnvironmentRegistry
           : Effect.succeed(null);
       }
 
+      if (observedSocket !== null && currentSocket !== observedSocket) {
+        awaitingFreshSession = true;
+      }
+      observedSocket = currentSocket;
+
       const result = get(sessions.sessionStateAtom(environmentId));
-      if (result._tag === "Initial" || result.waiting) return Effect.never;
+      if (result._tag === "Initial") return Effect.never;
+      if (awaitingFreshSession) {
+        if (result.waiting || result === settledResult) return Effect.never;
+        awaitingFreshSession = false;
+      }
+      if (!result.waiting) {
+        settledResult = result;
+      }
       return result._tag === "Success" &&
         sessionGrantsScope(result.value, AuthOrchestrationOperateScope)
         ? checkSupport(result.value.teamHost?.profile ?? "ordinary")
         : Effect.succeed(null);
-    }),
-  );
+    });
+  });
   const atoms = Atom.family((environmentId: EnvironmentId | null) =>
     Atom.family((action: ThreadTaskPermissionClass | null) =>
       Atom.make((get) => {
