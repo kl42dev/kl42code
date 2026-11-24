@@ -203,7 +203,7 @@ const joinId = (prefix: string, ...parts: ReadonlyArray<string | number>): strin
   [prefix, ...parts.map(encodePart)].join(":");
 
 function encodedNativeId(nativeId: string): string {
-  const key = providerMediaKey(nativeId, 128);
+  const key = providerMediaKey(nativeId);
   return key === nativeId ? encodePart(nativeId) : key;
 }
 

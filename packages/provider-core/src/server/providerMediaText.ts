@@ -150,9 +150,9 @@ export function stripProviderMediaText(value: string, budget = providerMediaText
   return scanProviderMediaText(value, budget) ?? PROVIDER_DATA_OMITTED;
 }
 
-export function providerMediaKey(value: string, maxLength = Infinity): string {
-  return value.length > maxLength ||
-    (/data:image/i.test(value) && scanProviderMediaText(value, providerMediaTextBudget()) !== value)
+export function providerMediaKey(value: string): string {
+  return /data:image/i.test(value) &&
+    scanProviderMediaText(value, providerMediaTextBudget()) !== value
     ? `sha256:${NodeCrypto.createHash("sha256").update(value).digest("hex")}`
     : value;
 }

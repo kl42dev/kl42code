@@ -3,14 +3,17 @@ import { describe, expect, it } from "@effect/vitest";
 
 import { derive } from "./IdAllocator.ts";
 
+const REAL_OMP_SESSION_PATH =
+  "/Users/klukacin/.omp/agent/sessions/--Users-klukacin-projects-t3code-project-repo--/2026-11-24T15-00-00-000Z_550e8400-e29b-41d4-a716-446655440000.jsonl";
+
 describe("provider-derived IDs", () => {
   it.each([
     ["ordinary", "thread/item:1", "thread%2Fitem%3A1"],
     ["128 units", "x".repeat(128), "x".repeat(128)],
     [
-      "over 128 units",
-      "x".repeat(129),
-      "sha256:0ec9eb33e74510bcdd1f2ea55206e82f21649c5c2becbf2b433eb475b34c01bd",
+      "real OMP session path (>128 units)",
+      REAL_OMP_SESSION_PATH,
+      encodeURIComponent(REAL_OMP_SESSION_PATH),
     ],
     [
       "inline image",

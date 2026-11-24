@@ -588,6 +588,39 @@ describe("OmpAdapterV2", () => {
       assert.include(String(snapshotFailure.cause), "does not host");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
+  it.effect("resumes a pre-existing legacy session copy for a long OMP session path", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const host = yield* ProviderHost.ProviderHost;
+      const sourcePath =
+        "/Users/klukacin/.omp/agent/sessions/--Users-klukacin-projects-t3code-project-repo--/2026-11-24T15-00-00-000Z_550e8400-e29b-41d4-a716-446655440000.jsonl";
+      const legacyIdentity = `provider-thread:provider:omp:native-thread:${encodeURIComponent(sourcePath)}`;
+      const sessionDir = `${host.paths.stateDir}/omp-sessions`;
+      const legacyCopy = `${sessionDir}/${encodeURIComponent(THREAD_ID)}-${encodeURIComponent(legacyIdentity)}.jsonl`;
+      yield* fs.makeDirectory(sessionDir, { recursive: true });
+      yield* fs.writeFileString(legacyCopy, '{"type":"session","id":"fixture-session"}\n');
+      const canonicalCopy = yield* fs.realPath(legacyCopy);
+      const fake = yield* makeFakeOmp;
+      fake.setNativeSession("fixture-session", canonicalCopy);
+      fake.claimSessionOnTitle();
+      const { runtime } = yield* openRuntime(fake);
+      const original = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const resumed = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+        existingProviderThread: {
+          ...original,
+          nativeThreadRef: { ...original.nativeThreadRef!, nativeId: sourcePath },
+        },
+      });
+      assert.equal(resumed.nativeThreadRef?.nativeId, canonicalCopy);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
   it.effect.each([
     { patch: undefined, expected: "Edit rejected: [image omitted]" },
     {
