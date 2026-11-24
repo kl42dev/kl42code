@@ -1,5 +1,7 @@
 import {
   CommandId,
+  MessageId,
+  EventId,
   type OrchestrationV2Run,
   OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
@@ -36,6 +38,7 @@ import { projectStoredEventForWire } from "./WireProjection.ts";
 import { makeRunOutcomeRecorder, type RunOutcome } from "./RunMetrics.ts";
 import { isTerminalProviderTurn } from "./threadUsageTotals.ts";
 
+import { planProtectedMailboxSettlement } from "./NotificationMailbox.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventStore from "./EventStore.ts";
@@ -1493,6 +1496,57 @@ const layerBase: Layer.Layer<
       return result;
     });
 
+    const settleProtectedMailbox = Effect.fn("EventSink.settleProtectedMailbox")(function* (input: {
+      readonly threadId: ThreadId;
+      readonly messageId: MessageId;
+      readonly effectId: string;
+      readonly disposition: "delivered" | "disposed";
+    }) {
+      const { threadId, messageId, effectId, disposition } = input;
+      const message = (yield* projectionStore.getMessagesById(threadId, [messageId])).get(
+        messageId,
+      );
+      if (message?.delegatedCompletion === undefined) return;
+      const { parentRunId } = message.delegatedCompletion;
+      const projection = yield* projectionStore.getThreadRecords(threadId, ["runs", "subagents"], {
+        runIds: [parentRunId],
+        subagentRunIds: [parentRunId],
+      });
+      const now = yield* DateTime.now;
+      const commandId = CommandId.make(
+        disposition === "delivered"
+          ? `command:mailbox-accepted:${effectId}`
+          : `command:mailbox-disposed:${effectId}`,
+      );
+      const events = planProtectedMailboxSettlement({
+        projection,
+        message,
+        disposition,
+        now,
+        nextMessageId: (generation) =>
+          MessageId.make(`message:mailbox:${parentRunId}:${generation}`),
+      });
+      if (events.length === 0) return;
+      yield* commitCommandEffect({
+        commandId,
+        commandType:
+          disposition === "delivered"
+            ? "notification.delivery.accept"
+            : "delegated_task.completion-delivery.dispose",
+        threadId,
+        acceptedAt: now,
+        events: events.map(
+          (event, index) =>
+            ({
+              ...event,
+              id: EventId.make(`event:${commandId}:${index}`),
+            }) as OrchestrationV2DomainEvent,
+        ),
+        effects: [],
+        updateDelegatedCompletionOnlyRunId: parentRunId,
+      });
+    });
+
     const commitPiDurableUnit: EventSinkV2Shape["commitPiDurableUnit"] = Effect.fn(
       "orchestrationV2.EventSink.commitPiDurableUnit",
     )(function* <E, R>(
@@ -1527,6 +1581,29 @@ const layerBase: Layer.Layer<
               yield* PiDurableDeliveryStore.recordLinkedSteerStart(input.handoff, input.proof).pipe(
                 Effect.mapError(writerError),
               );
+            }
+            if (
+              input.proof.kind === "admission" &&
+              input.proof.receipt.mode === "start" &&
+              input.proof.receipt.status === "placed"
+            ) {
+              const recorded = yield* PiDurableDeliveryStore.getDelivery(
+                input.boundary.effectId,
+              ).pipe(Effect.mapError(writerError));
+              if (
+                recorded !== undefined &&
+                (yield* PiDurableDeliveryStore.getLinkedSteerSeal(
+                  recorded.runId,
+                  recorded.attemptId,
+                ).pipe(Effect.mapError(writerError))) !== undefined
+              ) {
+                yield* settleProtectedMailbox({
+                  threadId: recorded.threadId,
+                  messageId: MessageId.make(input.proof.identity.messageId),
+                  effectId: recorded.effectId,
+                  disposition: "delivered",
+                }).pipe(Effect.mapError(writerError));
+              }
             }
             if (settled) {
               const batch = yield* CurrentProviderBatch;
@@ -1620,6 +1697,14 @@ const layerBase: Layer.Layer<
               proof,
               disposition,
             }).pipe(Effect.mapError(protectedSteerWriterError));
+            if (disposition === "placed" || disposition === "withdrawn") {
+              yield* settleProtectedMailbox({
+                threadId: state.delivery.threadId,
+                messageId: MessageId.make(state.request.identity.messageId),
+                effectId: state.delivery.effectId,
+                disposition: disposition === "placed" ? "delivered" : "disposed",
+              }).pipe(Effect.mapError(protectedSteerWriterError));
+            }
             yield* publishProtectedSteerProgress(
               proof.identity.deliveryId,
               settled,

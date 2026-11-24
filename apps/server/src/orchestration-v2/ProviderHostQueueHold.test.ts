@@ -1282,6 +1282,156 @@ it.effect("reserves a protected chat steer without a live provider session", () 
   }).pipe(Effect.provide(layerQueue)),
 );
 
+it.effect.each(["placed", "withdrawn", "linked"] as const)(
+  "settles only the proved delegated offer on protected %s",
+  (disposition) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      yield* orchestrator.dispatch(create(stoppedThread));
+      const original = message(stoppedThread, "delegated-protected-parent");
+      yield* orchestrator.dispatch(original);
+      const parent = yield* runFor(original);
+      const start = yield* claimStart(parent.id);
+      const { finish } = yield* useFixtureReceipt(parent, start, null, true);
+      const root = yield* runFor(original);
+      const now = yield* DateTime.now;
+      const taskId = NodeId.make("delegated-claimed");
+      const siblingId = NodeId.make("delegated-pending");
+      const wake = message(stoppedThread, "delegated-protected-wake");
+      const offer = { generation: 1, messageId: wake.messageId, taskIds: [taskId] };
+      const base = {
+        threadId: stoppedThread,
+        runId: root.id,
+        providerInstanceId: instanceId,
+        occurredAt: now,
+      };
+      yield* sink.write({
+        events: [
+          {
+            ...base,
+            id: EventId.make("delegated-offer"),
+            type: "run.updated",
+            payload: {
+              ...root,
+              delegatedCompletion: { disposition: "open", nextGeneration: 2, delivery: offer },
+            },
+          },
+          ...[taskId, siblingId].map((id) => ({
+            ...base,
+            id: EventId.make(`event:${id}`),
+            type: "subagent.updated" as const,
+            nodeId: id,
+            driver: PI_DURABLE_DRIVER,
+            payload: {
+              id,
+              threadId: stoppedThread,
+              runId: root.id,
+              parentNodeId: root.rootNodeId!,
+              origin: "app_owned" as const,
+              createdBy: "agent" as const,
+              driver: PI_DURABLE_DRIVER,
+              providerInstanceId: instanceId,
+              providerThreadId: null,
+              childThreadId: null,
+              nativeTaskRef: null,
+              prompt: "Fixture",
+              title: null,
+              model: null,
+              completionWake: "always" as const,
+              completionDelivery: {
+                state: id === taskId ? ("claimed" as const) : ("pending" as const),
+                observedByRunId: null,
+              },
+              status: "completed" as const,
+              result: "Done",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          })),
+        ],
+      });
+      yield* orchestrator.dispatch({
+        ...wake,
+        createdBy: "agent",
+        creationSource: "server",
+        dispatchMode: { type: "queue_after_active" },
+        delegatedCompletion: { parentRunId: root.id, generation: 1, taskIds: [taskId] },
+      });
+      const claim = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
+      const reserved = (yield* sink.getPiDurableProtectedSteer(claim.id))!;
+      const owner = reserved.source.owner!;
+      assert.isTrue(
+        yield* sink.authorizePiDurableProtectedSteer(
+          { effectId: claim.id, attemptCount: claim.attemptCount, workerId },
+          owner,
+        ),
+      );
+      const sent = (yield* sink.getPiDurableDelivery(claim.id))!;
+      const common = {
+        version: 1,
+        identity: reserved.request.identity,
+        binding: sent.binding,
+        fingerprint: sent.envelope!.fingerprint,
+      } as const;
+      const queued = {
+        ...common,
+        kind: "admission",
+        revision: 1,
+        receipt: {
+          id: 2,
+          identity: common.identity,
+          mode: "steer",
+          status: "queued",
+          afterEntry: 1,
+        },
+      } as const;
+      assert.isTrue(yield* orchestrator.commitProtectedSteer(stoppedThread, owner, queued));
+      const states = Effect.fn("test.delegatedStates")(function* () {
+        const projection = yield* orchestrator.getThreadProjection(stoppedThread);
+        return [taskId, siblingId].map(
+          (id) => projection.subagents.find((task) => task.id === id)?.completionDelivery?.state,
+        );
+      });
+      assert.deepEqual(yield* states(), ["claimed", "pending"]);
+      if (disposition === "withdrawn") {
+        yield* orchestrator.dispatch({
+          type: "run.interrupt",
+          commandId: CommandId.make("stop-protected-offer"),
+          threadId: stoppedThread,
+          runId: root.id,
+          holdQueue: true,
+        });
+      }
+      const proof: PiDurableDeliveryProof =
+        disposition === "placed"
+          ? { ...queued, revision: 2, receipt: { ...queued.receipt, status: "placed", entry: 2 } }
+          : disposition === "withdrawn"
+            ? { ...common, kind: "declined", revision: 2, reason: "aborted" }
+            : {
+                ...common,
+                kind: "steer-seal",
+                revision: 2,
+                reason: "unplaced",
+                linkedStartKey: piDurableLinkedStartKey(claim.id),
+              };
+      assert.isTrue(yield* orchestrator.commitProtectedSteer(stoppedThread, owner, proof));
+      if (disposition === "linked") {
+        assert.deepEqual(yield* states(), ["claimed", "pending"]);
+        assert.equal(yield* finish, "committed");
+        yield* orchestrator.resumeQueuedRuns;
+        const linked = yield* runFor(wake);
+        yield* useFixtureReceipt(linked, yield* claimStart(linked.id), null, true);
+      }
+      assert.deepEqual(yield* states(), [
+        disposition === "withdrawn" ? "disposed" : "delivered",
+        "claimed",
+      ]);
+    }).pipe(Effect.provide(layerQueue)),
+);
+
 it.effect.each(["placed", "follow-up"] as const)(
   "settles protected Steer now as %s in its original queue slot",
   (disposition) =>

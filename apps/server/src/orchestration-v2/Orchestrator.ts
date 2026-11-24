@@ -174,6 +174,7 @@ import {
 } from "./RestartBackgroundNote.ts";
 import {
   isBufferedProviderNotification,
+  isTerminalDelegatedTaskStatus,
   isUndeliveredMailboxSteer,
   matchesProviderContinuationSession,
   matchesProviderContinuationThread,
@@ -1074,15 +1075,6 @@ const parentTaskSyncRetry = Schedule.exponential("1 second").pipe(
   ),
   Schedule.upTo({ duration: Duration.hours(1) }),
 );
-
-function isTerminalDelegatedTaskStatus(status: OrchestrationV2Subagent["status"]): boolean {
-  return (
-    status === "completed" ||
-    status === "failed" ||
-    status === "cancelled" ||
-    status === "interrupted"
-  );
-}
 
 function delegatedTaskTerminalStatus(
   status: OrchestrationV2Run["status"],
@@ -2172,9 +2164,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (attempt) => attempt.id === delivery.attemptId,
       );
       const message = projection.messages.find((row) => row.id === messageId);
-      const item = projection.turnItems.find(
-        (row) => row.id === idAllocator.derive.userTurnItem({ messageId }),
-      );
+      const item = yield* projectionStore
+        .getTurnItem({ threadId, itemId: idAllocator.derive.userTurnItem({ messageId }) })
+        .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
       const restored = promoted
         ? projection.runs.find((run) => run.id === followUp.runId)
         : undefined;
@@ -2183,7 +2175,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         sourceAttempt === undefined ||
         sourceAttempt.providerThreadId === null ||
         message === undefined ||
-        item?.type !== "user_message" ||
+        (item?.type !== "user_message" && item?.type !== "notification") ||
         message.runId !== (restored?.id ?? source.id) ||
         (promoted &&
           (restored?.status !== "queued" || restored.activeAttemptId !== followUp.attemptId))
@@ -2321,7 +2313,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             nodeId,
             providerThreadId: sourceAttempt.providerThreadId,
             providerTurnId,
-            inputIntent: disposition === "follow-up" ? "queued_turn" : item.inputIntent,
+            ...(item.type === "user_message" && disposition === "follow-up"
+              ? { inputIntent: "queued_turn" as const }
+              : {}),
             status:
               disposition === "follow-up"
                 ? "pending"
@@ -2482,6 +2476,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return { thread, parentRun, runs, messages, subagents };
     });
 
+  const isProtectedMailboxDelivery = Effect.fn("Orchestrator.isProtectedMailboxDelivery")(
+    function* (threadId: ThreadId, messageId: MessageId) {
+      const effect = Option.getOrUndefined(yield* effectOutbox.firstSteer(threadId, messageId));
+      if (effect === undefined) return false;
+      const delivery = yield* eventSink.getPiDurableDelivery(effect.id);
+      return delivery?.operation === "steer";
+    },
+    (effect, threadId) =>
+      effect.pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))),
+  );
+
   const offerDelegatedCompletionDelivery =
     /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
     Effect.fnUntraced(function* (threadId: ThreadId, parentRunId: RunId) {
@@ -2506,6 +2511,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const message = messages.messages[0];
       if (message !== undefined) {
         if (message.delegatedCompletion === undefined || message.runId === null) return;
+        if (yield* isProtectedMailboxDelivery(threadId, delivery.messageId)) return;
         const runs = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
           runIds: [message.runId],
         });
@@ -8998,7 +9004,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const activeMessage = projection.messages.find(
         (message) => message.id === active?.userMessageId,
       );
-      if (
+      const protectedWake =
+        delegatedCompletion !== undefined &&
+        active?.activeAttemptId != null &&
+        providerThread !== undefined &&
+        isPiDurableDriver(providerThread.driver) &&
+        (activeMessage === undefined || !isNativeMaintenanceCommand(activeMessage)) &&
+        (yield* eventSink
+          .getPiDurableAdmittedStart(command.threadId, active.id, active.activeAttemptId)
+          .pipe(mapDispatchError(command)))?.envelope?.currentRunOnly === true;
+      if (protectedWake && active !== undefined) {
+        dispatchMode = { type: "steer_active", targetRunId: active.id };
+      } else if (
         active !== undefined &&
         activeTurn !== undefined &&
         providerThread?.providerSessionId != null &&
@@ -15044,10 +15061,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     // Each disposal reads the events the ones before it wrote.
     for (const parentRunId of cohortRunIds) {
+      const current = yield* getProjectionWithPendingEvents(thread.id, input.events);
+      const offer = current.runs.find((run) => run.id === parentRunId)?.delegatedCompletion
+        ?.delivery;
+      if (offer != null && (yield* isProtectedMailboxDelivery(thread.id, offer.messageId)))
+        continue;
       yield* disposeDelegatedCompletionCohort({
         command: input.command,
         events: input.events,
-        projection: yield* getProjectionWithPendingEvents(thread.id, input.events),
+        projection: current,
         parentRunId,
         disposition: "stopped",
         now: input.now,
@@ -17121,6 +17143,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // before loading the cohort state needed to settle an actual delivery.
     const message = yield* projectionStore.getRunMessage(threadId, runId);
     if (message?.delegatedCompletion === undefined) return;
+    if (yield* isProtectedMailboxDelivery(threadId, message.id)) return;
     const projection = yield* projectionStore.getThreadRecords(
       threadId,
       ["runs", "messages", "subagents"],
@@ -18507,6 +18530,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ),
           (effect, stored) => threadReactions.run(stored.event.threadId, effect),
         ),
+      ),
+      Effect.forkScoped,
+    );
+
+  yield* eventSink
+    .stream({ afterSequence: terminalEventsAfterSequence, eventType: "run.updated" })
+    .pipe(
+      Stream.runForEach(({ event, commandId }) =>
+        event.type === "run.updated" &&
+        event.payload.delegatedCompletion?.delivery != null &&
+        (commandId?.startsWith("command:mailbox-accepted:") === true ||
+          commandId?.startsWith("command:mailbox-disposed:") === true)
+          ? offerDelegatedCompletionDelivery(event.threadId, event.payload.id).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Could not offer the next delegated result", {
+                  threadId: event.threadId,
+                  cause,
+                }),
+              ),
+            )
+          : Effect.void,
       ),
       Effect.forkScoped,
     );
