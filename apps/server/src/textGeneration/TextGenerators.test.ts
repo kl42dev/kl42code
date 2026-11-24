@@ -1,6 +1,7 @@
 import { it } from "@effect/vitest";
 import {
   type ManagedPolicySummary,
+  ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   type TextGeneratorConfig,
@@ -14,6 +15,7 @@ import { expect, vi } from "vite-plus/test";
 
 import * as ServerSettings from "../serverSettings.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
+import * as TextGeneration from "./TextGeneration.ts";
 import * as TextGenerators from "./TextGenerators.ts";
 
 const ID = ProviderInstanceId.make("router");
@@ -236,4 +238,229 @@ it.effect("checks unsaved settings, keeping the saved key behind a redaction mar
     expect(refused.detail).toContain("policy");
     expect(seen).toHaveLength(requestsBefore);
   }),
+);
+
+const rescueProjectId = ProjectId.make("rescue-project");
+const otherGenerator = ProviderInstanceId.make("project-generator");
+const knownRescueModel = "qualified/model";
+
+const rescueLayer = (managed?: ManagedPolicySummary) =>
+  Layer.effect(TextGenerators.TextGenerators, TextGenerators.make).pipe(
+    Layer.provideMerge(
+      ServerSettings.layerTest(
+        {
+          textGenerators: {
+            [ID]: { kind: "openaiCompatible", baseUrl: "https://api.test/v1" },
+            [otherGenerator]: { kind: "anthropic", baseUrl: "https://messages.test" },
+          },
+          textGenerationModelSelection: { instanceId: ID, model: knownRescueModel, options: [] },
+          projectSettingsOverrides: {
+            [rescueProjectId]: {
+              textGenerationModelSelection: { instanceId: otherGenerator, model: knownRescueModel },
+            },
+          },
+        },
+        managed,
+      ),
+    ),
+    Layer.provide(FetchHttpClient.layer),
+    Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
+    Layer.provide(
+      Layer.succeed(TextGenerators.StandaloneRescueQualification, {
+        assess: ({ config, selection }) =>
+          Effect.succeed(
+            selection.model === knownRescueModel
+              ? {
+                  key: "test-qualified-route",
+                  completionLimitField:
+                    config.kind === "anthropic" ? "max_tokens" : "max_completion_tokens",
+                }
+              : undefined,
+          ),
+      }),
+    ),
+  );
+
+it.effect("Soft resolves the explicit choice, then project and environment selections", () =>
+  Effect.gen(function* () {
+    const generators = yield* TextGenerators.TextGenerators;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const resolve = (choice?: { generatorId: string; model: string }) =>
+      generators.resolveRescueSummary({ projectId: rescueProjectId, choice });
+    const explicit = yield* resolve({ generatorId: ID, model: knownRescueModel });
+    expect(explicit).toMatchObject({
+      type: "available",
+      generator: { route: { selection: { instanceId: ID } } },
+    });
+    expect(yield* resolve()).toMatchObject({
+      type: "available",
+      generator: { route: { selection: { instanceId: otherGenerator } } },
+    });
+    expect(yield* resolve({ generatorId: ID, model: "unknown" })).toEqual({
+      type: "unavailable",
+      reason: "unqualified",
+    });
+
+    yield* settings.updateSettings({ projectSettingsOverrides: { [rescueProjectId]: null } });
+    expect(yield* resolve()).toMatchObject({
+      type: "available",
+      generator: { route: { selection: { instanceId: ID } } },
+    });
+    yield* settings.updateSettings({ textGenerators: { [ID]: null } });
+    expect(yield* resolve()).toEqual({ type: "unavailable", reason: "missing-generator" });
+    yield* settings.updateSettings({
+      textGenerationModelSelection: { instanceId: ProviderInstanceId.make("codex") },
+    });
+    expect(yield* resolve()).toEqual({ type: "unset" });
+  }).pipe(Effect.provide(rescueLayer())),
+);
+
+it.effect("Soft reports managed standalone restrictions before trying another route", () =>
+  Effect.gen(function* () {
+    const generators = yield* TextGenerators.TextGenerators;
+    const found = yield* generators.resolveRescueSummary({ projectId: rescueProjectId });
+    expect(found).toEqual({ type: "unavailable", reason: "managed-policy" });
+  }).pipe(
+    Effect.provide(
+      rescueLayer({
+        organization: "Fixture",
+        lockedSettings: [],
+        limits: { providers: { allowedDrivers: [ProviderDriverKind.make("codex")] } },
+      }),
+    ),
+  ),
+);
+
+it.effect.each([ID, otherGenerator])("Soft caps and fences a one-shot request through %s", (id) =>
+  Effect.gen(function* () {
+    const generators = yield* TextGenerators.TextGenerators;
+    const resolved = yield* generators.resolveRescueSummary({
+      projectId: rescueProjectId,
+      choice: { generatorId: id, model: knownRescueModel },
+    });
+    if (resolved.type !== "available") throw new Error("Expected the exact test route.");
+    const isAnthropic = id === otherGenerator;
+    const reply = isAnthropic
+      ? {
+          model: knownRescueModel,
+          stop_reason: "end_turn",
+          content: [{ type: "text", text: "summary" }],
+        }
+      : {
+          model: knownRescueModel,
+          choices: [{ finish_reason: "stop", message: { content: "summary" } }],
+        };
+    const upstream = vi.fn<typeof fetch>(async (url, init) => {
+      expect(new URL(String(url)).pathname).toBe(
+        isAnthropic ? "/messages" : "/v1/chat/completions",
+      );
+      expect(init?.redirect).toBe("error");
+      expect(JSON.parse(String(init?.body))).toEqual({
+        model: knownRescueModel,
+        [isAnthropic ? "max_tokens" : "max_completion_tokens"]: 1_024,
+        messages: [{ role: "user", content: "Private synthetic fixture." }],
+      });
+      return Response.json(reply);
+    });
+    const generate = (prompt: string) =>
+      resolved.generator
+        .generateRescueSummary(prompt)
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream));
+    expect(yield* generate("é".repeat(3_073))).toMatchObject({
+      type: "refused",
+      transfer: "not-sent",
+    });
+    expect(upstream).toHaveBeenCalledTimes(0);
+    expect(yield* generate("Private synthetic fixture.")).toEqual({
+      type: "accepted",
+      text: "summary",
+    });
+    upstream.mockResolvedValueOnce(Response.json({ ...reply, model: "substituted/model" }));
+    expect(yield* generate("Private synthetic fixture.")).toEqual({ type: "accepted" });
+    upstream.mockResolvedValueOnce(new Response("X".repeat(32_769)));
+    expect(yield* generate("Private synthetic fixture.")).toEqual({ type: "accepted" });
+    upstream.mockRejectedValueOnce(new Error("synthetic diagnostics must not escape"));
+    expect(yield* generate("Private synthetic fixture.")).toEqual({ type: "unknown" });
+    expect(upstream).toHaveBeenCalledTimes(4);
+
+    const settings = yield* ServerSettings.ServerSettingsService;
+    yield* settings.updateSettings({
+      textGenerators: {
+        [id]: {
+          kind: isAnthropic ? "anthropic" : "openaiCompatible",
+          baseUrl: "https://changed.test",
+          enabled: true,
+          apiKey: "",
+        },
+      },
+    });
+    expect(yield* generate("Private synthetic fixture.")).toMatchObject({
+      type: "refused",
+      transfer: "not-sent",
+    });
+    expect(upstream).toHaveBeenCalledTimes(4);
+  }).pipe(Effect.provide(rescueLayer())),
+);
+
+it.effect("Soft can use only the captured qualified coding model when standalone is unset", () =>
+  Effect.gen(function* () {
+    const service = yield* TextGeneration.RescueSummary;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const codingSelection = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "fixture-coding-model",
+      options: [{ id: "reasoningEffort", value: "low" }],
+    };
+    const input = { projectId: rescueProjectId, codingSelection };
+    const explicit = { generatorId: ID, model: "invalid-standalone" };
+    expect(yield* service.resolve({ ...input, choice: explicit })).toMatchObject({
+      type: "unavailable",
+      reason: "unqualified",
+    });
+    yield* settings.updateSettings({
+      projectSettingsOverrides: { [rescueProjectId]: null },
+      textGenerationModelSelection: {
+        instanceId: codingSelection.instanceId,
+        model: "other-settings-model",
+      },
+    });
+    expect(yield* service.resolve(input)).toMatchObject({
+      type: "available",
+      generator: { route: { selection: codingSelection } },
+    });
+    expect(
+      yield* service.resolve({
+        ...input,
+        codingSelection: {
+          ...codingSelection,
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+      }),
+    ).toMatchObject({ type: "unavailable", reason: "unqualified" });
+  }).pipe(
+    Effect.provide(
+      TextGeneration.layerRescueSummary.pipe(
+        Layer.provide(
+          Layer.succeed(TextGeneration.CodingRescueQualification, {
+            resolve: ({ codingSelection }) =>
+              Effect.succeed({
+                route: {
+                  kind: "coding-agent",
+                  selection: {
+                    ...codingSelection,
+                    options: [{ id: "reasoningEffort", value: "low" }],
+                  },
+                  key: "test-exact-coding-route",
+                  destination: "Synthetic coding route",
+                  maxInputBytes: 6_144,
+                  maxOutputTokens: 1_024,
+                },
+                generateRescueSummary: () => Effect.die("Preflight must make zero model calls."),
+              }),
+          }),
+        ),
+        Layer.provideMerge(rescueLayer()),
+      ),
+    ),
+  ),
 );

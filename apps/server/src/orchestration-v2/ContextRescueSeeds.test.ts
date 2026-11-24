@@ -16,6 +16,8 @@ import { readRescueHistory } from "./ContextHandoffService.ts";
 import {
   buildHandoff,
   buildPromotion,
+  planSoft,
+  validateSoftSummary,
   buildShake,
   buildSnapcompact,
 } from "./ContextRescueSeeds.ts";
@@ -296,3 +298,60 @@ effectIt.effect("reads only accepted root text on the exact native attachment", 
     expect(yield* readRescueHistory(input)).toBeUndefined();
   }).pipe(Effect.provide(Sqlite.layerMemory)),
 );
+
+it("Soft retains whole sourced records and validates the verbatim goal and the summary size", () => {
+  const rules = record("constraints", "user", "Constraint: keep UTC.");
+  const goal = record("goal", "user", "Fix the date export.");
+  const history = [
+    rules,
+    record("too-long", "assistant", "A".repeat(7_000)),
+    goal,
+    record("recent", "assistant", "File: src/export.ts"),
+  ];
+  const soft = planSoft(history, 6_144);
+  if (soft === undefined) throw new Error("Expected a bounded Soft input.");
+  expect(soft.prompt).toContain(rules.text);
+  expect(soft.prompt).toContain(goal.text);
+  expect(soft.prompt).not.toContain("too-long");
+  expect(soft.omitted).toBe(1);
+  expect(Buffer.byteLength(soft.prompt)).toBeLessThanOrEqual(6_144);
+  const reply = {
+    goal: { sourceId: "goal", text: goal.text },
+    facts: [
+      { kind: "constraint", sourceIds: ["constraints"], text: "Keep UTC." },
+      { kind: "remaining", sourceIds: ["recent"], text: "Check src/export.ts." },
+    ],
+  };
+  const summary = validateSoftSummary(soft, JSON.stringify(reply), []);
+  expect(summary).toContain("Fix the date export.");
+  expect(summary).toContain("Omitted 1 eligible record");
+  expect(
+    validateSoftSummary(
+      soft,
+      JSON.stringify({ ...reply, goal: { ...reply.goal, text: "Different goal." } }),
+      [],
+    ),
+  ).toBeUndefined();
+  expect(validateSoftSummary(soft, JSON.stringify({ ...reply, facts: [] }), [])).toBeUndefined();
+  expect(
+    validateSoftSummary(
+      soft,
+      JSON.stringify({
+        ...reply,
+        facts: [...reply.facts, { kind: "fact", sourceIds: ["too-long"], text: "Invented claim." }],
+      }),
+      [],
+    ),
+  ).toBeUndefined();
+  expect(
+    validateSoftSummary(
+      soft,
+      JSON.stringify({
+        ...reply,
+        facts: [...reply.facts, { kind: "fact", sourceIds: ["recent"], text: "A".repeat(4_096) }],
+      }),
+      [],
+    ),
+  ).toBeUndefined();
+  expect(planSoft(history, 300)).toBeUndefined();
+});

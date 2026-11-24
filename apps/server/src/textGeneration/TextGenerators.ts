@@ -1,6 +1,9 @@
 import {
+  type ContextRescueGeneratorChoice,
   type ListTextGeneratorModelsInput,
   type ListTextGeneratorModelsResult,
+  type ModelSelection,
+  type ProjectId,
   type ProviderInstanceId,
   TextGenerationError,
   type TextGeneratorConfig,
@@ -8,24 +11,69 @@ import {
   type TextGeneratorModel,
   textGeneratorForSelection,
 } from "@t3tools/contracts";
+import type {
+  RescueBillingRate,
+  RescueSummaryGenerator,
+} from "@t3tools/provider-core/server/textGeneration";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import { FetchHttpClient, HttpClient } from "effect/http";
 
 import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
+import { contextRescueJsonDigest } from "../orchestration-v2/ContextRescueRecord.ts";
 import { requireSettingsSecret } from "../secrets/settingsSecretValue.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
 import {
   TEXT_GENERATOR_DRIVERS,
+  generateStandaloneRescueSummary,
+  type RescueCompletionLimitField,
   type TextGeneratorConnection,
   TextGeneratorRequestError,
 } from "./textGeneratorDrivers.ts";
+
+type ResolveRescueSummaryInput = {
+  readonly projectId: ProjectId;
+  readonly choice?: ContextRescueGeneratorChoice | undefined;
+};
+
+type StandaloneRescueResolution =
+  | { readonly type: "unset" }
+  | {
+      readonly type: "unavailable";
+      readonly reason:
+        | "settings-unavailable"
+        | "managed-policy"
+        | "missing-generator"
+        | "disabled-generator"
+        | "invalid-selection"
+        | "unqualified";
+    }
+  | { readonly type: "available"; readonly generator: RescueSummaryGenerator };
+
+export class StandaloneRescueQualification extends Context.Service<
+  StandaloneRescueQualification,
+  {
+    readonly assess: (input: {
+      readonly config: Pick<TextGeneratorConfig, "kind" | "baseUrl">;
+      readonly selection: ModelSelection;
+    }) => Effect.Effect<
+      | {
+          readonly key: string;
+          readonly completionLimitField: RescueCompletionLimitField;
+          readonly windowTokens?: number;
+          readonly billing?: RescueBillingRate;
+        }
+      | undefined
+    >;
+  }
+>()("t3/textGeneration/TextGenerators/StandaloneRescueQualification") {}
 
 /** Text generators configured in settings: model APIs that generate text but cannot run agents. */
 export class TextGenerators extends Context.Service<
@@ -35,6 +83,9 @@ export class TextGenerators extends Context.Service<
     readonly runner: (
       id: ProviderInstanceId,
     ) => Effect.Effect<TextGenerationOperations.Runner | undefined>;
+    readonly resolveRescueSummary: (
+      input: ResolveRescueSummaryInput,
+    ) => Effect.Effect<StandaloneRescueResolution>;
     readonly listModels: (
       input: ListTextGeneratorModelsInput,
     ) => Effect.Effect<ListTextGeneratorModelsResult, TextGeneratorError>;
@@ -62,6 +113,9 @@ export const make = Effect.gen(function* () {
   const secrets = yield* SecretResolver.SecretResolver;
   const http = yield* HttpClient.HttpClient;
   const modelCache = yield* Ref.make(new Map<ProviderInstanceId, CachedModels>());
+  const qualification = Option.getOrUndefined(
+    yield* Effect.serviceOption(StandaloneRescueQualification),
+  );
   // Settings already drop saved generators under an allow-list; this stops unsaved ones too.
   const allowListed =
     settingsService.managedPolicy?.limits?.providers?.allowedDrivers !== undefined;
@@ -82,6 +136,94 @@ export const make = Effect.gen(function* () {
       Effect.mapError((cause) => new TextGeneratorRequestError({ detail: cause.message, cause })),
     );
     return { baseUrl: config.baseUrl, apiKey, label } satisfies TextGeneratorConnection;
+  });
+
+  const assessRescueSummary = Effect.fn("TextGenerators.assessRescueSummary")(function* (
+    input: ResolveRescueSummaryInput,
+  ) {
+    const read = settingsService.readConfiguredRescueGenerator;
+    if (read === undefined) return { type: "unavailable", reason: "settings-unavailable" } as const;
+    const chosen = yield* read(input).pipe(
+      Effect.orElseSucceed(
+        () => ({ type: "unavailable", reason: "settings-unavailable" }) as const,
+      ),
+    );
+    if (chosen.type !== "configured") return chosen;
+    const { config, selection } = chosen;
+    const destination = URL.parse(config.baseUrl)?.origin;
+    const proof =
+      qualification === undefined
+        ? undefined
+        : yield* qualification.assess({
+            config: { baseUrl: config.baseUrl, kind: config.kind },
+            selection,
+          });
+    const maxOutputTokens = TextGenerationOperations.RESCUE_SUMMARY_OUTPUT_TOKENS;
+    const maxInputBytes = TextGenerationOperations.rescueSummaryInputLimit(
+      proof?.windowTokens ?? 8_192,
+      maxOutputTokens,
+    );
+    if (
+      proof === undefined ||
+      destination === undefined ||
+      destination.length > 256 ||
+      proof.key.length === 0 ||
+      proof.key.length > 256 ||
+      maxInputBytes === 0 ||
+      (config.kind === "anthropic" && proof.completionLimitField !== "max_tokens")
+    ) {
+      return { type: "unavailable", reason: "unqualified" } as const;
+    }
+    return {
+      type: "qualified",
+      config,
+      completionLimitField: proof.completionLimitField,
+      route: {
+        kind: "standalone",
+        selection,
+        destination,
+        maxInputBytes,
+        maxOutputTokens,
+        ...(proof.billing === undefined ? {} : { billing: { ...proof.billing } }),
+        key: contextRescueJsonDigest([
+          config.kind,
+          config.baseUrl,
+          config.apiKey,
+          selection,
+          proof,
+          maxInputBytes,
+        ]),
+      },
+    } as const;
+  });
+
+  const resolveRescueSummary = Effect.fn("TextGenerators.resolveRescueSummary")(function* (
+    input: ResolveRescueSummaryInput,
+  ) {
+    const approved = yield* assessRescueSummary(input);
+    if (approved.type !== "qualified") return approved;
+    const generateRescueSummary = Effect.fn("TextGenerators.generateRescueSummary")(function* (
+      prompt: string,
+    ) {
+      if (Buffer.byteLength(prompt) > approved.route.maxInputBytes)
+        return TextGenerationOperations.rescueSummaryNotSent;
+      const current = yield* assessRescueSummary(input);
+      if (current.type !== "qualified" || current.route.key !== approved.route.key)
+        return TextGenerationOperations.rescueSummaryNotSent;
+      const connection = yield* connect(current.config).pipe(Effect.option);
+      if (Option.isNone(connection)) return TextGenerationOperations.rescueSummaryNotSent;
+      return yield* generateStandaloneRescueSummary({
+        kind: current.config.kind,
+        connection: connection.value,
+        model: current.route.selection.model,
+        completionLimitField: current.completionLimitField,
+        prompt,
+      }).pipe(Effect.provideService(HttpClient.HttpClient, http));
+    }, Effect.withTracerEnabled(false));
+    return {
+      type: "available",
+      generator: { route: approved.route, generateRescueSummary },
+    } as const;
   });
 
   const runnerFor =
@@ -186,7 +328,7 @@ export const make = Effect.gen(function* () {
     Effect.mapError((error) => new TextGeneratorError({ detail: error.detail })),
   );
 
-  return TextGenerators.of({ runner, listModels });
+  return TextGenerators.of({ runner, listModels, resolveRescueSummary });
 });
 
 export const layer = Layer.effect(TextGenerators, make).pipe(

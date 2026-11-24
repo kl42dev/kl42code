@@ -33,10 +33,17 @@ import type { ProjectionStoreV2Shape } from "./ProjectionStore.ts";
 const MAX_RESCUE_RECORDS = 512;
 const MAX_RESCUE_HISTORY_BYTES = 1_048_576;
 
-const redactRescueText = (text: string, knownCredentials: ReadonlyArray<string>) => {
-  for (const credential of knownCredentials) {
-    if (credential !== "") text = text.replaceAll(credential, "[redacted]");
-  }
+export const makeRescueRedactor = (knownCredentials: ReadonlyArray<string>) => {
+  const escaped = knownCredentials
+    .filter(Boolean)
+    .toSorted((left, right) => right.length - left.length)
+    .map((credential) => credential.replace(/[.*+?^$${}()|[\]\\]/gu, "\\$&"));
+  const known = escaped.length === 0 ? undefined : new RegExp(escaped.join("|"), "gu");
+  return (text: string) =>
+    redactRescueText(known === undefined ? text : text.replace(known, "[redacted]"));
+};
+
+const redactRescueText = (text: string) => {
   return text
     .replace(
       /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gu,
@@ -81,7 +88,7 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
       JOIN orchestration_v2_projection_provider_turns AS turn
         ON turn.provider_turn_id = attempt.provider_turn_id
         AND turn.run_attempt_id = attempt.attempt_id
-      LEFT JOIN orchestration_v2_projection_messages AS message
+      JOIN orchestration_v2_projection_messages AS message
         ON message.message_id = json_extract(run.payload_json, '$.userMessageId')
       WHERE item.thread_id = ${input.threadId}
         AND item.type NOT IN (
@@ -96,6 +103,14 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
         AND json_extract(run.payload_json, '$.providerInstanceId') = ${input.instanceId}
         AND json_extract(run.payload_json, '$.automaticCompaction') IS NULL
         AND json_extract(run.payload_json, '$.providerContinuation') IS NULL
+        AND message.thread_id = item.thread_id AND message.run_id = item.run_id
+        AND message.role = 'user'
+        AND json_extract(message.payload_json, '$.notification') IS NULL
+        AND json_extract(message.payload_json, '$.delegatedCompletion') IS NULL
+        AND json_extract(message.payload_json, '$.idleCompaction') IS NULL
+        AND json_extract(message.payload_json, '$.workflowScript') IS NULL
+        AND lower(trim(coalesce(json_extract(message.payload_json, '$.text'), ''))) NOT IN ('/compact', '/logout', '/goal')
+        AND lower(ltrim(coalesce(json_extract(message.payload_json, '$.text'), ''))) NOT LIKE '/goal %'
         AND attempt.thread_id = item.thread_id AND attempt.run_id = run.run_id
         AND attempt.provider_thread_id = item.provider_thread_id AND attempt.root_node_id = item.node_id
         AND attempt.status IN ('completed', 'interrupted', 'failed')
@@ -116,12 +131,6 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
            AND json_extract(attempt.payload_json, '$.reason') = 'initial'
            AND json_extract(item.payload_json, '$.inputIntent') IN ('turn_start', 'queued_turn')
            AND message.message_id = json_extract(item.payload_json, '$.messageId')
-           AND message.thread_id = item.thread_id AND message.run_id = item.run_id
-           AND message.role = 'user'
-           AND json_extract(message.payload_json, '$.notification') IS NULL
-           AND json_extract(message.payload_json, '$.delegatedCompletion') IS NULL
-           AND json_extract(message.payload_json, '$.idleCompaction') IS NULL
-           AND json_extract(message.payload_json, '$.workflowScript') IS NULL
            AND lower(trim(json_extract(item.payload_json, '$.text'))) NOT IN ('/compact', '/logout', '/goal')
            AND lower(ltrim(json_extract(item.payload_json, '$.text'))) NOT LIKE '/goal %')
         )
@@ -137,10 +146,11 @@ export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHist
     FROM eligible ORDER BY ordinal ASC, id ASC
   `;
     const messages: Array<OrchestrationV2HistoricalMessage> = [];
+    const redact = makeRescueRedactor(input.knownCredentials);
     let remainingBytes = MAX_RESCUE_HISTORY_BYTES;
     for (const row of rows) {
-      if (row.text === null) return undefined;
-      const text = redactRescueText(row.text, input.knownCredentials);
+      if (row.text === null || !row.text.isWellFormed()) return undefined;
+      const text = redact(row.text);
       remainingBytes -= Buffer.byteLength(text);
       if (remainingBytes < 0) return undefined;
       messages.push({

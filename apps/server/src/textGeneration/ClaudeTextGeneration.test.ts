@@ -20,7 +20,7 @@ import {
 } from "../provider/ClaudeModelCatalog.testFixtures.ts";
 import * as TextGeneration from "./TextGeneration.ts";
 import { sanitizeThreadTitle } from "@t3tools/provider-core/server/textGenerationUtils";
-import { makeClaudeTextGeneration } from "./ClaudeTextGeneration.ts";
+import { generateClaudeRescueSummary, makeClaudeTextGeneration } from "./ClaudeTextGeneration.ts";
 import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
@@ -623,5 +623,84 @@ it.layer(layerClaudeTextGenerationTest)("ClaudeTextGeneration", (it) => {
           expect(error.detail).toBe(`Claude CLI command failed: ${structuredOutputError}`);
         }),
     ),
+  );
+});
+
+it.layer(layerClaudeTextGenerationTest)("Claude rescue generation", (it) => {
+  it.effect.each(["valid", "tool", "old-binary"] as const)(
+    "runs one isolated process for %s",
+    (scenario) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-rescue-test-" });
+        const invocationLog = path.join(root, "invocations");
+        const binaryPath = writeFakeCli({
+          directory: path.join(root, "bin"),
+          name: "claude",
+          source: `
+            import { appendFileSync, readdirSync } from "node:fs";
+            import assert from "node:assert/strict";
+            appendFileSync(${JSON.stringify(invocationLog)}, "invoked\\n");
+            const args = process.argv.slice(2);
+            const expected = {
+              "--model": "claude-fixture",
+              "--tools": "",
+              "--setting-sources": "",
+              "--mcp-config": '{"mcpServers":{}}',
+              "--input-format": "text",
+              "--output-format": "stream-json",
+            };
+            for (const [flag, value] of Object.entries(expected)) {
+              assert.equal(args[args.indexOf(flag) + 1], value);
+            }
+            for (const flag of ["--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence"]) {
+              assert.ok(args.includes(flag));
+            }
+            assert.ok(!args.includes("--json-schema"));
+            assert.ok(!args.includes("--resume"));
+            assert.deepEqual(readdirSync(process.cwd()), []);
+            assert.deepEqual(readdirSync(process.env.CLAUDE_CONFIG_DIR), []);
+            assert.notEqual(process.cwd(), process.env.HOME);
+            assert.equal(process.env.T3_MCP_TOKEN, undefined);
+            let stdin = "";
+            for await (const chunk of process.stdin) stdin += chunk;
+            assert.equal(stdin, "Synthetic accepted history.");
+            const scenario = ${JSON.stringify(scenario)};
+            if (scenario === "old-binary") {
+              process.stderr.write("error: unknown option '--no-session-persistence'");
+              process.exit(1);
+            }
+            const write = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
+            write({ type: "system", subtype: "init", model: "claude-fixture", tools: [], mcp_servers: [] });
+            write({
+              type: "assistant",
+              message: {
+                model: "claude-fixture",
+                content: scenario === "tool" ? [{ type: "tool_use", name: "shell" }] : [{ type: "text", text: "Summary" }],
+              },
+            });
+            write({ type: "result", subtype: "success", is_error: false, result: "Summary" });
+          `,
+        });
+        const hostEnv = yield* HostProcess.Environment;
+        const reply = yield* generateClaudeRescueSummary({
+          binaryPath,
+          model: "claude-fixture",
+          environment: { PATH: hostEnv.PATH, SystemRoot: hostEnv.SystemRoot },
+          maxOutputTokens: 1_024,
+          maxInputBytes: 6_144,
+          managedSettingsCompatible: true,
+          prompt: "Synthetic accepted history.",
+        });
+        expect(reply).toEqual(
+          scenario === "valid"
+            ? { type: "accepted", text: "Summary" }
+            : scenario === "tool"
+              ? { type: "accepted" }
+              : { type: "unknown" },
+        );
+        expect(yield* fs.readFileString(invocationLog)).toBe("invoked\n");
+      }).pipe(Effect.scoped),
   );
 });

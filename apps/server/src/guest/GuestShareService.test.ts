@@ -14,6 +14,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderThreadId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -45,6 +46,7 @@ import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as CommandOutputHub from "../orchestration-v2/CommandOutputHub.ts";
+import { contextRescueJsonDigest } from "../orchestration-v2/ContextRescueRecord.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as EffectWorker from "../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -298,61 +300,73 @@ it.effect("omits context rescue metadata and denies direct guest item access", (
     const thread = yield* projections.getThread(threadId);
     const now = yield* DateTime.now;
     const rescueItemId = TurnItemId.make("context-rescue:guest-fixture");
-    yield* sink.write({
-      events: [
-        {
-          id: EventId.make("guest-rescue-order"),
-          type: "thread.metadata-updated",
-          threadId,
-          occurredAt: now,
-          payload: { ...thread, contextRescueOrder: ContextRescueMethod.literals },
-        },
-        {
-          id: EventId.make("guest-hidden-rescue"),
-          type: "turn-item.updated",
-          threadId,
-          occurredAt: now,
-          payload: {
-            id: rescueItemId,
-            type: "system_notice",
-            status: "completed",
+    const seedText = "guest-test-private-seed-canary";
+    const unsentInput = "guest-test-private-generator-input-canary";
+    const requestId = CommandId.make("guest-hidden-rescue");
+    const binding = ProviderThreadId.make("guest-fixture-binding");
+    assert.isTrue(
+      yield* sink.commitContextRescue({
+        record: {
+          receipt: {
+            version: 1,
+            id: "guest-fixture",
+            requestId,
             threadId,
-            runId: null,
-            nodeId: null,
-            providerThreadId: null,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: 10000,
-            title: null,
-            startedAt: null,
-            completedAt: now,
-            updatedAt: now,
-            message: "Context rescue started.",
-            contextRescue: {
-              version: 1,
-              id: "guest-fixture",
-              requestId: CommandId.make("guest-hidden-rescue"),
-              threadId,
-              actor: "human",
-              route: "fresh",
-              phase: "reserved",
-              order: ContextRescueMethod.literals,
-              candidates: [],
-              queueHeld: true,
-              replacementCommitted: false,
-              seedTransfer: "not-sent",
+            actor: "human",
+            route: "fresh",
+            phase: "prepared",
+            order: ContextRescueMethod.literals,
+            candidates: [{ method: "soft", disposition: "prepared", transfer: "confirmed" }],
+            method: "soft",
+            queueHeld: true,
+            replacementCommitted: true,
+            seedTransfer: "not-sent",
+          },
+          principal: { kind: "human", key: "guest-test-owner" },
+          cutDigest: "fixture-cut",
+          sourceKey: "fixture-source",
+          source: {
+            providerThreadId: binding,
+            providerSessionId: null,
+            nativeThreadId: "old-native",
+            historyHead: "fixture-history",
+            selection: thread.modelSelection,
+          },
+          stopGeneration: 0,
+          markerOrdinal: 10_000,
+          deadline: 10_000,
+          plans: [
+            {
+              candidate: { method: "soft", disposition: "available" },
+              inputText: unsentInput,
             },
+          ],
+          seed: {
+            method: "soft",
+            format: "text",
+            payload: seedText,
+            digest: contextRescueJsonDigest(seedText),
           },
         },
-      ],
-    });
+        events: [
+          {
+            id: EventId.make("guest-rescue-order"),
+            type: "thread.metadata-updated",
+            threadId,
+            occurredAt: now,
+            payload: { ...thread, contextRescueOrder: ContextRescueMethod.literals },
+          },
+        ],
+      }),
+    );
     const [, snapshot] = Array.from(
       yield* Stream.runCollect(Stream.take(yield* guestShares.stream(session), 2)),
     );
     if (snapshot?.type !== "thread" || snapshot.item.kind !== "snapshot") {
       return assert.fail("Expected the thread snapshot second.");
     }
+    assert.notInclude(JSON.stringify(snapshot), seedText);
+    assert.notInclude(JSON.stringify(snapshot), unsentInput);
     assert.isUndefined(snapshot.item.projection.thread.contextRescueOrder);
     assert.notInclude(
       snapshot.item.projection.visibleTurnItems.map(({ item }) => item.id),

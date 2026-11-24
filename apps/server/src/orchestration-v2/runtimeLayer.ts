@@ -17,6 +17,7 @@ import * as McpAppRequests from "../mcpApps/McpAppRequests.ts";
 import * as McpSignIn from "../mcpApps/McpSignIn.ts";
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import * as TextGenerators from "../textGeneration/TextGenerators.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as AgentSessionImporter from "../project/AgentSessionImporter.ts";
@@ -32,6 +33,7 @@ import * as CommandPolicy from "./CommandPolicy.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as ContextRescueClientAuthority from "./ContextRescueClientAuthority.ts";
 import * as ContextRescueService from "./ContextRescueService.ts";
+import * as ContextRescueSeeds from "./ContextRescueSeeds.ts";
 import * as ContextRescueStore from "./ContextRescueStore.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
@@ -118,6 +120,10 @@ const layerContextRescueProvided = ContextRescueService.layer.pipe(
       ProjectionStore.layer,
       ThreadCommandExecutor.layer,
       ProviderAdapterRegistry.layerFromProviderInstanceRegistry,
+      ContextRescueSeeds.layer.pipe(
+        Layer.provide(TextGeneration.layerRescueSummary),
+        Layer.provide(TextGenerators.layer),
+      ),
     ),
   ),
 );

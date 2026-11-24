@@ -9,6 +9,9 @@ import {
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
+  ProviderTurnId,
+  TurnItemId,
+  OrchestrationV2ThreadStreamItem,
   RunAttemptId,
   NodeId,
   type ContextRescuePreflight,
@@ -32,10 +35,18 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Schema from "effect/Schema";
+import * as Tracer from "effect/Tracer";
+import type * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
+import { teamHostThreadProjection } from "../cloud/TeamHostView.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
+import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import { buildBoundedThreadStreamSnapshot } from "./ThreadStream.ts";
+import * as Seeds from "./ContextRescueSeeds.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ContextRescue from "./ContextRescueService.ts";
 import { contextRescueJsonDigest } from "./ContextRescueRecord.ts";
@@ -147,6 +158,11 @@ const layerFixture = (
   options: {
     readonly prepare?: ProviderAdapter.ProviderContextRescueFreshBinding["prepare"];
     readonly build?: ContextRescue.ContextRescueMethods["Service"]["prepare"];
+    readonly methods?: Layer.Layer<
+      ContextRescue.ContextRescueMethods,
+      never,
+      SqlClient.SqlClient | ServerSettings.ServerSettingsService
+    >;
     readonly authority?: ContextRescue.ContextRescueAuthority["Service"];
   } = {},
 ) => {
@@ -177,35 +193,38 @@ const layerFixture = (
     planSelectionTransition: () => Effect.die("Fixture called provider switch."),
     openSession: () => Effect.die("Fixture opened a provider session."),
   };
-  const methods = Layer.succeed(ContextRescue.ContextRescueMethods, {
-    plan: ({ order }) =>
-      Effect.succeed(
-        order.map((method) => ({
-          candidate: {
-            method,
-            disposition: method === "soft" || method === "promotion" ? "available" : "unavailable",
-            ...(method === "promotion"
-              ? { targetSelection: { ...selection, model: "large-fixture" } }
-              : {}),
-          },
-          ...(method === "soft" ? { inputText: "Redacted fixture input." } : {}),
-        })),
-      ),
-    prepare:
-      options.build ??
-      (({ plan, issue }) => {
-        const seed = Effect.succeed({
-          type: "accepted",
-          value: {
-            method: plan.candidate.method,
-            format: "text",
-            payload: "Fixture seed.",
-            digest: contextRescueJsonDigest("Fixture seed."),
-          },
-        } as const);
-        return plan.candidate.method === "soft" ? issue(seed) : seed;
-      }),
-  });
+  const methods =
+    options.methods ??
+    Layer.succeed(ContextRescue.ContextRescueMethods, {
+      plan: ({ order }) =>
+        Effect.succeed(
+          order.map((method) => ({
+            candidate: {
+              method,
+              disposition:
+                method === "soft" || method === "promotion" ? "available" : "unavailable",
+              ...(method === "promotion"
+                ? { targetSelection: { ...selection, model: "large-fixture" } }
+                : {}),
+            },
+            ...(method === "soft" ? { inputText: "Redacted fixture input." } : {}),
+          })),
+        ),
+      prepare:
+        options.build ??
+        (({ plan, issue }) => {
+          const seed = Effect.succeed({
+            type: "accepted",
+            value: {
+              method: plan.candidate.method,
+              format: "text",
+              payload: "Fixture seed.",
+              digest: contextRescueJsonDigest("Fixture seed."),
+            },
+          } as const);
+          return plan.candidate.method === "soft" ? issue(seed) : seed;
+        }),
+    });
   const stores = Layer.mergeAll(
     Store.layer,
     ProjectionStore.layer,
@@ -222,9 +241,9 @@ const layerFixture = (
           : Layer.succeed(ContextRescue.ContextRescueAuthority, options.authority),
         ProviderAdapterRegistry.layerSingle(adapter),
         ThreadCommandExecutor.layer,
-        ServerSettings.layerTest(),
       ),
     ),
+    Layer.provide(ServerSettings.layerTest()),
   );
   return EffectWorker.layer.pipe(
     Layer.provide(Layer.mock(EffectWorker.OrchestrationEffectExecutorV2)({})),
@@ -1062,3 +1081,358 @@ for (const [variant, shouldRearm] of [
     }).pipe(Effect.provide(layerFixture())),
   );
 }
+
+const committedRescueHistory = (
+  threadId: ThreadId,
+  providerThread: OrchestrationV2ProviderThread,
+  now: DateTime.Utc,
+): ReadonlyArray<OrchestrationV2DomainEvent> => {
+  const runId = RunId.make("accepted-run");
+  const nodeId = NodeId.make("accepted-root");
+  const attemptId = RunAttemptId.make("accepted-attempt");
+  const providerTurnId = ProviderTurnId.make("accepted-turn");
+  const messageId = MessageId.make("accepted-message");
+  const userText = "Fix the date export without changing UTC.";
+  const provenance = { createdBy: "user", creationSource: "web" } as const;
+  return [
+    {
+      id: EventId.make("accepted-run"),
+      type: "run.created",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: runId,
+        threadId,
+        ordinal: 1,
+        providerInstanceId: instanceId,
+        providerThreadId: providerThread.id,
+        modelSelection: selection,
+        userMessageId: messageId,
+        rootNodeId: nodeId,
+        activeAttemptId: attemptId,
+        status: "completed",
+        requestedAt: now,
+        startedAt: now,
+        completedAt: now,
+        checkpointId: null,
+        contextHandoffId: null,
+      },
+    },
+    {
+      id: EventId.make("accepted-attempt"),
+      type: "run-attempt.created",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: attemptId,
+        nativeThreadId: providerThread.nativeThreadRef?.nativeId ?? "missing",
+        runId,
+        attemptOrdinal: 1,
+        rootNodeId: nodeId,
+        providerInstanceId: instanceId,
+        providerThreadId: providerThread.id,
+        providerTurnId,
+        reason: "initial",
+        status: "completed",
+        startedAt: now,
+        completedAt: now,
+      },
+    },
+    {
+      id: EventId.make("accepted-turn"),
+      type: "provider-turn.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: providerTurnId,
+        providerThreadId: providerThread.id,
+        nodeId,
+        runAttemptId: attemptId,
+        nativeTurnRef: { driver, nativeId: "native:accepted", strength: "strong" },
+        ordinal: 1,
+        status: "completed",
+        startedAt: now,
+        completedAt: now,
+      },
+    },
+    {
+      id: EventId.make("accepted-message"),
+      type: "message.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        ...provenance,
+        id: messageId,
+        threadId,
+        runId,
+        nodeId,
+        role: "user",
+        text: userText,
+        attachments: [],
+        streaming: false,
+        createdAt: now,
+        updatedAt: now,
+      },
+    },
+    {
+      id: EventId.make("accepted-item"),
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        ...provenance,
+        id: TurnItemId.make("accepted-item"),
+        threadId,
+        runId,
+        nodeId,
+        providerThreadId: providerThread.id,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed",
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "user_message",
+        messageId,
+        inputIntent: "turn_start",
+        text: userText,
+        attachments: [],
+      },
+    },
+  ];
+};
+
+effectIt.effect.each([
+  {
+    outcome: "unavailable",
+    finalPhase: "prepared",
+    method: "shake",
+    transfer: "not-sent",
+    generates: 0,
+  },
+  {
+    outcome: "not-sent",
+    finalPhase: "prepared",
+    method: "shake",
+    transfer: "not-sent",
+    generates: 1,
+  },
+  { outcome: "rejected", finalPhase: "failed", method: "soft", transfer: "rejected", generates: 1 },
+  {
+    outcome: "stale-route",
+    finalPhase: "failed",
+    method: "soft",
+    transfer: "not-sent",
+    generates: 0,
+  },
+  {
+    outcome: "unknown",
+    finalPhase: "failed",
+    method: "soft",
+    transfer: "unconfirmed",
+    generates: 1,
+  },
+  {
+    outcome: "invalid-summary",
+    finalPhase: "failed",
+    method: "soft",
+    transfer: "confirmed",
+    generates: 1,
+  },
+  {
+    outcome: "accepted",
+    finalPhase: "prepared",
+    method: "soft",
+    transfer: "confirmed",
+    generates: 1,
+  },
+  {
+    outcome: "accepted-fresh-refused",
+    finalPhase: "failed",
+    method: "soft",
+    transfer: "confirmed",
+    generates: 1,
+  },
+] as const)("Soft $outcome visits only the allowed candidates", (fixture) => {
+  let generations = 0;
+  let bindings = 0;
+  let generatorRouteKey = "summary-fixture";
+  const seedCanary = "fixture-private-generated-summary";
+  const summary = TextGeneration.RescueSummary.of({
+    resolve: () =>
+      Effect.succeed(
+        fixture.outcome === "unavailable"
+          ? { type: "unavailable", reason: "unqualified" }
+          : {
+              type: "available",
+              generator: {
+                route: {
+                  key: generatorRouteKey,
+                  kind: "standalone",
+                  selection: {
+                    instanceId: ProviderInstanceId.make("fixture-generator"),
+                    model: "fixture",
+                  },
+                  destination: "https://summary.test",
+                  maxInputBytes: 6_144,
+                  maxOutputTokens: 1_024,
+                },
+                generateRescueSummary: (prompt) =>
+                  Effect.sync(() => {
+                    generations++;
+                    expect(prompt).toContain("Fix the date export without changing UTC.");
+                    switch (fixture.outcome) {
+                      case "not-sent":
+                        return {
+                          type: "refused",
+                          reason: "pre-issue-refused",
+                          transfer: "not-sent",
+                        } as const;
+                      case "rejected":
+                        return {
+                          type: "refused",
+                          reason: "destination-rejected",
+                          transfer: "rejected",
+                        } as const;
+                      case "unknown":
+                        return { type: "unknown" } as const;
+                      case "invalid-summary":
+                        return { type: "accepted", text: "Invalid reply" } as const;
+                      default:
+                        return {
+                          type: "accepted",
+                          text: JSON.stringify({
+                            goal: {
+                              sourceId: "accepted-item",
+                              text: "Fix the date export without changing UTC.",
+                            },
+                            facts: [
+                              { kind: "fact", sourceIds: ["accepted-item"], text: seedCanary },
+                            ],
+                          }),
+                        } as const;
+                    }
+                  }),
+              },
+            },
+      ),
+  });
+  const methods = Seeds.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.succeed(TextGeneration.RescueSummary, summary),
+        Layer.succeed(Seeds.ContextRescuePlanning, {
+          assess: () =>
+            Effect.succeed({
+              current: {
+                selection,
+                windowTokens: 200_000,
+                maxWireBytes: 32_768,
+                reservedWireBytes: 512,
+                reservedContextTokens: 16_000,
+                formats: ["text", "history"],
+              },
+              promotions: [],
+            }),
+        }),
+      ),
+    ),
+  );
+  const logEntries: unknown[] = [];
+  const spanAttributes: unknown[] = [];
+  const tracer = Tracer.make({
+    span(options) {
+      const span = new Tracer.NativeSpan(options);
+      spanAttributes.push(span.attributes);
+      return span;
+    },
+  });
+  return Effect.gen(function* () {
+    const service = yield* ContextRescue.ContextRescueService;
+    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const { threadId, providerThread, events, now } = yield* makeThread("real-seed-plans");
+    yield* sink.write({
+      events: [...events, ...committedRescueHistory(threadId, providerThread, now)],
+    });
+    const preflight = yield* service.preflight({ threadId, route: "fresh" }, human);
+    const cut = requiredCut(preflight);
+    expect(generations).toBe(0);
+    const reserved = yield* service.start(
+      { threadId, cut, requestId: CommandId.make("fixture-rescue") },
+      human,
+    );
+    if (fixture.outcome === "stale-route") generatorRouteKey = "changed-fixture-route";
+    yield* worker.drain();
+    const receipt = yield* service.status({ threadId }, human);
+    expect(receipt).toMatchObject({
+      id: reserved.id,
+      phase: fixture.finalPhase,
+      method: fixture.method,
+    });
+    expect(receipt?.candidates.map(({ method }) => method)).toEqual(
+      fixture.method === "shake" ? ["soft", "shake"] : ["soft"],
+    );
+    expect(receipt?.candidates[0]?.transfer).toBe(fixture.transfer);
+    expect(generations).toBe(fixture.generates);
+    expect(bindings).toBe(
+      fixture.finalPhase === "prepared" || fixture.outcome === "accepted-fresh-refused" ? 1 : 0,
+    );
+
+    if (fixture.outcome === "accepted") {
+      const detail = yield* service.details({ threadId }, human);
+      expect(detail).toMatchObject({ seedText: expect.stringContaining(seedCanary) });
+      const viewer = {
+        principal: { kind: "human", key: "team-viewer" },
+        authorize: (_threadId: ThreadId, operation: string) => Effect.succeed(operation === "read"),
+      } as const;
+      expect((yield* service.details({ threadId }, viewer).pipe(Effect.flip)).reason).toBe(
+        "forbidden",
+      );
+      const snapshot = yield* projections.getThreadSnapshot(threadId);
+      const encode = Schema.encodeEffect(
+        Schema.fromJsonString(Schema.toCodecJson(OrchestrationV2ThreadStreamItem)),
+      );
+      const linked = yield* encode(buildBoundedThreadStreamSnapshot(snapshot));
+      const teamHost = yield* encode(
+        buildBoundedThreadStreamSnapshot({
+          ...snapshot,
+          projection: teamHostThreadProjection(snapshot.projection),
+        }),
+      );
+      expect(linked).toContain(reserved.id);
+      expect(teamHost).toContain(reserved.id);
+      expect(linked).not.toContain(seedCanary);
+      expect(teamHost).not.toContain(seedCanary);
+      expect(JSON.stringify(preflight)).not.toContain("Fix the date export");
+      expect(JSON.stringify(logEntries)).not.toContain(seedCanary);
+      const attributes = spanAttributes.flatMap((entry) =>
+        entry instanceof Map ? [...entry] : [],
+      );
+      expect(JSON.stringify(attributes)).not.toContain(seedCanary);
+    }
+  }).pipe(
+    Effect.provide(
+      layerFixture({
+        methods,
+        prepare: ({ reservationId }) =>
+          Effect.sync(() => {
+            bindings++;
+            return fixture.outcome === "accepted-fresh-refused"
+              ? { type: "refused", reason: "pre-issue-refused", transfer: "not-sent" }
+              : { type: "accepted", value: { nativeThreadId: `fresh-${reservationId}` } };
+          }),
+      }),
+    ),
+    Effect.provideService(Tracer.Tracer, tracer),
+    Effect.withLogger(
+      Logger.make(({ message, cause }) => {
+        logEntries.push({ message, cause });
+      }),
+    ),
+  );
+});

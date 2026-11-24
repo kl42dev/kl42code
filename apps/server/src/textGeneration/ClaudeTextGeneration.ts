@@ -12,6 +12,7 @@ import { type ClaudeSettings, TextGenerationError } from "@t3tools/contracts";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
+import type { RescueSummaryReply } from "@t3tools/provider-core/server/textGeneration";
 import {
   normalizeCliError,
   toJsonSchemaObject,
@@ -62,6 +63,212 @@ const CLAUDE_INVESTIGATION_DENIED = ["Bash(git * --output*)", "Bash(git * -o *)"
 const NO_SESSION_PERSISTENCE = "--no-session-persistence";
 // Claude Code before 2.0.63 exits with this on stderr; those runs retry without the flag.
 const NO_SESSION_PERSISTENCE_REJECTED = `error: unknown option '${NO_SESSION_PERSISTENCE}'`;
+
+const decodeRescueEvent = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Union([
+      Schema.Struct({
+        type: Schema.Literal("system"),
+        subtype: Schema.Literal("init"),
+        model: Schema.String,
+        tools: Schema.Array(Schema.Unknown),
+        mcp_servers: Schema.Array(Schema.Unknown),
+      }),
+      Schema.Struct({
+        type: Schema.Literal("assistant"),
+        message: Schema.Struct({
+          model: Schema.String,
+          content: Schema.Array(Schema.Struct({ type: Schema.String })),
+        }),
+      }),
+      Schema.Struct({
+        type: Schema.Literal("result"),
+        subtype: Schema.String,
+        is_error: Schema.Boolean,
+        result: Schema.optionalKey(Schema.String),
+      }),
+    ]),
+  ),
+);
+
+// The route owner must qualify the exact binary, effective settings, authentication and limits.
+export const generateClaudeRescueSummary = Effect.fn("ClaudeTextGeneration.generateRescueSummary")(
+  function* (input: {
+    readonly binaryPath: string;
+    readonly model: string;
+    readonly environment: Readonly<
+      Partial<
+        Record<
+          | "PATH"
+          | "SystemRoot"
+          | "ANTHROPIC_API_KEY"
+          | "ANTHROPIC_AUTH_TOKEN"
+          | "ANTHROPIC_BASE_URL",
+          string | undefined
+        >
+      >
+    >;
+    readonly maxInputBytes: number;
+    readonly maxOutputTokens: number;
+    readonly managedSettingsCompatible: boolean;
+    readonly prompt: string;
+  }): Effect.fn.Return<
+    RescueSummaryReply,
+    never,
+    FileSystem.FileSystem | Path.Path | ChildProcessSpawner.ChildProcessSpawner | Scope.Scope
+  > {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const inputLimit = TextGenerationOperations.rescueSummaryInputLimit(
+      8_192,
+      input.maxOutputTokens,
+    );
+    if (
+      !input.managedSettingsCompatible ||
+      !path.isAbsolute(input.binaryPath) ||
+      !/^[\w.:[\]/-]{1,256}$/u.test(input.model) ||
+      !Number.isSafeInteger(input.maxInputBytes) ||
+      input.maxInputBytes < 1 ||
+      input.maxInputBytes > inputLimit ||
+      !input.prompt.isWellFormed() ||
+      Buffer.byteLength(input.prompt) > input.maxInputBytes
+    )
+      return TextGenerationOperations.rescueSummaryNotSent;
+
+    const directories = yield* Effect.all([
+      fs.makeTempDirectoryScoped({ prefix: "t3-rescue-cwd-" }),
+      fs.makeTempDirectoryScoped({ prefix: "t3-rescue-config-" }),
+      fs.makeTempDirectoryScoped({ prefix: "t3-rescue-home-" }),
+    ]).pipe(Effect.option);
+    if (Option.isNone(directories)) return TextGenerationOperations.rescueSummaryNotSent;
+    const [cwd, config, home] = directories.value;
+    const env = {
+      PATH: input.environment.PATH,
+      SystemRoot: input.environment.SystemRoot,
+      ANTHROPIC_API_KEY: input.environment.ANTHROPIC_API_KEY,
+      ANTHROPIC_AUTH_TOKEN: input.environment.ANTHROPIC_AUTH_TOKEN,
+      ANTHROPIC_BASE_URL: input.environment.ANTHROPIC_BASE_URL,
+      HOME: home,
+      USERPROFILE: home,
+      CLAUDE_CONFIG_DIR: config,
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      DISABLE_AUTO_COMPACT: "1",
+      CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(input.maxOutputTokens),
+    };
+    const command = yield* resolveSpawnCommand(
+      input.binaryPath,
+      [
+        "-p",
+        "--input-format",
+        "text",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--max-turns",
+        "1",
+        "--model",
+        input.model,
+        "--tools",
+        "",
+        "--setting-sources",
+        "",
+        "--mcp-config",
+        '{"mcpServers":{}}',
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        NO_SESSION_PERSISTENCE,
+        "--permission-mode",
+        "dontAsk",
+        "--settings",
+        '{"disableAllHooks":true}',
+      ],
+      { env },
+    ).pipe(Effect.option);
+    if (Option.isNone(command)) return TextGenerationOperations.rescueSummaryNotSent;
+    const child = yield* spawner
+      .spawn(
+        ChildProcess.make(command.value.command, command.value.args, {
+          cwd,
+          env,
+          extendEnv: false,
+          shell: command.value.shell,
+          stdin: { stream: Stream.encodeText(Stream.make(input.prompt)) },
+          forceKillAfter: "1 second",
+        }),
+      )
+      .pipe(Effect.option);
+    if (Option.isNone(child)) return { type: "unknown" };
+
+    let ready = false;
+    let accepted = false;
+    let finished = false;
+    let text: string | undefined;
+    const outputBudget = { remaining: TextGenerationOperations.RESCUE_SUMMARY_RESPONSE_BYTES };
+    const stdout = TextGenerationOperations.boundedRescueSummaryBytes(
+      child.value.stdout,
+      outputBudget,
+    ).pipe(
+      Stream.decodeText(),
+      Stream.splitLines,
+      Stream.runForEach((line) =>
+        Effect.suspend(() => {
+          const event = Option.getOrUndefined(decodeRescueEvent(line));
+          if (
+            event?.type === "system" &&
+            !ready &&
+            !accepted &&
+            event.model === input.model &&
+            event.tools.length === 0 &&
+            event.mcp_servers.length === 0
+          ) {
+            ready = true;
+            return Effect.void;
+          }
+          if (event?.type === "assistant" && ready && !accepted && !finished) {
+            accepted = true;
+            if (
+              event.message.model === input.model &&
+              event.message.content.length > 0 &&
+              event.message.content.every((part) => part.type === "text")
+            )
+              return Effect.void;
+          }
+          if (event?.type === "result" && ready && accepted && !finished) {
+            finished = true;
+            if (event.subtype === "success" && !event.is_error) text = event.result;
+            return Effect.void;
+          }
+          return Effect.fail("unexpected-rescue-event" as const);
+        }),
+      ),
+    );
+    const ended = yield* Effect.all(
+      [
+        stdout,
+        TextGenerationOperations.boundedRescueSummaryBytes(child.value.stderr, outputBudget).pipe(
+          Stream.runDrain,
+        ),
+        child.value.exitCode,
+      ],
+      { concurrency: "unbounded" },
+    ).pipe(Effect.option);
+    if (!accepted) return { type: "unknown" };
+    return Option.isSome(ended) && ended.value[2] === 0 && text !== undefined
+      ? { type: "accepted", text }
+      : { type: "accepted" };
+  },
+  Effect.scoped,
+  (effect) =>
+    effect.pipe(
+      Effect.withTracerEnabled(false),
+      Effect.timeoutOrElse({
+        duration: "2 minutes",
+        orElse: () => Effect.succeed({ type: "unknown" } as const),
+      }),
+    ),
+);
+
 // Only a rejection of images as such marks a model text-only, not a size or count limit.
 const IMAGES_UNSUPPORTED =
   /image[^\n]*(?:not support|unsupported)|(?:not support|unsupported)[^\n]*image/i;
