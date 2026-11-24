@@ -45,6 +45,7 @@ import type {
   ProviderAdapterV2ExactWorkHandle,
   ProviderAdapterV2ExactWorkOwner,
 } from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -911,7 +912,13 @@ const makeTargetIssueRouter = (deps: {
       const effect = issuer.issue({ target, recordEvidence: evidenceCb });
       const outcome =
         catchExternalCause !== undefined
-          ? yield* effect.pipe(Effect.catchCause(() => Effect.succeed(catchExternalCause(lane))))
+          ? yield* effect.pipe(
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.failCause(cause)
+                  : Effect.succeed(catchExternalCause(lane)),
+              ),
+            )
           : yield* effect;
       return { kind: "outcome", outcome, source: "acceptance", lane };
     });
@@ -969,15 +976,17 @@ const makeTargetIssueRouter = (deps: {
         const result =
           catchExternalCause !== undefined
             ? yield* delegateEffect.pipe(
-                Effect.catchCause(() =>
-                  Effect.succeed({
-                    kind: "outcome" as const,
-                    outcome: {
-                      state: "failed" as const,
-                      reason: "execution_failed" as const,
-                      retryable: false,
-                    },
-                  }),
+                Effect.catchCause((cause) =>
+                  Cause.hasInterruptsOnly(cause)
+                    ? Effect.failCause(cause)
+                    : Effect.succeed({
+                        kind: "outcome" as const,
+                        outcome: {
+                          state: "failed" as const,
+                          reason: "execution_failed" as const,
+                          retryable: false,
+                        },
+                      }),
                 ),
               )
             : yield* delegateEffect.pipe(Effect.mapError(mapUnavailable));
@@ -1812,11 +1821,22 @@ export const layerWorkerWithOptions = (
           selectionKind: operation.selectionKind,
           recordEvidence,
           beforeExternalIssue: store.markIssued({ operationId, ordinal, workerId }),
-          catchExternalCause: (lane) => ({
-            state: "failed",
-            reason: "execution_failed",
-            retryable: lane === "remote",
-          }),
+          // Once markIssued commits, an unclassified issuer failure leaves external state uncertain;
+          // keep the target outstanding so subsequent terminal evidence can still settle it.
+          catchExternalCause: (lane) =>
+            lane === "remote"
+              ? {
+                  state: "outstanding",
+                  reason: "awaiting_peer",
+                  canSend: true,
+                  canSettle: true,
+                }
+              : {
+                  state: "outstanding",
+                  reason: "awaiting_provider",
+                  canSend: false,
+                  canSettle: true,
+                },
         });
 
         if (routed.kind === "skipped" || routed.kind === "already_committed") {

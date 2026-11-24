@@ -7,6 +7,7 @@ import {
   EnvironmentId,
   EventId,
   MessageId,
+  NodeId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -22,7 +23,7 @@ import {
   ThreadTaskKey,
   ThreadTaskRequestId,
   ThreadTaskStopPageV1,
-  type ThreadTasksError,
+  ThreadTasksError,
   threadTasksJsonBytes,
 } from "@t3tools/contracts";
 import {
@@ -481,7 +482,7 @@ describe("ThreadTaskStopStore", () => {
   );
 
   it.effect(
-    "reconciles process loss distinctly across pending, claimed, issued, and peer kinds",
+    "reconciles process loss distinctly across pending, claimed, issued, settled, and peer kinds",
     () =>
       Effect.gen(function* () {
         yield* runMigrations();
@@ -499,13 +500,16 @@ describe("ThreadTaskStopStore", () => {
           audience: "ordinary",
           canonicalRequestDigest: digest,
           targets: [
+            // 0: provider -> claimed & markIssued -> original_runtime_lost (with coalesced follower!)
             {
               ordinal: 0,
               rowKey: rowKeyA,
               action: "interruptTurn",
               targetKind: "provider",
+              coalesceKey: "ck:p2-4-issued",
               outcome: { state: "accepted" },
             },
+            // 1: force -> claimed ONLY (never passed markIssued) -> unissued_runtime_lost
             {
               ordinal: 1,
               rowKey: rowKeyB,
@@ -513,6 +517,7 @@ describe("ThreadTaskStopStore", () => {
               targetKind: "force",
               outcome: { state: "accepted" },
             },
+            // 2: T3-only local_delegate -> claimed -> requeued to pending
             {
               ordinal: 2,
               rowKey: rowKeyA,
@@ -520,6 +525,7 @@ describe("ThreadTaskStopStore", () => {
               targetKind: "local_delegate",
               outcome: { state: "accepted" },
             },
+            // 3: remote_delegate -> issued with canSend=true, canSettle=false -> requeued to pending
             {
               ordinal: 3,
               rowKey: rowKeyB,
@@ -527,12 +533,41 @@ describe("ThreadTaskStopStore", () => {
               targetKind: "remote_delegate",
               outcome: { state: "accepted" },
             },
+            // 4: provider -> settled after proof -> untouched by process-loss recovery
+            {
+              ordinal: 4,
+              rowKey: rowKeyA,
+              action: "interruptTurn",
+              targetKind: "provider",
+              outcome: { state: "accepted" },
+            },
           ],
         });
 
-        // Claim ordinal 0 (provider) -> mark issued; claim ordinal 1 (force) -> leave claimed;
-        // claim ordinal 2 (local_delegate) -> leave claimed; leave ordinal 3 pending.
-        // Actually let's test unissued provider too by claiming 1,2,3 in order? Wait: order is 0,1,2,3.
+        // Coalesced follower referencing ordinal 0 must also transition to original_runtime_lost.
+        const opFollower = uuid(902);
+        yield* store.insertOperation({
+          operationId: opFollower,
+          threadId,
+          operationKind: "tasks",
+          selectionKind: "row",
+          requestMethod: "applyThreadTaskAction",
+          destinationEnvironmentId: envId,
+          principal: "op-2",
+          audience: "ordinary",
+          canonicalRequestDigest: digest,
+          targets: [
+            {
+              ordinal: 0,
+              rowKey: rowKeyA,
+              action: "interruptTurn",
+              targetKind: "provider",
+              coalesceKey: "ck:p2-4-issued",
+              outcome: { state: "accepted" },
+            },
+          ],
+        });
+
         const c0 = yield* store.claimNextTarget({ workerId: "old" });
         if (Option.isNone(c0)) return assert.fail("expected c0");
         assert.strictEqual(c0.value.target.ordinal, 0);
@@ -549,6 +584,29 @@ describe("ThreadTaskStopStore", () => {
         const c3 = yield* store.claimNextTarget({ workerId: "old" });
         if (Option.isNone(c3)) return assert.fail("expected c3");
         assert.strictEqual(c3.value.target.ordinal, 3);
+        assert.isTrue(yield* store.markIssued({ operationId: op, ordinal: 3, workerId: "old" }));
+        yield* store.recordOutcome({
+          operationId: op,
+          ordinal: 3,
+          outcome: {
+            state: "outstanding",
+            reason: "peer_offline",
+            canSend: true,
+            canSettle: false,
+          },
+          source: "acceptance",
+        });
+
+        const c4 = yield* store.claimNextTarget({ workerId: "old" });
+        if (Option.isNone(c4)) return assert.fail("expected c4");
+        assert.strictEqual(c4.value.target.ordinal, 4);
+        assert.isTrue(yield* store.markIssued({ operationId: op, ordinal: 4, workerId: "old" }));
+        yield* store.recordOutcome({
+          operationId: op,
+          ordinal: 4,
+          outcome: { state: "confirmed", disposition: "interrupted" },
+          source: "evidence",
+        });
 
         // Also insert an unissued pending local provider target in a second op.
         const opUnissued = uuid(901);
@@ -575,27 +633,45 @@ describe("ThreadTaskStopStore", () => {
 
         const reconciled = yield* store.reconcileAfterProcessLoss();
         assert.deepStrictEqual(reconciled, {
-          settledUnissued: 1,
-          markedLost: 2,
+          settledUnissued: 2,
+          markedLost: 1,
           requeued: 2,
         });
 
         const afterOp = yield* store.getOperation(op);
         if (Option.isNone(afterOp)) return assert.fail("expected op");
+        // Issued provider -> original_runtime_lost
         assert.deepStrictEqual(afterOp.value.targets[0]?.outcome, {
           state: "outstanding",
           reason: "original_runtime_lost",
           canSend: false,
           canSettle: false,
         });
+        // Claimed-but-unissued force -> unissued_runtime_lost (settled!)
+        assert.strictEqual(afterOp.value.targets[1]?.phase, "settled");
         assert.deepStrictEqual(afterOp.value.targets[1]?.outcome, {
+          state: "failed",
+          reason: "unissued_runtime_lost",
+          retryable: false,
+        });
+        assert.strictEqual(afterOp.value.targets[2]?.phase, "pending");
+        assert.strictEqual(afterOp.value.targets[3]?.phase, "pending");
+        // Already-settled target stays untouched
+        assert.strictEqual(afterOp.value.targets[4]?.phase, "settled");
+        assert.deepStrictEqual(afterOp.value.targets[4]?.outcome, {
+          state: "confirmed",
+          disposition: "interrupted",
+        });
+
+        // Coalesced follower of ordinal 0 also moved to original_runtime_lost.
+        const afterFollower = yield* store.getOperation(opFollower);
+        if (Option.isNone(afterFollower)) return assert.fail("expected opFollower");
+        assert.deepStrictEqual(afterFollower.value.targets[0]?.outcome, {
           state: "outstanding",
           reason: "original_runtime_lost",
           canSend: false,
           canSettle: false,
         });
-        assert.strictEqual(afterOp.value.targets[2]?.phase, "pending");
-        assert.strictEqual(afterOp.value.targets[3]?.phase, "pending");
 
         const afterUnissued = yield* store.getOperation(opUnissued);
         if (Option.isNone(afterUnissued)) return assert.fail("expected opUnissued");
@@ -3341,7 +3417,7 @@ describe("ThreadTaskStopService integration", () => {
             audience: "ordinary",
             canonicalRequestDigest: digest,
             targets: [
-              // 0: unissued local delegate interruptDelegatedTurn -> unissued_runtime_lost
+              // 0: issued local delegate interruptDelegatedTurn -> original_runtime_lost
               {
                 ordinal: 0,
                 rowKey: rowKeyA,
@@ -3349,7 +3425,7 @@ describe("ThreadTaskStopService integration", () => {
                 targetKind: "local_delegate",
                 outcome: { state: "accepted" },
               },
-              // 1: claimed provider target -> original_runtime_lost
+              // 1: claimed-but-unissued provider target -> unissued_runtime_lost
               {
                 ordinal: 1,
                 rowKey: rowKeyB,
@@ -3375,12 +3451,17 @@ describe("ThreadTaskStopService integration", () => {
             ],
           });
 
-          // Simulate crash mid-claim: leave ordinal 0 pending, claim ordinals 1 and 2?
-          // Claim order is 0, 1, 2; insert ordinal 0 in a separate op so it stays pending while 1 and 2 are claimed.
+          // Simulate crash across milestones:
+          // - ordinal 0 passed markIssued (after issue -> original_runtime_lost)
+          // - ordinal 1 claimed but never passed markIssued (after claim before issue -> unissued_runtime_lost)
+          // - ordinal 2 claimed T3-only delegate removal (requeued & replayed)
           const c0 = yield* stopStore.claimNextTarget({ workerId: "crashed" });
           const c1 = yield* stopStore.claimNextTarget({ workerId: "crashed" });
           const c2 = yield* stopStore.claimNextTarget({ workerId: "crashed" });
           assert.isTrue(Option.isSome(c0) && Option.isSome(c1) && Option.isSome(c2));
+          assert.isTrue(
+            yield* stopStore.markIssued({ operationId: opRec, ordinal: 0, workerId: "crashed" }),
+          );
 
           const opUnissuedDelProvider = uuid(1502);
           yield* stopStore.insertOperation({
@@ -3409,18 +3490,18 @@ describe("ThreadTaskStopService integration", () => {
 
           const recOp = yield* stopStore.getOperation(opRec);
           if (Option.isNone(recOp)) return assert.fail("expected opRec");
-          // Claimed interruptDelegatedTurn & claimed provider -> original_runtime_lost (never reissued).
+          // Issued interruptDelegatedTurn -> original_runtime_lost; claimed-before-issue provider -> unissued_runtime_lost.
           assert.deepStrictEqual(recOp.value.targets[0]?.outcome, {
             state: "outstanding",
             reason: "original_runtime_lost",
             canSend: false,
             canSettle: false,
           });
+          assert.strictEqual(recOp.value.targets[1]?.phase, "settled");
           assert.deepStrictEqual(recOp.value.targets[1]?.outcome, {
-            state: "outstanding",
-            reason: "original_runtime_lost",
-            canSend: false,
-            canSettle: false,
+            state: "failed",
+            reason: "unissued_runtime_lost",
+            retryable: false,
           });
           // Claimed T3-only local_delegate removeQueuedDelegate was requeued to pending!
           assert.strictEqual(recOp.value.targets[2]?.phase, "pending");
@@ -3446,6 +3527,271 @@ describe("ThreadTaskStopService integration", () => {
             (yield* orchestrator.getThreadProjection(childId)).runs[0]?.status,
             "cancelled",
           );
+        }).pipe(Effect.provide(harness));
+      }),
+  );
+
+  it.effect(
+    "keeps uncertain post-issue failures non-terminal so late evidence settles them while keeping explicit definite failures terminal",
+    () =>
+      Effect.gen(function* () {
+        const evidenceByOp = new Map<
+          ThreadTaskRequestId,
+          (evidence: ThreadTaskStopTerminalEvidence) => Effect.Effect<void, ThreadTasksError>
+        >();
+        const modeByOp = new Map<ThreadTaskRequestId, "throw" | "definite_fail">();
+        const tid = ThreadId.make("thread:p2-4-uncertain-failure");
+        const keyThrow = "5".repeat(64) as ThreadTaskKey;
+        const keyDefinite = "6".repeat(64) as ThreadTaskKey;
+        const keyRemote = "7".repeat(64) as ThreadTaskKey;
+
+        const makeBg = (k: ThreadTaskKey, inc: string) => {
+          const fence = {
+            kind: "provider" as const,
+            handle: {
+              action: "stopBackgroundCommand" as const,
+              threadId: tid,
+              providerInstanceId: instanceId,
+              providerSessionId: ProviderSessionId.make("session:p2-4"),
+              providerThreadId: ProviderThreadId.make("pt:p2-4"),
+              runtimeIncarnation: "rt:p2-4",
+              bindingIncarnation: "bind:p2-4",
+              registrationKey: k,
+              incarnation: inc,
+              nativeTaskId: inc,
+            },
+          };
+          const selection = {
+            kind: "row" as const,
+            action: "stopBackgroundCommand" as const,
+            locator: { kind: "registration" as const, registrationKey: k },
+            expectedGeneration: computeThreadTaskGeneration({
+              destinationEnvironmentId: envId,
+              threadId: tid,
+              action: "stopBackgroundCommand",
+              fence,
+            }),
+          };
+          return {
+            row: {
+              key: k,
+              kind: "background" as const,
+              work: "command" as const,
+              status: "running" as const,
+              control: selection,
+            },
+            candidate: {
+              rowKey: k,
+              owner: { environmentId: envId, threadId: tid },
+              kind: "row" as const,
+              selection,
+              fence,
+            } satisfies ThreadTaskCandidate,
+          };
+        };
+
+        const throwBg = makeBg(keyThrow, "throw-inc");
+        const definiteBg = makeBg(keyDefinite, "definite-inc");
+        const remoteFence = {
+          kind: "remoteDelegate" as const,
+          taskId: NodeId.make("node:p2-4-remote"),
+          child: {
+            environmentId: EnvironmentId.make("env-peer-p2-4"),
+            threadId: ThreadId.make("thread:peer-p2-4"),
+          },
+          selection: {
+            kind: "row" as const,
+            action: "interruptTurn" as const,
+            locator: { kind: "run" as const, runId: RunId.make("run:peer-p2-4") },
+            expectedGeneration: "8".repeat(64) as ThreadTaskGeneration,
+          },
+        };
+        const remoteSelection = {
+          kind: "row" as const,
+          action: "interruptRemoteDelegatedTurn" as const,
+          locator: { kind: "subagent" as const, taskId: remoteFence.taskId },
+          expectedGeneration: computeThreadTaskGeneration({
+            destinationEnvironmentId: envId,
+            threadId: tid,
+            action: "interruptRemoteDelegatedTurn",
+            fence: remoteFence,
+          }),
+        };
+
+        const providerIssuer: ThreadTaskProviderStopIssuer["Service"] = {
+          issue: ({ target, recordEvidence }) => {
+            evidenceByOp.set(target.operationId, recordEvidence);
+            if (modeByOp.get(target.operationId) === "definite_fail") {
+              return Effect.succeed({
+                state: "failed",
+                reason: "request_rejected",
+                retryable: false,
+              } as const);
+            }
+            return Effect.fail(new ThreadTasksError({ reason: "unavailable" }));
+          },
+        };
+        const remoteIssuer: ThreadTaskRemoteStopIssuer["Service"] = {
+          issue: ({ target, recordEvidence }) => {
+            evidenceByOp.set(target.operationId, recordEvidence);
+            return Effect.die("peer transport closed after send");
+          },
+        };
+
+        const harness = makeIntegrationHarness({
+          providerIssuer,
+          extraCandidates: () =>
+            Effect.succeed({
+              rows: [
+                throwBg.row,
+                definiteBg.row,
+                {
+                  key: keyRemote,
+                  kind: "delegate" as const,
+                  status: "running" as const,
+                  control: remoteSelection,
+                },
+              ],
+              candidates: [
+                throwBg.candidate,
+                definiteBg.candidate,
+                {
+                  rowKey: keyRemote,
+                  owner: { environmentId: envId, threadId: tid },
+                  kind: "row" as const,
+                  selection: remoteSelection,
+                  fence: remoteFence,
+                },
+              ],
+            }),
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const stopStore = yield* ThreadTaskStopStore;
+          const tasksRead = yield* ThreadTasksService;
+          const authSessions = yield* AuthSessions.AuthSessionRepository;
+          const enrollments = yield* TeamHostEnrollments.TeamHostEnrollments;
+          const stopService = yield* Effect.provide(
+            ThreadTaskStopService,
+            Layer.fresh(layerThreadTaskStopService).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+                  Layer.succeed(ThreadTaskStopStore, stopStore),
+                  Layer.succeed(ThreadTasksService, tasksRead),
+                  Layer.succeed(ThreadTaskProviderStopIssuer, providerIssuer),
+                  Layer.succeed(ThreadTaskRemoteStopIssuer, remoteIssuer),
+                  Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
+                  Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
+                ),
+              ),
+            ),
+          );
+          const stopWorker = yield* Effect.provide(
+            ThreadTaskStopWorker,
+            Layer.fresh(layerThreadTaskStopWorker).pipe(
+              Layer.provide(
+                Layer.mergeAll(
+                  Layer.succeed(Orchestrator.OrchestratorV2, orchestrator),
+                  Layer.succeed(ThreadTaskStopStore, stopStore),
+                  Layer.succeed(ThreadTaskProviderStopIssuer, providerIssuer),
+                  Layer.succeed(ThreadTaskRemoteStopIssuer, remoteIssuer),
+                  Layer.succeed(AuthSessions.AuthSessionRepository, authSessions),
+                  Layer.succeed(TeamHostEnrollments.TeamHostEnrollments, enrollments),
+                ),
+              ),
+            ),
+          );
+
+          yield* createThread(tid);
+          const owner = { environmentId: envId, threadId: tid };
+          const opThrow = uuid(1510);
+          const opDefinite = uuid(1511);
+          const opRemoteThrow = uuid(1512);
+          modeByOp.set(opThrow, "throw");
+          modeByOp.set(opDefinite, "definite_fail");
+
+          yield* stopService.apply({
+            owner,
+            authority: defaultAuthority,
+            request: { threadId: tid, requestId: opThrow, selection: throwBg.candidate.selection },
+          });
+          yield* stopService.apply({
+            owner,
+            authority: defaultAuthority,
+            request: {
+              threadId: tid,
+              requestId: opDefinite,
+              selection: definiteBg.candidate.selection,
+            },
+          });
+          yield* stopService.apply({
+            owner,
+            authority: defaultAuthority,
+            request: { threadId: tid, requestId: opRemoteThrow, selection: remoteSelection },
+          });
+
+          while (yield* stopWorker.runOnce) {
+            // drain all three
+          }
+
+          // 1. Unclassified provider failure after markIssued -> non-terminal outstanding!
+          const throwStored = Option.getOrThrow(yield* stopStore.getOperation(opThrow));
+          assert.isFalse(throwStored.operation.settled);
+          assert.strictEqual(throwStored.targets[0]?.phase, "issued");
+          assert.deepStrictEqual(throwStored.targets[0]?.outcome, {
+            state: "outstanding",
+            reason: "awaiting_provider",
+            canSend: false,
+            canSettle: true,
+          });
+          // Late terminal proof MUST still settle it!
+          yield* evidenceByOp.get(opThrow)!({ state: "confirmed", disposition: "cancelled" });
+          const throwSettled = Option.getOrThrow(yield* stopStore.getOperation(opThrow));
+          assert.isTrue(throwSettled.operation.settled);
+          assert.deepStrictEqual(throwSettled.targets[0]?.outcome, {
+            state: "confirmed",
+            disposition: "cancelled",
+          });
+
+          // 2. Unclassified remote failure after markIssued -> non-terminal outstanding!
+          const remoteStored = Option.getOrThrow(yield* stopStore.getOperation(opRemoteThrow));
+          assert.isFalse(remoteStored.operation.settled);
+          assert.strictEqual(remoteStored.targets[0]?.phase, "issued");
+          assert.deepStrictEqual(remoteStored.targets[0]?.outcome, {
+            state: "outstanding",
+            reason: "awaiting_peer",
+            canSend: true,
+            canSettle: true,
+          });
+          yield* evidenceByOp.get(opRemoteThrow)!({
+            state: "confirmed",
+            disposition: "interrupted",
+          });
+          const remoteSettled = Option.getOrThrow(yield* stopStore.getOperation(opRemoteThrow));
+          assert.isTrue(remoteSettled.operation.settled);
+          assert.deepStrictEqual(remoteSettled.targets[0]?.outcome, {
+            state: "confirmed",
+            disposition: "interrupted",
+          });
+
+          // 3. Explicit definite failure returned by issuer stays terminal and ignores late evidence.
+          const defStored = Option.getOrThrow(yield* stopStore.getOperation(opDefinite));
+          assert.isTrue(defStored.operation.settled);
+          assert.strictEqual(defStored.targets[0]?.phase, "settled");
+          assert.deepStrictEqual(defStored.targets[0]?.outcome, {
+            state: "failed",
+            reason: "request_rejected",
+            retryable: false,
+          });
+          yield* evidenceByOp.get(opDefinite)!({ state: "confirmed", disposition: "cancelled" });
+          const defAfterLate = Option.getOrThrow(yield* stopStore.getOperation(opDefinite));
+          assert.deepStrictEqual(defAfterLate.targets[0]?.outcome, {
+            state: "failed",
+            reason: "request_rejected",
+            retryable: false,
+          });
         }).pipe(Effect.provide(harness));
       }),
   );
