@@ -1,6 +1,7 @@
 import {
   type OrchestrationV2AppThread,
   OrchestrationV2ContextHandoff,
+  type OrchestrationV2HistoricalMessage,
   type OrchestrationV2TurnItem,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
@@ -8,12 +9,14 @@ import {
   ProviderThreadId,
   RunId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import {
   DEFAULT_HANDOFF_TOKEN_CAP,
@@ -26,6 +29,134 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
 import type { ProjectionStoreV2Shape } from "./ProjectionStore.ts";
+
+const MAX_RESCUE_RECORDS = 512;
+const MAX_RESCUE_HISTORY_BYTES = 1_048_576;
+
+const redactRescueText = (text: string, knownCredentials: ReadonlyArray<string>) => {
+  for (const credential of knownCredentials) {
+    if (credential !== "") text = text.replaceAll(credential, "[redacted]");
+  }
+  return text
+    .replace(
+      /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/gu,
+      "[redacted]",
+    )
+    .replace(/\b(Bearer)[ \t]+[\w./+~=-]+/giu, "$1 [redacted]")
+    .replace(
+      /\b(?:sk-ant-|sk-proj-|sk-|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA|ASIA)[\w-]{12,}\b/gu,
+      "[redacted]",
+    )
+    .replace(/(https?:\/\/)[^\s/@]+@/giu, "$1[redacted]@")
+    .replace(
+      /\b((?:api[_-]?key|access[_-]?token|password|client[_-]?secret)\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;]+)/giu,
+      "$1[redacted]",
+    );
+};
+
+export const readRescueHistory = Effect.fn("ContextHandoffService.readRescueHistory")(
+  function* (input: {
+    readonly threadId: ThreadId;
+    readonly providerThreadId: ProviderThreadId;
+    readonly instanceId: ProviderInstanceId;
+    readonly nativeThreadId: string;
+    readonly boundaryOrdinal: number;
+    readonly knownCredentials: ReadonlyArray<string>;
+  }) {
+    const sql = yield* SqlClient.SqlClient;
+    const rows = yield* sql<{
+      readonly id: string;
+      readonly run_id: string;
+      readonly type: "user_message" | "assistant_message";
+      readonly text: string | null;
+    }>`
+    WITH eligible AS MATERIALIZED (
+      SELECT item.turn_item_id AS id, item.run_id, item.ordinal, item.type,
+             json_extract(item.payload_json, '$.text') AS text
+      FROM orchestration_v2_projection_turn_items AS item
+        INDEXED BY orchestration_v2_projection_turn_items_conversation_idx
+      JOIN orchestration_v2_projection_runs AS run ON run.run_id = item.run_id
+      JOIN orchestration_v2_projection_run_attempts AS attempt
+        ON attempt.attempt_id = json_extract(run.payload_json, '$.activeAttemptId')
+      JOIN orchestration_v2_projection_provider_turns AS turn
+        ON turn.provider_turn_id = attempt.provider_turn_id
+        AND turn.run_attempt_id = attempt.attempt_id
+      LEFT JOIN orchestration_v2_projection_messages AS message
+        ON message.message_id = json_extract(run.payload_json, '$.userMessageId')
+      WHERE item.thread_id = ${input.threadId}
+        AND item.type NOT IN (
+          'command_execution', 'reasoning', 'file_change', 'file_search', 'web_search', 'dynamic_tool'
+        )
+        AND item.type IN ('user_message', 'assistant_message')
+        AND item.status = 'completed' AND item.parent_item_id IS NULL
+        AND item.provider_thread_id = ${input.providerThreadId}
+        AND run.thread_id = item.thread_id AND run.provider_thread_id = item.provider_thread_id
+        AND run.ordinal >= ${input.boundaryOrdinal}
+        AND run.status IN ('completed', 'interrupted', 'failed')
+        AND json_extract(run.payload_json, '$.providerInstanceId') = ${input.instanceId}
+        AND json_extract(run.payload_json, '$.automaticCompaction') IS NULL
+        AND json_extract(run.payload_json, '$.providerContinuation') IS NULL
+        AND attempt.thread_id = item.thread_id AND attempt.run_id = run.run_id
+        AND attempt.provider_thread_id = item.provider_thread_id AND attempt.root_node_id = item.node_id
+        AND attempt.status IN ('completed', 'interrupted', 'failed')
+        AND json_extract(attempt.payload_json, '$.nativeThreadId') = ${input.nativeThreadId}
+        AND turn.thread_id = item.thread_id AND turn.provider_thread_id = item.provider_thread_id
+        AND turn.node_id = item.node_id AND turn.started_at IS NOT NULL
+        AND turn.status IN ('completed', 'interrupted', 'failed')
+        AND json_extract(turn.payload_json, '$.nativeTurnRef.strength') = 'strong'
+        AND length(json_extract(turn.payload_json, '$.nativeTurnRef.nativeId')) > 0
+        AND (json_extract(turn.payload_json, '$.nativeThreadRef.nativeId') IS NULL
+             OR json_extract(turn.payload_json, '$.nativeThreadRef.nativeId') = ${input.nativeThreadId})
+        AND (
+          (item.type = 'assistant_message'
+           AND item.provider_turn_id = turn.provider_turn_id
+           AND coalesce(json_extract(item.payload_json, '$.streaming'), 0) = 0)
+          OR
+          (item.type = 'user_message'
+           AND json_extract(attempt.payload_json, '$.reason') = 'initial'
+           AND json_extract(item.payload_json, '$.inputIntent') IN ('turn_start', 'queued_turn')
+           AND message.message_id = json_extract(item.payload_json, '$.messageId')
+           AND message.thread_id = item.thread_id AND message.run_id = item.run_id
+           AND message.role = 'user'
+           AND json_extract(message.payload_json, '$.notification') IS NULL
+           AND json_extract(message.payload_json, '$.delegatedCompletion') IS NULL
+           AND json_extract(message.payload_json, '$.idleCompaction') IS NULL
+           AND json_extract(message.payload_json, '$.workflowScript') IS NULL
+           AND lower(trim(json_extract(item.payload_json, '$.text'))) NOT IN ('/compact', '/logout', '/goal')
+           AND lower(ltrim(json_extract(item.payload_json, '$.text'))) NOT LIKE '/goal %')
+        )
+        AND length(json_extract(item.payload_json, '$.text')) > 0
+      ORDER BY item.ordinal DESC, item.turn_item_id DESC
+      LIMIT ${MAX_RESCUE_RECORDS + 1}
+    )
+    SELECT id, run_id, type,
+           CASE WHEN count(*) OVER () <= ${MAX_RESCUE_RECORDS}
+                AND sum(length(CAST(text AS BLOB)) + length(CAST(id AS BLOB)) +
+                    length(CAST(run_id AS BLOB))) OVER () <= ${MAX_RESCUE_HISTORY_BYTES}
+                THEN text END AS text
+    FROM eligible ORDER BY ordinal ASC, id ASC
+  `;
+    const messages: Array<OrchestrationV2HistoricalMessage> = [];
+    let remainingBytes = MAX_RESCUE_HISTORY_BYTES;
+    for (const row of rows) {
+      if (row.text === null) return undefined;
+      const text = redactRescueText(row.text, input.knownCredentials);
+      remainingBytes -= Buffer.byteLength(text);
+      if (remainingBytes < 0) return undefined;
+      messages.push({
+        itemId: TurnItemId.make(row.id),
+        threadId: input.threadId,
+        providerThreadId: input.providerThreadId,
+        runId: RunId.make(row.run_id),
+        role: row.type === "user_message" ? "user" : "assistant",
+        kind: row.type,
+        status: "completed",
+        text,
+      });
+    }
+    return messages;
+  },
+);
 
 export class ContextHandoffPrepareError extends Schema.TaggedError<ContextHandoffPrepareError>()(
   "ContextHandoffPrepareError",
