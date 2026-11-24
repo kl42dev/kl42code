@@ -336,6 +336,64 @@ export function readOptionalToolkitPolicySummary(
   return Option.getOrUndefined(decodePolicySummary(raw));
 }
 
+export interface SelectedDirectToolkitSummary {
+  readonly summary: ToolkitPolicySummary | undefined;
+  readonly present: boolean;
+  readonly source: "detail" | "shell" | "none";
+}
+
+/**
+ * Selects a direct thread's `toolkitPolicySummary` without falling back to a stale
+ * shell copy once the authoritative detail projection (or a strictly newer stream
+ * sequence) has removed the field.
+ */
+export function selectDirectToolkitPolicySummary(input: {
+  readonly detail: {
+    readonly thread: unknown;
+    readonly sequence?: number | undefined;
+  } | null;
+  readonly shell: {
+    readonly source: unknown;
+    readonly sequence?: number | undefined;
+  } | null;
+}): SelectedDirectToolkitSummary {
+  const { detail, shell } = input;
+  if (detail === null && shell === null) {
+    return { summary: undefined, present: false, source: "none" };
+  }
+  if (detail === null) {
+    const summary = readOptionalToolkitPolicySummary(shell!.source);
+    return { summary, present: summary !== undefined, source: "shell" };
+  }
+  if (shell === null) {
+    const summary = readOptionalToolkitPolicySummary(detail.thread);
+    return { summary, present: summary !== undefined, source: "detail" };
+  }
+  const detailSummary = readOptionalToolkitPolicySummary(detail.thread);
+  const shellSummary = readOptionalToolkitPolicySummary(shell.source);
+  const detailSequence = detail.sequence;
+  const shellSequence = shell.sequence;
+  if (
+    detailSequence !== undefined &&
+    shellSequence !== undefined &&
+    detailSequence > 0 &&
+    shellSequence > 0
+  ) {
+    if (shellSequence > detailSequence) {
+      return { summary: shellSummary, present: shellSummary !== undefined, source: "shell" };
+    }
+    return { summary: detailSummary, present: detailSummary !== undefined, source: "detail" };
+  }
+  if (
+    detailSummary !== undefined &&
+    shellSummary !== undefined &&
+    shellSummary.revision > detailSummary.revision
+  ) {
+    return { summary: shellSummary, present: true, source: "shell" };
+  }
+  return { summary: detailSummary, present: detailSummary !== undefined, source: "detail" };
+}
+
 export function resolveDirectThreadToolsGate(
   request: ThreadToolsDirectReadRequest,
 ): Extract<

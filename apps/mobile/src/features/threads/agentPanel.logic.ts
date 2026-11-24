@@ -9,11 +9,15 @@ import {
   isProviderNativeSubagentThread,
   type ScopedThreadRef,
 } from "@t3tools/contracts";
+import * as Option from "effect/Option";
 import { useState } from "react";
 
+import { appAtomRegistry } from "../../state/atom-registry";
 import { useQuietThreadShell } from "../../state/entities";
 import { peerLinkEnvironment } from "../../state/peerLinks";
 import { useEnvironmentScope, useEnvironmentScopeDenied } from "../../state/session";
+import { environmentShell } from "../../state/shell";
+import { environmentThreadDetails } from "../../state/threads";
 import {
   useRemoteEnvironmentRuntime,
   useSavedRemoteConnection,
@@ -23,6 +27,7 @@ import {
   readOptionalToolkitPolicySummary,
   readThreadToolsCapabilities,
   resolveDirectThreadToolsGate,
+  selectDirectToolkitPolicySummary,
   type ThreadToolsDirectReadRequest,
   type ThreadToolsReadBinding,
 } from "./agentTools.logic";
@@ -68,6 +73,20 @@ export function useMobileAgentPanel(threadRef: ScopedThreadRef, projectPath: str
     environmentLabel,
   });
   const thread = projection?.thread ?? shell?.source ?? null;
+  const detailSequence =
+    projection === null
+      ? undefined
+      : appAtomRegistry.get(environmentThreadDetails.sequenceAtom(threadRef));
+  const shellSequence =
+    shell === null
+      ? undefined
+      : Option.getOrNull(
+          appAtomRegistry.get(environmentShell.stateValueAtom(threadRef.environmentId)).snapshot,
+        )?.snapshotSequence;
+  const collapsedToolsSummary = selectDirectToolkitPolicySummary({
+    detail: projection === null ? null : { thread: projection.thread, sequence: detailSequence },
+    shell: shell === null ? null : { source: shell.source, sequence: shellSequence },
+  }).summary;
   return {
     panel,
     compactTarget: shell?.modelSelection ?? null,
@@ -75,9 +94,7 @@ export function useMobileAgentPanel(threadRef: ScopedThreadRef, projectPath: str
     toolsCapabilities: readThreadToolsCapabilities(config?.environment.capabilities),
     hasToolsReadScope,
     toolsReadScopeDenied,
-    collapsedToolsSummary:
-      readOptionalToolkitPolicySummary(projection?.thread) ??
-      readOptionalToolkitPolicySummary(shell?.source),
+    collapsedToolsSummary,
     isNativeChild: thread !== null && isProviderNativeSubagentThread(thread),
   };
 }

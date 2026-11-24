@@ -26,6 +26,7 @@ import {
   readOptionalToolkitPolicySummary,
   readThreadToolsCapabilities,
   resolveDirectFixtureState,
+  selectDirectToolkitPolicySummary,
   shouldStackToolsRow,
   THREAD_TOOLS_COPY,
 } from "./agentTools.logic";
@@ -467,5 +468,100 @@ describe("agentTools.logic", () => {
       m,
     );
     expect(invalidTimeView.provider?.native.coverageNote).toBe("Partial");
+  });
+
+  it("respects summary updates and removals across detail and shell streams in either delivery order", () => {
+    const browserOff = {
+      version: 1 as const,
+      revision: 2,
+      off: ["browser" as const],
+      unknownOffCount: 0,
+      restrictedWork: "active" as const,
+    };
+    const updatedOff = {
+      version: 1 as const,
+      revision: 3,
+      off: ["browser" as const, "issues" as const],
+      unknownOffCount: 0,
+      restrictedWork: "active" as const,
+    };
+    const emptySummary = {
+      version: 1 as const,
+      revision: 1,
+      off: [],
+      unknownOffCount: 0,
+      restrictedWork: "inactive" as const,
+    };
+
+    // Falls back to shell when detail is not loaded yet.
+    expect(
+      selectDirectToolkitPolicySummary({
+        detail: null,
+        shell: { source: { toolkitPolicySummary: browserOff }, sequence: 10 },
+      }),
+    ).toEqual({ summary: browserOff, present: true, source: "shell" });
+
+    // Detail drops summary first while shell still holds stale revision: must NOT show stale 1 off.
+    const detailRemovedFirst = selectDirectToolkitPolicySummary({
+      detail: { thread: { id: "t1" }, sequence: 20 },
+      shell: { source: { toolkitPolicySummary: browserOff }, sequence: 10 },
+    });
+    expect(detailRemovedFirst).toEqual({ summary: undefined, present: false, source: "detail" });
+    expect(
+      presentThreadToolsState(
+        { status: "collapsed" },
+        { locale: "en", resolve: m, collapsedSummary: detailRemovedFirst.summary },
+      ).badgeLabel,
+    ).toBeNull();
+
+    // Even without sequences, a loaded authoritative detail omitting the field never falls back to stale shell.
+    expect(
+      selectDirectToolkitPolicySummary({
+        detail: { thread: { id: "t1" } },
+        shell: { source: { toolkitPolicySummary: browserOff } },
+      }),
+    ).toEqual({ summary: undefined, present: false, source: "detail" });
+
+    // Shell drops summary first while detail still holds an earlier sequence: newer shell removal wins.
+    expect(
+      selectDirectToolkitPolicySummary({
+        detail: { thread: { toolkitPolicySummary: browserOff }, sequence: 10 },
+        shell: { source: { id: "t1" }, sequence: 20 },
+      }),
+    ).toEqual({ summary: undefined, present: false, source: "shell" });
+
+    // Updates delivered on shell before detail, and on detail before shell.
+    expect(
+      selectDirectToolkitPolicySummary({
+        detail: { thread: { toolkitPolicySummary: browserOff }, sequence: 10 },
+        shell: { source: { toolkitPolicySummary: updatedOff }, sequence: 15 },
+      }),
+    ).toEqual({ summary: updatedOff, present: true, source: "shell" });
+    expect(
+      selectDirectToolkitPolicySummary({
+        detail: { thread: { toolkitPolicySummary: updatedOff }, sequence: 15 },
+        shell: { source: { toolkitPolicySummary: browserOff }, sequence: 10 },
+      }),
+    ).toEqual({ summary: updatedOff, present: true, source: "detail" });
+
+    // Removal of an explicitly present empty summary preserves the presence transition in both orders.
+    expect(
+      selectDirectToolkitPolicySummary({
+        detail: { thread: { toolkitPolicySummary: emptySummary }, sequence: 10 },
+        shell: { source: { toolkitPolicySummary: emptySummary }, sequence: 10 },
+      }),
+    ).toEqual({ summary: emptySummary, present: true, source: "detail" });
+    expect(
+      selectDirectToolkitPolicySummary({
+        detail: { thread: { id: "t1" }, sequence: 12 },
+        shell: { source: { toolkitPolicySummary: emptySummary }, sequence: 10 },
+      }),
+    ).toEqual({ summary: undefined, present: false, source: "detail" });
+    expect(
+      selectDirectToolkitPolicySummary({
+        detail: { thread: { toolkitPolicySummary: emptySummary }, sequence: 10 },
+        shell: { source: { id: "t1" }, sequence: 12 },
+      }),
+    ).toEqual({ summary: undefined, present: false, source: "shell" });
   });
 });
