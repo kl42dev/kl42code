@@ -12645,13 +12645,13 @@ describe("AcpAdapterV2", () => {
             "sess-2",
           );
 
-          const publishedApprovals: Array<ThreadId> = [];
+          const publishedApprovals: Array<ThreadId | undefined> = [];
           const activeCrossOutcome = yield* Deferred.make<
             | {
                 readonly _tag: "replied";
                 readonly reply: EffectAcpSchema.RequestPermissionResponse;
               }
-            | { readonly _tag: "published"; readonly threadId: ThreadId }
+            | { readonly _tag: "published"; readonly threadId: ThreadId | undefined }
           >();
           yield* runtime.events.pipe(
             Stream.runForEach((event) =>
@@ -12848,7 +12848,7 @@ describe("AcpAdapterV2", () => {
             "sess-2",
           );
 
-          const publishedEvents: Array<ThreadId> = [];
+          const publishedEvents: Array<ThreadId | undefined> = [];
           yield* runtime.events.pipe(
             Stream.runForEach((event) =>
               event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending"
