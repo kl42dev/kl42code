@@ -4458,7 +4458,14 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     });
 
     it.effect.each([
-      { name: "minimum", saved: fixed(67_000), cap: 200_000, launch: 100_000, at: 67_000 },
+      {
+        name: "minimum",
+        saved: fixed(67_000),
+        cap: 200_000,
+        launch: 100_000,
+        at: 67_000,
+        managed: { modelSettings: { haiku: { autoCompactWindow: 160_000 } } },
+      },
       {
         name: "largest below 200K",
         saved: fixed(166_999),
@@ -4532,6 +4539,15 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               }
             : {}),
           contextPolicyQualification: Effect.succeed({ ...qualification, endpoint }),
+          ...(row.managed === undefined
+            ? {}
+            : {
+                resolveSettings: async () => ({
+                  effective: row.managed!,
+                  provenance: {},
+                  sources: [{ source: "managed", settings: row.managed! }],
+                }),
+              }),
           readContextPolicy: () =>
             Effect.succeed(enabled(selected.model, row.launch ?? 200_000, row.at ?? 150_000)),
         });
@@ -4586,6 +4602,29 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         reason: "managedRestriction" as const,
       },
       {
+        name: "managed modelSettings family alias",
+        managed: { modelSettings: { sonnet: { autoCompactWindow: 160_000 } } },
+        reason: "managedRestriction" as const,
+      },
+      {
+        name: "managed modelSettings case-variant key",
+        managed: { modelSettings: { "CLAUDE-SONNET-4-6": { autoCompactWindow: 160_000 } } },
+        reason: "managedRestriction" as const,
+      },
+      {
+        name: "managed modelSettings dated key",
+        managed: {
+          modelSettings: { "claude-sonnet-4-6-20260514": { autoCompactWindow: 160_000 } },
+        },
+        reason: "managedRestriction" as const,
+      },
+      {
+        name: "managed modelSettings canonical key for dated selection",
+        selectedModel: "claude-opus-4-6-20260514",
+        managed: { modelSettings: { "claude-opus-4-6": { autoCompactWindow: 160_000 } } },
+        reason: "managedRestriction" as const,
+      },
+      {
         name: "different reported threshold",
         reportedAt: 117_000,
         reason: "bindingFailed" as const,
@@ -4603,8 +4642,19 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ])("keeps a blocked or unconfirmed binding ineffective ($name)", (row) =>
       Effect.gen(function* () {
         const managed = row.managed;
+        const selected =
+          row.selectedModel === undefined
+            ? CLAUDE_TEST_MODEL_SELECTION
+            : { ...CLAUDE_TEST_MODEL_SELECTION, model: row.selectedModel, options: [] };
+        const rowQualification =
+          row.selectedModel === undefined
+            ? qualification
+            : {
+                ...qualification,
+                models: new Map([...qualification.models, [row.selectedModel, new Set([200_000])]]),
+              };
         const harness = yield* makeWakeHarnessWithOptions({
-          contextPolicyQualification: Effect.succeed(qualification),
+          contextPolicyQualification: Effect.succeed(rowQualification),
           settings: {
             ...DEFAULT_CLAUDE_SETTINGS,
             autoCompactWindow: "150000",
@@ -4623,9 +4673,9 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               }),
           readContextPolicy: () =>
             Effect.succeed({
-              ...enabled(model, 133_000, row.reportedAt ?? 100_000),
+              ...enabled(selected.model, 133_000, row.reportedAt ?? 100_000),
               cliVersion: row.reportedVersion ?? version,
-              model: row.reportedModel ?? model,
+              model: row.reportedModel ?? selected.model,
             }),
         });
         if (row.project !== undefined) {
@@ -4645,7 +4695,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             yield* DateTime.now,
             1,
             policy(1, fixed(100_000), {
-              modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+              modelSelection: selected,
               windowTokens: 200_000,
             }),
             { ...CLAUDE_TEST_RUNTIME_POLICY, cwd: harness.attachmentsDir },

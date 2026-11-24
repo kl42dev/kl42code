@@ -234,6 +234,7 @@ import {
   resolveClaudeCatalogContextWindowTokens,
   type ClaudeModelCatalog,
   getClaudeCatalogModelCapabilities,
+  resolveClaudeModelSettingsKey,
   resolveClaudeModelSlug,
   resolveClaudeReportedModelSlug,
   scopeClaudeModelCatalog,
@@ -383,6 +384,62 @@ interface ClaudeContextPolicyPlan {
   readonly resolution: ContextPolicySnapshot["resolution"];
   readonly qualification?: ClaudeContextPolicyModelQualification;
   readonly launchWindow?: string;
+}
+
+const CLAUDE_MANAGED_FAMILY_PATTERN = /(?:^|[.-])claude-(opus|sonnet|haiku|fable)(?:-|$)/;
+
+function normalizeClaudeModelSettingsId(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/\[1m\]$/i, "");
+}
+
+function claudeModelFamilyAlias(value: string): string | undefined {
+  const normalized = normalizeClaudeModelSettingsId(value);
+  if (["opus", "sonnet", "haiku", "fable"].includes(normalized)) return normalized;
+  return CLAUDE_MANAGED_FAMILY_PATTERN.exec(normalized)?.[1];
+}
+
+function hasManagedModelAutoCompactWindow(
+  modelSettings:
+    | Readonly<Record<string, { readonly autoCompactWindow?: unknown } | undefined>>
+    | undefined,
+  catalog: ClaudeModelCatalog,
+  apiModelId: string,
+  selectedModel: string,
+): boolean {
+  if (modelSettings === undefined) return false;
+  const rawApi = normalizeClaudeModelSettingsId(apiModelId);
+  const rawSelected = normalizeClaudeModelSettingsId(selectedModel);
+  const targetSlug =
+    resolveClaudeModelSettingsKey(catalog, apiModelId) ??
+    resolveClaudeModelSettingsKey(catalog, selectedModel);
+  const targetFamily =
+    claudeModelFamilyAlias(apiModelId) ??
+    claudeModelFamilyAlias(selectedModel) ??
+    (targetSlug === undefined ? undefined : claudeModelFamilyAlias(targetSlug));
+  const targetNames = new Set([
+    rawApi,
+    rawSelected,
+    rawApi.replace(/-\d{8}$/, ""),
+    rawSelected.replace(/-\d{8}$/, ""),
+    ...(targetSlug === undefined ? [] : [targetSlug]),
+  ]);
+  for (const [key, setting] of Object.entries(modelSettings)) {
+    if (setting?.autoCompactWindow === undefined) continue;
+    const normalizedKey = normalizeClaudeModelSettingsId(key);
+    const keySlug = resolveClaudeModelSettingsKey(catalog, key);
+    if (
+      targetNames.has(normalizedKey) ||
+      targetNames.has(normalizedKey.replace(/-\d{8}$/, "")) ||
+      (targetSlug !== undefined && keySlug === targetSlug) ||
+      (targetFamily !== undefined && normalizedKey === targetFamily)
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function resolveClaudeContextPolicy(input: {
@@ -14031,6 +14088,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           function* (
             turn: ProviderAdapter.ProviderAdapterV2TurnInput,
             selection: CompiledClaudeModelSelection,
+            catalog: ClaudeModelCatalog,
             launchSettings: ClaudeSdkSettings | undefined,
             live: ClaudeLiveQueryContext | null,
           ): Effect.fn.Return<ClaudeContextPolicyPlan | undefined> {
@@ -14108,8 +14166,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               managed.policyHelper !== undefined ||
               managed.autoCompactEnabled === false ||
               managed.autoCompactWindow !== undefined ||
-              managed.modelSettings?.[selection.apiModelId.replace(/\[1m\]$/i, "")]
-                ?.autoCompactWindow !== undefined ||
+              hasManagedModelAutoCompactWindow(
+                managed.modelSettings,
+                catalog,
+                selection.apiModelId,
+                turn.modelSelection.model,
+              ) ||
               managed.env?.CLAUDE_CODE_AUTO_COMPACT_WINDOW !== undefined ||
               isClaudeEnvTruthy(managed.env?.DISABLE_COMPACT) ||
               isClaudeEnvTruthy(managed.env?.DISABLE_AUTO_COMPACT)
@@ -14394,6 +14456,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           let contextPolicyPlan = yield* resolveContextPolicyPlan(
             turnInput,
             compiledSelection,
+            catalog,
             launchArgSettings,
             policyLive,
           );
@@ -14458,6 +14521,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             contextPolicyPlan = yield* resolveContextPolicyPlan(
               turnInput,
               compiledSelection,
+              catalog,
               launchArgSettings,
               policyLive,
             );
