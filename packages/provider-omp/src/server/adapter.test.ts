@@ -796,7 +796,86 @@ describe("OmpAdapterV2", () => {
         while ((yield* Queue.take(emitted)).type !== "turn.terminal") {
           // Wait for the turn to settle before checking idle reopen eligibility.
         }
-        assert.isTrue(yield* runtime.contextPolicyReopen!.isIdle);
+        // Native work ran without observing maintenance settings, so retirement requires natural close.
+        assert.isFalse(yield* runtime.contextPolicyReopen!.isIdle);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "blocks OMP policy reopen after a policy-less turn even when async compaction is later disabled",
+    () =>
+      Effect.gen(function* () {
+        const preTurnFake = yield* makeFakeOmp;
+        setContextWindow(preTurnFake, 120_000);
+        preTurnFake.setCompactionSettings({ ...contextSettings, asyncEnabled: false });
+        const preTurnAdapter = yield* makeAdapter(preTurnFake, "", fixtureContextCapability);
+        const preTurnRuntime = yield* preTurnAdapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          continuationGeneration: contextGeneration,
+          modelSelection: contextSelection,
+          runtimePolicy,
+        });
+        yield* preTurnRuntime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: contextSelection,
+          runtimePolicy,
+        });
+        assert.isTrue(yield* preTurnRuntime.contextPolicyReopen!.isIdle);
+
+        const fake = yield* makeFakeOmp;
+        setContextWindow(fake, 120_000);
+        fake.setCompactionSettings({ ...contextSettings, asyncEnabled: true });
+        const adapter = yield* makeAdapter(fake, "", fixtureContextCapability);
+        const runtime = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          continuationGeneration: contextGeneration,
+          modelSelection: contextSelection,
+          runtimePolicy,
+        });
+        const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* runtime.events.pipe(
+          Stream.runForEach((event) => Queue.offer(emitted, event)),
+          Effect.forkScoped,
+        );
+        const thread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: contextSelection,
+          runtimePolicy,
+        });
+        yield* startTurn(
+          runtime,
+          thread,
+          contextSelection.model,
+          [],
+          "Policy-less turn with async enabled",
+          contextSelection,
+        );
+        const seenCommands: string[] = [];
+        while (true) {
+          const request = yield* fake.takeRequest(
+            "set_ask_dialog",
+            "set_subagent_subscription",
+            "get_state",
+            "get_available_models",
+            "get_entries",
+            "get_settings",
+            "set_model",
+            "set_session_name",
+            "prompt",
+          );
+          const type = String(request["type"]);
+          seenCommands.push(type);
+          if (type === "prompt") break;
+        }
+        assert.notInclude(seenCommands, "get_settings");
+        yield* fake.emit({ type: "prompt_result", status: "completed", sessionSettled: true });
+        while ((yield* Queue.take(emitted)).type !== "turn.terminal") {
+          // Wait for the turn to settle before flipping asyncEnabled.
+        }
+        fake.setCompactionSettings({ ...contextSettings, asyncEnabled: false, idleEnabled: false });
+        assert.isFalse(yield* runtime.contextPolicyReopen!.isIdle);
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

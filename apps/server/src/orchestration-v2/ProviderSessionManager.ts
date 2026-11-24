@@ -2473,7 +2473,11 @@ export const layerWithOptions = (
       });
 
       const releaseForIdleReopen = Effect.fn("ProviderSessionManager.releaseForIdleReopen")(
-        function* (entry: LiveSessionEntry, detail: string) {
+        function* (
+          entry: LiveSessionEntry,
+          detail: string,
+          options?: { readonly checkContextPolicyIdle?: boolean },
+        ) {
           if (entry.busyTurns.size > 0) return;
           const providerSessionId = entry.runtime.providerSessionId;
           // Any activity during these reads bumps the generation and keeps the runtime.
@@ -2516,7 +2520,13 @@ export const layerWithOptions = (
             keepIf: Effect.gen(function* () {
               if (yield* hasUnfinishedRecords) return true;
               const reopen = entry.runtime.contextPolicyReopen;
-              if (reopen === undefined) return false;
+              if (
+                reopen === undefined ||
+                (options?.checkContextPolicyIdle !== true &&
+                  entry.contextPolicyByThread.size === 0 &&
+                  reopen.launchKey === undefined)
+              )
+                return false;
               const idle = yield* reopen.isIdle.pipe(
                 Effect.timeoutOption(UNLOAD_THREAD_TIMEOUT_MS),
                 Effect.catchCause(() => Effect.succeedNone),
@@ -2574,6 +2584,7 @@ export const layerWithOptions = (
           yield* releaseForIdleReopen(
             entry,
             "Context policy changed; reopening the provider session.",
+            { checkContextPolicyIdle: true },
           );
           // The linked-environment change shares this reopen and its idle guard.
           return true;

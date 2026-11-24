@@ -7295,6 +7295,111 @@ it.effect.each([
     }),
 );
 
+it.effect(
+  "keeps linked-environment reopen on baseline checks without a context policy and guards policy-bound sessions",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      let isIdleCalls = 0;
+      const settingsLayer = ServerSettings.layerTest({
+        linkedEnvironmentsEnabled: false,
+      });
+      const launchKeyFor: ProviderAdapter.ProviderAdapterV2ContextPolicyReopen["launchKeyFor"] = ({
+        contextPolicy,
+      }) =>
+        contextPolicy?.resolution.status === "ready" &&
+        contextPolicy.resolution.target.mode !== "defaults"
+          ? JSON.stringify(contextPolicy.resolution.target)
+          : undefined;
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("linked-env-policy-parity");
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const open = {
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+          initialNativeThreadId: providerThread.nativeThreadRef!.nativeId!,
+        };
+
+        // Policy-less session: linked-environment reopen skips contextPolicyReopen.isIdle.
+        const initial = yield* manager.open(open);
+        yield* settings.updateSettings({ linkedEnvironmentsEnabled: true });
+        const reopened = yield* manager.open(open);
+        assert.notStrictEqual(reopened, initial);
+        assert.equal(isIdleCalls, 0);
+        assert.equal((yield* Ref.get(state)).closeCount, 1);
+
+        // Policy-bound session: linked-environment reopen still guards with contextPolicyReopen.isIdle.
+        yield* manager.close(providerSessionId);
+        const revision = CommandId.make("policy-linked-env");
+        const snapshot = {
+          key: { source: "thread", revision },
+          threadRevision: revision,
+          basis: { modelSelection, windowTokens: 200_000 },
+          policy: {
+            mode: "threshold",
+            at: { unit: "tokens", value: 40_000 },
+          },
+          resolution: {
+            status: "ready",
+            target: { mode: "threshold", atTokens: 40_000 },
+          },
+        } as const satisfies ContextPolicySnapshot;
+        const withPolicy = yield* manager.open({
+          ...open,
+          contextPolicyAdmission: true,
+          contextPolicy: snapshot,
+        });
+        yield* settings.updateSettings({ linkedEnvironmentsEnabled: false });
+        const deferred = yield* manager.open({
+          ...open,
+          contextPolicyAdmission: true,
+          contextPolicy: snapshot,
+        });
+        assert.strictEqual(deferred, withPolicy);
+        assert.equal(isIdleCalls, 1);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            settingsLayer,
+            layerTest({
+              state,
+              idleTimeoutMs: 1000,
+              capabilities: ExclusiveCapabilities,
+              serverSettingsLayer: settingsLayer,
+              contextPolicyReopen: (input) => ({
+                launchKey: launchKeyFor(input),
+                launchKeyFor,
+                isIdle: Effect.sync(() => {
+                  isIdleCalls += 1;
+                  return false;
+                }),
+              }),
+            }),
+          ),
+        ),
+      );
+    }),
+);
+
 it.effect.each(["missing", "file"] as const)(
   "rejects a %s workspace before opening a provider session",
   (workspaceState) =>

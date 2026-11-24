@@ -979,7 +979,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       let unobservableMaintenanceObserved = false;
       const markNativeWorkStarted = () => {
         hasExecutedNativeWork = true;
-        if (quietMaintenance === false) unobservableMaintenanceObserved = true;
+        if (quietMaintenance !== true) unobservableMaintenanceObserved = true;
       };
       let registrationAttempted = false;
       let registrationInProgress = false;
