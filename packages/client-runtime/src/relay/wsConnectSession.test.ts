@@ -739,27 +739,49 @@ describe("WS Connect upgraded settings", () => {
     }
   });
 
-  it("applies a display-name update and a clear to the current session without signing in again", async () => {
+  it("applies display-name edits and clears to the current account and cached users", async () => {
     const { controller, fetch, registry, state } = fixture();
     const displayName = "Ada Lovelace";
     const { role: _role, ...identity } = admin;
+    const { role: _memberRole, ...memberIdentity } = member;
+    const cachedAdmin = { ...admin, enabled: true };
+    const cachedMember = { ...member, enabled: false };
+    const memberDisplayName = "Mary Jackson";
     fetch
       .mockResolvedValueOnce(Response.json({ accountAdminV2: true, accountDisplayNameV1: true }))
       .mockResolvedValueOnce(auth(admin, firstToken))
+      .mockResolvedValueOnce(Response.json({ users: [cachedAdmin, cachedMember] }))
       .mockResolvedValueOnce(Response.json({ account: { ...identity, displayName } }))
+      .mockResolvedValueOnce(
+        Response.json({ account: { ...memberIdentity, displayName: memberDisplayName } }),
+      )
+      .mockResolvedValueOnce(Response.json({ account: memberIdentity }))
       .mockResolvedValueOnce(Response.json({ account: identity }));
     await controller.discoverSettings();
     await controller.signIn(credentials);
+    await controller.listUsers();
     const settings = registry.get(wsConnectSettingsSessionAtom)!;
 
     expect(await settings.setOwnDisplayName(displayName)).toMatchObject({ status: "ok" });
     expect(state().account).toEqual({ ...admin, displayName });
+    expect.soft(state().users).toEqual([{ ...cachedAdmin, displayName }, cachedMember]);
+    expect(await settings.setUserDisplayName(member.userId, memberDisplayName)).toMatchObject({
+      status: "ok",
+    });
+    expect.soft(state().users).toEqual([
+      { ...cachedAdmin, displayName },
+      { ...cachedMember, displayName: memberDisplayName },
+    ]);
+    expect(state().account).toEqual({ ...admin, displayName });
+    expect(await settings.setUserDisplayName(member.userId, "")).toMatchObject({ status: "ok" });
+    expect.soft(state().users).toEqual([{ ...cachedAdmin, displayName }, cachedMember]);
     expect(await settings.setUserDisplayName(admin.userId, "")).toMatchObject({ status: "ok" });
     expect(state().account).toEqual(admin);
+    expect.soft(state().users).toEqual([cachedAdmin, cachedMember]);
     expect(registry.get(wsConnectInstallationAdminAtom)).toBe(true);
     expect(
       fetch.mock.calls
-        .slice(2)
+        .slice(3)
         .map(([url, init]) => [
           new URL(String(url)).pathname,
           init?.method,
@@ -767,6 +789,12 @@ describe("WS Connect upgraded settings", () => {
         ]),
     ).toEqual([
       ["/v1/ws-connect/auth/display-name", "PATCH", { displayName }],
+      [
+        `/v1/ws-connect/admin/users/${member.userId}/display-name`,
+        "PATCH",
+        { displayName: memberDisplayName },
+      ],
+      [`/v1/ws-connect/admin/users/${member.userId}/display-name`, "PATCH", { displayName: "" }],
       [`/v1/ws-connect/admin/users/${admin.userId}/display-name`, "PATCH", { displayName: "" }],
     ]);
   });

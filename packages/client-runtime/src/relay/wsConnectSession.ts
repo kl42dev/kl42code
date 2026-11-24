@@ -563,10 +563,16 @@ export function createWsConnectSessionController({
         });
       },
       ({ userId, displayName }) => {
-        const account = state().account;
-        if (account?.userId !== userId) return;
-        const { displayName: _previousName, ...identity } = account;
-        update({ account: { ...identity, ...(displayName === undefined ? {} : { displayName }) } });
+        const { account, users } = state();
+        const withDisplayName = <A extends WsConnectAccount>({
+          displayName: _previousName,
+          ...entry
+        }: A) => ({ ...entry, ...(displayName === undefined ? {} : { displayName }) });
+        update({
+          account: account?.userId === userId ? withDisplayName(account) : account,
+          users:
+            users?.map((user) => (user.userId === userId ? withDisplayName(user) : user)) ?? null,
+        });
       },
       (id) => {
         if (state().account?.userId === id) return clear({});
