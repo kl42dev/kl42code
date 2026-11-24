@@ -9,11 +9,6 @@ import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 
 import type { OtlpEndpointSource } from "@t3tools/contracts";
-import {
-  ompContextPolicyOverlayDir,
-  sweepStaleOmpContextPolicyOverlays,
-  type SweepOmpContextPolicyOptions,
-} from "@t3tools/provider-omp/server/mcpInjection";
 import { sweepStalePendingAttachments } from "./attachmentStore.ts";
 import { markNoCopyOnWrite } from "./noCopyOnWrite.ts";
 import {
@@ -222,22 +217,6 @@ export const ensureServerDirectories = Effect.fn(function* (derivedPaths: Server
   if (swept.deleted > 0) {
     yield* Effect.logInfo("Removed expired attachment uploads.", { deleted: swept.deleted });
   }
-});
-
-/** Run only from the owning server after acquiring the state-directory ownership lock. */
-export const recoverOwnedOmpContextPolicyOverlays = Effect.fn(
-  "ServerConfig.recoverOwnedOmpContextPolicyOverlays",
-)(function* (stateDir: string, options?: SweepOmpContextPolicyOptions) {
-  const sweptOmpPolicies = yield* sweepStaleOmpContextPolicyOverlays(
-    ompContextPolicyOverlayDir(stateDir),
-    options,
-  );
-  if (sweptOmpPolicies.deleted > 0) {
-    yield* Effect.logInfo("Removed stale OMP context policy overlays.", {
-      deleted: sweptOmpPolicies.deleted,
-    });
-  }
-  return sweptOmpPolicies;
 });
 
 const makeTest = Effect.fn("ServerConfig.makeTest")(function* (

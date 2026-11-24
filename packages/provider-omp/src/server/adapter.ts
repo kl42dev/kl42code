@@ -103,7 +103,6 @@ import {
   buildOmpRpcLaunch,
   materializeOmpContextPolicy,
   materializeOmpT3McpExtension,
-  ompContextPolicyOverlayDir,
   resolveOmpLaunchArgs,
   ompSessionLibrary,
   type OmpContextThreshold,
@@ -756,8 +755,8 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       const scope = yield* Effect.scope;
       const cwd = input.runtimePolicy.cwd ?? host.paths.cwd;
       const assessedPolicy = yield* options.threadContextPolicy ?? Effect.undefined;
-      const policyQualified =
-        input.continuationGeneration !== undefined && assessedPolicy?.mode === "native";
+      const generation = input.continuationGeneration;
+      const policyQualified = generation !== undefined && assessedPolicy?.mode === "native";
       const policyRestriction = (nativeId: string | null | undefined) => {
         const remembered = contextPolicyRestrictions.get(input.providerSessionId);
         return remembered?.cwd === cwd &&
@@ -835,14 +834,17 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         ? plannedThreshold(input, input.initialNativeThreadId)
         : undefined;
       const contextPolicyOverlay =
-        launchThreshold === undefined
-          ? undefined
-          : yield* provideCacheFs(
+        policyQualified && launchThreshold !== undefined
+          ? yield* provideCacheFs(
               materializeOmpContextPolicy(
-                ompContextPolicyOverlayDir(host.paths.stateDir),
+                pathService.join(
+                  host.paths.stateDir,
+                  `omp-policy-${encodeURIComponent(generation)}`,
+                ),
                 launchThreshold,
               ),
-            );
+            )
+          : undefined;
       if (library !== undefined) {
         const inventory = yield* readOmpProjectedInventory(
           library.pluginDirs,
@@ -857,7 +859,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         args:
           contextPolicyOverlay === undefined
             ? launch.args
-            : [...launch.args, "--config", contextPolicyOverlay.overlayPath],
+            : [...launch.args, "--config", contextPolicyOverlay],
         name: "omp",
         threadId: input.threadId,
         env: launch.env,
@@ -884,9 +886,6 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
             }),
         ),
       );
-      if (contextPolicyOverlay !== undefined) {
-        yield* contextPolicyOverlay.recordChildPid(connection.pid);
-      }
       // Detached children can keep stdout open after Omp exits.
       if (scopeUnit !== undefined) {
         yield* connection.exited.pipe(
@@ -1216,12 +1215,10 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         policy: ContextPolicySnapshot | undefined,
         nativeState: unknown,
       ): Effect.fn.Return<ContextPolicyBinding | undefined> {
-        const generation = input.continuationGeneration;
         const nativeThreadId = providerThread.nativeThreadRef?.nativeId;
         if (
           !policyQualified ||
           policy === undefined ||
-          generation === undefined ||
           nativeThreadId == null ||
           nativeSessionId === undefined ||
           providerThread.appThreadId !== input.threadId ||

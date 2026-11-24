@@ -33,6 +33,7 @@ import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
@@ -601,6 +602,7 @@ const openContextSession = Effect.fnUntraced(function* (
   policy: ContextPolicySnapshot,
   threadId = THREAD_ID,
   providerSessionId = SESSION_ID,
+  continuationGeneration = contextGeneration,
 ) {
   const adapter = yield* makeAdapter(
     fake,
@@ -610,7 +612,7 @@ const openContextSession = Effect.fnUntraced(function* (
   const runtime = yield* adapter.openSession({
     threadId,
     providerSessionId,
-    continuationGeneration: contextGeneration,
+    continuationGeneration,
     modelSelection: policy.basis.modelSelection,
     runtimePolicy,
     contextPolicy: policy,
@@ -637,6 +639,8 @@ describe("OmpAdapterV2", () => {
     Effect.gen(function* () {
       const files = yield* FileSystem.FileSystem;
       const host = yield* ProviderHost.ProviderHost;
+      const path = yield* Path.Path;
+      const stateDir = yield* files.realPath(host.paths.stateDir);
       const paths = yield* Effect.scoped(
         Effect.gen(function* () {
           const paths = [];
@@ -663,21 +667,23 @@ describe("OmpAdapterV2", () => {
             setContextWindow(fake, window);
             fake.setCompactionSettings({ ...contextSettings, ...threshold });
             const policy = contextThreshold(point, window);
-            const { providerThread } = yield* openContextSession(fake, policy, threadId, sessionId);
+            const generation = `${contextGeneration}-${index}`;
+            const { providerThread } = yield* openContextSession(
+              fake,
+              policy,
+              threadId,
+              sessionId,
+              generation,
+            );
             const args = fake.launchArgs[0]!;
             assert.deepEqual(args.slice(2, 4), ["--config", "/fixture/native.yml"]);
             assert.strictEqual(args.at(-2), "--config");
             const overlay = args.at(-1)!;
-            assert.isTrue(overlay.startsWith(`${host.paths.stateDir}/`));
-            assert.isFalse(overlay.startsWith(`${host.paths.providerStatusCacheDir}/`));
+            assert.strictEqual(path.dirname(path.dirname(overlay)), stateDir);
+            assert.deepEqual(yield* files.readDirectory(path.dirname(overlay)), ["config.yml"]);
             assert.deepEqual(decodeJsonLine(yield* files.readFileString(overlay)), {
               compaction: { ...threshold, modelThresholdsEnabled: false },
             });
-            const ownerRecord = decodeJsonLine(
-              yield* files.readFileString(overlay.replace(/config\.yml$/, "owner.json")),
-            ) as { readonly ownerPid?: number; readonly childPid?: number | null };
-            assert.strictEqual(ownerRecord.ownerPid, process.pid);
-            assert.strictEqual(ownerRecord.childPid, FAKE_PID);
             assert.deepEqual(providerThread.contextPolicyBinding, {
               key: policy.key,
               threadRevision: contextRevision,
@@ -686,7 +692,7 @@ describe("OmpAdapterV2", () => {
                 providerSessionId: sessionId,
                 providerThreadId: providerThread.id,
                 nativeThreadId: FAKE_SESSION_FILE,
-                generation: contextGeneration,
+                generation,
               },
               result: { status: "applied", target: { mode: "threshold", atTokens } },
             });
@@ -696,7 +702,7 @@ describe("OmpAdapterV2", () => {
           return paths;
         }),
       );
-      for (const path of paths) assert.isFalse(yield* files.exists(path));
+      for (const overlay of paths) assert.isFalse(yield* files.exists(overlay));
     }).pipe(Effect.provide(layerTest)),
   );
 
@@ -1889,7 +1895,13 @@ describe("OmpAdapterV2", () => {
       setContextWindow(rollbackFake, 120_000);
       rollbackFake.setCompactionSettings({ ...contextSettings, thresholdTokens: 40_000 });
       const { runtime: rollbackRuntime, providerThread: rollbackThread } =
-        yield* openContextSession(rollbackFake, policy);
+        yield* openContextSession(
+          rollbackFake,
+          policy,
+          THREAD_ID,
+          SESSION_ID,
+          "omp-rollback-runtime",
+        );
       assert.strictEqual(rollbackThread.contextPolicyBinding?.result.status, "applied");
       const now = yield* DateTime.now;
       const turn = {
@@ -1937,6 +1949,9 @@ describe("OmpAdapterV2", () => {
       const { runtime: forkRuntime, providerThread: forkTargetThread } = yield* openContextSession(
         forkFake,
         policy,
+        THREAD_ID,
+        SESSION_ID,
+        "omp-fork-rollback-runtime",
       );
       assert.strictEqual(forkTargetThread.contextPolicyBinding?.result.status, "applied");
       forkFake.changeIdentityOn("new_session", "rolled-session", "/fake/rolled.jsonl", false);

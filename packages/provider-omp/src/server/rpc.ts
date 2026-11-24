@@ -86,7 +86,6 @@ export interface OmpRpcSpawnOptions {
 }
 
 export interface OmpRpcConnection {
-  readonly pid: number;
   readonly send: (record: OmpRpcRecord) => Effect.Effect<void, OmpRpcError>;
   readonly request: (
     record: OmpRpcRecord,
@@ -492,7 +491,6 @@ export const makeOmpRpcConnection = Effect.fnUntraced(function* (options: OmpRpc
   });
 
   return {
-    pid: Number(child.pid),
     send,
     request,
     stderrSummary,
