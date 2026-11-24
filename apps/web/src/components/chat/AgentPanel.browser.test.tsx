@@ -8,10 +8,10 @@ import {
 } from "@t3tools/client-runtime/connection";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { RpcSession } from "@t3tools/client-runtime/rpc";
-import { createThreadTaskActionCommand } from "@t3tools/client-runtime/state/runtime";
 import {
-  initialThreadTasksState,
+  createThreadTasksEnvironmentAtoms,
   reduceThreadTasks,
+  reduceThreadTasksFixture,
   type ThreadTasksState,
 } from "@t3tools/client-runtime/state/thread-tasks";
 import {
@@ -130,7 +130,6 @@ import {
   ThreadTasksOverrideProvider,
   type ThreadTasksOverride,
 } from "../../state/threadTasks";
-import { createThreadTasksTransport } from "../../state/threadTasksStream";
 import { AgentPanel, LinkedAgentPanel } from "./AgentPanel";
 import { openAgentTasks } from "./agentPanel.logic";
 import { ChatHeader } from "./ChatHeader";
@@ -139,22 +138,8 @@ const environmentId = EnvironmentId.make("local-owner");
 const threadId = ThreadId.make("thread");
 const threadRef = scopeThreadRef(environmentId, threadId);
 
-function buildStateFromFixture(fixture: {
-  readonly owner: { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
-  readonly mode: "direct" | "linked" | "targeted";
-  readonly frames: ReadonlyArray<ThreadTasksFrameV1>;
-}): ThreadTasksState {
-  let state = reduceThreadTasks(initialThreadTasksState, {
-    kind: "connect",
-    connectionId: "fixture-conn",
-    owner: fixture.owner,
-    mode: fixture.mode,
-  });
-  for (const frame of fixture.frames) {
-    state = reduceThreadTasks(state, { kind: "frame", connectionId: "fixture-conn", frame });
-  }
-  return state;
-}
+const buildStateFromFixture = (fixture: Parameters<typeof reduceThreadTasksFixture>[0]) =>
+  reduceThreadTasksFixture(fixture, "fixture-conn");
 
 function setup() {
   useRightPanelStore.setState(useRightPanelStore.getInitialState());
@@ -287,8 +272,8 @@ function makeInMemoryTasksBackend(input: {
     Layer.mergeAll(Layer.succeed(HttpClient.HttpClient, httpClient), registryLayer),
   );
 
-  const transport = createThreadTasksTransport(runtime);
-  const actionCommand = createThreadTaskActionCommand(runtime);
+  const transport = createThreadTasksEnvironmentAtoms(runtime);
+  const actionCommand = transport.applyAction;
 
   const pushFramesFn = runtime.fn((frames: ReadonlyArray<ThreadTasksFrameV1>) =>
     Effect.gen(function* () {

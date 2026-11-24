@@ -5,14 +5,17 @@ import {
   EnvironmentId,
   ORCHESTRATION_V2_WS_METHODS,
   PeerLinkThreadReadError,
+  sessionGrantsScope,
   ThreadId,
   ThreadTasksError,
   WS_METHODS,
   type ApplyThreadTaskActionInputV1,
   type ApplyThreadTaskActionResultV1,
+  type AuthSessionState,
   type GetThreadTaskStopInputV1,
   type NodeId,
   type RunId,
+  type ServerConfig,
   type ThreadTaskAction,
   type ThreadTaskGeneration,
   type ThreadTaskKey,
@@ -25,8 +28,10 @@ import {
   type ThreadTasksRowV1,
   type ThreadTasksSourceV1,
   type ThreadTasksStopAllV1,
+  type ThreadTaskStopPageV1,
   type ThreadTaskStopSummaryV1,
 } from "@t3tools/contracts";
+import { teamHostProfileForPermissions } from "@t3tools/contracts/teamHostAccess";
 import { queuedRunsInDeliveryOrder } from "@t3tools/shared/queuedRunOrder";
 import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
@@ -37,6 +42,7 @@ import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import type { RpcClientError } from "effect/rpc";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import { ConnectionBlockedError, type PreparedConnection } from "../connection/model.ts";
 import type { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import {
@@ -48,8 +54,14 @@ import {
 } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { followStreamInEnvironment } from "./environmentStreams.ts";
-import { createEnvironmentQueryAtomFamily, createThreadTaskActionCommand } from "./runtime.ts";
+import {
+  createEnvironmentQueryAtomFamily,
+  createThreadTaskActionCommand,
+  executeAtomQuery,
+  type AtomCommandResult,
+} from "./runtime.ts";
 import { reuseUnchanged } from "./serverConfigProjection.ts";
+import { createEnvironmentSessionAtoms, SessionHttpClientUnavailable } from "./session.ts";
 
 type Owner = {
   readonly environmentId: EnvironmentId;
@@ -1000,6 +1012,77 @@ export function selectVisibleThreadTaskLocators<T>(
 const isEnvironmentAuthorizationError = Schema.is(EnvironmentAuthorizationError);
 const isThreadTasksError = Schema.is(ThreadTasksError);
 const isPeerLinkThreadReadError = Schema.is(PeerLinkThreadReadError);
+const isConnectionBlockedError = Schema.is(ConnectionBlockedError);
+const isSessionHttpClientUnavailable = Schema.is(SessionHttpClientUnavailable);
+
+type TasksCapability = "threadTasksV1" | "peerThreadTasksRelayV1";
+
+type TasksAccessSnapshot =
+  | { readonly kind: "loading"; readonly routeKey: string | null }
+  | { readonly kind: "offline"; readonly routeKey: string | null }
+  | { readonly kind: "unsupported"; readonly routeKey: string }
+  | { readonly kind: "denied"; readonly routeKey: string }
+  | {
+      readonly kind: "ready";
+      readonly routeKey: string;
+      readonly accessKey: string;
+      readonly socket: RpcSession;
+      readonly actionsSupported: boolean;
+    };
+
+/** @public Authenticated read-access identity and action support for a Tasks destination. */
+export interface ThreadTasksReadAccess {
+  readonly readable: boolean;
+  readonly accessKey: string | null;
+  readonly actionsSupported: boolean;
+}
+
+/** @public Session lookup value consumed by Tasks read-access scoping. */
+export type ThreadTasksSocketSessionState =
+  | { readonly socket: RpcSession; readonly session: AuthSessionState }
+  | { readonly socket: RpcSession; readonly rejection: unknown };
+
+const LOADING_ACCESS: TasksAccessSnapshot = { kind: "loading", routeKey: null };
+const OFFLINE_ACCESS: TasksAccessSnapshot = { kind: "offline", routeKey: null };
+
+function preparedRouteKey(prepared: PreparedConnection): string {
+  switch (prepared.target._tag) {
+    case "TeamHostConnectionTarget":
+      return `team-host:${prepared.target.origin}`;
+    case "PrimaryConnectionTarget":
+      return `primary:${prepared.httpBaseUrl}`;
+    case "BearerConnectionTarget":
+      return `bearer:${prepared.target.connectionId}:${prepared.httpBaseUrl}`;
+    case "SshConnectionTarget":
+      return `ssh:${prepared.target.connectionId}:${prepared.httpBaseUrl}`;
+    case "RelayConnectionTarget":
+      return `relay:${prepared.environmentId}:${prepared.httpBaseUrl}`;
+  }
+}
+
+function sessionAccessIdentityKey(routeKey: string, session: AuthSessionState): string {
+  const grants =
+    session.permissions !== undefined
+      ? `p:${[...session.permissions].sort().join(",")}`
+      : `s:${[...(session.scopes ?? [])].sort().join(",")}`;
+  const teamHost =
+    session.teamHost === undefined
+      ? "ordinary"
+      : `${session.teamHost.enrollmentId}:${session.teamHost.profile}:${session.teamHost.teamId ?? ""}:${session.teamHost.approvalId ?? ""}`;
+  return `${routeKey}:${session.sessionMethod ?? "none"}:${teamHost}:${grants}`;
+}
+
+function sameAccessSnapshot(left: TasksAccessSnapshot, right: TasksAccessSnapshot): boolean {
+  if (left.kind !== right.kind || left.routeKey !== right.routeKey) return false;
+  if (left.kind === "ready" && right.kind === "ready") {
+    return (
+      left.accessKey === right.accessKey &&
+      left.socket === right.socket &&
+      left.actionsSupported === right.actionsSupported
+    );
+  }
+  return true;
+}
 
 function unavailableReasonFromCause(cause: Cause.Cause<unknown>): Unavailable {
   const error = Cause.squash(cause);
@@ -1076,7 +1159,8 @@ function reduceTasksStream(input: {
   readonly mode: Mode;
   readonly owner: Owner;
   readonly subscribeEnvironmentId: EnvironmentId;
-  readonly capability: "threadTasksV1" | "peerThreadTasksRelayV1";
+  readonly accessStream: Stream.Stream<TasksAccessSnapshot>;
+  readonly retryDelay: Duration.Input;
   readonly openSessionStream: (
     session: RpcSession,
   ) => Stream.Stream<ThreadTasksFrameV1, unknown, EnvironmentSupervisor>;
@@ -1087,12 +1171,13 @@ function reduceTasksStream(input: {
     session: RpcSession,
   ) => Effect.Effect<void, never, EnvironmentSupervisor>;
 }): Stream.Stream<ThreadTasksState, never, EnvironmentRegistry> {
-  const states: Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> = Stream.unwrap(
-    Effect.gen(function* () {
-      const supervisor = yield* EnvironmentSupervisor;
+  const states: Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> = Stream.suspend(
+    () => {
       let connectionSeq = 0;
       let lastConnectionId: string | null = null;
-      let lastSession: RpcSession | null = null;
+      let lastSocket: RpcSession | null = null;
+      let lastReadyAccessKey: string | null = null;
+      let lastRouteKey: string | null = null;
       let currentState = initialThreadTasksState;
 
       const apply = (event: ThreadTasksEvent): ThreadTasksState => {
@@ -1103,154 +1188,154 @@ function reduceTasksStream(input: {
         (input.onSessionChange ?? input.onAuthorityReset)?.() ?? Effect.void;
       const resetAuthority = () => input.onAuthorityReset?.() ?? Effect.void;
 
-      const sessionChanges =
-        supervisor.prepared !== undefined && supervisor.target?._tag === "TeamHostConnectionTarget"
-          ? SubscriptionRef.changes(supervisor.session).pipe(
-              Stream.zipLatest(SubscriptionRef.changes(supervisor.prepared)),
-              Stream.map(([session]) => session),
-            )
-          : SubscriptionRef.changes(supervisor.session);
+      const runAttempt = (
+        session: RpcSession,
+        attempt: number,
+        initialRetainCut: boolean,
+      ): Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> =>
+        Stream.suspend(() => {
+          const connectionId = `${input.mode}:${++connectionSeq}`;
+          lastConnectionId = connectionId;
+          let retryReason: Unavailable | null = null;
+          let sawTerminalError = false;
 
-      return sessionChanges.pipe(
-        Stream.switchMap(
-          Option.match({
-            onNone: (): Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> =>
-              Stream.suspend(() => {
-                if (lastConnectionId === null) {
-                  const connectionId = `offline:${++connectionSeq}`;
-                  lastConnectionId = connectionId;
-                  return Stream.fromIterable([
-                    apply({
-                      kind: "connect",
-                      connectionId,
-                      owner: input.owner,
-                      mode: input.mode,
-                      retainCut: true,
-                    }),
-                    apply({ kind: "unavailable", connectionId, reason: "offline" }),
-                  ]);
-                }
+          const connectStep = Stream.sync(() =>
+            apply({
+              kind: "connect",
+              connectionId,
+              owner: input.owner,
+              mode: input.mode,
+              retainCut: attempt === 0 ? initialRetainCut : currentState.cut !== null,
+            }),
+          );
+
+          const framesStep = input.openSessionStream(session).pipe(
+            Stream.map((frame) => apply({ kind: "frame", connectionId, frame })),
+            Stream.tap((next) =>
+              next.connectionId === connectionId &&
+              next.sync.kind === "ready" &&
+              next.cut !== null &&
+              next.cut.ownerAvailability === "complete" &&
+              input.onReadyCut !== undefined
+                ? input.onReadyCut(next.cut, session)
+                : Effect.void,
+            ),
+            Stream.takeUntil((next) => {
+              if (
+                next.connectionId === connectionId &&
+                next.sync.kind === "unavailable" &&
+                next.sync.reason === "incomplete"
+              ) {
+                retryReason = "incomplete";
+                return true;
+              }
+              return false;
+            }),
+            Stream.catchCause((cause) => {
+              if (isChunkDecodeDefect(cause)) {
+                retryReason = "incomplete";
                 return Stream.succeed(
-                  apply({ kind: "unavailable", connectionId: lastConnectionId, reason: "offline" }),
+                  apply({ kind: "unavailable", connectionId, reason: "incomplete" }),
                 );
-              }),
-            onSome: (session): Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> => {
-              const runAttempt = (
-                attempt: number,
-              ): Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> =>
-                Stream.suspend(() => {
-                  const connectionId = `${input.mode}:${++connectionSeq}`;
-                  lastConnectionId = connectionId;
-                  let retryReason: Unavailable | null = null;
-                  let sawTerminalError = false;
+              }
+              if (isTransportFailure(cause)) {
+                retryReason = "offline";
+                return Stream.succeed(
+                  apply({ kind: "unavailable", connectionId, reason: "offline" }),
+                );
+              }
+              sawTerminalError = true;
+              const terminalReason = unavailableReasonFromCause(cause);
+              const terminalState = apply({
+                kind: "unavailable",
+                connectionId,
+                reason: terminalReason,
+              });
+              if (terminalReason !== "offline" && terminalReason !== "incomplete") {
+                return Stream.fromEffect(resetAuthority()).pipe(
+                  Stream.drain,
+                  Stream.concat(Stream.succeed(terminalState)),
+                );
+              }
+              return Stream.succeed(terminalState);
+            }),
+          );
 
-                  const connectStep = Stream.sync(() =>
-                    apply({
-                      kind: "connect",
-                      connectionId,
-                      owner: input.owner,
-                      mode: input.mode,
-                      retainCut: true,
-                    }),
-                  );
+          const afterAttempt = Stream.suspend(() => {
+            if (sawTerminalError) return Stream.empty;
+            // A stream that ended mid-transfer without ready is an incomplete cut.
+            let emitMissingReady: Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> =
+              Stream.empty;
+            if (
+              retryReason === null &&
+              currentState.connectionId === connectionId &&
+              currentState.sync.kind === "receiving"
+            ) {
+              retryReason = "incomplete";
+              emitMissingReady = Stream.succeed(
+                apply({ kind: "unavailable", connectionId, reason: "incomplete" }),
+              );
+            }
+            if (retryReason === null || attempt >= MAX_TASKS_STREAM_RETRIES) {
+              return emitMissingReady;
+            }
+            const delay = subscriptionRetryDelay(input.retryDelay, attempt);
+            return emitMissingReady.pipe(
+              Stream.concat(
+                Stream.fromEffect(Effect.sleep(delay)).pipe(
+                  Stream.drain,
+                  Stream.concat(runAttempt(session, attempt + 1, currentState.cut !== null)),
+                ),
+              ),
+            );
+          });
 
-                  const framesStep = input.openSessionStream(session).pipe(
-                    Stream.map((frame) => apply({ kind: "frame", connectionId, frame })),
-                    Stream.tap((next) =>
-                      next.connectionId === connectionId &&
-                      next.sync.kind === "ready" &&
-                      next.cut !== null &&
-                      next.cut.ownerAvailability === "complete" &&
-                      input.onReadyCut !== undefined
-                        ? input.onReadyCut(next.cut, session)
-                        : Effect.void,
-                    ),
-                    Stream.takeUntil((next) => {
-                      if (
-                        next.connectionId === connectionId &&
-                        next.sync.kind === "unavailable" &&
-                        next.sync.reason === "incomplete"
-                      ) {
-                        retryReason = "incomplete";
-                        return true;
-                      }
-                      return false;
-                    }),
-                    Stream.catchCause((cause) => {
-                      if (isChunkDecodeDefect(cause)) {
-                        retryReason = "incomplete";
-                        return Stream.succeed(
-                          apply({ kind: "unavailable", connectionId, reason: "incomplete" }),
-                        );
-                      }
-                      if (isTransportFailure(cause)) {
-                        retryReason = "offline";
-                        return Stream.succeed(
-                          apply({ kind: "unavailable", connectionId, reason: "offline" }),
-                        );
-                      }
-                      sawTerminalError = true;
-                      const terminalReason = unavailableReasonFromCause(cause);
-                      const terminalState = apply({
-                        kind: "unavailable",
-                        connectionId,
-                        reason: terminalReason,
-                      });
-                      if (terminalReason !== "offline" && terminalReason !== "incomplete") {
-                        return Stream.fromEffect(resetAuthority()).pipe(
-                          Stream.drain,
-                          Stream.concat(Stream.succeed(terminalState)),
-                        );
-                      }
-                      return Stream.succeed(terminalState);
-                    }),
-                  );
+          return connectStep.pipe(Stream.concat(framesStep), Stream.concat(afterAttempt));
+        });
 
-                  const afterAttempt = Stream.suspend(() => {
-                    if (sawTerminalError) return Stream.empty;
-                    // A stream that ended mid-transfer without ready is an incomplete cut.
-                    let emitMissingReady: Stream.Stream<
-                      ThreadTasksState,
-                      never,
-                      EnvironmentSupervisor
-                    > = Stream.empty;
-                    if (
-                      retryReason === null &&
-                      currentState.connectionId === connectionId &&
-                      currentState.sync.kind === "receiving"
-                    ) {
-                      retryReason = "incomplete";
-                      emitMissingReady = Stream.succeed(
-                        apply({ kind: "unavailable", connectionId, reason: "incomplete" }),
-                      );
-                    }
-                    if (retryReason === null || attempt >= MAX_TASKS_STREAM_RETRIES) {
-                      return emitMissingReady;
-                    }
-                    const delay = subscriptionRetryDelay(TASKS_STREAM_RETRY_DELAY, attempt);
-                    return emitMissingReady.pipe(
-                      Stream.concat(
-                        Stream.fromEffect(Effect.sleep(delay)).pipe(
-                          Stream.drain,
-                          Stream.concat(runAttempt(attempt + 1)),
-                        ),
-                      ),
-                    );
-                  });
-
-                  return connectStep.pipe(Stream.concat(framesStep), Stream.concat(afterAttempt));
-                });
-
-              return Stream.unwrap(
-                Effect.gen(function* () {
-                  if (lastSession !== null && lastSession !== session) {
-                    yield* resetSession();
-                  }
-                  lastSession = session;
-                  const hasReadAccess = yield* checkSessionReadAccess(supervisor);
-                  if (!hasReadAccess) {
-                    yield* resetAuthority();
-                    const connectionId = `${input.mode}:${++connectionSeq}`;
+      return input.accessStream.pipe(
+        Stream.changesWith(sameAccessSnapshot),
+        Stream.switchMap(
+          (access): Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> => {
+            switch (access.kind) {
+              case "loading": {
+                const routeChanged =
+                  access.routeKey !== null &&
+                  lastRouteKey !== null &&
+                  access.routeKey !== lastRouteKey;
+                if (routeChanged) {
+                  lastReadyAccessKey = null;
+                  lastRouteKey = access.routeKey;
+                }
+                const retainCut =
+                  !routeChanged && currentState.cut !== null && lastReadyAccessKey !== null;
+                const connectionId = `loading:${++connectionSeq}`;
+                lastConnectionId = connectionId;
+                const emit = Stream.sync(() =>
+                  apply({
+                    kind: "connect",
+                    connectionId,
+                    owner: input.owner,
+                    mode: input.mode,
+                    retainCut,
+                  }),
+                );
+                return routeChanged
+                  ? Stream.fromEffect(resetAuthority()).pipe(Stream.drain, Stream.concat(emit))
+                  : emit;
+              }
+              case "offline": {
+                const routeChanged =
+                  access.routeKey !== null &&
+                  lastRouteKey !== null &&
+                  access.routeKey !== lastRouteKey;
+                if (routeChanged) {
+                  lastReadyAccessKey = null;
+                  lastRouteKey = access.routeKey;
+                }
+                const emit = Stream.suspend(() => {
+                  if (routeChanged || lastConnectionId === null) {
+                    const connectionId = `offline:${++connectionSeq}`;
                     lastConnectionId = connectionId;
                     return Stream.fromIterable([
                       apply({
@@ -1258,17 +1343,32 @@ function reduceTasksStream(input: {
                         connectionId,
                         owner: input.owner,
                         mode: input.mode,
-                        retainCut: false,
+                        retainCut: !routeChanged && currentState.cut !== null,
                       }),
-                      apply({ kind: "unavailable", connectionId, reason: "permission_denied" }),
+                      apply({ kind: "unavailable", connectionId, reason: "offline" }),
                     ]);
                   }
-                  const config = yield* session.initialConfig;
-                  if (config.environment.capabilities[input.capability] !== true) {
-                    yield* resetAuthority();
-                    const connectionId = `${input.mode}:${++connectionSeq}`;
-                    lastConnectionId = connectionId;
-                    return Stream.fromIterable([
+                  return Stream.succeed(
+                    apply({
+                      kind: "unavailable",
+                      connectionId: lastConnectionId,
+                      reason: "offline",
+                    }),
+                  );
+                });
+                return routeChanged
+                  ? Stream.fromEffect(resetAuthority()).pipe(Stream.drain, Stream.concat(emit))
+                  : emit;
+              }
+              case "unsupported": {
+                lastReadyAccessKey = null;
+                lastRouteKey = access.routeKey;
+                const connectionId = `unsupported:${++connectionSeq}`;
+                lastConnectionId = connectionId;
+                return Stream.fromEffect(resetAuthority()).pipe(
+                  Stream.drain,
+                  Stream.concat(
+                    Stream.fromIterable([
                       apply({
                         kind: "connect",
                         connectionId,
@@ -1277,39 +1377,59 @@ function reduceTasksStream(input: {
                         retainCut: false,
                       }),
                       apply({ kind: "unavailable", connectionId, reason: "unsupported" }),
-                    ]);
-                  }
-                  return runAttempt(0);
-                }).pipe(
-                  Effect.catchCause((cause) =>
-                    Effect.sync(
-                      (): Stream.Stream<ThreadTasksState, never, EnvironmentSupervisor> => {
-                        const connectionId = `${input.mode}:${++connectionSeq}`;
-                        lastConnectionId = connectionId;
-                        return Stream.fromIterable([
-                          apply({
-                            kind: "connect",
-                            connectionId,
-                            owner: input.owner,
-                            mode: input.mode,
-                            retainCut: true,
-                          }),
-                          apply({
-                            kind: "unavailable",
-                            connectionId,
-                            reason: unavailableReasonFromCause(cause),
-                          }),
-                        ]);
-                      },
-                    ),
+                    ]),
                   ),
-                ),
-              );
-            },
-          }),
+                );
+              }
+              case "denied": {
+                lastReadyAccessKey = null;
+                lastRouteKey = access.routeKey;
+                const connectionId = `denied:${++connectionSeq}`;
+                lastConnectionId = connectionId;
+                return Stream.fromEffect(resetAuthority()).pipe(
+                  Stream.drain,
+                  Stream.concat(
+                    Stream.fromIterable([
+                      apply({
+                        kind: "connect",
+                        connectionId,
+                        owner: input.owner,
+                        mode: input.mode,
+                        retainCut: false,
+                      }),
+                      apply({ kind: "unavailable", connectionId, reason: "permission_denied" }),
+                    ]),
+                  ),
+                );
+              }
+              case "ready": {
+                const sameAccess = lastReadyAccessKey === access.accessKey;
+                const authorityChanged = lastReadyAccessKey !== null && !sameAccess;
+                const socketChanged = lastSocket !== null && lastSocket !== access.socket;
+                lastReadyAccessKey = access.accessKey;
+                lastRouteKey = access.routeKey;
+                lastSocket = access.socket;
+                const retainCut = sameAccess && currentState.cut !== null;
+                const attemptStream = runAttempt(access.socket, 0, retainCut);
+                if (authorityChanged) {
+                  return Stream.fromEffect(resetAuthority()).pipe(
+                    Stream.drain,
+                    Stream.concat(attemptStream),
+                  );
+                }
+                if (socketChanged) {
+                  return Stream.fromEffect(resetSession()).pipe(
+                    Stream.drain,
+                    Stream.concat(attemptStream),
+                  );
+                }
+                return attemptStream;
+              }
+            }
+          },
         ),
       );
-    }),
+    },
   );
   return followStreamInEnvironment(input.subscribeEnvironmentId, states);
 }
@@ -1326,6 +1446,10 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry | R, E>,
   options?: {
     readonly pendingStore?: ThreadTaskPendingStore;
+    readonly socketSessionStateAtom?: (
+      environmentId: EnvironmentId,
+    ) => Atom.Atom<AsyncResult.AsyncResult<ThreadTasksSocketSessionState, unknown>>;
+    readonly retryDelay?: Duration.Input;
     readonly replayAction?: (
       registry: AtomRegistry.AtomRegistry,
       target: {
@@ -1337,6 +1461,13 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
   },
 ) {
   const pendingStore = options?.pendingStore ?? sharedThreadTaskPendingStore;
+  const retryDelay = options?.retryDelay ?? TASKS_STREAM_RETRY_DELAY;
+  const defaultSessions =
+    options?.socketSessionStateAtom === undefined ? createEnvironmentSessionAtoms(runtime) : null;
+  const socketSessionStateAtom =
+    options?.socketSessionStateAtom ??
+    ((environmentId: EnvironmentId) => defaultSessions!.socketSessionStateAtom(environmentId));
+  const hasExplicitSessionState = options?.socketSessionStateAtom !== undefined;
   const applyAction = createThreadTaskActionCommand(runtime);
   const executeReplay =
     options?.replayAction ??
@@ -1347,6 +1478,204 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
         readonly input: ApplyThreadTaskActionInputV1;
       },
     ) => applyAction.run(registry, target));
+
+  const connections = Atom.family((environmentId: EnvironmentId) =>
+    runtime
+      .atom(
+        followStreamInEnvironment(
+          environmentId,
+          Stream.unwrap(
+            EnvironmentSupervisor.pipe(
+              Effect.map((supervisor) => {
+                const sessionChanges = SubscriptionRef.changes(supervisor.session);
+                if (supervisor.prepared === undefined) {
+                  return sessionChanges.pipe(
+                    Stream.map(
+                      (
+                        session,
+                      ): readonly [
+                        Option.Option<RpcSession>,
+                        Option.Option<PreparedConnection>,
+                        boolean,
+                      ] => [session, Option.none<PreparedConnection>(), false],
+                    ),
+                  );
+                }
+                return sessionChanges.pipe(
+                  Stream.zipLatest(SubscriptionRef.changes(supervisor.prepared)),
+                  Stream.map(
+                    ([session, prepared]): readonly [
+                      Option.Option<RpcSession>,
+                      Option.Option<PreparedConnection>,
+                      boolean,
+                    ] => [session, prepared, true],
+                  ),
+                );
+              }),
+            ),
+          ),
+        ),
+      )
+      .pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:connection:${environmentId}`)),
+  );
+
+  const configBySocket = new WeakMap<RpcSession, ServerConfig>();
+
+  const accessEffectAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.family((capability: TasksCapability) =>
+      runtime
+        .atom((get): Effect.Effect<TasksAccessSnapshot> => {
+          const live = get(connections(environmentId));
+          if (live._tag === "Initial") return Effect.succeed(LOADING_ACCESS);
+          if (live._tag === "Failure") return Effect.succeed(OFFLINE_ACCESS);
+          const [socketOpt, routeOpt, hasPreparedRef] = live.value;
+          if (hasPreparedRef && Option.isNone(routeOpt)) return Effect.succeed(OFFLINE_ACCESS);
+          const route = Option.getOrNull(routeOpt);
+          const routeKey = route !== null ? preparedRouteKey(route) : "session";
+          if (Option.isNone(socketOpt)) {
+            return Effect.succeed({ kind: "offline", routeKey: route !== null ? routeKey : null });
+          }
+          const currentSocket = socketOpt.value;
+
+          const fromConfig = (config: ServerConfig, accessKey: string): TasksAccessSnapshot => {
+            if (config.environment.capabilities[capability] !== true) {
+              return { kind: "unsupported", routeKey };
+            }
+            return {
+              kind: "ready",
+              routeKey,
+              accessKey,
+              socket: currentSocket,
+              actionsSupported: config.environment.capabilities.threadTaskActionsV1 === true,
+            };
+          };
+
+          const resolveCapabilities = (accessKey: string): Effect.Effect<TasksAccessSnapshot> => {
+            const cached = configBySocket.get(currentSocket);
+            if (cached !== undefined) {
+              return Effect.succeed(fromConfig(cached, accessKey));
+            }
+            return currentSocket.initialConfig.pipe(
+              Effect.map((config) => {
+                configBySocket.set(currentSocket, config);
+                return fromConfig(config, accessKey);
+              }),
+              Effect.catchCause((cause) => {
+                const reason = unavailableReasonFromCause(cause);
+                if (reason === "permission_denied") {
+                  return Effect.succeed<TasksAccessSnapshot>({ kind: "denied", routeKey });
+                }
+                if (reason === "unsupported") {
+                  return Effect.succeed<TasksAccessSnapshot>({ kind: "unsupported", routeKey });
+                }
+                return Effect.succeed<TasksAccessSnapshot>({ kind: "offline", routeKey });
+              }),
+            );
+          };
+
+          if (route !== null && route.target._tag === "TeamHostConnectionTarget") {
+            const lease = route.httpAuthorization;
+            if (lease?._tag !== "TeamHost") {
+              return Effect.succeed({ kind: "denied", routeKey });
+            }
+            const profile = teamHostProfileForPermissions(lease.permissions);
+            if (profile === undefined || !lease.permissions.includes(AuthOrchestrationReadScope)) {
+              return Effect.succeed({ kind: "denied", routeKey });
+            }
+            const accessKey = `${routeKey}:${profile}:${[...lease.permissions].sort().join(",")}`;
+            return lease.valid.pipe(
+              Effect.andThen(resolveCapabilities(accessKey)),
+              Effect.catch((error) =>
+                Effect.succeed<TasksAccessSnapshot>(
+                  isConnectionBlockedError(error) &&
+                    (error.reason === "permission" || error.reason === "authentication")
+                    ? { kind: "denied", routeKey }
+                    : { kind: "offline", routeKey },
+                ),
+              ),
+            );
+          }
+
+          if (!hasPreparedRef && !hasExplicitSessionState) {
+            return resolveCapabilities(routeKey);
+          }
+
+          const sessionResult = get(socketSessionStateAtom(environmentId));
+          if (sessionResult._tag === "Initial") {
+            return Effect.succeed({ kind: "loading", routeKey });
+          }
+          if (
+            sessionResult._tag === "Failure" &&
+            isSessionHttpClientUnavailable(Cause.squash(sessionResult.cause))
+          ) {
+            return resolveCapabilities(routeKey);
+          }
+          const checked = AsyncResult.getOrElse(sessionResult, () => null);
+          if (checked === null) {
+            return Effect.succeed(
+              sessionResult._tag === "Failure"
+                ? { kind: "offline", routeKey }
+                : { kind: "loading", routeKey },
+            );
+          }
+          if (checked.socket !== currentSocket) {
+            return Effect.succeed(
+              sessionResult._tag === "Success" || sessionResult.waiting
+                ? { kind: "loading", routeKey }
+                : { kind: "offline", routeKey },
+            );
+          }
+          if ("rejection" in checked) {
+            return Effect.succeed({ kind: "denied", routeKey });
+          }
+          const { session } = checked;
+          if (!session.authenticated || !sessionGrantsScope(session, AuthOrchestrationReadScope)) {
+            return Effect.succeed({ kind: "denied", routeKey });
+          }
+          return resolveCapabilities(sessionAccessIdentityKey(routeKey, session));
+        })
+        .pipe(
+          Atom.setIdleTTL(0),
+          Atom.withLabel(`thread-tasks:access-effect:${environmentId}:${capability}`),
+        ),
+    ),
+  );
+
+  const accessAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.family((capability: TasksCapability) =>
+      Atom.make((get): TasksAccessSnapshot => {
+        const result = get(accessEffectAtom(environmentId)(capability));
+        if (result._tag === "Initial") return LOADING_ACCESS;
+        if (result._tag === "Failure") return OFFLINE_ACCESS;
+        if (result.waiting) {
+          return result.value.kind === "ready" ? { kind: "loading", routeKey: null } : result.value;
+        }
+        return result.value;
+      }).pipe(
+        Atom.setIdleTTL(0),
+        Atom.withLabel(`thread-tasks:access:${environmentId}:${capability}`),
+      ),
+    ),
+  );
+
+  const readAccessAtom = Atom.family((environmentId: EnvironmentId) =>
+    Atom.make((get): ThreadTasksReadAccess => {
+      const snapshot = get(accessAtom(environmentId)("threadTasksV1"));
+      if (snapshot.kind === "ready") {
+        return {
+          readable: true,
+          accessKey: snapshot.accessKey,
+          actionsSupported: snapshot.actionsSupported,
+        };
+      }
+      return {
+        readable: false,
+        accessKey: null,
+        actionsSupported: false,
+      };
+    }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`thread-tasks:read-access:${environmentId}`)),
+  );
+
   const reconcileAmbiguous = Effect.fn("threadTasks.reconcileAmbiguous")(function* (
     registry: AtomRegistry.AtomRegistry,
     ownerEnvId: EnvironmentId,
@@ -1455,7 +1784,8 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
               threadId: ownerThreadId,
             },
             subscribeEnvironmentId: ownerEnvId,
-            capability: "threadTasksV1",
+            accessStream: get.stream(accessAtom(ownerEnvId)("threadTasksV1")),
+            retryDelay,
             openSessionStream: (session) =>
               subscribeInSession(
                 session,
@@ -1514,7 +1844,8 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
               threadId: ownerThreadId,
             },
             subscribeEnvironmentId: ownerEnvId,
-            capability: "threadTasksV1",
+            accessStream: get.stream(accessAtom(ownerEnvId)("threadTasksV1")),
+            retryDelay,
             openSessionStream: (session) =>
               subscribeInSession(
                 session,
@@ -1574,23 +1905,26 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
       EnvironmentId,
       ThreadId,
     ];
+    const viaEnvId = EnvironmentId.make(viaEnvironmentId);
     const rpcInput = {
       environmentId: EnvironmentId.make(environmentId),
       threadId: ThreadId.make(threadId),
     };
     return runtime
       .atom(
-        reduceTasksStream({
-          mode: "linked",
-          owner: {
-            environmentId: EnvironmentId.make(environmentId),
-            threadId: ThreadId.make(threadId),
-          },
-          subscribeEnvironmentId: EnvironmentId.make(viaEnvironmentId),
-          capability: "peerThreadTasksRelayV1",
-          openSessionStream: (session) =>
-            subscribeInSession(session, WS_METHODS.peerLinksSubscribeThreadTasks, rpcInput),
-        }),
+        (get) =>
+          reduceTasksStream({
+            mode: "linked",
+            owner: {
+              environmentId: EnvironmentId.make(environmentId),
+              threadId: ThreadId.make(threadId),
+            },
+            subscribeEnvironmentId: viaEnvId,
+            accessStream: get.stream(accessAtom(viaEnvId)("peerThreadTasksRelayV1")),
+            retryDelay,
+            openSessionStream: (session) =>
+              subscribeInSession(session, WS_METHODS.peerLinksSubscribeThreadTasks, rpcInput),
+          }),
         { initialValue: initialThreadTasksState },
       )
       .pipe(
@@ -1670,6 +2004,67 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
       mountScope,
     );
 
+  const fetchReceiptPage = async (
+    registry: AtomRegistry.AtomRegistry,
+    target: {
+      readonly environmentId: EnvironmentId;
+      readonly input: GetThreadTaskStopInputV1;
+      readonly expectedAccessKey?: string | null;
+      readonly revision?: number;
+    },
+  ): Promise<AtomCommandResult<ThreadTaskStopPageV1, unknown>> => {
+    const beforeSnapshot = registry.get(accessAtom(target.environmentId)("threadTasksV1"));
+    const accessDenied = (message: string): AtomCommandResult<ThreadTaskStopPageV1, unknown> =>
+      AsyncResult.failure<ThreadTaskStopPageV1, EnvironmentAuthorizationError>(
+        Cause.fail(
+          new EnvironmentAuthorizationError({
+            ...authScopeRequiredResponse(AuthOrchestrationReadScope),
+            message,
+          }),
+        ),
+      );
+    if (target.expectedAccessKey !== undefined) {
+      if (
+        beforeSnapshot.kind !== "ready" ||
+        beforeSnapshot.accessKey !== target.expectedAccessKey
+      ) {
+        return accessDenied("This connection cannot read Tasks here.");
+      }
+    } else if (beforeSnapshot.kind === "denied" || beforeSnapshot.kind === "unsupported") {
+      return accessDenied("This connection cannot read Tasks here.");
+    }
+    const authorityKey =
+      target.expectedAccessKey ??
+      (beforeSnapshot.kind === "ready" ? beforeSnapshot.accessKey : undefined);
+    const result = await executeAtomQuery(
+      registry,
+      receiptPage({
+        environmentId: target.environmentId,
+        input: target.input,
+        ...(authorityKey === undefined ? {} : { authorityKey }),
+        ...(target.revision === undefined ? {} : { revision: target.revision }),
+      }),
+      { reportFailure: false },
+    );
+    if (AsyncResult.isSuccess(result)) {
+      const afterSnapshot = registry.get(accessAtom(target.environmentId)("threadTasksV1"));
+      if (target.expectedAccessKey !== undefined) {
+        if (
+          afterSnapshot.kind !== "ready" ||
+          afterSnapshot.accessKey !== target.expectedAccessKey
+        ) {
+          return accessDenied("This connection can no longer read Tasks here.");
+        }
+      } else if (
+        beforeSnapshot.kind === "ready" &&
+        (afterSnapshot.kind !== "ready" || afterSnapshot.accessKey !== beforeSnapshot.accessKey)
+      ) {
+        return accessDenied("This connection can no longer read Tasks here.");
+      }
+    }
+    return result;
+  };
+
   return {
     directTasksAtom: (target: Owner) =>
       directAtom(JSON.stringify([target.environmentId, target.threadId])),
@@ -1683,7 +2078,9 @@ export function createThreadTasksEnvironmentAtoms<R, E>(
       ),
     linkedTasksAtom: (target: Owner & { readonly viaEnvironmentId: EnvironmentId }) =>
       linkedAtom(JSON.stringify([target.viaEnvironmentId, target.environmentId, target.threadId])),
+    readAccessAtom,
     receiptPage,
+    fetchReceiptPage,
     applyAction,
   };
 }

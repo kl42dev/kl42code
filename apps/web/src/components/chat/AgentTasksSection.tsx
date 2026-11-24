@@ -3,6 +3,7 @@ import { LegendList } from "@legendapp/list/react";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
   selectThreadTasks,
+  type ThreadTasksReadAccess,
   type ThreadTasksState,
 } from "@t3tools/client-runtime/state/thread-tasks";
 import type {
@@ -37,7 +38,6 @@ import {
   useThreadTaskActionPermission,
   useThreadTasksReadAccess,
 } from "../../state/threadTasks";
-import type { ThreadTasksReadAccess } from "../../state/threadTasksStream";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { AgentElapsed } from "./AgentElapsed";

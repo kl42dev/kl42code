@@ -1,25 +1,26 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import {
   isAtomCommandInterrupted,
-  createEnvironmentRpcCommand,
-  createThreadTaskActionCommand,
   squashAtomCommandFailure,
+  type createThreadTaskActionCommand,
 } from "@t3tools/client-runtime/state/runtime";
 import {
+  canonicalThreadTaskTargets,
+  createThreadTasksEnvironmentAtoms,
   initialThreadTasksState,
+  type ThreadTasksReadAccess,
   type ThreadTasksState,
 } from "@t3tools/client-runtime/state/thread-tasks";
-import {
-  ORCHESTRATION_V2_WS_METHODS,
-  type ApplyThreadTaskActionResultV1,
-  type EnvironmentId,
-  type GetThreadTaskStopInputV1,
-  type ThreadId,
-  type ThreadTaskLocator,
-  type ThreadTaskSelectionV1,
-  type ThreadTaskStopPageV1,
-  type ThreadTaskStopSummaryV1,
-  type ThreadTasksRowV1,
+import type {
+  ApplyThreadTaskActionResultV1,
+  EnvironmentId,
+  GetThreadTaskStopInputV1,
+  ThreadId,
+  ThreadTaskLocator,
+  ThreadTaskSelectionV1,
+  ThreadTaskStopPageV1,
+  ThreadTaskStopSummaryV1,
+  ThreadTasksRowV1,
 } from "@t3tools/contracts";
 import { Atom, type AtomRegistry } from "effect/reactivity";
 import { msg } from "gt-react";
@@ -39,21 +40,9 @@ import {
   threadTaskPendingKey,
   type ThreadTaskPendingKey,
 } from "../components/chat/agentTasks.logic";
-import {
-  canonicalThreadTaskTargets,
-  createThreadTaskDispatchTracker,
-  createThreadTasksTransport,
-  type ThreadTasksReadAccess,
-} from "./threadTasksStream";
+import { createThreadTaskDispatchTracker } from "./threadTasksStream";
 
-const threadTaskActionCommand = createThreadTaskActionCommand(connectionAtomRuntime);
-
-const threadTaskStopCommand = createEnvironmentRpcCommand(connectionAtomRuntime, {
-  label: "environment-data:orchestration-v2:thread-task-stop",
-  tag: ORCHESTRATION_V2_WS_METHODS.getThreadTaskStop,
-});
-
-const threadTasksTransport = createThreadTasksTransport(connectionAtomRuntime);
+const threadTasksEnvironment = createThreadTasksEnvironmentAtoms(connectionAtomRuntime);
 
 const EMPTY_TASKS_ATOM = Atom.make<ThreadTasksState>(initialThreadTasksState).pipe(
   Atom.withLabel("web-thread-tasks:empty"),
@@ -95,7 +84,7 @@ export interface ThreadTaskDispatchOutcome {
 }
 
 export interface ThreadTasksOverride {
-  readonly transport?: ReturnType<typeof createThreadTasksTransport>;
+  readonly transport?: ReturnType<typeof createThreadTasksEnvironmentAtoms>;
   readonly actionCommand?: ReturnType<typeof createThreadTaskActionCommand>;
   readonly getDirectState?: (environmentId: EnvironmentId, threadId: ThreadId) => ThreadTasksState;
   readonly getLinkedState?: (
@@ -198,7 +187,7 @@ const NULL_SERVER_CONFIG_ATOM = Atom.make<unknown>(null).pipe(
 
 export function useThreadTasksReadAccess(environmentId: EnvironmentId): ThreadTasksReadAccess {
   const override = useContext(ThreadTasksContext);
-  const transport = override?.transport ?? threadTasksTransport;
+  const transport = override?.transport ?? threadTasksEnvironment;
   const hasMockState =
     override?.getReadAccess !== undefined ||
     override?.getDirectState !== undefined ||
@@ -259,7 +248,7 @@ export function useDirectThreadTasks(
   threadId: ThreadId,
 ): ThreadTasksState {
   const override = useContext(ThreadTasksContext);
-  const transport = override?.transport ?? threadTasksTransport;
+  const transport = override?.transport ?? threadTasksEnvironment;
   const liveAtom =
     override?.getDirectState !== undefined
       ? EMPTY_TASKS_ATOM
@@ -279,7 +268,7 @@ export function useLinkedThreadTasks(input: {
   readonly enabled?: boolean;
 }): ThreadTasksState {
   const override = useContext(ThreadTasksContext);
-  const transport = override?.transport ?? threadTasksTransport;
+  const transport = override?.transport ?? threadTasksEnvironment;
   const enabled = input.enabled !== false;
   const liveAtom =
     !enabled || override?.getLinkedState !== undefined
@@ -301,7 +290,7 @@ export function useTargetedThreadTasks(input: {
   readonly enabled: boolean;
 }): ThreadTasksState {
   const override = useContext(ThreadTasksContext);
-  const transport = override?.transport ?? threadTasksTransport;
+  const transport = override?.transport ?? threadTasksEnvironment;
   const boundedTargets =
     input.enabled && input.threadId !== null && input.targets.length > 0
       ? canonicalThreadTaskTargets(input.targets)
@@ -328,7 +317,10 @@ export function useThreadTaskActionPermission(
   selection: ThreadTaskSelectionV1 | null,
 ): boolean {
   const override = useContext(ThreadTasksContext);
-  const actionCmd = override?.actionCommand ?? threadTaskActionCommand;
+  const actionCmd =
+    override?.actionCommand ??
+    override?.transport?.applyAction ??
+    threadTasksEnvironment.applyAction;
   const liveAtom =
     override?.isActionAllowed !== undefined || selection === null
       ? FALSE_PERMISSION_ATOM
@@ -349,7 +341,10 @@ function formatThreadTaskError(error: unknown): string | undefined {
 export function useDispatchThreadTaskAction() {
   const override = useContext(ThreadTasksContext);
   const registry = useContext(RegistryContext) ?? appAtomRegistry;
-  const actionCmd = override?.actionCommand ?? threadTaskActionCommand;
+  const actionCmd =
+    override?.actionCommand ??
+    override?.transport?.applyAction ??
+    threadTasksEnvironment.applyAction;
   const runCommand = useAtomCommand(actionCmd, { reportFailure: false });
   return async (input: {
     readonly environmentId: EnvironmentId;
@@ -433,8 +428,7 @@ export function useDispatchThreadTaskAction() {
 export function useFetchThreadTaskStopPage() {
   const override = useContext(ThreadTasksContext);
   const registry = useContext(RegistryContext) ?? appAtomRegistry;
-  const transport = override?.transport ?? threadTasksTransport;
-  const runCommand = useAtomCommand(threadTaskStopCommand, { reportFailure: false });
+  const transport = override?.transport ?? threadTasksEnvironment;
   return async (input: {
     readonly environmentId: EnvironmentId;
     readonly request: GetThreadTaskStopInputV1;
@@ -443,26 +437,24 @@ export function useFetchThreadTaskStopPage() {
     | { readonly _tag: "Success"; readonly value: ThreadTaskStopPageV1 }
     | { readonly _tag: "Failure"; readonly message: string }
   > => {
-    const readAccess =
-      override?.getReadAccess !== undefined
-        ? override.getReadAccess(input.environmentId)
-        : override?.fetchStopPage !== undefined
-          ? {
+    if (override?.fetchStopPage !== undefined) {
+      const readAccess =
+        override.getReadAccess !== undefined
+          ? override.getReadAccess(input.environmentId)
+          : {
               readable: true,
               accessKey: `override:${input.environmentId}`,
               actionsSupported: override.supportsActions ?? true,
-            }
-          : registry.get(transport.readAccessAtom(input.environmentId));
-    if (
-      !readAccess.readable ||
-      (input.expectedAccessKey !== undefined && readAccess.accessKey !== input.expectedAccessKey)
-    ) {
-      return {
-        _tag: "Failure",
-        message: m(msg("You do not have permission to view Tasks on this connection.")),
-      };
-    }
-    if (override?.fetchStopPage !== undefined) {
+            };
+      if (
+        !readAccess.readable ||
+        (input.expectedAccessKey !== undefined && readAccess.accessKey !== input.expectedAccessKey)
+      ) {
+        return {
+          _tag: "Failure",
+          message: m(msg("You do not have permission to view Tasks on this connection.")),
+        };
+      }
       const result = await override.fetchStopPage(input);
       if (result._tag === "Success") return result;
       return {
@@ -470,9 +462,12 @@ export function useFetchThreadTaskStopPage() {
         message: result.error instanceof Error ? result.error.message : String(result.error),
       };
     }
-    const result = await runCommand({
+    const result = await transport.fetchReceiptPage(registry, {
       environmentId: input.environmentId,
       input: input.request,
+      ...(input.expectedAccessKey === undefined
+        ? {}
+        : { expectedAccessKey: input.expectedAccessKey }),
     });
     if (result._tag === "Success") return { _tag: "Success", value: result.value };
     const error = squashAtomCommandFailure(result);

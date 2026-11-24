@@ -15,6 +15,9 @@ import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import {
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  EnvironmentAuthorizationError,
   EnvironmentId,
   NodeId,
   ORCHESTRATION_V2_WS_METHODS,
@@ -28,9 +31,17 @@ import {
   ThreadTasksFrameV1,
   WS_METHODS,
   type ApplyThreadTaskActionResultV1,
+  type AuthSessionState,
   type ServerConfig,
   type ThreadTasksRowV1,
 } from "@t3tools/contracts";
+import { TEAM_HOST_PERMISSIONS, TeamHostEnrollmentId } from "@t3tools/contracts/teamHostAccess";
+import {
+  BearerConnectionTarget,
+  type PreparedConnection,
+  type TeamHostConnectionTarget,
+  type TeamHostHttpAuthorization,
+} from "../connection/model.ts";
 import { EnvironmentRegistry } from "../connection/registry.ts";
 import { EnvironmentSupervisor } from "../connection/supervisor.ts";
 import type { RpcSession } from "../rpc/session.ts";
@@ -58,6 +69,8 @@ import {
   threadTasksReadAuthorityKey,
   threadTaskSelectionPendingKey,
   threadTaskStopAllPendingKey,
+  type ThreadTasksSocketSessionState,
+  type ThreadTasksState,
 } from "./threadTasks.ts";
 import {
   threadTasksFixtureKeys as keys,
@@ -1724,4 +1737,468 @@ describe("Thread Tasks environment atoms", () => {
     expect(resolveLatestThreadTaskReceipt(receipts, base)).toBe(newer);
     expect(resolveLatestThreadTaskReceipt(new Map(), base)).toBe(base);
   });
+
+  function makeAuthSession(input: {
+    readonly authenticated?: boolean;
+    readonly permissions: ReadonlyArray<
+      typeof AuthOrchestrationReadScope | typeof AuthOrchestrationOperateScope
+    >;
+    readonly teamHostProfile?: "viewer" | "trusted-operator";
+  }): AuthSessionState {
+    return {
+      authenticated: input.authenticated ?? true,
+      auth: {
+        policy: "remote-reachable",
+        bootstrapMethods: [],
+        sessionMethods: ["bearer-access-token"],
+        sessionCookieName: "t3",
+      },
+      sessionMethod: "bearer-access-token",
+      scopes: [...input.permissions],
+      permissions: [...input.permissions],
+      ...(input.teamHostProfile === undefined
+        ? {}
+        : {
+            teamHost: {
+              enrollmentId: TeamHostEnrollmentId.make("enroll-1"),
+              profile: input.teamHostProfile,
+            },
+          }),
+    };
+  }
+
+  function makePreparedBearer(
+    environmentId: EnvironmentId,
+    connectionId = "conn-1",
+  ): PreparedConnection {
+    return {
+      environmentId,
+      label: "Test",
+      httpBaseUrl: `https://${connectionId}.example.test`,
+      socketUrl: `wss://${connectionId}.example.test/ws`,
+      httpAuthorization: null,
+      target: new BearerConnectionTarget({
+        environmentId,
+        label: "Test",
+        connectionId,
+      }),
+    };
+  }
+
+  function makePreparedTeamHost(input: {
+    readonly environmentId: EnvironmentId;
+    readonly profile: "viewer" | "trusted-operator";
+    readonly origin?: string;
+  }): PreparedConnection {
+    const origin = input.origin ?? "https://team.example.test";
+    const lease: TeamHostHttpAuthorization = {
+      _tag: "TeamHost",
+      permissions: [...TEAM_HOST_PERMISSIONS[input.profile]],
+      expiresAtEpochMs: 1_900_000_000_000,
+      valid: Effect.void,
+      ended: Effect.never,
+      release: Effect.void,
+      deny: () => Effect.void,
+      request: () => Effect.die("unused"),
+    };
+    const target: TeamHostConnectionTarget = {
+      _tag: "TeamHostConnectionTarget",
+      environmentId: input.environmentId,
+      label: "Team Host",
+      origin,
+      probe: Effect.succeed("answered"),
+      prepare: Effect.die("unused"),
+      deny: () => Effect.void,
+    };
+    return {
+      environmentId: input.environmentId,
+      label: "Team Host",
+      httpBaseUrl: origin,
+      socketUrl: `${origin.replace("https://", "wss://")}/ws`,
+      httpAuthorization: lease,
+      target,
+    };
+  }
+
+  function makeScopedAccessRuntime(options: {
+    readonly onDirectSubscribe: (
+      payload: unknown,
+      call: number,
+    ) => Stream.Stream<ThreadTasksFrameV1, unknown>;
+    readonly getThreadTaskStop?: (
+      input: unknown,
+    ) => Effect.Effect<
+      ThreadTaskStopPageV1,
+      ThreadTasksError | RpcClientError.RpcClientError | Error
+    >;
+  }) {
+    return Effect.gen(function* () {
+      let directCalls = 0;
+      const makeScopedSession = (
+        capabilities: ServerConfig["environment"]["capabilities"] = {
+          repositoryIdentity: false,
+          threadTasksV1: true,
+          threadTaskActionsV1: true,
+          peerThreadTasksRelayV1: true,
+        },
+      ) =>
+        makeSession(capabilities, {
+          directStream: (payload) => {
+            directCalls += 1;
+            return options.onDirectSubscribe(payload, directCalls);
+          },
+          ...(options.getThreadTaskStop ? { getThreadTaskStop: options.getThreadTaskStop } : {}),
+        });
+
+      const initialSocket = makeScopedSession();
+      const initialPrepared = makePreparedBearer(local.owner.environmentId);
+      const sessionRef = yield* SubscriptionRef.make(Option.some(initialSocket));
+      const preparedRef = yield* SubscriptionRef.make(Option.some(initialPrepared));
+      const supervisor = {
+        target: initialPrepared.target,
+        session: sessionRef,
+        prepared: preparedRef,
+      } as unknown as EnvironmentSupervisor["Service"];
+
+      const socketSessions = Atom.family((_env: EnvironmentId) =>
+        Atom.make<AsyncResult.AsyncResult<ThreadTasksSocketSessionState, unknown>>(
+          AsyncResult.initial(),
+        ),
+      );
+      const registry = AtomRegistry.make();
+      yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
+      registry.mount(socketSessions(local.owner.environmentId));
+      registry.set(
+        socketSessions(local.owner.environmentId),
+        AsyncResult.success({
+          socket: initialSocket,
+          session: makeAuthSession({
+            permissions: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+          }),
+        }),
+      );
+
+      const runtime = Atom.runtime(
+        Layer.mergeAll(
+          Layer.succeed(Clock.Clock, yield* Clock.Clock),
+          Layer.succeed(EnvironmentRegistry, {
+            followStream: <A, E, R>(_id: EnvironmentId, stream: Stream.Stream<A, E, R>) =>
+              stream.pipe(Stream.provideService(EnvironmentSupervisor, supervisor)),
+            run: <A, E, R>(_id: EnvironmentId, effect: Effect.Effect<A, E, R>) =>
+              effect.pipe(Effect.provideService(EnvironmentSupervisor, supervisor)),
+          } as unknown as EnvironmentRegistry["Service"]),
+        ),
+      );
+
+      const atoms = createThreadTasksEnvironmentAtoms(runtime, {
+        socketSessionStateAtom: socketSessions,
+      });
+
+      return {
+        registry,
+        atoms,
+        socketSessions,
+        sessionRef,
+        preparedRef,
+        initialSocket,
+        makeScopedSession,
+        getDirectCalls: () => directCalls,
+      };
+    });
+  }
+
+  it.effect(
+    "discards old cuts on role/grant change or revocation, keeps stale cuts across same-session reconnect and SWR, and rejects mismatched fetchReceiptPage access",
+    () =>
+      Effect.gen(function* () {
+        const reconnectGate = yield* Deferred.make<void>();
+        const viewerGate = yield* Deferred.make<void>();
+        const attempt2Started = yield* Deferred.make<void>();
+        const attempt3Started = yield* Deferred.make<void>();
+        const h = yield* makeScopedAccessRuntime({
+          onDirectSubscribe: (_payload, call) => {
+            if (call === 1) {
+              return Stream.fromIterable(fixtures.teamHost.frames).pipe(
+                Stream.concat(Stream.never),
+              );
+            }
+            if (call === 2) {
+              return Stream.fromEffect(
+                Deferred.succeed(attempt2Started, undefined).pipe(
+                  Effect.andThen(Deferred.await(reconnectGate)),
+                ),
+              ).pipe(
+                Stream.drain,
+                Stream.concat(Stream.fromIterable(fixtures.teamHost.frames)),
+                Stream.concat(Stream.never),
+              );
+            }
+            return Stream.fromEffect(
+              Deferred.succeed(attempt3Started, undefined).pipe(
+                Effect.andThen(Deferred.await(viewerGate)),
+              ),
+            ).pipe(
+              Stream.drain,
+              Stream.concat(Stream.fromIterable(fixtures.teamHostViewer.frames)),
+              Stream.concat(Stream.never),
+            );
+          },
+        });
+
+        const atom = h.atoms.directTasksAtom(local.owner);
+        const readAccessAtom = h.atoms.readAccessAtom(local.owner.environmentId);
+        h.registry.mount(atom);
+        h.registry.mount(readAccessAtom);
+
+        const initial = yield* awaitAtom(
+          h.registry,
+          atom,
+          (state) => state.sync.kind === "ready" && state.cut !== null,
+        );
+        expect(selectThreadTaskAction(initial, keys.held)).not.toBeNull();
+        expect(h.getDirectCalls()).toBe(1);
+        const initialAccess = h.registry.get(readAccessAtom);
+        expect(initialAccess.readable).toBe(true);
+        expect(initialAccess.actionsSupported).toBe(true);
+
+        // Same-session SWR revalidation does not tear down or reopen the stream.
+        h.registry.set(
+          h.socketSessions(local.owner.environmentId),
+          AsyncResult.waiting(
+            AsyncResult.success({
+              socket: h.initialSocket,
+              session: makeAuthSession({
+                permissions: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+              }),
+            }),
+          ),
+        );
+        expect(h.getDirectCalls()).toBe(1);
+        expect(h.registry.get(atom).sync.kind).toBe("ready");
+
+        // Same-session disconnect retains stale cut with actions suspended.
+        yield* SubscriptionRef.set(h.sessionRef, Option.none());
+        const offline = yield* awaitAtom(
+          h.registry,
+          atom,
+          (state) => state.sync.kind === "unavailable" && state.sync.reason === "offline",
+        );
+        expect(offline.cut).not.toBeNull();
+        expect(selectThreadTasks(offline).stale).toBe(true);
+        expect(selectThreadTaskAction(offline, keys.held)).toBeNull();
+
+        // Reconnect with the SAME grant retains stale cut while loading, then commits ready.
+        const socket2 = h.makeScopedSession();
+        yield* SubscriptionRef.set(h.sessionRef, Option.some(socket2));
+        h.registry.set(
+          h.socketSessions(local.owner.environmentId),
+          AsyncResult.success({
+            socket: socket2,
+            session: makeAuthSession({
+              permissions: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+            }),
+          }),
+        );
+        yield* Deferred.await(attempt2Started);
+        const reloading = yield* awaitAtom(
+          h.registry,
+          atom,
+          (state) => state.sync.kind === "loading",
+        );
+        expect(h.getDirectCalls()).toBe(2);
+        expect(reloading.cut).not.toBeNull();
+        expect(selectThreadTaskAction(reloading, keys.held)).toBeNull();
+
+        yield* Deferred.succeed(reconnectGate, undefined);
+        yield* awaitAtom(h.registry, atom, (state) => state.sync.kind === "ready");
+
+        // Downgrade from operator -> viewer on same socket immediately discards old operator cut.
+        h.registry.set(
+          h.socketSessions(local.owner.environmentId),
+          AsyncResult.success({
+            socket: socket2,
+            session: makeAuthSession({
+              permissions: [AuthOrchestrationReadScope],
+              teamHostProfile: "viewer",
+            }),
+          }),
+        );
+        yield* Deferred.await(attempt3Started);
+        const afterDowngrade = yield* awaitAtom(
+          h.registry,
+          atom,
+          (state) => state.sync.kind === "loading" && state.cut === null,
+        );
+        expect(h.getDirectCalls()).toBe(3);
+        expect(afterDowngrade.cut).toBeNull();
+        expect(selectThreadTaskAction(afterDowngrade, keys.held)).toBeNull();
+
+        // fetchReceiptPage rejects the stale operator accessKey after downgrade.
+        const stalePageResult = yield* Effect.promise(() =>
+          h.atoms.fetchReceiptPage(h.registry, {
+            environmentId: local.owner.environmentId,
+            input: { threadId: local.owner.threadId, page: { kind: "history" } },
+            expectedAccessKey: initialAccess.accessKey,
+          }),
+        );
+        expect(AsyncResult.isFailure(stalePageResult)).toBe(true);
+
+        yield* Deferred.succeed(viewerGate, undefined);
+        const viewerReady = yield* awaitAtom(
+          h.registry,
+          atom,
+          (state) => state.sync.kind === "ready",
+        );
+        expect(selectThreadTaskAction(viewerReady, keys.held)).toBeNull();
+
+        // Revoke read permission: immediately discards viewer cut and marks permission_denied.
+        h.registry.set(
+          h.socketSessions(local.owner.environmentId),
+          AsyncResult.success({
+            socket: socket2,
+            rejection: new EnvironmentAuthorizationError({
+              requiredScope: AuthOrchestrationReadScope,
+              message: "Revoked",
+            }),
+          }),
+        );
+        const denied = yield* awaitAtom(
+          h.registry,
+          atom,
+          (state) => state.sync.kind === "unavailable" && state.sync.reason === "permission_denied",
+        );
+        expect(denied.cut).toBeNull();
+        expect(h.getDirectCalls()).toBe(3);
+        expect(h.registry.get(readAccessAtom).readable).toBe(false);
+
+        // Grant restored: opens fresh stream and recovers from permission_denied.
+        h.registry.set(
+          h.socketSessions(local.owner.environmentId),
+          AsyncResult.success({
+            socket: socket2,
+            session: makeAuthSession({
+              permissions: [AuthOrchestrationReadScope],
+              teamHostProfile: "viewer",
+            }),
+          }),
+        );
+        const recovered = yield* awaitAtom(
+          h.registry,
+          atom,
+          (state) => state.sync.kind === "ready",
+        );
+        expect(h.getDirectCalls()).toBe(4);
+        expect(recovered.cut).not.toBeNull();
+      }),
+  );
+
+  it.effect("discards old cut when TeamHost lease downgrades from trusted-operator to viewer", () =>
+    Effect.gen(function* () {
+      const viewerGate = yield* Deferred.make<void>();
+      const viewerAttemptStarted = yield* Deferred.make<void>();
+      const h = yield* makeScopedAccessRuntime({
+        onDirectSubscribe: (_payload, call) =>
+          call === 1
+            ? Stream.fromIterable(fixtures.teamHost.frames).pipe(Stream.concat(Stream.never))
+            : Stream.fromEffect(
+                Deferred.succeed(viewerAttemptStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(viewerGate)),
+                ),
+              ).pipe(
+                Stream.drain,
+                Stream.concat(Stream.fromIterable(fixtures.teamHostViewer.frames)),
+                Stream.concat(Stream.never),
+              ),
+      });
+
+      yield* SubscriptionRef.set(
+        h.preparedRef,
+        Option.some(
+          makePreparedTeamHost({
+            environmentId: local.owner.environmentId,
+            profile: "trusted-operator",
+          }),
+        ),
+      );
+
+      const atom = h.atoms.directTasksAtom(local.owner);
+      h.registry.mount(atom);
+      const opState = yield* awaitAtom(h.registry, atom, (state) => state.sync.kind === "ready");
+      expect(selectThreadTaskAction(opState, keys.held)).not.toBeNull();
+
+      yield* SubscriptionRef.set(
+        h.preparedRef,
+        Option.some(
+          makePreparedTeamHost({
+            environmentId: local.owner.environmentId,
+            profile: "viewer",
+          }),
+        ),
+      );
+      yield* Deferred.await(viewerAttemptStarted);
+      const loadingViewer = yield* awaitAtom(
+        h.registry,
+        atom,
+        (state) => state.sync.kind === "loading" && state.cut === null,
+      );
+      expect(h.getDirectCalls()).toBe(2);
+      expect(loadingViewer.cut).toBeNull();
+
+      yield* Deferred.succeed(viewerGate, undefined);
+      const viewerState = yield* awaitAtom(
+        h.registry,
+        atom,
+        (state) => state.sync.kind === "ready",
+      );
+      expect(selectThreadTaskAction(viewerState, keys.held)).toBeNull();
+    }),
+  );
+
+  it.effect(
+    "isolates direct-cut reuse per thread so opening direct Tasks on another thread never wakes unrelated targeted readers",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeScopedAccessRuntime({
+          onDirectSubscribe: (payload) =>
+            Stream.fromIterable(
+              typeof payload === "object" && payload !== null && "targets" in payload
+                ? fixtures.targeted.frames
+                : local.frames,
+            ).pipe(Stream.concat(Stream.never)),
+        });
+        const threadA = ThreadId.make("thread-a");
+        const threadB = ThreadId.make("thread-b");
+
+        const targetedA = h.atoms.targetedTasksAtom({
+          environmentId: local.owner.environmentId,
+          threadId: threadA,
+          targets: [{ kind: "run", runId: RunId.make("run-a") }],
+        });
+        const unmountA = h.registry.mount(targetedA);
+        const readyA = yield* awaitAtom(
+          h.registry,
+          targetedA,
+          (state) => state.sync.kind === "ready",
+        );
+        yield* Effect.yieldNow;
+
+        const observedA: Array<ThreadTasksState> = [];
+        const unsubscribeA = h.registry.subscribe(targetedA, (next) => {
+          observedA.push(next);
+        });
+
+        const directB = h.atoms.directTasksAtom({
+          environmentId: local.owner.environmentId,
+          threadId: threadB,
+        });
+        const unmountB = h.registry.mount(directB);
+        yield* awaitAtom(h.registry, directB, (state) => state.sync.kind === "ready");
+        unmountB();
+
+        expect(observedA).toEqual([]);
+        expect(h.registry.get(targetedA)).toBe(readyA);
+        unsubscribeA();
+        unmountA();
+      }),
+  );
 });
