@@ -12035,14 +12035,14 @@ describe("AcpAdapterV2", () => {
             runtimePolicy: askPolicy,
           });
           const onSess2 = yield* observeDetachedPermission(permHandler!, offer, "sess-2");
-          assert.deepEqual(onSess2.state, { outcome: "cancelled" });
+          assert.equal(onSess2.state, "waiting");
           yield* Fiber.interrupt(onSess2.fiber);
 
           // 2. Resuming sess-3 with no runtimePolicy must default to restrictive, never full-access.
           const t3 = { ...t1, nativeThreadRef: { ...t1.nativeThreadRef!, nativeId: "sess-3" } };
           yield* runtime.resumeThread({ providerThread: t3 });
           const onSess3 = yield* observeDetachedPermission(permHandler!, offer, "sess-3");
-          assert.deepEqual(onSess3.state, { outcome: "cancelled" });
+          assert.equal(onSess3.state, "waiting");
           yield* Fiber.interrupt(onSess3.fiber);
 
           // 3. Resuming sess-2 under full-access that fails in configureSession must NOT escalate sess-2.
@@ -12062,7 +12062,7 @@ describe("AcpAdapterV2", () => {
             "sess-2",
             "req-sess2-after-fail",
           );
-          assert.deepEqual(onSess2AfterFail.state, { outcome: "cancelled" });
+          assert.equal(onSess2AfterFail.state, "waiting");
           yield* Fiber.interrupt(onSess2AfterFail.fiber);
 
           // 4. Interrupted resumeThread restores itemIdentityVersion and keeps sess-2 restrictive.
@@ -12097,7 +12097,7 @@ describe("AcpAdapterV2", () => {
             "sess-2",
             "req-sess2-after-interrupt",
           );
-          assert.deepEqual(onSess2AfterInterrupt.state, { outcome: "cancelled" });
+          assert.equal(onSess2AfterInterrupt.state, "waiting");
           yield* Fiber.interrupt(onSess2AfterInterrupt.fiber);
 
           // 5. P1-1 (already-active branch): confirm sess-2 under approval-required, then resumeThread
@@ -12292,7 +12292,7 @@ describe("AcpAdapterV2", () => {
           const t2 = { ...t1, nativeThreadRef: { ...t1.nativeThreadRef!, nativeId: "sess-2" } };
           yield* runtime.readThreadSnapshot!({ providerThread: t2 });
           const onSnapSess2 = yield* observeDetachedPermission(permHandler!, offer, "sess-2");
-          assert.deepEqual(onSnapSess2.state, { outcome: "cancelled" });
+          assert.equal(onSnapSess2.state, "waiting");
           yield* Fiber.interrupt(onSnapSess2.fiber);
 
           // 2. Confirm sess-2 under approval-required, then switch back to full-access sess-1.
@@ -12332,7 +12332,7 @@ describe("AcpAdapterV2", () => {
           if (typeof forkAskSid !== "string")
             return yield* Effect.die("Expected forked session id");
           const onForkAsk = yield* observeDetachedPermission(permHandler!, offer, forkAskSid);
-          assert.deepEqual(onForkAsk.state, { outcome: "cancelled" });
+          assert.equal(onForkAsk.state, "waiting");
           yield* Fiber.interrupt(onForkAsk.fiber);
 
           // 4. Forking unconfirmed sess-3 while full-access sess-1 is active falls back to restrictive.
@@ -12349,7 +12349,7 @@ describe("AcpAdapterV2", () => {
             offer,
             forkUnknownSid,
           );
-          assert.deepEqual(onForkUnknown.state, { outcome: "cancelled" });
+          assert.equal(onForkUnknown.state, "waiting");
           yield* Fiber.interrupt(onForkUnknown.fiber);
 
           // 5. Forking full-access sess-1 with explicit approval-required caller policy uses caller policy.
@@ -12366,7 +12366,7 @@ describe("AcpAdapterV2", () => {
             offer,
             forkOverrideSid,
           );
-          assert.deepEqual(onForkOverride.state, { outcome: "cancelled" });
+          assert.equal(onForkOverride.state, "waiting");
           yield* Fiber.interrupt(onForkOverride.fiber);
 
           // 6. Forking full-access sess-1 without caller policy inherits sess-1's confirmed full-access.

@@ -2638,9 +2638,29 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const turnRouteBySessionId = yield* Ref.make<
           ReadonlyMap<
             string,
-            { readonly threadId: ThreadId; readonly providerThreadId: ProviderThreadId }
+            {
+              readonly threadId: ThreadId;
+              readonly providerThreadId: ProviderThreadId;
+              readonly provisional?: boolean;
+            }
           >
         >(new Map());
+        const setProvisionalTurnRoute = (
+          sessionId: string,
+          route: { readonly threadId: ThreadId; readonly providerThreadId: ProviderThreadId },
+        ) =>
+          Ref.modify(turnRouteBySessionId, (routes) =>
+            routes.has(sessionId)
+              ? ([false, routes] as const)
+              : ([true, new Map(routes).set(sessionId, { ...route, provisional: true })] as const),
+          );
+        const clearProvisionalTurnRoute = (sessionId: string) =>
+          Ref.update(turnRouteBySessionId, (routes) => {
+            if (routes.get(sessionId)?.provisional !== true) return routes;
+            const next = new Map(routes);
+            next.delete(sessionId);
+            return next;
+          });
         const wakeBuffer = yield* Ref.make<Array<EffectAcpSchema.SessionNotification>>([]);
         const noWakeReports = {
           reports: new Map<string, BackgroundWorkReport>(),
@@ -8312,6 +8332,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           readonly resetSnapshot?: boolean;
           readonly deferWorkReset?: boolean;
           readonly provisionalPolicy?: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+          readonly provisionalRoute?: {
+            readonly threadId: ThreadId;
+            readonly providerThreadId: ProviderThreadId;
+          };
           readonly loadOnly?: boolean;
         }) {
           const previousItemIdentityVersion = itemIdentityVersion;
@@ -8324,6 +8348,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   policy: activation.provisionalPolicy,
                 };
               }
+              const installedProvisionalRoute =
+                activation.provisionalRoute === undefined
+                  ? false
+                  : yield* setProvisionalTurnRoute(
+                      activation.sessionId,
+                      activation.provisionalRoute,
+                    );
               const previousSnapshot = activation.resetSnapshot
                 ? yield* Ref.get(snapshot)
                 : undefined;
@@ -8387,6 +8418,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       itemIdentityVersion = previousItemIdentityVersion;
                       if (previousSnapshot !== undefined) {
                         yield* Ref.set(snapshot, previousSnapshot);
+                      }
+                      if (installedProvisionalRoute) {
+                        yield* clearProvisionalTurnRoute(activation.sessionId);
                       }
                     }
                   }),
@@ -10328,12 +10362,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   const restartAfterInterrupt = yield* restartRuntimeAfterTeardownIfRequired(
                     threadInput.providerThread.appThreadId,
                   );
+                  const resumeProvisionalRoute =
+                    threadInput.providerThread.appThreadId === null
+                      ? undefined
+                      : {
+                          threadId: threadInput.providerThread.appThreadId,
+                          providerThreadId: threadInput.providerThread.id,
+                        };
                   if ((yield* Ref.get(activeSessionId)) !== sessionId || restartAfterInterrupt) {
+                    const hadRoute = (yield* Ref.get(turnRouteBySessionId)).has(sessionId);
                     const activated = yield* activateAndCommitSession({
                       sessionId,
                       threadId: threadInput.providerThread.appThreadId,
                       targetItemIdentityVersion,
                       resetSnapshot: true,
+                      ...(resumeProvisionalRoute === undefined
+                        ? {}
+                        : { provisionalRoute: resumeProvisionalRoute }),
                       ...(threadInput.runtimePolicy === undefined
                         ? {}
                         : { provisionalPolicy: threadInput.runtimePolicy }),
@@ -10343,7 +10388,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       threadInput.runtimePolicy ??
                       confirmedRuntimePolicyBySessionId.get(activated.sessionId) ??
                       restrictiveRuntimePolicy();
-                    yield* configureSession(activated, nextSelection, nextRuntimePolicy);
+                    yield* configureSession(activated, nextSelection, nextRuntimePolicy).pipe(
+                      Effect.onError(() =>
+                        hadRoute ? Effect.void : clearProvisionalTurnRoute(activated.sessionId),
+                      ),
+                    );
                     yield* Effect.uninterruptible(
                       Effect.gen(function* () {
                         yield* Ref.set(activeSelection, nextSelection);
@@ -10354,6 +10403,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     yield* Effect.sync(() => {
                       itemIdentityVersion = targetItemIdentityVersion;
                     });
+                    if (resumeProvisionalRoute !== undefined) {
+                      yield* setProvisionalTurnRoute(sessionId, resumeProvisionalRoute);
+                    }
                   }
                   const now = yield* DateTime.now;
                   return {
@@ -10886,6 +10938,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       threadId: snapshotInput.providerThread.appThreadId,
                       targetItemIdentityVersion,
                       resetSnapshot: true,
+                      ...(snapshotInput.providerThread.appThreadId === null
+                        ? {}
+                        : {
+                            provisionalRoute: {
+                              threadId: snapshotInput.providerThread.appThreadId,
+                              providerThreadId: snapshotInput.providerThread.id,
+                            },
+                          }),
                       loadOnly: true,
                     });
                   }
@@ -11028,16 +11088,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   const forkedPolicy =
                     forkInput.runtimePolicy ??
                     confirmedRuntimePolicyBySessionId.get(sourceSessionId);
-                  yield* Effect.uninterruptible(
-                    Effect.gen(function* () {
-                      if (forkedPolicy !== undefined) {
-                        confirmedRuntimePolicyBySessionId.set(forked.sessionId, forkedPolicy);
-                      } else {
-                        confirmedRuntimePolicyBySessionId.delete(forked.sessionId);
-                      }
-                      yield* commitActivatedSession(forked, 2);
-                    }),
-                  );
                   const now = yield* DateTime.now;
                   const providerThread = makeProviderThread({
                     driver,
@@ -11058,6 +11108,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     },
                     now,
                   });
+                  yield* Effect.uninterruptible(
+                    Effect.gen(function* () {
+                      if (forkedPolicy !== undefined) {
+                        confirmedRuntimePolicyBySessionId.set(forked.sessionId, forkedPolicy);
+                      } else {
+                        confirmedRuntimePolicyBySessionId.delete(forked.sessionId);
+                      }
+                      yield* commitActivatedSession(forked, 2);
+                      yield* setProvisionalTurnRoute(forked.sessionId, {
+                        threadId: forkInput.targetThreadId,
+                        providerThreadId: providerThread.id,
+                      });
+                    }),
+                  );
                   yield* Ref.update(providerThreadByNativeSessionId, (current) =>
                     new Map(current).set(forked.sessionId, providerThread),
                   );

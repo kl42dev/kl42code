@@ -22,7 +22,9 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
+import * as EffectAcpErrors from "effect-acp/errors";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import { makeTurnInput } from "./AcpAdapterV2.testkit.ts";
 
@@ -54,14 +56,18 @@ function setup(sessionId: string): AcpSessionRuntime.AcpSessionRuntimeStartResul
     sessionId,
     initializeResult: {
       protocolVersion: 2,
-      agentCapabilities: { loadSession: true },
+      agentCapabilities: { loadSession: true, sessionCapabilities: { fork: {} } },
     },
     sessionSetupResult: { sessionId },
     modelConfigId: undefined,
   };
 }
 
-const open = Effect.fnUntraced(function* (options?: { readonly refusePrompt?: () => boolean }) {
+const open = Effect.fnUntraced(function* (options?: {
+  readonly refusePrompt?: () => boolean;
+  readonly onLoad?: (sessionId: string) => Effect.Effect<void, EffectAcpErrors.AcpError>;
+  readonly onSetMode?: () => Effect.Effect<void, EffectAcpErrors.AcpError>;
+}) {
   let permission!: Permission;
   let update!: Update;
   const offers: ProviderContinuationRequest[] = [];
@@ -98,7 +104,7 @@ const open = Effect.fnUntraced(function* (options?: { readonly refusePrompt?: ()
     getConfigOptions: Effect.succeed([]),
     getModeState: Effect.undefined,
     configOptionChanges: Stream.empty,
-    loadSession: (sid) => Effect.succeed(setup(sid)),
+    loadSession: (sid) => (options?.onLoad?.(sid) ?? Effect.void).pipe(Effect.as(setup(sid))),
     resumeSession: (sid) => Effect.succeed(setup(sid)),
     forkSession: (sid) => Effect.succeed(setup(sid + "-fork")),
     listSessions: () => Effect.succeed({ sessions: [] }),
@@ -110,7 +116,7 @@ const open = Effect.fnUntraced(function* (options?: { readonly refusePrompt?: ()
     logout: Effect.succeed({}),
     prompt: () => Effect.succeed({ stopReason: "end_turn" as const }),
     cancel: Effect.void,
-    setMode: () => Effect.succeed({}),
+    setMode: () => (options?.onSetMode?.() ?? Effect.void).pipe(Effect.as({})),
     setSessionModel: () => Effect.succeed({}),
     setConfigOption: () => Effect.succeed({ configOptions: [] }),
     setModel: () => Effect.void,
@@ -228,4 +234,132 @@ it.effect("cancels a detached request when the session's first turn failed befor
     const offered = fixture.offers.map((offer) => offer.providerThreadId);
     assert.deepEqual({ outcome, offered }, { outcome: { outcome: "cancelled" }, offered: [] });
   }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "records a provisional wake route for a fresh fork and removes provisional routes on failed activation (case 4)",
+  () =>
+    Effect.gen(function* () {
+      let failLoadSession: string | null = null;
+      const fixture = yield* open({
+        onLoad: (sid) =>
+          failLoadSession === sid
+            ? Effect.fail(EffectAcpErrors.AcpRequestError.internalError("load failed"))
+            : Effect.void,
+      });
+
+      // 1. Fresh fork of an inactive source (sess-a while sess-b ran last) gets a provisional route.
+      const forkThreadId = ThreadId.make("route-fork-thread");
+      yield* fixture.runtime.startTurn(fixture.turnInput(fixture.otherThread, 2));
+      yield* fixture.settle("sess-b");
+      const forked = yield* fixture.runtime.forkThread!({
+        sourceProviderThread: fixture.thread,
+        targetThreadId: forkThreadId,
+      });
+      const forkSessionId = forked.nativeThreadRef?.nativeId;
+      assert.equal(forkSessionId, "sess-a-fork");
+      if (typeof forkSessionId !== "string") return yield* Effect.die("Expected forked session id");
+
+      const forkPermission = yield* fixture
+        .requestApproval(forkSessionId)
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      assert.equal(forkPermission.pollUnsafe(), undefined);
+      assert.deepEqual(
+        fixture.offers.map((offer) => ({
+          threadId: offer.threadId,
+          providerThreadId: offer.providerThreadId,
+        })),
+        [{ threadId: forkThreadId, providerThreadId: forked.id }],
+      );
+
+      yield* fixture.runtime.startTurn(
+        makeTurnInput({
+          threadId: forkThreadId,
+          providerThread: forked,
+          instanceId,
+          runtimePolicy,
+          now,
+          ordinal: 3,
+          messageCreatedBy: "agent",
+          messageCreationSource: "provider",
+        }),
+      );
+      const pendingEvent = Option.getOrThrow(
+        yield* fixture.runtime.events.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+          ),
+          Stream.runHead,
+        ),
+      );
+      assert.equal(pendingEvent.type, "runtime_request.updated");
+      assert.equal(pendingEvent.threadId, forkThreadId);
+      yield* Fiber.interrupt(forkPermission);
+      yield* fixture.settle(forkSessionId);
+
+      // 2. Failed resumeThread activation must never leave a provisional route behind.
+      const failedThreadId = ThreadId.make("route-failed-thread");
+      const failedProviderThread: OrchestrationV2ProviderThread = {
+        ...fixture.thread,
+        id: ProviderThreadId.make("route-failed-provider-thread"),
+        appThreadId: failedThreadId,
+        nativeThreadRef: { ...fixture.thread.nativeThreadRef!, nativeId: "sess-fail" },
+      };
+      failLoadSession = "sess-fail";
+      const failedExit = yield* Effect.exit(
+        fixture.runtime.resumeThread({
+          providerThread: failedProviderThread,
+          modelSelection,
+          runtimePolicy,
+        }),
+      );
+      failLoadSession = null;
+      assert.ok(Exit.isFailure(failedExit));
+
+      const offersBeforeFailedProbe = fixture.offers.length;
+      const failedProbe = yield* fixture
+        .requestApproval("sess-fail")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      const failedProbeExit = failedProbe.pollUnsafe();
+      assert.deepEqual(
+        {
+          outcome:
+            failedProbeExit === undefined
+              ? "waiting"
+              : Exit.isSuccess(failedProbeExit)
+                ? failedProbeExit.value.outcome
+                : "failed",
+          newOffers: fixture.offers.length - offersBeforeFailedProbe,
+        },
+        { outcome: { outcome: "cancelled" }, newOffers: 0 },
+      );
+
+      // 3. Successful resumeThread for a never-turned session records a provisional route on its own thread.
+      const resumedThreadId = ThreadId.make("route-resumed-thread");
+      const resumedProviderThread: OrchestrationV2ProviderThread = {
+        ...fixture.thread,
+        id: ProviderThreadId.make("route-resumed-provider-thread"),
+        appThreadId: resumedThreadId,
+        nativeThreadRef: { ...fixture.thread.nativeThreadRef!, nativeId: "sess-resumed" },
+      };
+      yield* fixture.runtime.resumeThread({
+        providerThread: resumedProviderThread,
+        modelSelection,
+        runtimePolicy,
+      });
+      const offersBeforeResumedProbe = fixture.offers.length;
+      const resumedProbe = yield* fixture
+        .requestApproval("sess-resumed")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      assert.equal(resumedProbe.pollUnsafe(), undefined);
+      assert.deepEqual(
+        fixture.offers.slice(offersBeforeResumedProbe).map((offer) => ({
+          threadId: offer.threadId,
+          providerThreadId: offer.providerThreadId,
+        })),
+        [{ threadId: resumedThreadId, providerThreadId: resumedProviderThread.id }],
+      );
+      yield* Fiber.interrupt(resumedProbe);
+    }).pipe(Effect.provide(layer)),
 );
