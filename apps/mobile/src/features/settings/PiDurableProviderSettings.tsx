@@ -11,7 +11,9 @@ import {
   parsePiDurableModelConfig,
   piDurableInstanceConfig,
   PI_DURABLE_DRIVER,
+  settleManagedHostStop,
   showsPiDurableInstance,
+  type ManagedHostStopState,
 } from "@t3tools/client-runtime/managed-provider-host";
 import {
   deriveAvailableInstanceId,
@@ -112,15 +114,13 @@ function PiDurableProviderRow({
   const [editing, setEditing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<string>();
-  const [pendingEpoch, setPendingEpoch] = useState<string>();
-  const [acknowledged, setAcknowledged] = useState<string>();
-  const [stopError, setStopError] = useState<{ readonly epoch: string; readonly text: string }>();
+  const [stopState, setStopState] = useState<ManagedHostStopState>();
   const host = provider?.managedHost;
   const hostEpoch = host?.epoch;
   const retryTarget = host === undefined ? undefined : managedHostRecoveryTarget(host);
   const error =
-    stopError !== undefined && stopError.epoch === hostEpoch ? stopError.text : undefined;
-  const stopping = isManagedHostStopPending(host, pendingEpoch, acknowledged);
+    stopState?.status === "failed" && stopState.epoch === hostEpoch ? stopState.text : undefined;
+  const stopping = isManagedHostStopPending(host, stopState);
   const stopAllowed = host !== undefined && canStopManagedHost(host) && canStop && !stopping;
   const display =
     host &&
@@ -146,18 +146,19 @@ function PiDurableProviderRow({
   async function stopHost() {
     const expectedEpoch = hostEpoch;
     if (!stopAllowed || expectedEpoch === undefined || instanceId === undefined) return;
-    setPendingEpoch(expectedEpoch);
-    setStopError(undefined);
+    const request = { epoch: expectedEpoch, status: "pending" } as const;
+    setStopState(request);
     const result = await stop({ environmentId, input: { instanceId, expectedEpoch } });
-    setPendingEpoch((current) => (current === expectedEpoch ? undefined : current));
-    if (result._tag === "Success" && result.value.host.phase !== "recovery-required") {
-      setAcknowledged(expectedEpoch);
-    } else if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      setStopError({
-        epoch: expectedEpoch,
-        text: managedHostStopError(squashAtomCommandFailure(result), m),
-      });
-    }
+    const feedback =
+      result._tag === "Success" && result.value.host.phase !== "recovery-required"
+        ? ({ status: "acknowledged" } as const)
+        : result._tag === "Failure" && !isAtomCommandInterrupted(result)
+          ? ({
+              status: "failed",
+              text: managedHostStopError(squashAtomCommandFailure(result), m),
+            } as const)
+          : undefined;
+    setStopState((current) => settleManagedHostStop(current, request, feedback));
   }
   return (
     <View className="gap-3 border-t border-border-subtle px-4 py-3">

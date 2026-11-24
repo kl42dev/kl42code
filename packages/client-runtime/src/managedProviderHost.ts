@@ -48,15 +48,36 @@ export function canStopManagedHost(host: ManagedProviderHost) {
   return host.epoch !== undefined && host.phase !== "stopping" && host.phase !== "stopped";
 }
 
+type PendingManagedHostStop = {
+  readonly epoch: string;
+  readonly status: "pending";
+};
+
+type ManagedHostStopResult =
+  | { readonly status: "acknowledged" }
+  | { readonly status: "failed"; readonly text: string };
+
+export type ManagedHostStopState =
+  | PendingManagedHostStop
+  | ({ readonly epoch: string } & ManagedHostStopResult);
+
+export function settleManagedHostStop(
+  current: ManagedHostStopState | undefined,
+  request: PendingManagedHostStop,
+  result: ManagedHostStopResult | undefined,
+): ManagedHostStopState | undefined {
+  if (current !== request) return current;
+  return result === undefined ? undefined : { ...result, epoch: request.epoch };
+}
+
 export function isManagedHostStopPending(
   host: ManagedProviderHost | undefined,
-  pendingEpoch: string | undefined,
-  acknowledgedEpoch: string | undefined,
+  stop: ManagedHostStopState | undefined,
 ) {
-  if (host?.epoch === undefined) return false;
+  if (host?.epoch === undefined || stop?.epoch !== host.epoch) return false;
   return (
-    pendingEpoch === host.epoch ||
-    (acknowledgedEpoch === host.epoch && (host.phase === "idle" || host.phase === "running"))
+    stop.status === "pending" ||
+    (stop.status === "acknowledged" && (host.phase === "idle" || host.phase === "running"))
   );
 }
 

@@ -17,6 +17,7 @@ import {
   isManagedHostStopPending,
   managedHostPresentation,
   managedHostRecoveryTarget,
+  settleManagedHostStop,
   showsPiDurableInstance,
 } from "./managedProviderHost.ts";
 
@@ -123,11 +124,25 @@ it("keeps Stop available with a verified epoch while refusing to display stale w
 it("ignores a pending or acknowledged Stop for a replaced epoch", () => {
   const host = { phase: "running", activeCount: 1, parkedCount: 0, epoch } as const;
   const replaced = { ...host, epoch: "70fb24fe-1270-41ba-bdf7-4a5a4507df8b" };
-  expect(isManagedHostStopPending(host, epoch, undefined)).toBe(true);
-  expect(isManagedHostStopPending(host, undefined, epoch)).toBe(true);
-  expect(isManagedHostStopPending(replaced, epoch, epoch)).toBe(false);
-  expect(isManagedHostStopPending({ ...host, phase: "recovery-required" }, undefined, epoch)).toBe(
+  const originalStop = { epoch, status: "pending" } as const;
+  const newStop = { epoch: replaced.epoch, status: "pending" } as const;
+  const failure = { status: "failed", text: "Stop failed on the current host" } as const;
+  const acknowledged = settleManagedHostStop(originalStop, originalStop, {
+    status: "acknowledged",
+  });
+  expect(isManagedHostStopPending(host, originalStop)).toBe(true);
+  expect(isManagedHostStopPending(host, acknowledged)).toBe(true);
+  expect(isManagedHostStopPending(replaced, originalStop)).toBe(false);
+  expect(isManagedHostStopPending(replaced, acknowledged)).toBe(false);
+  expect(isManagedHostStopPending({ ...host, phase: "recovery-required" }, acknowledged)).toBe(
     false,
+  );
+  expect(settleManagedHostStop(newStop, originalStop, failure)).toBe(newStop);
+  const newFailure = settleManagedHostStop(newStop, newStop, failure);
+  expect(newFailure).toEqual({ ...failure, epoch: replaced.epoch });
+  expect(isManagedHostStopPending(replaced, newFailure)).toBe(false);
+  expect(settleManagedHostStop(newFailure, originalStop, { status: "acknowledged" })).toBe(
+    newFailure,
   );
 });
 

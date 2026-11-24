@@ -5,6 +5,8 @@ import {
   managedHostRecoveryTarget,
   managedHostStopDescription,
   managedHostStopError,
+  settleManagedHostStop,
+  type ManagedHostStopState,
 } from "@t3tools/client-runtime/managed-provider-host";
 import {
   isAtomCommandInterrupted,
@@ -39,11 +41,10 @@ export function ManagedProviderHostSettings({
   const m = useMessages();
   const allowed = useAtomValue(serverEnvironment.stopProviderHost.permissionAtom(environmentId));
   const stop = useAtomCommand(serverEnvironment.stopProviderHost, { reportFailure: false });
-  const [pendingEpoch, setPendingEpoch] = useState<string>();
-  const [acknowledged, setAcknowledged] = useState<string>();
-  const [failure, setFailure] = useState<{ readonly epoch: string; readonly text: string }>();
-  const error = failure?.epoch === host.epoch ? failure?.text : undefined;
-  const stopping = isManagedHostStopPending(host, pendingEpoch, acknowledged);
+  const [stopState, setStopState] = useState<ManagedHostStopState>();
+  const error =
+    stopState?.status === "failed" && stopState.epoch === host.epoch ? stopState.text : undefined;
+  const stopping = isManagedHostStopPending(host, stopState);
   const display = managedHostPresentation(
     stopping ? { ...host, phase: "stopping", countsKnown: false } : host,
     enabled,
@@ -53,18 +54,19 @@ export function ManagedProviderHostSettings({
   const run = async () => {
     const expectedEpoch = host.epoch;
     if (!expectedEpoch || stopping || !allowed || readOnly) return;
-    setPendingEpoch(expectedEpoch);
-    setFailure(undefined);
+    const request = { epoch: expectedEpoch, status: "pending" } as const;
+    setStopState(request);
     const result = await stop({ environmentId, input: { instanceId, expectedEpoch } });
-    setPendingEpoch((current) => (current === expectedEpoch ? undefined : current));
-    if (result._tag === "Success" && result.value.host.phase !== "recovery-required") {
-      setAcknowledged(expectedEpoch);
-    } else if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      setFailure({
-        epoch: expectedEpoch,
-        text: managedHostStopError(squashAtomCommandFailure(result), m),
-      });
-    }
+    const feedback =
+      result._tag === "Success" && result.value.host.phase !== "recovery-required"
+        ? ({ status: "acknowledged" } as const)
+        : result._tag === "Failure" && !isAtomCommandInterrupted(result)
+          ? ({
+              status: "failed",
+              text: managedHostStopError(squashAtomCommandFailure(result), m),
+            } as const)
+          : undefined;
+    setStopState((current) => settleManagedHostStop(current, request, feedback));
   };
   return (
     <SettingsRow
