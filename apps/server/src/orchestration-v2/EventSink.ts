@@ -1136,9 +1136,20 @@ const layerBase: Layer.Layer<
           }
 
           const runId = input.updateDelegatedCompletionOnlyRunId;
-          const releasedRuns: { readonly runId: RunId; readonly attemptId: RunAttemptId }[] = [];
+          const releasedBindings = new Map<ProviderThreadId | null, ProviderInstanceId>();
           if (input.resetPiDurableAllowance === true) {
             for (const event of input.events) {
+              if (event.type !== "run.created" && event.type !== "run.updated") continue;
+              const { providerThreadId, providerInstanceId } = event.payload;
+              if (providerThreadId === null || event.threadId !== input.threadId) continue;
+              if (
+                event.type === "run.created" &&
+                (event.payload.status === "starting" || event.payload.status === "queued") &&
+                event.payload.queueHeld !== true
+              ) {
+                releasedBindings.set(providerThreadId, providerInstanceId);
+                continue;
+              }
               if (
                 event.type !== "run.updated" ||
                 event.payload.status !== "queued" ||
@@ -1148,13 +1159,10 @@ const layerBase: Layer.Layer<
                 continue;
               const previous = yield* projectionStore.getRun(event.threadId, event.payload.id);
               if (
-                previous?.queueHeld === true &&
-                previous.activeAttemptId === event.payload.activeAttemptId
+                previous?.activeAttemptId === event.payload.activeAttemptId &&
+                (previous.queueHeld === true || input.selectedPiDurableRunId === event.payload.id)
               ) {
-                releasedRuns.push({
-                  runId: event.payload.id,
-                  attemptId: event.payload.activeAttemptId,
-                });
+                releasedBindings.set(providerThreadId, providerInstanceId);
               }
             }
           }
@@ -1185,12 +1193,14 @@ const layerBase: Layer.Layer<
               resume.holdSequence
           ) {
             yield* persistProviderHostQueueHold(resume.instanceId, false, input.acceptedAt);
+            if (input.resetPiDurableAllowance === true)
+              releasedBindings.set(null, resume.instanceId);
           }
-          for (const released of releasedRuns) {
-            yield* PiDurableDeliveryStore.resetAllowanceForReleasedRun(
+          for (const [providerThreadId, instanceId] of releasedBindings) {
+            yield* PiDurableDeliveryStore.resetAllowanceForQueueRelease(
               input.threadId,
-              released.runId,
-              released.attemptId,
+              instanceId,
+              providerThreadId,
             ).pipe(Effect.provideService(SqlClient.SqlClient, sql));
           }
           const selectedStartWake =

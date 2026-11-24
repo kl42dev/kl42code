@@ -18208,7 +18208,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.type === "queue.resume" ||
         command.type === "queued-run.start" ||
         (command.type === "message.dispatch" &&
-          command.createdBy === "user" &&
+          isClientUserMessage(command) &&
           command.deliveryIntent !== "steer" &&
           command.dispatchMode.type !== "steer_active" &&
           command.dispatchMode.type !== "restart_active")

@@ -30,6 +30,7 @@ import {
   piDurableDecision,
   piDurableWaitId,
   piDurableLinkedStartKey,
+  PI_DURABLE_DRIVER,
   protectedSteerFingerprint,
 } from "@t3tools/provider-pi-durable/server";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -119,6 +120,7 @@ interface DeliveryRow {
   readonly envelope_json: string | null;
   readonly proof_json: string | null;
   readonly receipt_revision: number | null;
+  readonly protected_start_stop_sequence: number | null;
 }
 
 interface CursorRow {
@@ -633,11 +635,16 @@ export const authorizeSend = Effect.fn("PiDurableDeliveryStore.authorizeSend")(f
       return false;
   }
   const encoded = yield* encodeEnvelope(envelope);
+  const protectedStartStopSequence =
+    envelope.operation === "start" && envelope.currentRunOnly === true
+      ? yield* queueStopSequence(row.thread_id, row.instance_id)
+      : null;
   const updated = yield* sql`
     UPDATE orchestration_v2_pi_durable_deliveries
     SET operation = ${envelope.operation}, phase = 'may-have-sent',
       owner_epoch = ${owner.epoch}, controller_generation = ${owner.controllerGeneration},
-      envelope_json = COALESCE(envelope_json, ${encoded})
+      envelope_json = COALESCE(envelope_json, ${encoded}),
+      protected_start_stop_sequence = ${protectedStartStopSequence}
     WHERE effect_id = ${claim.effectId}
       AND EXISTS (
         SELECT 1 FROM orchestration_v2_effect_outbox AS claimed
@@ -1340,17 +1347,31 @@ export const claimAutomaticLinkedStart = Effect.fn(
 
 const resetAllowanceOnSuccess = Effect.fn("PiDurableDeliveryStore.resetAllowanceOnSuccess")(
   function* (row: DeliveryRow) {
+    if (row.protected_start_stop_sequence === null) return;
     const sql = yield* SqlClient.SqlClient;
     const stopSequence = yield* queueStopSequence(row.thread_id, row.instance_id);
+    if (row.protected_start_stop_sequence !== stopSequence) return;
     yield* sql`
       DELETE FROM orchestration_v2_pi_durable_steer_allowances AS charged
       WHERE thread_id = ${row.thread_id} AND storage_id = ${row.storage_id}
-        AND conversation_id = ${row.conversation_id} AND stop_sequence = ${stopSequence}
+        AND conversation_id = ${row.conversation_id} AND stop_sequence <= ${stopSequence}
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds
+          WHERE provider_instance_id = ${row.instance_id}
+        )
         AND EXISTS (
           SELECT 1 FROM orchestration_v2_projection_runs AS successful
+          JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = successful.thread_id
+          JOIN orchestration_v2_projection_provider_threads AS binding
+            ON binding.provider_thread_id = thread.active_provider_thread_id
+            AND binding.provider_thread_id = json_extract(successful.payload_json, '$.providerThreadId')
+            AND binding.thread_id = thread.thread_id AND binding.provider = ${row.instance_id}
           WHERE successful.run_id = ${row.run_id} AND successful.thread_id = charged.thread_id
             AND json_extract(successful.payload_json, '$.activeAttemptId') = ${row.attempt_id}
             AND successful.status = 'completed' AND successful.ordinal >= charged.run_ordinal
+            AND json_extract(binding.payload_json, '$.nativeThreadRef.strength') = 'strong'
+            AND json_extract(binding.payload_json, '$.nativeThreadRef.nativeId') =
+              charged.storage_id || '#' || charged.conversation_id
         )
     `;
   },
@@ -1383,23 +1404,35 @@ export const resetAllowanceOnCheckpoint = Effect.fn(
   if (source !== undefined) yield* resetAllowanceOnSuccess(source);
 });
 
-export const resetAllowanceForReleasedRun = Effect.fn(
-  "PiDurableDeliveryStore.resetAllowanceForReleasedRun",
-)(function* (threadId: ThreadId, runId: RunId, attemptId: RunAttemptId) {
+export const resetAllowanceForQueueRelease = Effect.fn(
+  "PiDurableDeliveryStore.resetAllowanceForQueueRelease",
+)(function* (
+  threadId: ThreadId,
+  instanceId: ProviderInstanceId,
+  providerThreadId: ProviderThreadId | null,
+) {
   const sql = yield* SqlClient.SqlClient;
+  const [current] = yield* sql<{ readonly native_id: string }>`
+    SELECT json_extract(binding.payload_json, '$.nativeThreadRef.nativeId') AS native_id
+    FROM orchestration_v2_projection_threads AS thread
+    JOIN orchestration_v2_projection_provider_threads AS binding
+      ON binding.provider_thread_id = thread.active_provider_thread_id AND binding.thread_id = thread.thread_id
+    WHERE thread.thread_id = ${threadId} AND binding.provider = ${instanceId}
+      AND (${providerThreadId} IS NULL OR binding.provider_thread_id = ${providerThreadId})
+      AND json_extract(binding.payload_json, '$.driver') = ${PI_DURABLE_DRIVER}
+      AND json_extract(binding.payload_json, '$.nativeThreadRef.strength') = 'strong'
+      AND binding.status NOT IN ('closed', 'archived', 'error')
+      AND NOT EXISTS (
+        SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds
+        WHERE provider_instance_id = ${instanceId}
+      )
+  `.pipe(NodeSqliteClient.readOnly);
+  if (current === undefined) return;
+  const stopSequence = yield* queueStopSequence(threadId, instanceId);
   yield* sql`
     DELETE FROM orchestration_v2_pi_durable_steer_allowances AS charged
-    WHERE charged.thread_id = ${threadId} AND EXISTS (
-      SELECT 1 FROM orchestration_v2_pi_durable_steer_handoffs AS link
-      JOIN orchestration_v2_pi_durable_deliveries AS steer ON steer.effect_id = link.steer_effect_id
-      WHERE link.run_id = ${runId} AND link.attempt_id = ${attemptId}
-        AND steer.thread_id = charged.thread_id AND steer.storage_id = charged.storage_id
-        AND steer.conversation_id = charged.conversation_id
-        AND NOT EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_provider_host_queue_holds
-          WHERE provider_instance_id = steer.instance_id
-        )
-    )
+    WHERE charged.thread_id = ${threadId} AND charged.stop_sequence <= ${stopSequence}
+      AND charged.storage_id || '#' || charged.conversation_id = ${current.native_id}
   `;
 });
 

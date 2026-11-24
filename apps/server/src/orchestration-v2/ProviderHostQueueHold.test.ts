@@ -1132,6 +1132,117 @@ it.effect("uses one automatic linked start for consecutive turn-limit failures",
   }).pipe(Effect.provide(layerQueue)),
 );
 
+it.effect.each([
+  "queue.resume",
+  "queued-run.start",
+  "fresh user",
+  "fresh context",
+  "success",
+] as const)("checks a spent allowance on %s after a Stop", (action) =>
+  Effect.gen(function* () {
+    const db = yield* SqlClient.SqlClient;
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSinkV2;
+      const sql = yield* SqlClient.SqlClient;
+      const allowance = () => sql`SELECT run_id, stop_sequence
+        FROM orchestration_v2_pi_durable_steer_allowances WHERE thread_id = ${stoppedThread}`;
+      yield* orchestrator.dispatch(create(stoppedThread));
+      const original = message(stoppedThread, "allowance-source");
+      yield* orchestrator.dispatch(original);
+      const source = yield* runFor(original);
+      const failed = yield* useFixtureReceipt(
+        source,
+        yield* claimStart(source.id),
+        null,
+        true,
+        "failed",
+        "turn_limit",
+      );
+      assert.equal(yield* failed.finish, "committed");
+      const steer = {
+        ...message(stoppedThread, "allowance-automatic"),
+        dispatchMode: { type: "steer_active", targetRunId: source.id },
+      } as const;
+      yield* orchestrator.dispatch(steer);
+      yield* orchestrator.resumeQueuedRuns;
+      const automatic = yield* runFor(steer);
+      const claim = yield* claimStart(automatic.id);
+      assert.isTrue(
+        yield* sink.claimPiDurableAutomaticLinkedStart({
+          effectId: claim.id,
+          workerId,
+          attemptCount: claim.attemptCount,
+        }),
+      );
+      const consumed = yield* useFixtureReceipt(
+        automatic,
+        claim,
+        null,
+        true,
+        "failed",
+        "turn_limit",
+      );
+      assert.equal(yield* consumed.finish, "committed");
+      const spent = [{ run_id: automatic.id, stop_sequence: 0 }];
+      assert.deepEqual(yield* allowance(), spent);
+
+      if (action === "queue.resume" || action === "queued-run.start") {
+        yield* orchestrator.withProviderQueuesHeld(instanceId, Effect.void);
+        const ordinary = {
+          ...message(stoppedThread, "allowance-ordinary-queued"),
+          creationSource: "server",
+          scheduledTaskId: ScheduledTaskId.make("allowance-ordinary-queued"),
+        } as const;
+        yield* orchestrator.dispatch(ordinary);
+        const queued = yield* runFor(ordinary);
+        assert.include(queued, { status: "queued", queueHeld: true });
+        const release = {
+          commandId: CommandId.make("allowance-release"),
+          threadId: stoppedThread,
+        };
+        yield* orchestrator.dispatch(
+          action === "queue.resume"
+            ? { ...release, type: action }
+            : { ...release, type: action, runId: queued.id },
+        );
+      } else if (action === "fresh user" || action === "fresh context") {
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("allowance-stop"),
+          threadId: stoppedThread,
+        });
+        assert.deepEqual(yield* allowance(), spent);
+        const next = {
+          ...message(stoppedThread, "allowance-fresh"),
+          ...(action === "fresh context" ? { freshContext: true } : {}),
+        };
+        yield* orchestrator.dispatch(next);
+        if (action === "fresh context") {
+          assert.notEqual((yield* runFor(next)).providerThreadId, automatic.providerThreadId);
+        }
+      } else {
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("allowance-stop"),
+          threadId: stoppedThread,
+        });
+        const next = {
+          ...message(stoppedThread, "allowance-post-stop-success"),
+          createdBy: "agent",
+          creationSource: "provider",
+        } as const;
+        yield* orchestrator.dispatch(next);
+        const run = yield* runFor(next);
+        assert.deepEqual(yield* allowance(), spent);
+        const successful = yield* useFixtureReceipt(run, yield* claimStart(run.id), null, true);
+        assert.equal(yield* successful.finish, "committed");
+      }
+      assert.deepEqual(yield* allowance(), action === "fresh context" ? spent : []);
+    }).pipe(Effect.provide(layerOrchestration(db)));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 const sendAfterUnsettle = Effect.fn("test.sendAfterUnsettle")(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   yield* orchestrator.dispatch({

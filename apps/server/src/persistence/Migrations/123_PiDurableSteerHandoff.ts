@@ -4,6 +4,10 @@ import * as SqlClient from "effect/sql/SqlClient";
 export default Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`
+    ALTER TABLE orchestration_v2_pi_durable_deliveries
+    ADD COLUMN protected_start_stop_sequence INTEGER CHECK (protected_start_stop_sequence >= 0)
+  `;
+  yield* sql`
     CREATE TABLE orchestration_v2_pi_durable_queue_rechecks (
       thread_id TEXT PRIMARY KEY NOT NULL,
       revision INTEGER NOT NULL CHECK (revision > 0),
