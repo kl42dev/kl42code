@@ -1770,7 +1770,9 @@ describe("ClaudeAdapterV2 provider installation gate", () => {
               Effect.andThen(effect),
               Effect.ensuring(Effect.sync(() => log.push("exit"))),
             ),
+          executeSharedRoot: () => Effect.die("unused"),
           update: () => Effect.die("unused"),
+          updateSharedRoot: () => Effect.die("unused"),
         }),
         queryRunner: {
           allocateSessionId: Effect.succeed("native-thread-claude-gate"),

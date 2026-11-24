@@ -366,6 +366,25 @@ def activate(root, channel_major, candidate, active, previous, source):
         write_json(root / 'active.json', candidate)
 
 
+def deactivate(root, channel_major, active, previous):
+    if previous is not None:
+        raise RuntimeError('WS OMP has a previous receipt; use rollback instead of deactivate.')
+    launcher_name = 'omp-bridge' if channel_major == 19 else 'omp'
+    receipt_name = 'active-bridge.json' if channel_major == 19 else 'active.json'
+    if active is None and not (root / launcher_name).exists():
+        return False
+    with (root / 'run-18.lock').open('a+') as old, (root / 'run-19.lock').open('a+') as new:
+        if not (try_lock_runtime(old) and try_lock_runtime(new)):
+            raise RuntimeError('WS OMP runtime is still in use. Close its sessions and let its daemon exit before retrying.')
+        verify_native_idle(root)
+    for name in (receipt_name, launcher_name):
+        try:
+            (root / name).unlink()
+        except FileNotFoundError:
+            pass
+    return True
+
+
 def launch(root, channel_major, args):
     with ExitStack() as lifetime:
         with activation_lock(root):
@@ -418,15 +437,20 @@ def main():
         release, _ = channel(channel_major)
         print(release['version'])
         return
-    if args[:1] not in (['check'], ['update'], ['install'], ['rollback']):
+    if args[:1] not in (['check'], ['update'], ['install'], ['rollback'], ['deactivate']):
         launch(root, channel_major, args)
         return
     if len(args) != 1 and not (channel_major == 19 and args == ['rollback', '--legacy']):
-        raise ValueError('WS OMP supports check, update, install and rollback without upstream flags')
+        raise ValueError('WS OMP supports check, update, install, rollback and deactivate without upstream flags')
     root.mkdir(parents=True, exist_ok=True)
     with (root / 'update.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         active, previous = activation(root, channel_major)
+        if args[0] == 'deactivate':
+            with activation_lock(root):
+                removed = deactivate(root, channel_major, active, previous)
+            print('WS OMP deactivated' if removed else 'WS OMP is already inactive', flush=True)
+            return
         source = (launcher.read_text().split('\n', 1)[1] if '__file__' in globals()
                   else sys.orig_argv[sys.orig_argv.index('-c') + 1])
         if args[0] == 'rollback':

@@ -34,3 +34,28 @@ The private build overlay also disables upstream checks and self-update inside
 the compiled executable, including interactive and background entry points.
 Publishing a source pin does not install a runtime: every release records the
 T3 commit, OMP commit, build overlay, platform and artifact digests separately.
+
+## Shared-root ownership, managed child drain, and first-install reversal
+
+The `<baseDir>/runtime/ws-omp` root is shared between ordinary OMP provider
+instances and the managed Claude gateway owner (`OmpGatewaySignIn`). Maintenance
+on that root can run with zero ordinary OMP instances configured, while still
+serializing through the same `ws-omp:<root>` command lock and shared-root
+installation gate used by instance-level updates.
+
+Before activating, rolling back, or deactivating the shared runtime, the server
+fences new managed gateway work and checks for active Codex turns (including
+tool-call gaps) or interactive OAuth sign-ins, rejecting immediately with a busy
+state instead of interrupting live work. When the managed child is idle, the
+owner drains it (waiting for in-flight refresh persistence, SQLite store close,
+profile lease release, and process exit) before invoking the launcher. If the
+child misses the drain deadline, activation is deferred and managed admission
+remains fenced until the child exits and the active receipt is re-verified.
+
+First-activation reversal uses `deactivate` under `update.lock`, `launch.lock`,
+exclusive `run-18.lock`/`run-19.lock`, and native idle verification. It removes
+the active receipt and launcher only when no previous receipt exists (preserving
+the cached `versions/` directory and any private gateway profiles). When a
+previous receipt exists, callers must use `rollback`; when an ordinary OMP
+instance still targets the managed launcher, owner-level deactivation is
+blocked until that instance no longer shares it.
