@@ -14172,7 +14172,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                               ...(trustedPlugins === undefined ? {} : { plugins: trustedPlugins }),
                             }).extensions,
                           };
-                          if (observationCwd !== null) {
+                          if (
+                            observationCwd !== null &&
+                            CLAUDE_PROVIDER === T3_INSTRUCTION_DRIVERS.claudeAgent
+                          ) {
                             const read = input.observeConfiguredThreadTools?.({
                               cwd: observationCwd,
                               facts: configuredFacts,

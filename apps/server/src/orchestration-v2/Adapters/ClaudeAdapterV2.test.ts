@@ -28,6 +28,7 @@ import type {
 } from "@anthropic-ai/claude-agent-sdk/sdk-tools";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { T3_INSTRUCTION_DRIVERS } from "@t3tools/provider-core/server/orchestrationInstructions";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
 import {
   ChatAttachmentId,
@@ -4971,6 +4972,76 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           { ordinal: 2, state: "configured", source: "managed", name: "Workspace MCP" },
           { ordinal: 3, state: "configured", source: "managed" },
           { ordinal: 4, state: "configured", source: "managed" },
+        ]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            ClaudeTestNodeServicesLayer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  it.effect(
+    "does not write unread configured thread tool entries for oMLX instances while preserving live init facts",
+    () =>
+      Effect.gen(function* () {
+        const liveSamples: Array<ProviderAdapter.ProviderThreadToolsObservation> = [];
+        let configuredWrites = 0;
+        const harness = yield* makeWakeHarnessWithOptions({
+          driver: T3_INSTRUCTION_DRIVERS.omlx,
+          library: {
+            harness: "claudeAgent",
+            plugins: [],
+            mcpServers: [
+              {
+                name: "@scope/docs",
+                command: "/usr/bin/env",
+                args: ["true"],
+                cwd: "/workspace",
+                env: {},
+              },
+            ],
+          },
+          observeThreadTools: (sample) => {
+            liveSamples.push(sample);
+          },
+          observeConfiguredThreadTools: (sample) => {
+            configuredWrites += 1;
+            return () => sample.facts;
+          },
+        });
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: DateTime.makeUnsafe(0),
+            attemptId: RunAttemptId.make("omlx-no-configured-lru-1"),
+            text: "Check oMLX tools",
+            attachments: [],
+            providerTurnOrdinal: 1,
+          }),
+        );
+        const initFrame = claudeSdkFrame({
+          type: "system",
+          subtype: "init",
+          tools: ["Read"],
+          session_id: WAKE_NATIVE_SESSION,
+          uuid: "00000000-0000-4000-8000-000000000791",
+        });
+        delete (initFrame as unknown as Record<string, unknown>).mcp_servers;
+        yield* harness.offerAndWait(initFrame);
+        assert.equal(configuredWrites, 0);
+        assert.isUndefined(
+          yield* harness.adapter.peekThreadToolsConfigured!("/workspace", harness.threadId),
+        );
+        assert.deepEqual(liveSamples.at(-1)?.facts?.native?.knownNames, ["read"]);
+        assert.deepEqual(liveSamples.at(-1)?.facts?.mcp?.servers, [
+          { ordinal: 1, state: "configured", source: "managed", name: "@scope/docs" },
         ]);
       }).pipe(
         Effect.scoped,
