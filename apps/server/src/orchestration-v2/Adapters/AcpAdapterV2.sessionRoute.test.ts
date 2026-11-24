@@ -1235,3 +1235,78 @@ it.effect(
       assert.deepEqual((yield* Fiber.join(detached)).outcome, { outcome: "cancelled" });
     }).pipe(Effect.provide(layer)),
 );
+
+it.effect("keeps a parked approval for A when native activation for B fails (R6 P2-1)", () =>
+  Effect.gen(function* () {
+    const fixture = yield* open({
+      onLoad: (sid) =>
+        sid === "sess-b"
+          ? Effect.fail(EffectAcpErrors.AcpRequestError.invalidParams("Fixture B load failed"))
+          : Effect.void,
+    });
+    yield* fixture.update({
+      sessionId: "sess-a",
+      update: { sessionUpdate: "state_update", state: "running" },
+    });
+    assert.equal(fixture.offers.length, 1);
+    assert.ok(Option.isSome(yield* fixture.offers[0]!.dispatchIfCurrent!(Effect.void)));
+
+    const parked = yield* fixture
+      .requestApproval("sess-a")
+      .pipe(Effect.forkScoped({ startImmediately: true }));
+    assert.equal(parked.pollUnsafe(), undefined);
+
+    const failed = yield* Effect.exit(
+      fixture.runtime.resumeThread({
+        providerThread: fixture.otherThread,
+        modelSelection,
+        runtimePolicy,
+      }),
+    );
+    assert.ok(Exit.isFailure(failed));
+
+    yield* fixture.runtime.startTurn(
+      makeTurnInput({
+        threadId,
+        providerThread: fixture.thread,
+        instanceId,
+        runtimePolicy,
+        now,
+        ordinal: 2,
+        messageCreatedBy: "agent",
+        messageCreationSource: "provider",
+      }),
+    );
+    const pendingApproval = fixture.runtime.events.pipe(
+      Stream.filter(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+      ),
+      Stream.runHead,
+    );
+    const observed = yield* Effect.raceFirst(
+      Fiber.join(parked).pipe(Effect.map((reply) => ({ reply }))),
+      pendingApproval.pipe(Effect.map((card) => ({ card: Option.getOrThrow(card) }))),
+    );
+    assert.ok(
+      "card" in observed,
+      "unrelated B activation failure must not cancel A's parked approval",
+    );
+    if ("card" in observed && observed.card.type === "runtime_request.updated") {
+      assert.equal(observed.card.threadId, threadId);
+      const response = yield* fixture.runtime
+        .respondToRuntimeRequest({
+          requestId: observed.card.runtimeRequest.id,
+          decision: "decline",
+        })
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      assert.deepEqual((yield* Fiber.join(parked)).outcome, {
+        outcome: "selected",
+        optionId: "reject-once",
+      });
+      yield* fixture.acknowledge("route-permission");
+      yield* Fiber.join(response);
+    }
+    assert.equal(fixture.offers.length, 1);
+  }).pipe(Effect.provide(layer)),
+);

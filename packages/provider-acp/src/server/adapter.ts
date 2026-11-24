@@ -2681,6 +2681,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const continuationGeneration = yield* Ref.make(0);
         const continuationPermit = yield* Semaphore.make(1);
         const continuationClosed = yield* Ref.make(false);
+        const cancelContinuationForSession = Effect.fnUntraced(function* (sessionId: string) {
+          yield* continuationPermit.withPermit(
+            Effect.gen(function* () {
+              if ((yield* Ref.get(continuationRequestedSessionId)) !== sessionId) return;
+              yield* Ref.update(continuationGeneration, (value) => value + 1);
+              yield* Ref.set(continuationRequestedSessionId, null);
+              yield* cancelWaitingRequests();
+            }),
+          );
+        });
         // Quarantine stopped-run events so they cannot wake or attach to later runs.
         const stoppedRunQuarantine = yield* Ref.make(false);
         // Native subagents can outlive interrupts; carry lineage forward to finish their original turn items.
@@ -8462,7 +8472,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       if (previousSnapshot !== undefined) {
                         yield* Ref.set(snapshot, previousSnapshot);
                       }
-                      yield* cancelWaitingRequests();
+                      yield* cancelContinuationForSession(activation.sessionId);
                     }
                   }),
                 ),
