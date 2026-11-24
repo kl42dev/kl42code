@@ -6,6 +6,8 @@ import type * as Scope from "effect/Scope";
 import type * as Stream from "effect/Stream";
 
 import type { GatewayRouteId } from "./catalog.ts";
+import type { GatewayImage } from "./gatewayImage.ts";
+import type { gatewayRequestErrors } from "./gatewayRequestBody.ts";
 
 export interface GatewayCapabilities {
   readonly text: boolean;
@@ -15,7 +17,8 @@ export interface GatewayCapabilities {
   readonly reasoning: "vendor-default";
 }
 
-type GatewayText = { readonly type: "text"; readonly text: string };
+export type GatewayText = { readonly type: "text"; readonly text: string };
+export type GatewayMediaPart = GatewayText | GatewayImage;
 
 type GatewayToolCall = {
   readonly type: "tool-call";
@@ -27,9 +30,11 @@ type GatewayToolCall = {
 type GatewayToolResult = {
   readonly type: "tool-result";
   readonly callId: string;
-  readonly text: string;
   readonly isError?: boolean;
-};
+} & (
+  | { readonly text: string; readonly parts?: never }
+  | { readonly parts: readonly GatewayMediaPart[]; readonly text?: never }
+);
 
 type GatewayContinuation = {
   readonly type: "continuation";
@@ -44,7 +49,7 @@ export type GatewayInputMessage =
     }
   | {
       readonly role: "user";
-      readonly content: readonly (GatewayText | GatewayToolResult)[];
+      readonly content: readonly (GatewayMediaPart | GatewayToolResult)[];
     }
   | {
       readonly role: "assistant";
@@ -81,11 +86,18 @@ export type GatewayFailure =
       readonly code:
         | "invalid-input"
         | "unsupported-input"
+        | "unsupported-image-placement"
+        | "unsupported-image-detail"
+        | "unsupported-media-type"
+        | "image-tool-error"
+        | "media-budget-exceeded"
+        | keyof typeof gatewayRequestErrors
         | "route-unavailable"
         | "missing-credential"
         | "authentication"
         | "entitlement"
         | "upstream-unavailable"
+        | "upstream-overloaded"
         | "invalid-upstream-response"
         | "timeout";
     }

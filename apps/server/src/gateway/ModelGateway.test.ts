@@ -23,6 +23,7 @@ import { vi } from "vite-plus/test";
 import * as PreviewTunnel from "../preview/PreviewTunnel.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 
+import { GatewayRequestBufferLimit } from "./gatewayRequestBody.ts";
 import messages from "./fixtures/messages.json" with { type: "json" };
 import responses from "./fixtures/responses.json" with { type: "json" };
 import * as ModelGateway from "./ModelGateway.ts";
@@ -401,6 +402,16 @@ it.live("refuses headers in admission order without asking for the body", () =>
       },
       { label: "no unauthenticated Continue", headers: ["expect", "100-continue"], status: 401 },
       { label: "unsupported expectation", headers: [...auth, "expect", "other"], status: 417 },
+      {
+        label: "unsupported body encoding before Continue",
+        headers: [...auth, "content-encoding", "gzip", "expect", "100-continue"],
+        status: 415,
+      },
+      {
+        label: "multiple content encodings",
+        headers: [...auth, "content-encoding", "identity", "content-encoding", "br"],
+        status: 415,
+      },
     ];
 
     for (const { label, status, path = responses.request.path, ...input } of cases) {
@@ -595,6 +606,61 @@ it.live("bounds both declared and chunked body bytes before dispatch or delivery
     expect(tooLarge).toMatchObject({ status: 413, body: declared.body });
     expect(admitted).toBe(2);
   }),
+);
+
+it.effect(
+  "shares the local body budget across grants and releases it on the absolute body deadline",
+  () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      const fixture = fixtureLayer((input) =>
+        jsonHandler({
+          ...input,
+          body: input.body.pipe(Stream.tap(() => Deferred.succeed(started, undefined))),
+        }),
+      ).pipe(Layer.provide(Layer.succeed(GatewayRequestBufferLimit, 900 * 1024)));
+      const gateway = Context.get(yield* Layer.build(fixture), ModelGateway.ModelGateway);
+      const grant = yield* gateway.acquireGrant(codexGrant);
+      const other = yield* gateway.acquireGrant(claudeGrant);
+      const slow = yield* Effect.forkChild(
+        readReply(
+          {
+            ...requestOptions(grant.baseUrl, responses.request.path),
+            headers: { authorization: bearer(grant), "content-length": 16 * 1024 },
+          },
+          (request) => request.write("{"),
+        ),
+      );
+      yield* Deferred.await(started);
+      yield* TestClock.adjust("14 seconds");
+
+      const local = yield* withholdBody(other.baseUrl, messages.request.path, {
+        headers: ["authorization", bearer(other), "expect", "100-continue"],
+      });
+      expect(local).toMatchObject({
+        status: 503,
+        body: {
+          type: "error",
+          error: { type: "api_error", message: "The gateway request buffer is full." },
+        },
+      });
+
+      yield* TestClock.adjust("1 second");
+      expect(yield* Fiber.join(slow)).toMatchObject({
+        status: 408,
+        body: { error: { code: "request_body_timeout" } },
+      });
+
+      const chunked = yield* readReply(
+        {
+          ...requestOptions(other.baseUrl, messages.request.path),
+          headers: { authorization: bearer(other), "transfer-encoding": "chunked" },
+        },
+        (request) => request.end(Buffer.alloc(20 * 1024, 0x61)),
+      );
+      expect(chunked).toMatchObject({ status: 503, body: local.body });
+      expect((yield* submit(other, messages.request.path)).status).toBe(200);
+    }),
 );
 
 const openExchange = Effect.fn("GatewayTest.openExchange")(function* (grant: Grant, path: string) {

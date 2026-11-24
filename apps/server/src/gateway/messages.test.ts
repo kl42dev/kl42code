@@ -34,6 +34,70 @@ const nativeText = messagesFixture.nativeRequests.text;
 const nativeUser = nativeText.messages[0];
 if (!nativeUser) throw new Error("Expected a user message in the native Messages capture.");
 
+const imageSupport = { attachments: true, toolResults: true };
+const imageBlock = {
+  type: "image",
+  source: { type: "base64", media_type: "image/png", data: "AAAA" },
+};
+
+it.each([
+  { name: "top-level system", system: [imageBlock], messages: [{ role: "user", content: "hi" }] },
+  {
+    name: "conversation system",
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "system", content: [imageBlock] },
+    ],
+  },
+  {
+    name: "assistant",
+    messages: [
+      { role: "user", content: "hi" },
+      { role: "assistant", content: [imageBlock] },
+    ],
+  },
+])("classifies a misplaced Messages image in $name when enabled", ({ name: _name, ...request }) => {
+  const body = { model: "kimi-k3.1-pro", max_tokens: 64, ...request };
+  expect(parseMessagesRequest("kimi", body, imageSupport)).toEqual(
+    Result.fail({ code: "unsupported-image-placement" }),
+  );
+  expect(parseMessagesRequest("kimi", body)).toEqual(Result.fail({ code: "unsupported-input" }));
+});
+
+it.each([
+  ["non-object source", [], "invalid-input"],
+  ["non-string MIME", { ...imageBlock.source, media_type: 42 }, "invalid-input"],
+  ["non-string data", { ...imageBlock.source, data: null }, "invalid-input"],
+  ["unrecognized base64 field", { ...imageBlock.source, url: "fixture" }, "unsupported-input"],
+  ["URL source", { type: "url", url: "http://127.0.0.1/image.png" }, "unsupported-image-placement"],
+  ["file source", { type: "file", file_id: "fixture" }, "unsupported-image-placement"],
+  ["bad bytes", imageBlock.source, "unsupported-media-type"],
+] as const)("classifies Messages %s in a valid image position", (_name, source, code) => {
+  const part = { type: "image", source };
+  const chats = [
+    [{ role: "user", content: [part] }],
+    [
+      {
+        role: "assistant",
+        content: [{ type: "tool_use", id: "fixture_call", name: "fixture_tool", input: {} }],
+      },
+      {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "fixture_call", content: [part] }],
+      },
+    ],
+  ];
+  for (const messages of chats) {
+    expect(
+      parseMessagesRequest(
+        "kimi",
+        { model: "kimi-k3.1-pro", max_tokens: 64, messages },
+        imageSupport,
+      ),
+    ).toEqual(Result.fail({ code }));
+  }
+});
+
 const startHttpStub = Effect.fn("MessagesFrontendTest.startHttpStub")(function* (
   handler: NodeHttp.RequestListener,
 ) {

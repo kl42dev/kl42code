@@ -6,16 +6,30 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Sse from "effect/encoding/Sse";
 
-import { findGatewayRoute, type GatewayRoute, type GatewayVendor } from "./catalog.ts";
+import {
+  findGatewayRoute,
+  gatewayImageCapabilities,
+  type GatewayImageCapabilities,
+  type GatewayRoute,
+  type GatewayVendor,
+} from "./catalog.ts";
 import type {
   GatewayEvent,
   GatewayFailure,
   GatewayInputMessage,
+  GatewayMediaPart,
   GatewayRequest,
   GatewayTerminalEvent,
+  GatewayText,
   GatewayUpstream,
   GatewayUsage,
 } from "./exchange.ts";
+import { createGatewayImageValidator } from "./gatewayImage.ts";
+import {
+  decodeGatewayToolArguments,
+  gatewayRequestErrors,
+  MAX_GATEWAY_REQUEST_BYTES,
+} from "./gatewayRequestBody.ts";
 
 const ToolName = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,64}$/));
 const ItemId = Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,256}$/));
@@ -24,8 +38,15 @@ const HistoryItem = {
   status: Schema.optionalKey(Schema.Literal("completed")),
 };
 
-const TextPart = Schema.Union([
-  Schema.Struct({ type: Schema.Literal("input_text"), text: Schema.String }),
+const InputText = Schema.Struct({ type: Schema.Literal("input_text"), text: Schema.String });
+const InputImage = Schema.Struct({
+  type: Schema.Literal("input_image"),
+  image_url: Schema.String,
+  detail: Schema.optionalKey(Schema.Literal("high")),
+});
+const InputPart = Schema.Union([
+  InputText,
+  InputImage,
   Schema.Struct({
     type: Schema.Literal("output_text"),
     text: Schema.String,
@@ -38,20 +59,21 @@ const InputItem = Schema.Union([
     ...HistoryItem,
     type: Schema.optionalKey(Schema.Literal("message")),
     role: Schema.Literals(["system", "developer", "user", "assistant"]),
-    content: Schema.Union([Schema.String, Schema.Array(TextPart)]),
+    content: Schema.Union([Schema.String, Schema.Array(InputPart)]),
   }),
   Schema.Struct({
     ...HistoryItem,
     type: Schema.Literal("function_call"),
     call_id: ItemId,
     name: ToolName,
+    namespace: Schema.optionalKey(ToolName),
     arguments: Schema.String,
   }),
   Schema.Struct({
     ...HistoryItem,
     type: Schema.Literal("function_call_output"),
     call_id: ItemId,
-    output: Schema.String,
+    output: Schema.Union([Schema.String, Schema.Array(Schema.Union([InputText, InputImage]))]),
   }),
 ]);
 
@@ -61,6 +83,13 @@ const FunctionTool = Schema.Struct({
   description: Schema.optionalKey(Schema.String),
   parameters: Schema.JsonObject,
   strict: Schema.optionalKey(Schema.Boolean),
+});
+
+const NamespaceTool = Schema.Struct({
+  type: Schema.Literal("namespace"),
+  name: ToolName,
+  description: Schema.optionalKey(Schema.String),
+  tools: Schema.NonEmptyArray(FunctionTool),
 });
 
 const ClientMetadata = Schema.Struct({
@@ -79,7 +108,7 @@ const ResponsesRequest = Schema.Struct({
   instructions: Schema.optionalKey(Schema.String),
   stream: Schema.optionalKey(Schema.Boolean),
   store: Schema.optionalKey(Schema.Literal(false)),
-  tools: Schema.optionalKey(Schema.Array(FunctionTool)),
+  tools: Schema.optionalKey(Schema.Array(Schema.Union([FunctionTool, NamespaceTool]))),
   tool_choice: Schema.optionalKey(
     Schema.Union([
       Schema.Literals(["auto", "none", "required"]),
@@ -97,7 +126,16 @@ const ResponsesRequest = Schema.Struct({
 const decodeRequest = Schema.decodeUnknownResult(ResponsesRequest, { onExcessProperty: "error" });
 const decodeArguments = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.JsonObject));
 const invalidInput = { code: "invalid-input" } as const satisfies GatewayFailure;
+const unsupportedInput = { code: "unsupported-input" } as const satisfies GatewayFailure;
+const unsupportedImagePlacement = { code: "unsupported-image-placement" } as const;
 const invalidUpstream = { code: "invalid-upstream-response" } as const satisfies GatewayFailure;
+const isToolName = Schema.is(ToolName);
+
+type ToolNamespaces = ReadonlyMap<string, { readonly name: string; readonly namespace: string }>;
+
+function aliasToolName(namespace: string | undefined, name: string) {
+  return namespace === undefined ? name : `${namespace}__${name}`;
+}
 
 type InputMessageDraft<Message extends GatewayInputMessage = GatewayInputMessage> =
   Message extends GatewayInputMessage
@@ -107,6 +145,8 @@ type InputMessageDraft<Message extends GatewayInputMessage = GatewayInputMessage
 function translateInput(
   input: typeof ResponsesRequest.Type.input,
   instructions: string | undefined,
+  imageCapabilities: GatewayImageCapabilities,
+  namespaces: ToolNamespaces,
 ): Result.Result<readonly GatewayInputMessage[], GatewayFailure> {
   const messages: InputMessageDraft[] = [];
   if (instructions !== undefined) {
@@ -119,24 +159,51 @@ function translateInput(
 
   const seenCalls = new Set<string>();
   const pendingCalls = new Set<string>();
+  const images = createGatewayImageValidator();
+
+  function mediaParts(
+    parts: readonly (typeof InputText.Type | typeof InputImage.Type)[],
+    enabled: boolean,
+  ): Result.Result<GatewayMediaPart[], GatewayFailure> {
+    const content: GatewayMediaPart[] = [];
+    for (const part of parts) {
+      if (part.type === "input_text") {
+        content.push({ type: "text", text: part.text });
+      } else {
+        if (!enabled) return Result.fail(unsupportedInput);
+        const image = images.fromDataUrl(part.image_url, part.detail);
+        if (Result.isFailure(image)) return Result.fail(image.failure);
+        content.push(image.success);
+      }
+    }
+    return Result.succeed(content);
+  }
+
   let receivingResults = false;
   for (const item of input) {
     const previous = messages.at(-1);
     switch (item.type) {
       case "function_call": {
+        const name = aliasToolName(item.namespace, item.name);
+        const declared = namespaces.get(name);
         if (
-          receivingResults ||
-          seenCalls.has(item.call_id) ||
-          Result.isFailure(decodeArguments(item.arguments))
+          (item.namespace !== undefined && !imageCapabilities.toolResults) ||
+          item.namespace !== declared?.namespace ||
+          (declared !== undefined && declared.name !== item.name)
         ) {
+          return Result.fail(unsupportedInput);
+        }
+        if (receivingResults || seenCalls.has(item.call_id)) {
           return Result.fail(invalidInput);
         }
+        const args = decodeGatewayToolArguments(item.arguments);
+        if (Result.isFailure(args)) return Result.fail(args.failure);
         seenCalls.add(item.call_id);
         pendingCalls.add(item.call_id);
         const call = {
           type: "tool-call" as const,
           callId: item.call_id,
-          name: item.name,
+          name,
           argumentsJson: item.arguments,
         };
         if (previous?.role === "assistant") previous.content.push(call);
@@ -145,9 +212,26 @@ function translateInput(
       }
       case "function_call_output": {
         if (!pendingCalls.delete(item.call_id)) return Result.fail(invalidInput);
-        const result = { type: "tool-result" as const, callId: item.call_id, text: item.output };
-        if (receivingResults && previous?.role === "user") previous.content.push(result);
-        else messages.push({ role: "user", content: [result] });
+        const result = { type: "tool-result" as const, callId: item.call_id };
+        let content: Extract<GatewayInputMessage, { readonly role: "user" }>["content"][number];
+        if (typeof item.output === "string") {
+          content = { ...result, text: item.output };
+        } else {
+          if (!imageCapabilities.toolResults) return Result.fail(unsupportedInput);
+          const parts = mediaParts(item.output, true);
+          if (Result.isFailure(parts)) return Result.fail(parts.failure);
+          content = parts.success.some((part) => part.type === "image")
+            ? { ...result, parts: parts.success }
+            : {
+                ...result,
+                text: parts.success
+                  .filter((part) => part.type === "text")
+                  .map((part) => part.text)
+                  .join("\n"),
+              };
+        }
+        if (receivingResults && previous?.role === "user") previous.content.push(content);
+        else messages.push({ role: "user", content: [content] });
         receivingResults = pendingCalls.size > 0;
         break;
       }
@@ -155,15 +239,32 @@ function translateInput(
         if (pendingCalls.size > 0 && (receivingResults || item.role !== "assistant")) {
           return Result.fail(invalidInput);
         }
-        const content = [];
         const parts =
           typeof item.content === "string"
             ? [{ type: "input_text" as const, text: item.content }]
             : item.content;
-        for (const part of parts) {
-          if (part.type === "output_text" && item.role !== "assistant") {
-            return Result.fail(invalidInput);
+        if (item.role === "user") {
+          const input = [];
+          for (const part of parts) {
+            if (part.type === "output_text") return Result.fail(invalidInput);
+            input.push(part);
           }
+          const content = mediaParts(input, imageCapabilities.attachments);
+          if (Result.isFailure(content)) return Result.fail(content.failure);
+          messages.push({ role: "user", content: content.success });
+          break;
+        }
+        const content: GatewayText[] = [];
+        for (const part of parts) {
+          if (part.type === "input_image") {
+            return Result.fail(
+              imageCapabilities.attachments || imageCapabilities.toolResults
+                ? unsupportedImagePlacement
+                : unsupportedInput,
+            );
+          }
+          if (part.type === "output_text" && item.role !== "assistant")
+            return Result.fail(invalidInput);
           content.push({ type: "text" as const, text: part.text });
         }
         if (pendingCalls.size > 0 && previous?.role === "assistant") {
@@ -180,8 +281,14 @@ function translateInput(
 export function decodeResponsesRequest(
   body: unknown,
   vendor: GatewayVendor,
+  imageSupport?: GatewayImageCapabilities,
 ): Result.Result<
-  { readonly route: GatewayRoute; readonly request: GatewayRequest; readonly stream: boolean },
+  {
+    readonly route: GatewayRoute;
+    readonly request: GatewayRequest;
+    readonly stream: boolean;
+    readonly namespaces: ToolNamespaces;
+  },
   GatewayFailure
 > {
   const decoded = decodeRequest(body);
@@ -193,6 +300,7 @@ export function decodeResponsesRequest(
   }
   const route = findGatewayRoute(vendor, data.model);
   if (Result.isFailure(route)) return Result.fail({ code: "route-unavailable" });
+  const imageCapabilities = gatewayImageCapabilities(route.success, imageSupport);
 
   const limit = data.max_output_tokens;
   if (
@@ -205,27 +313,54 @@ export function decodeResponsesRequest(
     return Result.fail(invalidInput);
   }
 
-  const history = translateInput(data.input, data.instructions);
+  const tools: GatewayRequest["tools"][number][] = [];
+  const namespaces: Map<string, { name: string; namespace: string }> = new Map();
+  const names = new Set<string>();
+  let namespaceDescriptionBytes = 0;
+  for (const declaration of data.tools ?? []) {
+    const namespace = declaration.type === "namespace" ? declaration.name : undefined;
+    if (namespace !== undefined && !imageCapabilities.toolResults)
+      return Result.fail(unsupportedInput);
+    const functions = declaration.type === "namespace" ? declaration.tools : [declaration];
+    const guidance = declaration.type === "namespace" ? declaration.description : undefined;
+    if (guidance) {
+      namespaceDescriptionBytes += Buffer.byteLength(JSON.stringify(guidance)) * functions.length;
+      if (namespaceDescriptionBytes > MAX_GATEWAY_REQUEST_BYTES) {
+        return Result.fail({ code: "request-too-large" });
+      }
+    }
+    for (const { name, description: toolDescription, parameters, strict } of functions) {
+      const alias = aliasToolName(namespace, name);
+      if (!isToolName(alias) || names.has(alias)) return Result.fail(invalidInput);
+      names.add(alias);
+      if (namespace !== undefined) namespaces.set(alias, { name, namespace });
+      const description = guidance
+        ? toolDescription
+          ? `${guidance}\n\n${toolDescription}`
+          : guidance
+        : toolDescription;
+      tools.push({
+        name: alias,
+        inputSchema: parameters,
+        ...(description === undefined ? {} : { description }),
+        ...(strict === undefined ? {} : { strict }),
+      });
+    }
+  }
+  const history = translateInput(data.input, data.instructions, imageCapabilities, namespaces);
   if (Result.isFailure(history)) return Result.fail(history.failure);
 
-  const tools = (data.tools ?? []).map(({ name, description, parameters, strict }) => ({
-    name,
-    inputSchema: parameters,
-    ...(description === undefined ? {} : { description }),
-    ...(strict === undefined ? {} : { strict }),
-  }));
-  const names = new Set(tools.map((tool) => tool.name));
   const choice = data.tool_choice;
   if (
-    names.size !== tools.length ||
     (choice === "required" && names.size === 0) ||
-    (typeof choice === "object" && !names.has(choice.name))
+    (typeof choice === "object" && (!names.has(choice.name) || namespaces.has(choice.name)))
   ) {
     return Result.fail(invalidInput);
   }
 
   return Result.succeed({
     route: route.success,
+    namespaces,
     stream: data.stream ?? false,
     request: {
       input: history.success,
@@ -248,6 +383,36 @@ const responseErrors = {
     "invalid_request_error",
     "unsupported_input",
     "The request uses unsupported Responses input.",
+  ],
+  "unsupported-image-placement": [
+    400,
+    "invalid_request_error",
+    "unsupported_image_placement",
+    "Images are unsupported in this input position.",
+  ],
+  "unsupported-image-detail": [
+    400,
+    "invalid_request_error",
+    "unsupported_image_detail",
+    "This image detail is unsupported on the route.",
+  ],
+  "unsupported-media-type": [
+    415,
+    "invalid_request_error",
+    "unsupported_media_type",
+    "Only valid inline PNG and JPEG images are supported.",
+  ],
+  "image-tool-error": [
+    400,
+    "invalid_request_error",
+    "image_tool_error",
+    "A failed tool result cannot include an image.",
+  ],
+  "media-budget-exceeded": [
+    413,
+    "invalid_request_error",
+    "media_budget_exceeded",
+    "This image would exceed the conversation's image limit.",
   ],
   "route-unavailable": [
     404,
@@ -285,6 +450,12 @@ const responseErrors = {
     "upstream_unavailable",
     "The upstream is unavailable.",
   ],
+  "upstream-overloaded": [
+    503,
+    "server_error",
+    "upstream_overloaded",
+    "The upstream is overloaded.",
+  ],
   "invalid-upstream-response": [
     502,
     "server_error",
@@ -292,14 +463,22 @@ const responseErrors = {
     "The upstream returned an invalid response.",
   ],
   timeout: [504, "server_error", "upstream_timeout", "The upstream request timed out."],
-} as const satisfies Record<GatewayFailure["code"], readonly [number, string, string, string]>;
+} as const satisfies Record<
+  Exclude<GatewayFailure["code"], keyof typeof gatewayRequestErrors>,
+  readonly [number, string, string, string]
+>;
 
 function isCount(value: number | undefined): value is number {
   return value !== undefined && Number.isSafeInteger(value) && value >= 0;
 }
 
 function sanitizeFailure(failure: GatewayFailure): GatewayFailure {
-  if (!Object.hasOwn(responseErrors, failure.code)) return invalidUpstream;
+  if (
+    !Object.hasOwn(responseErrors, failure.code) &&
+    !Object.hasOwn(gatewayRequestErrors, failure.code)
+  ) {
+    return invalidUpstream;
+  }
   if (failure.code === "rate-limited" && isCount(failure.retryAfterSeconds)) {
     return { code: failure.code, retryAfterSeconds: failure.retryAfterSeconds };
   }
@@ -308,7 +487,12 @@ function sanitizeFailure(failure: GatewayFailure): GatewayFailure {
 
 export function encodeResponsesError(failure: GatewayFailure) {
   const safe = sanitizeFailure(failure);
-  const [status, type, code, message] = responseErrors[safe.code];
+  if (safe.code in gatewayRequestErrors) {
+    const [status, type, , code, message] =
+      gatewayRequestErrors[safe.code as keyof typeof gatewayRequestErrors];
+    return { status, headers: {}, body: { error: { type, code, message } } };
+  }
+  const [status, type, code, message] = responseErrors[safe.code as keyof typeof responseErrors];
   const seconds = safe.code === "rate-limited" ? safe.retryAfterSeconds : undefined;
   return {
     status,
@@ -364,7 +548,12 @@ type OutputBlock = {
   ended: boolean;
 } & (
   | { readonly type: "text" }
-  | { readonly type: "tool"; readonly callId: string; readonly name: string }
+  | {
+      readonly type: "tool";
+      readonly callId: string;
+      readonly name: string;
+      readonly namespace?: string;
+    }
 );
 
 function outputText(text: string) {
@@ -378,6 +567,7 @@ function outputItem(block: OutputBlock, status: ItemStatus) {
       id: block.id,
       call_id: block.callId,
       name: block.name,
+      ...(block.namespace === undefined ? {} : { namespace: block.namespace }),
       arguments: block.content,
       status,
     } as const;
@@ -446,16 +636,28 @@ const maxDeltaChars = 256 * 1_024;
 const maxOutputChars = 4 * 1_024 * 1_024;
 const isItemId = Schema.is(ItemId);
 
+export function responsesReplyPolicy(request: GatewayRequest, namespaces: ToolNamespaces) {
+  return {
+    toolNames: new Set(request.tools.map((tool) => tool.name)),
+    namespaces,
+    toolChoice: request.toolChoice,
+    parallelToolCalls: request.parallelToolCalls,
+  };
+}
+
 function translateFrames(
   upstream: Stream.Stream<GatewayEvent>,
   context: ResponseContext,
-  request: GatewayRequest,
+  {
+    toolNames,
+    namespaces,
+    toolChoice: choice,
+    parallelToolCalls,
+  }: ReturnType<typeof responsesReplyPolicy>,
 ): Stream.Stream<ResponseFrame, GatewayFailure> {
   return Stream.suspend(() => {
     const blocks = new Map<number, OutputBlock>();
     const toolIds = new Set<string>();
-    const toolNames = new Set(request.tools.map((tool) => tool.name));
-    const choice = request.toolChoice;
     let outputChars = 0;
     let terminal: Extract<GatewayTerminalEvent, { type: "completed" }> | undefined;
 
@@ -475,17 +677,19 @@ function translateFrames(
           !toolNames.has(event.name) ||
           choice === "none" ||
           (typeof choice === "object" && choice.name !== event.name) ||
-          (request.parallelToolCalls === false && toolIds.size > 0)
+          (parallelToolCalls === false && toolIds.size > 0)
         ) {
           return Result.fail(invalidUpstream);
         }
         toolIds.add(event.callId);
+        const tool = namespaces.get(event.name);
         const block = {
           ...base,
           type: "tool",
           id: `fc_${suffix}`,
           callId: event.callId,
-          name: event.name,
+          name: tool?.name ?? event.name,
+          ...(tool === undefined ? {} : { namespace: tool.namespace }),
         } as const;
         blocks.set(event.index, block);
         return Result.succeed([
@@ -636,27 +840,18 @@ function translateFrames(
   });
 }
 
-export const openResponses = Effect.fn("GatewayResponses.open")(function* (
-  body: unknown,
+export const encodeResponsesReply = Effect.fn("GatewayResponses.encodeReply")(function* (
+  upstream: Stream.Stream<GatewayEvent>,
   options: {
-    readonly vendor: GatewayVendor;
-    readonly apiKey: Redacted.Redacted<string>;
+    readonly model: GatewayRoute["id"];
     readonly metadata: ResponseMetadata;
-    readonly upstream: GatewayUpstream;
+    readonly stream: boolean;
+    readonly toolPolicy: ReturnType<typeof responsesReplyPolicy>;
   },
 ) {
-  const { route, request, stream } = yield* Effect.fromResult(
-    decodeResponsesRequest(body, options.vendor),
-  );
-  const upstream = yield* Effect.suspend(() =>
-    options.upstream(route.id, options.apiKey, request),
-  ).pipe(
-    Effect.mapError(sanitizeFailure),
-    Effect.catchDefect(() => Effect.fail(invalidUpstream)),
-  );
-  const context = { ...options.metadata, model: route.id };
-  const frames = translateFrames(upstream, context, request);
-  if (stream) {
+  const context = { ...options.metadata, model: options.model };
+  const frames = translateFrames(upstream, context, options.toolPolicy);
+  if (options.stream) {
     const body = frames.pipe(
       Stream.catch((failure) =>
         Stream.succeed({
@@ -693,4 +888,31 @@ export const openResponses = Effect.fn("GatewayResponses.open")(function* (
     return yield* Effect.fail(invalidUpstream);
   }
   return { kind: "json", body: last.value.response } as const;
+});
+
+export const openResponses = Effect.fn("GatewayResponses.open")(function* (
+  body: unknown,
+  options: {
+    readonly vendor: GatewayVendor;
+    readonly apiKey: Redacted.Redacted<string>;
+    readonly metadata: ResponseMetadata;
+    readonly upstream: GatewayUpstream;
+    readonly imageSupport?: GatewayImageCapabilities;
+  },
+) {
+  const { route, request, stream, namespaces } = yield* Effect.fromResult(
+    decodeResponsesRequest(body, options.vendor, options.imageSupport),
+  );
+  const upstream = yield* Effect.suspend(() =>
+    options.upstream(route.id, options.apiKey, request),
+  ).pipe(
+    Effect.mapError(sanitizeFailure),
+    Effect.catchDefect(() => Effect.fail(invalidUpstream)),
+  );
+  return yield* encodeResponsesReply(upstream, {
+    model: route.id,
+    metadata: options.metadata,
+    stream,
+    toolPolicy: responsesReplyPolicy(request, namespaces),
+  });
 });

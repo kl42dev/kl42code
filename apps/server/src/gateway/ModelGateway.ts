@@ -19,11 +19,18 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import { gatewayRoutes, type GatewayRoute } from "./catalog.ts";
+import {
+  createGatewayRequestBudget,
+  gatewayRequestErrors,
+  GatewayRequestBufferLimit,
+  MAX_GATEWAY_REQUEST_BYTES,
+  type GatewayRequestReservation,
+} from "./gatewayRequestBody.ts";
 
 const LOOPBACK = "127.0.0.1";
 const MAX_UNADMITTED_CONNECTIONS = 32;
 const HEADER_DEADLINE = "5 seconds";
-const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
+const BODY_DEADLINE = "15 seconds";
 const MAX_EXCHANGES_PER_GRANT = 2;
 const paths = { responses: "/v1/responses", messages: "/v1/messages?beta=true" } as const;
 const competingHeaders = ["api-key", "x-api-key", "proxy-authorization"] as const;
@@ -53,7 +60,14 @@ class ModelGatewayGrantError extends Schema.TaggedError<
 class ModelGatewayBodyError extends Schema.TaggedError<
   ModelGatewayBodyError,
   { readonly brand: unique symbol }
->()("ModelGatewayBodyError", { reason: Schema.Literals(["too-large", "unreadable"]) }) {
+>()("ModelGatewayBodyError", {
+  reason: Schema.Literals([
+    "request-too-large",
+    "local-overload",
+    "request-body-timeout",
+    "unreadable",
+  ]),
+}) {
   override get message() {
     return "Could not read the model gateway request.";
   }
@@ -92,6 +106,8 @@ export type GatewayHandler = (input: {
   readonly grant: GrantIdentity;
   readonly path: (typeof paths)[Protocol];
   readonly body: Stream.Stream<Uint8Array, ModelGatewayBodyError>;
+  readonly declaredLength: number | undefined;
+  readonly reservation: GatewayRequestReservation;
 }) => Effect.Effect<GatewayReply, ModelGatewayBodyError, Scope.Scope>;
 
 interface ListenerOptions {
@@ -127,12 +143,6 @@ const problemDetails = {
   ],
   403: ["permission_error", "permission_error", "forbidden", "Request forbidden."],
   404: ["invalid_request_error", "not_found_error", "not_found", "Endpoint unavailable."],
-  413: [
-    "invalid_request_error",
-    "invalid_request_error",
-    "request_too_large",
-    "Request is too large.",
-  ],
   417: [
     "invalid_request_error",
     "invalid_request_error",
@@ -145,9 +155,12 @@ const problemDetails = {
 } as const;
 
 type ProblemStatus = keyof typeof problemDetails;
+type RequestProblem = keyof typeof gatewayRequestErrors;
 
-function problemBody(protocol: Protocol, status: ProblemStatus) {
-  const [responsesType, messagesType, code, message] = problemDetails[status];
+function problemBody(
+  protocol: Protocol,
+  [responsesType, messagesType, code, message]: readonly [string, string, string, string],
+) {
   return protocol === "messages"
     ? { type: "error", error: { type: messagesType, message } }
     : { error: { type: responsesType, code, message } };
@@ -185,15 +198,19 @@ function prepareResponse(
 function writeProblem(
   response: NodeHttp.ServerResponse,
   protocol: Protocol,
-  status: ProblemStatus,
+  problem: ProblemStatus | RequestProblem,
 ) {
   if (response.destroyed || response.writableEnded) return;
   if (response.headersSent) {
     response.destroy();
     return;
   }
+  const [status, ...detail] =
+    typeof problem === "number"
+      ? ([problem, ...problemDetails[problem]] as const)
+      : gatewayRequestErrors[problem];
   prepareResponse(response, status, "json");
-  response.end(JSON.stringify(problemBody(protocol, status)));
+  response.end(JSON.stringify(problemBody(protocol, detail)));
 }
 
 function refusalProtocol(url: string | undefined): Protocol {
@@ -227,7 +244,7 @@ function authenticate(
   return match;
 }
 
-function readBody(request: NodeHttp.IncomingMessage) {
+function readBody(request: NodeHttp.IncomingMessage, reservation: GatewayRequestReservation) {
   return NodeStream.fromReadable<Uint8Array, ModelGatewayBodyError>({
     evaluate: () => request,
     chunkSize: 1,
@@ -238,10 +255,19 @@ function readBody(request: NodeHttp.IncomingMessage) {
       () => 0,
       (total, chunk) => {
         const next = total + chunk.byteLength;
-        return next > MAX_REQUEST_BYTES
-          ? Effect.fail(new ModelGatewayBodyError({ reason: "too-large" }))
-          : Effect.succeed([next, [chunk]]);
+        if (next > MAX_GATEWAY_REQUEST_BYTES) {
+          return Effect.fail(new ModelGatewayBodyError({ reason: "request-too-large" }));
+        }
+        if (!reservation.grow(next)) {
+          return Effect.fail(new ModelGatewayBodyError({ reason: "local-overload" }));
+        }
+        return Effect.succeed([next, [chunk]]);
       },
+    ),
+    Stream.interruptWhen(
+      Effect.sleep(BODY_DEADLINE).pipe(
+        Effect.andThen(Effect.fail(new ModelGatewayBodyError({ reason: "request-body-timeout" }))),
+      ),
     ),
   );
 }
@@ -312,6 +338,7 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
   const runSocketTask = yield* FiberSet.runtime(socketTasks)();
   const startLock = yield* Semaphore.make(1);
   const stopping = yield* Deferred.make<void>();
+  const budget = createGatewayRequestBudget(yield* GatewayRequestBufferLimit);
   const sockets = new Map<
     NodeNet.Socket,
     { headerDeadline: AbortController | undefined; admitted: boolean }
@@ -360,8 +387,17 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
     const grant = authenticate(headers, grants);
     if (grant?.protocol !== protocol) return writeProblem(response, protocol, 401);
     if (grant.inFlight >= MAX_EXCHANGES_PER_GRANT) return writeProblem(response, protocol, 429);
-    if (Number(headers["content-length"]?.[0]) > MAX_REQUEST_BYTES) {
-      return writeProblem(response, protocol, 413);
+    const declared = headers["content-length"]?.[0];
+    const declaredLength = declared === undefined ? undefined : Number(declared);
+    if (declaredLength !== undefined && declaredLength > MAX_GATEWAY_REQUEST_BYTES) {
+      return writeProblem(response, protocol, "request-too-large");
+    }
+    if (
+      headers["content-encoding"]?.some(
+        (value) => value !== "" && value.toLowerCase() !== "identity",
+      )
+    ) {
+      return writeProblem(response, protocol, "unsupported-content-encoding");
     }
     const expect = headers.expect;
     if (
@@ -370,6 +406,8 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
     ) {
       return writeProblem(response, protocol, 417);
     }
+    const reservation = budget.reserve(declaredLength ?? 0);
+    if (reservation === undefined) return writeProblem(response, protocol, "local-overload");
 
     const controller = new AbortController();
     connection.admitted = true;
@@ -389,7 +427,9 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
             const reply = yield* options.handlers[protocol]({
               grant: grant.identity,
               path,
-              body: readBody(request),
+              body: readBody(request, reservation),
+              declaredLength,
+              reservation,
             });
             yield* writeReply(response, reply);
           }),
@@ -397,7 +437,10 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
       ).pipe(
         Effect.catchTags({
           ModelGatewayBodyError: ({ reason }) =>
-            Effect.sync(() => writeProblem(response, protocol, reason === "too-large" ? 413 : 400)),
+            Effect.sync(() => {
+              reservation.release();
+              writeProblem(response, protocol, reason === "unreadable" ? 400 : reason);
+            }),
         }),
         Effect.catchCause(() =>
           Effect.sync(() => {
@@ -406,6 +449,7 @@ const make = Effect.fn("ModelGateway.make")(function* (options: ListenerOptions)
         ),
         Effect.ensuring(
           Effect.sync(() => {
+            reservation.release();
             grant.inFlight--;
           }),
         ),
@@ -576,7 +620,7 @@ export const layerWith = (options: ListenerOptions) => Layer.effect(ModelGateway
 const unavailable =
   (protocol: Protocol): GatewayHandler =>
   () =>
-    Effect.succeed({ status: 503, kind: "json", body: problemBody(protocol, 503) });
+    Effect.succeed({ status: 503, kind: "json", body: problemBody(protocol, problemDetails[503]) });
 
 export const layer = layerWith({
   handlers: { responses: unavailable("responses"), messages: unavailable("messages") },

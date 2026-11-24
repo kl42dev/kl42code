@@ -24,6 +24,7 @@ import {
   GatewayUpstreamLimitsRef,
   GatewayUpstreamTestLoopbackOrigin,
   decodeJsonValue,
+  makeUpstreamRequestBody,
   openUpstreamSseStream,
   parseRetryAfterSeconds,
 } from "./upstreamHttp.ts";
@@ -145,6 +146,25 @@ const startHttpsStub = Effect.fn("UpstreamMessagesTest.startHttpsStub")(function
   if (!address || typeof address === "string") throw new Error("Stub port unavailable");
   return `https://127.0.0.1:${address.port}`;
 });
+
+it.live("retains the outbound reservation until an interrupted writer closes", () =>
+  Effect.gen(function* () {
+    const origin = yield* startHttpStub((_request, response) => response.end());
+    const closed = Promise.withResolvers<void>();
+    const request = NodeHttp.request(new URL("/fixture", origin), { method: "POST", agent: false });
+    request.on("error", () => {});
+    request.once("close", () => closed.resolve());
+    let releases = 0;
+    const body = makeUpstreamRequestBody(Buffer.alloc(4096), () => releases++);
+    body.writeTo(request);
+    body.discard();
+    expect(releases).toBe(0);
+    request.destroy();
+    yield* Effect.promise(() => closed.promise);
+    expect(request.writableFinished).toBe(false);
+    expect(releases).toBe(1);
+  }),
+);
 
 function writeSsePayloads(
   response: NodeHttp.ServerResponse,
@@ -271,7 +291,7 @@ describe("upstreamMessages", () => {
         }),
         Effect.flip,
       );
-      expect(overBodyBytes).toEqual({ code: "invalid-input" });
+      expect(overBodyBytes).toEqual({ code: "request-too-large" });
 
       expect(parseRetryAfterSeconds("120", 1_000, 60)).toBe(60);
       expect(
@@ -553,12 +573,19 @@ describe("upstreamMessages", () => {
               { type: "message_delta", delta: { stop_reason: "refusal" }, usage: {} },
               { type: "message_stop" },
             ]);
-          } else {
+          } else if (scenario === 4) {
             res.writeHead(200, { "content-type": "text/event-stream" });
             res.write(
               `event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "do-not-echo-this-secret-error" } })}\n\n`,
             );
             res.end();
+          } else {
+            writeSsePayloads(res, [
+              {
+                type: "error",
+                error: { type: "overloaded_error", message: "Synthetic vendor detail." },
+              },
+            ]);
           }
         });
 
@@ -589,6 +616,9 @@ describe("upstreamMessages", () => {
         const streamError = yield* run();
         expect(streamError).toEqual([{ type: "failed", failure: { code: "rate-limited" } }]);
         expect(JSON.stringify(streamError)).not.toContain("do-not-echo-this-secret-error");
+        expect(yield* run()).toEqual([
+          { type: "failed", failure: { code: "upstream-overloaded" } },
+        ]);
       }),
   );
 
@@ -803,7 +833,7 @@ describe("upstreamMessages", () => {
               routeId: glmRoute.id,
               wire: "messages",
               apiKey: FIXTURE_KEY,
-              body: {},
+              body: makeUpstreamRequestBody(Buffer.from("{}")),
               extraHeaders: badHeaders,
               decoder: { onEvent: () => ({ events: [], done: true }), onEof: () => [] },
             }),
@@ -1844,7 +1874,7 @@ describe("upstreamMessages", () => {
               routeId: glmRoute.id,
               wire: "messages",
               apiKey: FIXTURE_KEY,
-              body: {},
+              body: makeUpstreamRequestBody(Buffer.from("{}")),
               extraHeaders: { "anthropic-version": "2023-06-01\r\nX-Injected: 1" },
               decoder: { onEvent: () => ({ events: [], done: true }), onEof: () => [] },
             }),

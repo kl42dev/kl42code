@@ -16,6 +16,7 @@ import * as NodeTls from "node:tls";
 
 import { findGatewayRouteById, type GatewayRoute, type GatewayRouteId } from "./catalog.ts";
 import type { GatewayEvent, GatewayFailure } from "./exchange.ts";
+import { MAX_GATEWAY_REQUEST_BYTES } from "./gatewayRequestBody.ts";
 
 interface GatewayUpstreamLimits {
   readonly maxRequestBytes: number;
@@ -27,7 +28,7 @@ interface GatewayUpstreamLimits {
 }
 
 export const DEFAULT_GATEWAY_UPSTREAM_LIMITS: GatewayUpstreamLimits = {
-  maxRequestBytes: 4 * 1024 * 1024,
+  maxRequestBytes: MAX_GATEWAY_REQUEST_BYTES,
   maxSseEventBytes: 1024 * 1024,
   maxOutputBytes: 8 * 1024 * 1024,
   connectTimeoutMs: 30_000,
@@ -116,6 +117,7 @@ function classifyHttpStatusFailure(
       ? { code: "rate-limited", retryAfterSeconds }
       : { code: "rate-limited" };
   }
+  if (statusCode === 529) return { code: "upstream-overloaded" };
   if ((statusCode >= 300 && statusCode < 400) || statusCode >= 500) {
     return { code: "upstream-unavailable" };
   }
@@ -601,12 +603,37 @@ const readNextResponseChunk = Effect.fnUntraced(function* (
   return Option.isSome(pulled) ? pulled.value : ({ kind: "timeout" } as const);
 });
 
+export function makeUpstreamRequestBody(bytes: Buffer, release = () => {}) {
+  let pending: Buffer | undefined = bytes;
+  return {
+    byteLength: bytes.byteLength,
+    discard() {
+      if (pending === undefined) return;
+      pending = undefined;
+      release();
+    },
+    writeTo(request: NodeHttp.ClientRequest) {
+      const body = pending;
+      if (body === undefined) throw new Error("The gateway request body has already been used.");
+      pending = undefined;
+      function settleWrite() {
+        request.off("finish", settleWrite);
+        request.off("close", settleWrite);
+        release();
+      }
+      request.once("finish", settleWrite);
+      request.once("close", settleWrite);
+      request.end(body);
+    },
+  };
+}
+
 export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
   function* (options: {
     readonly routeId: GatewayRouteId;
     readonly wire: GatewayRoute["wire"];
     readonly apiKey: Redacted.Redacted<string>;
-    readonly body: unknown;
+    readonly body: ReturnType<typeof makeUpstreamRequestBody>;
     readonly extraHeaders?: Readonly<Record<string, string>>;
     readonly decoder: SseEventDecoder;
   }) {
@@ -645,13 +672,8 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
     }
 
     const limits = yield* GatewayUpstreamLimitsRef;
-    const serializedBody = yield* Effect.try({
-      try: () => encodeJsonValue(options.body),
-      catch: (): GatewayFailure => ({ code: "invalid-input" }),
-    });
-    const bodyBytes = Buffer.from(serializedBody, "utf8");
-    if (bodyBytes.byteLength > limits.maxRequestBytes) {
-      return yield* Effect.fail<GatewayFailure>({ code: "invalid-input" });
+    if (options.body.byteLength > limits.maxRequestBytes) {
+      return yield* Effect.fail<GatewayFailure>({ code: "request-too-large" });
     }
 
     const testLoopbackOrigin = yield* GatewayUpstreamTestLoopbackOrigin;
@@ -663,7 +685,7 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
     const headers: Record<string, string> = {
       ...sanitizedExtraHeaders,
       "content-type": "application/json",
-      "content-length": String(bodyBytes.byteLength),
+      "content-length": String(options.body.byteLength),
       accept: "text/event-stream",
     };
 
@@ -738,7 +760,7 @@ export const openUpstreamSseStream = Effect.fn("GatewayUpstream.openSseStream")(
           }
           // Set the vendor credential after request creation so Node's dial/debug options never carry it.
           request.setHeader(route.authHeader, authHeaderValue);
-          request.end(bodyBytes);
+          options.body.writeTo(request);
         } catch {
           if (!settled) {
             settled = true;

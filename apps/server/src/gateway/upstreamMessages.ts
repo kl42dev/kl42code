@@ -8,16 +8,19 @@ import { findGatewayRouteById, type GatewayRoute, type GatewayRouteId } from "./
 import type {
   GatewayEvent,
   GatewayFailure,
+  GatewayMediaPart,
   GatewayRequest,
   GatewayUpstream,
   GatewayUsage,
 } from "./exchange.ts";
+import { decodeGatewayToolArguments, encodeGatewayRequestBody } from "./gatewayRequestBody.ts";
 import {
   GatewayUpstreamLimitsRef,
   decodeJsonValue,
   isNonNegativeInteger,
   isPlainObject,
   jsonValueContainsCredential,
+  makeUpstreamRequestBody,
   openUpstreamSseStream,
   parseToolArgumentsObject,
   type SseEventDecoder,
@@ -38,8 +41,19 @@ export const KIMI_CODING_CLIENT_HEADERS: Readonly<Record<KimiObservedHeaderName,
     "x-msh-device-id": "00000000000000000000000000000000",
   });
 
-type UpstreamMessagesContentBlock =
+type MessagesMediaBlock =
   | { readonly type: "text"; readonly text: string }
+  | {
+      readonly type: "image";
+      readonly source: {
+        readonly type: "base64";
+        readonly media_type: "image/png" | "image/jpeg";
+        readonly data: string;
+      };
+    };
+
+type UpstreamMessagesContentBlock =
+  | MessagesMediaBlock
   | {
       readonly type: "tool_use";
       readonly id: string;
@@ -49,7 +63,7 @@ type UpstreamMessagesContentBlock =
   | {
       readonly type: "tool_result";
       readonly tool_use_id: string;
-      readonly content: string;
+      readonly content: string | readonly MessagesMediaBlock[];
       readonly is_error?: true;
     };
 
@@ -97,6 +111,17 @@ function appendMessage(
   }
 }
 
+function encodeMediaBlock(
+  part: GatewayMediaPart,
+): Result.Result<MessagesMediaBlock, GatewayFailure> {
+  if (part.type === "text") return Result.succeed({ type: "text", text: part.text });
+  if (part.detail !== undefined) return Result.fail({ code: "unsupported-image-detail" });
+  return Result.succeed({
+    type: "image",
+    source: { type: "base64", media_type: part.mime, data: Redacted.value(part.base64) },
+  });
+}
+
 export function encodeUpstreamMessagesBody(
   routeId: GatewayRouteId,
   request: GatewayRequest,
@@ -142,16 +167,31 @@ export function encodeUpstreamMessagesBody(
     if (message.role === "user") {
       const blocks: UpstreamMessagesContentBlock[] = [];
       for (const part of message.content) {
-        if (part.type === "text") {
-          blocks.push({ type: "text", text: part.text });
-        } else {
-          blocks.push({
-            type: "tool_result",
-            tool_use_id: part.callId,
-            content: part.text,
-            ...(part.isError === true ? { is_error: true } : {}),
-          });
+        if (part.type !== "tool-result") {
+          const block = encodeMediaBlock(part);
+          if (Result.isFailure(block)) return Result.fail(block.failure);
+          blocks.push(block.success);
+          continue;
         }
+        let content: string | readonly MessagesMediaBlock[];
+        if (part.parts === undefined) {
+          content = part.text;
+        } else {
+          if (part.isError === true) return Result.fail({ code: "image-tool-error" });
+          const parts: MessagesMediaBlock[] = [];
+          for (const input of part.parts) {
+            const block = encodeMediaBlock(input);
+            if (Result.isFailure(block)) return Result.fail(block.failure);
+            parts.push(block.success);
+          }
+          content = parts;
+        }
+        blocks.push({
+          type: "tool_result",
+          tool_use_id: part.callId,
+          content,
+          ...(part.isError === true ? { is_error: true } : {}),
+        });
       }
       appendMessage(messages, "user", blocks);
       continue;
@@ -162,20 +202,13 @@ export function encodeUpstreamMessagesBody(
       if (part.type === "text") {
         blocks.push({ type: "text", text: part.text });
       } else if (part.type === "tool-call") {
-        let parsedInput: unknown;
-        try {
-          parsedInput = decodeJsonValue(part.argumentsJson);
-        } catch {
-          return Result.fail({ code: "invalid-input" });
-        }
-        if (!isPlainObject(parsedInput)) {
-          return Result.fail({ code: "invalid-input" });
-        }
+        const parsedInput = decodeGatewayToolArguments(part.argumentsJson);
+        if (Result.isFailure(parsedInput)) return Result.fail(parsedInput.failure);
         blocks.push({
           type: "tool_use",
           id: part.callId,
           name: part.name,
-          input: parsedInput as Schema.JsonObject,
+          input: parsedInput.success,
         });
       } else {
         return Result.fail({ code: "unsupported-input" });
@@ -248,6 +281,8 @@ function classifyAnthropicStreamError(payload: Readonly<Record<string, unknown>>
       return { code: "entitlement" };
     case "rate_limit_error":
       return { code: "rate-limited" };
+    case "overloaded_error":
+      return { code: "upstream-overloaded" };
     case "invalid_request_error":
       return { code: "invalid-upstream-response" };
     default:
@@ -563,32 +598,39 @@ function createUpstreamMessagesDecoder(
   };
 }
 
+export const openUpstreamMessages = Effect.fn("GatewayUpstreamMessages.open")(function* (
+  route: Extract<GatewayRoute, { readonly wire: "messages" }>,
+  apiKey: Redacted.Redacted<string>,
+  body: ReturnType<typeof makeUpstreamRequestBody>,
+) {
+  const extraHeaders = {
+    "anthropic-version": route.anthropicVersion,
+    ...("observedClientHeaderNames" in route ? KIMI_CODING_CLIENT_HEADERS : {}),
+  };
+  const limits = yield* GatewayUpstreamLimitsRef;
+  return yield* openUpstreamSseStream({
+    routeId: route.id,
+    wire: "messages",
+    apiKey,
+    body,
+    extraHeaders,
+    decoder: createUpstreamMessagesDecoder(limits.maxOutputBytes, Redacted.value(apiKey).trim()),
+  });
+});
+
 export const callUpstreamMessages: GatewayUpstream = Effect.fn("GatewayUpstreamMessages.call")(
   function* (routeId, apiKey, request) {
-    const routeResult = findGatewayRouteById(routeId);
-    if (Result.isFailure(routeResult) || routeResult.success.wire !== "messages") {
+    const route = yield* Effect.fromResult(findGatewayRouteById(routeId)).pipe(
+      Effect.mapError(() => ({ code: "route-unavailable" }) as const),
+    );
+    if (route.wire !== "messages")
       return yield* Effect.fail<GatewayFailure>({ code: "route-unavailable" });
-    }
-    const route = routeResult.success;
-
-    const encodedBody = encodeUpstreamMessagesBody(route.id, request);
-    if (Result.isFailure(encodedBody)) {
-      return yield* Effect.fail(encodedBody.failure);
-    }
-
-    const extraHeaders: Record<string, string> = {
-      "anthropic-version": route.anthropicVersion,
-      ...("observedClientHeaderNames" in route ? KIMI_CODING_CLIENT_HEADERS : {}),
-    };
-
     const limits = yield* GatewayUpstreamLimitsRef;
-    return yield* openUpstreamSseStream({
-      routeId: route.id,
-      wire: "messages",
-      apiKey,
-      body: encodedBody.success,
-      extraHeaders,
-      decoder: createUpstreamMessagesDecoder(limits.maxOutputBytes, Redacted.value(apiKey).trim()),
-    });
+    const encoded = yield* Effect.fromResult(
+      Result.flatMap(encodeUpstreamMessagesBody(route.id, request), (body) =>
+        encodeGatewayRequestBody(body, limits.maxRequestBytes),
+      ),
+    );
+    return yield* openUpstreamMessages(route, apiKey, makeUpstreamRequestBody(encoded));
   },
 );

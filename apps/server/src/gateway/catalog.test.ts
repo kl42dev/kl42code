@@ -52,6 +52,7 @@ describe("gateway route catalog", () => {
           images: false,
           reasoning: "vendor-default",
         },
+        imageCapabilities: { attachments: false, toolResults: false },
       });
       if (route.wire === "messages") expect(route.anthropicVersion).toBe("2023-06-01");
       expect(route.unverified).toContain("plan-entitlement");
@@ -92,6 +93,7 @@ describe("gateway route catalog", () => {
     for (const route of gatewayRoutes) {
       expect(Object.isFrozen(route)).toBe(true);
       expect(Object.isFrozen(route.capabilities)).toBe(true);
+      expect(Object.isFrozen(route.imageCapabilities)).toBe(true);
       expect(Object.isFrozen(route.unverified)).toBe(true);
       if ("observedClientHeaderNames" in route) {
         expect(Object.isFrozen(route.observedClientHeaderNames)).toBe(true);
