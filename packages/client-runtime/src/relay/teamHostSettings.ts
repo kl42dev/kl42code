@@ -301,7 +301,9 @@ export function createTeamHostSettings<R, E>(
               expectedLease: lease,
               expectedSummaryVersionKey: versionKey,
               readCurrentSummaryVersionKey: () => workspace.readSummaryVersionKey(id),
-              readThreadTools: options?.readThreadTools,
+              ...(options?.readThreadTools === undefined
+                ? {}
+                : { readThreadTools: options.readThreadTools }),
             }).pipe(Stream.map((state) => ({ versionKey, state })));
           })
           .pipe(Atom.setIdleTTL(0));

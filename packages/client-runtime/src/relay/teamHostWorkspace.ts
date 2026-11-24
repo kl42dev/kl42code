@@ -298,11 +298,12 @@ export function advanceToolkitPolicySummaryTracker(
     : removedNow
       ? (selectedSeq ?? previous.removedAtSequence)
       : previous.removedAtSequence;
-  const versionKey = present
-    ? `present:${formatPolicySummaryKey(selectedSummary)}`
-    : hasObservedSummary
-      ? `removed:${removalCount}`
-      : "absent:0";
+  const versionKey =
+    selectedSummary !== undefined
+      ? `present:${formatPolicySummaryKey(selectedSummary)}`
+      : hasObservedSummary
+        ? `removed:${removalCount}`
+        : "absent:0";
 
   const observation =
     previous.observation.versionKey === versionKey &&
@@ -486,7 +487,7 @@ export const teamHostThreadState = (threadId: ThreadId) =>
             sequence: Math.max(current.sequence, item.sequence),
           };
         }
-        if (item.kind === "unknown") {
+        if (item.kind === "unknown-event") {
           return {
             ...current,
             sequence: Math.max(current.sequence, item.sequence),
@@ -565,12 +566,8 @@ function teamHostThreadTools(
         );
       });
       const leaseEnded = Effect.raceFirst(
-        access.ended === undefined
-          ? Effect.never
-          : access.ended.pipe(Effect.catch(() => Effect.void)),
-        session.closed === undefined
-          ? Effect.never
-          : session.closed.pipe(Effect.catch(() => Effect.void)),
+        access.ended === undefined ? Effect.never : access.ended.pipe(Effect.ignore),
+        session.closed === undefined ? Effect.never : session.closed.pipe(Effect.ignore),
       );
       const raceWithLease = <A>(effect: Effect.Effect<A, never, EnvironmentSupervisor>) =>
         Effect.raceFirst(

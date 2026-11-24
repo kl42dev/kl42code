@@ -1,6 +1,7 @@
 import {
   AuthOrchestrationReadScope,
   EnvironmentId,
+  EventId,
   MessageId,
   ORCHESTRATION_V2_WS_METHODS,
   type OrchestrationV2Command,
@@ -625,8 +626,8 @@ describe("team host settings", () => {
         Layer.succeed(ConnectionWakeups, { changes: Stream.never }),
         Layer.succeed(ClientPresentation, {
           metadata: {
-            deviceName: "Test Device",
-            clientSurface: "mobile",
+            label: "Test Device",
+            surface: "mobile",
           },
         }),
         Layer.mock(ManagedRelayDpopSigner)({}),
@@ -1124,14 +1125,16 @@ describe("team host settings", () => {
           unknownOffCount: 0,
           restrictedWork: "inactive",
         };
-        const threadWithSummary = (summary: ToolkitPolicySummary | undefined) => ({
-          ...v2Projection.thread,
-          ...(summary === undefined ? {} : { toolkitPolicySummary: summary }),
-        });
-        const shellThreadWithSummary = (summary: ToolkitPolicySummary | undefined) => ({
-          ...v2ThreadShell,
-          ...(summary === undefined ? {} : { toolkitPolicySummary: summary }),
-        });
+        const threadWithSummary = (summary: ToolkitPolicySummary | undefined) =>
+          ({
+            ...v2Projection.thread,
+            ...(summary === undefined ? {} : { toolkitPolicySummary: summary }),
+          }) as typeof v2Projection.thread;
+        const shellThreadWithSummary = (summary: ToolkitPolicySummary | undefined) =>
+          ({
+            ...v2ThreadShell,
+            ...(summary === undefined ? {} : { toolkitPolicySummary: summary }),
+          }) as typeof v2ThreadShell;
         const snapshotFor = (sampledAt: number): ThreadToolsSnapshot => ({
           ...threadToolsReadFixtures.teamViewer.state.snapshot,
           sampledAt,
@@ -1226,6 +1229,7 @@ describe("team host settings", () => {
               kind: "event",
               sequence: 11,
               event: {
+                id: EventId.make("evt-msg-11"),
                 type: "message.updated",
                 threadId: v2ThreadId,
                 occurredAt: v2Now,
@@ -1266,6 +1270,7 @@ describe("team host settings", () => {
                 kind: "event",
                 sequence: 20,
                 event: {
+                  id: EventId.make("evt-meta-20"),
                   type: "thread.metadata-updated",
                   threadId: v2ThreadId,
                   occurredAt: v2Now,
@@ -1303,6 +1308,7 @@ describe("team host settings", () => {
                 kind: "event",
                 sequence: 20,
                 event: {
+                  id: EventId.make("evt-meta-20-catchup"),
                   type: "thread.metadata-updated",
                   threadId: v2ThreadId,
                   occurredAt: v2Now,
@@ -1342,6 +1348,7 @@ describe("team host settings", () => {
               kind: "event",
               sequence: 25,
               event: {
+                id: EventId.make("evt-meta-25"),
                 type: "thread.metadata-updated",
                 threadId: v2ThreadId,
                 occurredAt: v2Now,
@@ -1362,6 +1369,7 @@ describe("team host settings", () => {
                 kind: "event",
                 sequence: 30,
                 event: {
+                  id: EventId.make("evt-meta-30"),
                   type: "thread.metadata-updated",
                   threadId: v2ThreadId,
                   occurredAt: v2Now,
@@ -1374,7 +1382,7 @@ describe("team host settings", () => {
               Stream.runHead,
             );
             yield* Deferred.succeed(obsoleteGate, {
-              status: "ready",
+              status: "ready" as const,
               snapshot: snapshotFor(999),
             });
             expect(yield* Queue.take(startedReads)).toBe(4);
@@ -1465,6 +1473,7 @@ describe("team host settings", () => {
           kind: "event",
           sequence: 12,
           event: {
+            id: EventId.make("evt-legacy-12"),
             type: "thread.metadata-updated",
             threadId: v2ThreadId,
             occurredAt: v2Now,
