@@ -4,6 +4,7 @@ import {
   type ContextPolicyBinding,
   type ContextPolicyCapability,
   type ContextPolicyMeasurement,
+  isProviderNativeSubagentThread,
   latestProviderTurnForAttempt,
   type OrchestrationV2AppThread,
   type OrchestrationV2Command,
@@ -438,6 +439,18 @@ const readProjectContextPolicies = Effect.fn("mcp.readProjectContextPolicies")(f
   );
 });
 
+// Legacy subagent rows copied parent policy fields; app-owned subagents inherit their destination project.
+const threadForContextPolicyRead = (thread: OrchestrationV2AppThread): OrchestrationV2AppThread => {
+  if (thread.lineage?.relationshipToParent !== "subagent") return thread;
+  const {
+    contextPolicy: _policy,
+    contextPolicyRevision: _revision,
+    contextPolicyGate: _gate,
+    ...rest
+  } = thread;
+  return rest;
+};
+
 const readThreadContextPolicyState = Effect.fn("mcp.readThreadContextPolicyState")(
   function* (input: {
     readonly threads: Pick<
@@ -635,10 +648,17 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           { latestRunLimit: 1 },
         );
         const { thread } = projection;
-        const contextPolicyState = yield* readThreadContextPolicyState({
-          ...projection,
-          threads,
-        });
+        const nativeSubagent =
+          thread.lineage !== undefined && isProviderNativeSubagentThread(thread);
+        const policyThread = nativeSubagent ? undefined : threadForContextPolicyRead(thread);
+        const contextPolicyState =
+          policyThread === undefined
+            ? undefined
+            : yield* readThreadContextPolicyState({
+                ...projection,
+                threads,
+                thread: policyThread,
+              });
         return {
           threadId: thread.id,
           modelSelection: thread.modelSelection,
@@ -648,8 +668,12 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           ...(thread.activePromptSkills !== undefined
             ? { activePromptSkills: thread.activePromptSkills }
             : {}),
-          contextPolicy: thread.contextPolicy ?? null,
-          contextPolicyState,
+          ...(policyThread === undefined || contextPolicyState === undefined
+            ? {}
+            : {
+                contextPolicy: policyThread.contextPolicy ?? null,
+                contextPolicyState,
+              }),
         };
       }),
     ),

@@ -2116,7 +2116,8 @@ it.effect(
         },
       });
 
-      // Subagent projections expose editable: false.
+      // Native subagent projections suppress app-level policy fields even when copied from parent;
+      // app-owned subagents ignore copied parent overrides and resolve against their destination project.
       const parentProjection = yield* ThreadManagement.ThreadManagementService.pipe(
         Effect.flatMap((threads) => threads.getThreadProjection(targetId)),
       );
@@ -2132,6 +2133,35 @@ it.effect(
         createdBy: "agent",
         creationSource: "provider",
       });
+      const appSubagentId = ThreadId.make("thread:context-policy-app-subagent");
+      const appSubagentThread = makeSubagentChildThread({
+        parentThread: parentProjection.thread,
+        childThreadId: appSubagentId,
+        parentNodeId: NodeId.make("node:cp-read-app-subagent"),
+        activeProviderThreadId: null,
+        providerInstanceId: nativeId,
+        modelSelection: selection,
+        title: "App subagent",
+        now,
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const baselineAppSubagentId = ThreadId.make("thread:context-policy-app-subagent-baseline");
+      const baselineAppSubagentThread = {
+        ...makeSubagentChildThread({
+          parentThread: parentProjection.thread,
+          childThreadId: baselineAppSubagentId,
+          parentNodeId: NodeId.make("node:cp-read-app-subagent-baseline"),
+          activeProviderThreadId: null,
+          providerInstanceId: nativeId,
+          modelSelection: selection,
+          title: "App subagent in baseline project",
+          now,
+          createdBy: "agent",
+          creationSource: "mcp",
+        }),
+        projectId: ProjectId.make("project:context-policy-baseline-dest"),
+      };
       yield* eventSink.write({
         events: [
           {
@@ -2142,12 +2172,57 @@ it.effect(
             occurredAt: now,
             payload: subagentThread,
           },
+          {
+            id: EventId.make("cp-read-app-subagent-created"),
+            type: "thread.created",
+            threadId: appSubagentId,
+            providerInstanceId: nativeId,
+            occurredAt: now,
+            payload: appSubagentThread,
+          },
+          {
+            id: EventId.make("cp-read-app-subagent-baseline-created"),
+            type: "thread.created",
+            threadId: baselineAppSubagentId,
+            providerInstanceId: nativeId,
+            occurredAt: now,
+            payload: baselineAppSubagentThread,
+          },
         ],
       });
       const subagentRead = yield* read(subagentId);
-      expect(subagentRead.structuredContent).toMatchObject({
+      expect(subagentRead.structuredContent).toEqual({
         threadId: subagentId,
-        contextPolicyState: { editable: false },
+        modelSelection: selection,
+        runtimeMode: "auto",
+        interactionMode: "default",
+      });
+      const appSubagentRead = yield* read(appSubagentId);
+      expect(appSubagentRead.structuredContent).toMatchObject({
+        threadId: appSubagentId,
+        contextPolicy: null,
+        contextPolicyState: {
+          effectiveSource: "project",
+          effectivePolicy: projectPolicy,
+          projectPolicy,
+          projectRevision,
+          threadRevision: null,
+          editable: false,
+          effectiveStatus: { status: "pending", reason: "unknownWindow" },
+        },
+      });
+      const baselineAppSubagentRead = yield* read(baselineAppSubagentId);
+      expect(baselineAppSubagentRead.structuredContent).toMatchObject({
+        threadId: baselineAppSubagentId,
+        contextPolicy: null,
+        contextPolicyState: {
+          effectiveSource: "baseline",
+          effectivePolicy: null,
+          projectPolicy: null,
+          threadRevision: null,
+          editable: false,
+          effectiveStatus: { status: "defaults" },
+        },
       });
 
       // Legacy peer read response without contextPolicy fields still decodes cleanly.
