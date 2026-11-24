@@ -1229,14 +1229,29 @@ export const layer: Layer.Layer<
           attemptId: input.attempt.id,
           providerThreadId: input.providerThread.id,
         };
-        if (input.piDurableDelivery?.frozen !== undefined) {
+        const durableDelivery = input.piDurableDelivery;
+        let deliveryAuthorized = false;
+        if (durableDelivery !== undefined) {
           const previous = durableConsumers.get(input.attempt.id);
           if (previous !== undefined) yield* Fiber.interrupt(previous);
         }
+        const subscribe =
+          (durableDelivery === undefined
+            ? undefined
+            : input.session.subscribePiDurableEvents?.(routeIdentity)) ??
+          input.session.subscribeEvents ??
+          Effect.succeed({ events: input.session.events, close: Effect.void });
         const eventSubscription =
-          input.session.subscribeEvents === undefined
-            ? { events: input.session.events, close: Effect.void }
-            : yield* input.session.subscribeEvents;
+          durableDelivery === undefined
+            ? yield* subscribe
+            : yield* Effect.acquireRelease(
+                Effect.gen(function* () {
+                  const subscription = yield* subscribe;
+                  return { ...subscription, close: yield* Effect.cached(subscription.close) };
+                }),
+                (subscription) =>
+                  Effect.suspend(() => (deliveryAuthorized ? Effect.void : subscription.close)),
+              );
         const inheritedBackgroundTurnItems = yield* (
           input.loadInheritedBackgroundTurnItems?.() ?? Effect.succeed([])
         ).pipe(
@@ -2019,7 +2034,14 @@ export const layer: Layer.Layer<
         const processEvent = Effect.fnUntraced(function* (event: Stream.Success<typeof events>) {
           if (event.type === "idle_flush") return yield* flushIdleAssistantText(event.at);
           if (event.type !== "pi_durable.unit") return yield* ingestEvent(yield* routeEvent(event));
-          if (event.runId !== input.run.id || event.attemptId !== input.attempt.id) return;
+          if (
+            event.threadId !== input.run.threadId ||
+            event.runId !== input.run.id ||
+            event.attemptId !== input.attempt.id
+          ) {
+            event.acknowledge("conflict");
+            return;
+          }
           const touched = new Set<ThreadId>([input.run.threadId]);
           for (const item of event.events) {
             if (item.type === "app_thread.created") touched.add(item.appThread.id);
@@ -2082,7 +2104,7 @@ export const layer: Layer.Layer<
                   ),
                 ),
               );
-        const providerEventFiber = yield* ingestion.pipe(
+        const consumeEvents = ingestion.pipe(
           Effect.ensuring(closeIdleFlush),
           Effect.mapError((cause) => new RunExecutionIngestError({ runId: input.run.id, cause })),
           Effect.flatMap(() =>
@@ -2283,9 +2305,14 @@ export const layer: Layer.Layer<
           ),
           Effect.ensuring(endPreviewActivity),
           Effect.ensuring(eventSubscription.close),
-          Effect.forkDetach,
         );
-        if (input.piDurableDelivery !== undefined) {
+        const providerEventFiber =
+          durableDelivery === undefined
+            ? yield* consumeEvents.pipe(Effect.forkDetach)
+            : yield* Effect.acquireRelease(consumeEvents.pipe(Effect.forkIn(scope)), (fiber) =>
+                Effect.suspend(() => (deliveryAuthorized ? Effect.void : Fiber.interrupt(fiber))),
+              );
+        if (durableDelivery !== undefined) {
           durableConsumers.set(input.attempt.id, providerEventFiber);
           yield* Fiber.await(providerEventFiber).pipe(
             Effect.tap(() =>
@@ -2341,10 +2368,21 @@ export const layer: Layer.Layer<
           ...(input.deliveryRequestId === undefined
             ? {}
             : { deliveryRequestId: input.deliveryRequestId }),
-          ...(input.piDurableDelivery === undefined
+          ...(durableDelivery === undefined
             ? {}
             : {
-                piDurableDelivery: input.piDurableDelivery,
+                piDurableDelivery: {
+                  ...durableDelivery,
+                  authorize: (...args: Parameters<typeof durableDelivery.authorize>) =>
+                    durableDelivery.authorize(...args).pipe(
+                      Effect.tap(() =>
+                        Effect.sync(() => {
+                          deliveryAuthorized = true;
+                        }),
+                      ),
+                      Effect.uninterruptible,
+                    ),
+                },
                 piDurableCheckpointScopeId: input.checkpointScope.id,
               }),
           providerThread: input.providerThread,
@@ -2463,7 +2501,7 @@ export const layer: Layer.Layer<
                 ),
           ),
         );
-      }),
+      }, Effect.scoped),
     } satisfies RunExecutionServiceV2Shape);
   }),
 );

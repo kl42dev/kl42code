@@ -445,6 +445,7 @@ export const makePiDurableSessionRuntime = Object.assign(
         return;
       }
       if (durable.blocked === true) throw new HostError({ code: "resume-required" });
+      if (closing || feed.peer.isClosed()) throw new HostError({ code: "closed" });
       const owner = recoveryOwner(feed.peer);
       if (
         owner?.epoch !== durable.owner.epoch ||
@@ -492,12 +493,15 @@ export const makePiDurableSessionRuntime = Object.assign(
         events: rows,
         acknowledge: ack.resolve,
       } satisfies Core.ProviderAdapterV2PiDurableUnit;
-      if (!Queue.offerUnsafe(events, unit)) throw new HostError({ code: "closed" });
       const waiting = { peer: feed.peer, cancel: () => ack.resolve("conflict") };
       pendingAck = waiting;
-      const committed = await ack.promise.finally(() => {
+      let committed: Awaited<typeof ack.promise>;
+      try {
+        if (!Queue.offerUnsafe(events, unit)) throw new HostError({ code: "closed" });
+        committed = await ack.promise;
+      } finally {
         if (pendingAck === waiting) pendingAck = undefined;
-      });
+      }
       if (committed === "conflict") {
         durable.blocked = true;
         turn.uncertain = true;
@@ -989,13 +993,17 @@ export const makePiDurableSessionRuntime = Object.assign(
       }
     }
     yield* Effect.addFinalizer(() =>
-      lane.withPermits(1)(
-        Effect.sync(() => {
-          closing = true;
-        }).pipe(
-          Effect.andThen(hostRequest(releaseCurrent)),
-          Effect.ignore,
-          Effect.ensuring(Queue.shutdown(events)),
+      Effect.sync(() => {
+        closing = true;
+        pendingAck?.cancel();
+      }).pipe(
+        Effect.andThen(
+          lane.withPermits(1)(
+            hostRequest(releaseCurrent).pipe(
+              Effect.ignore,
+              Effect.ensuring(Queue.shutdown(events)),
+            ),
+          ),
         ),
       ),
     );

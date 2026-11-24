@@ -844,6 +844,22 @@ export const layerWithOptions = (
         Queue.Queue<ProviderSessionEventSignal, Cause.Done>,
         Effect.Effect<void>
       >();
+      type DurableRecipient = Pick<
+        ProviderAdapter.ProviderAdapterV2PiDurableUnit,
+        "threadId" | "runId" | "attemptId"
+      >;
+      const durableSubscribers = new WeakMap<
+        Queue.Queue<ProviderSessionEventSignal, Cause.Done>,
+        { readonly target: DurableRecipient; readonly closed: Deferred.Deferred<void> }
+      >();
+      const abandonDurableSubscription = (
+        queue: Queue.Queue<ProviderSessionEventSignal, Cause.Done>,
+      ) => {
+        const recipient = durableSubscribers.get(queue);
+        if (recipient === undefined) return;
+        durableSubscribers.delete(queue);
+        Deferred.doneUnsafe(recipient.closed, Effect.void);
+      };
 
       const publishToSubscribers = (
         subscribers: Ref.Ref<
@@ -877,6 +893,7 @@ export const layerWithOptions = (
         yield* Effect.forEach(
           subscribers.values(),
           (queue) => {
+            abandonDurableSubscription(queue);
             subscriberReleaseCleanup.set(queue, afterDrain);
             return Queue.offer(queue, {
               type: "failure",
@@ -895,7 +912,10 @@ export const layerWithOptions = (
           const subscribers = yield* Ref.getAndSet(entry.eventSubscribers, new Map());
           yield* Effect.forEach(
             subscribers.values(),
-            (queue) => Queue.clear(queue).pipe(Effect.andThen(Queue.interrupt(queue))),
+            (queue) => {
+              abandonDurableSubscription(queue);
+              return Queue.clear(queue).pipe(Effect.andThen(Queue.interrupt(queue)));
+            },
             { discard: true },
           );
         },
@@ -911,6 +931,7 @@ export const layerWithOptions = (
         yield* Effect.forEach(
           subscribers.values(),
           (queue) => {
+            abandonDurableSubscription(queue);
             subscriberReleaseCleanup.set(queue, afterDrain);
             return Queue.end(queue);
           },
@@ -2528,15 +2549,19 @@ export const layerWithOptions = (
           subscribers: Ref.Ref<
             ReadonlyMap<number, Queue.Queue<ProviderSessionEventSignal, Cause.Done>>
           >,
+          target?: DurableRecipient,
         ): Effect.fn.Return<ProviderAdapter.ProviderAdapterV2EventSubscription> {
           const queue = yield* Queue.unbounded<ProviderSessionEventSignal, Cause.Done>();
+          if (target !== undefined) {
+            durableSubscribers.set(queue, { target, closed: yield* Deferred.make<void>() });
+          }
           const subscriberId = yield* Ref.getAndUpdate(nextSubscriberId, (value) => value + 1);
           yield* Ref.update(subscribers, (current) => {
             const updated = new Map(current);
             updated.set(subscriberId, queue);
             return updated;
           });
-          const close = Ref.modify(subscribers, (current) => {
+          const unsubscribe = Ref.modify(subscribers, (current) => {
             if (!current.has(subscriberId)) {
               return [false, current] as const;
             }
@@ -2558,6 +2583,12 @@ export const layerWithOptions = (
               }),
             ),
           );
+          const close =
+            target === undefined
+              ? unsubscribe
+              : Effect.sync(() => abandonDurableSubscription(queue)).pipe(
+                  Effect.andThen(unsubscribe),
+                );
           const events = Stream.fromQueue(queue).pipe(
             Stream.mapEffect((signal) =>
               signal.type === "event"
@@ -2609,6 +2640,12 @@ export const layerWithOptions = (
             return runtime.providerSession;
           },
           subscribeEvents,
+          ...(runtime.driver === "piDurable"
+            ? {
+                subscribePiDurableEvents: (target) =>
+                  makeEventSubscription(eventSubscribers, target),
+              }
+            : {}),
           events: Stream.unwrap(
             subscribeEvents.pipe(Effect.map((subscription) => subscription.events)),
           ),
@@ -3151,35 +3188,47 @@ export const layerWithOptions = (
               return Effect.void;
             }
             if (nativeEvent.type === "pi_durable.unit") {
+              const settled = Deferred.makeUnsafe<"committed" | "duplicate" | "conflict">();
+              const acknowledge: typeof nativeEvent.acknowledge = (result) => {
+                if (Deferred.doneUnsafe(settled, Effect.succeed(result)))
+                  nativeEvent.acknowledge(result);
+              };
               return Effect.gen(function* () {
-                if ((yield* Ref.get(entry.eventSubscribers)).size === 0) {
-                  nativeEvent.acknowledge("conflict");
+                for (const queue of (yield* Ref.get(entry.eventSubscribers)).values()) {
+                  const recipient = durableSubscribers.get(queue);
+                  if (
+                    recipient === undefined ||
+                    recipient.target.threadId !== nativeEvent.threadId ||
+                    recipient.target.runId !== nativeEvent.runId ||
+                    recipient.target.attemptId !== nativeEvent.attemptId
+                  )
+                    continue;
+                  yield* Queue.offer(queue, {
+                    type: "event",
+                    event: { ...nativeEvent, acknowledge },
+                  }).pipe(
+                    Effect.flatMap((offered) => (offered ? Deferred.await(settled) : Effect.void)),
+                    Effect.raceFirst(Deferred.await(recipient.closed)),
+                    Effect.ensuring(Effect.sync(() => acknowledge("conflict"))),
+                  );
+                  if ((yield* Deferred.await(settled)) !== "committed") return;
+                  const terminal = nativeEvent.events.find((item) => item.type === "turn.terminal");
+                  yield* observeActivity(
+                    entry.runtime.providerSessionId,
+                    terminal === undefined
+                      ? touchActivity(entry.runtime.providerSessionId, { providerActivity: true })
+                      : markIdle(
+                          entry.runtime.providerSessionId,
+                          terminal.providerThreadId,
+                          terminal.runOrdinal,
+                        ),
+                  );
                   return;
                 }
-                const settled = yield* Deferred.make<"committed" | "duplicate" | "conflict">();
-                yield* publishToSubscribers(entry.eventSubscribers, {
-                  type: "event",
-                  event: {
-                    ...nativeEvent,
-                    acknowledge: (result) => {
-                      nativeEvent.acknowledge(result);
-                      Deferred.doneUnsafe(settled, Effect.succeed(result));
-                    },
-                  },
-                });
-                if ((yield* Deferred.await(settled)) !== "committed") return;
-                const terminal = nativeEvent.events.find((item) => item.type === "turn.terminal");
-                yield* observeActivity(
-                  entry.runtime.providerSessionId,
-                  terminal === undefined
-                    ? touchActivity(entry.runtime.providerSessionId, { providerActivity: true })
-                    : markIdle(
-                        entry.runtime.providerSessionId,
-                        terminal.providerThreadId,
-                        terminal.runOrdinal,
-                      ),
-                );
-              }).pipe(Effect.raceFirst(Deferred.await(sessionClosed)));
+              }).pipe(
+                Effect.raceFirst(Deferred.await(sessionClosed)),
+                Effect.ensuring(Effect.sync(() => acknowledge("conflict"))),
+              );
             }
             // Live output bypasses persistence and subscribers so floods cannot delay domain events.
             if (nativeEvent.type === "command_output.delta") {
