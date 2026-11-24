@@ -2472,7 +2472,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         if (
           adapterOptions.compatibility !== undefined ||
           library !== undefined ||
-          adapterOptions.isContextPolicyVersionVerified !== undefined ||
           verifiedContextPolicyVersions.size > 0
         ) {
           yield* ensureInitialized;
@@ -8983,7 +8982,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           resumeThread: Effect.fn("CodexAdapterV2.resumeThread")(
             function* (threadInput) {
               const nativeThreadId = yield* getNativeThreadId(threadInput.providerThread);
-              yield* ensureInitialized;
               const appThreadId = threadInput.threadId ?? threadInput.providerThread.appThreadId;
               const closing = nativeContextPolicyVerified
                 ? threadClosings.get(nativeThreadId)
@@ -9102,10 +9100,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               yield* releaseGoalUpdates(nativeThreadId);
               return rootProviderThreads.get(nativeThreadId) ?? resumed;
             },
-            (effect, threadInput) =>
-              withContextPolicyLock(
-                effect,
-                threadInput.providerThread.nativeThreadRef?.nativeId,
+            (effect, threadInput) => {
+              const nativeThreadId = threadInput.providerThread.nativeThreadRef?.nativeId;
+              return (
+                nativeThreadId == null
+                  ? effect
+                  : ensureInitialized.pipe(
+                      Effect.andThen(withContextPolicyLock(effect, nativeThreadId)),
+                    )
               ).pipe(
                 Effect.mapError((cause) =>
                   cause._tag === "ProviderAdapterThreadInUseError"
@@ -9124,7 +9126,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                           cause,
                         }),
                 ),
-              ),
+              );
+            },
           ),
           compactThread: Effect.fn("CodexAdapterV2.compactThread")(
             function* (turnInput) {

@@ -2691,19 +2691,21 @@ describe("CodexAdapterV2 native thread context policy", () => {
     "applies context policy on resumeThread and guards reload during MCP reads on a fresh session",
     () =>
       Effect.gen(function* () {
-        const fixture = yield* openFixture();
         const now = yield* DateTime.now;
-        const appThreadId = ThreadId.make("context-policy-fresh-resume");
-        const existing: OrchestrationV2ProviderThread = {
-          id: ProviderThreadId.make("provider-thread:codex:fresh-resume"),
+        const makeExisting = (
+          providerSessionId: ProviderSessionId,
+          appThreadId: ThreadId,
+          idSuffix: string,
+        ): OrchestrationV2ProviderThread => ({
+          id: ProviderThreadId.make(`provider-thread:codex:${idSuffix}`),
           driver: CodexAdapterV2.CODEX_DRIVER_KIND,
           providerInstanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
-          providerSessionId: fixture.runtime.providerSessionId,
+          providerSessionId,
           appThreadId,
           ownerNodeId: null,
           nativeThreadRef: {
             driver: CodexAdapterV2.CODEX_DRIVER_KIND,
-            nativeId: "existing-unloaded-native",
+            nativeId: `existing-unloaded-${idSuffix}`,
             strength: "strong",
           },
           nativeConversationHeadRef: null,
@@ -2714,7 +2716,16 @@ describe("CodexAdapterV2 native thread context policy", () => {
           forkedFrom: null,
           createdAt: now,
           updatedAt: now,
-        };
+        });
+
+        // Session 1: resumeThread is the first call on an uninitialized session.
+        const fixture = yield* openFixture();
+        assert.lengthOf(fixture.requests, 0);
+        const existing = makeExisting(
+          fixture.runtime.providerSessionId,
+          ThreadId.make("context-policy-fresh-resume"),
+          "fresh-resume",
+        );
         const initial = admitted("resume-first", threshold(30_000), 200_000);
         const resumed = yield* fixture.runtime.resumeThread({
           providerThread: existing,
@@ -2722,32 +2733,55 @@ describe("CodexAdapterV2 native thread context policy", () => {
           runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
           contextPolicy: initial,
         });
+        assert.equal(fixture.requests[0]?.method, "initialize");
         assert.equal(fixture.nativeLimit(resumed), 30_000);
         assert.deepEqual(resumed.contextPolicyBinding?.result, {
           status: "applied",
           target: { mode: "threshold", atTokens: 30_000 },
         });
 
-        const heldRead = yield* fixture.holdResourceRead;
-        const reading = yield* fixture.runtime
+        // Session 2: mcpApps.readResource is the first call on a fresh uninitialized session.
+        const mcpFixture = yield* openFixture();
+        assert.lengthOf(mcpFixture.requests, 0);
+        const mcpExisting = makeExisting(
+          mcpFixture.runtime.providerSessionId,
+          ThreadId.make("context-policy-fresh-mcp"),
+          "fresh-mcp",
+        );
+        const heldNotFound = yield* mcpFixture.holdResourceNotFound;
+        const reading = yield* mcpFixture.runtime
           .mcpApps!.readResource({
-            providerThread: resumed,
+            providerThread: mcpExisting,
             server: "example",
             uri: "fixture:resource",
           })
           .pipe(Effect.forkChild({ startImmediately: true }));
-        yield* heldRead.requested;
-        const duringRead = yield* fixture.send(
-          resumed,
+        yield* heldNotFound.requested;
+        assert.equal(mcpFixture.requests[0]?.method, "initialize");
+
+        const mcpResumed = yield* mcpFixture.runtime.resumeThread({
+          providerThread: mcpExisting,
+          modelSelection: CODEX_TEST_MODEL_SELECTION,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          contextPolicy: initial,
+        });
+        assert.equal(mcpFixture.nativeLimit(mcpResumed), 30_000);
+
+        const duringRead = yield* mcpFixture.send(
+          mcpResumed,
           admitted("changed-during-read", threshold(60_000), 200_000),
         );
         assert.deepEqual(duringRead.at(-1)?.contextPolicyBinding?.result, {
           status: "pending",
           reason: "safeSession",
         });
-        assert.equal(fixture.nativeLimit(resumed), 30_000);
-        yield* heldRead.complete;
+        assert.equal(mcpFixture.nativeLimit(mcpResumed), 30_000);
+        yield* heldNotFound.complete;
         yield* Fiber.join(reading);
+        assert.lengthOf(
+          mcpFixture.requests.filter(({ method }) => method === "thread/resume"),
+          1,
+        );
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
