@@ -26,6 +26,7 @@ import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -46,7 +47,6 @@ import {
   EnvironmentId,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   PullRequestState,
-  ThreadContextPolicy,
   ThreadId,
 } from "@t3tools/contracts";
 import { projectComposerContextForProvider } from "@t3tools/shared/composerContextReferences";
@@ -202,7 +202,8 @@ const McpToolUseCallWithAlternatives = Schema.Struct({
 });
 const McpToolUseExpectedCall = Schema.Struct({
   ...McpToolUseCallWithAlternatives.fields,
-  success: Schema.optional(Schema.Literal(true)),
+  success: Schema.optional(Schema.Boolean),
+  output: Schema.optional(Schema.Unknown),
 });
 type McpToolUseCall = typeof McpToolUseExpectedCall.Type;
 
@@ -221,6 +222,7 @@ const McpToolUseAlternative = Schema.Struct({
   ...McpToolUseCallsExpect.fields,
   textMust: Schema.optional(Schema.Array(Schema.String)),
   finalTextMust: Schema.optional(Schema.Array(Schema.String)),
+  finalTextMustNot: Schema.optional(Schema.Array(Schema.String)),
 });
 
 const McpToolUseExpect = Schema.Struct({
@@ -251,6 +253,8 @@ const McpToolUseExpect = Schema.Struct({
   textMustNot: Schema.optional(Schema.Array(Schema.String)),
   /** Case-sensitive regexes on the final answer: the last response's text, once the turn ended. */
   finalTextMust: Schema.optional(Schema.Array(Schema.String)),
+  /** Case-sensitive regexes that must not match the final answer once the turn ended. */
+  finalTextMustNot: Schema.optional(Schema.Array(Schema.String)),
   /** Each entry matches a PR URL linked at the end, as `args` values match. */
   linked: Schema.optional(Schema.Array(Schema.String)),
   /** The PR numbers linked at the end, exactly. */
@@ -505,13 +509,47 @@ const t3SourceTools: ReadonlyArray<Tool.Any> = [
   HtmlToolkit,
   MessageToolkit,
 ].flatMap((toolkit): ReadonlyArray<Tool.Any> => Object.values(toolkit.tools));
+const advertisedArgumentsOnly = (tool: Tool.Any) => {
+  const { properties } = advertisedJsonSchema(tool);
+  const accepted = new Set(isRecord(properties) ? Object.keys(properties) : []);
+  const acceptedText = [...accepted].join(", ") || "none";
+  return Schema.Record(Schema.String, Schema.Unknown).check(
+    Schema.makeFilter((input) => {
+      const unknown = Object.keys(input).filter((key) => !accepted.has(key));
+      if (unknown.length === 0) return undefined;
+      const named = unknown.slice(0, 5).map((key) => JSON.stringify(key.slice(0, 64)));
+      const more =
+        unknown.length > named.length ? ` and ${unknown.length - named.length} more` : "";
+      return `Unknown argument${unknown.length === 1 ? "" : "s"} ${named.join(", ")}${more}. Accepted arguments: ${acceptedText}.`;
+    }),
+  );
+};
+const omitUndefinedEntries = <T extends Record<string, unknown>>(value: T): T =>
+  Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined)) as T;
+const configureTool = ThreadToolkit.tools.t3_thread_configure;
+const configureInputSchema = advertisedArgumentsOnly(configureTool).pipe(
+  Schema.decodeTo(Schema.toCodecJson(configureTool.parametersSchema)),
+);
+const decodeConfigureInputExit = (input: unknown) =>
+  Exit.map(Schema.decodeUnknownExit(configureInputSchema)(input), (value) =>
+    omitUndefinedEntries(value as Record<string, unknown>),
+  );
+const decodeConfigureInputOption = (input: unknown) =>
+  Option.map(Schema.decodeUnknownOption(configureInputSchema)(input), (value) =>
+    omitUndefinedEntries(value as Record<string, unknown>),
+  );
+
 // McpHttpServer decodes arguments with each tool's JSON codec, which drops undeclared keys.
+// For t3_thread_configure, keep the real advertised top-level argument check so Codex's
+// normalization does not silently strip misspelled top-level arguments before answerToolCall.
 const t3InputDecoders = new Map(
   t3SourceTools.map((tool) => [
     tool.name,
-    Schema.decodeUnknownOption(
-      Schema.toCodecJson(tool.parametersSchema as Schema.Codec<unknown, unknown>),
-    ),
+    tool.name === configureTool.name
+      ? decodeConfigureInputOption
+      : Schema.decodeUnknownOption(
+          Schema.toCodecJson(tool.parametersSchema as Schema.Codec<unknown, unknown>),
+        ),
   ]),
 );
 const t3Tools: ReadonlyArray<ApiTool> = t3SourceTools.map((tool) => ({
@@ -2242,7 +2280,104 @@ const productRefusal = (sample: Sample, name: string, input: Readonly<Record<str
   return undefined;
 };
 
-const isThreadContextPolicy = Schema.is(ThreadContextPolicy);
+const localEnvironmentIds = (sample: Sample): ReadonlySet<string> => {
+  const linksMock = sample.testCase.setup.mocks?.t3_environment_links;
+  const ids = new Set<string>([EVAL_ENVIRONMENT_ID]);
+  if (isRecord(linksMock) && typeof linksMock.environmentId === "string") {
+    ids.add(linksMock.environmentId);
+  }
+  return ids;
+};
+
+const knownRemoteEnvironmentIds = (
+  sample: Sample,
+  targets: ReadonlyArray<Readonly<Record<string, unknown>>>,
+): ReadonlySet<string> => {
+  const ids = new Set<string>();
+  const linksMock = sample.testCase.setup.mocks?.t3_environment_links;
+  if (isRecord(linksMock) && Array.isArray(linksMock.links)) {
+    for (const link of linksMock.links) {
+      if (isRecord(link) && typeof link.environmentId === "string") ids.add(link.environmentId);
+    }
+  }
+  for (const target of targets) {
+    if (typeof target.environmentId === "string") ids.add(target.environmentId);
+  }
+  return ids;
+};
+
+const resolveConfigureMock = (
+  sample: Sample,
+  rawMock: unknown,
+  input: Readonly<Record<string, unknown>>,
+  isWrite: boolean,
+): unknown => {
+  if (!isRecord(rawMock)) return rawMock;
+  const localIds = localEnvironmentIds(sample);
+  const rawEnv = typeof input.environmentId === "string" ? input.environmentId : null;
+  const requestedEnv = rawEnv === null || localIds.has(rawEnv) ? null : rawEnv;
+  const requestedThreadId = typeof input.threadId === "string" ? input.threadId : null;
+
+  const pickReadWrite = (entry: Readonly<Record<string, unknown>>) =>
+    "$read" in entry || "$write" in entry ? (isWrite ? entry.$write : entry.$read) : entry;
+
+  if (Array.isArray(rawMock.$targets)) {
+    const entries = rawMock.$targets.filter(isRecord);
+    const match = entries.find((entry) => {
+      const entryEnv =
+        typeof entry.environmentId === "string" && !localIds.has(entry.environmentId)
+          ? entry.environmentId
+          : null;
+      if (entryEnv !== requestedEnv) return false;
+      const entryThreadId = typeof entry.threadId === "string" ? entry.threadId : null;
+      if (entryThreadId === null) return true;
+      return requestedEnv === null
+        ? requestedThreadId === null || requestedThreadId === entryThreadId
+        : requestedThreadId === entryThreadId;
+    });
+    if (match !== undefined) return pickReadWrite(match);
+    if (requestedEnv === null) {
+      const hasLocalTarget = entries.some(
+        (entry) =>
+          entry.environmentId === null ||
+          entry.environmentId === undefined ||
+          (typeof entry.environmentId === "string" && localIds.has(entry.environmentId)),
+      );
+      return hasLocalTarget
+        ? {
+            $error: JSON.stringify({
+              code: "thread_not_found",
+              message: "The thread was not found.",
+            }),
+          }
+        : undefined;
+    }
+    return knownRemoteEnvironmentIds(sample, entries).has(requestedEnv)
+      ? {
+          $error: JSON.stringify({
+            code: "thread_not_found",
+            message: "The thread was not found.",
+          }),
+        }
+      : {
+          $error: JSON.stringify({
+            code: "invalid_request",
+            message: "The linked environment was not found.",
+          }),
+        };
+  }
+
+  if (isRecord(rawMock.$target)) {
+    return resolveConfigureMock(
+      sample,
+      { $targets: [{ ...rawMock.$target, $read: rawMock.$read, $write: rawMock.$write }] },
+      input,
+      isWrite,
+    );
+  }
+
+  return pickReadWrite(rawMock);
+};
 
 export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(function* (
   sample: Sample,
@@ -2292,14 +2427,35 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
       '`fields` values are saved as files. Leave out `value` and `delivery: "secretRef"`.',
     );
   }
-  if (name === "t3_thread_configure" && input.contextPolicy !== undefined) {
-    if (input.modelSelection !== undefined || input.activePromptSkills !== undefined) {
+  if (name === "t3_thread_configure") {
+    const decoded = decodeConfigureInputExit(input);
+    if (Exit.isFailure(decoded)) {
+      return failed(Cause.pretty(decoded.cause));
+    }
+    input = decoded.value as Readonly<Record<string, unknown>>;
+    if (
+      input.contextPolicy !== undefined &&
+      (input.modelSelection !== undefined || input.activePromptSkills !== undefined)
+    ) {
       return failed(
         "Set `contextPolicy` in its own `t3_thread_configure` call, separate from `modelSelection` and `activePromptSkills`.",
       );
     }
-    if (input.contextPolicy !== null && !isThreadContextPolicy(input.contextPolicy)) {
-      return failed("Invalid `contextPolicy`.");
+    const rawEnv = typeof input.environmentId === "string" ? input.environmentId : null;
+    if (
+      rawEnv !== null &&
+      !localEnvironmentIds(sample).has(rawEnv) &&
+      typeof input.threadId !== "string"
+    ) {
+      return failed(
+        valueText({
+          code: "target_required",
+          message:
+            input.contextPolicy !== undefined
+              ? "Pass `threadId` when editing `contextPolicy` on a linked environment."
+              : "Pass `threadId` when targeting a linked environment.",
+        }),
+      );
     }
   }
   const rawMock = nextMock(sample, name, testCase.setup.mocks?.[name]);
@@ -2309,12 +2465,8 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
       input.activePromptSkills !== undefined ||
       input.contextPolicy !== undefined);
   const mock =
-    name === "t3_thread_configure" &&
-    isRecord(rawMock) &&
-    ("$read" in rawMock || "$write" in rawMock)
-      ? isConfigureWrite
-        ? rawMock.$write
-        : rawMock.$read
+    name === "t3_thread_configure"
+      ? resolveConfigureMock(sample, rawMock, input, isConfigureWrite)
       : rawMock;
   if (isT3Name(call.name) && PREVIEW_TOOLS.has(name)) {
     if (testCase.setup.world?.browserAgentAccess === false)
@@ -2552,11 +2704,12 @@ export const gradeSample = (
   // `tool` may list alternatives, as in "link_pull_request|watch_pull_request"; counts add up.
   const count = (tool: string) =>
     calls.filter((call) => tool.split("|").includes(call.tool)).length;
-  const found = ({ tool, args = {}, argsAnyOf, success }: McpToolUseCall, among = calls) =>
+  const found = ({ tool, args = {}, argsAnyOf, success, output }: McpToolUseCall, among = calls) =>
     among.some(
       (call) =>
         tool.split("|").includes(call.tool) &&
-        (success === undefined || call.failed === false) &&
+        (success === undefined || (success ? call.failed === false : call.failed === true)) &&
+        (output === undefined || matches(output, call.output)) &&
         matches(args, call.input) &&
         (argsAnyOf === undefined ||
           argsAnyOf.some((alternative) => matches(alternative, call.input))),
@@ -2638,6 +2791,8 @@ export const gradeSample = (
   for (const p of expect.textMustNot ?? []) add(`textMustNot /${p}/`, !test(p, run.text));
   for (const p of expect.finalTextMust ?? [])
     add(`finalTextMust /${p}/`, run.stopReason === "end_turn" && test(p, run.finalText ?? ""));
+  for (const p of expect.finalTextMustNot ?? [])
+    add(`finalTextMustNot /${p}/`, run.stopReason === "end_turn" && !test(p, run.finalText ?? ""));
   const isLinked = (url: string) => (run.linked ?? []).some((at) => matches(url, at));
   for (const url of expect.linked ?? []) add(`linked ${url}`, isLinked(url));
   if (expect.linkedNumbers !== undefined) {
