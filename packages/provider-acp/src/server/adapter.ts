@@ -2499,6 +2499,26 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           readonly initialModelId: string | undefined;
         } | null>(null);
         let contextPolicySampleOrdinal = 0;
+        const MAX_ACP_SESSION_CACHE_ENTRIES = 16;
+        const putBoundedSessionEntry = <V extends { readonly generation: number }>(
+          current: ReadonlyMap<string, V>,
+          sessionId: string,
+          entry: V,
+        ): Map<string, V> => {
+          const updated = new Map<string, V>();
+          for (const [id, existing] of current) {
+            if (id !== sessionId && existing.generation === entry.generation) {
+              updated.set(id, existing);
+            }
+          }
+          updated.set(sessionId, entry);
+          while (updated.size > MAX_ACP_SESSION_CACHE_ENTRIES) {
+            const oldest = updated.keys().next().value;
+            if (oldest === undefined) break;
+            updated.delete(oldest);
+          }
+          return updated;
+        };
         const readContextUsageForSession = Effect.fnUntraced(function* (sessionId: string) {
           const generation = yield* Ref.get(runtimeCallbackGeneration);
           const entry = (yield* Ref.get(contextUsageBySessionId)).get(sessionId);
@@ -2509,17 +2529,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           usage: ThreadTokenUsageSnapshot,
         ) {
           const generation = yield* Ref.get(runtimeCallbackGeneration);
-          yield* Ref.update(contextUsageBySessionId, (current) => {
-            const updated = new Map<
-              string,
-              { readonly generation: number; readonly usage: ThreadTokenUsageSnapshot }
-            >();
-            for (const [id, entry] of current) {
-              if (entry.generation === generation) updated.set(id, entry);
-            }
-            updated.set(sessionId, { generation, usage });
-            return updated;
-          });
+          yield* Ref.update(contextUsageBySessionId, (current) =>
+            putBoundedSessionEntry(current, sessionId, { generation, usage }),
+          );
         });
         const deleteContextUsageForSession = Effect.fnUntraced(function* (sessionId: string) {
           const generation = yield* Ref.get(runtimeCallbackGeneration);
@@ -2555,20 +2567,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   ...providerThread,
                   contextUsage: stripAcpContextPolicyMeasurement(providerThread.contextUsage),
                 };
-          yield* Ref.update(providerThreadByNativeSessionId, (current) => {
-            const updated = new Map<
-              string,
-              {
-                readonly generation: number;
-                readonly providerThread: OrchestrationV2ProviderThread;
-              }
-            >();
-            for (const [id, entry] of current) {
-              if (entry.generation === generation) updated.set(id, entry);
-            }
-            updated.set(sessionId, { generation, providerThread: cachedProviderThread });
-            return updated;
-          });
+          yield* Ref.update(providerThreadByNativeSessionId, (current) =>
+            putBoundedSessionEntry(current, sessionId, {
+              generation,
+              providerThread: cachedProviderThread,
+            }),
+          );
         });
         const clearContextPolicyRuntimeState = Effect.gen(function* () {
           yield* SubscriptionRef.set(advertisedCommandNames, new Map());
@@ -2591,11 +2595,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           readonly appliedModel?: string | undefined;
           readonly previousInitialModelId?: string | undefined;
         }) {
-          if (
-            !negotiatesContextPolicy ||
-            params.modelSelection === undefined ||
-            params.setup === null
-          ) {
+          if (!negotiatesContextPolicy) return;
+          if (params.modelSelection === undefined || params.setup === null) {
             yield* Ref.set(confirmedContextPolicyBasis, null);
             return;
           }
@@ -2636,7 +2637,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           generationOverride?: string,
         ) {
           if (!negotiatesContextPolicy) {
-            return withAcpContextPolicyNegotiation(providerThread, undefined);
+            return providerThread.contextPolicyNegotiation === undefined
+              ? providerThread
+              : withAcpContextPolicyNegotiation(providerThread, undefined);
           }
           const nativeId = providerThread.nativeThreadRef?.nativeId ?? null;
           const currentGeneration = yield* Ref.get(runtimeCallbackGeneration);
@@ -6281,15 +6284,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
             return;
           }
-          if (
-            context !== null &&
-            !context.finalized &&
-            context.nativeThreadId === notification.sessionId &&
-            context.turnUsageSample !== undefined &&
-            acpRootSessionUpdateIngestsOutput(notification)
-          ) {
-            context.turnUsageSample.followedByOutput = true;
-          }
           if (yield* followNativeChild(notification, context)) return;
           if (
             followsAgentWorkState &&
@@ -6560,6 +6554,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             )
               return;
           }
+          const markSampleFollowedByOutput = () => {
+            if (
+              context.turnUsageSample !== undefined &&
+              !context.turnUsageSample.followedByOutput
+            ) {
+              context.turnUsageSample.followedByOutput = true;
+            }
+          };
           switch (update.sessionUpdate) {
             case "state_update": {
               const toolCallId = `${context.nativeTurnId}:requires-action`;
@@ -6584,6 +6586,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             case "agent_message_chunk": {
               const text = acpContentBlockDisplayText(update.content);
               if (text !== undefined) {
+                if (text.length > 0) markSampleFollowedByOutput();
                 const startsNewAssistantSegment = context.assistant.current === null;
                 if (context.pendingInjectedReport.size > 0) {
                   const reportedTaskIds = [...context.pendingInjectedReport];
@@ -6603,6 +6606,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             case "agent_thought_chunk": {
               const text = acpContentBlockDisplayText(update.content);
               if (text !== undefined) {
+                if (text.length > 0) markSampleFollowedByOutput();
                 yield* appendText(context, "reasoning", text, update.messageId);
               }
               break;
@@ -6617,6 +6621,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   return display === undefined ? [] : [display];
                 })
                 .join("\n");
+              if (update.sessionUpdate !== "user_message" && text.length > 0) {
+                markSampleFollowedByOutput();
+              }
               yield* replaceText(
                 context,
                 update.sessionUpdate === "user_message"
@@ -6639,6 +6646,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       : update.content.newText
                     : undefined;
               if (text !== undefined) {
+                if (text.length > 0) markSampleFollowedByOutput();
                 const previous = context.tools.get(update.toolCallId) ?? {
                   toolCallId: update.toolCallId,
                   status: "inProgress" as const,
@@ -6751,8 +6759,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const parsed = parseSessionUpdateEvent(notification);
               for (const event of parsed.events) {
                 if (event._tag === "ToolCallUpdated") {
+                  if (!event.toolCall.toolCallId.startsWith("acp-compaction:")) {
+                    markSampleFollowedByOutput();
+                  }
                   yield* emitTool(context, event.toolCall, undefined, event.rawPayload);
                 } else if (event._tag === "PlanUpdated") {
+                  markSampleFollowedByOutput();
                   yield* emitPlan(context, event.payload, update.sessionUpdate !== "plan");
                 } else if (event._tag === "NoticeReceived") {
                   yield* emitNotice(context, event);
@@ -7546,24 +7558,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               if (notification.update.sessionUpdate === "available_commands_update") {
                 const sessionId = rawNotification.sessionId;
                 const advertisedCommands = notification.update.availableCommands;
-                const generation = yield* Ref.get(runtimeCallbackGeneration);
-                yield* SubscriptionRef.update(advertisedCommandNames, (current) => {
-                  const updated = new Map<
-                    string,
-                    { readonly generation: number; readonly names: ReadonlySet<string> }
-                  >();
-                  for (const [id, entry] of current) {
-                    if (entry.generation === generation) updated.set(id, entry);
-                  }
-                  updated.set(sessionId, {
-                    generation,
-                    names: new Set(
-                      advertisedCommands.map((command) => command.name.trim().toLowerCase()),
-                    ),
-                  });
-                  return updated;
-                });
                 if (flavor.compactViaAdvertisedCommand === true) {
+                  const generation = yield* Ref.get(runtimeCallbackGeneration);
+                  yield* SubscriptionRef.update(advertisedCommandNames, (current) =>
+                    putBoundedSessionEntry(current, sessionId, {
+                      generation,
+                      names: new Set(
+                        advertisedCommands.map((command) => command.name.trim().toLowerCase()),
+                      ),
+                    }),
+                  );
                   yield* publishContextPolicyNegotiationIfChanged(sessionId);
                 }
                 yield* flavor.onAvailableCommandsUpdate?.(advertisedCommands) ?? Effect.void;

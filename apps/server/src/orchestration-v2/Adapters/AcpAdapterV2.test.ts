@@ -14640,4 +14640,205 @@ describe("ACP context policy negotiation and measurement", () => {
         }
       }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
+
+  it.effect(
+    "bounds per-session policy state across repeated forks, skips policy work on unsupported flavors, and marks post-usage tool output as lowerBound from parsed events",
+    () =>
+      Effect.gen(function* () {
+        const selfInvocation = yield* resolveSelfInvocation();
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: "/workspace",
+        });
+        const now = yield* DateTime.now;
+
+        // 1. Post-usage tool_call_content_chunk and subsequent tool_call_updates mark lowerBound.
+        const instanceId = ProviderInstanceId.make("acp-policy-bounded-hotpath");
+        const modelSelection: ModelSelection = { instanceId, model: "default" };
+        let fake!: FakeAcpRuntimeControls;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            compactViaAdvertisedCommand: true,
+            makeRuntime: () =>
+              Effect.sync(() => {
+                fake = makeInMemoryAcpRuntime({
+                  initialSessionId: "sess-hotpath",
+                  initialCommands: ["compact"],
+                  onPrompt: ({ sessionId, sendUpdate }) =>
+                    Effect.gen(function* () {
+                      const promptIndex = fake.prompts.length;
+                      yield* sendUpdate(sessionId, {
+                        sessionUpdate: "usage_update",
+                        used: 55_000,
+                        size: 200_000,
+                      });
+                      if (promptIndex === 1) {
+                        yield* sendUpdate(sessionId, {
+                          sessionUpdate: "tool_call_content_chunk",
+                          toolCallId: "tool-stream-1",
+                          content: {
+                            type: "content",
+                            content: { type: "text", text: "streamed tool output" },
+                          },
+                        } as unknown as EffectAcpSchema.SessionUpdate);
+                      } else {
+                        for (let i = 0; i < 10; i += 1) {
+                          yield* sendUpdate(sessionId, {
+                            sessionUpdate: "tool_call_update",
+                            toolCallId: "tool-stream-2",
+                            status: i === 9 ? "completed" : "in_progress",
+                            title: `step-${i}`,
+                          });
+                        }
+                      }
+                      return { stopReason: "end_turn" as const };
+                    }),
+                });
+                return fake.runtime;
+              }),
+          },
+        });
+        const threadId = ThreadId.make("thread-acp-policy-hotpath");
+        const session = yield* adapter.openSession({
+          continuationGeneration: "gen-hotpath-1",
+          threadId,
+          providerSessionId: ProviderSessionId.make("ps-acp-policy-hotpath"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(events, event)),
+          Effect.forkScoped,
+        );
+        const initialThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* session.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread: initialThread,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: 1,
+            modelSelection,
+            messageText: "prompt-1",
+          }),
+        );
+        const turnEvents = yield* collectTurnEvents(events);
+        const finalThread = turnEvents
+          .filter(
+            (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
+              event.type === "provider_thread.updated",
+          )
+          .at(-1)!.providerThread;
+        assert.equal(
+          finalThread.contextUsage?.policyMeasurement?.quality,
+          "lowerBound",
+          "tool_call_content_chunk after usage_update must downgrade sample to lowerBound",
+        );
+
+        yield* session.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread: finalThread,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: 2,
+            modelSelection,
+            messageText: "prompt-2",
+          }),
+        );
+        const turn2Events = yield* collectTurnEvents(events);
+        const turn2Final = turn2Events
+          .filter(
+            (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
+              event.type === "provider_thread.updated",
+          )
+          .at(-1)!.providerThread;
+        assert.equal(turn2Final.contextUsage?.policyMeasurement?.quality, "lowerBound");
+
+        // 2. Repeated distinct-ID forks on one runtime never inherit stale source commands or leak errors.
+        let latestFork = turn2Final;
+        for (let i = 0; i < 20; i += 1) {
+          latestFork = yield* session.forkThread!({
+            sourceProviderThread: latestFork,
+            targetThreadId: ThreadId.make(`thread-acp-fork-bound-${i}`),
+            modelSelection,
+          });
+          assert.equal(latestFork.contextPolicyNegotiation?.canCompact, false);
+          assert.equal(
+            latestFork.contextPolicyNegotiation?.attachment.nativeThreadId,
+            `sess-fork-${i + 1}`,
+          );
+        }
+        yield* fake.sendUpdate("sess-fork-20", {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "compact", description: "Compact" }],
+        });
+        const forkAdvertised = yield* Queue.take(events);
+        assert.equal(forkAdvertised.type, "provider_thread.updated");
+        if (forkAdvertised.type === "provider_thread.updated") {
+          assert.equal(forkAdvertised.providerThread.contextPolicyNegotiation?.canCompact, true);
+        }
+
+        // 3. Unsupported flavor skips policy work across repeated forks and command updates.
+        const unsupportedInstanceId = ProviderInstanceId.make("acp-policy-gated-forks");
+        const unsupportedSelection: ModelSelection = {
+          instanceId: unsupportedInstanceId,
+          model: "default",
+        };
+        let unsupportedFake!: FakeAcpRuntimeControls;
+        const unsupportedAdapter = yield* makeAcpAdapterV2({
+          instanceId: unsupportedInstanceId,
+          selfInvocation,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: () =>
+              Effect.sync(() => {
+                unsupportedFake = makeInMemoryAcpRuntime({
+                  initialSessionId: "sess-gated",
+                  initialCommands: ["compact"],
+                });
+                return unsupportedFake.runtime;
+              }),
+          },
+        });
+        const unsupportedSession = yield* unsupportedAdapter.openSession({
+          continuationGeneration: "gen-gated-1",
+          threadId: ThreadId.make("thread-acp-gated-forks"),
+          providerSessionId: ProviderSessionId.make("ps-acp-gated-forks"),
+          modelSelection: unsupportedSelection,
+          runtimePolicy,
+        });
+        let gatedThread = yield* unsupportedSession.ensureThread({
+          threadId: ThreadId.make("thread-acp-gated-forks"),
+          modelSelection: unsupportedSelection,
+          runtimePolicy,
+        });
+        assert.isUndefined(gatedThread.contextPolicyNegotiation);
+        for (let i = 0; i < 5; i += 1) {
+          gatedThread = yield* unsupportedSession.forkThread!({
+            sourceProviderThread: gatedThread,
+            targetThreadId: ThreadId.make(`thread-acp-gated-fork-${i}`),
+            modelSelection: unsupportedSelection,
+          });
+          assert.isUndefined(gatedThread.contextPolicyNegotiation);
+        }
+        yield* unsupportedFake.sendUpdate("sess-fork-5", {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "compact", description: "Compact" }],
+        });
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
 });
