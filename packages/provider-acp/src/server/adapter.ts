@@ -1723,9 +1723,12 @@ interface ActiveAcpTurn {
     | {
         readonly usage: ThreadTokenUsageSnapshot;
         readonly sampleOrdinal: number;
+        readonly promptSequence: number;
         followedByOutput: boolean;
       }
     | undefined;
+  dispatchedPromptSequence: number;
+  promptConfirmedSequence: number;
   structuredCompactionCompleted: boolean;
   readonly costBaseline: ThreadTokenUsageSnapshot["cost"] | null;
   reportedSessionCost: ThreadTokenUsageSnapshot["cost"];
@@ -6079,14 +6082,22 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               );
               if (context?.nativeThreadId === notification.sessionId) {
                 context.contextUsage = stateEvent.usage;
-                if (
+                const promptCanQualifyUsage =
+                  negotiatesContextPolicy &&
                   !context.finalized &&
-                  (yield* Ref.get(loadingSessionId)) !== notification.sessionId
-                ) {
+                  !context.promptSettled &&
+                  context.promptSequence > 0 &&
+                  context.dispatchedPromptSequence === context.promptSequence &&
+                  (flavor.cancelAfterPromptStarts === undefined ||
+                    context.promptConfirmedSequence === context.promptSequence) &&
+                  (!followsAgentWorkState || context.workAccepted) &&
+                  (yield* Ref.get(loadingSessionId)) !== notification.sessionId;
+                if (promptCanQualifyUsage) {
                   contextPolicySampleOrdinal += 1;
                   context.turnUsageSample = {
                     usage: stateEvent.usage,
                     sampleOrdinal: contextPolicySampleOrdinal,
+                    promptSequence: context.promptSequence,
                     followedByOutput: false,
                   };
                 }
@@ -7347,8 +7358,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (promptStarts === undefined) return;
           const context = yield* Ref.get(activeTurn);
           if (context === null || context.nativeThreadId !== notification.sessionId) return;
-          if (!(yield* Deferred.isDone(context.promptDispatched))) return;
           if (!promptStarts(notification.update)) return;
+          if (
+            context.promptSequence > 0 &&
+            context.dispatchedPromptSequence === context.promptSequence
+          ) {
+            context.promptConfirmedSequence = context.promptSequence;
+          }
+          if (!(yield* Deferred.isDone(context.promptDispatched))) return;
           yield* Deferred.succeed(context.promptStarted, undefined);
         });
         const projectAcpRuntimeSessionUpdateEffect =
@@ -9017,6 +9034,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             threadDisposition !== "broken" &&
             displayContextUsage !== null &&
             context.turnUsageSample !== undefined &&
+            context.turnUsageSample.promptSequence === context.promptSequence &&
             (!isCompactionMessage(context.input.message) || context.structuredCompactionCompleted)
               ? buildAcpContextPolicyMeasurement({
                   compactsContext: negotiatesContextPolicy,
@@ -9427,6 +9445,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           context: ActiveAcpTurn,
           prompt: (
             superseded: () => boolean,
+            markDispatched: () => void,
           ) => Effect.Effect<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>,
           settle: {
             readonly generation: number;
@@ -9438,8 +9457,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           },
         ): Effect.Effect<void> => {
           const sequence = ++context.promptSequence;
+          context.turnUsageSample = undefined;
+          context.dispatchedPromptSequence = 0;
+          context.promptConfirmedSequence = 0;
           const superseded = () => context.promptSequence !== sequence;
-          return prompt(superseded).pipe(
+          const markDispatched = () => {
+            if (!superseded()) {
+              context.dispatchedPromptSequence = sequence;
+            }
+          };
+          return prompt(superseded, markDispatched).pipe(
             // Settle the wire before the completion callback's permit so a settled-soft
             // Stop sees the native return. Capture usage only before finalize: a late
             // response must not flip a settled turn.
@@ -9849,6 +9876,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 rememberedContextUsage ?? turnInput.providerThread.contextUsage ?? null,
               ),
               turnUsageSample: undefined,
+              dispatchedPromptSequence: 0,
+              promptConfirmedSequence: 0,
               structuredCompactionCompleted: false,
               costBaseline: sessionCosts.get(requestedSessionId),
               reportedSessionCost: undefined,
@@ -10062,14 +10091,18 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               : undefined;
             yield* followPrompt(
               context,
-              (superseded) =>
+              (superseded, markDispatched) =>
                 compactSession === undefined
                   ? sendPromptWhenIdle(
                       context,
-                      () => runtime.prompt({ prompt: promptParts!.prompt }, promptOptions),
+                      () => {
+                        markDispatched();
+                        return runtime.prompt({ prompt: promptParts!.prompt }, promptOptions);
+                      },
                       superseded,
                     )
                   : Deferred.succeed(context.promptDispatched, undefined).pipe(
+                      Effect.tap(() => Effect.sync(markDispatched)),
                       Effect.andThen(compactSession.compact(runtime, requestedSessionId)),
                       Effect.as({
                         stopReason: "end_turn",
@@ -10162,14 +10195,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   const releasedForSteer = context.foregroundIdle;
                   yield* followPrompt(
                     context,
-                    (superseded) =>
+                    (superseded, markDispatched) =>
                       sendPromptWhenIdle(
                         context,
-                        () =>
-                          runtime.prompt(
+                        () => {
+                          markDispatched();
+                          return runtime.prompt(
                             { prompt: [{ type: "text", text }, ...attachmentBlocks] },
                             { dispatched, released: releasedForSteer },
-                          ),
+                          );
+                        },
                         superseded,
                       ),
                     {

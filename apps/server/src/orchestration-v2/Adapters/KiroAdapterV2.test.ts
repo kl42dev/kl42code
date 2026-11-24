@@ -1590,21 +1590,38 @@ describe("KiroAdapterV2 context policy", () => {
                 }) =>
                   Effect.gen(function* () {
                     prompts.push(payload.prompt);
-                    yield* sendUpdate({
-                      sessionUpdate: "session_info_update",
-                      _meta: {
-                        kiro: { kind: "user_message_id_assigned", userMessageId: "kiro-msg-1" },
-                      },
-                    } as unknown as EffectAcpSchema.SessionUpdate);
-                    yield* sendUpdate({
-                      sessionUpdate: "agent_message_chunk",
-                      content: { type: "text", text: "Kiro reply" },
-                    });
-                    yield* sendUpdate({
-                      sessionUpdate: "usage_update",
-                      used: 40_000,
-                      size: 200_000,
-                    });
+                    if (prompts.length === 1) {
+                      yield* sendUpdate({
+                        sessionUpdate: "session_info_update",
+                        _meta: {
+                          kiro: { kind: "user_message_id_assigned", userMessageId: "kiro-msg-1" },
+                        },
+                      } as unknown as EffectAcpSchema.SessionUpdate);
+                      yield* sendUpdate({
+                        sessionUpdate: "agent_message_chunk",
+                        content: { type: "text", text: "Kiro reply" },
+                      });
+                      yield* sendUpdate({
+                        sessionUpdate: "usage_update",
+                        used: 40_000,
+                        size: 200_000,
+                      });
+                    } else {
+                      // Late usage from the previous prompt arrives before Kiro's turn_start/output.
+                      yield* sendUpdate({
+                        sessionUpdate: "usage_update",
+                        used: 155_000,
+                        size: 200_000,
+                      });
+                      yield* sendUpdate({
+                        sessionUpdate: "session_info_update",
+                        _meta: { kiro: { kind: "turn_start" } },
+                      } as unknown as EffectAcpSchema.SessionUpdate);
+                      yield* sendUpdate({
+                        sessionUpdate: "agent_message_chunk",
+                        content: { type: "text", text: "Second reply without fresh usage" },
+                      });
+                    }
                     return { stopReason: "end_turn" } satisfies EffectAcpSchema.PromptResponse;
                   }),
                 cancel: Effect.void,
@@ -1697,8 +1714,8 @@ describe("KiroAdapterV2 context policy", () => {
           assert.isUndefined(idleEvent.providerThread.contextUsage?.policyMeasurement);
         }
 
-        // Native compaction calls `_kiro/session/compact` (not `session/prompt`) and clears usage.
-        yield* session1.compactThread!({
+        // Turn 2: late previous-prompt usage arriving before Kiro's turn_start stays display-only.
+        yield* session1.startTurn({
           ...makeTurnInput({
             threadId: thread1,
             providerThread: afterTurn1 ?? providerThread1,
@@ -1707,6 +1724,31 @@ describe("KiroAdapterV2 context policy", () => {
             runtimePolicy,
             now,
             ordinal: 2,
+          }),
+          contextPolicyAttachment: attachment1,
+        });
+        const turn2Events: Array<ProviderAdapterV2Event> = [];
+        while (true) {
+          const event = yield* Queue.take(events1);
+          turn2Events.push(event);
+          if (event.type === "turn.terminal") break;
+        }
+        const afterTurn2 = turn2Events.findLast(
+          (event) => event.type === "provider_thread.updated",
+        )?.providerThread;
+        assert.equal(afterTurn2?.contextUsage?.usedTokens, 155_000);
+        assert.isUndefined(afterTurn2?.contextUsage?.policyMeasurement);
+
+        // Native compaction calls `_kiro/session/compact` (not `session/prompt`) and clears usage.
+        yield* session1.compactThread!({
+          ...makeTurnInput({
+            threadId: thread1,
+            providerThread: afterTurn2 ?? afterTurn1 ?? providerThread1,
+            instanceId,
+            modelSelection,
+            runtimePolicy,
+            now,
+            ordinal: 3,
             messageText: "/compact",
           }),
           contextPolicyAttachment: attachment1,
@@ -1720,7 +1762,7 @@ describe("KiroAdapterV2 context policy", () => {
         assert.deepEqual(sessions[0]!.requests, [
           { method: "_kiro/session/compact", params: { sessionId: "kiro-sess-supported" } },
         ]);
-        assert.equal(sessions[0]!.prompts.length, 1);
+        assert.equal(sessions[0]!.prompts.length, 2);
         const compactItem = compactEvents.findLast(
           (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
         );

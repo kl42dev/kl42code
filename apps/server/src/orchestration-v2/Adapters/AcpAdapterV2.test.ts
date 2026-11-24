@@ -13624,4 +13624,178 @@ describe("ACP context policy negotiation and measurement", () => {
         assert.isNull(t7.finalThread.contextUsage);
       }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
+
+  it.effect(
+    "rejects pre-dispatch, pre-start, superseded-prompt, and detached-wake usage for policy while preserving display usage",
+    () =>
+      Effect.gen(function* () {
+        const selfInvocation = yield* resolveSelfInvocation();
+        const instanceId = ProviderInstanceId.make("acp-policy-causality");
+        const modelSelection: ModelSelection = { instanceId, model: "default" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: "/workspace",
+        });
+        const threadId = ThreadId.make("thread-acp-policy-causality");
+        const providerSessionId = ProviderSessionId.make("ps-acp-policy-causality");
+        let fake!: FakeAcpRuntimeControls;
+        let outcomeResumedOnce = false;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation,
+          continuationRequests: { offer: () => Effect.void },
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            compactViaAdvertisedCommand: true,
+            enablePostSettleContinuation: true,
+            steersWithPrompt: () => true,
+            watchPromptOutcome: () =>
+              Effect.gen(function* () {
+                // Deliver turn 1's late usage while turn 2 is preparing (before prompt dispatch).
+                if (fake.prompts.length === 1) {
+                  yield* fake.sendUpdate("sess-causality", {
+                    sessionUpdate: "usage_update",
+                    used: 170_000,
+                    size: 200_000,
+                  });
+                }
+                return () => {
+                  // On turn 3's first prompt, supersede it with a replacement prompt on the same turn.
+                  if (fake.prompts.length === 3 && !outcomeResumedOnce) {
+                    outcomeResumedOnce = true;
+                    return Effect.succeed({
+                      failure: {
+                        class: "provider_error" as const,
+                        message: "retry prompt",
+                        code: "RETRY",
+                        retryable: true,
+                      },
+                      threadDisposition: "reusable" as const,
+                      resumeWith: "continue after retry",
+                    });
+                  }
+                  return Effect.undefined;
+                };
+              }),
+            makeRuntime: () =>
+              Effect.sync(() => {
+                fake = makeInMemoryAcpRuntime({
+                  initialSessionId: "sess-causality",
+                  initialCommands: ["compact"],
+                  onPrompt: ({ sessionId, sendUpdate }) => {
+                    const count = fake.prompts.length;
+                    if (count === 3) {
+                      // First prompt of turn 3 reports usage, then gets superseded by prompt 4 (no usage).
+                      return sendUpdate(sessionId, {
+                        sessionUpdate: "usage_update",
+                        used: 160_000,
+                        size: 200_000,
+                      }).pipe(Effect.as({ stopReason: "end_turn" as const }));
+                    }
+                    return Effect.succeed({ stopReason: "end_turn" as const });
+                  },
+                });
+                return fake.runtime;
+              }),
+          },
+        });
+
+        const session = yield* adapter.openSession({
+          continuationGeneration: "gen-causality-1",
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(eventQueue, event)),
+          Effect.forkScoped,
+        );
+        let providerThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        const runOne = (
+          ordinal: number,
+          opts: {
+            readonly continuation?: boolean;
+          } = {},
+        ) =>
+          Effect.gen(function* () {
+            yield* session.startTurn(
+              makeTurnInput({
+                threadId,
+                providerThread,
+                instanceId,
+                runtimePolicy,
+                now,
+                ordinal,
+                modelSelection,
+                ...(opts.continuation
+                  ? {
+                      messageCreatedBy: "agent" as const,
+                      messageCreationSource: "provider" as const,
+                      messageText: "Background task completed.",
+                    }
+                  : { messageText: `prompt-${ordinal}` }),
+              }),
+            );
+            const events = yield* collectTurnEvents(eventQueue);
+            const terminal = events.at(-1);
+            const finalThread = events
+              .filter(
+                (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
+                  event.type === "provider_thread.updated",
+              )
+              .at(-1)!.providerThread;
+            providerThread = finalThread;
+            return { finalThread, terminal, events };
+          });
+
+        // Turn 1 settles without usage.
+        yield* runOne(1);
+        // Turn 2 receives late usage during watchPromptOutcome (before prompt dispatch) and no usage during prompt.
+        const turn2 = yield* runOne(2);
+        assert.lengthOf(fake.prompts, 2);
+        assert.equal(turn2.finalThread.contextUsage?.usedTokens, 170_000);
+        assert.isUndefined(
+          turn2.finalThread.contextUsage?.policyMeasurement,
+          "pre-dispatch usage must remain display-only",
+        );
+
+        // Turn 3's first prompt reports usage, then is superseded by a retry prompt with no usage.
+        const turn3 = yield* runOne(3);
+        assert.equal(
+          turn3.terminal?.type === "turn.terminal" ? turn3.terminal.status : null,
+          "completed",
+          `expected completed turn 3, got ${JSON.stringify(turn3.terminal)}`,
+        );
+        assert.lengthOf(fake.prompts, 4);
+        assert.equal(turn3.finalThread.contextUsage?.usedTokens, 160_000);
+        assert.isUndefined(
+          turn3.finalThread.contextUsage?.policyMeasurement,
+          "usage from a superseded prompt must not survive onto the settled turn",
+        );
+
+        // Turn 4: detached continuation wake drains buffered usage without dispatching a prompt.
+        yield* fake.sendUpdate("sess-causality", {
+          sessionUpdate: "usage_update",
+          used: 185_000,
+          size: 200_000,
+        });
+        yield* Queue.take(eventQueue);
+        const turn4 = yield* runOne(4, { continuation: true });
+        assert.lengthOf(fake.prompts, 4, "continuation wake must not dispatch session/prompt");
+        assert.equal(turn4.finalThread.contextUsage?.usedTokens, 185_000);
+        assert.isUndefined(
+          turn4.finalThread.contextUsage?.policyMeasurement,
+          "detached wake usage must remain display-only",
+        );
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
 });
