@@ -21,6 +21,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import type { ProviderContinuationRequest } from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -72,10 +73,16 @@ const open = Effect.fnUntraced(function* (options?: {
   readonly refusePrompt?: () => boolean;
   readonly onLoad?: (sessionId: string) => Effect.Effect<void, EffectAcpErrors.AcpError>;
   readonly onReadContext?: () => Effect.Effect<void>;
-  readonly onSetMode?: () => Effect.Effect<void, EffectAcpErrors.AcpError>;
+  readonly onSetMode?: (
+    sessionId: string,
+    permission: Permission,
+  ) => Effect.Effect<void, EffectAcpErrors.AcpError>;
+  readonly onCommit?: () => void;
+  readonly wakesOnDetachedPermission?: boolean;
 }) {
   let permission!: Permission;
   let update!: Update;
+  let activeSid = "sess-a";
   let acknowledge!: NonNullable<AcpAdapterV2RuntimeInput["onOutgoingResponse"]>;
   const offers: ProviderContinuationRequest[] = [];
   const service: Service = {
@@ -111,9 +118,25 @@ const open = Effect.fnUntraced(function* (options?: {
     getConfigOptions: Effect.succeed([]),
     getModeState: Effect.undefined,
     configOptionChanges: Stream.empty,
-    loadSession: (sid) => (options?.onLoad?.(sid) ?? Effect.void).pipe(Effect.as(setup(sid))),
-    resumeSession: (sid) => Effect.succeed(setup(sid)),
-    forkSession: (sid) => Effect.succeed(setup(sid + "-fork")),
+    loadSession: (sid) =>
+      (options?.onLoad?.(sid) ?? Effect.void).pipe(
+        Effect.map(() => {
+          activeSid = sid;
+          return setup(sid);
+        }),
+      ),
+    resumeSession: (sid) =>
+      (options?.onLoad?.(sid) ?? Effect.void).pipe(
+        Effect.map(() => {
+          activeSid = sid;
+          return setup(sid);
+        }),
+      ),
+    forkSession: (sid) =>
+      Effect.sync(() => {
+        activeSid = sid + "-fork";
+        return setup(activeSid);
+      }),
     listSessions: () => Effect.succeed({ sessions: [] }),
     closeSession: () => Effect.succeed({}),
     deleteSession: () => Effect.succeed({}),
@@ -123,7 +146,10 @@ const open = Effect.fnUntraced(function* (options?: {
     logout: Effect.succeed({}),
     prompt: () => Effect.succeed({ stopReason: "end_turn" as const }),
     cancel: Effect.void,
-    setMode: () => (options?.onSetMode?.() ?? Effect.void).pipe(Effect.as({})),
+    setMode: () =>
+      Effect.suspend(() => options?.onSetMode?.(activeSid, permission) ?? Effect.void).pipe(
+        Effect.as({}),
+      ),
     setSessionModel: () => Effect.succeed({}),
     setConfigOption: () => Effect.succeed({ configOptions: [] }),
     setModel: () => Effect.void,
@@ -143,7 +169,13 @@ const open = Effect.fnUntraced(function* (options?: {
     flavor: {
       driver: ProviderDriverKind.make("acp-test"),
       capabilities: AcpProviderCapabilitiesV2,
-      followAgentWorkState: true,
+      followAgentWorkState: !options?.wakesOnDetachedPermission,
+      ...(options?.wakesOnDetachedPermission === true ? { wakeOnDetachedRequest: true } : {}),
+      ...(options?.onSetMode === undefined ? {} : { sessionModeForPolicy: () => "fixture-mode" }),
+      enablePostSettleContinuation: () => {
+        options?.onCommit?.();
+        return options?.wakesOnDetachedPermission === true;
+      },
       rewriteUserText: (text) =>
         options?.refusePrompt?.()
           ? Effect.die("Fixture prompt preparation refused")
@@ -191,8 +223,10 @@ const open = Effect.fnUntraced(function* (options?: {
         ),
       ),
     );
-  yield* runtime.startTurn(turnInput(thread, 1));
-  yield* settle("sess-a");
+  if (options?.wakesOnDetachedPermission !== true) {
+    yield* runtime.startTurn(turnInput(thread, 1));
+    yield* settle("sess-a");
+  }
   const otherThread: OrchestrationV2ProviderThread = {
     ...thread,
     id: ProviderThreadId.make("route-other-provider-thread"),
@@ -533,5 +567,187 @@ it.effect(
       yield* Deferred.succeed(beforeRelease, undefined);
       yield* Fiber.join(beforeWake);
       yield* fixture2.settle("sess-a");
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "cancels reverse approvals during native configuration before provisional route publication (P1-2)",
+  () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const answered = yield* Deferred.make<Effect.Success<ReturnType<Permission>>>();
+      const fixture = yield* open({
+        wakesOnDetachedPermission: true,
+        onSetMode: (sid, permission) =>
+          sid !== "sess-b"
+            ? Effect.void
+            : Deferred.succeed(entered, undefined).pipe(
+                Effect.andThen(
+                  permission(
+                    {
+                      sessionId: sid,
+                      toolCall: {
+                        toolCallId: "mode-change",
+                        kind: "edit",
+                        title: "Fixture approval",
+                      },
+                      options: [
+                        { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+                        { optionId: "reject-once", name: "Reject once", kind: "reject_once" },
+                      ],
+                    },
+                    { requestId: "mode-change", method: "session/request_permission" },
+                  ),
+                ),
+                Effect.tap((reply) => Deferred.succeed(answered, reply)),
+                Effect.asVoid,
+              ),
+      });
+      const activation = yield* fixture.runtime
+        .resumeThread({
+          providerThread: fixture.otherThread,
+          modelSelection,
+          runtimePolicy,
+        })
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(entered);
+      const reply = yield* Deferred.poll(answered);
+      const observed = Option.isSome(reply) ? (yield* reply.value).outcome : "waiting";
+      assert.deepEqual(
+        { observed, offers: fixture.offers.length },
+        { observed: { outcome: "cancelled" }, offers: 0 },
+      );
+      yield* Fiber.join(activation);
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect(
+  "does not publish a provisional route or wake before activation commits (P2-1 bullet 1)",
+  () =>
+    Effect.gen(function* () {
+      // 1. Pre-load readMcpContext pause before loadSession starts.
+      const beforeLoadEntered = yield* Deferred.make<void>();
+      const beforeLoadRelease = yield* Deferred.make<void>();
+      let pauseBeforeLoad = false;
+      const fixture1 = yield* open({
+        onReadContext: () => {
+          if (!pauseBeforeLoad) return Effect.void;
+          pauseBeforeLoad = false;
+          return Deferred.succeed(beforeLoadEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(beforeLoadRelease)),
+          );
+        },
+      });
+      pauseBeforeLoad = true;
+      const act1 = yield* fixture1.runtime
+        .resumeThread({
+          providerThread: fixture1.otherThread,
+          modelSelection,
+          runtimePolicy,
+        })
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(beforeLoadEntered);
+      const preLoadReq = yield* fixture1
+        .requestApproval("sess-b")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      const preLoadExit = preLoadReq.pollUnsafe();
+      yield* Fiber.interrupt(act1);
+      assert.deepEqual(
+        {
+          outcome:
+            preLoadExit === undefined
+              ? "waiting"
+              : Exit.isSuccess(preLoadExit)
+                ? preLoadExit.value.outcome
+                : "error",
+          offers: fixture1.offers.length,
+        },
+        { outcome: { outcome: "cancelled" }, offers: 0 },
+      );
+
+      // 2. Post-load readMcpContext pause with no accepted wake.
+      const afterLoadEntered = yield* Deferred.make<void>();
+      const afterLoadRelease = yield* Deferred.make<void>();
+      let pauseAfterLoad = false;
+      const fixture2 = yield* open({
+        onLoad: (sid) =>
+          Effect.sync(() => {
+            pauseAfterLoad = sid === "sess-b";
+          }),
+        onReadContext: () => {
+          if (!pauseAfterLoad) return Effect.void;
+          pauseAfterLoad = false;
+          return Deferred.succeed(afterLoadEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(afterLoadRelease)),
+          );
+        },
+      });
+      const act2 = yield* fixture2.runtime
+        .resumeThread({
+          providerThread: fixture2.otherThread,
+          modelSelection,
+          runtimePolicy,
+        })
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* Deferred.await(afterLoadEntered);
+      const postLoadReq = yield* fixture2
+        .requestApproval("sess-b")
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      const postLoadExit = postLoadReq.pollUnsafe();
+      yield* Fiber.interrupt(act2);
+      assert.deepEqual(
+        {
+          outcome:
+            postLoadExit === undefined
+              ? "waiting"
+              : Exit.isSuccess(postLoadExit)
+                ? postLoadExit.value.outcome
+                : "error",
+          offers: fixture2.offers.length,
+        },
+        { outcome: { outcome: "cancelled" }, offers: 0 },
+      );
+    }).pipe(Effect.provide(layer)),
+);
+
+it.effect.each(["resume", "snapshot", "fork"] as const)(
+  "does not publish a provisional route after an interrupt at %s commit (P2-1 bullet 3)",
+  (operation) =>
+    Effect.gen(function* () {
+      let activation: Fiber.Fiber<unknown, unknown> | undefined;
+      const fixture = yield* open({
+        onCommit: () => activation?.interruptUnsafe(),
+      });
+      const targetThreadId = ThreadId.make("route-commit-interrupt-fork");
+      activation = yield* (
+        operation === "resume"
+          ? fixture.runtime.resumeThread({
+              providerThread: fixture.otherThread,
+              modelSelection,
+              runtimePolicy,
+            })
+          : operation === "snapshot"
+            ? fixture.runtime.readThreadSnapshot!({ providerThread: fixture.otherThread })
+            : fixture.runtime.forkThread!({
+                sourceProviderThread: fixture.thread,
+                targetThreadId,
+                runtimePolicy,
+              })
+      ).pipe(Effect.forkScoped);
+      const exit = yield* Fiber.await(activation);
+      assert.ok(Exit.isFailure(exit) && Cause.hasInterrupts(exit.cause));
+      const targetSid = operation === "fork" ? "sess-a-fork" : "sess-b";
+      const permission = yield* fixture
+        .requestApproval(targetSid)
+        .pipe(Effect.forkScoped({ startImmediately: true }));
+      const poll = permission.pollUnsafe();
+      assert.deepEqual(
+        {
+          outcome:
+            poll === undefined ? "waiting" : Exit.isSuccess(poll) ? poll.value.outcome : "error",
+          offers: fixture.offers.length,
+        },
+        { outcome: { outcome: "cancelled" }, offers: 0 },
+      );
     }).pipe(Effect.provide(layer)),
 );
