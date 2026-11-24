@@ -286,14 +286,23 @@ export function buildMcpApprovalElicitationForm(
     ],
     allowCustomAnswer: false,
   });
+  const submittedValues = (
+    answers: ProviderUserInputAnswers,
+    id: string,
+  ): ReadonlyArray<unknown> => {
+    if (!Object.hasOwn(answers, id)) return [];
+    const answer = answers[id];
+    return Array.isArray(answer) ? answer : answer === undefined ? [] : [answer];
+  };
   if (parsedForm.questions.length === 0) {
     return {
       questions: [decisionQuestion("decision")],
       respond: (answers) => {
-        const answer = answers.decision;
-        const selected = Array.isArray(answer) ? answer[0] : answer;
-        if (selected === "accept") return { action: "accept", content: {} };
-        if (selected === "decline") return { action: "decline" };
+        const submitted = submittedValues(answers, "decision");
+        if (submitted.includes("decline")) return { action: "decline" };
+        if (submitted.length === 1 && submitted[0] === "accept") {
+          return { action: "accept", content: {} };
+        }
         return { action: "cancel" };
       },
     };
@@ -313,9 +322,11 @@ export function buildMcpApprovalElicitationForm(
       questions: parsedForm.questions,
       respond: (answers) => {
         for (const [id, declineValues] of existingDeclineChoices) {
-          const answer = answers[id];
-          const selected = Array.isArray(answer) ? answer[0] : answer;
-          if (typeof selected === "string" && declineValues.has(selected)) {
+          if (
+            submittedValues(answers, id).some(
+              (value) => typeof value === "string" && declineValues.has(value),
+            )
+          ) {
             return { action: "decline" };
           }
         }
@@ -325,14 +336,19 @@ export function buildMcpApprovalElicitationForm(
     };
   }
   const usedIds = new Set(parsedForm.questions.map((question) => question.id));
-  const decisionId = usedIds.has("decision") ? "__t3_mcp_approval_decision" : "decision";
+  let decisionId = "decision";
+  for (let suffix = 0; usedIds.has(decisionId); suffix += 1) {
+    decisionId =
+      suffix === 0 ? "__t3_mcp_approval_decision" : `__t3_mcp_approval_decision_${suffix}`;
+  }
   return {
     questions: [...parsedForm.questions, decisionQuestion(decisionId)],
     respond: (answers) => {
-      const answer = answers[decisionId];
-      const selected = Array.isArray(answer) ? answer[0] : answer;
-      if (selected === "decline") return { action: "decline" };
-      if (selected !== undefined && selected !== "accept") return { action: "cancel" };
+      const submitted = submittedValues(answers, decisionId);
+      if (submitted.includes("decline")) return { action: "decline" };
+      if (submitted.length > 0 && !(submitted.length === 1 && submitted[0] === "accept")) {
+        return { action: "cancel" };
+      }
       const content = parsedForm.content(answers);
       return content === undefined ? { action: "cancel" } : { action: "accept", content };
     },
