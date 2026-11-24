@@ -1759,6 +1759,7 @@ const layerBase: Layer.Layer<
         const batch = yield* CurrentProviderBatch;
         if (settled) batch?.publish.push(effectOutbox.signalPiDurableSettlement(effectId));
         if (terminal) {
+          if (!settled) batch?.publish.push(effectOutbox.notifyAvailable());
           const threadId = yield* PiDurableDeliveryStore.recordQueueRecheck(effectId);
           if (threadId !== undefined) {
             batch?.publish.push(

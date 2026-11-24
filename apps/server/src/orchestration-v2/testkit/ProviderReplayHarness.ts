@@ -300,6 +300,9 @@ export function layerWithRegistry<Error>(
       store: ProjectionStore.ProjectionStoreV2Shape,
     ) => ProjectionStore.ProjectionStoreV2Shape;
     readonly wrapEventSink?: (sink: EventSink.EventSinkV2Shape) => EventSink.EventSinkV2Shape;
+    readonly wrapEffectOutbox?: (
+      outbox: EffectOutbox.EffectOutboxV2Shape,
+    ) => EffectOutbox.EffectOutboxV2Shape;
     readonly managedPolicy?: ManagedPolicyDocument;
     readonly serverSettingsLayer?: Layer.Layer<ServerSettings.ServerSettingsService>;
     /** The instances the ingestor reads snapshots from, such as an endpoint behind a hub. */
@@ -350,7 +353,15 @@ export function layerWithRegistry<Error>(
         ),
       ),
     ).pipe(Layer.orDie);
-  const layerEffectOutboxProvided = EffectOutbox.layer.pipe(Layer.provide(layerDatabase));
+  const wrapEffectOutbox = options.wrapEffectOutbox;
+  const layerEffectOutbox = EffectOutbox.layer.pipe(Layer.provide(layerDatabase));
+  const layerEffectOutboxProvided =
+    wrapEffectOutbox === undefined
+      ? layerEffectOutbox
+      : Layer.effect(
+          EffectOutbox.EffectOutboxV2,
+          Effect.map(EffectOutbox.EffectOutboxV2, wrapEffectOutbox),
+        ).pipe(Layer.provide(layerEffectOutbox));
   const wrapProjectionStore = options.wrapProjectionStore;
   const layerProjectionStore =
     wrapProjectionStore === undefined

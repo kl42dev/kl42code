@@ -37,6 +37,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
@@ -1745,43 +1746,101 @@ it.effect("reserves a protected chat steer without a live provider session", () 
   }).pipe(Effect.provide(layerQueue)),
 );
 
-it.effect("reclaims a fenced never-sent steer after the checked original terminal", () =>
-  Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const sink = yield* EventSinkV2;
-    const outbox = yield* EffectOutbox.EffectOutboxV2;
-    const worker = yield* OrchestrationEffectWorkerV2;
-    yield* orchestrator.dispatch(create(stoppedThread));
-    const original = message(stoppedThread, "unreachable-steer-source");
-    yield* orchestrator.dispatch(original);
-    const parent = yield* runFor(original);
-    const { finish } = yield* useFixtureReceipt(parent, yield* claimStart(parent.id), null, true);
-    const steer = {
-      ...message(stoppedThread, "unreachable-steer"),
-      dispatchMode: { type: "steer_active", targetRunId: parent.id },
-    } as const;
-    yield* orchestrator.dispatch(steer);
-    yield* worker.drain();
-    const [pending] = yield* outbox.listByCommandId(steer.commandId);
-    assert.include(yield* sink.getPiDurableDelivery(pending!.id), {
-      phase: "reserved",
-      fence: "recovery",
-    });
-    assert.equal(yield* finish, "committed");
-    const claim = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
-    assert.equal(claim.id, pending!.id);
-    assert.isTrue(
-      yield* orchestrator.sealUnsentProtectedSteer(stoppedThread, {
-        effectId: claim.id,
-        attemptCount: claim.attemptCount,
-        workerId,
-      }),
-    );
-    const linked = yield* runFor(steer);
-    assert.include(yield* sink.getPiDurableLinkedSteerSeal(linked.id, linked.activeAttemptId!), {
-      reason: "never-authorized",
-    });
-  }).pipe(Effect.provide(layerQueue)),
+it.effect.each([false, true])(
+  "reclaims a fenced never-sent steer after the checked original terminal with another fence = %s",
+  (anotherFence) =>
+    Effect.gen(function* () {
+      const notifications = yield* Ref.make(0);
+      const fixture = ProviderReplayHarness.layerWithRegistry(
+        { name: "protected-steer-reclaim-notification" },
+        layerRegistry,
+        {
+          runEffectWorker: false,
+          wrapEffectOutbox: (outbox) => ({
+            ...outbox,
+            notifyAvailable: (count) =>
+              outbox
+                .notifyAvailable(count)
+                .pipe(Effect.andThen(Ref.update(notifications, (total) => total + (count ?? 1)))),
+          }),
+        },
+      );
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const sink = yield* EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const worker = yield* OrchestrationEffectWorkerV2;
+        yield* orchestrator.dispatch(create(stoppedThread));
+        const original = message(stoppedThread, "unreachable-steer-source");
+        yield* orchestrator.dispatch(original);
+        const parent = yield* runFor(original);
+        const { finish } = yield* useFixtureReceipt(
+          parent,
+          yield* claimStart(parent.id),
+          null,
+          true,
+        );
+        const steer = {
+          ...message(stoppedThread, "unreachable-steer"),
+          dispatchMode: { type: "steer_active", targetRunId: parent.id },
+        } as const;
+        const uncertain = {
+          ...steer,
+          ...message(stoppedThread, "uncertain-steer"),
+          dispatchMode: steer.dispatchMode,
+        };
+        const authorized = anotherFence
+          ? yield* Effect.gen(function* () {
+              yield* orchestrator.dispatch(uncertain);
+              const earlier = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
+              const claim = { effectId: earlier.id, workerId, attemptCount: earlier.attemptCount };
+              const owner = (yield* sink.getPiDurableProtectedSteer(earlier.id))?.source.owner;
+              assert.isDefined(owner);
+              assert.isTrue(yield* sink.authorizePiDurableProtectedSteer(claim, owner));
+              assert.isTrue(yield* outbox.fencePiDurableClaim(claim));
+              return earlier.id;
+            })
+          : undefined;
+        yield* orchestrator.dispatch(steer);
+        if (anotherFence) yield* outbox.reconcileAfterProcessLoss;
+        yield* worker.drain();
+        const [pending] = yield* outbox.listByCommandId(steer.commandId);
+        assert.include(yield* sink.getPiDurableDelivery(pending!.id), {
+          phase: "reserved",
+          fence: "recovery",
+        });
+        const before = yield* Ref.get(notifications);
+        assert.equal(yield* finish, "committed");
+        if (authorized !== undefined) {
+          assert.include(yield* sink.getPiDurableDelivery(pending!.id), {
+            phase: "reserved",
+            fence: null,
+          });
+          assert.include(yield* sink.getPiDurableDelivery(authorized), {
+            phase: "may-have-sent",
+            fence: "recovery",
+          });
+          assert.equal(yield* Ref.get(notifications), before + 1);
+          return;
+        }
+        const claim = Option.getOrThrow(yield* outbox.claimNext({ workerId }));
+        assert.equal(claim.id, pending!.id);
+        assert.isTrue(
+          yield* orchestrator.sealUnsentProtectedSteer(stoppedThread, {
+            effectId: claim.id,
+            attemptCount: claim.attemptCount,
+            workerId,
+          }),
+        );
+        const linked = yield* runFor(steer);
+        assert.include(
+          yield* sink.getPiDurableLinkedSteerSeal(linked.id, linked.activeAttemptId!),
+          {
+            reason: "never-authorized",
+          },
+        );
+      }).pipe(Effect.provide(fixture));
+    }),
 );
 
 it.effect.each(["placed", "withdrawn", "linked", "stopping"] as const)(
