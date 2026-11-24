@@ -15,6 +15,7 @@ import {
   ProviderThreadId,
   ProviderSessionId,
 } from "@t3tools/contracts";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Schema from "effect/Schema";
 import type * as DateTime from "effect/DateTime";
 
@@ -155,7 +156,7 @@ export function rescuePromptMatches(
     record.target !== undefined &&
     record.seed !== undefined &&
     run.providerThreadId === record.target.providerThreadId &&
-    JSON.stringify(run.modelSelection) === JSON.stringify(record.target.selection) &&
+    modelSelectionsEqual(run.modelSelection, record.target.selection) &&
     run.freshContext !== true &&
     run.automaticCompaction === undefined &&
     run.providerContinuation === undefined &&

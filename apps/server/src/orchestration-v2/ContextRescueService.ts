@@ -17,10 +17,10 @@ import {
   type ThreadId,
   type RunId,
   isOrchestrationV2WorkActive,
-  type ModelSelection,
   resolveProjectProviderInstanceEnabled,
 } from "@t3tools/contracts";
 import type * as Adapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -167,8 +167,7 @@ const isContextRescueError = Schema.is(ContextRescueError);
 const samePrincipal = (a: ContextRescuePrincipal, b: ContextRescuePrincipal) =>
   a.kind === b.kind && a.key === b.key;
 
-const sameSelection = (a: ModelSelection, b: ModelSelection) =>
-  JSON.stringify(a) === JSON.stringify(b);
+const sameSelection = modelSelectionsEqual;
 
 const unavailable = (method: ContextRescueCandidate["method"]): ContextRescuePlan => ({
   candidate: { method, disposition: "unavailable", reason: "unsupported", transfer: "not-sent" },
@@ -691,6 +690,11 @@ const make = Effect.gen(function* () {
       phase: "failed",
       reason,
       queueHeld: true,
+      candidates: status.candidates.map((candidate) =>
+        candidate.disposition === "preparing" || candidate.disposition === "issuing"
+          ? { ...candidate, disposition: "failed", reason }
+          : candidate,
+      ),
     });
   });
 

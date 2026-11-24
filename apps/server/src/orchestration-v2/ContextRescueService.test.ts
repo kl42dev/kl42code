@@ -53,7 +53,11 @@ import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as ContextRescueClientAuthority from "./ContextRescueClientAuthority.ts";
 import { AuthenticatedComposerCommand } from "./ContextRescueComposer.ts";
 import * as ContextRescue from "./ContextRescueService.ts";
-import { contextRescueCancellationId, contextRescueJsonDigest } from "./ContextRescueRecord.ts";
+import {
+  contextRescueCancellationId,
+  contextRescueJsonDigest,
+  rescuePromptMatches,
+} from "./ContextRescueRecord.ts";
 import * as Store from "./ContextRescueStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -3435,4 +3439,146 @@ effectIt.effect(
       expect(rescueSqlQueries).toEqual([]);
     }).pipe(Effect.provide(workerLayer));
   },
+);
+
+effectIt.effect(
+  "failAttempt marks issuing candidates failed and ModelSelection equality ignores key order",
+  () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const reorderedPromotionSelection = {
+        options: [
+          { id: "fastMode", value: "on" },
+          { id: "reasoningEffort", value: "high" },
+        ],
+        model: "large-fixture",
+        instanceId,
+      };
+      const canonicalPromotionSelection = {
+        instanceId,
+        model: "large-fixture",
+        options: [
+          { id: "reasoningEffort", value: "high" },
+          { id: "fastMode", value: "on" },
+        ],
+      };
+
+      yield* Effect.gen(function* () {
+        const service = yield* ContextRescue.ContextRescueService;
+        const sink = yield* EventSink.EventSinkV2;
+        const store = yield* Store.ContextRescueStore;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+
+        // 1. Failing during issuing (via recover()) marks the issuing candidate failed, not issuing.
+        const t1 = yield* makeThread("fail-issuing-candidate", "soft");
+        yield* sink.write({ events: t1.events });
+        const cut1 = requiredCut(
+          yield* service.preflight({ threadId: t1.threadId, route: "fresh" }, human),
+        );
+        yield* service.start(
+          { threadId: t1.threadId, cut: cut1, requestId: CommandId.make("start-fail-issuing") },
+          human,
+        );
+        const draining = yield* worker.drain().pipe(Effect.forkChild);
+        yield* Deferred.await(entered);
+        yield* service.recover();
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(draining);
+        const failedReceipt = yield* service.status({ threadId: t1.threadId }, human);
+        expect(failedReceipt).toMatchObject({ phase: "failed", reason: "outcome-unknown" });
+        expect(failedReceipt?.candidates.some((c) => c.disposition === "issuing")).toBe(false);
+        expect(failedReceipt?.candidates.find((c) => c.method === "soft")).toMatchObject({
+          disposition: "failed",
+          reason: "outcome-unknown",
+        });
+
+        // 2. rescuePromptMatches and prepare accept equivalent ModelSelections with different key orders.
+        const t2 = yield* makeThread("key-order-selection", "promotion");
+        yield* sink.write({ events: t2.events });
+        const cut2 = requiredCut(
+          yield* service.preflight({ threadId: t2.threadId, route: "fresh" }, human),
+        );
+        yield* service.start(
+          { threadId: t2.threadId, cut: cut2, requestId: CommandId.make("start-key-order") },
+          human,
+        );
+        yield* worker.drain();
+        const preparedRow = (yield* store.getCurrent(t2.threadId))!;
+        expect(preparedRow.record.receipt.phase).toBe("prepared");
+        const now = yield* DateTime.now;
+        const run: OrchestrationV2Run = {
+          id: RunId.make("run-key-order"),
+          threadId: t2.threadId,
+          ordinal: 1,
+          providerInstanceId: instanceId,
+          modelSelection: reorderedPromotionSelection,
+          providerThreadId: preparedRow.record.target!.providerThreadId,
+          userMessageId: MessageId.make("msg-key-order"),
+          rootNodeId: NodeId.make("node-key-order"),
+          activeAttemptId: RunAttemptId.make("attempt-key-order"),
+          status: "starting",
+          requestedAt: now,
+          startedAt: null,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        };
+        const msg: OrchestrationV2ConversationMessage = {
+          id: run.userMessageId,
+          threadId: t2.threadId,
+          runId: run.id,
+          nodeId: run.rootNodeId!,
+          role: "user",
+          text: "Prompt with reordered modelSelection keys",
+          attachments: [],
+          streaming: false,
+          createdBy: "user",
+          creationSource: "web",
+          createdAt: now,
+          updatedAt: now,
+        };
+        expect(rescuePromptMatches(preparedRow.record, run, msg)).toBe(true);
+      }).pipe(
+        Effect.provide(
+          layerFixture({
+            plan: ({ order }) =>
+              Effect.succeed(
+                order.map((method) => ({
+                  candidate: {
+                    method,
+                    disposition:
+                      method === "soft" || method === "promotion" ? "available" : "unavailable",
+                    ...(method === "promotion"
+                      ? { targetSelection: canonicalPromotionSelection }
+                      : {}),
+                  },
+                  ...(method === "soft" ? { inputText: "Soft input" } : {}),
+                })),
+              ),
+            build: ({ plan, issue }) => {
+              const seed = {
+                type: "accepted" as const,
+                value: {
+                  method: plan.candidate.method,
+                  format: "text" as const,
+                  payload: "Seed",
+                  digest: contextRescueJsonDigest("Seed"),
+                },
+              };
+              if (plan.candidate.method === "soft") {
+                return issue(
+                  Effect.gen(function* () {
+                    yield* Deferred.succeed(entered, undefined);
+                    yield* Deferred.await(release);
+                    return seed;
+                  }),
+                );
+              }
+              return Effect.succeed(seed);
+            },
+          }),
+        ),
+      );
+    }),
 );
