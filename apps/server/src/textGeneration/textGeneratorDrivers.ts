@@ -207,7 +207,7 @@ const decodeRescueReply = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
       model: Schema.String,
-      stop_reason: Schema.optional(Schema.String),
+      stop_reason: Schema.optional(Schema.NullOr(Schema.String)),
       content: Schema.optional(AnthropicMessage.fields.content),
       choices: Schema.optional(ChatCompletion.fields.choices),
     }),

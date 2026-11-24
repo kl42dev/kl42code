@@ -150,7 +150,11 @@ export const make = Effect.gen(function* () {
     );
     if (chosen.type !== "configured") return chosen;
     const { config, selection } = chosen;
-    const destination = URL.parse(config.baseUrl)?.origin;
+    const parsedUrl = URL.parse(config.baseUrl);
+    const destination =
+      parsedUrl?.protocol === "https:" || parsedUrl?.protocol === "http:"
+        ? parsedUrl.origin
+        : undefined;
     const proof =
       qualification === undefined
         ? undefined

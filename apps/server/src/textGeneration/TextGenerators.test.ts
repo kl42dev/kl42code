@@ -330,6 +330,46 @@ it.effect("Soft resolves the explicit choice, then project and environment selec
       textGenerationModelSelection: { instanceId: ProviderInstanceId.make("codex") },
     });
     expect(yield* resolve()).toEqual({ type: "unset" });
+
+    const nonHttp = yield* TextGenerators.TextGenerators.pipe(
+      Effect.flatMap((service) =>
+        service.resolveRescueSummary({
+          projectId: rescueProjectId,
+          choice: { generatorId: ID, model: knownRescueModel },
+        }),
+      ),
+      Effect.provide(
+        Layer.effect(TextGenerators.TextGenerators, TextGenerators.make).pipe(
+          Layer.provide(
+            Layer.mock(ServerSettings.ServerSettingsService)({
+              readConfiguredRescueGenerator: () =>
+                Effect.succeed({
+                  type: "configured" as const,
+                  selection: { instanceId: ID, model: knownRescueModel },
+                  config: {
+                    kind: "openaiCompatible" as const,
+                    baseUrl: "file:///etc/passwd",
+                    enabled: true,
+                    apiKey: "",
+                  },
+                }),
+            }),
+          ),
+          Layer.provide(FetchHttpClient.layer),
+          Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
+          Layer.provide(
+            Layer.succeed(TextGenerators.StandaloneRescueQualification, {
+              assess: () =>
+                Effect.succeed({
+                  key: "test-qualified-route",
+                  completionLimitField: "max_completion_tokens" as const,
+                }),
+            }),
+          ),
+        ),
+      ),
+    );
+    expect(nonHttp).toEqual({ type: "unavailable", reason: "unqualified" });
   }).pipe(Effect.provide(rescueLayer())),
 );
 
@@ -393,13 +433,20 @@ it.effect.each([ID, otherGenerator])("Soft caps and fences a one-shot request th
       type: "accepted",
       text: "summary",
     });
+    if (!isAnthropic) {
+      upstream.mockResolvedValueOnce(Response.json({ ...reply, stop_reason: null }));
+      expect(yield* generate("Private synthetic fixture.")).toEqual({
+        type: "accepted",
+        text: "summary",
+      });
+    }
     upstream.mockResolvedValueOnce(Response.json({ ...reply, model: "substituted/model" }));
     expect(yield* generate("Private synthetic fixture.")).toEqual({ type: "accepted" });
     upstream.mockResolvedValueOnce(new Response("X".repeat(32_769)));
     expect(yield* generate("Private synthetic fixture.")).toEqual({ type: "accepted" });
     upstream.mockRejectedValueOnce(new Error("synthetic diagnostics must not escape"));
     expect(yield* generate("Private synthetic fixture.")).toEqual({ type: "unknown" });
-    expect(upstream).toHaveBeenCalledTimes(4);
+    expect(upstream).toHaveBeenCalledTimes(isAnthropic ? 4 : 5);
 
     const settings = yield* ServerSettings.ServerSettingsService;
     yield* settings.updateSettings({
@@ -416,7 +463,7 @@ it.effect.each([ID, otherGenerator])("Soft caps and fences a one-shot request th
       type: "refused",
       transfer: "not-sent",
     });
-    expect(upstream).toHaveBeenCalledTimes(4);
+    expect(upstream).toHaveBeenCalledTimes(isAnthropic ? 4 : 5);
   }).pipe(Effect.provide(rescueLayer())),
 );
 
