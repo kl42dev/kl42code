@@ -41,7 +41,9 @@ export const accessConfig: Record<
 > = {
   "read-only": {
     label: msg("Read only"),
-    description: msg("Read projects and threads. Cannot start, message or change anything."),
+    description: msg(
+      "Read projects, threads, and connected issue trackers. Cannot start, message or change anything.",
+    ),
     icon: EyeIcon,
   },
   ...runtimeModeConfig,
@@ -386,8 +388,8 @@ export function McpConsent({
             </RadioGroup>
             <p className="text-xs text-muted-foreground">
               <T>
-                Beyond read only, it can start, message and stop threads, and none of them can run
-                with more than the mode you pick.
+                Beyond read only, it can start, message and stop threads, and write to connected
+                issue trackers. None of those threads can run with more than the mode you pick.
               </T>
             </p>
           </div>

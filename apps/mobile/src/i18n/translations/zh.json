@@ -4217,7 +4217,7 @@
   "4a9a6f6111329b54": "重新加载 {title}",
   "12f0890f800baa7a": "页面不可用",
   "9c5a2e144cefdf2f": "只读",
-  "12d03e02951725b0": "读取项目和会话，不能启动会话、发送消息或进行任何更改。",
+  "03d6edbd616f7d68": "Read projects, threads, and connected issue trackers. Cannot start, message or change anything.",
   "63fd02d55f0e4417": "将一台机器关联到此环境",
   "4136b6bb217cc0b8": "将 {target} 关联到此环境",
   "0986757d94229f8f": "选择机器…",

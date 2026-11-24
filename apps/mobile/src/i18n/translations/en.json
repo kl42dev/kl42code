@@ -4221,7 +4221,7 @@
   "4a9a6f6111329b54": "Reload {title}",
   "12f0890f800baa7a": "Page unavailable",
   "9c5a2e144cefdf2f": "Read only",
-  "12d03e02951725b0": "Read projects and threads. Cannot start, message or change anything.",
+  "03d6edbd616f7d68": "Read projects, threads, and connected issue trackers. Cannot start, message or change anything.",
   "63fd02d55f0e4417": "Link a machine to this environment",
   "4136b6bb217cc0b8": "Link {target} to this environment",
   "0986757d94229f8f": "Choose machine…",
