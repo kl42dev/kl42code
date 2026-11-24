@@ -8210,24 +8210,35 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           );
         });
 
+        const releaseThreadClosing = (threadId: string, expected?: Deferred.Deferred<void>) =>
+          Effect.suspend(() => {
+            const current = threadClosings.get(threadId);
+            if (current === undefined || (expected !== undefined && current !== expected))
+              return Effect.void;
+            threadClosings.delete(threadId);
+            return Deferred.succeed(current, undefined).pipe(Effect.asVoid);
+          });
+
         const unsubscribeNativeThread = Effect.fn("CodexAdapterV2.unsubscribeNativeThread")(
           function* (threadId: string) {
             const pending = threadClosings.get(threadId);
             const closed = pending ?? (yield* Deferred.make<void>());
             if (pending === undefined) threadClosings.set(threadId, closed);
-            const { status } = yield* client.request("thread/unsubscribe", { threadId });
-            if (nativeContextPolicyVerified) {
-              if (
-                (status === "notLoaded" || (status === "notSubscribed" && pending === undefined)) &&
-                threadClosings.get(threadId) === closed
-              ) {
-                threadClosings.delete(threadId);
-                yield* Deferred.succeed(closed, undefined);
-              }
-              if (status === "notLoaded") {
-                const state = contextPolicies.get(threadId);
-                if (state !== undefined) state.loaded = false;
-              }
+            const { status } = yield* client
+              .request("thread/unsubscribe", { threadId })
+              .pipe(
+                Effect.onExit((exit) =>
+                  Exit.isFailure(exit) && pending === undefined
+                    ? releaseThreadClosing(threadId, closed)
+                    : Effect.void,
+                ),
+              );
+            if (status === "notLoaded" || (status === "notSubscribed" && pending === undefined)) {
+              yield* releaseThreadClosing(threadId, closed);
+            }
+            if (nativeContextPolicyVerified && status === "notLoaded") {
+              const state = contextPolicies.get(threadId);
+              if (state !== undefined) state.loaded = false;
             }
             return { status, closed };
           },
@@ -8321,7 +8332,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     Effect.timeout("10 seconds"),
                   );
                   if (unsubscribe.status === "notSubscribed") return;
-                  yield* Deferred.await(unsubscribe.closed).pipe(Effect.timeout("10 seconds"));
+                  yield* Deferred.await(unsubscribe.closed).pipe(
+                    Effect.timeout("10 seconds"),
+                    Effect.onExit((exit) =>
+                      Exit.isFailure(exit)
+                        ? releaseThreadClosing(threadId, unsubscribe.closed)
+                        : Effect.void,
+                    ),
+                  );
                 }
                 state.loaded = false;
                 const response = yield* resumeNativeThread(threadId, {
@@ -8906,8 +8924,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const closing = nativeContextPolicyVerified
                 ? threadClosings.get(nativeThreadId)
                 : undefined;
-              if (closing !== undefined)
-                yield* Deferred.await(closing).pipe(Effect.timeoutOption("10 seconds"));
+              if (closing !== undefined) {
+                const settled = yield* Deferred.await(closing).pipe(
+                  Effect.timeoutOption("10 seconds"),
+                );
+                if (Option.isNone(settled)) yield* releaseThreadClosing(nativeThreadId, closing);
+              }
               const existing = contextPolicies.get(nativeThreadId);
               if (
                 existing !== undefined &&
@@ -9251,6 +9273,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               // unarchives it on the next turn.
               if (unloadInput.archive === true) {
                 yield* client.request("thread/archive", { threadId: nativeThreadId });
+                yield* releaseThreadClosing(nativeThreadId);
                 const state = contextPolicies.get(nativeThreadId);
                 if (state !== undefined) state.loaded = false;
               } else {

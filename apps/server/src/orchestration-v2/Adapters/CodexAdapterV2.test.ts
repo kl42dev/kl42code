@@ -1633,6 +1633,8 @@ describe("CodexAdapterV2 native thread context policy", () => {
     let busy = false;
     let wrongResumeId = false;
     let resumeModelOverride: string | undefined;
+    let failUnsubscribe = false;
+    let heldUnsubscribe: Deferred.Deferred<string> | undefined;
     let heldClose: Deferred.Deferred<string> | undefined;
     let heldResourceRead: Deferred.Deferred<number> | undefined;
     const emit = (frame: unknown) =>
@@ -1733,6 +1735,19 @@ describe("CodexAdapterV2 native thread context policy", () => {
                   return;
                 }
                 case "thread/unsubscribe":
+                  if (failUnsubscribe) {
+                    failUnsubscribe = false;
+                    yield* emit({
+                      id,
+                      error: { code: -32600, message: `unsubscribe rejected: ${threadId}` },
+                    });
+                    return;
+                  }
+                  if (heldUnsubscribe !== undefined) {
+                    yield* Deferred.succeed(heldUnsubscribe, threadId);
+                    heldUnsubscribe = undefined;
+                    return;
+                  }
                   nativeThreads.delete(threadId);
                   yield* emit({ id, result: { status: "unsubscribed" } });
                   if (heldClose === undefined) {
@@ -1973,6 +1988,14 @@ describe("CodexAdapterV2 native thread context policy", () => {
       setResumeModelOverride: (value: string | undefined) => {
         resumeModelOverride = value;
       },
+      failNextUnsubscribe: () => {
+        failUnsubscribe = true;
+      },
+      holdUnsubscribe: Effect.gen(function* () {
+        const requested = yield* Deferred.make<string>();
+        heldUnsubscribe = requested;
+        return { requested: Deferred.await(requested) };
+      }),
       holdClose: Effect.gen(function* () {
         const closed = yield* Deferred.make<string>();
         heldClose = closed;
@@ -2403,6 +2426,54 @@ describe("CodexAdapterV2 native thread context policy", () => {
         assert.equal(replaced.id, placeholderId);
         assert.equal(replaced.contextPolicyBinding?.attachment.providerThreadId, placeholderId);
         assert.notEqual(fixture.nativeId(replaced), fixture.nativeId(loaded));
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "does not leave an unresolved close wait after a failed, interrupted, or timed-out unsubscribe",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* openFixture();
+        const thread = yield* fixture.openThread(admitted("start", threshold(30_000), 200_000));
+
+        const assertResumeDoesNotStall = Effect.fn("assertResumeDoesNotStall")(function* () {
+          const resumed = yield* fixture.runtime.resumeThread({
+            providerThread: thread,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          assert.equal(fixture.nativeId(resumed), fixture.nativeId(thread));
+        });
+
+        fixture.failNextUnsubscribe();
+        const failed = yield* fixture.runtime.unloadThread!({ providerThread: thread }).pipe(
+          Effect.flip,
+        );
+        assert.equal(failed._tag, "ProviderAdapterProtocolError");
+        yield* assertResumeDoesNotStall();
+
+        const heldUnsub = yield* fixture.holdUnsubscribe;
+        const unloading = yield* fixture.runtime.unloadThread!({ providerThread: thread }).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        assert.equal(yield* heldUnsub.requested, fixture.nativeId(thread));
+        yield* Fiber.interrupt(unloading);
+        yield* assertResumeDoesNotStall();
+
+        const heldClose = yield* fixture.holdClose;
+        const rebinding = yield* fixture.runtime
+          .startTurn(
+            yield* fixture.turnInput(thread, admitted("changed", threshold(60_000), 200_000)),
+          )
+          .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+        assert.equal(yield* heldClose.unsubscribed, fixture.nativeId(thread));
+        yield* TestClock.adjust("10 seconds");
+        assert.instanceOf(
+          yield* Fiber.join(rebinding),
+          ProviderAdapter.ProviderAdapterTurnStartError,
+        );
+        yield* fixture.takeEvents;
+        yield* assertResumeDoesNotStall();
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });
