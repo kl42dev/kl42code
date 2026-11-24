@@ -1177,8 +1177,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       })),
     ).pipe(Layer.provide(ServerSecretStore.layer));
     const layerSettings = ServerSettingsModule.layer.pipe(
-      Layer.provide(layerSecret),
-      Layer.provide(ManagedPolicy.layerTest()),
+      Layer.provideMerge(layerSecret),
+      Layer.provideMerge(ManagedPolicy.layerTest()),
       Layer.provideMerge(Layer.fresh(SqlitePersistence.layerMemory)),
       Layer.provideMerge(
         Layer.fresh(
@@ -1188,9 +1188,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     );
     return Effect.gen(function* () {
       const instanceId = ProviderInstanceId.make("codex_cached");
+      const projectId = ProjectId.make("tools-settings");
       const service = yield* ServerSettingsModule.ServerSettingsService;
       const save = (value: string) =>
         service.updateSettings({
+          linkedEnvironmentsEnabled: true,
+          enableDeviceSupport: true,
+          enableAgentBrowserAccess: false,
+          enableAgentDeviceAccess: false,
+          projectSettingsOverrides: {
+            [projectId]: { enableAgentBrowserAccess: true, enableAgentDeviceAccess: true },
+          },
           providerInstances: {
             [instanceId]: {
               driver: ProviderDriverKind.make("codex"),
@@ -1209,6 +1217,21 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       assert.equal(reads, 0);
       yield* save("sk-second");
       assert.equal(yield* token, "sk-second");
+
+      yield* Effect.gen(function* () {
+        const fresh = yield* ServerSettingsModule.ServerSettingsService;
+        assert.isUndefined(yield* fresh.peekAgentToolSettings(projectId));
+        yield* fresh.getWsConnectClientConfig;
+        reads = 0;
+        assert.deepEqual(yield* fresh.peekAgentToolSettings(projectId), {
+          linkedEnvironments: true,
+          browser: true,
+          devices: true,
+        });
+        assert.equal(reads, 0);
+        yield* fresh.getSettings;
+        assert.isAbove(reads, 0);
+      }).pipe(Effect.provide(Layer.fresh(ServerSettingsModule.layer)));
     }).pipe(Effect.provide(layerSettings));
   });
 

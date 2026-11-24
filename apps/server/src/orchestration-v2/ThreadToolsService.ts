@@ -8,7 +8,6 @@ import {
   type ThreadToolsSnapshot,
 } from "@t3tools/contracts";
 import type { ProviderThreadToolsFacts } from "@t3tools/provider-core/server/ProviderAdapter";
-import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -174,7 +173,7 @@ const make = Effect.gen(function* () {
       const owner =
         audience.teamHost === undefined &&
         AuthStandardClientScopes.every((scope) => audience.scopes.includes(scope));
-      const [live, settings, device] = yield* Effect.all([
+      const [live, access, device] = yield* Effect.all([
         thread.providerSessionId === null
           ? Effect.undefined
           : sessions.peekThreadToolsAttachment({
@@ -184,14 +183,9 @@ const make = Effect.gen(function* () {
               instanceId: thread.instanceId,
               cwd: thread.cwd,
             }),
-        Effect.option(serverSettings.getSettings),
+        serverSettings.peekAgentToolSettings(thread.projectPresent ? thread.projectId : null),
         devices.state,
       ]);
-      const settingsValue = Option.getOrUndefined(settings);
-      const effective =
-        settingsValue === undefined || !thread.projectPresent
-          ? undefined
-          : resolveProjectSettings(settingsValue, thread.projectId).settings;
       const provider = yield* providers
         .peekThreadToolsProvider({
           threadId,
@@ -201,7 +195,7 @@ const make = Effect.gen(function* () {
         .pipe(Effect.timeoutOption("100 millis"), Effect.map(Option.getOrUndefined));
 
       const sampledAt = yield* Clock.currentTimeMillis;
-      const links = settingsValue?.linkedEnvironmentsEnabled;
+      const links = access?.linkedEnvironments;
       const forge = catalogEvidence.readForge(threadId, thread.projectId, sampledAt);
       const summary = thread.toolkitPolicySummary;
       const list = catalogEvidence.read({
@@ -251,12 +245,8 @@ const make = Effect.gen(function* () {
           state,
           issued: issuedCapabilities(live?.capabilities),
           nextAttachment: {
-            browser: capability(effective?.enableAgentBrowserAccess),
-            devices: capability(
-              effective === undefined
-                ? undefined
-                : effective.enableDeviceSupport && effective.enableAgentDeviceAccess,
-            ),
+            browser: capability(access?.browser),
+            devices: capability(access?.devices),
             backgroundWait: capability(provider?.backgroundWait),
           },
         },

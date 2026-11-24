@@ -391,6 +391,7 @@ const fixture = Effect.fn("fixture")(function* (
         ready: Effect.void,
         getWsConnectClientConfig: Effect.succeed({ wsConnectUrl: null }),
         getSettings: Ref.get(settings),
+        peekAgentToolSettings: () => Effect.undefined,
         updateSettings: (patch) =>
           Ref.updateAndGet(settings, (current) => ({
             ...current,

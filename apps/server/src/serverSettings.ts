@@ -383,6 +383,10 @@ export class ServerSettingsService extends Context.Service<
 
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
 
+    readonly peekAgentToolSettings: (
+      projectId: ProjectId | null,
+    ) => Effect.Effect<ReturnType<typeof resolveAgentToolSettings> | undefined>;
+
     readonly getWsConnectClientConfig: Effect.Effect<WsConnectClientConfig>;
 
     /** The precondition sees the same materialized, effective settings as getSettings. */
@@ -410,6 +414,32 @@ export class ServerSettingsService extends Context.Service<
     overrides: DeepPartial<ServerSettings> = {},
     managedPolicy?: ManagedPolicySummary,
   ) => layerTest(overrides, managedPolicy);
+}
+
+function selectAgentToolSettings(settings: ServerSettings) {
+  return {
+    linkedEnvironments: settings.linkedEnvironmentsEnabled,
+    browser: settings.enableAgentBrowserAccess,
+    devices: settings.enableAgentDeviceAccess,
+    deviceSupport: settings.enableDeviceSupport,
+    overrides: settings.projectSettingsOverrides,
+  };
+}
+
+function resolveAgentToolSettings(
+  settings: ReturnType<typeof selectAgentToolSettings>,
+  projectId: ProjectId | null,
+) {
+  const overrides = projectId === null ? undefined : settings.overrides[projectId];
+  return {
+    linkedEnvironments: settings.linkedEnvironments,
+    browser:
+      projectId === null ? undefined : (overrides?.enableAgentBrowserAccess ?? settings.browser),
+    devices:
+      projectId === null
+        ? undefined
+        : settings.deviceSupport && (overrides?.enableAgentDeviceAccess ?? settings.devices),
+  };
 }
 
 const makeWsConnectClientConfig = Effect.fn("serverSettings.wsConnectClientConfig")(function* (
@@ -465,6 +495,12 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     start: Effect.void,
     ready: Effect.void,
     getSettings,
+    peekAgentToolSettings: (projectId) =>
+      Ref.get(currentSettingsRef).pipe(
+        Effect.map((settings) =>
+          resolveAgentToolSettings(selectAgentToolSettings(settings), projectId),
+        ),
+      ),
     getWsConnectClientConfig: yield* makeWsConnectClientConfig(getSettings),
     updateSettings: (patch, precondition) =>
       updateTestSettings((currentSettings) =>
@@ -1082,10 +1118,18 @@ const make = Effect.gen(function* () {
     return { settings: migrated, parseFailure };
   });
 
-  const settingsCache = yield* Cache.makeWith((_key: typeof cacheKey) => loadSettingsFromDisk, {
-    capacity: 1,
-    timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero),
+  const cacheEntry = ({ settings, parseFailure }: Effect.Success<typeof loadSettingsFromDisk>) => ({
+    settings,
+    parseFailure,
+    agentTools: selectAgentToolSettings(managed.applyLocks(settings)),
   });
+  const settingsCache = yield* Cache.makeWith(
+    (_key: typeof cacheKey) => loadSettingsFromDisk.pipe(Effect.map(cacheEntry)),
+    {
+      capacity: 1,
+      timeToLive: (exit) => (Exit.isSuccess(exit) ? Duration.infinity : Duration.zero),
+    },
+  );
 
   const getSettingsFromCache = Cache.get(settingsCache, cacheKey).pipe(
     Effect.map((loaded) => loaded.settings),
@@ -1413,7 +1457,11 @@ const make = Effect.gen(function* () {
             return materializedExit.value;
           }).pipe(Effect.ensuring(invalidateMaterialized)),
         );
-        yield* Cache.set(settingsCache, cacheKey, { settings: next, parseFailure: Option.none() });
+        yield* Cache.set(
+          settingsCache,
+          cacheKey,
+          cacheEntry({ settings: next, parseFailure: Option.none() }),
+        );
         const resolved = toEffective(materializedNext);
         materialized = { source: next, value: resolved };
         yield* emitChange(next);
@@ -1567,6 +1615,14 @@ const make = Effect.gen(function* () {
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,
+    peekAgentToolSettings: (projectId) =>
+      Cache.getSuccess(settingsCache, cacheKey).pipe(
+        Effect.map((cached) =>
+          Option.isSome(cached)
+            ? resolveAgentToolSettings(cached.value.agentTools, projectId)
+            : undefined,
+        ),
+      ),
     getWsConnectClientConfig: yield* makeWsConnectClientConfig(
       getSettingsFromCache.pipe(Effect.map(managed.applyLocks)),
     ),
