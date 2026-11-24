@@ -420,14 +420,13 @@ function configuredRescueGenerator(
   if (input.choice !== undefined && explicit === undefined)
     return { type: "unavailable", reason: "invalid-selection" };
 
+  const configured = project ?? environment;
   const selection =
     explicit !== undefined && input.choice !== undefined
       ? { instanceId: explicit, model: input.choice.model }
-      : standalone(project)
-        ? project
-        : standalone(environment)
-          ? environment
-          : undefined;
+      : standalone(configured)
+        ? configured
+        : undefined;
   if (selection === undefined) return { type: "unset" };
   if (standaloneDisallowed) return { type: "unavailable", reason: "managed-policy" };
   const config = textGeneratorForSelection(settings, selection.instanceId);

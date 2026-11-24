@@ -307,6 +307,18 @@ it.effect("Soft resolves the explicit choice, then project and environment selec
       reason: "unqualified",
     });
 
+    yield* settings.updateSettings({
+      projectSettingsOverrides: {
+        [rescueProjectId]: {
+          textGenerationModelSelection: {
+            instanceId: ProviderInstanceId.make("codex"),
+            model: "gpt-5",
+          },
+        },
+      },
+    });
+    expect(yield* resolve()).toEqual({ type: "unset" });
+
     yield* settings.updateSettings({ projectSettingsOverrides: { [rescueProjectId]: null } });
     expect(yield* resolve()).toMatchObject({
       type: "available",
@@ -422,6 +434,20 @@ it.effect("Soft can use only the captured qualified coding model when standalone
     expect(yield* service.resolve({ ...input, choice: explicit })).toMatchObject({
       type: "unavailable",
       reason: "unqualified",
+    });
+    yield* settings.updateSettings({
+      projectSettingsOverrides: {
+        [rescueProjectId]: {
+          textGenerationModelSelection: {
+            instanceId: codingSelection.instanceId,
+            model: "other-project-model",
+          },
+        },
+      },
+    });
+    expect(yield* service.resolve(input)).toMatchObject({
+      type: "available",
+      generator: { route: { kind: "coding-agent", selection: codingSelection } },
     });
     yield* settings.updateSettings({
       projectSettingsOverrides: { [rescueProjectId]: null },
