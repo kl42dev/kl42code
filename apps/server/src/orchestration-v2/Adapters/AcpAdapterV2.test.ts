@@ -14094,4 +14094,197 @@ describe("ACP context policy negotiation and measurement", () => {
         );
       }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
+
+  it.effect(
+    "fences replaced-runtime provider thread, usage, and commands when a native session id repeats while preserving same-process A -> B -> A commands",
+    () =>
+      Effect.gen(function* () {
+        const selfInvocation = yield* resolveSelfInvocation();
+        const instanceId = ProviderInstanceId.make("acp-policy-replacement-fence");
+        const modelSelection: ModelSelection = { instanceId, model: "default" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: "/workspace",
+        });
+        const threadId = ThreadId.make("thread-acp-policy-replacement");
+        const providerSessionId = ProviderSessionId.make("ps-acp-policy-replacement");
+        const runtimes: Array<FakeAcpRuntimeControls> = [];
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation,
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            compactViaAdvertisedCommand: true,
+            makeRuntime: () =>
+              Effect.sync(() => {
+                const index = runtimes.length;
+                const fake = makeInMemoryAcpRuntime({
+                  // Replacement runtimes deliberately reuse the exact same native session id.
+                  initialSessionId: "sess-reused",
+                  initialCommands: index === 0 ? ["compact"] : ["plan"],
+                  loadedSessionCommands: {
+                    "sess-other": ["plan"],
+                    // Reloading sess-reused within the SAME runtime sends no new command list.
+                    "sess-reused": undefined,
+                  },
+                  onPrompt: ({ sessionId, sendUpdate }) =>
+                    index === 0
+                      ? sendUpdate(sessionId, {
+                          sessionUpdate: "usage_update",
+                          used: 170_000,
+                          size: 200_000,
+                        }).pipe(Effect.as({ stopReason: "end_turn" as const }))
+                      : Effect.succeed({ stopReason: "end_turn" as const }),
+                });
+                runtimes.push(fake);
+                return fake.runtime;
+              }),
+          },
+        });
+
+        const session = yield* adapter.openSession({
+          continuationGeneration: "gen-replace-1",
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* session.events.pipe(
+          Stream.runForEach((event) => Queue.offer(eventQueue, event)),
+          Effect.forkScoped,
+        );
+        const initialThread = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal(initialThread.contextPolicyNegotiation?.canCompact, true);
+
+        // Same-process A -> B -> A reactivation where A sends no fresh command list preserves A's commands.
+        const otherThread = yield* session.resumeThread({
+          providerThread: {
+            ...initialThread,
+            nativeThreadRef: {
+              driver: ACP_TEST_DRIVER,
+              nativeId: "sess-other",
+              strength: "strong",
+            },
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal(otherThread.contextPolicyNegotiation?.canCompact, false);
+        const reactivatedA = yield* session.resumeThread({
+          providerThread: initialThread,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.equal(
+          reactivatedA.contextPolicyNegotiation?.canCompact,
+          true,
+          "same-process A -> B -> A without fresh command list must retain A's advertised compact",
+        );
+
+        // Turn 1 on Runtime #1 produces a qualified sample (170_000, sampleOrdinal: 1).
+        const now = yield* DateTime.now;
+        yield* session.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread: reactivatedA,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: 1,
+            modelSelection,
+            messageText: "turn-1",
+          }),
+        );
+        const turn1Events = yield* collectTurnEvents(eventQueue);
+        const turn1Final = turn1Events
+          .filter(
+            (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
+              event.type === "provider_thread.updated",
+          )
+          .at(-1)!.providerThread;
+        assert.equal(turn1Final.contextUsage?.usedTokens, 170_000);
+        assert.equal(turn1Final.contextUsage?.policyMeasurement?.sampleOrdinal, 1);
+
+        // Force a replacement runtime reusing the exact same native session id "sess-reused".
+        const replacement = yield* session.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+          forceNewNativeThread: true,
+          existingProviderThread: turn1Final,
+        });
+        assert.lengthOf(runtimes, 2);
+        assert.equal(replacement.id, turn1Final.id);
+        assert.equal(replacement.nativeThreadRef?.nativeId, "sess-reused");
+        assert.equal(replacement.contextPolicyNegotiation?.canCompact, false);
+        assert.isNull(replacement.contextUsage);
+
+        // Staged startup updates on Runtime #2 must NEVER republish Runtime #1's cached providerThread or sample.
+        const queuedAfterReplace = yield* Queue.clear(eventQueue);
+        assert.deepEqual(
+          queuedAfterReplace.map((event) =>
+            event.type === "provider_thread.updated"
+              ? event.providerThread.contextUsage?.policyMeasurement?.sampleOrdinal
+              : event.type,
+          ),
+          [],
+          "replacement startup must not emit retired provider_thread events",
+        );
+
+        // Turn 2 on Runtime #2 (no usage reported) must open and settle without Runtime #1's 170_000.
+        yield* session.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread: replacement,
+            instanceId,
+            runtimePolicy,
+            now,
+            ordinal: 2,
+            modelSelection,
+            messageText: "turn-2",
+          }),
+        );
+        const turn2Events = yield* collectTurnEvents(eventQueue);
+        const turn2ThreadUpdates = turn2Events.filter(
+          (event): event is Extract<typeof event, { type: "provider_thread.updated" }> =>
+            event.type === "provider_thread.updated",
+        );
+        assert.isNull(
+          turn2ThreadUpdates[0]?.providerThread.contextUsage,
+          "turn 2 opening update must not inherit retired runtime usage",
+        );
+        assert.isNull(
+          turn2ThreadUpdates.at(-1)?.providerThread.contextUsage,
+          "turn 2 settled update must not inherit retired runtime usage",
+        );
+
+        // Rollback reusing the same native session id also fences away Runtime #2's cached state.
+        yield* runtimes[1]!.sendUpdate("sess-reused", {
+          sessionUpdate: "usage_update",
+          used: 88_000,
+          size: 200_000,
+        });
+        yield* Queue.take(eventQueue);
+        const rolledBack = yield* session.rollbackThread({
+          providerThread: turn2ThreadUpdates.at(-1)!.providerThread,
+          target: {
+            type: "thread_start",
+            checkpointId: CheckpointId.make("cp-replace-fence"),
+            appRunOrdinal: 0,
+          },
+          providerThreadTurns: [],
+        });
+        assert.lengthOf(runtimes, 3);
+        assert.equal(rolledBack.providerThread.nativeThreadRef?.nativeId, "sess-reused");
+        assert.isNull(rolledBack.providerThread.contextUsage);
+        assert.deepEqual(yield* Queue.clear(eventQueue), []);
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
 });

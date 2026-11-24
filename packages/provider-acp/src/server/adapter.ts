@@ -2381,7 +2381,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         // session/load replays history before activeSessionId names the loaded session.
         const loadingSessionId = yield* Ref.make<string | null>(null);
         const contextUsageBySessionId = yield* Ref.make(
-          new Map<string, ThreadTokenUsageSnapshot>(),
+          new Map<
+            string,
+            { readonly generation: number; readonly usage: ThreadTokenUsageSnapshot }
+          >(),
         );
         // A null baseline is a fresh session. An absent one has no attributable starting cost.
         const sessionCosts = new Map<
@@ -2392,7 +2395,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           new Map<string, OrchestrationV2ProviderThreadNativeMetadata>(),
         );
         const providerThreadByNativeSessionId = yield* Ref.make(
-          new Map<string, OrchestrationV2ProviderThread>(),
+          new Map<
+            string,
+            { readonly generation: number; readonly providerThread: OrchestrationV2ProviderThread }
+          >(),
         );
         const nativeBuildConfigurationBySessionId = new Map<string, AcpNativeBuildConfiguration>();
         const plansBySessionId = new Map<string, ActiveAcpTurn["plans"]>();
@@ -2418,8 +2424,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           nativeChildren.clear();
           sessionWorkResetPending = false;
         };
-        let pruneSessionPolicyCommands: (sessionId: string) => Effect.Effect<void> = () =>
-          Effect.void;
         const setActiveSessionSetup = Effect.fnUntraced(function* (
           setup: AcpSessionRuntime.AcpSessionRuntimeStartResult,
           deferWorkReset = false,
@@ -2438,7 +2442,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (deferWorkReset) sessionWorkResetPending = true;
           else resetSessionWork();
           yield* Ref.set(activeSessionSetup, setup);
-          yield* pruneSessionPolicyCommands(setup.sessionId);
         });
         const activeSelection = yield* Ref.make<ModelSelection | null>(null);
         const activeInteractionMode = yield* Ref.make<ProviderInteractionMode | null>(null);
@@ -2495,29 +2498,73 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           readonly initialModelId: string | undefined;
         } | null>(null);
         let contextPolicySampleOrdinal = 0;
-        pruneSessionPolicyCommands = Effect.fnUntraced(function* (sessionId: string) {
+        const readContextUsageForSession = Effect.fnUntraced(function* (sessionId: string) {
           const generation = yield* Ref.get(runtimeCallbackGeneration);
-          yield* SubscriptionRef.update(advertisedCommandNames, (current) => {
-            const retained = current.get(sessionId);
-            if (
-              current.size === 0 ||
-              (current.size === 1 && retained !== undefined && retained.generation === generation)
-            ) {
-              return current;
-            }
-            const next = new Map<
+          const entry = (yield* Ref.get(contextUsageBySessionId)).get(sessionId);
+          return entry !== undefined && entry.generation === generation ? entry.usage : undefined;
+        });
+        const setContextUsageForSession = Effect.fnUntraced(function* (
+          sessionId: string,
+          usage: ThreadTokenUsageSnapshot,
+        ) {
+          const generation = yield* Ref.get(runtimeCallbackGeneration);
+          yield* Ref.update(contextUsageBySessionId, (current) => {
+            const updated = new Map<
               string,
-              { readonly generation: number; readonly names: ReadonlySet<string> }
+              { readonly generation: number; readonly usage: ThreadTokenUsageSnapshot }
             >();
-            if (retained !== undefined && retained.generation === generation) {
-              next.set(sessionId, retained);
+            for (const [id, entry] of current) {
+              if (entry.generation === generation) updated.set(id, entry);
             }
-            return next;
+            updated.set(sessionId, { generation, usage });
+            return updated;
+          });
+        });
+        const deleteContextUsageForSession = Effect.fnUntraced(function* (sessionId: string) {
+          const generation = yield* Ref.get(runtimeCallbackGeneration);
+          yield* Ref.update(contextUsageBySessionId, (current) => {
+            if (!current.has(sessionId)) return current;
+            const updated = new Map<
+              string,
+              { readonly generation: number; readonly usage: ThreadTokenUsageSnapshot }
+            >();
+            for (const [id, entry] of current) {
+              if (id !== sessionId && entry.generation === generation) updated.set(id, entry);
+            }
+            return updated;
+          });
+        });
+        const readProviderThreadForSession = Effect.fnUntraced(function* (sessionId: string) {
+          const generation = yield* Ref.get(runtimeCallbackGeneration);
+          const entry = (yield* Ref.get(providerThreadByNativeSessionId)).get(sessionId);
+          return entry !== undefined && entry.generation === generation
+            ? entry.providerThread
+            : undefined;
+        });
+        const setProviderThreadForSession = Effect.fnUntraced(function* (
+          sessionId: string,
+          providerThread: OrchestrationV2ProviderThread,
+        ) {
+          const generation = yield* Ref.get(runtimeCallbackGeneration);
+          yield* Ref.update(providerThreadByNativeSessionId, (current) => {
+            const updated = new Map<
+              string,
+              {
+                readonly generation: number;
+                readonly providerThread: OrchestrationV2ProviderThread;
+              }
+            >();
+            for (const [id, entry] of current) {
+              if (entry.generation === generation) updated.set(id, entry);
+            }
+            updated.set(sessionId, { generation, providerThread });
+            return updated;
           });
         });
         const clearContextPolicyRuntimeState = Effect.gen(function* () {
           yield* SubscriptionRef.set(advertisedCommandNames, new Map());
           yield* Ref.set(contextUsageBySessionId, new Map());
+          yield* Ref.set(providerThreadByNativeSessionId, new Map());
           yield* Ref.set(confirmedContextPolicyBasis, null);
         });
         const currentAdvertisedCommandsForSession = Effect.fnUntraced(function* (
@@ -2622,9 +2669,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         ) {
           if (!negotiatesContextPolicy) return;
           if ((yield* Ref.get(activeSessionId)) !== sessionId) return;
-          const knownProviderThread = (yield* Ref.get(providerThreadByNativeSessionId)).get(
-            sessionId,
-          );
+          const knownProviderThread = yield* readProviderThreadForSession(sessionId);
           if (knownProviderThread === undefined) return;
           const context = yield* Ref.get(activeTurn);
           const updated = yield* applyContextPolicyNegotiation(
@@ -2645,9 +2690,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             ...updated,
             updatedAt: yield* DateTime.now,
           };
-          yield* Ref.update(providerThreadByNativeSessionId, (current) =>
-            new Map(current).set(sessionId, providerThread),
-          );
+          yield* setProviderThreadForSession(sessionId, providerThread);
           yield* emitProviderEvent({
             type: "provider_thread.updated",
             driver,
@@ -2696,15 +2739,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* publishContextPolicyNegotiationIfChanged(sessionId);
         });
         const invalidateIdleContextUsage = Effect.fnUntraced(function* (sessionId: string) {
-          yield* Ref.update(contextUsageBySessionId, (current) => {
-            if (!current.has(sessionId)) return current;
-            const updated = new Map(current);
-            updated.delete(sessionId);
-            return updated;
-          });
-          const knownProviderThread = (yield* Ref.get(providerThreadByNativeSessionId)).get(
-            sessionId,
-          );
+          yield* deleteContextUsageForSession(sessionId);
+          const knownProviderThread = yield* readProviderThreadForSession(sessionId);
           if (knownProviderThread === undefined || knownProviderThread.contextUsage === null) {
             return;
           }
@@ -2713,9 +2749,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             contextUsage: null,
             updatedAt: yield* DateTime.now,
           };
-          yield* Ref.update(providerThreadByNativeSessionId, (current) =>
-            new Map(current).set(sessionId, providerThread),
-          );
+          yield* setProviderThreadForSession(sessionId, providerThread);
           yield* emitProviderEvent({
             type: "provider_thread.updated",
             driver,
@@ -4174,9 +4208,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               now,
             });
             subagent.task = { ...subagent.task, providerThreadId: providerThread.id };
-            yield* Ref.update(providerThreadByNativeSessionId, (current) =>
-              new Map(current).set(childSessionId, providerThread),
-            );
+            yield* setProviderThreadForSession(childSessionId, providerThread);
             yield* emitProviderEvent({
               type: "provider_thread.updated",
               driver,
@@ -5075,11 +5107,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               context.contextUsage = null;
               context.turnUsageSample = undefined;
               context.structuredCompactionCompleted = true;
-              yield* Ref.update(contextUsageBySessionId, (current) => {
-                const updated = new Map(current);
-                updated.delete(context.nativeThreadId);
-                return updated;
-              });
+              yield* deleteContextUsageForSession(context.nativeThreadId);
               // A completion projected at turn end must not swallow the agent's later real one.
               yield* markSessionCompacted(
                 context.nativeThreadId,
@@ -6179,9 +6207,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   context.reportedSessionCost = cost;
                 }
               }
-              yield* Ref.update(contextUsageBySessionId, (current) =>
-                new Map(current).set(notification.sessionId, stateEvent.usage),
-              );
+              yield* setContextUsageForSession(notification.sessionId, stateEvent.usage);
               if (context?.nativeThreadId === notification.sessionId) {
                 context.contextUsage = stateEvent.usage;
                 const promptCanQualifyUsage =
@@ -6216,9 +6242,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 context.nativeMetadata = metadata;
               }
             }
-            const knownProviderThread = (yield* Ref.get(providerThreadByNativeSessionId)).get(
-              notification.sessionId,
-            );
+            const knownProviderThread = yield* readProviderThreadForSession(notification.sessionId);
             if (knownProviderThread !== undefined) {
               const now = yield* DateTime.now;
               const providerThread: OrchestrationV2ProviderThread = {
@@ -6227,7 +6251,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   stateEvent._tag === "UsageUpdated"
                     ? stateEvent.usage
                     : (knownProviderThread.contextUsage ??
-                      (yield* Ref.get(contextUsageBySessionId)).get(notification.sessionId) ??
+                      (yield* readContextUsageForSession(notification.sessionId)) ??
                       null),
                 nativeMetadata:
                   (yield* Ref.get(nativeMetadataBySessionId)).get(notification.sessionId) ??
@@ -6235,9 +6259,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   null,
                 updatedAt: now,
               };
-              yield* Ref.update(providerThreadByNativeSessionId, (current) =>
-                new Map(current).set(notification.sessionId, providerThread),
-              );
+              yield* setProviderThreadForSession(notification.sessionId, providerThread);
               yield* emitProviderEvent({
                 type: "provider_thread.updated",
                 driver,
@@ -7515,7 +7537,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 const advertisedCommands = notification.update.availableCommands;
                 const generation = yield* Ref.get(runtimeCallbackGeneration);
                 yield* SubscriptionRef.update(advertisedCommandNames, (current) => {
-                  const updated = new Map(current);
+                  const updated = new Map<
+                    string,
+                    { readonly generation: number; readonly names: ReadonlySet<string> }
+                  >();
+                  for (const [id, entry] of current) {
+                    if (entry.generation === generation) updated.set(id, entry);
+                  }
                   updated.set(sessionId, {
                     generation,
                     names: new Set(
@@ -9113,11 +9141,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           ) {
             context.contextUsage = null;
             context.turnUsageSample = undefined;
-            yield* Ref.update(contextUsageBySessionId, (current) => {
-              const updated = new Map(current);
-              updated.delete(context.nativeThreadId);
-              return updated;
-            });
+            yield* deleteContextUsageForSession(context.nativeThreadId);
             const nativeItemId = `${context.nativeTurnId}:compaction`;
             yield* emitProviderEvent({
               type: "turn_item.updated",
@@ -9213,9 +9237,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             },
             attachmentGeneration,
           );
-          yield* Ref.update(providerThreadByNativeSessionId, (current) =>
-            new Map(current).set(context.nativeThreadId, updatedProviderThread),
-          );
+          yield* setProviderThreadForSession(context.nativeThreadId, updatedProviderThread);
           yield* emitProviderEvent({
             type: "provider_thread.updated",
             driver,
@@ -9979,9 +10001,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const promptWireSettled = yield* Deferred.make<void, never>();
             const promptDispatched = yield* Deferred.make<void, never>();
             const promptStarted = yield* Deferred.make<void, never>();
-            const rememberedContextUsage = (yield* Ref.get(contextUsageBySessionId)).get(
-              requestedSessionId,
-            );
+            const rememberedContextUsage = yield* readContextUsageForSession(requestedSessionId);
             const rememberedNativeMetadata = (yield* Ref.get(nativeMetadataBySessionId)).get(
               requestedSessionId,
             );
@@ -10097,9 +10117,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               },
               turnInput.contextPolicyAttachment?.generation,
             );
-            yield* Ref.update(providerThreadByNativeSessionId, (current) =>
-              new Map(current).set(requestedSessionId, activeProviderThread),
-            );
+            yield* setProviderThreadForSession(requestedSessionId, activeProviderThread);
             yield* emitProviderEvent({
               type: "provider_thread.updated",
               driver,
@@ -10559,9 +10577,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       ? { ...created, id: threadInput.existingProviderThread.id }
                       : created,
                   );
-                  yield* Ref.update(providerThreadByNativeSessionId, (current) =>
-                    new Map(current).set(sessionId, providerThread),
-                  );
+                  yield* setProviderThreadForSession(sessionId, providerThread);
                   return providerThread;
                 }),
               );
@@ -10648,9 +10664,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     status: "idle" as const,
                     updatedAt: now,
                   });
-                  yield* Ref.update(providerThreadByNativeSessionId, (current) =>
-                    new Map(current).set(sessionId, resumed),
-                  );
+                  yield* setProviderThreadForSession(sessionId, resumed);
                   return resumed;
                 }),
               );
@@ -11268,9 +11282,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     status: "idle" as const,
                     updatedAt: now,
                   });
-                  yield* Ref.update(providerThreadByNativeSessionId, (current) =>
-                    new Map(current).set(replacement.sessionId, rolledBackThread),
-                  );
+                  yield* setProviderThreadForSession(replacement.sessionId, rolledBackThread);
                   return {
                     providerThread: rolledBackThread,
                     providerTurns: [],
@@ -11366,9 +11378,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       now,
                     }),
                   );
-                  yield* Ref.update(providerThreadByNativeSessionId, (current) =>
-                    new Map(current).set(forked.sessionId, providerThread),
-                  );
+                  yield* setProviderThreadForSession(forked.sessionId, providerThread);
                   return providerThread;
                 }),
               );
