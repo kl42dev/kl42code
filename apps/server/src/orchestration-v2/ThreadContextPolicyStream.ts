@@ -5,10 +5,11 @@ import type {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 
 import { rpcInitialItems } from "../rpcInitialItems.ts";
-import type { ServerSettingsService } from "../serverSettings.ts";
+import type { ProjectContextPolicySettings, ServerSettingsService } from "../serverSettings.ts";
 import { resolveEffectiveContextPolicy } from "./EffectiveContextPolicy.ts";
 import { coalesceThreadLiveStream, type ThreadLiveInput } from "./ThreadLiveEventCoalescer.ts";
 import type { LiveStreamBufferError } from "./LiveStreamBudget.ts";
@@ -24,13 +25,41 @@ type InitialThreadItems =
   | { readonly snapshot: Snapshot }
   | {
       readonly replay: ReadonlyArray<ThreadEvent>;
-      readonly thread: Effect.Effect<PolicyThread | null>;
+      readonly thread: PolicyThread | null;
     };
 
 type ContextState = {
   readonly thread: PolicyThread | null;
   readonly effectivePolicy: EffectivePolicy | undefined;
 };
+
+function samePolicyBasis(thread: PolicyThread | null, incoming: PolicyThread): boolean {
+  return (
+    thread !== null &&
+    thread.projectId === incoming.projectId &&
+    thread.contextPolicyRevision === incoming.contextPolicyRevision &&
+    Equal.equals(thread.contextPolicy, incoming.contextPolicy)
+  );
+}
+
+function inheritedPolicyChanged(
+  thread: PolicyThread,
+  effectivePolicy: EffectivePolicy | undefined,
+  settings: ProjectContextPolicySettings,
+): boolean {
+  if (thread.contextPolicy !== undefined && thread.contextPolicyRevision !== undefined) {
+    return false;
+  }
+  const entry = settings.projectSettingsOverrides[thread.projectId];
+  if (entry?.contextPolicy === undefined || entry.contextPolicyRevision === undefined) {
+    return effectivePolicy?.key.source !== "baseline";
+  }
+  return (
+    effectivePolicy?.key.source !== "project" ||
+    effectivePolicy.key.revision !== entry.contextPolicyRevision ||
+    !Equal.equals(effectivePolicy.policy, entry.contextPolicy)
+  );
+}
 
 function policyUpdate({
   thread,
@@ -74,15 +103,14 @@ export function streamThreadWithContextPolicy<E>(
         ]).pipe(Stream.concat(coalesceThreadLiveStream(live)));
       }
 
-      const settingsChanges = yield* settings.subscribeChanges;
-      const readSettings = settings.getSettings.pipe(Effect.orElseSucceed(() => undefined));
-      const thread =
-        "snapshot" in initial ? initial.snapshot.projection.thread : yield* initial.thread;
-      const committed = thread === null ? undefined : yield* readSettings;
+      const projectPolicies = yield* settings.subscribeProjectContextPolicies;
+      const readSettings = Effect.option(projectPolicies.current);
+      const thread = "snapshot" in initial ? initial.snapshot.projection.thread : initial.thread;
+      const committed = thread === null ? Option.none() : yield* readSettings;
       const effectivePolicy =
-        thread === null || committed === undefined
+        thread === null || Option.isNone(committed)
           ? undefined
-          : resolveEffectiveContextPolicy(thread, committed);
+          : resolveEffectiveContextPolicy(thread, committed.value);
 
       const state: ContextState = { thread, effectivePolicy };
       const startup: ReadonlyArray<OrchestrationV2ThreadStreamItem> =
@@ -105,9 +133,12 @@ export function streamThreadWithContextPolicy<E>(
       );
 
       const tail = live.pipe(
-        Stream.merge(settingsChanges.pipe(Stream.as({ kind: "settings-changed" } as const)), {
-          haltStrategy: "left",
-        }),
+        Stream.merge(
+          projectPolicies.changes.pipe(
+            Stream.map((settings) => ({ kind: "settings-changed" as const, settings })),
+          ),
+          { haltStrategy: "left" },
+        ),
         Stream.mapAccumArrayEffect(
           () => state,
           (
@@ -124,38 +155,50 @@ export function streamThreadWithContextPolicy<E>(
             ) {
               return Effect.succeed([state, items]);
             }
-            return readSettings.pipe(
-              Effect.map((committed) => {
-                let { thread, effectivePolicy } = state;
-                const output: ThreadLiveInput[] = [];
-                for (const item of items) {
-                  if (item.kind === "event") {
-                    if (item.event.type === "thread.deleted") thread = null;
-                    if (item.event.type === "thread.metadata-updated") {
-                      thread = item.event.payload;
-                      effectivePolicy =
-                        committed === undefined
-                          ? undefined
-                          : resolveEffectiveContextPolicy(thread, committed);
-                      output.push(
-                        effectivePolicy === undefined
-                          ? item
-                          : { ...item, effectiveContextPolicy: effectivePolicy },
-                      );
-                    } else {
-                      output.push(item);
-                    }
-                  } else if (thread !== null && committed !== undefined) {
-                    const refreshed = resolveEffectiveContextPolicy(thread, committed);
-                    if (!Equal.equals(effectivePolicy, refreshed)) {
-                      effectivePolicy = refreshed;
-                      output.push(policyUpdate({ thread, effectivePolicy }));
-                    }
+            return Effect.gen(function* () {
+              let { thread, effectivePolicy } = state;
+              let committed: Option.Option<ProjectContextPolicySettings> | undefined;
+              const output: ThreadLiveInput[] = [];
+              for (const item of items) {
+                if (item.kind === "event") {
+                  if (item.event.type === "thread.deleted") thread = null;
+                  if (
+                    item.event.type !== "thread.metadata-updated" ||
+                    (effectivePolicy !== undefined && samePolicyBasis(thread, item.event.payload))
+                  ) {
+                    output.push(item);
+                    continue;
                   }
+                  thread = item.event.payload;
+                  committed ??= yield* readSettings;
+                  effectivePolicy = Option.isSome(committed)
+                    ? resolveEffectiveContextPolicy(thread, committed.value)
+                    : undefined;
+                  output.push(
+                    effectivePolicy === undefined
+                      ? item
+                      : { ...item, effectiveContextPolicy: effectivePolicy },
+                  );
+                  continue;
                 }
-                return [{ thread, effectivePolicy }, output] as const;
-              }),
-            );
+                if (
+                  thread === null ||
+                  !inheritedPolicyChanged(thread, effectivePolicy, item.settings)
+                ) {
+                  continue;
+                }
+                // A queued Settings notice may predate a policy sent with newer thread metadata.
+                committed ??= yield* readSettings;
+                if (
+                  Option.isSome(committed) &&
+                  inheritedPolicyChanged(thread, effectivePolicy, committed.value)
+                ) {
+                  effectivePolicy = resolveEffectiveContextPolicy(thread, committed.value);
+                  output.push(policyUpdate({ thread, effectivePolicy }));
+                }
+              }
+              return [{ thread, effectivePolicy }, output] as const;
+            });
           },
         ),
         coalesceThreadLiveStream,

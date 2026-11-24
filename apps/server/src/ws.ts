@@ -1075,6 +1075,14 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
 
     // Subscribe before reading persisted events to retain concurrent publishes; clients dedupe overlap by sequence.
     if (input.afterSequence !== undefined) {
+      // Read the policy basis before the replay cut so it cannot include metadata still in the live tail.
+      let thread =
+        input.requestCompletionMarker === true
+          ? yield* threadManagement.getThreadRecords(input.threadId, []).pipe(
+              Effect.map(({ thread }) => (thread.deletedAt === null ? thread : null)),
+              Effect.orElseSucceed(() => null),
+            )
+          : null;
       const highWater = yield* applicationEvents.latestAgentSequence(input.threadId).pipe(
         Effect.mapError(
           (cause) =>
@@ -1168,18 +1176,13 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       if (plan.mode === "snapshot") {
         return yield* snapshotThenLive();
       }
-      return withLiveTail(
-        {
-          replay,
-          thread: Effect.suspend(() =>
-            threadManagement.getThreadRecords(input.threadId, []).pipe(
-              Effect.map(({ thread }) => (thread.deletedAt === null ? thread : null)),
-              Effect.orElseSucceed(() => null),
-            ),
-          ),
-        },
-        highWater,
-      );
+      if (input.requestCompletionMarker === true) {
+        for (const { event } of replay) {
+          if (event.type === "thread.metadata-updated") thread = event.payload;
+          if (event.type === "thread.deleted") thread = null;
+        }
+      }
+      return withLiveTail({ replay, thread }, highWater);
     }
 
     return yield* snapshotThenLive();

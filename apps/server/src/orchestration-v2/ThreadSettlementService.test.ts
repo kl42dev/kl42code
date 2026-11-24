@@ -683,6 +683,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
     subscribeChanges: PubSub.subscribe(settingsChanges).pipe(
       Effect.map((subscription) => Stream.fromSubscription(subscription)),
     ),
+    subscribeProjectContextPolicies: Effect.die("Unexpected thread policy subscription"),
   });
 
   const layerDependencies = Layer.mergeAll(

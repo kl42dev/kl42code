@@ -186,7 +186,6 @@ it.effect("relays a linked thread's snapshot and live items, and stops when the 
       expect(yield* Queue.take(received)).toMatchObject({
         kind: "event",
         sequence: 9,
-        effectiveContextPolicy,
       });
       yield* b.settings.updateSettings({
         projectContextDefaults: { [projectId]: { contextPolicy: null } },

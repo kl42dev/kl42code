@@ -10,6 +10,7 @@ import {
   ModelSelection,
   ProjectId,
   ProjectScript,
+  type OrchestrationV2ThreadStreamItem,
   ProviderDriverKind,
   type ProviderInstanceEnvironment,
   ProviderInstanceId,
@@ -18,6 +19,7 @@ import {
   ServerSettings,
   ServerSettingsError,
   ServerSettingsPatch,
+  ThreadId,
   UsageLimitSourceId,
   type SimlockDeviceHostConfig,
 } from "@t3tools/contracts";
@@ -33,12 +35,16 @@ import * as Redacted from "effect/Redacted";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SchemaAST from "effect/SchemaAST";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
+import { idleThreadProjection, liveThreadShell } from "./mcp/McpToolAccess.testkit.ts";
+import { streamThreadWithContextPolicy } from "./orchestration-v2/ThreadContextPolicyStream.ts";
 import { sourceControlHostSecretName } from "./sourceControl/sourceControlHostSecrets.ts";
 import * as ServerConfig from "./config.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
@@ -315,6 +321,72 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         [projectId]: { defaultAutoPull: false, addedByNewerServer: 3 },
       });
     }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect(
+    "reads stored secrets once when a project policy save reaches multiple thread streams",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const store = yield* ServerSecretStore.ServerSecretStore;
+        const projectId = ProjectId.make("streamed-project");
+        const instanceId = ProviderInstanceId.make("codex_streamed");
+        yield* recordContextProject(projectId);
+        yield* service.updateSettings({
+          providerInstances: {
+            [instanceId]: {
+              driver: ProviderDriverKind.make("codex"),
+              config: {},
+              environment: [{ name: "API_TOKEN", value: "fixture", sensitive: true }],
+            },
+          },
+        });
+        using reads = vi.spyOn(store, "get");
+        const watch = Effect.fn("ServerSettingsTest.watchProjectPolicy")(function* (id: string) {
+          const shell = { ...liveThreadShell(ThreadId.make(id)), projectId };
+          const received = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+          yield* streamThreadWithContextPolicy(
+            {
+              snapshot: {
+                kind: "snapshot",
+                snapshotSequence: 1,
+                projection: idleThreadProjection(shell),
+              },
+            },
+            Stream.never,
+            true,
+            service,
+          ).pipe(
+            Stream.runForEach((item) => Queue.offer(received, item)),
+            Effect.forkScoped,
+          );
+          assert.include(yield* Queue.take(received), { kind: "snapshot" });
+          assert.deepEqual(yield* Queue.take(received), { kind: "synchronized" });
+          return received;
+        });
+        const first = yield* watch("first");
+        const second = yield* watch("second");
+        reads.mockClear();
+        const saved = yield* service.updateSettings({
+          projectContextDefaults: { [projectId]: { contextPolicy: { mode: "off" } } },
+        });
+        const revision = saved.projectSettingsOverrides[projectId]!.contextPolicyRevision!;
+        const expected: OrchestrationV2ThreadStreamItem = {
+          kind: "synchronized",
+          contextPolicyUpdate: {
+            projectId,
+            effectiveContextPolicy: {
+              key: { source: "project", projectId, revision },
+              policy: { mode: "off" },
+            },
+          },
+        };
+        assert.deepEqual(yield* Queue.take(first), expected);
+        assert.deepEqual(yield* Queue.take(second), expected);
+        const filesRead = new Set(reads.mock.calls.map(([name]) => name));
+        assert.isAbove(filesRead.size, 0);
+        assert.lengthOf(reads.mock.calls, filesRead.size);
+      }).pipe(Effect.provide(layerServerSettingsWithSecrets())),
   );
 
   it.effect("serializes sibling project context saves and stamps revisions only on changes", () =>

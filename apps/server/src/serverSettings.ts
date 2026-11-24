@@ -465,6 +465,14 @@ export class ServerSettingsService extends Context.Service<
 
     /** Subscribe before reading a snapshot to retain changes before lazy stream startup. */
     readonly subscribeChanges: Effect.Effect<Stream.Stream<ServerSettings>, never, Scope.Scope>;
+    readonly subscribeProjectContextPolicies: Effect.Effect<
+      {
+        readonly current: Effect.Effect<ProjectContextPolicySettings, ServerSettingsError>;
+        readonly changes: Stream.Stream<ProjectContextPolicySettings>;
+      },
+      never,
+      Scope.Scope
+    >;
   }
 >()("t3/serverSettings/ServerSettingsService") {
   static readonly layerTest = (
@@ -472,6 +480,24 @@ export class ServerSettingsService extends Context.Service<
     managedPolicy?: ManagedPolicySummary,
   ) => layerTest(overrides, managedPolicy);
 }
+
+export type ProjectContextPolicySettings = Pick<ServerSettings, "projectSettingsOverrides">;
+
+const observeProjectContextPolicies = Effect.fn("serverSettings.observeProjectContextPolicies")(
+  function* (
+    current: Effect.Effect<ServerSettings, ServerSettingsError>,
+    changes: PubSub.PubSub<ServerSettings>,
+  ) {
+    const subscription = yield* PubSub.subscribe(changes);
+    const projectSettings = ({ projectSettingsOverrides }: ServerSettings) => ({
+      projectSettingsOverrides,
+    });
+    return {
+      current: current.pipe(Effect.map(projectSettings)),
+      changes: Stream.fromSubscription(subscription).pipe(Stream.map(projectSettings)),
+    };
+  },
+);
 
 const makeWsConnectClientConfig = Effect.fn("serverSettings.wsConnectClientConfig")(function* (
   read: Effect.Effect<ServerSettings, ServerSettingsError>,
@@ -556,6 +582,10 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     streamChanges: Stream.fromPubSub(changes),
     subscribeChanges: PubSub.subscribe(changes).pipe(
       Effect.map((subscription) => Stream.fromSubscription(subscription)),
+    ),
+    subscribeProjectContextPolicies: observeProjectContextPolicies(
+      Ref.get(currentSettingsRef),
+      changes,
     ),
   } satisfies ServerSettingsService["Service"];
 });
@@ -1718,6 +1748,10 @@ const make = Effect.gen(function* () {
         Effect.map((subscription) => materializeChanges(Stream.fromSubscription(subscription))),
       );
     },
+    subscribeProjectContextPolicies: observeProjectContextPolicies(
+      getSettingsFromCache,
+      changesPubSub,
+    ),
   } satisfies ServerSettingsService["Service"];
 });
 

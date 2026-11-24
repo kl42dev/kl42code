@@ -467,6 +467,7 @@ function makeMutableServerSettingsService(
           Effect.map((subscription) => Stream.fromSubscription(subscription)),
         );
       },
+      subscribeProjectContextPolicies: Effect.die("Unexpected thread policy subscription"),
     } satisfies ServerSettingsModule.ServerSettingsService["Service"];
   });
 }
@@ -5038,6 +5039,7 @@ it.layer(
             : settings.getSettings;
         }),
         streamChanges: Stream.empty,
+        subscribeProjectContextPolicies: Effect.die("Unexpected thread policy subscription"),
         subscribeChanges: Effect.gen(function* () {
           const subscription = yield* PubSub.subscribe(changes);
           const done = yield* Deferred.make<void>();

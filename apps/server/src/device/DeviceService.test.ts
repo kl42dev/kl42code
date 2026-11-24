@@ -402,6 +402,7 @@ const fixture = Effect.fn("fixture")(function* (
           })),
         streamChanges: Stream.empty,
         subscribeChanges: Effect.succeed(Stream.empty),
+        subscribeProjectContextPolicies: Effect.die("Unexpected thread policy subscription"),
       }),
     ),
   );
