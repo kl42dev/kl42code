@@ -648,6 +648,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         updatedAt: now,
         lastError: null,
       };
+      let lastModelSelection = input.modelSelection;
       const events = yield* Queue.unbounded<
         ProviderAdapter.ProviderAdapterV2Event,
         ProviderAdapter.ProviderAdapterV2Error | Cause.Done
@@ -672,6 +673,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
       // Turn failures can leave Omp alive; pump termination retires the runtime.
       let runtimeRetired = false;
       let pendingWake: OmpWake | null = null;
+      let releasedWake: OmpWake | null = null;
       let extensionStatusReset: {
         previous: NonNullable<OrchestrationV2ProviderSession["extensionStatuses"]>;
         readonly touched: Set<string>;
@@ -720,6 +722,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
         Effect.gen(function* () {
           closed = true;
           sessionEntity = { ...sessionEntity, extensionStatuses: [] };
+          releasedWake = pendingWake;
           pendingWake = null;
           if (extensionStatusReset !== null)
             yield* Deferred.fail(
@@ -2831,13 +2834,18 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
                 .offer({
                   threadId: state.providerThread.appThreadId,
                   providerThreadId: state.providerThread.id,
+                  nativeThreadId: state.providerThread.nativeThreadRef?.nativeId ?? null,
+                  providerSession: sessionEntity,
+                  sessionGeneration: input.continuationGeneration,
+                  modelSelection: lastModelSelection,
                   driver: OMP_PROVIDER,
                   detail: null,
                   delivery: "adapter_buffered",
                   dispatchIfCurrent: (dispatch) =>
                     sessionEventPermit.withPermits(1)(
                       Effect.suspend(() =>
-                        pendingWake === wake && threadState === state && !closed
+                        releasedWake === wake ||
+                        (pendingWake === wake && threadState === state && !closed)
                           ? dispatch.pipe(
                               Effect.asSome,
                               Effect.tapError(() => stopPendingWake(wake)),
@@ -4167,6 +4175,7 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
 
             if (!continuation) {
               yield* applySelection(turnInput.modelSelection);
+              lastModelSelection = turnInput.modelSelection;
               if (nativePlanReview && !openPlanReview)
                 yield* request({
                   type: "set_plan_mode",

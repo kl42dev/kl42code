@@ -405,6 +405,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       let relaunchable = false;
       let nativeSessionId: string | undefined;
       let thread: OrchestrationV2ProviderThread | undefined;
+      let lastModelSelection = input.modelSelection;
       let active: ActiveTurn | undefined;
       let lastProviderTurn: OrchestrationV2ProviderTurn | undefined;
       let latestSubscriptionUsage: MuseSubscriptionUsage | undefined;
@@ -1493,6 +1494,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               yield* options.continuationRequests.offer({
                 threadId: thread.appThreadId,
                 providerThreadId: thread.id,
+                nativeThreadId: thread.nativeThreadRef?.nativeId ?? null,
+                providerSession: session,
+                sessionGeneration: input.continuationGeneration,
+                modelSelection: lastModelSelection,
                 driver: MUSE_PROVIDER,
                 detail: null,
                 ...(notification ? { notification } : {}),
@@ -2135,6 +2140,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           });
           session = { ...session, model: targetModel };
         }
+        if (!continuation) lastModelSelection = turnInput.modelSelection;
         const nativeId = adopted?.nativeId ?? host.connection.mintCommandId();
         const startedAt = yield* DateTime.now;
         const providerTurn: OrchestrationV2ProviderTurn = {

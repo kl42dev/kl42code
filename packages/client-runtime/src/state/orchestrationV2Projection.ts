@@ -403,6 +403,9 @@ export function applyOrchestrationV2ProjectionEvent(
         ...base,
         thread:
           event.payload.appThreadId === base.thread.id &&
+          (event.payload.providerInstanceId === base.thread.providerInstanceId ||
+            (base.thread.activeProviderThreadId === null &&
+              event.payload.nativeThreadRef === null)) &&
           !isQueuedProviderThreadPlaceholder(event.payload)
             ? { ...base.thread, activeProviderThreadId: event.payload.id }
             : base.thread,

@@ -659,6 +659,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         updatedAt: now,
         lastError: null,
       };
+      let lastModelSelection = input.modelSelection;
       const events = yield* Queue.unbounded<
         ProviderAdapter.ProviderAdapterV2Event,
         ProviderAdapter.ProviderAdapterV2Error | Cause.Done
@@ -691,6 +692,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       // Turn failures can leave Pi alive; pump termination retires the runtime.
       let runtimeRetired = false;
       let pendingWake: PiWake | null = null;
+      let releasedWake: PiWake | null = null;
       let extensionStatusReset: {
         previous: NonNullable<OrchestrationV2ProviderSession["extensionStatuses"]>;
         readonly touched: Set<string>;
@@ -740,6 +742,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         Effect.gen(function* () {
           closed = true;
           sessionEntity = { ...sessionEntity, extensionStatuses: [] };
+          releasedWake = pendingWake;
           pendingWake = null;
           if (pendingPromptResponsesDrained !== null)
             yield* Deferred.fail(
@@ -2471,13 +2474,18 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 .offer({
                   threadId: state.providerThread.appThreadId,
                   providerThreadId: state.providerThread.id,
+                  nativeThreadId: state.providerThread.nativeThreadRef?.nativeId ?? null,
+                  providerSession: sessionEntity,
+                  sessionGeneration: input.continuationGeneration,
+                  modelSelection: lastModelSelection,
                   driver: PI_PROVIDER,
                   detail: null,
                   delivery: "adapter_buffered",
                   dispatchIfCurrent: (dispatch) =>
                     sessionEventPermit.withPermits(1)(
                       Effect.suspend(() =>
-                        pendingWake === wake && threadState === state && !closed
+                        releasedWake === wake ||
+                        (pendingWake === wake && threadState === state && !closed)
                           ? dispatch.pipe(
                               Effect.asSome,
                               Effect.tapError(() => stopPendingWake(wake)),
@@ -3635,7 +3643,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               !continuation && compactCommand === null
                 ? yield* resolvePromptPayload(turnInput.message.text, turnInput.message.attachments)
                 : null;
-            if (!continuation) yield* applySelection(turnInput.modelSelection);
+            if (!continuation) {
+              yield* applySelection(turnInput.modelSelection);
+              lastModelSelection = turnInput.modelSelection;
+            }
             if (turnInput.appThread.title !== appliedSessionName) {
               yield* request({
                 type: "set_session_name",

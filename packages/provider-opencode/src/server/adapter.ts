@@ -453,6 +453,7 @@ interface OpenCodeThreadState {
   providerThread: OrchestrationV2ProviderThread;
   appThread: OrchestrationV2AppThread | null;
   activeTurn: ActiveOpenCodeTurn | null;
+  lastModelSelection?: ModelSelection;
   readonly providerTurns: Map<string, OrchestrationV2ProviderTurn>;
   readonly runtimeRequests: Map<string, OrchestrationV2RuntimeRequest>;
   readonly messageRoles: Map<string, "user" | "assistant">;
@@ -2949,16 +2950,19 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           continuationRequests.offer({
             threadId,
             providerThreadId: state.providerThread.id,
+            nativeThreadId: state.nativeSessionId,
+            providerSession: sessionEntity,
+            sessionGeneration: input.continuationGeneration,
+            ...(state.lastModelSelection === undefined
+              ? {}
+              : { modelSelection: state.lastModelSelection }),
             driver: OPENCODE_PROVIDER,
             detail: null,
             delivery: "adapter_buffered",
             dispatchIfCurrent: (dispatch) =>
               eventPermit.withPermit(
                 Effect.suspend(() =>
-                  state.wake === wake &&
-                  !wake.cancelling &&
-                  !closing &&
-                  nativeStreamFailure === null
+                  state.wake === wake && !wake.cancelling && nativeStreamFailure === null
                     ? Effect.asSome(dispatch)
                     : Effect.succeedNone,
                 ),
@@ -3408,7 +3412,6 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           scope,
           Effect.sync(() => {
             closing = true;
-            for (const state of threads.values()) state.wake = null;
           }),
         );
 
@@ -3928,6 +3931,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                       state.wake = null;
                       state.appThread = turnInput.appThread;
                       state.activeTurn = turn;
+                      if (!continuation) state.lastModelSelection = turnInput.modelSelection;
                       state.providerTurns.set(String(providerTurnId), providerTurn);
                       yield* emitProviderTurn(state, turn, "running", null);
                       yield* updateProviderThread(state, {

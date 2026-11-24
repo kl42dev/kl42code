@@ -1,4 +1,5 @@
 import { assert, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import * as TestClock from "effect/testing/TestClock";
 import {
   ChatAttachmentId,
@@ -41,6 +42,7 @@ import * as EventSink from "./EventSink.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -602,6 +604,7 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
   const driver = ProviderDriverKind.make(nativeGoals === undefined ? "codex" : "opencode");
   const cwd = yield* checkpointWorkspace(name);
   const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+  const opened: ProviderAdapter.ProviderAdapterV2OpenSessionInput[] = [];
   const started: ProviderAdapter.ProviderAdapterV2TurnInput[] = [];
   const steered: string[] = [];
   const steeredSelections: Array<ModelSelection | undefined> = [];
@@ -623,6 +626,7 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
     openSession: (input) =>
       Effect.gen(function* () {
+        opened.push(input);
         const now = yield* DateTime.now;
         const turnUpdated = (
           turn: ProviderAdapter.ProviderAdapterV2TurnInput,
@@ -781,7 +785,17 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
     yield* (yield* ThreadCommandExecutor.ThreadCommandExecutor).withLock(threadId, Effect.void);
     return threadId;
   });
-  return { cwd, events, started, steered, steeredSelections, interrupted, layer, startFirstTurn };
+  return {
+    cwd,
+    events,
+    opened,
+    started,
+    steered,
+    steeredSelections,
+    interrupted,
+    layer,
+    startFirstTurn,
+  };
 });
 
 it.effect.each([
@@ -789,11 +803,12 @@ it.effect.each([
   { notice: "delegated task question", goal: null, steers: false, summary: "/review is ready" },
   { notice: "background command", goal: "active", steers: true },
   { notice: "background command", goal: null, steers: false },
+  { notice: "background command", goal: "active", steers: false, replaceSession: true },
 ] as const)(
   "a $notice notice steers into the running turn: $steers (goal $goal)",
   ({ notice, goal, steers, ...row }) =>
     Effect.gen(function* () {
-      const { started, steered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+      const { opened, started, steered, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
         `notice-steer-${notice.replaceAll(" ", "-")}-${goal ?? "none"}-${steers}`,
       );
       yield* Effect.gen(function* () {
@@ -845,32 +860,63 @@ it.effect.each([
                 outcome: "completed" as const,
                 summary: "Background command finished",
               };
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
+        const command = {
           commandId: CommandId.make("notice-wake"),
           threadId,
           messageId,
           text: `${notification.summary}\nexit 0: built 12 files`,
           notification,
-          attachments: [],
-          dispatchMode: { type: "queue_after_active" },
-          createdBy: "agent",
-          creationSource: "server",
-        });
+          creationSource: "server" as const,
+        };
+        if ("replaceSession" in row) {
+          const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          const original = opened[0]!;
+          const generation = original.continuationGeneration;
+          assert.isDefined(generation);
+          const providerThread = started[0]!.providerThread;
+          const get = sessions.get;
+          using _replace = vi
+            .spyOn(sessions, "get")
+            .mockImplementationOnce((id, expected) =>
+              sessions
+                .close(id)
+                .pipe(Effect.andThen(sessions.open(original)), Effect.andThen(get(id, expected))),
+            );
+          yield* orchestrator.dispatch({
+            ...command,
+            type: "provider-continuation.dispatch",
+            driver: providerThread.driver,
+            providerThreadId: providerThread.id,
+            nativeThreadId: providerThread.nativeThreadRef!.nativeId,
+            providerSession: { id: original.providerSessionId, generation },
+            modelSelection: runSelection,
+          });
+          assert.lengthOf(opened, 2);
+          assert.notEqual(opened[1]!.continuationGeneration, generation);
+        } else {
+          yield* orchestrator.dispatch({
+            ...command,
+            type: "message.dispatch",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+          });
+        }
         yield* worker.drain();
         const after = yield* orchestrator.getThreadProjection(threadId);
-        assert.deepEqual(
-          steered,
-          steers ? [`${notification.summary}\nexit 0: built 12 files`] : [],
-        );
+        assert.deepEqual(steered, steers ? [command.text] : []);
         assert.lengthOf(started, 1);
-        assert.equal(
-          after.runs.some((run) => run.status === "queued"),
-          !steers,
-        );
         const message = after.messages.find((candidate) => candidate.id === messageId);
-        assert.deepEqual(message?.notification, notification);
-        if (steers) assert.equal(message?.runId, started[0]?.runId);
+        if ("replaceSession" in row) {
+          assert.notEqual(message?.runId, started[0]!.runId);
+        } else {
+          assert.equal(
+            after.runs.some((run) => run.status === "queued"),
+            !steers,
+          );
+          assert.deepEqual(message?.notification, notification);
+          if (steers) assert.equal(message?.runId, started[0]?.runId);
+        }
         assert.deepEqual(after.thread.modelSelection, composerSelection);
       }).pipe(Effect.provide(layer));
     }),

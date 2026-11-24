@@ -147,15 +147,34 @@ it.effect.each(["startup", "shutdown"] as const)(
       const now = yield* DateTime.now;
       const bufferedThreads = [] as ThreadId[];
       const durableThreads = [] as ThreadId[];
-      for (const kind of ["buffered", "user", "notification", "delegated"] as const) {
+      const continuationThreads = new Set<ThreadId>();
+      for (const kind of [
+        "buffered",
+        "provider wake",
+        "provider prompt",
+        "user",
+        "notification",
+        "delegated",
+      ] as const) {
         const threadId = yield* createThread(`wake:${trigger}:${kind}`);
-        const buffered = kind === "buffered";
-        (buffered ? bufferedThreads : durableThreads).push(threadId);
+        const pinned = kind === "provider wake" || kind === "provider prompt";
+        const buffered = kind === "buffered" || kind === "provider wake";
+        if (pinned) continuationThreads.add(threadId);
+        (pinned || buffered ? bufferedThreads : durableThreads).push(threadId);
         const messageId = MessageId.make(`message:${threadId}`);
         const runId = yield* createRun(threadId, "queued", {
           userMessageId: messageId,
           startedAt: null,
           queuePosition: 1,
+          ...(pinned
+            ? {
+                providerContinuation: {
+                  id: ProviderSessionId.make("session:recovery:wake"),
+                  generation: "wake-generation",
+                  nativeThreadId: "native-thread:recovery:wake",
+                },
+              }
+            : {}),
         });
         yield* createRun(threadId, "completed", { ordinal: 2 });
         yield* projections.apply({
@@ -197,13 +216,21 @@ it.effect.each(["startup", "shutdown"] as const)(
         new Set([...bufferedThreads, ...durableThreads]),
       );
       const summary = yield* recovery.reconcile(trigger);
-      assert.equal(summary.terminalizedRuns, 1);
+      assert.equal(summary.terminalizedRuns, bufferedThreads.length);
       for (const threadId of bufferedThreads) {
         const projection = yield* projections.getThreadProjection(threadId);
         assert.equal(projection.runs[0]?.status, "cancelled");
         assert.isNotNull(projection.runs[0]?.completedAt);
         assert.isNull(projection.runs[0]?.queuePosition);
         assert.equal(projection.runs[1]?.status, "completed");
+        const notices = projection.visibleTurnItems.filter(
+          ({ item }) =>
+            item.type === "notification" && item.summary === "Background activity updated",
+        );
+        assert.lengthOf(notices, continuationThreads.has(threadId) ? 1 : 0);
+        if (continuationThreads.has(threadId)) {
+          assert.equal(notices[0]?.item.runId, projection.runs[1]?.id);
+        }
       }
       for (const threadId of durableThreads) {
         const projection = yield* projections.getThreadProjection(threadId);

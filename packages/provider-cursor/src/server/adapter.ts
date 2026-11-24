@@ -1302,6 +1302,10 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           yield* continuationRequests.offer({
             threadId: turnInput.threadId,
             providerThreadId,
+            nativeThreadId: turnInput.providerThread.nativeThreadRef?.nativeId ?? null,
+            providerSession: session,
+            sessionGeneration: input.continuationGeneration,
+            modelSelection: turnInput.modelSelection,
             driver: CursorAgentSdk.CURSOR_PROVIDER,
             dispatchIfCurrent: (dispatch) =>
               generation === wakeGeneration ? Effect.asSome(dispatch) : Effect.succeedNone,
@@ -1329,7 +1333,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
 
         const stopBackgroundShells = (providerThreadId?: OrchestrationV2ProviderThread["id"]) =>
           Effect.sync(() => {
-            wakeGeneration += 1;
+            if (providerThreadId !== undefined) wakeGeneration += 1;
             for (const shell of backgroundShells.values()) {
               if (providerThreadId === undefined || shell.providerThreadId === providerThreadId) {
                 shell.stop();

@@ -30,6 +30,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -277,11 +278,15 @@ export interface ProviderSessionManagerV2Shape {
   >;
   readonly get: (
     providerSessionId: ProviderSessionId,
+    continuationGeneration?: string,
   ) => Effect.Effect<
     Option.Option<ProviderAdapter.ProviderAdapterV2SessionRuntime>,
     ProviderSessionManagerV2Error
   >;
-  readonly isLive: (providerSessionId: ProviderSessionId) => Effect.Effect<boolean>;
+  readonly isLive: (
+    providerSessionId: ProviderSessionId,
+    continuationGeneration?: string,
+  ) => Effect.Effect<boolean>;
   readonly close: (
     providerSessionId: ProviderSessionId,
   ) => Effect.Effect<void, ProviderSessionManagerV2Error>;
@@ -353,6 +358,7 @@ interface LibraryAdmissions {
 }
 
 interface LiveSessionEntry {
+  readonly continuationGeneration: string;
   readonly attachedThreadIds: ReadonlySet<ThreadId>;
   readonly libraryByThread: LibraryAdmissions;
   readonly loadedProviderThreadKeyByThread: ReadonlyMap<ThreadId, string>;
@@ -484,6 +490,7 @@ export const layerWithOptions = (
   | ProviderEventIngestor.ProviderEventIngestorV2
   | ProviderAdapterRegistry.ProviderAdapterRegistryV2
   | ProviderInstallationGate.ProviderInstallationGate
+  | SecureRandom.SecureRandom
 > =>
   Layer.effect(
     ProviderSessionManagerV2,
@@ -501,6 +508,7 @@ export const layerWithOptions = (
         ReadonlyMap<ThreadId, NonNullable<OrchestrationV2PromptSuggestion>>
       >(new Map());
       const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const random = yield* SecureRandom.SecureRandom;
       const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
       const agentScope = yield* AgentScope;
@@ -3465,10 +3473,12 @@ export const layerWithOptions = (
               const sessionClosed = yield* Deferred.make<void>();
               yield* Scope.addFinalizer(sessionScope, Deferred.done(sessionClosed, Exit.void));
               yield* agentScope.clear(input.threadId);
+              const continuationGeneration = yield* random.uuidV4();
               const runtime = yield* installationGate
                 .execute(
                   input.modelSelection.instanceId,
                   adapter.openSession({
+                    continuationGeneration,
                     threadId: input.threadId,
                     providerSessionId: input.providerSessionId,
                     modelSelection: input.modelSelection,
@@ -3526,6 +3536,7 @@ export const layerWithOptions = (
               >(new Map());
               const exposedRuntime = decorateRuntime(runtime, eventSubscribers, libraryByThread);
               const entry: LiveSessionEntry = {
+                continuationGeneration,
                 attachedThreadIds: new Set([input.threadId]),
                 libraryByThread,
                 loadedProviderThreadKeyByThread: new Map(),
@@ -3567,15 +3578,32 @@ export const layerWithOptions = (
               return exposedRuntime;
             }).pipe(Effect.scoped),
           ),
-        isLive: (providerSessionId) =>
+        isLive: (providerSessionId, continuationGeneration) =>
           Ref.get(sessions).pipe(
-            Effect.map((current) => current.has(sessionKey(providerSessionId))),
+            Effect.map((current) => {
+              const entry = current.get(sessionKey(providerSessionId));
+              return (
+                entry !== undefined &&
+                (continuationGeneration === undefined ||
+                  entry.continuationGeneration === continuationGeneration)
+              );
+            }),
           ),
         get: Effect.fn("ProviderSessionManager.get")(
-          function* (providerSessionId) {
+          function* (providerSessionId, continuationGeneration) {
             const entry = (yield* Ref.get(sessions)).get(sessionKey(providerSessionId));
-            if (entry === undefined) {
+            if (
+              entry === undefined ||
+              (continuationGeneration !== undefined &&
+                entry.continuationGeneration !== continuationGeneration)
+            ) {
               return Option.none<ProviderAdapter.ProviderAdapterV2SessionRuntime>();
+            }
+            if (continuationGeneration !== undefined) {
+              const adapter = yield* Effect.option(registry.get(entry.runtime.instanceId));
+              if (Option.isNone(adapter) || adapter.value.driver !== entry.runtime.driver) {
+                return Option.none<ProviderAdapter.ProviderAdapterV2SessionRuntime>();
+              }
             }
             yield* touchActivity(providerSessionId);
             return Option.some(entry.exposedRuntime);

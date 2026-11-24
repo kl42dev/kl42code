@@ -10,7 +10,10 @@ import {
   MessageId,
   NodeId,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
   type RunId,
   ScheduledTaskUpsertInput,
   ThreadId,
@@ -34,15 +37,18 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ClaudeAdapterV2 from "./Adapters/ClaudeAdapterV2.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -818,7 +824,17 @@ const wakeAssistant = (uuid: string) =>
     },
   });
 
-it.effect("offers a continuation for a later wake after a queued continuation is cancelled", () =>
+const continuationScenarios = [
+  "same selection",
+  "changed selection",
+  "released session",
+  "released before start",
+  "replaced before start",
+  "disabled before start",
+  "queued pick",
+] as const;
+
+const laterClaudeWake = (scenario: (typeof continuationScenarios)[number]) =>
   Effect.gen(function* () {
     const cwd = yield* checkpointWorkspace("claude-cancelled-continuation");
     const sdkMessages = yield* Queue.unbounded<SDKMessage>();
@@ -834,6 +850,13 @@ it.effect("offers a continuation for a later wake after a queued continuation is
     const random = yield* SecureRandom.SecureRandom;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const continuations: ProviderContinuationRequests.ProviderContinuationRequest[] = [];
+    const opened: ProviderAdapter.ProviderAdapterV2OpenSessionInput[] = [];
+    const selectedTurns: ProviderAdapter.ProviderAdapterV2TurnInput[] = [];
+    const selectedDriver = ProviderDriverKind.make("codex");
+    const selection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
+    const selectedNativeThreadId = "native-thread:selected-codex";
+    const accepted = yield* Queue.unbounded<void>();
+    const heldWake = yield* Deferred.make<Effect.Effect<void>>();
     const services =
       yield* Effect.context<
         Effect.Services<ReturnType<typeof ClaudeAdapterV2.makeClaudeAdapterV2>>
@@ -851,10 +874,17 @@ it.effect("offers a continuation for a later wake after a queued continuation is
           random,
           idAllocator,
           continuationRequests: {
-            offer: (request) =>
-              Effect.sync(() => continuations.push(request)).pipe(
-                Effect.andThen(requests.offer(request)),
-              ),
+            offer: (request) => {
+              continuations.push(request);
+              if (scenario === "released session" && continuations.length === 2) {
+                return Deferred.succeed(heldWake, requests.offer(request)).pipe(Effect.asVoid);
+              }
+              return requests.offer({
+                ...request,
+                dispatchIfCurrent: (dispatch) =>
+                  Effect.asSome(dispatch).pipe(Effect.ensuring(Queue.offer(accepted, undefined))),
+              });
+            },
           },
           queryRunner: {
             allocateSessionId: Effect.succeed(sessionId),
@@ -901,7 +931,53 @@ it.effect("offers a continuation for a later wake after a queued continuation is
             assertComplete: Effect.void,
           },
         }).pipe(Effect.provideContext(services));
-        return [adapter];
+        return [
+          {
+            ...adapter,
+            openSession: (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) =>
+              Effect.sync(() => opened.push(input)).pipe(
+                Effect.andThen(adapter.openSession(input)),
+              ),
+          },
+          {
+            instanceId: selection.instanceId,
+            driver: selectedDriver,
+            getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+            planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+            openSession: (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) =>
+              Effect.gen(function* () {
+                const now = yield* DateTime.now;
+                return {
+                  instanceId: selection.instanceId,
+                  driver: selectedDriver,
+                  providerSessionId: input.providerSessionId,
+                  providerSession: {
+                    id: input.providerSessionId,
+                    driver: selectedDriver,
+                    providerInstanceId: selection.instanceId,
+                    status: "ready",
+                    cwd,
+                    model: selection.model,
+                    capabilities: CodexProviderCapabilitiesV2,
+                    createdAt: now,
+                    updatedAt: now,
+                    lastError: null,
+                  },
+                  events: Stream.never,
+                  ensureThread: () => Effect.die("expected the selected native thread"),
+                  resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+                  startTurn: (turn) =>
+                    Effect.sync(() => selectedTurns.push(turn)).pipe(Effect.asVoid),
+                  steerTurn: () => Effect.die("unexpected steer"),
+                  interruptTurn: () => Effect.die("unexpected interrupt"),
+                  respondToRuntimeRequest: () => Effect.die("unexpected runtime request"),
+                  readThreadSnapshot: () => Effect.die("unexpected snapshot"),
+                  rollbackThread: () => Effect.die("unexpected rollback"),
+                  forkThread: () => Effect.die("unexpected fork"),
+                } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
+              }),
+          },
+        ];
       }),
     );
     yield* Effect.gen(function* () {
@@ -940,6 +1016,9 @@ it.effect("offers a continuation for a later wake after a queued continuation is
         yield* Fiber.join(running);
         const waiting = yield* runUpdated(id, "waiting");
         yield* Queue.offer(sdkMessages, backgroundTaskStarted(taskId));
+        if (scenario === "changed selection" && id === "second") {
+          yield* Queue.offer(sdkMessages, backgroundTaskStarted("still-running"));
+        }
         yield* Queue.offer(sdkMessages, result(`result-${id}`, false));
         yield* Fiber.join(waiting);
       });
@@ -965,6 +1044,7 @@ it.effect("offers a continuation for a later wake after a queued continuation is
       );
       yield* offerAndWait(backgroundTaskNotification("build-1"));
       yield* offerAndWait(wakeAssistant("wake-1"));
+      yield* Queue.take(accepted);
       yield* Fiber.join(queued);
       assert.lengthOf(continuations, 1);
       const continuationRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
@@ -986,7 +1066,71 @@ it.effect("offers a continuation for a later wake after a queued continuation is
       assert.isFalse(idle.runs.some((run) => run.status === "queued"));
 
       yield* userTurnWithBackgroundTask("second", "build-2");
-      yield* worker.drain();
+      if (scenario !== "queued pick") yield* worker.drain();
+      const switchSelection =
+        scenario === "changed selection" ||
+        scenario === "released session" ||
+        scenario === "queued pick";
+      const selected = switchSelection ? selection : modelSelection;
+      const selectedProviderThreadId = ProviderThreadId.make("pt:selected-codex");
+      const sink = yield* EventSink.EventSinkV2;
+      const before = yield* orchestrator.getThreadProjection(threadId);
+      const sourceRun = before.runs.find((run) => run.userMessageId === "second")!;
+      const source = before.providerThreads.find(
+        (thread) => thread.id === sourceRun.providerThreadId,
+      )!;
+      const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      if (scenario === "changed selection" || scenario === "released session") {
+        // A queued user turn can leave the busy Claude session live while switching providers.
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("switch-selection"),
+              type: "thread.provider-switched",
+              threadId,
+              occurredAt: yield* DateTime.now,
+              payload: {
+                ...before.thread,
+                providerInstanceId: selected.instanceId,
+                modelSelection: selected,
+                activeProviderThreadId: selectedProviderThreadId,
+              },
+            },
+            {
+              id: EventId.make("selected-provider-thread"),
+              type: "provider-thread.updated",
+              threadId,
+              occurredAt: yield* DateTime.now,
+              payload: {
+                ...source,
+                id: selectedProviderThreadId,
+                driver: selectedDriver,
+                providerInstanceId: selected.instanceId,
+                providerSessionId: ProviderSessionId.make("session:selected-codex"),
+                nativeThreadRef: {
+                  driver: selectedDriver,
+                  nativeId: selectedNativeThreadId,
+                  strength: "strong",
+                },
+              },
+            },
+          ],
+        });
+      }
+      const queueUserMessage = (id: string, modelSelection?: typeof selection) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(id),
+          threadId,
+          messageId: MessageId.make(id),
+          text: id,
+          attachments: [],
+          ...(modelSelection === undefined ? {} : { modelSelection }),
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+      if (scenario === "queued pick") yield* queueUserMessage("queued-pick", selection);
       // The second user run has completed, so this continuation starts without queueing.
       const isContinuationRun = (event: OrchestrationV2DomainEvent, type: string, status: string) =>
         (event.type === "run.created" || event.type === "run.updated") &&
@@ -994,20 +1138,130 @@ it.effect("offers a continuation for a later wake after a queued continuation is
         event.payload.status === status &&
         event.payload.userMessageId !== MessageId.make("first") &&
         event.payload.userMessageId !== MessageId.make("second");
-      const secondCreated = yield* watch((event) =>
-        isContinuationRun(event, "run.created", "starting"),
-      );
-      const secondRunning = yield* watch((event) =>
-        isContinuationRun(event, "run.updated", "running"),
-      );
       yield* offerAndWait(backgroundTaskNotification("build-2"));
       yield* offerAndWait(wakeAssistant("wake-2"));
+      if (scenario === "released session") {
+        const forward = yield* Deferred.await(heldWake);
+        const request = continuations[1]!;
+        assert.isDefined(request.notification);
+        yield* sessions.close(source.providerSessionId!);
+        const recorded = yield* watch(
+          (event) =>
+            event.type === "turn-item.updated" &&
+            event.payload.type === "notification" &&
+            event.payload.summary === request.notification?.summary,
+        );
+        yield* forward;
+        yield* Fiber.join(recorded);
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.lengthOf(after.runs, before.runs.length);
+        assert.deepEqual(after.thread.modelSelection, selected);
+        assert.isTrue(
+          after.visibleTurnItems.some(
+            ({ item }) =>
+              item.type === "notification" &&
+              item.runId === sourceRun.id &&
+              item.providerThreadId === source.id &&
+              item.summary === request.notification?.summary,
+          ),
+        );
+        return;
+      }
+      yield* Queue.take(accepted);
       assert.lengthOf(
         continuations,
         2,
         "the wake after a cancelled queued continuation must offer a new continuation",
       );
-      yield* Fiber.join(secondCreated);
+      if (scenario === "queued pick") {
+        yield* queueUserMessage("following-message");
+        const queued = yield* orchestrator.getThreadProjection(threadId);
+        const pick = queued.runs.find((run) => run.userMessageId === "queued-pick")!;
+        const followup = queued.runs.find((run) => run.userMessageId === "following-message")!;
+        const wake = queued.runs.find(
+          (run) => run.status === "queued" && run.id !== pick.id && run.id !== followup.id,
+        )!;
+        assert.isBelow(pick.queuePosition!, wake.queuePosition!);
+        assert.isBelow(wake.queuePosition!, followup.queuePosition!);
+        assert.deepEqual(followup.modelSelection, selection);
+        const complete = (run: typeof sourceRun) =>
+          Effect.gen(function* () {
+            const now = yield* DateTime.now;
+            yield* sink.write({
+              events: [
+                {
+                  id: EventId.make(`${run.id}:test-completed`),
+                  type: "run.updated",
+                  threadId,
+                  runId: run.id,
+                  occurredAt: now,
+                  payload: { ...run, status: "completed", completedAt: now },
+                },
+              ],
+            });
+            yield* orchestrator.resumeQueuedRuns;
+            return yield* orchestrator.getThreadProjection(threadId);
+          });
+        const afterSource = yield* complete(sourceRun);
+        const startingPick = afterSource.runs.find((run) => run.id === pick.id)!;
+        assert.equal(startingPick.status, "starting");
+        assert.equal(afterSource.runs.find((run) => run.id === wake.id)?.status, "queued");
+        const afterPick = yield* complete(startingPick);
+        const startingWake = afterPick.runs.find((run) => run.id === wake.id);
+        assert.equal(startingWake?.status, "starting");
+        assert.deepEqual(startingWake?.modelSelection, modelSelection);
+        assert.equal(startingWake?.providerThreadId, sourceRun.providerThreadId);
+        assert.isNull(startingWake?.contextHandoffId);
+        assert.deepEqual(afterPick.thread.modelSelection, selection);
+        assert.equal(afterPick.runs.find((run) => run.id === followup.id)?.status, "queued");
+
+        return;
+      }
+      const started = yield* orchestrator.getThreadProjection(threadId);
+      const wakeRun = started.runs.find((run) => run.status === "starting");
+      assert.deepEqual(wakeRun?.modelSelection, modelSelection);
+      assert.equal(wakeRun?.providerThreadId, sourceRun.providerThreadId);
+      assert.deepEqual(started.thread.modelSelection, selected);
+      if (
+        scenario === "released before start" ||
+        scenario === "replaced before start" ||
+        scenario === "disabled before start"
+      ) {
+        const original = before.providerSessions.find(
+          (session) => session.id === source.providerSessionId,
+        )!;
+        if (scenario === "disabled before start") {
+          const settings = yield* ServerSettings.ServerSettingsService;
+          yield* settings.updateSettings({
+            projectSettingsOverrides: {
+              [before.thread.projectId]: {
+                providerInstances: { [modelSelection.instanceId]: { enabled: false } },
+              },
+            },
+          });
+        } else {
+          yield* sessions.close(original.id);
+          if (scenario === "replaced before start") {
+            const replacement = yield* sessions.open(opened[0]!);
+            assert.deepEqual(replacement.providerSession.createdAt, original.createdAt);
+          }
+        }
+        const openCount = opened.length;
+        yield* worker.drain();
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(opened.length, openCount);
+        assert.equal(after.runs.find((run) => run.id === wakeRun?.id)?.status, "cancelled");
+        assert.lengthOf(
+          after.turnItems.filter(
+            (item) => item.runId === wakeRun?.id && item.type === "notification",
+          ),
+          1,
+        );
+        return;
+      }
+      const secondRunning = yield* watch((event) =>
+        isContinuationRun(event, "run.updated", "running"),
+      );
       yield* worker.drain();
       yield* Fiber.join(secondRunning);
       const secondContinuation = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
@@ -1038,6 +1292,38 @@ it.effect("offers a continuation for a later wake after a queued continuation is
         "the continuation must carry only its own wake's output",
       );
       assert.lengthOf(continuations, 2, "two wakes must offer exactly two continuations");
+      assert.deepEqual(settled.thread.modelSelection, selected);
+      if (scenario === "changed selection") {
+        assert.equal(settled.thread.activeProviderThreadId, selectedProviderThreadId);
+        assert.isTrue(
+          settled.providerThreads.some(
+            (thread) =>
+              thread.id === source.id &&
+              thread.pendingBackgroundTasks?.some((task) => task.taskId === "still-running"),
+          ),
+        );
+        const dispatched = yield* queueUserMessage("next-user-message");
+        const next = dispatched.storedEvents.find(
+          ({ event }) => event.type === "run.created",
+        )?.event;
+        assert.isTrue(
+          next?.type === "run.created" &&
+            next.payload.providerThreadId === selectedProviderThreadId,
+        );
+        assert.isFalse(
+          dispatched.storedEvents.some(({ event }) => event.type === "provider-session.detached"),
+        );
+        assert.lengthOf(selectedTurns, 0);
+        yield* worker.drain();
+        assert.lengthOf(selectedTurns, 1);
+        assert.deepEqual(selectedTurns[0]?.modelSelection, selection);
+        assert.equal(selectedTurns[0]?.providerThread.id, selectedProviderThreadId);
+        assert.equal(
+          selectedTurns[0]?.providerThread.nativeThreadRef?.nativeId,
+          selectedNativeThreadId,
+        );
+        assert.isTrue(yield* sessions.isLive(source.providerSessionId!));
+      }
     }).pipe(
       Effect.provide(
         ProviderReplayHarness.layerWithRegistry(
@@ -1056,7 +1342,11 @@ it.effect("offers a continuation for a later wake after a queued continuation is
         NodeCrypto.layer,
       ),
     ),
-  ),
+  );
+
+it.effect.each(continuationScenarios)(
+  "routes a later Claude wake after a queued continuation is cancelled (%s)",
+  laterClaudeWake,
 );
 
 // A steer Claude never read runs as the next turn, between the messages sent before and after

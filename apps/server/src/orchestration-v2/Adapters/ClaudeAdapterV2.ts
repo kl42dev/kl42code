@@ -6476,7 +6476,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const lastTurnRouteByNativeThread = yield* Ref.make(
           new Map<
             string,
-            { readonly threadId: ThreadId; readonly providerThreadId: ProviderThreadId }
+            {
+              readonly threadId: ThreadId;
+              readonly providerThreadId: ProviderThreadId;
+              readonly modelSelection: ModelSelection;
+            }
           >(),
         );
         const pendingBackgroundTasksByNativeThread = yield* Ref.make(
@@ -10885,6 +10889,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           yield* continuationRequests.offer({
             threadId: route.threadId,
             providerThreadId: route.providerThreadId,
+            nativeThreadId,
+            providerSession: session,
+            sessionGeneration: input.continuationGeneration,
+            modelSelection: route.modelSelection,
             driver: CLAUDE_PROVIDER,
             detail: closedWake == null ? (buffered?.detail ?? null) : closedWake.detail,
             ...(notification === null ? {} : { notification }),
@@ -14235,6 +14243,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               updated.set(nativeThreadId, {
                 threadId: turnInput.threadId,
                 providerThreadId: turnInput.providerThread.id,
+                modelSelection: turnInput.modelSelection,
               });
               return updated;
             });

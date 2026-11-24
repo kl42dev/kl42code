@@ -3,8 +3,9 @@ import type {
   MessageId,
   NodeId,
   OrchestrationV2Checkpoint,
-  OrchestrationV2DomainEvent,
   OrchestrationV2ContextHandoff,
+  OrchestrationV2DomainEvent,
+  OrchestrationV2Run,
   OrchestrationV2StoredEvent,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
@@ -301,6 +302,12 @@ export function projectContextHandoffForWire(
   return { ...projected, summaryText: "" };
 }
 
+function projectRunForWire(run: OrchestrationV2Run): OrchestrationV2Run {
+  if (run.providerContinuation === undefined) return run;
+  const { providerContinuation: _, ...publicRun } = run;
+  return publicRun;
+}
+
 export function projectThreadProjectionForWire(
   projection: OrchestrationV2ThreadProjection,
 ): OrchestrationV2ThreadProjection {
@@ -317,6 +324,7 @@ export function projectThreadProjectionForWire(
     ...projection,
     checkpoints: projection.checkpoints.map(capCheckpointFiles),
     contextHandoffs: projection.contextHandoffs.map(projectContextHandoffForWire),
+    runs: projection.runs.map(projectRunForWire),
     turnItems: projection.turnItems.map(project),
     visibleTurnItems: projection.visibleTurnItems.map((row) => ({
       ...row,
@@ -328,6 +336,10 @@ export function projectThreadProjectionForWire(
 export function projectDomainEventForWire(
   event: OrchestrationV2DomainEvent,
 ): OrchestrationV2DomainEvent {
+  if (event.type === "run.created" || event.type === "run.updated") {
+    const payload = projectRunForWire(event.payload);
+    return payload === event.payload ? event : { ...event, payload };
+  }
   return event.type === "turn-item.updated"
     ? { ...event, payload: projectTurnItemForWire(event.payload) }
     : event.type === "context-handoff.updated"

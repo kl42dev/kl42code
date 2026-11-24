@@ -83,21 +83,37 @@ export const layer = Layer.effectDiscard(
         return [Math.min(100 * 2 ** Math.min(attempt, 6), 5_000), updated] as const;
       });
 
-    // Cancelling or stopping a queued continuation ends it unstarted; only the request can release the adapter's wake latch.
+    // Only the request can release the adapter's wake latch.
     const releaseIfNeverStarted = Effect.fn("ProviderContinuationService.releaseIfNeverStarted")(
       function* (
         request: ProviderContinuationRequests.ProviderContinuationRequest,
         messageId: MessageId,
         dispatched: Orchestrator.OrchestratorV2DispatchResult,
       ) {
-        const onRunEndedWithoutStarting = request.onRunEndedWithoutStarting;
+        const onRunEndedWithoutStarting =
+          request.onRunEndedWithoutStarting ?? request.clearIfCurrent;
         if (onRunEndedWithoutStarting === undefined) return;
         const runId = dispatched.storedEvents.flatMap(({ event }) =>
           event.type === "run.created" && event.payload.userMessageId === messageId
             ? [event.payload.id]
             : [],
         )[0];
-        if (runId === undefined) return;
+        if (runId === undefined) {
+          const noticeId = ids.derive.userTurnItem({ messageId });
+          if (
+            !dispatched.replayed &&
+            dispatched.storedEvents.some(
+              ({ event }) =>
+                event.type === "turn-item.updated" &&
+                event.payload.type === "notification" &&
+                event.payload.id === noticeId &&
+                event.payload.nodeId === null,
+            )
+          ) {
+            yield* onRunEndedWithoutStarting();
+          }
+          return;
+        }
         yield* threads
           .streamStoredEventsFrom({
             threadId: request.threadId,
@@ -244,52 +260,38 @@ export const layer = Layer.effectDiscard(
             ordinal: projection.messages.length + 1,
           }));
         const commandId = CommandId.make(`provider-continuation:${messageId}`);
-        const dispatch = threads
-          .dispatch({
-            type: "message.dispatch",
-            commandId,
-            threadId: request.threadId,
-            messageId,
-            text: request.detail ?? CONTINUATION_MESSAGE_TEXT,
-            notification: request.notification ?? {
-              source: { kind: "background_task" },
-              outcome: "updated",
-              summary: "Background activity updated",
-            },
-            attachments: [],
-            dispatchMode: { type: "queue_after_active" },
-            createdBy: "agent",
-            // Only buffered wakes use creationSource "provider"; Claude would drain an empty buffer instead of prompting message_text.
-            creationSource: request.delivery === "message_text" ? "server" : "provider",
-          })
-          .pipe(Effect.tap((dispatched) => releaseIfNeverStarted(request, messageId, dispatched)));
-        // Catch after dispatchIfCurrent so adapters see raw failures first; clearIfCurrent is idempotent and covers others.
-        const logInstanceDisabled = (
-          error: ThreadManagementService.ThreadManagementProviderInstanceDisabledError,
-        ) =>
-          Effect.logInfo("orchestration-v2.provider-continuation.instance-disabled", {
-            threadId: request.threadId,
-            providerThreadId: request.providerThreadId,
-            projectId: error.projectId,
-            instanceId: error.instanceId,
-          }).pipe(
-            Effect.andThen(
-              request.clearIfCurrent !== undefined ? request.clearIfCurrent() : Effect.void,
-            ),
-          );
-        if (request.dispatchIfCurrent === undefined) {
-          yield* dispatch.pipe(
-            Effect.catchTags({
-              ThreadManagementProviderInstanceDisabledError: logInstanceDisabled,
-            }),
-          );
-          return;
+        const command = {
+          type: "provider-continuation.dispatch",
+          commandId,
+          threadId: request.threadId,
+          messageId,
+          providerThreadId: request.providerThreadId,
+          nativeThreadId: request.nativeThreadId,
+          providerSession: {
+            id: request.providerSession.id,
+            generation: request.sessionGeneration,
+          },
+          driver: request.driver,
+          ...(request.modelSelection === undefined
+            ? {}
+            : { modelSelection: request.modelSelection }),
+          text: request.detail ?? CONTINUATION_MESSAGE_TEXT,
+          notification: request.notification ?? {
+            source: { kind: "background_task" },
+            outcome: "updated",
+            summary: "Background activity updated",
+          },
+          // Claude would drain an empty buffer if a text wake used creationSource "provider".
+          creationSource: request.delivery === "message_text" ? "server" : "provider",
+        } as const;
+        const dispatch = threads.dispatch(command);
+        const guarded =
+          request.dispatchIfCurrent === undefined
+            ? Option.some(yield* dispatch)
+            : yield* request.dispatchIfCurrent(dispatch);
+        if (Option.isSome(guarded)) {
+          yield* releaseIfNeverStarted(request, messageId, guarded.value);
         }
-        yield* request.dispatchIfCurrent(dispatch).pipe(
-          Effect.catchTags({
-            ThreadManagementProviderInstanceDisabledError: logInstanceDisabled,
-          }),
-        );
       },
     );
 
