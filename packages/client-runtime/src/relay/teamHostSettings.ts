@@ -35,23 +35,30 @@ import {
   type WsConnectTeamLabel,
 } from "./wsConnectTeamLabels.ts";
 import {
+  advanceToolkitPolicySummaryTracker,
+  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
   extractTeamHostLease,
   followTeamHostThreadTools,
+  INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER,
   sameTeamHostLease,
   sendTeamHostMessage,
   teamHostShell,
-  teamHostThread,
+  teamHostThreadState,
   type TeamHostLeaseIdentity,
   type TeamHostThreadToolsReader,
   type TeamHostWorkspacePhase,
   type TeamHostWorkspaceView,
+  type ToolkitPolicySummaryObservation,
+  type ToolkitPolicySummaryStreamInput,
 } from "./teamHostWorkspace.ts";
 import type { ThreadToolsReadState } from "../state/threadToolsFixtures.ts";
 
-export type {
-  TeamHostThreadToolsReadInput,
-  TeamHostThreadToolsReader,
-  TeamHostWorkspaceView,
+export {
+  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
+  type TeamHostThreadToolsReadInput,
+  type TeamHostThreadToolsReader,
+  type TeamHostWorkspaceView,
+  type ToolkitPolicySummaryObservation,
 } from "./teamHostWorkspace.ts";
 export { teamHostPhaseText } from "./teamHostLabels.ts";
 
@@ -195,27 +202,118 @@ export function createTeamHostSettings<R, E>(
   function makeHandleState(handle: TeamHostConnection) {
     const createWorkspace = (profile: TeamHostProfile) => {
       const key = ++nextWorkspaceKey;
+      const shellAtom = runtime.atom(handle.follow(teamHostShell));
+      const detailInputs = new Map<
+        ThreadId,
+        {
+          current: ToolkitPolicySummaryStreamInput | null;
+          readonly listeners: Set<(value: ToolkitPolicySummaryStreamInput | null) => void>;
+        }
+      >();
+      const getDetailEntry = (id: ThreadId) => {
+        let entry = detailInputs.get(id);
+        if (entry === undefined) {
+          entry = { current: null, listeners: new Set() };
+          detailInputs.set(id, entry);
+        }
+        return entry;
+      };
+      const setDetailInput = (id: ThreadId, next: ToolkitPolicySummaryStreamInput | null) => {
+        const entry = getDetailEntry(id);
+        if (entry.current === next) return;
+        entry.current = next;
+        for (const listener of Array.from(entry.listeners)) listener(next);
+      };
+      const detailSummaryInputFamily = Atom.family((id: ThreadId) =>
+        Atom.make((get): ToolkitPolicySummaryStreamInput | null => {
+          const entry = getDetailEntry(id);
+          const notify = (value: ToolkitPolicySummaryStreamInput | null) => get.setSelf(value);
+          entry.listeners.add(notify);
+          get.addFinalizer(() => {
+            entry.listeners.delete(notify);
+          });
+          return entry.current;
+        }).pipe(Atom.withLabel(`team-host-detail-summary-input:${key}:${id}`)),
+      );
+      const latestSummaryVersionKeys = new Map<ThreadId, string>();
+      const toolsSummaryFamily = Atom.family((id: ThreadId) => {
+        let tracker = INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER;
+        return Atom.make((get): ToolkitPolicySummaryObservation => {
+          const shellResult = get(shellAtom);
+          const shellSnapshot = shellResult._tag === "Success" ? shellResult.value : null;
+          const shellThread =
+            shellSnapshot?.threads.find((candidate) => candidate.id === id) ??
+            shellSnapshot?.archivedThreads.find((candidate) => candidate.id === id) ??
+            null;
+          const detailInput = get(detailSummaryInputFamily(id));
+          tracker = advanceToolkitPolicySummaryTracker(tracker, {
+            detail: detailInput,
+            shell:
+              shellThread === null
+                ? null
+                : { source: shellThread, sequence: shellSnapshot?.snapshotSequence },
+          });
+          latestSummaryVersionKeys.set(id, tracker.observation.versionKey);
+          return tracker.observation;
+        }).pipe(Atom.withLabel(`team-host-tools-summary:${key}:${id}`));
+      });
       return {
         key,
         profile,
-        shell: runtime.atom(handle.follow(teamHostShell)),
-        thread: Atom.family((id: ThreadId) => runtime.atom(handle.follow(teamHostThread(id)))),
+        shell: shellAtom,
+        thread: Atom.family((id: ThreadId) =>
+          runtime.atom(
+            handle.follow(
+              teamHostThreadState(id).pipe(
+                Stream.tap((state) =>
+                  Effect.sync(() =>
+                    setDetailInput(
+                      id,
+                      state.projection === null
+                        ? null
+                        : { source: state.projection.thread, sequence: state.sequence },
+                    ),
+                  ),
+                ),
+                Stream.ensuring(Effect.sync(() => setDetailInput(id, null))),
+                Stream.map((state) => state.projection),
+                Stream.changes,
+              ),
+            ),
+          ),
+        ),
+        toolsSummary: toolsSummaryFamily,
+        readSummaryVersionKey: (id: ThreadId) =>
+          latestSummaryVersionKeys.get(id) ?? EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION.versionKey,
       };
     };
-    const createLeaseTools = (lease: TeamHostLeaseIdentity) => {
+    const createLeaseTools = (
+      lease: TeamHostLeaseIdentity,
+      workspace: ReturnType<typeof createWorkspace>,
+    ) => {
       const leaseKey = ++nextLeaseKey;
       const toolsFamily = Atom.family((id: ThreadId) => {
+        const summaryAtom = workspace.toolsSummary(id);
         const source = runtime
-          .atom(
-            followTeamHostThreadTools(handle, id, {
+          .atom((get) => {
+            const versionKey = get(summaryAtom).versionKey;
+            return followTeamHostThreadTools(handle, id, {
               expectedLease: lease,
+              expectedSummaryVersionKey: versionKey,
+              readCurrentSummaryVersionKey: () => workspace.readSummaryVersionKey(id),
               readThreadTools: options?.readThreadTools,
-            }),
-          )
+            }).pipe(Stream.map((state) => ({ versionKey, state })));
+          })
           .pipe(Atom.setIdleTTL(0));
         return Atom.readable(
-          (get): ThreadToolsReadState =>
-            AsyncResult.getOrElse(get(source), () => ({ status: "loading" as const })),
+          (get): ThreadToolsReadState => {
+            const versionKey = get(summaryAtom).versionKey;
+            const result = get(source);
+            if (result._tag !== "Success" || result.value.versionKey !== versionKey) {
+              return { status: "loading" as const };
+            }
+            return result.value.state;
+          },
           (refresh) => {
             refresh(source);
           },
@@ -224,6 +322,7 @@ export function createTeamHostSettings<R, E>(
       return {
         leaseKey,
         lease,
+        workspaceKey: workspace.key,
         tools: (id: ThreadId, expanded: boolean): Atom.Atom<ThreadToolsReadState> => {
           if (!expanded) return COLLAPSED_TEAM_HOST_TOOLS_ATOM;
           if (!lease.permissions.includes(AuthOrchestrationReadScope)) {
@@ -261,9 +360,10 @@ export function createTeamHostSettings<R, E>(
               workspace === null || activeLease === null
                 ? null
                 : previous.leaseTools !== null &&
+                    previous.leaseTools.workspaceKey === workspace.key &&
                     sameTeamHostLease(previous.leaseTools.lease, activeLease)
                   ? previous.leaseTools
-                  : createLeaseTools(activeLease);
+                  : createLeaseTools(activeLease, workspace);
             const next = { workspace, leaseTools };
             return [next, [{ ...connected, workspace, leaseTools }]];
           },
@@ -490,9 +590,12 @@ export function createTeamHostSettings<R, E>(
       const { handle, phase, state, workspace, leaseTools } = row;
       if (!handle || !workspace) return null;
       return {
+        key: workspace.key,
         label: row.label,
         teamLabel: row.multiTeam ? formatWsConnectTeamLabel(row.teamLabel) : null,
-        ...workspace,
+        shell: workspace.shell,
+        thread: workspace.thread,
+        toolsSummary: workspace.toolsSummary,
         tools: (id: ThreadId, expanded: boolean): Atom.Atom<ThreadToolsReadState> => {
           if (!expanded) return COLLAPSED_TEAM_HOST_TOOLS_ATOM;
           if (state?.closed) return UNAVAILABLE_TEAM_HOST_TOOLS_ATOM;

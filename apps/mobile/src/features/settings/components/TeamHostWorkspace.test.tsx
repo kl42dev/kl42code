@@ -1,5 +1,9 @@
 import { RegistryContext } from "@effect/atom-react";
-import type { TeamHostWorkspaceView } from "@t3tools/client-runtime/relay/team-host-settings";
+import {
+  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
+  type TeamHostWorkspaceView,
+  type ToolkitPolicySummaryObservation,
+} from "@t3tools/client-runtime/relay/team-host-settings";
 import {
   threadToolsReadFixtures,
   type ThreadToolsReadState,
@@ -247,6 +251,9 @@ function makeWorkspace(input: {
     return atom;
   };
 
+  const emptySummaryAtom = Atom.make<ToolkitPolicySummaryObservation>(
+    EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
+  );
   const workspace: TeamHostWorkspaceView = {
     key: input.role === "viewer" ? 1 : 2,
     label: "Team Lab",
@@ -256,6 +263,7 @@ function makeWorkspace(input: {
     shell: shellAtom,
     thread: () => threadAtom,
     tools,
+    toolsSummary: () => emptySummaryAtom,
     send: input.role === "trusted-operator" ? async () => "sent" : null,
   };
   return { registry, workspace, expandedCalls };
@@ -342,4 +350,85 @@ it("mounts the same read-only Tools presentation for Team Host trusted-operator 
   expect(screen.container.textContent).toContain("Read-only");
   expect(screen.container.textContent).not.toContain("Provider");
   expect(screen.container.querySelector('[role="switch"]')).toBeNull();
+});
+
+it("clears the collapsed Team Host badge when the shell publishes policy-summary removal before detail", () => {
+  const browserOff = {
+    version: 1 as const,
+    revision: 2,
+    off: ["browser" as const],
+    unknownOffCount: 0,
+    restrictedWork: "active" as const,
+  };
+  const registry = AtomRegistry.make();
+  const shellAtom = Atom.make(
+    AsyncResult.success<OrchestrationV2ShellSnapshot | null>({
+      ...shellSnapshot,
+      snapshotSequence: 10,
+      threads: [{ ...shellSnapshot.threads[0]!, toolkitPolicySummary: browserOff }],
+    }),
+  );
+  const threadAtom = Atom.make(
+    AsyncResult.success<OrchestrationV2ThreadProjection | null>({
+      ...threadProjection,
+      thread: { ...threadProjection.thread, toolkitPolicySummary: browserOff },
+    }),
+  );
+  const summaryAtom = Atom.make({
+    summary: browserOff as typeof browserOff | undefined,
+    present: true,
+    source: "detail" as "detail" | "shell" | "none",
+    hasObservedSummary: true,
+    removalCount: 0,
+    versionKey: "present:1:2:active:0:browser",
+  });
+  const collapsedAtom = Atom.make<ThreadToolsReadState>({ status: "collapsed" });
+  const workspace: TeamHostWorkspaceView = {
+    key: 1,
+    label: "Team Lab",
+    teamLabel: "Alpha",
+    phase: "connected",
+    canSend: false,
+    shell: shellAtom,
+    thread: () => threadAtom,
+    tools: () => collapsedAtom,
+    toolsSummary: () => summaryAtom,
+    send: null,
+  };
+
+  using screen = renderWorkspace(registry, workspace);
+  const threadButton = [...screen.container.querySelectorAll("button")].find((button) =>
+    button.textContent?.includes("Team host task"),
+  );
+  act(() => threadButton!.click());
+
+  const disclosure = screen.container.querySelector(
+    'button[aria-expanded="false"][aria-label^="Tools"]',
+  ) as HTMLButtonElement | null;
+  expect(disclosure?.getAttribute("aria-label")).toBe("Tools, 1 off");
+
+  // Shell removes toolkitPolicySummary at sequence 20 while detail still holds older Browser Off.
+  act(() => {
+    registry.set(
+      shellAtom,
+      AsyncResult.success<OrchestrationV2ShellSnapshot | null>({
+        ...shellSnapshot,
+        snapshotSequence: 20,
+        threads: [shellSnapshot.threads[0]!],
+      }),
+    );
+    registry.set(summaryAtom, {
+      summary: undefined,
+      present: false,
+      source: "shell",
+      hasObservedSummary: true,
+      removalCount: 1,
+      versionKey: "removed:1",
+    });
+  });
+
+  const updatedDisclosure = screen.container.querySelector(
+    'button[aria-expanded="false"][aria-label^="Tools"]',
+  ) as HTMLButtonElement | null;
+  expect(updatedDisclosure?.getAttribute("aria-label")).toBe("Tools");
 });

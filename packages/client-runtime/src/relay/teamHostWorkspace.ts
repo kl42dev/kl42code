@@ -5,6 +5,7 @@ import {
   MessageId,
   ORCHESTRATION_V2_WS_METHODS,
   ThreadToolsReadCapabilities,
+  ToolkitPolicySummary,
   type AuthEnvironmentScope,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadProjection,
@@ -91,6 +92,242 @@ export function sameTeamHostLease(
 }
 
 const decodeReadCapabilities = Schema.decodeUnknownOption(ThreadToolsReadCapabilities);
+const decodePolicySummary = Schema.decodeUnknownOption(ToolkitPolicySummary);
+
+export interface ToolkitPolicySummaryStreamInput {
+  readonly source: unknown;
+  readonly sequence?: number | undefined;
+}
+
+export interface ToolkitPolicySummaryObservation {
+  readonly summary: ToolkitPolicySummary | undefined;
+  readonly present: boolean;
+  readonly source: "detail" | "shell" | "none";
+  readonly hasObservedSummary: boolean;
+  readonly removalCount: number;
+  readonly versionKey: string;
+}
+
+export const EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION: ToolkitPolicySummaryObservation = {
+  summary: undefined,
+  present: false,
+  source: "none",
+  hasObservedSummary: false,
+  removalCount: 0,
+  versionKey: "absent:0",
+};
+
+interface StreamSummaryMemory {
+  readonly present: boolean;
+  readonly summaryKey: string | null;
+}
+
+interface PendingUnsequencedRemoval {
+  readonly by: "detail" | "shell";
+  readonly supersededSummaryKey: string | null;
+  readonly supersededRevision: number | null;
+}
+
+interface ToolkitPolicySummaryTrackerState {
+  readonly observation: ToolkitPolicySummaryObservation;
+  readonly detail: StreamSummaryMemory | null;
+  readonly shell: StreamSummaryMemory | null;
+  readonly removedAtSequence: number | null;
+  readonly pendingUnsequencedRemoval: PendingUnsequencedRemoval | null;
+}
+
+export const INITIAL_TOOLKIT_POLICY_SUMMARY_TRACKER: ToolkitPolicySummaryTrackerState = {
+  observation: EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
+  detail: null,
+  shell: null,
+  removedAtSequence: null,
+  pendingUnsequencedRemoval: null,
+};
+
+function readOptionalPolicySummary(thread: unknown): ToolkitPolicySummary | undefined {
+  if (thread === null || typeof thread !== "object" || !("toolkitPolicySummary" in thread)) {
+    return undefined;
+  }
+  const raw = (thread as { readonly toolkitPolicySummary?: unknown }).toolkitPolicySummary;
+  if (raw === undefined) return undefined;
+  return Option.getOrUndefined(decodePolicySummary(raw));
+}
+
+function formatPolicySummaryKey(summary: ToolkitPolicySummary): string {
+  return `${summary.version}:${summary.revision}:${summary.restrictedWork}:${summary.unknownOffCount}:${summary.off.join(",")}`;
+}
+
+/** Advances the unified detail+shell policy-summary observer without firing on unrelated updates. */
+export function advanceToolkitPolicySummaryTracker(
+  previous: ToolkitPolicySummaryTrackerState,
+  input: {
+    readonly detail: ToolkitPolicySummaryStreamInput | null;
+    readonly shell: ToolkitPolicySummaryStreamInput | null;
+  },
+): ToolkitPolicySummaryTrackerState {
+  const { detail, shell } = input;
+  const detailSummary = detail === null ? undefined : readOptionalPolicySummary(detail.source);
+  const shellSummary = shell === null ? undefined : readOptionalPolicySummary(shell.source);
+  const detailKey = detailSummary === undefined ? null : formatPolicySummaryKey(detailSummary);
+  const shellKey = shellSummary === undefined ? null : formatPolicySummaryKey(shellSummary);
+  const detailSeq =
+    detail?.sequence !== undefined && detail.sequence > 0 ? detail.sequence : undefined;
+  const shellSeq = shell?.sequence !== undefined && shell.sequence > 0 ? shell.sequence : undefined;
+
+  let selectedSummary: ToolkitPolicySummary | undefined;
+  let selectedSource: "detail" | "shell" | "none";
+  let selectedSeq: number | undefined;
+  let pendingUnsequencedRemoval = previous.pendingUnsequencedRemoval;
+
+  if (detail === null && shell === null) {
+    selectedSummary = undefined;
+    selectedSource = "none";
+    selectedSeq = undefined;
+    pendingUnsequencedRemoval = null;
+  } else if (detail === null || shell === null) {
+    const onlyShell = detail === null;
+    const candidate = onlyShell ? shellSummary : detailSummary;
+    const seq = onlyShell ? shellSeq : detailSeq;
+    selectedSource = onlyShell ? "shell" : "detail";
+    pendingUnsequencedRemoval = null;
+    if (
+      candidate !== undefined &&
+      previous.removedAtSequence !== null &&
+      seq !== undefined &&
+      seq <= previous.removedAtSequence
+    ) {
+      selectedSummary = undefined;
+      selectedSeq = previous.removedAtSequence;
+    } else {
+      selectedSummary = candidate;
+      selectedSeq = seq;
+    }
+  } else if (detailSeq !== undefined && shellSeq !== undefined) {
+    pendingUnsequencedRemoval = null;
+    if (shellSeq > detailSeq) {
+      selectedSummary = shellSummary;
+      selectedSource = "shell";
+      selectedSeq = shellSeq;
+    } else {
+      selectedSummary = detailSummary;
+      selectedSource = "detail";
+      selectedSeq = detailSeq;
+    }
+    if (
+      selectedSummary !== undefined &&
+      previous.removedAtSequence !== null &&
+      selectedSeq <= previous.removedAtSequence
+    ) {
+      selectedSummary = undefined;
+      selectedSeq = previous.removedAtSequence;
+    }
+  } else {
+    const shellRemoved = previous.shell?.present === true && shellSummary === undefined;
+    const detailRemoved = previous.detail?.present === true && detailSummary === undefined;
+    if (detailSummary === undefined && shellSummary === undefined) {
+      pendingUnsequencedRemoval = null;
+    } else if (
+      shellRemoved &&
+      detailSummary !== undefined &&
+      detailKey === previous.detail?.summaryKey
+    ) {
+      pendingUnsequencedRemoval = {
+        by: "shell",
+        supersededSummaryKey: detailKey,
+        supersededRevision: detailSummary.revision,
+      };
+    } else if (
+      detailRemoved &&
+      shellSummary !== undefined &&
+      shellKey === previous.shell?.summaryKey
+    ) {
+      pendingUnsequencedRemoval = {
+        by: "detail",
+        supersededSummaryKey: shellKey,
+        supersededRevision: shellSummary.revision,
+      };
+    } else if (pendingUnsequencedRemoval !== null) {
+      if (pendingUnsequencedRemoval.by === "shell") {
+        if (
+          shellSummary !== undefined ||
+          (detailSummary !== undefined &&
+            detailKey !== pendingUnsequencedRemoval.supersededSummaryKey &&
+            (pendingUnsequencedRemoval.supersededRevision === null ||
+              detailSummary.revision > pendingUnsequencedRemoval.supersededRevision))
+        ) {
+          pendingUnsequencedRemoval = null;
+        }
+      } else if (
+        detailSummary !== undefined ||
+        (shellSummary !== undefined &&
+          shellKey !== pendingUnsequencedRemoval.supersededSummaryKey &&
+          (pendingUnsequencedRemoval.supersededRevision === null ||
+            shellSummary.revision > pendingUnsequencedRemoval.supersededRevision))
+      ) {
+        pendingUnsequencedRemoval = null;
+      }
+    }
+
+    if (pendingUnsequencedRemoval !== null) {
+      selectedSummary = undefined;
+      selectedSource = pendingUnsequencedRemoval.by;
+      selectedSeq = pendingUnsequencedRemoval.by === "shell" ? shellSeq : detailSeq;
+    } else if (
+      detailSummary !== undefined &&
+      shellSummary !== undefined &&
+      shellSummary.revision > detailSummary.revision
+    ) {
+      selectedSummary = shellSummary;
+      selectedSource = "shell";
+      selectedSeq = shellSeq;
+    } else {
+      selectedSummary = detailSummary;
+      selectedSource = "detail";
+      selectedSeq = detailSeq;
+    }
+  }
+
+  const present = selectedSummary !== undefined;
+  const hasObservedSummary = previous.observation.hasObservedSummary || present;
+  const removedNow = previous.observation.present && !present;
+  const removalCount = removedNow
+    ? previous.observation.removalCount + 1
+    : previous.observation.removalCount;
+  const removedAtSequence = present
+    ? null
+    : removedNow
+      ? (selectedSeq ?? previous.removedAtSequence)
+      : previous.removedAtSequence;
+  const versionKey = present
+    ? `present:${formatPolicySummaryKey(selectedSummary)}`
+    : hasObservedSummary
+      ? `removed:${removalCount}`
+      : "absent:0";
+
+  const observation =
+    previous.observation.versionKey === versionKey &&
+    previous.observation.present === present &&
+    previous.observation.hasObservedSummary === hasObservedSummary &&
+    previous.observation.removalCount === removalCount
+      ? previous.observation
+      : {
+          summary: selectedSummary,
+          present,
+          source: selectedSource,
+          hasObservedSummary,
+          removalCount,
+          versionKey,
+        };
+
+  return {
+    observation,
+    detail:
+      detail === null ? null : { present: detailSummary !== undefined, summaryKey: detailKey },
+    shell: shell === null ? null : { present: shellSummary !== undefined, summaryKey: shellKey },
+    removedAtSequence,
+    pendingUnsequencedRemoval,
+  };
+}
 
 export type TeamHostWorkspacePhase =
   | "available"
@@ -116,6 +353,7 @@ export interface TeamHostWorkspaceView {
     id: ThreadId,
   ) => Atom.Atom<AsyncResult.AsyncResult<OrchestrationV2ThreadProjection | null, unknown>>;
   readonly tools: (id: ThreadId, expanded: boolean) => Atom.Atom<ThreadToolsReadState>;
+  readonly toolsSummary: (id: ThreadId) => Atom.Atom<ToolkitPolicySummaryObservation>;
   readonly send:
     | ((
         thread: OrchestrationV2ThreadProjection["thread"],
@@ -221,21 +459,45 @@ export const teamHostShell = subscribe(ORCHESTRATION_V2_WS_METHODS.subscribeShel
   Stream.changes,
 );
 
-export const teamHostThread = (threadId: ThreadId) =>
+interface TeamHostThreadState {
+  readonly projection: OrchestrationV2ThreadProjection | null;
+  readonly sequence: number;
+}
+
+export const teamHostThreadState = (threadId: ThreadId) =>
   subscribe(ORCHESTRATION_V2_WS_METHODS.subscribeThread, {
     threadId,
     acceptBoundedSnapshot: true,
   }).pipe(
     Stream.scan(
-      (): OrchestrationV2ThreadProjection | null => null,
-      (projection, item) =>
-        item.kind === "snapshot"
-          ? item.projection
-          : item.kind === "event"
-            ? applyOrchestrationV2ProjectionEvent(projection, item.event, { partialTimeline: true })
-            : projection,
+      (): TeamHostThreadState => ({ projection: null, sequence: 0 }),
+      (current, item) => {
+        if (item.kind === "snapshot") {
+          return {
+            projection: item.projection,
+            sequence: Math.max(current.sequence, item.snapshotSequence),
+          };
+        }
+        if (item.kind === "event") {
+          return {
+            projection: applyOrchestrationV2ProjectionEvent(current.projection, item.event, {
+              partialTimeline: true,
+            }),
+            sequence: Math.max(current.sequence, item.sequence),
+          };
+        }
+        if (item.kind === "unknown") {
+          return {
+            ...current,
+            sequence: Math.max(current.sequence, item.sequence),
+          };
+        }
+        return current;
+      },
     ),
-    Stream.changes,
+    Stream.changesWith(
+      (left, right) => left.projection === right.projection && left.sequence === right.sequence,
+    ),
   );
 
 /** Lease-bound read stream pinned to the captured session and prepared authorization. */
@@ -244,6 +506,8 @@ function teamHostThreadTools(
   readThreadTools?: TeamHostThreadToolsReader,
   options?: {
     readonly expectedLease?: TeamHostLeaseIdentity;
+    readonly expectedSummaryVersionKey?: string;
+    readonly readCurrentSummaryVersionKey?: () => string;
   },
 ): Stream.Stream<ThreadToolsReadState, never, EnvironmentSupervisor> {
   return Stream.unwrap(
@@ -279,7 +543,12 @@ function teamHostThreadTools(
       if (!access.permissions.includes(AuthOrchestrationReadScope)) {
         return Stream.succeed<ThreadToolsReadState>({ status: "forbidden" });
       }
+      const isSummaryCurrent = () =>
+        options?.expectedSummaryVersionKey === undefined ||
+        options.readCurrentSummaryVersionKey === undefined ||
+        options.readCurrentSummaryVersionKey() === options.expectedSummaryVersionKey;
       const isCurrentLease = Effect.gen(function* () {
+        if (!isSummaryCurrent()) return false;
         const currentState = yield* SubscriptionRef.get(supervisor.state);
         const currentSessionValue = Option.getOrUndefined(
           yield* SubscriptionRef.get(supervisor.session),
@@ -356,6 +625,8 @@ export function followTeamHostThreadTools(
   threadId: ThreadId,
   options?: {
     readonly expectedLease?: TeamHostLeaseIdentity;
+    readonly expectedSummaryVersionKey?: string;
+    readonly readCurrentSummaryVersionKey?: () => string;
     readonly readThreadTools?: TeamHostThreadToolsReader;
   },
 ): Stream.Stream<ThreadToolsReadState> {
@@ -384,7 +655,15 @@ export function followTeamHostThreadTools(
       return Stream.concat(
         Stream.succeed<ThreadToolsReadState>({ status: "loading" }),
         handle.follow(
-          teamHostThreadTools(threadId, options?.readThreadTools, { expectedLease: lease }),
+          teamHostThreadTools(threadId, options?.readThreadTools, {
+            expectedLease: lease,
+            ...(options?.expectedSummaryVersionKey === undefined
+              ? {}
+              : { expectedSummaryVersionKey: options.expectedSummaryVersionKey }),
+            ...(options?.readCurrentSummaryVersionKey === undefined
+              ? {}
+              : { readCurrentSummaryVersionKey: options.readCurrentSummaryVersionKey }),
+          }),
         ),
       );
     }),

@@ -1,10 +1,13 @@
 import {
   AuthOrchestrationReadScope,
   EnvironmentId,
+  MessageId,
   ORCHESTRATION_V2_WS_METHODS,
   type OrchestrationV2Command,
   type OrchestrationV2ShellStreamItem,
+  type OrchestrationV2ThreadStreamItem,
   type ThreadToolsSnapshot,
+  type ToolkitPolicySummary,
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -44,10 +47,12 @@ import { ClientPresentation } from "../platform/capabilities.ts";
 import { EnvironmentCacheStore } from "../platform/persistence.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import {
+  v2Now,
   v2Project,
   v2Projection,
   v2ShellSnapshot,
   v2ThreadId,
+  v2ThreadShell,
 } from "../state/orchestrationV2TestFixtures.ts";
 import { threadToolsReadFixtures } from "../state/threadToolsFixtures.ts";
 import { ManagedRelayDpopSigner } from "./managedRelay.ts";
@@ -548,6 +553,8 @@ describe("team host settings", () => {
         >;
         readonly capabilities: Record<string, unknown>;
         readonly expiresAtEpochMs: number;
+        readonly shellItems?: Queue.Queue<OrchestrationV2ShellStreamItem>;
+        readonly threadItems?: Queue.Queue<OrchestrationV2ThreadStreamItem>;
         readonly leaseEnded: Deferred.Deferred<never, ConnectionTransientError>;
         readonly opened: Deferred.Deferred<{
           readonly session: RpcSession;
@@ -562,6 +569,8 @@ describe("team host settings", () => {
         >;
         readonly capabilities?: Record<string, unknown>;
         readonly expiresAtEpochMs?: number;
+        readonly shellItems?: Queue.Queue<OrchestrationV2ShellStreamItem>;
+        readonly threadItems?: Queue.Queue<OrchestrationV2ThreadStreamItem>;
       }) {
         const leaseEnded = yield* Deferred.make<never, ConnectionTransientError>();
         const opened = yield* Deferred.make<{
@@ -573,6 +582,8 @@ describe("team host settings", () => {
           permissions: config.permissions,
           capabilities: config.capabilities ?? { threadToolsReadVersion: 1 },
           expiresAtEpochMs: config.expiresAtEpochMs ?? 60_000,
+          ...(config.shellItems === undefined ? {} : { shellItems: config.shellItems }),
+          ...(config.threadItems === undefined ? {} : { threadItems: config.threadItems }),
           leaseEnded,
           opened,
         });
@@ -651,7 +662,16 @@ describe("team host settings", () => {
                 httpAuthorization: authorization,
               };
               const session: RpcSession = {
-                client: {} as RpcSession["client"],
+                client: {
+                  [ORCHESTRATION_V2_WS_METHODS.subscribeShell]: () =>
+                    queued.shellItems === undefined
+                      ? Stream.never
+                      : Stream.fromQueue(queued.shellItems),
+                  [ORCHESTRATION_V2_WS_METHODS.subscribeThread]: () =>
+                    queued.threadItems === undefined
+                      ? Stream.never
+                      : Stream.fromQueue(queued.threadItems),
+                } as unknown as RpcSession["client"],
                 initialConfig: Effect.succeed({
                   environment: { capabilities: queued.capabilities },
                 } as never),
@@ -1083,6 +1103,388 @@ describe("team host settings", () => {
           Effect.map(Option.getOrThrow),
         );
         expect(disconnectedState).toEqual({ status: "error", reason: "unavailable" });
+      }),
+  );
+
+  it.effect(
+    "uses one Team Host policy-summary observer across badge and expanded read, invalidating on removal in either order while leaving legacy omission untouched",
+    () =>
+      Effect.gen(function* () {
+        const browserOff: ToolkitPolicySummary = {
+          version: 1,
+          revision: 2,
+          off: ["browser"],
+          unknownOffCount: 0,
+          restrictedWork: "active",
+        };
+        const emptySummary: ToolkitPolicySummary = {
+          version: 1,
+          revision: 1,
+          off: [],
+          unknownOffCount: 0,
+          restrictedWork: "inactive",
+        };
+        const threadWithSummary = (summary: ToolkitPolicySummary | undefined) => ({
+          ...v2Projection.thread,
+          ...(summary === undefined ? {} : { toolkitPolicySummary: summary }),
+        });
+        const shellThreadWithSummary = (summary: ToolkitPolicySummary | undefined) => ({
+          ...v2ThreadShell,
+          ...(summary === undefined ? {} : { toolkitPolicySummary: summary }),
+        });
+        const snapshotFor = (sampledAt: number): ThreadToolsSnapshot => ({
+          ...threadToolsReadFixtures.teamViewer.state.snapshot,
+          sampledAt,
+        });
+
+        const runRemovalOrderCase = Effect.fn("TestTeamHostSettings.runRemovalOrderCase")(
+          function* (input: {
+            readonly initialSummary: ToolkitPolicySummary;
+            readonly order: "shell-first" | "detail-first";
+          }) {
+            const shellItems = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
+            const threadItems = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+            let readCount = 0;
+            let pendingRead: Deferred.Deferred<{
+              readonly status: "ready";
+              readonly snapshot: ThreadToolsSnapshot;
+            }> | null = null;
+            const startedReads = yield* Queue.unbounded<number>();
+            const readThreadTools: TeamHostThreadToolsReader = () =>
+              Effect.gen(function* () {
+                const call = ++readCount;
+                yield* Queue.offer(startedReads, call);
+                if (pendingRead !== null) {
+                  const gate = pendingRead;
+                  pendingRead = null;
+                  return yield* Deferred.await(gate);
+                }
+                return { status: "ready", snapshot: snapshotFor(1_700_000_000_000 + call * 1_000) };
+              });
+
+            const { registry, settings, queueLease, when } = yield* setupRealTeamHostTools({
+              readThreadTools,
+            });
+            yield* queueLease({
+              permissions: viewerAccess.permissions,
+              shellItems,
+              threadItems,
+            });
+            const listed = (yield* when(
+              (view) => view.status === "ready" && view.rows.length === 1,
+            )).rows[0]!;
+            yield* Effect.promise(() => settings.connect(registry, listed.target));
+            const row = (yield* when((view) => view.rows[0]?.phase === "connected")).rows[0]!;
+            const workspace = settings.workspace(registry, row)!;
+
+            // Publish initial summary in both streams at sequence 10.
+            yield* Queue.offer(shellItems, {
+              kind: "snapshot",
+              snapshot: {
+                ...v2ShellSnapshot,
+                snapshotSequence: 10,
+                threads: [shellThreadWithSummary(input.initialSummary)],
+              },
+            });
+            yield* Queue.offer(threadItems, {
+              kind: "snapshot",
+              snapshotSequence: 10,
+              projection: {
+                ...v2Projection,
+                thread: threadWithSummary(input.initialSummary),
+              },
+            });
+            yield* AtomRegistry.mount(registry, workspace.shell);
+            yield* AtomRegistry.mount(registry, workspace.thread(v2ThreadId));
+
+            const summaryAtom = workspace.toolsSummary(v2ThreadId);
+            expect(summaryAtom).toBeDefined();
+            yield* AtomRegistry.mount(registry, summaryAtom);
+            const initialObs = yield* AtomRegistry.toStream(registry, summaryAtom).pipe(
+              Stream.filter((obs) => obs.present),
+              Stream.runHead,
+              Effect.map(Option.getOrThrow),
+            );
+            expect(initialObs.summary).toEqual(input.initialSummary);
+            expect(initialObs.removalCount).toBe(0);
+
+            // Settle expanded Tools read for the initial summary.
+            const toolsAtom = workspace.tools(v2ThreadId, true);
+            yield* AtomRegistry.mount(registry, toolsAtom);
+            const firstReady = yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+              Stream.filter((state) => state.status === "ready"),
+              Stream.runHead,
+              Effect.map(Option.getOrThrow),
+            );
+            expect(yield* Queue.take(startedReads)).toBe(1);
+            expect(firstReady.status === "ready" ? firstReady.snapshot.sampledAt : null).toBe(
+              1_700_000_001_000,
+            );
+
+            // Unrelated streaming message event at seq 11 with same summary must not invalidate.
+            yield* Queue.offer(threadItems, {
+              kind: "event",
+              sequence: 11,
+              event: {
+                type: "message.updated",
+                threadId: v2ThreadId,
+                occurredAt: v2Now,
+                payload: {
+                  id: MessageId.make("stream-msg-1"),
+                  threadId: v2ThreadId,
+                  runId: null,
+                  nodeId: null,
+                  role: "assistant",
+                  text: "Streaming update",
+                  streaming: true,
+                  createdBy: "agent",
+                  creationSource: "server",
+                  createdAt: v2Now,
+                  updatedAt: v2Now,
+                  attachments: [],
+                },
+              },
+            });
+            yield* AtomRegistry.toStream(registry, workspace.thread(v2ThreadId)).pipe(
+              Stream.filter(
+                (result) => result._tag === "Success" && (result.value?.messages.length ?? 0) === 1,
+              ),
+              Stream.runHead,
+            );
+            expect(readCount).toBe(1);
+
+            // Publish removal on the first stream at sequence 20 while the other stream stays at seq 10/11.
+            if (input.order === "shell-first") {
+              yield* Queue.offer(shellItems, {
+                kind: "thread.updated",
+                sequence: 20,
+                location: "active",
+                thread: shellThreadWithSummary(undefined),
+              });
+            } else {
+              yield* Queue.offer(threadItems, {
+                kind: "event",
+                sequence: 20,
+                event: {
+                  type: "thread.metadata-updated",
+                  threadId: v2ThreadId,
+                  occurredAt: v2Now,
+                  payload: threadWithSummary(undefined),
+                },
+              });
+            }
+
+            // Observer clears badge immediately, increments removalCount, and invalidates the settled sample.
+            const removedObs = yield* AtomRegistry.toStream(registry, summaryAtom).pipe(
+              Stream.filter((obs) => !obs.present && obs.removalCount === 1),
+              Stream.runHead,
+              Effect.map(Option.getOrThrow),
+            );
+            expect(removedObs.summary).toBeUndefined();
+            expect(removedObs.hasObservedSummary).toBe(true);
+            expect(yield* Queue.take(startedReads)).toBe(2);
+            const refreshedFromSettled = yield* AtomRegistry.toStream(registry, toolsAtom).pipe(
+              Stream.filter(
+                (state) =>
+                  state.status === "ready" && state.snapshot.sampledAt === 1_700_000_002_000,
+              ),
+              Stream.runHead,
+              Effect.map(Option.getOrThrow),
+            );
+            expect(
+              refreshedFromSettled.status === "ready"
+                ? refreshedFromSettled.snapshot.sampledAt
+                : null,
+            ).toBe(1_700_000_002_000);
+
+            // Second stream catches up at sequence 20: no duplicate removal or extra read.
+            if (input.order === "shell-first") {
+              yield* Queue.offer(threadItems, {
+                kind: "event",
+                sequence: 20,
+                event: {
+                  type: "thread.metadata-updated",
+                  threadId: v2ThreadId,
+                  occurredAt: v2Now,
+                  payload: threadWithSummary(undefined),
+                },
+              });
+            } else {
+              yield* Queue.offer(shellItems, {
+                kind: "thread.updated",
+                sequence: 20,
+                location: "active",
+                thread: shellThreadWithSummary(undefined),
+              });
+            }
+            yield* Effect.isSuccess(row.handle!.run(Effect.void));
+            expect(registry.get(summaryAtom).removalCount).toBe(1);
+            expect(readCount).toBe(2);
+
+            // Re-publish a summary at seq 25 with a deferred read, then remove it at seq 30:
+            // late completion of the pre-removal read (sampledAt 999) must be rejected.
+            const reappliedSummary: ToolkitPolicySummary = {
+              ...input.initialSummary,
+              revision: input.initialSummary.revision + 1,
+            };
+            const obsoleteGate = yield* Deferred.make<{
+              readonly status: "ready";
+              readonly snapshot: ThreadToolsSnapshot;
+            }>();
+            pendingRead = obsoleteGate;
+            yield* Queue.offer(shellItems, {
+              kind: "thread.updated",
+              sequence: 25,
+              location: "active",
+              thread: shellThreadWithSummary(reappliedSummary),
+            });
+            yield* Queue.offer(threadItems, {
+              kind: "event",
+              sequence: 25,
+              event: {
+                type: "thread.metadata-updated",
+                threadId: v2ThreadId,
+                occurredAt: v2Now,
+                payload: threadWithSummary(reappliedSummary),
+              },
+            });
+            expect(yield* Queue.take(startedReads)).toBe(3);
+
+            if (input.order === "shell-first") {
+              yield* Queue.offer(shellItems, {
+                kind: "thread.updated",
+                sequence: 30,
+                location: "active",
+                thread: shellThreadWithSummary(undefined),
+              });
+            } else {
+              yield* Queue.offer(threadItems, {
+                kind: "event",
+                sequence: 30,
+                event: {
+                  type: "thread.metadata-updated",
+                  threadId: v2ThreadId,
+                  occurredAt: v2Now,
+                  payload: threadWithSummary(undefined),
+                },
+              });
+            }
+            yield* AtomRegistry.toStream(registry, summaryAtom).pipe(
+              Stream.filter((obs) => !obs.present && obs.removalCount === 2),
+              Stream.runHead,
+            );
+            yield* Deferred.succeed(obsoleteGate, {
+              status: "ready",
+              snapshot: snapshotFor(999),
+            });
+            expect(yield* Queue.take(startedReads)).toBe(4);
+            const refreshedAfterDeferredRemoval = yield* AtomRegistry.toStream(
+              registry,
+              toolsAtom,
+            ).pipe(
+              Stream.filter(
+                (state) =>
+                  state.status === "ready" && state.snapshot.sampledAt === 1_700_000_004_000,
+              ),
+              Stream.runHead,
+              Effect.map(Option.getOrThrow),
+            );
+            expect(
+              refreshedAfterDeferredRemoval.status === "ready"
+                ? refreshedAfterDeferredRemoval.snapshot.sampledAt
+                : null,
+            ).toBe(1_700_000_004_000);
+            expect(readCount).toBe(4);
+          },
+        );
+
+        yield* runRemovalOrderCase({ initialSummary: browserOff, order: "shell-first" });
+        yield* runRemovalOrderCase({ initialSummary: browserOff, order: "detail-first" });
+        yield* runRemovalOrderCase({ initialSummary: emptySummary, order: "shell-first" });
+        yield* runRemovalOrderCase({ initialSummary: emptySummary, order: "detail-first" });
+
+        // Legacy destination where neither stream ever supplies toolkitPolicySummary:
+        // badge stays empty, not mistaken for removal, and settled sample is not invalidated.
+        const legacyShell = yield* Queue.unbounded<OrchestrationV2ShellStreamItem>();
+        const legacyThread = yield* Queue.unbounded<OrchestrationV2ThreadStreamItem>();
+        let legacyReads = 0;
+        const legacy = yield* setupRealTeamHostTools({
+          readThreadTools: () =>
+            Effect.sync(() => ({
+              status: "ready",
+              snapshot: snapshotFor(1_700_000_100_000 + ++legacyReads * 1_000),
+            })),
+        });
+        yield* legacy.queueLease({
+          permissions: viewerAccess.permissions,
+          shellItems: legacyShell,
+          threadItems: legacyThread,
+        });
+        const legacyListed = (yield* legacy.when(
+          (view) => view.status === "ready" && view.rows.length === 1,
+        )).rows[0]!;
+        yield* Effect.promise(() => legacy.settings.connect(legacy.registry, legacyListed.target));
+        const legacyRow = (yield* legacy.when((view) => view.rows[0]?.phase === "connected"))
+          .rows[0]!;
+        const legacyWorkspace = legacy.settings.workspace(legacy.registry, legacyRow)!;
+        yield* Queue.offer(legacyShell, {
+          kind: "snapshot",
+          snapshot: { ...v2ShellSnapshot, snapshotSequence: 5, threads: [v2ThreadShell] },
+        });
+        yield* Queue.offer(legacyThread, {
+          kind: "snapshot",
+          snapshotSequence: 5,
+          projection: v2Projection,
+        });
+        yield* AtomRegistry.mount(legacy.registry, legacyWorkspace.shell);
+        yield* AtomRegistry.mount(legacy.registry, legacyWorkspace.thread(v2ThreadId));
+        const legacySummaryAtom = legacyWorkspace.toolsSummary(v2ThreadId);
+        yield* AtomRegistry.mount(legacy.registry, legacySummaryAtom);
+        const legacyToolsAtom = legacyWorkspace.tools(v2ThreadId, true);
+        yield* AtomRegistry.mount(legacy.registry, legacyToolsAtom);
+        yield* AtomRegistry.toStream(legacy.registry, legacyToolsAtom).pipe(
+          Stream.filter((state) => state.status === "ready"),
+          Stream.runHead,
+        );
+        expect(legacyReads).toBe(1);
+        expect(legacy.registry.get(legacySummaryAtom)).toMatchObject({
+          summary: undefined,
+          present: false,
+          hasObservedSummary: false,
+          removalCount: 0,
+        });
+
+        // Subsequent shell and detail updates still omitting the field never trigger removal or re-read.
+        yield* Queue.offer(legacyShell, {
+          kind: "thread.updated",
+          sequence: 10,
+          location: "active",
+          thread: { ...v2ThreadShell, title: "Updated legacy title" },
+        });
+        yield* Queue.offer(legacyThread, {
+          kind: "event",
+          sequence: 12,
+          event: {
+            type: "thread.metadata-updated",
+            threadId: v2ThreadId,
+            occurredAt: v2Now,
+            payload: { ...v2Projection.thread, title: "Updated legacy title" },
+          },
+        });
+        yield* AtomRegistry.toStream(legacy.registry, legacyWorkspace.thread(v2ThreadId)).pipe(
+          Stream.filter(
+            (result) =>
+              result._tag === "Success" && result.value?.thread.title === "Updated legacy title",
+          ),
+          Stream.runHead,
+        );
+        expect(legacy.registry.get(legacySummaryAtom)).toMatchObject({
+          summary: undefined,
+          present: false,
+          hasObservedSummary: false,
+          removalCount: 0,
+        });
+        expect(legacyReads).toBe(1);
       }),
   );
 });

@@ -3,17 +3,33 @@ import {
   OrchestrationV2ThreadShell,
   RepositoryIdentity,
   ThreadPullRequestLink,
+  ToolkitPolicySummary,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ShellStreamItem,
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 const sameThreadShell = Schema.toEquivalence(OrchestrationV2ThreadShell);
+const sameToolkitPolicySummary = Schema.toEquivalence(Schema.UndefinedOr(ToolkitPolicySummary));
 const sameProjectShell = Schema.toEquivalence(OrchestrationProjectShell);
 const sameLinks = Schema.toEquivalence(Schema.UndefinedOr(Schema.Array(ThreadPullRequestLink)));
 const sameRepositoryIdentity = Schema.toEquivalence(
   Schema.UndefinedOr(Schema.NullOr(RepositoryIdentity)),
 );
+
+function sameThreadShellWithPolicy(
+  left: OrchestrationV2ThreadShell,
+  right: OrchestrationV2ThreadShell,
+): boolean {
+  const leftSummary = (left as { readonly toolkitPolicySummary?: ToolkitPolicySummary })
+    .toolkitPolicySummary;
+  const rightSummary = (right as { readonly toolkitPolicySummary?: ToolkitPolicySummary })
+    .toolkitPolicySummary;
+  return (
+    sameThreadShell(left, right) &&
+    (leftSummary === rightSummary || sameToolkitPolicySummary(leftSummary, rightSummary))
+  );
+}
 
 export function sameThreadPullRequests(
   left: OrchestrationV2ThreadShell["pullRequests"],
@@ -40,7 +56,7 @@ export function reuseUnchangedThreadShells(
       thread.pullRequests === undefined && prior.pullRequests !== undefined
         ? { ...thread, pullRequests: prior.pullRequests }
         : thread;
-    const retained = sameThreadShell(prior, candidate) ? prior : candidate;
+    const retained = sameThreadShellWithPolicy(prior, candidate) ? prior : candidate;
     if (retained !== thread) changed = true;
     return retained;
   });
@@ -160,7 +176,7 @@ export function applyShellStreamEvent(
         event.location === "active"
           ? snapshot.threads.find((thread) => thread.id === event.thread.id)
           : undefined;
-      if (existing !== undefined && sameThreadShell(existing, event.thread)) {
+      if (existing !== undefined && sameThreadShellWithPolicy(existing, event.thread)) {
         return { ...snapshot, snapshotSequence: event.sequence };
       }
       const withoutThread = (threads: OrchestrationV2ShellSnapshot["threads"]) =>
@@ -243,7 +259,7 @@ export function applyShellStreamEvents(
         const id = event.thread.id;
         if (event.location === "active") {
           const previous = threads.get(id);
-          if (previous !== undefined && sameThreadShell(previous, event.thread)) break;
+          if (previous !== undefined && sameThreadShellWithPolicy(previous, event.thread)) break;
           threads.set(event.thread);
         } else {
           threads.remove(id);

@@ -1,10 +1,15 @@
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
-import type { TeamHostWorkspaceView } from "@t3tools/client-runtime/relay/team-host-settings";
+import {
+  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
+  type TeamHostWorkspaceView,
+  type ToolkitPolicySummaryObservation,
+} from "@t3tools/client-runtime/relay/team-host-settings";
 import type {
   OrchestrationV2ShellSnapshot,
   OrchestrationV2ThreadProjection,
   ThreadId,
 } from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
 import { useGT } from "gt-react-native";
 import { useContext, useState } from "react";
 import { View } from "react-native";
@@ -12,11 +17,11 @@ import { View } from "react-native";
 import { AppText as Text, AppTextInput } from "../../../components/ui/AppText";
 import { Button } from "../../../components/ui/Button";
 import { AgentToolsSection } from "../../threads/AgentToolsSection";
-import {
-  readOptionalToolkitPolicySummary,
-  resolveThreadToolsTarget,
-  selectDirectToolkitPolicySummary,
-} from "../../threads/agentTools.logic";
+import { resolveThreadToolsTarget } from "../../threads/agentTools.logic";
+
+const EMPTY_TEAM_HOST_TOOLS_SUMMARY_ATOM = Atom.make<ToolkitPolicySummaryObservation>(
+  EMPTY_TOOLKIT_POLICY_SUMMARY_OBSERVATION,
+).pipe(Atom.withLabel("team-host-tools-summary:empty"));
 
 export function TeamHostWorkspace({
   workspace,
@@ -128,21 +133,11 @@ function ThreadConversation({
     connected && !attributionUnavailable && toolsExpanded,
   );
   const toolsState = useAtomValue(toolsAtom);
-  const ownerShellThread =
-    toolsTarget.kind === "direct" && toolsTarget.isNativeChild
-      ? (shell?.threads.find((candidate) => candidate.id === toolsTarget.threadId) ?? null)
-      : null;
-  const collapsedToolsSummary = attributionUnavailable
-    ? undefined
-    : toolsTarget.isNativeChild
-      ? readOptionalToolkitPolicySummary(ownerShellThread)
-      : selectDirectToolkitPolicySummary({
-          detail: projection === null ? null : { thread: projection.thread },
-          shell:
-            shellThread === null
-              ? null
-              : { source: shellThread, sequence: shell?.snapshotSequence },
-        }).summary;
+  const toolsSummaryAtom =
+    !connected || attributionUnavailable
+      ? EMPTY_TEAM_HOST_TOOLS_SUMMARY_ATOM
+      : workspace.toolsSummary(targetThreadId);
+  const collapsedToolsSummary = useAtomValue(toolsSummaryAtom).summary;
 
   return (
     <View className="gap-3">
