@@ -2224,6 +2224,48 @@ it.effect("ProviderSessionManagerV2 still idles out a session releaseUnlessBusy 
   }),
 );
 
+it.effect("ProviderSessionManagerV2.peek leaves the idle-release deadline intact", () =>
+  Effect.gen(function* () {
+    const state = yield* Ref.make(emptyState);
+    yield* Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread-provider-session-manager-peek-idle");
+      const providerSessionId = idAllocator.derive.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+      });
+      yield* eventSink.write({
+        events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+      });
+      const opened = yield* manager.open({
+        threadId,
+        providerSessionId,
+        modelSelection,
+        runtimePolicy,
+      });
+
+      // Repeated peeks at 400 ms and 800 ms must not extend the original 1_000 ms deadline.
+      yield* TestClock.adjust("400 millis");
+      const firstPeek = yield* manager.peek(providerSessionId);
+      assert.isTrue(Option.isSome(firstPeek));
+      assert.strictEqual(
+        Option.getOrUndefined(firstPeek)?.providerSessionId,
+        opened.providerSessionId,
+      );
+
+      yield* TestClock.adjust("400 millis");
+      assert.isTrue(Option.isSome(yield* manager.peek(providerSessionId)));
+      assert.isTrue(yield* manager.isLive(providerSessionId));
+
+      yield* TestClock.adjust("250 millis");
+      assert.isFalse(yield* manager.isLive(providerSessionId));
+      assert.isTrue(Option.isNone(yield* manager.peek(providerSessionId)));
+    }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 1_000 })));
+  }),
+);
+
 it.effect(
   "ProviderSessionManagerV2 keeps a shared session a sibling is busy on when releasing",
   () =>

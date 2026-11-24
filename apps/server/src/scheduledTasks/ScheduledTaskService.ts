@@ -254,11 +254,28 @@ interface WebhookDeliveryRow {
   readonly error: string | null;
 }
 
+export interface BoundThreadScheduleSummary {
+  readonly id: ScheduledTaskId;
+  readonly title: string;
+  readonly enabled: boolean;
+  readonly trigger: "interval" | "fixed_time" | "once" | "webhook";
+  readonly expired: boolean;
+  readonly dispatching: boolean;
+  readonly nextRunAt: DateTime.Utc | null;
+  readonly updatedAt: DateTime.Utc;
+}
+
 export class ScheduledTaskService extends Context.Service<
   ScheduledTaskService,
   {
     readonly list: () => Effect.Effect<ScheduledTaskListResult, ScheduledTaskError>;
     readonly subscribeList: () => Stream.Stream<ScheduledTaskListResult, ScheduledTaskError>;
+    /** Indexed read of safe schedule summaries bound to one thread, without prompt or webhook secrets. */
+    readonly listForThread: (
+      threadId: ThreadId,
+    ) => Effect.Effect<ReadonlyArray<BoundThreadScheduleSummary>, ScheduledTaskError>;
+    /** Lightweight change signal for thread-scoped readers; "*" means recheck any bound thread. */
+    readonly threadChanges: Stream.Stream<ThreadId | "*">;
     readonly upsert: (
       input: ScheduledTaskUpsertInput,
     ) => Effect.Effect<ScheduledTaskMutationResult, ScheduledTaskError>;
@@ -515,11 +532,13 @@ export const layer = Layer.effect(
     const activeRuns = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
     // Notifications re-emit the full list; slow subscribers need only the newest dirty signal.
     const changesPubSub = yield* PubSub.sliding<void>(1);
+    const threadChangesPubSub = yield* PubSub.unbounded<ThreadId | "*">();
     const dueTasks = DueHint.make();
     const pendingWebhooks = DueHint.make();
     // Every scheduled_tasks write that can change next_run_at, enabled or run state notifies.
     const notifyChanged = dueTasks.invalidate.pipe(
       Effect.andThen(PubSub.publish(changesPubSub, undefined)),
+      Effect.andThen(PubSub.publish(threadChangesPubSub, "*")),
       Effect.asVoid,
     );
 
@@ -1412,6 +1431,62 @@ export const layer = Layer.effect(
         })),
         Effect.mapError((cause) => taskError("Could not list schedule tasks.", { cause })),
       );
+
+    const listForThread: ScheduledTaskService["Service"]["listForThread"] = Effect.fn(
+      "ScheduledTaskService.listForThread",
+    )(
+      function* (threadId: ThreadId) {
+        const now = yield* localNow;
+        const rows = yield* sql<{
+          readonly task_id: string;
+          readonly title: string;
+          readonly enabled: number;
+          readonly schedule_json: string;
+          readonly updated_at: string;
+          readonly next_run_at: string | null;
+          readonly last_run_status: string;
+        }>`
+          SELECT
+            task_id,
+            title,
+            enabled,
+            schedule_json,
+            updated_at,
+            next_run_at,
+            last_run_status
+          FROM scheduled_tasks
+          WHERE thread_id = ${threadId}
+          ORDER BY updated_at DESC, task_id ASC
+        `.pipe(NodeSqliteClient.readOnly);
+        return yield* Effect.forEach(rows, (row) =>
+          decodeScheduleJson(row.schedule_json).pipe(
+            Effect.map((schedule): BoundThreadScheduleSummary => {
+              const enabled = row.enabled === 1;
+              const nextRun =
+                row.next_run_at === null ? null : Option.getOrNull(DateTime.make(row.next_run_at));
+              const updatedAt = Option.getOrElse(DateTime.make(row.updated_at), () =>
+                DateTime.toUtc(now),
+              );
+              const expired =
+                schedule.type === "once" &&
+                !enabled &&
+                nextRunAt({ enabled: true, schedule }, now) === null;
+              return {
+                id: ScheduledTaskId.make(row.task_id),
+                title: row.title,
+                enabled,
+                trigger: schedule.type,
+                expired,
+                dispatching: row.last_run_status === "running",
+                nextRunAt: nextRun,
+                updatedAt,
+              };
+            }),
+          ),
+        );
+      },
+      Effect.mapError((cause) => taskError("Could not list thread schedule tasks.", { cause })),
+    );
 
     const subscribeList: ScheduledTaskService["Service"]["subscribeList"] = () =>
       Stream.unwrap(
@@ -2679,6 +2754,8 @@ export const layer = Layer.effect(
     return ScheduledTaskService.of({
       list,
       subscribeList,
+      listForThread,
+      threadChanges: Stream.fromPubSub(threadChangesPubSub),
       upsert,
       setEnabled,
       delete: deleteTask,

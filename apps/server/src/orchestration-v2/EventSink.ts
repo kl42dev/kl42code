@@ -646,6 +646,12 @@ const layerBase: Layer.Layer<
               if (!result.committed) return;
               if (input.effects !== undefined && input.effects.length > 0) {
                 yield* effectOutbox.notifyAvailable(input.effects.length);
+                const startThreads = input.effects
+                  .filter((effect) => effect.request.type === "provider-turn.start")
+                  .map((effect) => effect.threadId);
+                if (startThreads.length > 0) {
+                  yield* effectOutbox.notifyPendingStartChanged(startThreads);
+                }
               }
               yield* publishStoredEvents(result.storedEvents, result.outcomes);
             }),
@@ -911,6 +917,23 @@ const layerBase: Layer.Layer<
         (result) =>
           Effect.gen(function* () {
             yield* effectOutbox.signalCancellations(result.cancelledEffectIds);
+            const pendingStartThreads: ThreadId[] = [];
+            if (result.committed) {
+              for (const effect of input.effects) {
+                if (effect.request.type === "provider-turn.start") {
+                  pendingStartThreads.push(effect.threadId);
+                }
+              }
+              if (
+                result.cancelledEffectIds.length > 0 &&
+                input.cancelUnsettledEffects?.effectTypes.includes("provider-turn.start") === true
+              ) {
+                pendingStartThreads.push(input.threadId);
+              }
+              if (pendingStartThreads.length > 0) {
+                yield* effectOutbox.notifyPendingStartChanged(pendingStartThreads);
+              }
+            }
             if (result.committed && input.effects.length > 0) {
               yield* effectOutbox.notifyAvailable(input.effects.length);
             }
