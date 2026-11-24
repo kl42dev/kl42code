@@ -275,7 +275,9 @@ function classifyChatStreamError(payload: Readonly<Record<string, unknown>>): Ga
   if (errorType === "rate_limit_error" || errorCode === "rate_limit_exceeded") {
     return { code: "rate-limited" };
   }
-  if (errorCode === "overloaded_error") return { code: "upstream-overloaded" };
+  if (errorType === "overloaded_error" || errorCode === "overloaded_error") {
+    return { code: "upstream-overloaded" };
+  }
   return { code: "upstream-unavailable" };
 }
 

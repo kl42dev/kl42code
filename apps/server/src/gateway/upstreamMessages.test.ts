@@ -573,12 +573,19 @@ describe("upstreamMessages", () => {
               { type: "message_delta", delta: { stop_reason: "refusal" }, usage: {} },
               { type: "message_stop" },
             ]);
-          } else {
+          } else if (scenario === 4) {
             res.writeHead(200, { "content-type": "text/event-stream" });
             res.write(
               `event: error\ndata: ${JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "do-not-echo-this-secret-error" } })}\n\n`,
             );
             res.end();
+          } else {
+            writeSsePayloads(res, [
+              {
+                type: "error",
+                error: { type: "overloaded_error", message: "Synthetic vendor detail." },
+              },
+            ]);
           }
         });
 
@@ -609,6 +616,9 @@ describe("upstreamMessages", () => {
         const streamError = yield* run();
         expect(streamError).toEqual([{ type: "failed", failure: { code: "rate-limited" } }]);
         expect(JSON.stringify(streamError)).not.toContain("do-not-echo-this-secret-error");
+        expect(yield* run()).toEqual([
+          { type: "failed", failure: { code: "upstream-overloaded" } },
+        ]);
       }),
   );
 

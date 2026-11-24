@@ -516,6 +516,23 @@ describe("upstreamChatCompletions", () => {
       }),
   );
 
+  it.live.each(["type", "code"])("retains the typed overload from the Chat SSE error %s", (field) =>
+    Effect.gen(function* () {
+      const origin = yield* startHttpStub((_request, response) =>
+        writeDataOnlySse(response, [
+          { error: { [field]: "overloaded_error", message: "Synthetic vendor detail." } },
+          "[DONE]",
+        ]),
+      );
+      const events = yield* Effect.scoped(
+        callUpstreamChatCompletions(flashRoute.id, FIXTURE_KEY, firstRoundRequest).pipe(
+          Effect.flatMap(Stream.runCollect),
+        ),
+      ).pipe(Effect.provideService(GatewayUpstreamTestLoopbackOrigin, origin));
+      expect(events).toEqual([{ type: "failed", failure: { code: "upstream-overloaded" } }]);
+    }),
+  );
+
   it.live("enforces output byte limits and cancels slow streams cleanly", () =>
     Effect.gen(function* () {
       const firstChunkSent = yield* Deferred.make<void>();
