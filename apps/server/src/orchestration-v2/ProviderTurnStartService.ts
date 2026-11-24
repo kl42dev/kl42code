@@ -541,6 +541,23 @@ export const layer: Layer.Layer<
       },
     );
 
+    const linkedReadinessRefusal = (claim: PiDurableClaim) =>
+      ({
+        parkOnReadinessRefusal: (reason, absence) =>
+          eventSink
+            .parkPiDurableLinkedStart(claim, reason, absence)
+            .pipe(
+              Effect.catch((cause) =>
+                Effect.logWarning("Could not park Pi Durable linked start", { cause }).pipe(
+                  Effect.as(false),
+                ),
+              ),
+            ),
+      }) satisfies Pick<
+        ProviderAdapter.ProviderAdapterV2PiDurableDelivery,
+        "parkOnReadinessRefusal"
+      >;
+
     const startFrozenPiDurableTurn = Effect.fn("ProviderTurnStartService.startFrozenPiDurableTurn")(
       function* (input: {
         readonly claim: PiDurableClaim;
@@ -646,7 +663,9 @@ export const layer: Layer.Layer<
           },
           piDurableDelivery: {
             frozen: envelope,
-            ...(linkedSteerSeal === undefined ? {} : { linkedSteerSeal }),
+            ...(linkedSteerSeal === undefined
+              ? {}
+              : { linkedSteerSeal, ...linkedReadinessRefusal(claim) }),
             authorize: (owner, prepared) =>
               eventSink
                 .writeIfRunCurrent({
@@ -2383,7 +2402,9 @@ export const layer: Layer.Layer<
         piDurableClaim === undefined
           ? undefined
           : {
-              ...(linkedSteerSeal === undefined ? {} : { linkedSteerSeal }),
+              ...(linkedSteerSeal === undefined
+                ? {}
+                : { linkedSteerSeal, ...linkedReadinessRefusal(piDurableClaim) }),
               authorize: (owner, envelope) =>
                 eventSink
                   .writeIfRunCurrent({

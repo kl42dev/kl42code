@@ -586,6 +586,20 @@ localStorage(
           proof: { kind: "steer-seal", reason: "idle" },
         });
         const linked = { binding, input: linkedStart, steerSeal: sealed.proof };
+        const unavailable = {
+          ...linkedStart,
+          model: { ...runtime.model, modelId: "not-installed" },
+        };
+        await expect(
+          request("submit-linked-start", { ...linked, input: unavailable }),
+        ).rejects.toMatchObject({ code: "model-unavailable" });
+        expect(
+          await request("lookup-admission", {
+            binding,
+            deliveryId: unavailable.identity.deliveryId,
+            fingerprint: admissionFingerprint(owner.record.instanceId, binding, unavailable),
+          }),
+        ).toMatchObject({ receipt: null });
         const accepted = await request("submit-linked-start", linked);
         await secondEntered.promise;
         expect(await request("submit-linked-start", linked)).toEqual(accepted);

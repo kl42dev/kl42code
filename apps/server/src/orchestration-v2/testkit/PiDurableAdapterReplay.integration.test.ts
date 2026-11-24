@@ -448,10 +448,13 @@ function replayPeer(
     | "absent"
     | "image"
     | "protected-steer"
-    | "protected-reconnect",
+    | "protected-reconnect"
+    | "linked-model-unavailable"
+    | "linked-stale-model-config",
   verifyImageReservation: (input: StageToolImage, effectId: string) => Promise<void>,
 ) {
-  const protectedSteer = loss === "protected-steer" || loss === "protected-reconnect";
+  const protectedSteer =
+    loss === "protected-steer" || loss === "protected-reconnect" || loss.startsWith("linked-");
   const frames = transcript.entries.flatMap((entry) =>
     entry.type === "emit_inbound" && isFeed(entry.frame) && entry.frame.kind === "feed"
       ? [entry.frame]
@@ -471,6 +474,7 @@ function replayPeer(
   let controllerGeneration = 1;
   const decisionDeliveries: string[] = [];
   let receipt: Extract<PiDurableSessionResult, { method: "submit" }>["receipt"] | undefined;
+  let refusedLinked: PiDurableDeliveryIdentity | undefined;
   let subscriptionId: string | undefined;
   let binding: Extract<PiDurableSessionResult, { method: "create" }>["binding"] | undefined;
   let steerProof: Extract<PiDurableDeliveryProof, { kind: "admission" }> | undefined;
@@ -670,6 +674,13 @@ function replayPeer(
         if (loss === "protected-reconnect") throw new HostError({ code: "timeout" });
         return { method: command.method, proof: steerProof };
       }
+      case "submit-linked-start":
+        assert.isTrue(loss.startsWith("linked-"));
+        refusedLinked = command.body.input.identity;
+        called.push(refusedLinked);
+        throw new HostError({
+          code: loss === "linked-stale-model-config" ? "stale-model-config" : "model-unavailable",
+        });
       case "lookup-protected-steer":
         assert.equal(command.body.deliveryId, steerProof?.identity.deliveryId);
         assert.equal(command.body.fingerprint, steerProof?.fingerprint);
@@ -697,6 +708,9 @@ function replayPeer(
       case "lookup-admission":
         lookedUp.push(command.body.deliveryId);
         if (loss === "connection") throw new HostError({ code: "unreachable" });
+        if (command.body.deliveryId === refusedLinked?.deliveryId) {
+          return { method: "lookup-admission", receipt: null };
+        }
         return { method: "lookup-admission", receipt: receipt ?? null };
       case "lookup-decision":
         assert.deepEqual(command.body.wait, wait);
@@ -871,6 +885,8 @@ it.effect.each([
   ["offline-text", "image"],
   ["offline-text", "protected-steer"],
   ["offline-text", "protected-reconnect"],
+  ["offline-text", "linked-model-unavailable"],
+  ["offline-text", "linked-stale-model-config"],
 ] as const)("replays %s with %s through the outbox and ingestion", ([name, loss]) =>
   Effect.gen(function* () {
     const transcript = yield* readReplayFixtureTranscript(new URL(`${name}.jsonl`, workspace));
@@ -1025,7 +1041,7 @@ it.effect.each([
       const manualReclaim = createCut || loss === "absent";
       const manualDecision = loss.startsWith("wait-") && loss !== "wait-reply";
       const capturedTerminal =
-        manualReclaim || (manualDecision && loss !== "wait-rotated")
+        manualReclaim || (manualDecision && loss !== "wait-rotated") || loss.startsWith("linked-")
           ? yield* orchestrator.streamStoredEvents.pipe(
               Stream.filter(
                 ({ event }) => event.type === "run.updated" && event.payload.status === "waiting",
@@ -1052,7 +1068,11 @@ it.effect.each([
           const state = yield* orchestrator.getThreadProjection(step.command.threadId);
           const effectId = `effect:${step.command.commandId}:provider-turn.start:${state.runs[0]!.id}`;
           if (
-            loss === "connection" || manualReclaim || manualDecision || loss === "protected-steer"
+            loss === "connection" ||
+            manualReclaim ||
+            manualDecision ||
+            loss === "protected-steer" ||
+            loss.startsWith("linked-")
           ) {
             yield* worker.drain();
           } else {
@@ -1120,6 +1140,57 @@ it.effect.each([
             assert.equal(delivery?.fence, "recovery");
           }
           if (loss === "reconnect") disconnect();
+          if (loss.startsWith("linked-")) {
+            finishAdmittedTurn();
+            yield* Fiber.join(capturedTerminal!);
+            yield* worker.drain();
+            yield* Fiber.join(first);
+            const messageId = MessageId.make("linked-readiness");
+            yield* orchestrator.dispatch({
+              ...step.command,
+              commandId: CommandId.make("linked-readiness"),
+              messageId,
+              dispatchMode: { type: "steer_active", targetRunId: state.runs[0]!.id },
+              deliveryIntent: "steer",
+            });
+            yield* orchestrator.resumeQueuedRuns;
+            yield* worker.drain();
+            const followUp = (yield* orchestrator.getThreadProjection(
+              step.command.threadId,
+            )).runs.find((run) => run.userMessageId === messageId);
+            assert.isDefined(followUp);
+            assert.lengthOf(called, 2, `Linked run is ${followUp.status}`);
+            const linkedId = called[1]!.deliveryId;
+            assert.deepEqual(
+              yield* sink.getPiDurableLinkedReadiness(followUp.id, followUp.activeAttemptId!),
+              { effectId: linkedId, reason: "model-unavailable", revision: 1 },
+            );
+            assert.include(followUp, { status: "running", completedAt: null });
+            const parked = yield* sink.getPiDurableDelivery(linkedId);
+            assert.isDefined(parked?.owner);
+            assert.isDefined(parked.envelope);
+            assert.include(parked, {
+              phase: "may-have-sent",
+              fence: "recovery",
+            });
+            assert.equal(Option.getOrThrow(yield* outbox.get(linkedId)).status, "pending");
+            assert.deepEqual(lookedUp, [linkedId]);
+            const release = {
+              effectId: linkedId,
+              binding: parked.binding,
+              previousOwner: parked.owner,
+              owner: parked.owner,
+              proof: { kind: "absent" as const, fingerprint: parked.envelope.fingerprint },
+            };
+            assert.isFalse(yield* sink.releasePiDurableDelivery(release));
+            assert.isTrue(
+              yield* sink.releasePiDurableDelivery({ ...release, verifiedReadinessRevision: 1 }),
+            );
+            const released = yield* sink.getPiDurableDelivery(linkedId);
+            assert.include(released, { phase: "reserved", fence: null });
+            assert.deepEqual(released?.envelope, parked.envelope);
+            return;
+          }
           if (loss === "protected-steer" || loss === "protected-reconnect") {
             const messageId = MessageId.make("protected-steer");
             const commandId = CommandId.make("protected-steer");
@@ -1546,6 +1617,7 @@ it.effect.each([
               loss !== "create-after" &&
               loss !== "absent" &&
               loss !== "protected-steer" &&
+              !loss.startsWith("linked-") &&
               !(loss.startsWith("wait-") && loss !== "wait-reply"),
           }),
         ),

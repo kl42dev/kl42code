@@ -696,8 +696,7 @@ export const releaseDelivery = Effect.fn("PiDurableDeliveryStore.releaseDelivery
       blocker === undefined
         ? input.verifiedReadinessRevision !== undefined
         : blocker.effectId !== input.effectId ||
-          blocker.revision !== input.verifiedReadinessRevision ||
-          input.proof.kind !== "never-authorized"
+          blocker.revision !== input.verifiedReadinessRevision
     )
       return false;
     if (row.operation === "decision") {
@@ -1439,11 +1438,28 @@ export const resetAllowanceForQueueRelease = Effect.fn(
 export const parkLinkedStart = Effect.fn("PiDurableDeliveryStore.parkLinkedStart")(function* (
   claim: PiDurableClaim,
   reason: PiDurableLinkedReadinessReason,
+  absence?: {
+    readonly owner: PiDurableRecoveryOwner;
+    readonly binding: PiDurableBinding;
+    readonly fingerprint: string;
+  },
 ) {
   const sql = yield* SqlClient.SqlClient;
   const row = yield* getRow(claim.effectId);
-  if (row?.operation !== "start" || row.phase !== "reserved" || row.envelope_json !== null)
-    return false;
+  if (row?.operation !== "start") return false;
+  if (absence === undefined) {
+    if (row.phase !== "reserved" || row.envelope_json !== null) return false;
+  } else {
+    if (
+      row.phase !== "may-have-sent" ||
+      row.fence !== null ||
+      row.envelope_json === null ||
+      !matchesOwner(row, absence.owner) ||
+      !matchesBinding(row, absence.binding) ||
+      (yield* decodeEnvelope(row.envelope_json)).fingerprint !== absence.fingerprint
+    )
+      return false;
+  }
   const linked = yield* getLinkedSteerSeal(
     RunId.make(row.run_id),
     RunAttemptId.make(row.attempt_id),
@@ -1458,7 +1474,7 @@ export const parkLinkedStart = Effect.fn("PiDurableDeliveryStore.parkLinkedStart
         AND EXISTS (
           SELECT 1 FROM orchestration_v2_projection_runs AS run
           WHERE run.run_id = ${row.run_id} AND run.thread_id = ${row.thread_id}
-            AND run.status = 'starting'
+            AND run.status = ${absence === undefined ? "starting" : "running"}
             AND json_extract(run.payload_json, '$.activeAttemptId') = ${row.attempt_id}
         )
       RETURNING effect_id

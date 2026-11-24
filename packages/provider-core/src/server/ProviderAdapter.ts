@@ -713,6 +713,14 @@ export interface ProviderAdapterV2OpenSessionInput {
 export interface ProviderAdapterV2PiDurableDelivery {
   readonly frozen?: PiDurablePreparedDelivery;
   readonly linkedSteerSeal?: PiDurableSteerSeal;
+  readonly parkOnReadinessRefusal?: (
+    reason: "model-unavailable" | "credential-unavailable",
+    absence: {
+      readonly owner: PiDurableRecoveryOwner;
+      readonly binding: PiDurableBinding;
+      readonly fingerprint: string;
+    },
+  ) => Effect.Effect<boolean>;
   readonly authorize: (
     owner: PiDurableRecoveryOwner,
     envelope: PiDurablePreparedDelivery,

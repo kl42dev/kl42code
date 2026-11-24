@@ -1965,6 +1965,37 @@ export const makePiDurableSessionRuntime = Object.assign(
               dispatch,
             );
         if (delivery._tag === "Failure") {
+          const { code } = delivery.failure;
+          if (
+            linkedSteerSeal !== undefined &&
+            pending.durable !== undefined &&
+            (code === "model-unavailable" ||
+              code === "stale-model-config" ||
+              code === "credential-unavailable")
+          ) {
+            const park = turn.piDurableDelivery?.parkOnReadinessRefusal;
+            if (park !== undefined && !feed.peer.isClosed()) {
+              const checked = yield* Effect.result(
+                hostRequest(() =>
+                  lookupAdmission(feed.peer, feed.binding, input.identity.deliveryId, fingerprint),
+                ),
+              );
+              if (
+                checked._tag === "Success" &&
+                checked.success.receipt === null &&
+                (yield* park(code === "credential-unavailable" ? code : "model-unavailable", {
+                  owner: pending.durable.owner,
+                  binding: feed.binding,
+                  fingerprint,
+                }))
+              ) {
+                active = undefined;
+                return yield* delivery.failure;
+              }
+            }
+            pending.uncertain = true;
+            return yield* unknown(turn.providerThread);
+          }
           if (definiteRefusal(delivery.failure)) {
             if (pending.durable !== undefined) {
               const proof = {
