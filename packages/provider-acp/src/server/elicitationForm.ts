@@ -265,3 +265,76 @@ export function parseElicitationForm(
     },
   };
 }
+
+export function buildMcpApprovalElicitationForm(
+  parsedForm: ElicitationForm,
+  message: string,
+): {
+  readonly questions: ReadonlyArray<OrchestrationV2UserInputQuestion>;
+  readonly respond: (
+    answers: ProviderUserInputAnswers,
+  ) => EffectAcpSchema.CreateElicitationResponse;
+} {
+  const promptText = message.trim().length > 0 ? message.trim() : "Approve this MCP tool call?";
+  const decisionQuestion = (id: string): OrchestrationV2UserInputQuestion => ({
+    id,
+    header: "Approve MCP tool",
+    question: promptText,
+    options: [
+      { label: "Approve", description: "Allow this MCP tool call", value: "accept" },
+      { label: "Decline", description: "Reject this MCP tool call", value: "decline" },
+    ],
+    allowCustomAnswer: false,
+  });
+  if (parsedForm.questions.length === 0) {
+    return {
+      questions: [decisionQuestion("decision")],
+      respond: (answers) => {
+        const answer = answers.decision;
+        const selected = Array.isArray(answer) ? answer[0] : answer;
+        if (selected === "accept") return { action: "accept", content: {} };
+        if (selected === "decline") return { action: "decline" };
+        return { action: "cancel" };
+      },
+    };
+  }
+  const existingDeclineChoices = parsedForm.questions.flatMap((question) => {
+    const declineValues = question.options
+      .filter(
+        (option) =>
+          option.label.trim().toLowerCase() === "decline" ||
+          option.value?.trim().toLowerCase() === "decline",
+      )
+      .map((option) => option.value ?? option.label);
+    return declineValues.length > 0 ? [[question.id, new Set(declineValues)] as const] : [];
+  });
+  if (existingDeclineChoices.length > 0) {
+    return {
+      questions: parsedForm.questions,
+      respond: (answers) => {
+        for (const [id, declineValues] of existingDeclineChoices) {
+          const answer = answers[id];
+          const selected = Array.isArray(answer) ? answer[0] : answer;
+          if (typeof selected === "string" && declineValues.has(selected)) {
+            return { action: "decline" };
+          }
+        }
+        const content = parsedForm.content(answers);
+        return content === undefined ? { action: "cancel" } : { action: "accept", content };
+      },
+    };
+  }
+  const usedIds = new Set(parsedForm.questions.map((question) => question.id));
+  const decisionId = usedIds.has("decision") ? "__t3_mcp_approval_decision" : "decision";
+  return {
+    questions: [...parsedForm.questions, decisionQuestion(decisionId)],
+    respond: (answers) => {
+      const answer = answers[decisionId];
+      const selected = Array.isArray(answer) ? answer[0] : answer;
+      if (selected === "decline") return { action: "decline" };
+      if (selected !== undefined && selected !== "accept") return { action: "cancel" };
+      const content = parsedForm.content(answers);
+      return content === undefined ? { action: "cancel" } : { action: "accept", content };
+    },
+  };
+}

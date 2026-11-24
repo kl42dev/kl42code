@@ -905,3 +905,115 @@ it.effect(
       assert.deepEqual(observed, { action: "accept", content: {} });
     }).pipe(Effect.provide(layer)),
 );
+
+it.effect(
+  "maps Decline to native decline on every recognized MCP approval form while keeping typed field validation (P2-3)",
+  () =>
+    Effect.gen(function* () {
+      const fullPolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        cwd: null,
+      });
+      const fixture = yield* open({ initialPolicy: fullPolicy });
+      yield* fixture.runtime.startTurn(fixture.turnInput(fixture.otherThread, 2, runtimePolicy));
+      yield* fixture.settle("sess-b");
+      yield* fixture.runtime.startTurn(fixture.turnInput(fixture.thread, 3, fullPolicy));
+
+      const submitForm = (
+        key: string,
+        schema: Extract<
+          EffectAcpSchema.CreateElicitationRequest,
+          { readonly mode: "form" }
+        >["requestedSchema"],
+        answers: Record<string, string | ReadonlyArray<string>>,
+      ) =>
+        Effect.gen(function* () {
+          const cardFiber = yield* fixture.runtime.events
+            .pipe(
+              Stream.filter(
+                (event) =>
+                  event.type === "turn_item.updated" &&
+                  event.turnItem.type === "user_input_request" &&
+                  event.turnItem.status === "waiting",
+              ),
+              Stream.runHead,
+            )
+            .pipe(Effect.forkScoped({ startImmediately: true }));
+          const reqFiber = yield* fixture
+            .askMcpForm(key, schema)
+            .pipe(Effect.forkScoped({ startImmediately: true }));
+          const event = Option.getOrThrow(yield* Fiber.join(cardFiber));
+          if (event.type !== "turn_item.updated" || event.turnItem.type !== "user_input_request") {
+            return yield* Effect.die("Expected user_input_request turn item");
+          }
+          const respFiber = yield* fixture.runtime
+            .respondToRuntimeRequest({ requestId: event.turnItem.requestId, answers })
+            .pipe(Effect.forkScoped({ startImmediately: true }));
+          const reply = yield* Fiber.join(reqFiber);
+          yield* fixture.acknowledge(key);
+          yield* Fiber.join(respFiber);
+          return { card: event.turnItem, reply };
+        });
+
+      // 1. Populated approval form with Approve/Decline choice: Decline maps to native decline.
+      const decisionSchema = {
+        type: "object" as const,
+        properties: {
+          decision: {
+            type: "string" as const,
+            enum: ["Approve", "Decline"],
+            title: "Approve the MCP call?",
+          },
+        },
+        required: ["decision"],
+      };
+      const populatedDecline = yield* submitForm("p2-3-populated-decline", decisionSchema, {
+        decision: "Decline",
+      });
+      assert.deepEqual(populatedDecline.reply, { action: "decline" });
+      const populatedApprove = yield* submitForm("p2-3-populated-approve", decisionSchema, {
+        decision: "Approve",
+      });
+      assert.deepEqual(populatedApprove.reply, {
+        action: "accept",
+        content: { decision: "Approve" },
+      });
+
+      // 2. Populated approval form with typed fields and no Decline enum: offers explicit decline
+      //    distinct from the requested fields and preserves typed validation on accept.
+      const typedSchema = {
+        type: "object" as const,
+        properties: {
+          active: { type: "boolean" as const },
+          level: { type: "integer" as const },
+        },
+        required: ["active", "level"],
+      };
+      const typedAccept = yield* submitForm("p2-3-typed-accept", typedSchema, {
+        active: "true",
+        level: "3",
+      });
+      assert.deepEqual(typedAccept.reply, {
+        action: "accept",
+        content: { active: true, level: 3 },
+      });
+      const declineQuestion = typedAccept.card.questions.find((q) =>
+        q.options.some((opt) => opt.value === "decline"),
+      );
+      assert.ok(declineQuestion !== undefined, "populated approval form must expose Decline");
+      if (declineQuestion === undefined) return yield* Effect.die("Missing decline question");
+      const typedDecline = yield* submitForm("p2-3-typed-decline", typedSchema, {
+        [declineQuestion.id]: "decline",
+      });
+      assert.deepEqual(typedDecline.reply, { action: "decline" });
+
+      // 3. Empty schema rejects label aliases ("Approve" / "Decline") and accepts only declared values.
+      const emptyAlias = yield* submitForm(
+        "p2-3-empty-alias",
+        { type: "object", properties: {} },
+        { decision: "Approve" },
+      );
+      assert.deepEqual(emptyAlias.reply, { action: "cancel" });
+    }).pipe(Effect.provide(layer)),
+);

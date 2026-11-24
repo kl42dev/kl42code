@@ -101,10 +101,11 @@ import {
   acpPermissionDisposition,
   type AcpClientPolicyGrants,
   type AcpPermissionDisposition,
+  isAcpMcpToolApprovalElicitation,
   makeAcpClientPolicyGrants,
   unknownRecord,
 } from "./clientPolicy.ts";
-import { parseElicitationForm } from "./elicitationForm.ts";
+import { buildMcpApprovalElicitationForm, parseElicitationForm } from "./elicitationForm.ts";
 import {
   makeAcpClientTerminals,
   resolveEmbeddedTerminalContent,
@@ -7760,10 +7761,10 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 "sessionId" in params && typeof params.sessionId === "string"
                   ? params.sessionId
                   : undefined;
-              const isRecognizedMcpApproval =
-                params.mode === "form" &&
-                (unknownRecord(params._meta)?.codex_approval_kind === "mcp_tool_call" ||
-                  transportRequestId.startsWith("mcp_tool_call_approval_"));
+              const isRecognizedMcpApproval = isAcpMcpToolApprovalElicitation(
+                params,
+                transportRequestId,
+              );
               let boundElicitationTurn: ActiveAcpTurn | undefined;
               if (isRecognizedMcpApproval) {
                 const mcpApprovalDisposition = yield* runRuntimeCallbackAtGeneration(
@@ -7866,45 +7867,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 nativeForm ??
                 (parsedForm === undefined
                   ? undefined
-                  : parsedForm.questions.length === 0 && isRecognizedMcpApproval
-                    ? {
-                        questions: [
-                          {
-                            id: "decision",
-                            header: "Approve MCP tool",
-                            question:
-                              params.message.trim().length > 0
-                                ? params.message.trim()
-                                : "Approve this MCP tool call?",
-                            options: [
-                              {
-                                label: "Approve",
-                                description: "Allow this MCP tool call",
-                                value: "accept",
-                              },
-                              {
-                                label: "Decline",
-                                description: "Reject this MCP tool call",
-                                value: "decline",
-                              },
-                            ],
-                            allowCustomAnswer: false,
-                          },
-                        ] satisfies ReadonlyArray<OrchestrationV2UserInputQuestion>,
-                        respond: (
-                          answers: ProviderUserInputAnswers,
-                        ): EffectAcpSchema.CreateElicitationResponse => {
-                          const answer = answers.decision;
-                          const selected = Array.isArray(answer) ? answer[0] : answer;
-                          if (selected === "accept" || selected === "Approve") {
-                            return { action: "accept", content: {} };
-                          }
-                          if (selected === "decline" || selected === "Decline") {
-                            return { action: "decline" };
-                          }
-                          return { action: "cancel" };
-                        },
-                      }
+                  : isRecognizedMcpApproval
+                    ? buildMcpApprovalElicitationForm(parsedForm, params.message)
                     : {
                         questions: parsedForm.questions,
                         respond: (
@@ -8301,7 +8265,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* Ref.set(runtimeRestartRequired, false);
             yield* Ref.set(activeSessionId, candidate.sessionId);
             yield* Ref.set(loadingSessionId, null);
-            yield* Ref.set(nativeLoadInFlightSessionId, null);
             yield* setActiveSessionSetup(candidate);
             yield* Ref.set(activeSelection, null);
             yield* Ref.set(activeInteractionMode, null);
