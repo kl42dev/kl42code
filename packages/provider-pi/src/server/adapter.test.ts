@@ -5020,6 +5020,7 @@ describe("PiAdapterV2", () => {
     "new session",
     "fork",
     "rollback",
+    "rollback without a native fork",
     "resume",
     "extension session change",
   ] as const)("asks for approval again after a Pi %s", (boundary) =>
@@ -5086,8 +5087,10 @@ describe("PiAdapterV2", () => {
           assert.equal(forked.nativeThreadRef?.nativeId, nextFile);
           break;
         }
-        case "rollback": {
-          fake.queueState({ sessionFile: nextFile });
+        case "rollback":
+        case "rollback without a native fork": {
+          const forksSession = boundary === "rollback";
+          if (forksSession) fake.queueState({ sessionFile: nextFile });
           const rolledBack = yield* runtime.rollbackThread({
             providerThread,
             target: {
@@ -5095,10 +5098,13 @@ describe("PiAdapterV2", () => {
               checkpointId: CheckpointId.make("approval-checkpoint"),
               appRunOrdinal: 0,
             },
-            providerThreadTurns: [uncapturedTurns(providerThread.id)[0]!],
+            providerThreadTurns: forksSession ? [uncapturedTurns(providerThread.id)[0]!] : [],
           });
-          assert.equal(rolledBack.providerThread.nativeThreadRef?.nativeId, nextFile);
-          fake.reloadExtensions(nextFile);
+          assert.equal(
+            rolledBack.providerThread.nativeThreadRef?.nativeId,
+            forksSession ? nextFile : FAKE_SESSION_FILE,
+          );
+          if (forksSession) fake.reloadExtensions(nextFile);
           break;
         }
         case "extension session change":
