@@ -3134,13 +3134,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       };
       const userStarted = options?.userStarted === true || selectedStart !== undefined;
       const automaticStart = automaticByRunId.get(queuedRun.id);
+      const applyCausalFailureHold =
+        !userStarted && automaticStart === undefined && automaticByRunId.size > 0;
       const causalHolds = new Set(
         automaticStart === undefined
           ? []
           : yield* eventSink.findPiDurableCausalQueueHolds(threadId, automaticStart),
       );
       const holdProjection =
-        automaticByRunId.size === 0
+        automaticStart === undefined
           ? projection
           : {
               ...projection,
@@ -3154,10 +3156,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           userStarted ? queuedRun.providerInstanceId : projection.thread.providerInstanceId,
           queuedRun.providerInstanceId,
         );
+      const managedQueueHeld =
+        !userStarted &&
+        (yield* heldManagedRun(holdProjection, queuedRun.providerInstanceId)) !== undefined;
       if (
         hostIsStopping(projection.thread.providerInstanceId, queuedRun.providerInstanceId) ||
-        (!userStarted &&
-          (yield* heldManagedRun(holdProjection, queuedRun.providerInstanceId)) !== undefined) ||
+        (managedQueueHeld && !applyCausalFailureHold) ||
         (yield* hostHoldsQueue())
       )
         return;
@@ -3179,7 +3183,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const failedRun = latestExecutedRun(projection.runs);
       const endedRunId = options?.latestRunEnded === true ? failedRun?.id : options?.endedRunId;
       const failedRunId =
-        options?.latestRunEnded === true && failedRun?.status === "failed"
+        (options?.latestRunEnded === true || applyCausalFailureHold) &&
+        failedRun?.status === "failed"
           ? failedRun.id
           : options?.failedRunId;
       const failureClass =
@@ -3256,6 +3261,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
         return wakes.length > 0 || (causalFailure !== undefined && automaticByRunId.size > 0);
       }
+      if (managedQueueHeld) return;
       // Move queued ordinals after runs that started while they waited to preserve transcript and checkpoint order.
       // Started runs have prompts; cancelled queued messages do not.
       const newerRunIds = projection.runs
@@ -4296,7 +4302,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     function* (threadId: ThreadId) {
       const [pending] = yield* eventSink.pendingPiDurableQueueRechecks(threadId);
       if (pending === undefined) return;
-      yield* startNextQueuedRun(threadId);
+      yield* startNextQueuedRun(threadId, { latestRunEnded: true });
       yield* effectOutbox.notifyAvailable();
       yield* eventSink.consumePiDurableQueueRecheck(pending);
     },
