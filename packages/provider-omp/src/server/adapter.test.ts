@@ -559,11 +559,18 @@ describe("OmpAdapterV2", () => {
         yield* fake.emit(confirmation("fallback"));
         yield* fake.takeRequest("get_session_stats");
         if (failure === "timeout") {
-          const answering = yield* respond("pending", pending.id, "accept").pipe(Effect.forkScoped);
+          const answering = yield* runtime
+            .respondToRuntimeRequest({ requestId: pending.id, decision: "accept" })
+            .pipe(Effect.forkScoped({ startImmediately: true }));
           yield* TestClock.adjust("1999 millis");
           const answeredWhileChecking = answering.pollUnsafe() !== undefined;
           yield* TestClock.adjust("1 millis");
           yield* Fiber.join(answering);
+          assert.deepEqual(yield* fake.takeRequest("extension_ui_response"), {
+            type: "extension_ui_response",
+            id: "pending",
+            confirmed: true,
+          });
           assert.isTrue(
             answeredWhileChecking,
             "An independent dialog can be answered during the check",
