@@ -35,6 +35,24 @@ const PNG_BASE64 = Buffer.alloc(PNG_BYTES, 7).toString("base64");
 const PADDED_BASE64 = Buffer.alloc(PNG_BYTES + 1, 9).toString("base64");
 const PNG_FIXTURE =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNg+A8AAQIBAEK+vGgAAAAASUVORK5CYII=";
+const JPEG_HEADER = Buffer.from("ffd8ffe000104a46494600010100", "hex");
+const BMP_FIXTURE = Buffer.from(
+  "424d3a000000000000003600000028000000010000000100000001001800000000000400000000000000000000000000000000000000ff000000",
+  "hex",
+);
+const AVIF_FIXTURE = Buffer.from(
+  "00000018667479706d696631000000006d69663161766966000000086d646174",
+  "hex",
+);
+const HEIC_FIXTURE = Buffer.from(
+  "000000186674797068656963000000006d69663168656963000000086d646174",
+  "hex",
+);
+const ICO_FIXTURE = Buffer.concat([
+  Buffer.from("00000100010001010000010020004400000016000000", "hex"),
+  Buffer.from(PNG_FIXTURE, "base64"),
+]);
+const TIFF_FIXTURE = Buffer.from("4d4d002a00000008000101000003000000010001000000000000", "hex");
 
 const now = DateTime.makeUnsafe("2026-10-06T00:00:00.000Z");
 
@@ -295,6 +313,14 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
         .join("\r\n"),
     ],
     ["an object in image data", { width: 8, height: 8 }],
+    ["a long ordinary identifier", "asset_42_" + "k8Nz".repeat(80)],
+    ["an image filename", "workspace/assets/diagram.svg"],
+    [
+      "a generic MP4 file type box",
+      Buffer.from("000000106674797069736f6d00000000", "hex").toString("base64"),
+    ],
+    ["a BMP prefix without its declared body", BMP_FIXTURE.subarray(0, 24).toString("base64")],
+    ["an ordinary numeric array", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]],
   ])("preserves %s in a record named image", (_name, data) => {
     const item = toolItem({ image: { data } });
     expect(stripUnservedProviderTurnItemImageBytes(item)).toBe(item);
@@ -311,11 +337,25 @@ describe("stripUnservedProviderTurnItemImageBytes", () => {
     expect(stripUnservedProviderTurnItemImageBytes(item)).toBe(item);
   });
 
-  it.each(["base64", "base64url"] as const)("strips a MIME-less JPEG encoded as %s", (encoding) => {
-    const data = Buffer.from("ffd8ffe000104a46494600010100", "hex").toString(encoding);
+  it.each([
+    ["a standard base64 JPEG", JPEG_HEADER.toString("base64"), JPEG_HEADER.length],
+    ["a URL-safe base64 JPEG", JPEG_HEADER.toString("base64url"), JPEG_HEADER.length],
+    ["a base64 BMP", BMP_FIXTURE.toString("base64"), BMP_FIXTURE.length],
+    [
+      "an AVIF compatible brand in a wrapped base64 image",
+      AVIF_FIXTURE.toString("base64")
+        .match(/.{1,8}/g)!
+        .join("\r\n"),
+      AVIF_FIXTURE.length,
+    ],
+    ["a big-endian TIFF", TIFF_FIXTURE.toString("base64"), TIFF_FIXTURE.length],
+    ["a HEIC file type box", HEIC_FIXTURE.toString("base64"), HEIC_FIXTURE.length],
+    ["an ICO container", ICO_FIXTURE.toString("base64"), ICO_FIXTURE.length],
+    ["an image byte array", [...BMP_FIXTURE], BMP_FIXTURE.length],
+  ])("strips %s without a MIME type", (_name, data, sizeBytes) => {
     const item = toolItem({ image: { data } });
     expect(outputOf(stripUnservedProviderTurnItemImageBytes(item))).toEqual({
-      image: { sizeBytes: 14 },
+      image: { sizeBytes },
     });
   });
 
