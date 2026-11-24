@@ -210,7 +210,7 @@ function makeEnvironmentSessionAtoms<R, E>(
     ),
   );
 
-  const sessionStateAtom = Atom.family((environmentId: EnvironmentId) => {
+  const socketSessionStateAtom = Atom.family((environmentId: EnvironmentId) => {
     let consecutiveFailures = 0;
     let backoffConnection: RpcSession | null = null;
     return runtime
@@ -224,8 +224,9 @@ function makeEnvironmentSessionAtoms<R, E>(
         if (prepared === null || Option.isNone(connection)) {
           return Effect.never;
         }
-        if (connection.value !== backoffConnection) {
-          backoffConnection = connection.value;
+        const socket = connection.value;
+        if (socket !== backoffConnection) {
+          backoffConnection = socket;
           consecutiveFailures = 0;
         }
         return Effect.gen(function* () {
@@ -235,11 +236,12 @@ function makeEnvironmentSessionAtoms<R, E>(
           );
           const client = yield* Effect.serviceOption(HttpClient.HttpClient);
           if (Option.isNone(client)) return yield* new SessionHttpClientUnavailable();
-          return yield* fetchEnvironmentSessionState({
+          const session = yield* fetchEnvironmentSessionState({
             prepared,
             signer,
             remoteAuthorization,
           }).pipe(Effect.provideService(HttpClient.HttpClient, client.value));
+          return { socket, session };
         }).pipe(
           Effect.tap(() =>
             Effect.sync(() => {
@@ -262,9 +264,16 @@ function makeEnvironmentSessionAtoms<R, E>(
       .pipe(
         Atom.swr({ staleTime: 30_000, revalidateOnMount: true }),
         Atom.setIdleTTL(5 * 60_000),
-        Atom.withLabel(`environment-session-state:${environmentId}`),
+        Atom.withLabel(`environment-socket-session-state:${environmentId}`),
       );
   });
+
+  const sessionStateAtom = Atom.family((environmentId: EnvironmentId) =>
+    socketSessionStateAtom(environmentId).pipe(
+      Atom.mapResult(({ session }) => session),
+      Atom.withLabel(`environment-session-state:${environmentId}`),
+    ),
+  );
 
   const sessionStateValueAtom = Atom.family((environmentId: EnvironmentId) =>
     Atom.make(
@@ -280,6 +289,7 @@ function makeEnvironmentSessionAtoms<R, E>(
     preparedConnectionValueAtom,
     sessionStateAtom,
     sessionStateValueAtom,
+    socketSessionStateAtom,
     transportSessionAtom,
   };
 }

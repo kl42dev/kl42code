@@ -61,10 +61,17 @@ import {
 } from "./peerLinks.ts";
 
 vi.mock("./session.ts", () => ({
-  createEnvironmentSessionAtoms: () => ({ sessionStateAtom: sessions }),
+  createEnvironmentSessionAtoms: () => ({
+    sessionStateAtom: sessions,
+    socketSessionStateAtom: socketSessions,
+  }),
 }));
 const sessions = Atom.family((_id: EnvironmentId) =>
   Atom.make<AsyncResult.AsyncResult<AuthSessionState, string>>(AsyncResult.initial()),
+);
+type SocketSessionState = { readonly socket: RpcSession; readonly session: AuthSessionState };
+const socketSessions = Atom.family((_id: EnvironmentId) =>
+  Atom.make<AsyncResult.AsyncResult<SocketSessionState, string>>(AsyncResult.initial()),
 );
 const env = EnvironmentId.make("target");
 const other = EnvironmentId.make("other");
@@ -860,7 +867,7 @@ describe("Tasks command permissions", () => {
         );
         const task = createCommandPermissions(tasksRuntime, taskTag);
         const ordinary = grant(true);
-        registry.set(sessions(env), AsyncResult.success(ordinary));
+        registry.set(socketSessions(env), AsyncResult.success({ socket, session: ordinary }));
         const removeAtom = task.permissionAtom(env, remove);
         const pauseAtom = task.permissionAtom(env, pause);
         expect(task.permissionAtom(env, { ...remove, requestId: "other" })).toBe(removeAtom);
@@ -878,15 +885,18 @@ describe("Tasks command permissions", () => {
             profile: "trusted-operator" as const,
           },
         };
-        registry.set(sessions(env), AsyncResult.success(team));
+        registry.set(socketSessions(env), AsyncResult.success({ socket, session: team }));
         expect(yield* task.authorize(registry, env, remove).pipe(Effect.isSuccess)).toBe(
           advertised,
         );
         expect(yield* task.authorize(registry, env, pause).pipe(Effect.isSuccess)).toBe(false);
         expect(registry.get(pauseAtom)).toBe(false);
         registry.set(
-          sessions(env),
-          AsyncResult.success({ ...team, teamHost: { ...team.teamHost, profile: "viewer" } }),
+          socketSessions(env),
+          AsyncResult.success({
+            socket,
+            session: { ...team, teamHost: { ...team.teamHost, profile: "viewer" } },
+          }),
         );
         expect(yield* task.authorize(registry, env, remove).pipe(Effect.isSuccess)).toBe(false);
         expect(registry.get(removeAtom)).toBe(false);
@@ -932,15 +942,16 @@ describe("Tasks command permissions", () => {
           );
 
         const ordinary = grant(true);
+        const firstGrant = AsyncResult.success({ socket: socket1, session: ordinary });
         // Settled session followed by a routine same-socket SWR refresh.
         const task = createCommandPermissions(makeTasksRuntime(), taskTag);
         const removeAtom = task.permissionAtom(env, remove);
-        registry.set(sessions(env), AsyncResult.success(ordinary));
+        registry.set(socketSessions(env), firstGrant);
         registry.mount(removeAtom);
         yield* task.authorize(registry, env, remove);
         expect(registry.get(removeAtom)).toBe(true);
 
-        registry.set(sessions(env), AsyncResult.waiting(AsyncResult.success(ordinary)));
+        registry.set(socketSessions(env), AsyncResult.waiting(firstGrant));
         expect(registry.get(removeAtom)).toBe(true);
         yield* task.authorize(registry, env, remove);
 
@@ -952,24 +963,30 @@ describe("Tasks command permissions", () => {
         expect(registry.get(firstMountAtom)).toBe(true);
 
         // Real loss of authority disables controls and denies authorize immediately.
-        registry.set(sessions(env), AsyncResult.success({ ...ordinary, authenticated: false }));
+        registry.set(
+          socketSessions(env),
+          AsyncResult.success({
+            socket: socket1,
+            session: { ...ordinary, authenticated: false },
+          }),
+        );
         expect(registry.get(removeAtom)).toBe(false);
         expect((yield* task.authorize(registry, env, remove).pipe(Effect.flip))._tag).toBe(
           "EnvironmentAuthorizationError",
         );
-        const offlineFailure: AsyncResult.AsyncResult<AuthSessionState, string> =
+        const offlineFailure: AsyncResult.AsyncResult<SocketSessionState, string> =
           AsyncResult.failure(Cause.fail("offline"));
-        registry.set(sessions(env), AsyncResult.waiting(offlineFailure));
+        registry.set(socketSessions(env), AsyncResult.waiting(offlineFailure));
         expect(registry.get(removeAtom)).toBe(false);
         expect((yield* task.authorize(registry, env, remove).pipe(Effect.flip))._tag).toBe(
           "EnvironmentAuthorizationError",
         );
 
         // Recover on socket1, then replace the socket: cached session must not leak onto socket2.
-        registry.set(sessions(env), AsyncResult.success(ordinary));
+        registry.set(socketSessions(env), firstGrant);
         expect(registry.get(removeAtom)).toBe(true);
         yield* SubscriptionRef.set(sessionRef, Option.some(socket2));
-        registry.set(sessions(env), AsyncResult.waiting(AsyncResult.success(ordinary)));
+        registry.set(socketSessions(env), AsyncResult.waiting(firstGrant));
         yield* Effect.yieldNow;
         expect(registry.get(removeAtom)).toBe(false);
         const deniedAfterReplace = yield* task
@@ -977,19 +994,23 @@ describe("Tasks command permissions", () => {
           .pipe(Effect.flip, Effect.forkChild);
         yield* Effect.yieldNow;
         expect(deniedAfterReplace.pollUnsafe()).toBeUndefined();
-        registry.set(
-          sessions(env),
-          AsyncResult.success({
+        const viewer = AsyncResult.success({
+          socket: socket2,
+          session: {
             ...ordinary,
-            teamHost: { enrollmentId: TeamHostEnrollmentId.make("team"), profile: "viewer" },
-          }),
-        );
+            teamHost: {
+              enrollmentId: TeamHostEnrollmentId.make("team"),
+              profile: "viewer" as const,
+            },
+          },
+        });
+        registry.set(socketSessions(env), viewer);
         expect((yield* Fiber.join(deniedAfterReplace))._tag).toBe("EnvironmentAuthorizationError");
         expect(registry.get(removeAtom)).toBe(false);
 
         // Replace again with socket3 and settle with an operating grant.
         yield* SubscriptionRef.set(sessionRef, Option.some(socket3));
-        registry.set(sessions(env), AsyncResult.waiting(AsyncResult.success(ordinary)));
+        registry.set(socketSessions(env), AsyncResult.waiting(viewer));
         yield* Effect.yieldNow;
         expect(registry.get(removeAtom)).toBe(false);
         const allowedAfterReplace = yield* task
@@ -997,7 +1018,10 @@ describe("Tasks command permissions", () => {
           .pipe(Effect.forkChild);
         yield* Effect.yieldNow;
         expect(allowedAfterReplace.pollUnsafe()).toBeUndefined();
-        registry.set(sessions(env), AsyncResult.success(ordinary));
+        registry.set(
+          socketSessions(env),
+          AsyncResult.success({ socket: socket3, session: ordinary }),
+        );
         yield* Fiber.join(allowedAfterReplace);
         expect(registry.get(removeAtom)).toBe(true);
       }),

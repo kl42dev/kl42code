@@ -54,25 +54,14 @@ function makeTaskPermissions<R, E>(runtime: Atom.AtomRuntime<EnvironmentRegistry
     ),
   );
   const authority = Atom.family((environmentId: EnvironmentId) => {
-    let observedSocket: RpcSession | null = null;
-    let settledResult: AsyncResult.AsyncResult<AuthSessionState, unknown> | null = null;
-    let awaitingFreshSession = false;
     let supportedSocket: RpcSession | null = null;
     let supportedActions = false;
     return runtime.atom((get) => {
       const live = get(connections(environmentId));
       if (live._tag === "Initial") return Effect.never;
-      if (live._tag === "Failure") {
-        if (observedSocket !== null) awaitingFreshSession = true;
-        observedSocket = null;
-        return Effect.succeed(null);
-      }
+      if (live._tag === "Failure") return Effect.succeed(null);
       const [socket, route] = live.value;
-      if (Option.isNone(socket) || Option.isNone(route)) {
-        if (observedSocket !== null) awaitingFreshSession = true;
-        observedSocket = null;
-        return Effect.succeed(null);
-      }
+      if (Option.isNone(socket) || Option.isNone(route)) return Effect.succeed(null);
 
       const currentSocket = socket.value;
       const checkSupport = (audience: ThreadTaskAudience) =>
@@ -88,8 +77,6 @@ function makeTaskPermissions<R, E>(runtime: Atom.AtomRuntime<EnvironmentRegistry
             );
 
       if (route.value.target._tag === "TeamHostConnectionTarget") {
-        if (observedSocket !== null) awaitingFreshSession = true;
-        observedSocket = null;
         const lease = route.value.httpAuthorization;
         const profile =
           lease?._tag === "TeamHost" ? teamHostProfileForPermissions(lease.permissions) : undefined;
@@ -101,23 +88,13 @@ function makeTaskPermissions<R, E>(runtime: Atom.AtomRuntime<EnvironmentRegistry
           : Effect.succeed(null);
       }
 
-      if (observedSocket !== null && currentSocket !== observedSocket) {
-        awaitingFreshSession = true;
-      }
-      observedSocket = currentSocket;
-
-      const result = get(sessions.sessionStateAtom(environmentId));
+      const result = get(sessions.socketSessionStateAtom(environmentId));
       if (result._tag === "Initial") return Effect.never;
-      if (awaitingFreshSession) {
-        if (result.waiting || result === settledResult) return Effect.never;
-        awaitingFreshSession = false;
-      }
-      if (!result.waiting) {
-        settledResult = result;
-      }
-      return result._tag === "Success" &&
-        sessionGrantsScope(result.value, AuthOrchestrationOperateScope)
-        ? checkSupport(result.value.teamHost?.profile ?? "ordinary")
+      if (result._tag === "Failure") return Effect.succeed(null);
+      const { socket: checkedSocket, session } = result.value;
+      if (checkedSocket !== currentSocket) return Effect.never;
+      return sessionGrantsScope(session, AuthOrchestrationOperateScope)
+        ? checkSupport(session.teamHost?.profile ?? "ordinary")
         : Effect.succeed(null);
     });
   });
