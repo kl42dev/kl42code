@@ -47,6 +47,8 @@ import { describe, expect, it } from "vite-plus/test";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import * as Usage from "../usage/UsageService.ts";
+import { parseRateTable, quoteCachedRescueRate } from "../usage/usagePricing.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -869,6 +871,17 @@ describe("bounded rescue planning on long and oversized conversations", () => {
     knownCredentials: ReadonlyArray<string> = [],
     options?: {
       readonly extraSoftRouteFields?: Readonly<Record<string, unknown>>;
+      readonly softBilling?: Readonly<{
+        readonly rateKey: string;
+        readonly speed: "standard" | "fast" | "ultrafast";
+        readonly contextTokens?: number;
+      }>;
+      readonly promotionBilling?: Readonly<{
+        readonly rateKey: string;
+        readonly speed: "standard" | "fast" | "ultrafast";
+        readonly contextTokens?: number;
+      }>;
+      readonly usageTable?: ReturnType<typeof parseRateTable>;
       readonly frameLimits?: Readonly<{
         readonly maxFrames?: number;
         readonly maxSidecarBytes?: number;
@@ -1169,6 +1182,9 @@ describe("bounded rescue planning on long and oversized conversations", () => {
                           destination: "https://summary.test",
                           maxInputBytes: 6_144,
                           maxOutputTokens: 1_024,
+                          ...(options?.softBilling === undefined
+                            ? {}
+                            : { billing: options.softBilling }),
                           ...options?.extraSoftRouteFields,
                         },
                         generateRescueSummary: () => Effect.die("preflight must not call model"),
@@ -1208,10 +1224,23 @@ describe("bounded rescue planning on long and oversized conversations", () => {
                           reservedWireBytes: 512,
                           reservedContextTokens: 16_000,
                           formats: ["history"],
+                          ...(options?.promotionBilling === undefined
+                            ? {}
+                            : { billing: options.promotionBilling }),
                         },
                       ],
                     }),
                 }),
+                ...(options?.usageTable === undefined
+                  ? []
+                  : [
+                      Layer.mock(Usage.UsageService)({
+                        quoteRescue: (input) =>
+                          Effect.succeed(
+                            quoteCachedRescueRate(options.usageTable!, new Map(), input),
+                          ),
+                      }),
+                    ]),
               ),
             ),
           ),
@@ -1383,6 +1412,37 @@ describe("bounded rescue planning on long and oversized conversations", () => {
           reason: "source-unavailable",
         });
         expect(JSON.stringify(soft)).not.toContain("Private conversation canary");
+      }),
+  );
+
+  effectIt.effect(
+    "defaults Soft contextTokens to prompt budget on tiered rates while keeping Promotion unknown",
+    () =>
+      Effect.gen(function* () {
+        const usageTable = parseRateTable({
+          "vendor/tiered": {
+            input_cost_per_token: 0.00001,
+            output_cost_per_token: 0.00002,
+            input_cost_per_token_above_200k_tokens: 0.00003,
+          },
+        });
+        const billing = { rateKey: "vendor/tiered", speed: "standard" as const };
+        const plans = yield* planLongHistory(
+          "tiered-price",
+          [{ user: "Keep UTC dates.", assistant: "Checked fixture.ts." }],
+          [],
+          { softBilling: billing, promotionBilling: billing, usageTable },
+        );
+        const soft = plans.find((plan) => plan.candidate.method === "soft");
+        const promotion = plans.find((plan) => plan.candidate.method === "promotion");
+        const expectedSoftUsd =
+          (Buffer.byteLength(soft?.inputText ?? "") + 1_024) * 0.00001 + 1_024 * 0.00002;
+        expect(soft?.privateInput).toMatchObject({
+          estimatedPrice: { source: "cached-rates", usd: expectedSoftUsd },
+        });
+        expect(promotion?.privateInput).toMatchObject({
+          estimatedReplayPrice: { source: "unknown" },
+        });
       }),
   );
 });

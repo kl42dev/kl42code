@@ -813,9 +813,12 @@ const make = Effect.gen(function* () {
       const input = planSoft(history, route.maxInputBytes, omittedBeforeWindow);
       if (input === undefined)
         return unavailable(method, "prompt-incompatible", "summary-input-budget");
+      const inputTokens = Buffer.byteLength(input.prompt) + 1_024;
       const estimatedPrice = yield* quote(
-        billing,
-        Buffer.byteLength(input.prompt) + 1_024,
+        billing === undefined
+          ? undefined
+          : { ...billing, contextTokens: billing.contextTokens ?? inputTokens },
+        inputTokens,
         route.maxOutputTokens,
       );
       return {
