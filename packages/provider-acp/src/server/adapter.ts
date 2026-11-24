@@ -1470,6 +1470,13 @@ function pathFromToolCall(toolCall: AcpToolCallState): string | undefined {
   return resolvedPathInfo(toolCall)?.path;
 }
 
+function acpFileChangeText(content: unknown, rawOutput: unknown, failed: boolean) {
+  const patch = acpToolCallDiffPatch(content);
+  if (patch !== undefined) return patch;
+  const fallback = textFromUnknown(rawOutput);
+  return failed && fallback !== undefined ? stripProviderMediaText(fallback) : fallback;
+}
+
 function acpBackendWebSearch(
   rawInput: Record<string, unknown> | undefined,
   rawOutput: unknown,
@@ -4671,8 +4678,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const rawOutput = toolCall.data.rawOutput ?? toolCall.data.content;
           const changes = structuredFileChanges(toolCall);
           const path = changes[0]?.path ?? pathFromToolCall(toolCall);
-          const diffText =
-            acpToolCallDiffPatch(toolCall.data.content) ?? textFromUnknown(rawOutput);
           const rawInputRecord = unknownRecord(rawInput);
           const inputVariant =
             typeof rawInputRecord?.variant === "string"
@@ -4788,6 +4793,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* rearmDeferredFinalize(context);
             return;
           } else if (changes.length > 0) {
+            const diffText = acpFileChangeText(
+              toolCall.data.content,
+              rawOutput,
+              status === "failed",
+            );
             turnItem = {
               ...base,
               type: "file_change",
@@ -4899,12 +4909,15 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               case "move": {
                 const snippet = acpToolCallSnippetEdit(toolCall.data.content);
                 const unpreviewable = acpToolCallDiffUnpreviewable(toolCall.data.content);
+                const diffText =
+                  snippet === undefined && !unpreviewable
+                    ? acpFileChangeText(toolCall.data.content, rawOutput, status === "failed")
+                    : undefined;
                 turnItem = {
                   ...base,
                   type: "file_change",
                   fileName: path ?? toolCall.title ?? "File change",
-                  ...(snippet ??
-                    (unpreviewable || diffText === undefined ? {} : { diffStr: diffText })),
+                  ...(snippet ?? (diffText === undefined ? {} : { diffStr: diffText })),
                 };
                 break;
               }

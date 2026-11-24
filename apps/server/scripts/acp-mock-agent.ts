@@ -1370,6 +1370,34 @@ const program = Effect.gen(function* () {
             status: "completed",
             rawOutput: "Done",
           },
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "failed-edit",
+            title: "Edit",
+            kind: "edit",
+            status: "failed",
+            rawInput: { path: "src/icon.ts" },
+            rawOutput: "Edit denied: data:image/png;base64,QUNQX0VESVQ=",
+          },
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "failed-edit-patch",
+            title: "Edit",
+            kind: "edit",
+            status: "failed",
+            rawInput: { path: "src/icon.ts" },
+            rawOutput: "Edit denied: data:image/png;base64,QUNQX0VESVQ=",
+            content: [
+              {
+                type: "diff",
+                changes: [{ operation: "modify", path: "src/icon.ts" }],
+                patch: {
+                  format: "git_patch",
+                  text: "--- a/src/icon.ts\n+++ b/src/icon.ts\n@@ -1 +1 @@\n-old\n+data:image/png;base64,UEFUQ0g=\n",
+                },
+              },
+            ],
+          },
           // Grok backend searches: the query only arrives in the completed rawOutput.
           {
             sessionUpdate: "tool_call_update",

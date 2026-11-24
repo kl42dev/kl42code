@@ -42,10 +42,20 @@ describe("Muse item presentation", () => {
       museToolPresentation(
         item({
           tool: "apply_patch",
-          args: JSON.stringify({ path: "README.md", patch: "@@ -1 +1 @@\n-old\n+new" }),
+          status: "rejected",
+          failureReason: "Patch rejected: data:image/png;base64,Tl9NVVNFX0VESVQ=",
+          args: JSON.stringify({
+            path: "README.md",
+            patch: "@@ -1 +1 @@\n-old\n+data:image/png;base64,UEFUQ0g=",
+          }),
         }),
       ),
-    ).toMatchObject({ type: "file_change", diffStr: "@@ -1 +1 @@\n-old\n+new" });
+    ).toMatchObject({
+      type: "file_change",
+      status: "failed",
+      title: "apply_patch: Patch rejected: [image omitted]",
+      diffStr: "@@ -1 +1 @@\n-old\n+data:image/png;base64,UEFUQ0g=",
+    });
   });
 
   it.each(["rejected", "timedOut", "handedOff"])(

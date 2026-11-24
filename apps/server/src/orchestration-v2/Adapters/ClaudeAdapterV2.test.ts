@@ -16516,6 +16516,13 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       },
       diffStr: undefined,
     },
+    {
+      case: "a failed Edit without a structured patch",
+      toolName: "Edit",
+      toolInput: { file_path: "/workspace/icon.svg", old_string: "old", new_string: "new" },
+      error: "Edit failed: data:image/png;base64,Q0xBVURFX0VESVQ=",
+      diffStr: "Edit failed: [image omitted]",
+    },
   ])("stores the diff panel patch for $case", (testCase) =>
     Effect.gen(function* () {
       const harness = yield* makeWakeHarness;
@@ -16564,14 +16571,19 @@ describe("ClaudeAdapterV2 background wake turns", () => {
               {
                 type: "tool_result",
                 tool_use_id: toolUseId,
-                content: `The file ${testCase.toolInput.file_path} has been updated successfully.`,
+                content:
+                  testCase.error ??
+                  `The file ${testCase.toolInput.file_path} has been updated successfully.`,
+                ...(testCase.error === undefined ? {} : { is_error: true }),
               },
             ],
           },
           parent_tool_use_id: null,
           uuid: "00000000-0000-4000-8000-000000000794",
           session_id: WAKE_NATIVE_SESSION,
-          tool_use_result: testCase.toolUseResult,
+          ...(testCase.toolUseResult === undefined
+            ? {}
+            : { tool_use_result: testCase.toolUseResult }),
         }),
       );
       yield* Queue.offer(
@@ -16587,9 +16599,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       );
       assert.deepEqual(
         fileChange?.type === "turn_item.updated" && fileChange.turnItem.type === "file_change"
-          ? { diffStr: fileChange.turnItem.diffStr }
+          ? { diffStr: fileChange.turnItem.diffStr, status: fileChange.turnItem.status }
           : undefined,
-        { diffStr: testCase.diffStr },
+        {
+          diffStr: testCase.diffStr,
+          status: testCase.error === undefined ? "completed" : "failed",
+        },
       );
     }).pipe(
       Effect.provide(

@@ -1,5 +1,8 @@
 import type { OrchestrationV2TurnItem, OrchestrationV2TurnItemStatus } from "@t3tools/contracts";
-import { stripProviderWebDisplay } from "@t3tools/provider-core/server/providerMediaText";
+import {
+  stripProviderMediaText,
+  stripProviderWebDisplay,
+} from "@t3tools/provider-core/server/providerMediaText";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -104,6 +107,7 @@ export function museToolPresentation(
       const diffStr = stringArg("diff", "patch", "diffStr");
       return {
         ...shared,
+        title: detail === undefined ? title : `${title}: ${stripProviderMediaText(detail)}`,
         type: "file_change",
         fileName,
         ...(oldStr === undefined ? {} : { oldStr }),

@@ -4844,6 +4844,17 @@ describe("AcpAdapterV2", () => {
         pattern: "src",
         results: [{ fileName: "src", preview: "Search failed: [image omitted]" }],
       });
+      const failedDiff = (nativeId: string) =>
+        items
+          .filter((item) => item.type === "file_change")
+          .find(
+            (item) => item.status === "failed" && item.nativeItemRef?.nativeId?.endsWith(nativeId),
+          )?.diffStr;
+      assert.equal(failedDiff("failed-edit"), "Edit denied: [image omitted]");
+      assert.equal(
+        failedDiff("failed-edit-patch"),
+        "--- a/src/icon.ts\n+++ b/src/icon.ts\n@@ -1 +1 @@\n-old\n+data:image/png;base64,UEFUQ0g=\n",
+      );
       const toolDisplay = events.find(
         (event) =>
           event.type === "turn_item.updated" &&

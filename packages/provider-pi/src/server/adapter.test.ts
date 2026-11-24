@@ -3886,7 +3886,7 @@ describe("PiAdapterV2", () => {
       yield* startTurn(runtime, providerThread);
       yield* fake.takeRequest("prompt");
       yield* fake.emit({ type: "agent_start" });
-      const patch = "--- a.ts\n+++ a.ts\n@@ -1 +1 @@\n-old\n+new\n";
+      const patch = "--- a.ts\n+++ a.ts\n@@ -1 +1 @@\n-old\n+data:image/png;base64,UEFUQ0g=\n";
       yield* fake.emit({
         type: "tool_execution_start",
         toolCallId: "call_edit",
@@ -3953,7 +3953,14 @@ describe("PiAdapterV2", () => {
         toolCallId: "call_edit_failed",
         toolName: "edit",
         isError: true,
-        result: { content: [{ type: "text", text: "Could not find the text in c.ts." }] },
+        result: {
+          content: [
+            {
+              type: "text",
+              text: "Could not find the text in c.ts: data:image/png;base64,UElfRURJVA==",
+            },
+          ],
+        },
       });
       const failedEdit = yield* takeEvent(
         (event) =>
@@ -3961,10 +3968,11 @@ describe("PiAdapterV2", () => {
           event.turnItem.type === "file_change" &&
           event.turnItem.status === "failed",
       );
-      assert.isTrue(
-        failedEdit.type === "turn_item.updated" &&
-          failedEdit.turnItem.type === "file_change" &&
-          failedEdit.turnItem.diffStr === "Could not find the text in c.ts.",
+      assert.equal(
+        failedEdit.type === "turn_item.updated" && failedEdit.turnItem.type === "file_change"
+          ? failedEdit.turnItem.diffStr
+          : undefined,
+        "Could not find the text in c.ts: [image omitted]",
       );
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );

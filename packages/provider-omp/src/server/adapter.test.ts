@@ -588,6 +588,54 @@ describe("OmpAdapterV2", () => {
       assert.include(String(snapshotFailure.cause), "does not host");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
+  it.effect.each([
+    { patch: undefined, expected: "Edit rejected: [image omitted]" },
+    {
+      patch: "--- a.ts\n+++ a.ts\n@@ -1 +1 @@\n-old\n+data:image/png;base64,UEFUQ0g=\n",
+      expected: "--- a.ts\n+++ a.ts\n@@ -1 +1 @@\n-old\n+data:image/png;base64,UEFUQ0g=\n",
+    },
+  ])("scrubs failed edit output only when no native patch exists ($patch)", ({ patch, expected }) =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeOmp;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* startTurn(runtime, providerThread);
+      yield* fake.emit({
+        type: "tool_execution_start",
+        toolName: "edit",
+        toolCallId: "edit-1",
+        args: { path: "a.ts" },
+      });
+      yield* fake.emit({
+        type: "tool_execution_end",
+        toolName: "edit",
+        toolCallId: "edit-1",
+        isError: true,
+        result: {
+          content: [{ type: "text", text: "Edit rejected: data:image/png;base64,T01QX0VESVQ=" }],
+          ...(patch === undefined ? {} : { details: { patch } }),
+        },
+      });
+
+      const event = yield* takeEvent(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "file_change" &&
+          event.turnItem.status === "failed",
+      );
+      assert.equal(
+        event.type === "turn_item.updated" && event.turnItem.type === "file_change"
+          ? event.turnItem.diffStr
+          : undefined,
+        expected,
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("translates only committed native todo snapshots and clears the same list", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakeOmp;

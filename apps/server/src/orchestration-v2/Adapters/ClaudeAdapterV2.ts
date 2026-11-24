@@ -242,7 +242,10 @@ import {
   mcpToolPresentation,
   normalizeMcpText,
 } from "@t3tools/provider-core/server/mcpToolPresentation";
-import { stripProviderWebDisplay } from "@t3tools/provider-core/server/providerMediaText";
+import {
+  stripProviderMediaText,
+  stripProviderWebDisplay,
+} from "@t3tools/provider-core/server/providerMediaText";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -4292,12 +4295,15 @@ const decodeClaudeFileEditResult = Schema.decodeUnknownOption(
   }),
 );
 
-function claudeFileChangeText(output: ClaudeNativeToolOutput): string {
+function claudeFileChangeText(output: ClaudeNativeToolOutput, failed: boolean): string {
   const result =
     output.type === "structured_tool_use_result"
       ? Option.getOrUndefined(decodeClaudeFileEditResult(output.value))
       : undefined;
-  if (result === undefined) return claudeNativeToolOutputText(output);
+  if (result === undefined) {
+    const text = claudeNativeToolOutputText(output);
+    return failed ? stripProviderMediaText(text) : text;
+  }
   const patch =
     result.structuredPatch.length === 0 && result.type === "create" && result.content !== undefined
       ? structuredPatch("/dev/null", result.filePath, "", result.content)
@@ -7644,7 +7650,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             itemType === "command_execution"
               ? claudeCommandOutputText(input.output)
               : itemType === "file_change"
-                ? claudeFileChangeText(input.output)
+                ? claudeFileChangeText(input.output, input.status === "failed")
                 : "";
           const turnItem: OrchestrationV2TurnItem =
             itemType === "command_execution"
