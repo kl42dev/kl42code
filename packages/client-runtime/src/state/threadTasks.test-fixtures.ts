@@ -40,6 +40,7 @@ export const threadTasksFixtureKeys = {
   paused: key(10),
   unrelatedRequest: key(11),
   nativeChild: key(13),
+  ompNativeChild: key(14),
 } as const;
 const k = threadTasksFixtureKeys;
 
@@ -143,6 +144,21 @@ const rows: ReadonlyArray<ThreadTasksRowV1> = [
     title: "Native research child",
     control: { kind: "readOnly", reason: "provider_unsupported" },
     navigation: { kind: "subagent", taskId: NodeId.make("native-child") },
+  },
+  {
+    key: k.ompNativeChild,
+    kind: "native",
+    work: "subagent",
+    status: "running",
+    title: "OMP native child",
+    disposesNestedWork: true,
+    navigation: { kind: "subagent", taskId: NodeId.make("omp-native-child") },
+    control: {
+      kind: "row",
+      action: "stopNativeChild",
+      locator: { kind: "subagent", taskId: NodeId.make("omp-native-child") },
+      expectedGeneration: key(103),
+    },
   },
   {
     key: k.paused,

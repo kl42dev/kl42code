@@ -888,6 +888,7 @@ export type ProviderAdapterV2ExactWorkHandle = ProviderAdapterV2ExactWorkOwner &
           readonly strength: "strong";
           readonly nativeId: string;
         };
+        readonly disposesNestedWork?: true;
       }
     | {
         readonly action: "stopBackgroundCommand";

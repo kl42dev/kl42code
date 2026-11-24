@@ -149,6 +149,34 @@ describe("Tasks V1 codecs", () => {
     ).toThrow();
   });
 
+  it("encodes optional OMP nested-work disposal scope only on native rows", () => {
+    const decodeRow = Schema.decodeUnknownSync(ThreadTasksRowV1);
+    const encodeRow = Schema.encodeSync(ThreadTasksRowV1);
+    const nonOmpNativeRow = {
+      key,
+      kind: "native",
+      work: "subagent",
+      status: "running",
+      control: { kind: "readOnly", reason: "provider_unsupported" },
+    };
+    const ompNativeRow = {
+      ...nonOmpNativeRow,
+      navigation: { kind: "subagent", taskId: NodeId.make("omp-child") },
+      control: {
+        kind: "row",
+        action: "stopNativeChild",
+        locator: { kind: "subagent", taskId: NodeId.make("omp-child") },
+        expectedGeneration: generation,
+      },
+      disposesNestedWork: true,
+    };
+    const decodedNonOmp = decodeRow(nonOmpNativeRow);
+    expect("disposesNestedWork" in decodedNonOmp).toBe(false);
+    expect(encodeRow(decodedNonOmp)).toEqual(nonOmpNativeRow);
+    expect(encodeRow(decodeRow(ompNativeRow))).toEqual(ompNativeRow);
+    expect(() => decodeRow({ ...nonOmpNativeRow, disposesNestedWork: false })).toThrow();
+  });
+
   it("bounds the receipt page independently of its cursor", () => {
     const target = {
       ordinal: 0,

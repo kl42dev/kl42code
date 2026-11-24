@@ -439,6 +439,7 @@ export const ThreadTasksRowV1 = Schema.Union([
     work: Schema.Literals(["subagent", "workflow"]),
     status: activeItemStatus,
     phase: Schema.optionalKey(title),
+    disposesNestedWork: Schema.optionalKey(Schema.Literal(true)),
   }),
   Schema.Struct({
     ...rowFields,

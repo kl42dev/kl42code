@@ -57,6 +57,12 @@ describe("Thread Tasks cuts", () => {
       action: "removeQueued",
     });
     expect(selectThreadTaskAction(state, keys.unknown)).toBeNull();
+    const nativeChild = view.rows.find((row) => row.key === keys.nativeChild);
+    const ompNativeChild = view.rows.find((row) => row.key === keys.ompNativeChild);
+    expect(nativeChild?.kind === "native" && "disposesNestedWork" in nativeChild).toBe(false);
+    expect(ompNativeChild?.kind === "native" ? ompNativeChild.disposesNestedWork : undefined).toBe(
+      true,
+    );
   });
 
   it("matches delivery order while preserving the relative order of moved and held messages", () => {
