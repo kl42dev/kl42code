@@ -3413,6 +3413,7 @@
   "5913b58cf86d9b58": "Utiliser un autre compte",
   "9c5a2e144cefdf2f": "Lecture seule",
   "12d03e02951725b0": "Lire les projets et les fils. Ne peut rien démarrer, envoyer ni modifier.",
+  "03d6edbd616f7d68": "Lire les projets, les fils et les gestionnaires de tickets connectés. Ne peut rien démarrer, envoyer ni modifier.",
   "b6c9bd4137eca7b1": "L’environnement a renvoyé une adresse que cette page n’ouvrira pas.",
   "8ec8255ffc9fe8e9": "La connexion n’a pas pu se poursuivre.",
   "04358a5e0d679d69": "Vérification de la demande de connexion",
@@ -3512,8 +3513,9 @@
     " sur cette machine."
   ],
   "49e3cf16b3ac3e5f": "Accès",
+  "368d952f69691dae": "Peut démarrer et arrêter des fils et leur envoyer des messages jusqu’à ce niveau, ainsi que lire ou écrire dans les gestionnaires de tickets connectés.",
   "9699d255b374e215": "Ce qu’il peut faire",
-  "86f5769278f5fa4d": "Au-delà de la lecture seule, il peut démarrer, arrêter des fils et leur envoyer des messages, et aucun ne peut s’exécuter avec plus que le mode que vous choisissez.",
+  "315c005b7e2db51c": "Au-delà de la lecture seule, il peut démarrer et arrêter des fils, leur envoyer des messages et écrire dans les gestionnaires de tickets connectés. Aucun de ces fils ne peut s’exécuter avec plus que le mode que vous choisissez.",
   "693a1983e099523a": "Connexion à ce backend.",
   "ec2a82b05e616aa0": "Il manque l’hôte du backend ou le jeton dans ce lien d’appairage.",
   "630d4f04309bc19a": "Échec de l’authentification.",

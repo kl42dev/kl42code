@@ -3414,6 +3414,7 @@
   "5913b58cf86d9b58": "Anderes Konto verwenden",
   "9c5a2e144cefdf2f": "Nur lesen",
   "12d03e02951725b0": "Projekte und Threads lesen. Kann nichts starten, keine Nachrichten senden und nichts ändern.",
+  "03d6edbd616f7d68": "Projekte, Threads und verbundene Issue-Tracker lesen. Kann nichts starten, keine Nachrichten senden und nichts ändern.",
   "b6c9bd4137eca7b1": "Die Umgebung hat eine Adresse zurückgegeben, die diese Seite nicht öffnet.",
   "8ec8255ffc9fe8e9": "Die Anmeldung konnte nicht fortgesetzt werden.",
   "04358a5e0d679d69": "Anmeldeanfrage wird geprüft",
@@ -3513,8 +3514,9 @@
     " auf diesem Rechner."
   ],
   "49e3cf16b3ac3e5f": "Zugriff",
+  "368d952f69691dae": "Kann Threads bis zu dieser Stufe starten, Nachrichten senden und stoppen sowie verbundene Issue-Tracker lesen und beschreiben.",
   "9699d255b374e215": "Was es tun darf",
-  "86f5769278f5fa4d": "Über das reine Lesen hinaus kann es Threads starten, Nachrichten senden und Threads stoppen, und keiner davon kann mit mehr als dem gewählten Modus laufen.",
+  "315c005b7e2db51c": "Über das reine Lesen hinaus kann es Threads starten, Nachrichten senden, Threads stoppen und in verbundene Issue-Tracker schreiben. Keiner dieser Threads kann mit mehr als dem gewählten Modus laufen.",
   "693a1983e099523a": "Verbindung mit diesem Backend.",
   "ec2a82b05e616aa0": "Diesem Kopplungslink fehlen Backend-Host oder Token.",
   "630d4f04309bc19a": "Authentifizierung fehlgeschlagen.",

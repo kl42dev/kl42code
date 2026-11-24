@@ -9,6 +9,7 @@ import {
   DeviceId,
   DeviceOperationError,
   EnvironmentId,
+  IssueTrackerKind,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
   PreviewTabId,
@@ -49,6 +50,8 @@ import * as PreviewManager from "../preview/Manager.ts";
 
 import * as DeviceService from "../device/DeviceService.ts";
 import * as GitManager from "../git/GitManager.ts";
+import * as IssueService from "../issue/IssueService.ts";
+import * as ThreadIssueService from "../orchestration-v2/ThreadIssueService.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerConfig from "../config.ts";
@@ -62,6 +65,8 @@ import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpSessionRegistry from "./McpSessionRegistry.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import * as PreviewAutomationBroker from "./PreviewAutomationBroker.ts";
+import { IssuesToolkit } from "./toolkits/issues/tools.ts";
+import * as IssuesHandlers from "./toolkits/issues/handlers.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { PreviewToolkit } from "./toolkits/preview/tools.ts";
 import * as PreviewControlsHandlers from "./toolkits/previewControls/handlers.ts";
@@ -1492,10 +1497,8 @@ it.effect("answers an agent's pull of its own thread's active prompts with its M
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected credentials", () => {
-  const messages: Array<unknown> = [];
-  const logger = Logger.make(({ message }) => messages.push(message));
-  const layerAuth = Layer.mergeAll(EnvironmentAuth.layer, McpSessionRegistry.layer).pipe(
+const makeMcpAuthTestLayer = (prefix: string) =>
+  Layer.mergeAll(EnvironmentAuth.layer, McpSessionRegistry.layer).pipe(
     Layer.provideMerge(
       Layer.mock(ServerEnvironment.ServerEnvironment)({
         getEnvironmentId: Effect.succeed(environmentId),
@@ -1505,9 +1508,14 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
     Layer.provide(ServerSecretStore.layer),
     Layer.provide(ManagedPolicy.layerTest()),
     Layer.provideMerge(ServerEnvironment.layerIdentity),
-    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-auth-header-test-" })),
+    Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix })),
     Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
+
+it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected credentials", () => {
+  const messages: Array<unknown> = [];
+  const logger = Logger.make(({ message }) => messages.push(message));
+  const layerAuth = makeMcpAuthTestLayer("t3-mcp-auth-header-test-");
   return Effect.scoped(
     Effect.gen(function* () {
       const auth = yield* EnvironmentAuth.EnvironmentAuth;
@@ -1591,6 +1599,191 @@ it.effect("accepts case-insensitive MCP bearer schemes and diagnoses rejected cr
     ),
   );
 });
+
+it.effect(
+  "grants outside OAuth clients and peer links the issues capability with access checks intact",
+  () => {
+    const projectId = ProjectId.make("project-mcp-issues");
+    const github = IssueTrackerKind.make("github");
+    type ToolCallResult = {
+      readonly isError?: boolean;
+      readonly structuredContent?: unknown;
+      readonly content: ReadonlyArray<{ readonly text: string }>;
+    };
+    return Effect.scoped(
+      Effect.gen(function* () {
+        const auth = yield* EnvironmentAuth.EnvironmentAuth;
+        const issueSession = (label: string, access: "read-only" | "auto", peerLink: boolean) =>
+          auth.issueMcpClientSession({ label, access, peerLink, client: { deviceType: "bot" } });
+        const readOnly = yield* issueSession("Read-only client", "read-only", false);
+        const writer = yield* issueSession("Auto client", "auto", false);
+        const fencedPeer = yield* issueSession("Linked laptop", "auto", true);
+        const issuesLayer = McpHttpServer.toolkitRegistration(
+          IssuesToolkit,
+          IssuesHandlers.layer,
+        ).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(ThreadManagementService.ThreadManagementService)({
+                getThreadShell: (id) =>
+                  Effect.succeed(McpToolAccessTestkit.liveThreadShell(id, { runtimeMode: "auto" })),
+              }),
+              Layer.mock(Orchestrator.OrchestratorV2)({}),
+              Layer.mock(ProjectService.ProjectService)({}),
+              Layer.mock(ThreadIssueService.ThreadIssueService)({}),
+              Layer.mock(IssueService.IssueService)({
+                projectScope: (id) =>
+                  Effect.succeed({
+                    projectId: id,
+                    tracker: github,
+                    host: "github.com",
+                    scope: "t3tools/t3code",
+                  }),
+                list: () =>
+                  Effect.succeed({
+                    entries: [],
+                    nextCursors: {},
+                    errors: [],
+                    viewers: {},
+                    trackers: [],
+                  }),
+                create: () =>
+                  Effect.succeed({
+                    key: "42",
+                    url: "https://github.com/t3tools/t3code/issues/42",
+                    displayKey: "#42",
+                  }),
+              }),
+            ),
+          ),
+        );
+        yield* HttpRouter.serve(
+          McpHttpServer.layerMcpTransport(issuesLayer).pipe(
+            Layer.provide(McpOAuth.layerMcpClientAuthenticator),
+            Layer.provide(ServerSettings.layerTest({ linkedEnvironmentsEnabled: true })),
+          ),
+          { disableListenLog: true, disableLogger: true },
+        ).pipe(Layer.build);
+        const httpClient = yield* HttpClient.HttpClient;
+        const openRpc = (token: string) =>
+          Effect.gen(function* () {
+            const headers = {
+              accept: "application/json, text/event-stream",
+              authorization: `Bearer ${token}`,
+            };
+            const initialize = yield* httpClient.post("/mcp", {
+              headers,
+              body: HttpBody.text(
+                `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"oauth-issues-test","version":"1.0.0"}}}`,
+                "application/json",
+              ),
+            });
+            expect(initialize.status).toBe(200);
+            const sessionHeaders = {
+              ...headers,
+              "mcp-session-id": initialize.headers["mcp-session-id"]!,
+              "mcp-protocol-version": "2025-06-18",
+            };
+            let nextId = 2;
+            return <A>(method: string, params: object) =>
+              httpClient
+                .post("/mcp", {
+                  headers: sessionHeaders,
+                  body: HttpBody.text(
+                    JSON.stringify({ jsonrpc: "2.0", id: nextId++, method, params }),
+                    "application/json",
+                  ),
+                })
+                .pipe(
+                  Effect.flatMap((response) => response.json),
+                  Effect.map((body) => (body as { readonly result: A }).result),
+                );
+          });
+
+        const readOnlyRpc = yield* openRpc(readOnly.token);
+        const listed = yield* readOnlyRpc<{
+          readonly tools: ReadonlyArray<{ readonly name: string }>;
+        }>("tools/list", {});
+        expect(listed.tools.map((tool) => tool.name)).toEqual(Object.keys(IssuesToolkit.tools));
+        expect(
+          yield* readOnlyRpc<ToolCallResult>("tools/call", {
+            name: "list_issues",
+            arguments: { projectId },
+          }),
+        ).toMatchObject({
+          isError: false,
+          structuredContent: { issues: [], nextCursors: {}, errors: [] },
+        });
+        for (const [name, expected] of [
+          ["list_issues", "Pass projectId: this MCP client is not running inside a T3 thread."],
+          [
+            "list_thread_issues",
+            "Pass threadId: this MCP client is not running inside a T3 thread.",
+          ],
+        ] as const) {
+          expect(
+            yield* readOnlyRpc<ToolCallResult>("tools/call", { name, arguments: {} }),
+          ).toMatchObject({
+            isError: true,
+            content: [{ text: expect.stringContaining(expected) }],
+          });
+        }
+        expect(
+          yield* readOnlyRpc<ToolCallResult>("tools/call", {
+            name: "create_issue",
+            arguments: { projectId, title: "Bug" },
+          }),
+        ).toMatchObject({
+          isError: true,
+          content: [{ text: expect.stringContaining("approved for read-only access") }],
+        });
+
+        const writerRpc = yield* openRpc(writer.token);
+        expect(
+          yield* writerRpc<ToolCallResult>("tools/call", {
+            name: "create_issue",
+            arguments: { projectId, title: "Bug" },
+          }),
+        ).toMatchObject({
+          isError: false,
+          structuredContent: { projectId, tracker: github, key: "42", displayKey: "#42" },
+        });
+
+        const peerRpc = yield* openRpc(fencedPeer.token);
+        expect(
+          yield* peerRpc<ToolCallResult>("tools/call", {
+            name: "list_issues",
+            arguments: { projectId },
+          }),
+        ).toMatchObject({
+          isError: false,
+          structuredContent: { issues: [], nextCursors: {}, errors: [] },
+        });
+        for (const [name, args, expected] of [
+          ["create_issue", { projectId, title: "Bug" }, "through a linked environment"],
+          [
+            "link_issue",
+            { threadId, projectId, key: "42" },
+            "may change only threads that link started",
+          ],
+        ] as const) {
+          expect(
+            yield* peerRpc<ToolCallResult>("tools/call", { name, arguments: args }),
+          ).toMatchObject({
+            isError: true,
+            content: [{ text: expect.stringContaining(expected) }],
+          });
+        }
+      }),
+    ).pipe(
+      Effect.provide(
+        makeMcpAuthTestLayer("t3-mcp-oauth-issues-test-").pipe(
+          Layer.provideMerge(NodeHttpServer.layerTest),
+        ),
+      ),
+    );
+  },
+);
 
 it.effect("gives outside clients an upload URL on the origin their request reached", () =>
   Effect.scoped(

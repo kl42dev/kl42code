@@ -3413,6 +3413,7 @@
   "5913b58cf86d9b58": "Använd ett annat konto",
   "9c5a2e144cefdf2f": "Endast läsning",
   "12d03e02951725b0": "Läs projekt och trådar. Kan inte starta, skicka meddelanden eller ändra något.",
+  "03d6edbd616f7d68": "Läs projekt, trådar och anslutna ärendehanterare. Kan inte starta, skicka meddelanden eller ändra något.",
   "b6c9bd4137eca7b1": "Miljön returnerade en adress som den här sidan inte öppnar.",
   "8ec8255ffc9fe8e9": "Inloggningen kunde inte fortsätta.",
   "04358a5e0d679d69": "Kontrollerar inloggningsbegäran",
@@ -3512,8 +3513,9 @@
     " på den här datorn."
   ],
   "49e3cf16b3ac3e5f": "Åtkomst",
+  "368d952f69691dae": "Kan starta, skicka meddelanden till och stoppa trådar upp till den här nivån samt läsa och skriva i anslutna ärendehanterare.",
   "9699d255b374e215": "Vad den får göra",
-  "86f5769278f5fa4d": "Utöver endast läsning kan den starta, skicka meddelanden till och stoppa trådar, och ingen av dem kan köras med mer än det läge du väljer.",
+  "315c005b7e2db51c": "Utöver endast läsning kan den starta, skicka meddelanden till och stoppa trådar samt skriva till anslutna ärendehanterare. Ingen av dessa trådar kan köras med mer än det läge du väljer.",
   "693a1983e099523a": "Ansluter till den här backenden.",
   "ec2a82b05e616aa0": "Den här parkopplingslänken saknar backend-värd eller token.",
   "630d4f04309bc19a": "Autentiseringen misslyckades.",

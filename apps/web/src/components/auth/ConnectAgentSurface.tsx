@@ -47,6 +47,10 @@ export const accessConfig: Record<
   ...runtimeModeConfig,
 };
 
+export const OUTSIDE_AGENT_READ_ONLY_DESCRIPTION = msg(
+  "Read projects, threads, and connected issue trackers. Cannot start, message or change anything.",
+);
+
 const ARM_DELAY_MS = 700;
 const UNSAFE_REDIRECT = msg("The environment returned an address this page will not open.");
 
@@ -359,12 +363,24 @@ export function McpConsent({
         ) : null}
 
         {codeAccess ? (
-          <p className="text-sm">
-            <span className="text-muted-foreground">
-              <T context="access level">Access</T>
-            </span>{" "}
-            <span className="font-medium">{messages(accessConfig[codeAccess].label)}</span>
-          </p>
+          <div className="space-y-1">
+            <p className="text-sm">
+              <span className="text-muted-foreground">
+                <T context="access level">Access</T>
+              </span>{" "}
+              <span className="font-medium">{messages(accessConfig[codeAccess].label)}</span>
+            </p>
+            <p className="text-xs text-muted-foreground">
+              {codeAccess === "read-only" ? (
+                messages(OUTSIDE_AGENT_READ_ONLY_DESCRIPTION)
+              ) : (
+                <T>
+                  Can start, message and stop threads up to this level, and read or write to
+                  connected issue trackers.
+                </T>
+              )}
+            </p>
+          </div>
         ) : (
           <div className="space-y-2">
             <span id="connect-agent-access-label" className="text-sm font-medium">
@@ -381,13 +397,16 @@ export function McpConsent({
                   access={option}
                   selected={option === access}
                   disabledReason={ceilingReason(details, option, messages)}
+                  {...(option === "read-only"
+                    ? { description: messages(OUTSIDE_AGENT_READ_ONLY_DESCRIPTION) }
+                    : {})}
                 />
               ))}
             </RadioGroup>
             <p className="text-xs text-muted-foreground">
               <T>
-                Beyond read only, it can start, message and stop threads, and none of them can run
-                with more than the mode you pick.
+                Beyond read only, it can start, message and stop threads, and write to connected
+                issue trackers. None of those threads can run with more than the mode you pick.
               </T>
             </p>
           </div>

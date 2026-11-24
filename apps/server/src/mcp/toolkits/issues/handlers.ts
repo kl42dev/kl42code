@@ -157,7 +157,10 @@ const make = Effect.gen(function* () {
   /** A tool that changes `threadId`, or the caller's own thread when it is omitted. */
   const writesThread = <P extends { readonly threadId?: ThreadId | undefined }, A, E, R>(
     handle: (params: P) => Effect.Effect<A, E, R>,
-  ) => McpToolAccess.writesThreads((params: P) => [params.threadId], handle);
+  ) =>
+    McpToolAccess.writesThreads((params: P) => [params.threadId], handle, {
+      notFound: (threadId) => new IssueThreadNotFoundError({ threadId }),
+    });
 
   return {
     list_issues: McpToolAccess.reads((input) =>
