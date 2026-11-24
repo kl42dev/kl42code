@@ -353,15 +353,10 @@ shortcut in **Settings → Keybindings**. On mobile, choose **Open agent panel**
 header. The inspector opens beside the conversation on wide screens and in a sheet on narrower
 screens.
 
-**Tasks** lists the active, waiting, and scheduled work owned by the thread—running turns,
-provider subagents and workflows, background commands, delegated threads, pull request watches,
-pending approvals or questions, and schedules—so you can stop or pause one item without stopping
-the whole thread. Every stop control acts immediately without asking for confirmation. **Stop all**
-stops active work across the thread (including for trusted operators on a Team Host), holds queued
-user messages and queued scheduled runs instead of discarding them, and clears automatic wakes;
-recurring schedules remain configured until you pause or edit them. **Recent stops** records stop
-outcomes for the thread. Threads viewed through a linked environment show their tasks read-only
-until you connect to that environment directly.
+**Tasks** appears at the top of the panel. On servers that have not enabled live Tasks support yet,
+this section reports that Tasks is unavailable on that server (or linked connection) while
+**Session**, **Context**, and **Stats** stay available. Stopping a running subagent or workflow
+from its existing controls acts immediately without asking for confirmation.
 
 **Session** shows the environment, provider account, model, and native session ID. **Context**
 shows the window and last compaction when the provider reports them. **Compact now** sends
