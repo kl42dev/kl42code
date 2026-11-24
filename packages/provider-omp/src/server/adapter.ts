@@ -3962,6 +3962,17 @@ export const makeOmpAdapterV2 = Effect.fn("makeOmpAdapterV2")(function* (
           return sessionEntity;
         },
         events: Stream.fromQueue(events),
+        canReadSubagentWork: (childInput) => {
+          const owner = threadState;
+          return (
+            !closed &&
+            owner !== null &&
+            owner.providerThread.id === childInput.providerThread.id &&
+            owner.providerThread.nativeThreadRef?.nativeId ===
+              childInput.providerThread.nativeThreadRef?.nativeId &&
+            nativeChildDescriptions.has(childInput.nativeTaskId)
+          );
+        },
         readSubagentWork: Effect.fn("OmpAdapter.readSubagentWork")(function* (childInput) {
           const owner = threadState;
           const description = nativeChildDescriptions.get(childInput.nativeTaskId);

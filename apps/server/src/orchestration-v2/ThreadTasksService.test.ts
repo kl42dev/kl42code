@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
   AuthOrchestrationOperateScope,
@@ -41,6 +42,7 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerConfig from "../config.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
@@ -49,10 +51,12 @@ import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
+import * as NativeChildWorkQuery from "./NativeChildWorkQuery.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as ThreadTasksService from "./ThreadTasksService.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
@@ -686,7 +690,23 @@ describe("ThreadTasksService", () => {
                 driver: ompDriver,
                 instanceId: ompInstanceId,
                 providerSessionId: ompSessionId,
-                readSubagentWork: () => Effect.die("not called in Tasks read"),
+                providerSession: { status: "ready" },
+                canReadSubagentWork: ({
+                  providerThread,
+                  nativeTaskId,
+                }: {
+                  readonly providerThread: { readonly id: ProviderThreadId };
+                  readonly nativeTaskId: string;
+                }) =>
+                  providerThread.id === ProviderThreadId.make("pt:omp") &&
+                  nativeTaskId === "native-1",
+                readSubagentWork: () =>
+                  Effect.succeed({
+                    conversationId: "native-1",
+                    role: "Subagent",
+                    canSteer: false,
+                    messages: [],
+                  }),
               } as unknown as ProviderAdapterV2SessionRuntime,
             ],
           ]),
@@ -696,10 +716,16 @@ describe("ThreadTasksService", () => {
           const eventSink = yield* EventSink.EventSinkV2;
           const tasks = yield* ThreadTasksService.ThreadTasksService;
           const ompPtId = ProviderThreadId.make("pt:omp");
+          const otherPtId = ProviderThreadId.make("pt:other-owner");
           const ompSubId = NodeId.make("sub:omp-1");
+          const missingRunSubId = NodeId.make("sub:omp-missing-run");
+          const differentOwnerSubId = NodeId.make("sub:omp-different-owner");
+          const reboundSubId = NodeId.make("sub:omp-rebound");
           const codexSubId = NodeId.make("sub:codex-1");
           const oversizedSubId = NodeId.make(`sub:${"x".repeat(200)}`);
           const runId = RunId.make("run:omp:1");
+          const otherRunId = RunId.make("run:omp:other-owner");
+          const missingRunId = RunId.make("run:omp:missing");
 
           const baseSub: Omit<OrchestrationV2Subagent, "id" | "driver" | "providerInstanceId"> = {
             threadId,
@@ -730,6 +756,25 @@ describe("ThreadTasksService", () => {
                 payload: makeThread(threadId, now, { activeProviderThreadId: ompPtId }),
               },
               {
+                id: EventId.make("e:omp:session"),
+                type: "provider-session.attached",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  id: ompSessionId,
+                  driver: ompDriver,
+                  providerInstanceId: ompInstanceId,
+                  status: "running",
+                  cwd: "/repo",
+                  model: "omp-1",
+                  capabilities: CodexProviderCapabilitiesV2,
+                  extensionStatuses: [],
+                  lastError: null,
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
                 id: EventId.make("e:omp:pt"),
                 type: "provider-thread.updated",
                 threadId,
@@ -753,6 +798,77 @@ describe("ThreadTasksService", () => {
                 },
               },
               {
+                id: EventId.make("e:omp:pt-other"),
+                type: "provider-thread.updated",
+                threadId,
+                occurredAt: now,
+                payload: {
+                  id: otherPtId,
+                  driver: ompDriver,
+                  providerInstanceId: ompInstanceId,
+                  providerSessionId: ompSessionId,
+                  appThreadId: threadId,
+                  ownerNodeId: null,
+                  nativeThreadRef: null,
+                  nativeConversationHeadRef: null,
+                  status: "active",
+                  firstRunOrdinal: 2,
+                  lastRunOrdinal: 2,
+                  handoffIds: [],
+                  forkedFrom: null,
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make("e:omp:run"),
+                type: "run.created",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  id: runId,
+                  threadId,
+                  ordinal: 1,
+                  providerInstanceId: ompInstanceId,
+                  modelSelection: { instanceId: ompInstanceId, model: "omp-1" },
+                  providerThreadId: ompPtId,
+                  userMessageId: MessageId.make("msg:omp:1"),
+                  rootNodeId: NodeId.make("node:omp:1"),
+                  activeAttemptId: null,
+                  status: "running",
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
+                id: EventId.make("e:omp:run-other"),
+                type: "run.created",
+                threadId,
+                runId: otherRunId,
+                occurredAt: now,
+                payload: {
+                  id: otherRunId,
+                  threadId,
+                  ordinal: 2,
+                  providerInstanceId: ompInstanceId,
+                  modelSelection: { instanceId: ompInstanceId, model: "omp-1" },
+                  providerThreadId: otherPtId,
+                  userMessageId: MessageId.make("msg:omp:2"),
+                  rootNodeId: NodeId.make("node:omp:2"),
+                  activeAttemptId: null,
+                  status: "running",
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              },
+              {
                 id: EventId.make("e:omp:sub"),
                 type: "subagent.updated",
                 threadId,
@@ -761,6 +877,53 @@ describe("ThreadTasksService", () => {
                 payload: {
                   ...baseSub,
                   id: ompSubId,
+                  driver: ompDriver,
+                  providerInstanceId: ompInstanceId,
+                },
+              },
+              {
+                id: EventId.make("e:omp:sub-missing-run"),
+                type: "subagent.updated",
+                threadId,
+                runId: missingRunId,
+                occurredAt: now,
+                payload: {
+                  ...baseSub,
+                  id: missingRunSubId,
+                  runId: missingRunId,
+                  driver: ompDriver,
+                  providerInstanceId: ompInstanceId,
+                },
+              },
+              {
+                id: EventId.make("e:omp:sub-different-owner"),
+                type: "subagent.updated",
+                threadId,
+                runId: otherRunId,
+                occurredAt: now,
+                payload: {
+                  ...baseSub,
+                  id: differentOwnerSubId,
+                  runId: otherRunId,
+                  providerThreadId: ompPtId,
+                  driver: ompDriver,
+                  providerInstanceId: ompInstanceId,
+                },
+              },
+              {
+                id: EventId.make("e:omp:sub-rebound"),
+                type: "subagent.updated",
+                threadId,
+                runId,
+                occurredAt: now,
+                payload: {
+                  ...baseSub,
+                  id: reboundSubId,
+                  nativeTaskRef: {
+                    driver: ompDriver,
+                    nativeId: "native-rebound",
+                    strength: "strong",
+                  },
                   driver: ompDriver,
                   providerInstanceId: ompInstanceId,
                 },
@@ -845,6 +1008,49 @@ describe("ThreadTasksService", () => {
             kind: "subagent",
             taskId: codexSubId,
           });
+          // Missing run, different run owner, or rebound runtime incarnation omit navigation while keeping identity
+          for (const uninspectableId of [missingRunSubId, differentOwnerSubId, reboundSubId]) {
+            assert.isUndefined(
+              findSub(asOp, uninspectableId)?.navigation,
+              `Expected no navigation for ${uninspectableId}`,
+            );
+            assert.deepStrictEqual(findSub(asOp, uninspectableId)?.subagent, {
+              kind: "subagent",
+              taskId: uninspectableId,
+            });
+          }
+
+          // Positive fixture actually reaches NativeChildWorkQuery end-to-end; missing-run fails there.
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          const nativeWorkLayer = NativeChildWorkQuery.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(ThreadManagement.ThreadManagementService)({
+                  getThreadRecords: (tid, collections, filter) =>
+                    projections.getThreadRecords(tid, collections, filter).pipe(Effect.orDie),
+                }),
+                Layer.succeed(ProviderSessionManager.ProviderSessionManagerV2, sessions),
+                ServerConfig.layerTest(process.cwd(), { prefix: "t3-omp-nav-test-" }).pipe(
+                  Layer.provide(NodeServices.layer),
+                ),
+                NodeServices.layer,
+                NodeCrypto.layer,
+              ),
+            ),
+          );
+          const nativeQuery = yield* NativeChildWorkQuery.NativeChildWorkQuery.pipe(
+            Effect.provide(nativeWorkLayer),
+          );
+          const workResult = yield* nativeQuery.getNativeChildWork({
+            threadId,
+            subagentId: ompSubId,
+          });
+          assert.equal(workResult.children[0]?.conversationId, "native-1");
+          const missingRunErr = yield* nativeQuery
+            .getNativeChildWork({ threadId, subagentId: missingRunSubId })
+            .pipe(Effect.flip);
+          assert.include(String(missingRunErr.cause), "Native child does not belong");
           // Oversized locator (> 192 bytes) omits subagent/navigation and stays readOnly with locator_too_long
           const oversizedRow = asOp.rows.find(
             (row) => row.kind === "native" && row.subagent === undefined,

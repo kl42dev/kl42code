@@ -847,7 +847,12 @@ const make = Effect.gen(function* () {
       const subagentLocator: ThreadTaskLocator = { kind: "subagent", taskId: subagent.id };
       const subagentFits = locatorFits(subagentLocator);
 
-      // Emit navigation.kind === "subagent" ONLY when live OMP session can read it and audience permits.
+      // Emit navigation.kind === "subagent" ONLY when NativeChildWorkQuery would accept it
+      // (run-resolved provider thread, live attached OMP session, runtime incarnation proof)
+      // and audience permits. Always preserve `subagent` locator on the row for correlation.
+      const inspectPt =
+        run?.providerThreadId == null ? undefined : providerThreadsById.get(run.providerThreadId);
+      const nativeTaskId = subagent.nativeTaskRef?.nativeId;
       let navigation: ThreadTasksRowV1["navigation"];
       if (subagent.childThreadId !== null) {
         navigation = {
@@ -859,20 +864,27 @@ const make = Effect.gen(function* () {
         subagentFits &&
         canInspectOmpNativeChild(authority.audience) &&
         subagent.driver === "omp" &&
-        Boolean(subagent.nativeTaskRef?.nativeId) &&
-        owningPt !== undefined &&
-        owningPt.appThreadId === owner.threadId &&
-        owningPt.providerInstanceId === subagent.providerInstanceId &&
-        owningPt.driver === subagent.driver &&
-        owningPt.providerSessionId !== null
+        typeof nativeTaskId === "string" &&
+        nativeTaskId.length > 0 &&
+        inspectPt !== undefined &&
+        inspectPt.appThreadId === owner.threadId &&
+        inspectPt.providerInstanceId === subagent.providerInstanceId &&
+        inspectPt.driver === subagent.driver &&
+        inspectPt.providerSessionId !== null &&
+        activeWork.boundProviderSessionIds.has(inspectPt.providerSessionId)
       ) {
-        const liveRuntime = liveRuntimes.get(owningPt.providerSessionId);
+        const liveRuntime = liveRuntimes.get(inspectPt.providerSessionId);
         if (
           liveRuntime !== undefined &&
           liveRuntime.driver === subagent.driver &&
           liveRuntime.instanceId === subagent.providerInstanceId &&
-          liveRuntime.providerSessionId === owningPt.providerSessionId &&
-          liveRuntime.readSubagentWork !== undefined
+          liveRuntime.providerSessionId === inspectPt.providerSessionId &&
+          liveRuntime.readSubagentWork !== undefined &&
+          (liveRuntime.canReadSubagentWork === undefined ||
+            liveRuntime.canReadSubagentWork({
+              providerThread: inspectPt,
+              nativeTaskId,
+            }))
         ) {
           navigation = subagentLocator;
         }
