@@ -229,6 +229,7 @@ type CodexNativeContextPolicyValue = "unknown" | CodexConfirmedContextPolicyValu
 
 interface CodexThreadContextPolicy {
   readonly owner: ThreadId;
+  hasPolicy: boolean;
   loaded: boolean;
   loadCount: number;
   nativeBinding: CodexNativeContextPolicyValue;
@@ -2804,6 +2805,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             plan: CodexContextPolicyPlan | undefined,
             appliedBinding: CodexNativeContextPolicyValue,
             response: { readonly model?: string; readonly modelProvider?: string },
+            hasPolicyInput = false,
           ) {
             const nativeThreadId = thread.nativeThreadRef?.nativeId;
             const owner = thread.appThreadId;
@@ -2814,6 +2816,11 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return yield* toProtocolError(
                 "Codex returned a native thread owned by another app thread.",
               );
+            const hasPolicy =
+              previous?.hasPolicy === true ||
+              hasPolicyInput ||
+              plan !== undefined ||
+              thread.contextPolicyBinding !== undefined;
             if (typeof appliedBinding === "number") {
               if (
                 plan?.resolution.status !== "ready" ||
@@ -2823,6 +2830,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ) {
                 contextPolicies.set(nativeThreadId, {
                   owner,
+                  hasPolicy,
                   loaded: false,
                   loadCount: previous?.loadCount ?? 0,
                   nativeBinding: "unknown",
@@ -2835,6 +2843,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             const state: CodexThreadContextPolicy = {
               owner,
+              hasPolicy,
               loaded: true,
               loadCount: (previous?.loadCount ?? 0) + 1,
               nativeBinding: appliedBinding,
@@ -8328,6 +8337,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             observedContextPolicyBasis(state),
           );
           if (plan === undefined || state === undefined) return providerThread;
+          state.hasPolicy = true;
           const atTokens = codexContextPolicyLimit(plan);
           const desiredBinding = codexDesiredNativeBinding(plan);
           const reload =
@@ -8725,7 +8735,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                         threadId,
                         providerThread.appThreadId,
                       );
-                      if (current?.loaded === true && current.loadCount !== loadCountBefore) return;
+                      if (
+                        current?.hasPolicy === true &&
+                        current.loaded === true &&
+                        current.loadCount !== loadCountBefore
+                      )
+                        return;
                       yield* resumeForIdleRequest(providerThread, threadId);
                     }),
                     threadId,
@@ -8965,6 +8980,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 plan,
                 atTokens ?? "defaults",
                 response,
+                threadInput.contextPolicy !== undefined,
               );
             },
             (effect, threadInput) =>
@@ -9095,6 +9111,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 plan,
                 appliedBinding,
                 response,
+                threadInput.contextPolicy !== undefined,
               ).pipe(Effect.onError(() => releaseGoalUpdates(nativeThreadId)));
               rootProviderThreads.set(nativeThreadId, resumed);
               yield* releaseGoalUpdates(nativeThreadId);
@@ -10253,6 +10270,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 plan,
                 atTokens ?? "defaults",
                 response,
+                threadInput.contextPolicy !== undefined,
               );
             },
             (effect, threadInput) =>

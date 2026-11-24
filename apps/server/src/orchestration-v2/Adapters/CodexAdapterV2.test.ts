@@ -2959,6 +2959,108 @@ describe("CodexAdapterV2 native thread context policy", () => {
         });
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
+
+  it.effect(
+    "preserves policy-free wire parity across normal lifecycle and concurrent idle MCP recovery",
+    () =>
+      Effect.gen(function* () {
+        const recordNormal = Effect.fn("CodexContextPolicyTest.recordNormal")(function* (
+          version: string,
+        ) {
+          const fixture = yield* openFixture(version);
+          const thread = yield* fixture.openThread();
+          yield* fixture.send(thread, undefined, 200_000);
+          yield* fixture.compact(thread, 200_000);
+          yield* fixture.runtime.forkThread({
+            sourceProviderThread: thread,
+            targetThreadId: ThreadId.make("policy-free-fork"),
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          yield* fixture.runtime.unloadThread!({ providerThread: thread });
+          yield* fixture.runtime.mcpApps!.readResource({
+            providerThread: thread,
+            server: "example",
+            uri: "fixture:resource",
+          });
+          yield* fixture.runtime.resumeThread({
+            providerThread: thread,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          return fixture.requests;
+        });
+
+        const recordConcurrentMcpRecovery = Effect.fn(
+          "CodexContextPolicyTest.recordConcurrentMcpRecovery",
+        )(function* (version: string) {
+          const fixture = yield* openFixture(version);
+          const thread = yield* fixture.openThread();
+          yield* fixture.runtime.unloadThread!({ providerThread: thread });
+          const held = yield* fixture.holdResourceNotFound;
+          const reading = yield* fixture.runtime
+            .mcpApps!.readResource({
+              providerThread: thread,
+              server: "example",
+              uri: "fixture:resource",
+            })
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* held.requested;
+          yield* fixture.runtime.resumeThread({
+            providerThread: thread,
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          yield* held.complete;
+          yield* Fiber.join(reading);
+          return fixture.requests;
+        });
+
+        const qualifiedNormal = yield* recordNormal(fixtureVersion);
+        const unqualifiedNormal = yield* recordNormal("0.999.2");
+        assert.deepEqual(qualifiedNormal, unqualifiedNormal);
+        assert.deepEqual(
+          qualifiedNormal.map(({ method }) => method),
+          [
+            "initialize",
+            "config/read",
+            "thread/start",
+            "thread/name/set",
+            "config/read",
+            "turn/start",
+            "thread/compact/start",
+            "config/read",
+            "thread/fork",
+            "thread/unsubscribe",
+            "mcpServer/resource/read",
+            "config/read",
+            "thread/resume",
+            "mcpServer/resource/read",
+            "config/read",
+            "thread/resume",
+          ],
+        );
+
+        const qualifiedRace = yield* recordConcurrentMcpRecovery(fixtureVersion);
+        const unqualifiedRace = yield* recordConcurrentMcpRecovery("0.999.2");
+        assert.deepEqual(qualifiedRace, unqualifiedRace);
+        assert.deepEqual(
+          qualifiedRace.map(({ method }) => method),
+          [
+            "initialize",
+            "config/read",
+            "thread/start",
+            "thread/unsubscribe",
+            "mcpServer/resource/read",
+            "config/read",
+            "thread/resume",
+            "config/read",
+            "thread/resume",
+            "mcpServer/resource/read",
+          ],
+        );
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
 });
 
 describe("CodexAdapterV2 process exit", () => {
