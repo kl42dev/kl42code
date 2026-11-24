@@ -2051,7 +2051,7 @@ it.effect.each(["placed", "withdrawn", "linked", "stopping"] as const)(
     }).pipe(Effect.provide(layerQueue)),
 );
 
-it.effect.each(["placed", "follow-up"] as const)(
+it.effect.each(["placed", "follow-up", "Stop before admission", "Stop after admission"] as const)(
   "settles protected Steer now as %s in its original queue slot",
   (disposition) =>
     Effect.gen(function* () {
@@ -2087,42 +2087,61 @@ it.effect.each(["placed", "follow-up"] as const)(
       assert.isTrue(reserved?.promoted);
       assert.equal(reserved.followUp.runId, selected!.id);
       assert.equal(reserved.followUp.queueOrdinal, selected!.queuePosition);
-      const owner = reserved.source.owner!;
-      assert.isTrue(
-        yield* sink.authorizePiDurableProtectedSteer(
-          { effectId: claim.id, attemptCount: claim.attemptCount, workerId },
-          owner,
-        ),
-      );
-      const sent = (yield* sink.getPiDurableDelivery(claim.id))!;
-      const common = {
-        version: 1,
-        revision: 2,
-        identity: reserved.request.identity,
-        binding: sent.binding,
-        fingerprint: sent.envelope!.fingerprint,
-      } as const;
-      const proof: PiDurableDeliveryProof =
-        disposition === "placed"
-          ? {
+      const cutBefore = disposition === "Stop before admission";
+      const cutAfter = disposition === "Stop after admission";
+      const markStop = orchestrator.dispatch({
+        type: "thread.stop",
+        threadId: stoppedThread,
+        commandId: CommandId.make("stop-during-protected-promotion"),
+      });
+      const lease = { effectId: claim.id, attemptCount: claim.attemptCount, workerId };
+      if (cutBefore) {
+        yield* markStop;
+        assert.isTrue(yield* orchestrator.sealUnsentProtectedSteer(stoppedThread, lease));
+      } else {
+        const owner = reserved.source.owner!;
+        assert.isTrue(yield* sink.authorizePiDurableProtectedSteer(lease, owner));
+        const sent = (yield* sink.getPiDurableDelivery(claim.id))!;
+        const common = {
+          version: 1,
+          revision: 2,
+          identity: reserved.request.identity,
+          binding: sent.binding,
+          fingerprint: sent.envelope!.fingerprint,
+        } as const;
+        const receipt = { id: 2, identity: common.identity, mode: "steer", afterEntry: 1 } as const;
+        if (cutAfter) {
+          assert.isTrue(
+            yield* orchestrator.commitProtectedSteer(stoppedThread, owner, {
               ...common,
               kind: "admission",
-              receipt: {
-                id: 2,
-                identity: common.identity,
-                mode: "steer",
-                status: "placed",
-                afterEntry: 1,
-                entry: 2,
-              },
-            }
-          : {
-              ...common,
-              kind: "steer-seal",
-              reason: "unplaced",
-              linkedStartKey: piDurableLinkedStartKey(claim.id),
-            };
-      assert.isTrue(yield* orchestrator.commitProtectedSteer(stoppedThread, owner, proof));
+              revision: 1,
+              receipt: { ...receipt, status: "queued" },
+            }),
+          );
+          yield* markStop;
+        }
+        const proof: PiDurableDeliveryProof =
+          disposition === "placed"
+            ? {
+                ...common,
+                kind: "admission",
+                receipt: {
+                  ...receipt,
+                  status: "placed",
+                  entry: 2,
+                },
+              }
+            : cutAfter
+              ? { ...common, kind: "declined", reason: "aborted" }
+              : {
+                  ...common,
+                  kind: "steer-seal",
+                  reason: "unplaced",
+                  linkedStartKey: piDurableLinkedStartKey(claim.id),
+                };
+        assert.isTrue(yield* orchestrator.commitProtectedSteer(stoppedThread, owner, proof));
+      }
       assert.isTrue((yield* orchestrator.dispatch(promotion)).replayed);
       const projection = yield* orchestrator.getThreadProjection(stoppedThread);
       const run = projection.runs.find(({ id }) => id === selected!.id);
@@ -2130,12 +2149,26 @@ it.effect.each(["placed", "follow-up"] as const)(
       assert.equal(projection.runs.find(({ id }) => id === after!.id)?.queuePosition, 3);
       assert.include(
         run,
-        disposition === "placed" ? { status: "cancelled" } : { status: "queued", queuePosition: 2 },
+        cutAfter || disposition === "placed"
+          ? { status: "cancelled" }
+          : { status: "queued", queuePosition: 2, ...(cutBefore ? { queueHeld: true } : {}) },
       );
       assert.equal(
         projection.messages.find(({ id }) => id === selected!.userMessageId)?.runId,
-        disposition === "placed" ? parent.id : selected!.id,
+        cutAfter || disposition === "placed" ? parent.id : selected!.id,
       );
+      if (cutAfter) {
+        assert.equal((yield* sink.getPiDurableProtectedSteer(claim.id))?.disposition, "withdrawn");
+        assert.include(
+          projection.turnItems.find(
+            (item) =>
+              item.type === "user_message" &&
+              item.messageId === selected!.userMessageId &&
+              item.runId === parent.id,
+          ),
+          { status: "cancelled" },
+        );
+      }
     }).pipe(Effect.provide(layerQueue)),
 );
 
