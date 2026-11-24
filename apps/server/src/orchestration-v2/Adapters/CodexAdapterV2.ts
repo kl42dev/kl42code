@@ -9072,9 +9072,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                       state.nativeBinding = "unknown";
                       delete state.applied;
                     }
-                    if (previousRoot !== undefined) {
-                      rootProviderThreads.set(nativeThreadId, previousRoot);
-                    }
+                    // A held goal update republishes this row: it must not carry the invalidated binding.
+                    rootProviderThreads.set(
+                      nativeThreadId,
+                      withContextPolicyEvidence(
+                        previousRoot ?? threadInput.providerThread,
+                        undefined,
+                      ),
+                    );
                     return releaseGoalUpdates(nativeThreadId);
                   }),
                 ),
@@ -9089,6 +9094,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   state.nativeBinding = "unknown";
                   delete state.applied;
                 }
+                rootProviderThreads.set(
+                  nativeThreadId,
+                  withContextPolicyEvidence(threadInput.providerThread, undefined),
+                );
                 yield* releaseGoalUpdates(nativeThreadId);
                 return yield* toProtocolError("Codex resumed a different native thread.");
               }

@@ -1649,6 +1649,7 @@ describe("CodexAdapterV2 native thread context policy", () => {
     let nextTurn = 0;
     let busy = false;
     let wrongResumeId = false;
+    let failResume = false;
     let resumeModelOverride: string | undefined;
     let failUnsubscribe = false;
     let heldUnsubscribe: Deferred.Deferred<string> | undefined;
@@ -1700,6 +1701,11 @@ describe("CodexAdapterV2 native thread context policy", () => {
                 case "thread/start":
                 case "thread/fork":
                 case "thread/resume": {
+                  if (method === "thread/resume" && failResume) {
+                    failResume = false;
+                    yield* emit({ id, error: { code: -32603, message: "fixture resume failure" } });
+                    return;
+                  }
                   const current = method === "thread/read" || method === "thread/resume";
                   const nativeId = current ? threadId : `policy-native-${++nextThread}`;
                   const loaded = nativeThreads.has(nativeId);
@@ -2013,6 +2019,37 @@ describe("CodexAdapterV2 native thread context policy", () => {
       mismatchNextResume: (value = true) => {
         wrongResumeId = value;
       },
+      failNextResume: () => {
+        failResume = true;
+      },
+      pauseGoal: Effect.fn("CodexContextPolicyTest.pauseGoal")(function* (
+        thread: OrchestrationV2ProviderThread,
+      ) {
+        const threadId = nativeId(thread);
+        yield* emit({
+          method: "thread/goal/updated",
+          params: {
+            threadId,
+            turnId: null,
+            goal: {
+              threadId,
+              objective: "fixture goal",
+              status: "paused",
+              tokenBudget: null,
+              tokensUsed: 0,
+              timeUsedSeconds: 0,
+              createdAt: 1782622440,
+              updatedAt: 1782622450,
+            },
+          },
+        });
+        while (true) {
+          const event = yield* Queue.take(events);
+          if (event.type === "provider_thread.updated" && event.providerThread.goal != null) {
+            return event.providerThread;
+          }
+        }
+      }),
       setResumeModelOverride: (value: string | undefined) => {
         resumeModelOverride = value;
       },
@@ -2861,6 +2898,37 @@ describe("CodexAdapterV2 native thread context policy", () => {
           basis: defaultsPolicy.basis,
           target: { mode: "defaults" },
         });
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "does not republish an invalidated threshold with a goal update after a failed resume",
+    () =>
+      Effect.gen(function* () {
+        for (const failure of ["wrongId", "requestError"] as const) {
+          const fixture = yield* openFixture();
+          const thread = yield* fixture.openThread(
+            admitted(`goal-${failure}`, threshold(30_000), 200_000),
+          );
+          assert.equal(fixture.nativeLimit(thread), 30_000);
+          fixture.evictSilently(thread);
+          if (failure === "wrongId") fixture.mismatchNextResume(true);
+          else fixture.failNextResume();
+
+          const failed = yield* fixture.runtime
+            .resumeThread({
+              providerThread: thread,
+              modelSelection: CODEX_TEST_MODEL_SELECTION,
+              runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            })
+            .pipe(Effect.flip);
+          assert.instanceOf(failed, ProviderAdapter.ProviderAdapterResumeThreadError);
+
+          const published = yield* fixture.pauseGoal(thread);
+          assert.equal(published.goal?.status, "paused");
+          assert.isUndefined(published.contextPolicyBinding, failure);
+          assert.isUndefined(published.contextPolicyNegotiation, failure);
+        }
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 
