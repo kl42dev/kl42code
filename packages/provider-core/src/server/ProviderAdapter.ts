@@ -448,6 +448,7 @@ export class ProviderAdapterTurnStartError extends Schema.TaggedError<ProviderAd
     threadId: ThreadId,
     providerThreadId: ProviderThreadId,
     runId: RunId,
+    providerThread: Schema.optionalKey(OrchestrationV2ProviderThread),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {

@@ -8326,6 +8326,14 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               (status === "idle" || status === "notLoaded") &&
               !(yield* hasLocalPolicyReloadBlocker(threadId, providerThread))
             ) {
+              const resetReloadState = () => {
+                const current = threadContextPolicyState(threadId, turn.threadId);
+                if (current !== undefined) {
+                  current.loaded = false;
+                  current.nativeBinding = "unknown";
+                  delete current.applied;
+                }
+              };
               const rebind = Effect.gen(function* () {
                 if (status === "idle") {
                   const unsubscribe = yield* unsubscribeNativeThread(threadId).pipe(
@@ -8352,17 +8360,24 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   );
                 yield* recordContextPolicyLoad(providerThread, plan, desiredBinding, response);
               }).pipe(
-                Effect.tapError(() => {
-                  const current = threadContextPolicyState(threadId, turn.threadId);
-                  if (current !== undefined) {
-                    current.loaded = false;
-                    current.nativeBinding = "unknown";
-                    delete current.applied;
-                  }
-                  return publishContextPolicyEvidence(providerThread, plan, {
-                    failure: "bindingFailed",
-                  });
-                }),
+                Effect.onInterrupt(() => Effect.sync(resetReloadState)),
+                Effect.catch((cause) =>
+                  Effect.gen(function* () {
+                    resetReloadState();
+                    const failedThread = yield* publishContextPolicyEvidence(providerThread, plan, {
+                      failure: "bindingFailed",
+                    });
+                    rootProviderThreads.set(threadId, failedThread);
+                    return yield* new ProviderAdapter.ProviderAdapterTurnStartError({
+                      driver: CODEX_PROVIDER,
+                      threadId: turn.threadId,
+                      providerThreadId: providerThread.id,
+                      runId: turn.runId,
+                      providerThread: failedThread,
+                      cause,
+                    });
+                  }),
+                ),
               );
               yield* rebind;
             }

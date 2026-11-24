@@ -13,6 +13,7 @@ import {
   ChatAttachmentId,
   CommandId,
   CheckpointId,
+  CheckpointScopeId,
   CodexSettings,
   type ContextPolicyCapability,
   type ContextPolicySnapshot,
@@ -21,8 +22,13 @@ import {
   type ModelSelection,
   NodeId,
   type OrchestrationV2AppThread,
+  type OrchestrationV2CheckpointScope,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
+  type OrchestrationV2Run,
+  type OrchestrationV2RunAttempt,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
@@ -79,8 +85,19 @@ import packageJson from "../../../package.json" with { type: "json" };
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as ActivePrompts from "../../provider/ActivePrompts.ts";
+import * as McpAppModelContext from "../../mcpApps/McpAppModelContext.ts";
+import * as PreviewAgentActivity from "../../preview/PreviewAgentActivity.ts";
+import * as ServerSettings from "../../serverSettings.ts";
+import * as CheckpointService from "../CheckpointService.ts";
 import * as EffectWorker from "../EffectWorker.ts";
+import * as EventSink from "../EventSink.ts";
 import * as Orchestrator from "../Orchestrator.ts";
+import * as ProviderEventIngestor from "../ProviderEventIngestor.ts";
+import * as RunExecutionService from "../RunExecutionService.ts";
+import * as RunFinalizationService from "../RunFinalizationService.ts";
+import * as ThreadCommandExecutor from "../ThreadCommandExecutor.ts";
+import * as TurnItemPositionStore from "../TurnItemPositionStore.ts";
 import * as ProviderReplayHarness from "../testkit/ProviderReplayHarness.ts";
 import { observedTurnTokenFields } from "@t3tools/provider-testing/observedTurnTokenFields";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -2474,6 +2491,147 @@ describe("CodexAdapterV2 native thread context policy", () => {
         );
         yield* fixture.takeEvents;
         yield* assertResumeDoesNotStall();
+      }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect(
+    "persists bindingFailed under RunExecutionService when rebind fails before turn/start",
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* openFixture();
+        const initial = admitted("start", threshold(30_000), 200_000);
+        const thread = yield* fixture.openThread(initial);
+        const learned = yield* fixture.send(thread, initial, 200_000);
+        const activeThread = learned.at(-1)!;
+        assert.deepEqual(activeThread.contextPolicyBinding?.result, {
+          status: "applied",
+          target: { mode: "threshold", atTokens: 30_000 },
+        });
+        assert.equal(activeThread.contextPolicyNegotiation?.basis.windowTokens, 200_000);
+
+        const changed = admitted("changed", threshold(60_000), 200_000);
+        const finalEvents = yield* Ref.make<ReadonlyArray<OrchestrationV2DomainEvent>>([]);
+        const subscriptionClosed = yield* Deferred.make<void>();
+        const runExecutionLayer = RunExecutionService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ActivePrompts.layerEmpty,
+              Layer.mock(McpAppModelContext.McpAppModelContext)({
+                forThread: () => Effect.succeed([]),
+              }),
+              Layer.mock(CheckpointService.CheckpointServiceV2)({
+                captureBaseline: () => Effect.void,
+              }),
+              Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
+                allocate: () => Effect.succeed(1),
+              }),
+              Layer.mock(EventSink.EventSinkV2)({
+                consumeProviderEvents: (source, process, after) =>
+                  source.pipe(
+                    Stream.mapEffect((event) => process(event).pipe(Effect.andThen(after))),
+                    Stream.takeUntil(Boolean),
+                    Stream.runDrain,
+                  ),
+                write: () => Effect.succeed([]),
+                writeWithEffects: (payload) =>
+                  Ref.update(finalEvents, (current) => [...current, ...payload.events]).pipe(
+                    Effect.as([]),
+                  ),
+                writeIfRunCurrent: (payload) =>
+                  Ref.update(finalEvents, (current) => [...current, ...payload.events]).pipe(
+                    Effect.as({ committed: true, storedEvents: [] }),
+                  ),
+              }),
+              IdAllocator.layer,
+              ThreadCommandExecutor.layer,
+              Layer.mock(ProviderEventIngestor.ProviderEventIngestorV2)({
+                ingestNormalized: () => Effect.succeed([]),
+              }),
+              ServerSettings.layerTest(),
+              Layer.succeed(RunFinalizationService.RunFinalizationObserver, {
+                refresh: () => Effect.void,
+                refreshRepositories: () => Effect.void,
+                refreshAfterTurn: () => Effect.void,
+              }),
+            ),
+          ),
+          Layer.provideMerge(PreviewAgentActivity.layer),
+        );
+
+        fixture.mismatchNextResume(true);
+        const runId = RunId.make("run:codex-binding-failed");
+        const attemptId = RunAttemptId.make("attempt:codex-binding-failed");
+        const rootNodeId = NodeId.make("node:codex-binding-failed");
+        const appThreadId = activeThread.appThreadId!;
+        yield* Effect.gen(function* () {
+          const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
+          yield* runExecution.startRootRun({
+            commandId: CommandId.make("command:codex-binding-failed"),
+            appThread: {
+              id: appThreadId,
+              title: "Codex policy failure",
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: appThreadId,
+              },
+            } as OrchestrationV2AppThread,
+            providerSessionId: fixture.runtime.providerSessionId,
+            session: {
+              ...fixture.runtime,
+              contextPolicyGeneration: generation,
+              // Model the async session-manager pump not draining before Fiber.interrupt(providerEventFiber).
+              subscribeEvents: Effect.succeed({
+                events: Stream.never,
+                close: Deferred.succeed(subscriptionClosed, undefined).pipe(Effect.asVoid),
+              }),
+            },
+            run: {
+              id: runId,
+              threadId: appThreadId,
+              ordinal: 2,
+              providerInstanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
+            } as OrchestrationV2Run,
+            rootNode: {
+              id: rootNodeId,
+              providerTurnId: null,
+            } as OrchestrationV2ExecutionNode,
+            checkpointScope: {
+              id: CheckpointScopeId.make("checkpoint-scope:codex-binding-failed"),
+            } as OrchestrationV2CheckpointScope,
+            providerThread: { ...activeThread, status: "active" },
+            attempt: {
+              id: attemptId,
+              providerTurnId: null,
+            } as OrchestrationV2RunAttempt,
+            attemptId,
+            providerTurnOrdinal: 2,
+            contextPolicy: changed,
+            shouldFinalizeRun: () => Effect.succeed(true),
+            message: {
+              messageId: MessageId.make("message:codex-binding-failed"),
+              text: "trigger reload failure",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          });
+          yield* Deferred.await(subscriptionClosed);
+        }).pipe(Effect.provide(runExecutionLayer));
+
+        const persistedProviderThreads = (yield* Ref.get(finalEvents)).flatMap((event) =>
+          event.type === "provider-thread.updated" ? [event.payload] : [],
+        );
+        const persisted = persistedProviderThreads.at(-1);
+        assert.isDefined(persisted);
+        assert.deepInclude(persisted?.contextPolicyBinding, {
+          threadRevision: changed.threadRevision!,
+          result: { status: "failed", reason: "bindingFailed" },
+        });
+        assert.isUndefined(persisted?.contextPolicyBinding?.previousApplied);
+        assert.isUndefined(persisted?.contextPolicyNegotiation);
       }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 });

@@ -1,4 +1,5 @@
 import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
+import { modelSelectionsEqual } from "@t3tools/shared/model";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   isDelegatedAppThread,
@@ -31,6 +32,7 @@ import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -46,6 +48,10 @@ import * as ActivePrompts from "../provider/ActivePrompts.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CheckpointService from "./CheckpointService.ts";
+import {
+  filterContextPolicyEvidence,
+  matchesContextPolicyAttachment,
+} from "./ContextPolicyAttachment.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -615,6 +621,61 @@ export class RunExecutionStartError extends Schema.TaggedError<RunExecutionStart
 }
 
 const isProviderEventStreamError = Schema.is(ProviderAdapter.ProviderAdapterEventStreamError);
+const isProviderTurnStartError = Schema.is(ProviderAdapter.ProviderAdapterTurnStartError);
+
+function mergeTurnStartFailureProviderThread(
+  current: OrchestrationV2ProviderThread,
+  squashed: unknown,
+  input: {
+    readonly threadId: ThreadId;
+    readonly contextPolicy: ContextPolicySnapshot | undefined;
+    readonly contextPolicyGeneration: string | undefined;
+  },
+): OrchestrationV2ProviderThread {
+  if (!isProviderTurnStartError(squashed) || squashed.providerThread === undefined) return current;
+  const updated = squashed.providerThread;
+  if (
+    updated.id !== current.id ||
+    updated.driver !== current.driver ||
+    updated.providerSessionId !== current.providerSessionId ||
+    updated.providerInstanceId !== current.providerInstanceId ||
+    updated.appThreadId !== input.threadId ||
+    updated.nativeThreadRef?.nativeId !== current.nativeThreadRef?.nativeId
+  )
+    return current;
+  const {
+    contextPolicyBinding: _binding,
+    contextPolicyNegotiation: _negotiation,
+    ...base
+  } = current;
+  const merged: OrchestrationV2ProviderThread = {
+    ...base,
+    ...(updated.contextUsage === null ? { contextUsage: null } : {}),
+    ...(updated.contextPolicyBinding === undefined
+      ? {}
+      : { contextPolicyBinding: updated.contextPolicyBinding }),
+    ...(updated.contextPolicyNegotiation === undefined
+      ? {}
+      : { contextPolicyNegotiation: updated.contextPolicyNegotiation }),
+  };
+  return filterContextPolicyEvidence(merged, (evidence) => {
+    const { attachment, basis } = evidence;
+    return (
+      !("quality" in evidence) &&
+      input.contextPolicyGeneration !== undefined &&
+      attachment.generation === input.contextPolicyGeneration &&
+      matchesContextPolicyAttachment(attachment, merged) &&
+      (basis.windowTokens === undefined ||
+        merged.contextUsage?.maxTokens === undefined ||
+        basis.windowTokens === merged.contextUsage.maxTokens) &&
+      (input.contextPolicy === undefined ||
+        (modelSelectionsEqual(basis.modelSelection, input.contextPolicy.basis.modelSelection) &&
+          (!("result" in evidence) ||
+            (evidence.threadRevision === input.contextPolicy.threadRevision &&
+              Equal.equals(evidence.key, input.contextPolicy.key)))))
+    );
+  });
+}
 
 export class RunExecutionIngestError extends Schema.TaggedError<RunExecutionIngestError>()(
   "RunExecutionIngestError",
@@ -2327,6 +2388,13 @@ export const layer: Layer.Layer<
             }).pipe(
               Effect.andThen(Fiber.interrupt(providerEventFiber)),
               Effect.andThen(Ref.get(latestProviderThread)),
+              Effect.map((providerThread) =>
+                mergeTurnStartFailureProviderThread(providerThread, Cause.squash(cause), {
+                  threadId: input.run.threadId,
+                  contextPolicy: input.contextPolicy,
+                  contextPolicyGeneration: input.session.contextPolicyGeneration,
+                }),
+              ),
               Effect.flatMap((providerThread) =>
                 Ref.get(latestTurnItemOrdinal).pipe(
                   Effect.flatMap((latestItemOrdinal) =>
