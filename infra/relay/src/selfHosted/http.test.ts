@@ -723,10 +723,42 @@ describe("self-hosted HTTP routes", () => {
         members: expect.arrayContaining([{ ...named, role: "member", enabled: true }]),
       });
 
+      const promoted = yield* send(`${rosterPath}/${identity.userId}`, {
+        ...json({ role: "admin" }, adminHeaders),
+        method: "PUT",
+      });
+      expect(promoted.status).toBe(200);
+      const disabled = yield* activateTestUser(auth, admin.accessToken, {
+        username: "disabled-member",
+        password: Redacted.make("test member passphrase"),
+      });
+      yield* auth.setUserStatus(admin.accessToken, disabled.account.userId, false);
+      const pending = yield* auth.issueInvitation(admin.accessToken, {
+        username: "pending-name",
+        purpose: "activate",
+      });
+      const redeemed = yield* auth.issueInvitation(admin.accessToken, {
+        username: "ticket-name",
+        purpose: "activate",
+      });
+      const { ticket } = yield* auth.redeemInvitation(redeemed.code);
+      const bearer = (credential: Redacted.Redacted<string>) => ({
+        authorization: `Bearer ${Redacted.value(credential)}`,
+      });
       for (const [path, displayName, headers, status, code] of [
         [ownPath, name, undefined, 401, "invalid_session"],
         [adminPath(identity.userId), name, undefined, 401, "invalid_session"],
         [adminPath(admin.account.userId), name, memberHeaders, 403, "admin_required"],
+        [ownPath, name, bearer(disabled.accessToken), 401, "invalid_session"],
+        [ownPath, name, bearer(pending.code), 401, "invalid_session"],
+        [ownPath, name, bearer(ticket), 401, "invalid_session"],
+        [
+          ownPath,
+          name,
+          { authorization: "Bearer header.payload.signature" },
+          401,
+          "invalid_session",
+        ],
         [
           adminPath("00000000-0000-4000-a000-000000000000"),
           name,
@@ -763,10 +795,6 @@ describe("self-hosted HTTP routes", () => {
         .toEqual({ account: member.account, expiresAt: member.expiresAt });
 
       const invitationsPath = WS_CONNECT_AUTH_PATHS.invitations;
-      const pending = yield* auth.issueInvitation(admin.accessToken, {
-        username: "pending-name",
-        purpose: "activate",
-      });
       const namedPending = {
         userId: pending.invitation.userId,
         username: pending.invitation.username,
@@ -777,8 +805,18 @@ describe("self-hosted HTTP routes", () => {
         .soft([namedWhilePending.status, yield* read(namedWhilePending)])
         .toEqual([200, { account: namedPending }]);
       expect.soft(yield* read(yield* send(invitationsPath, { headers: adminHeaders }))).toEqual({
-        pendingUsers: [namedPending],
-        invitations: [{ ...pending.invitation, displayName: name }],
+        pendingUsers: [
+          namedPending,
+          { userId: redeemed.invitation.userId, username: redeemed.invitation.username },
+        ],
+        invitations: [
+          { ...pending.invitation, displayName: name },
+          {
+            ...redeemed.invitation,
+            redeemedAt: expect.any(String),
+            ticketExpiresAt: expect.any(String),
+          },
+        ],
       });
 
       yield* setName(adminPath(identity.userId), name, adminHeaders);
@@ -1045,6 +1083,12 @@ describe("self-hosted HTTP routes", () => {
       if (!team) return yield* Effect.die("Expected the original team");
       const roster = `${WS_CONNECT_TEAM_PATHS.teams}/${team.id}`;
       const routes = [
+        ["PATCH", WS_CONNECT_AUTH_PATHS.displayName, null],
+        [
+          "PATCH",
+          WS_CONNECT_AUTH_PATHS.userDisplayName.replace(":userId", user.userId),
+          "admin_required",
+        ],
         ["PATCH", WS_CONNECT_AUTH_PATHS.user.replace(":userId", user.userId), "admin_required"],
         ["POST", WS_CONNECT_AUTH_PATHS.invitations, "admin_required"],
         ["POST", WS_CONNECT_AUTH_PATHS.users, "admin_required"],
@@ -1100,7 +1144,9 @@ describe("self-hosted HTTP routes", () => {
         const authCode =
           forbidden === "registry_space_forbidden" ? "auth_invalid" : "invalid_session";
         yield* check(method, path, "A".repeat(43), 401, authCode);
-        yield* check(method, path, Redacted.value(member.accessToken), 403, forbidden);
+        if (forbidden !== null) {
+          yield* check(method, path, Redacted.value(member.accessToken), 403, forbidden);
+        }
       }
 
       yield* check(
@@ -1183,6 +1229,12 @@ describe("self-hosted HTTP routes", () => {
         ["POST", WS_CONNECT_TEAM_PATHS.adminTeams, admin.accessToken],
         ["POST", paths.invitations, admin.accessToken],
         ["PATCH", paths.user.replace(":userId", admin.account.userId), admin.accessToken],
+        ["PATCH", paths.displayName, admin.accessToken],
+        [
+          "PATCH",
+          paths.userDisplayName.replace(":userId", admin.account.userId),
+          admin.accessToken,
+        ],
         ["POST", paths.completeActivation, Redacted.value(ticket)],
       ] as const;
       for (const [method, path, credential] of routes) {
