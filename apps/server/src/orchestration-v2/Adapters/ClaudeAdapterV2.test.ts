@@ -23372,7 +23372,11 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           yield* h.awaitTerminal(2);
           expectedTurns = 2;
         } else {
-          yield* h.runtime.interruptTurn({ providerThread, requestRuntimeRestart: true });
+          yield* h.runtime.interruptTurn({
+            providerThread,
+            providerTurnId: h.terminalEvents().at(-1)!.providerTurnId,
+            requestRuntimeRestart: true,
+          });
           yield* Queue.take(h.systemNoticeReceipts);
         }
 
@@ -23489,6 +23493,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const stop = yield* h.runtime
         .interruptTurn({
           providerThread: h.providerThread,
+          providerTurnId: h.terminalEvents().at(-1)!.providerTurnId,
           requestRuntimeRestart: true,
         })
         .pipe(Effect.forkScoped({ startImmediately: true }));
