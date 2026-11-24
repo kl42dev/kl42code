@@ -10,5 +10,10 @@
     "management": 1,
     "data": { "major": 1, "minor": 8 },
     "storage": { "format": 2, "writer": "1.6.0" }
+  },
+  "currentRunOnly": {
+    "feature": "current-run-only-v1",
+    "writer": "1.6.0-t3-current-run-only.1",
+    "patchSha256": "8490666fab6e2f59d9d3141131cb403ea0da602ab75e1591b2b36896eaf6e618"
   }
 }

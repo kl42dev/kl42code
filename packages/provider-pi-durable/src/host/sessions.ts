@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- the lease holder opens local Pi SQLite storage.
 import * as NodeFS from "node:fs";
+import * as NativeLibrary from "@earendil-works/pi-durable";
 import {
   AgentDoc,
   CompactionTask,
@@ -23,15 +24,18 @@ import {
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import {
   PiDurableRuntime,
+  type PiDurableAdmissionKey,
   type PiDurableBinding,
   type PiDurableExecution,
   type PiDurableExecutionPolicy,
   type PiDurableInput,
   type PiDurableMaintenanceInput,
+  type PiDurableProtectedSteer,
   type PiDurableWorkCounts,
 } from "@t3tools/contracts/piDurableHost";
 import * as Schema from "effect/Schema";
 
+import pin from "../../runtime/pin.json" with { type: "json" };
 import {
   checkPrivateFile,
   ensureLeaseFile,
@@ -40,7 +44,10 @@ import {
   writePrivateFile,
 } from "../paths.ts";
 import { allowsPiDurableExecution } from "../executionPolicy.ts";
-import { admissionFingerprint } from "../protocol/admissionFingerprint.ts";
+import {
+  admissionFingerprint,
+  protectedSteerFingerprint,
+} from "../protocol/admissionFingerprint.ts";
 import { HostError, sameRuntimePin } from "../protocol/management.ts";
 import type { ManagedModelConfiguration } from "./models.ts";
 import type { CodingExecutionFactory } from "./codingTools.ts";
@@ -50,8 +57,10 @@ import type { InstructionRevision } from "./instructions.ts";
 import {
   admitNativeCompaction,
   admitNativeInput,
+  admitProtectedSteer,
   lookupNativeAdmission,
   lookupNativeMaintenance,
+  lookupProtectedSteer,
   nativeThreadId,
   ownsNativeWork,
 } from "./nativeBinding.ts";
@@ -204,6 +213,12 @@ function workCounts(graph: TaskGraph): PiDurableWorkCounts {
 
 export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
   const { context, options } = runtime;
+  const writer = owner.record.runtime;
+  const currentRunOnly =
+    writer.storage.format === pin.protocol.storage.format &&
+    writer.storage.writer === pin.currentRunOnly.writer &&
+    writer.piDurableVersion === pin.libraries["@earendil-works/pi-durable"] &&
+    Reflect.get(NativeLibrary, "T3_CURRENT_RUN_ONLY") === pin.currentRunOnly.writer;
   const slots = new Map<string, Slot>();
   const listeners = new Set<() => void>();
   let closing: Promise<void> | undefined;
@@ -258,6 +273,9 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
     create: boolean,
     creationId?: string,
   ): Promise<Storage> {
+    if (writer.storage.writer === pin.currentRunOnly.writer && !currentRunOnly) {
+      throw new HostError({ code: "incompatible-storage" });
+    }
     const files = prepareDatabase(owner, storageId, create, creationId);
     const db = await openNodeSqliteStorage(files.database);
     const { settings } = options;
@@ -758,6 +776,66 @@ export function makeNativeSessions(owner: Owner, runtime: NativeRuntime) {
             (tx) => lookupNativeAdmission(tx, conversation, deliveryId, fingerprint),
             context,
           ),
+        guard,
+      ),
+    lookupProtectedSteer: (binding: PiDurableBinding, key: PiDurableAdmissionKey, guard: Guard) =>
+      use(
+        binding,
+        ({ conversation }) => {
+          if (!currentRunOnly) throw new HostError({ code: "unsupported-operation" });
+          return conversation.commit(
+            (tx) => lookupProtectedSteer(tx, conversation, binding, key),
+            context,
+          );
+        },
+        guard,
+      ),
+    submitProtectedSteer: (
+      binding: PiDurableBinding,
+      steer: PiDurableProtectedSteer,
+      guard: Guard,
+      admission: "open" | "existing-work-only",
+      authorizeModel: Guard,
+      policy?: PiDurableExecutionPolicy,
+    ) =>
+      use(
+        binding,
+        async ({ conversation, instanceId }, storage) => {
+          if (!currentRunOnly) throw new HostError({ code: "unsupported-operation" });
+          const fingerprint = protectedSteerFingerprint(instanceId, binding, steer);
+          await conversation.commit(async (tx) => {
+            const current = await tx.doc(AgentDoc, conversation.id);
+            return admitProtectedSteer(
+              tx,
+              conversation,
+              binding,
+              steer,
+              fingerprint,
+              () => {
+                guard();
+                if (admission !== "open") throw new HostError({ code: "replacement-blocked" });
+                assertAdmitting(storage, binding.conversationId);
+              },
+              () => {
+                authorizeModel();
+                storage.execution?.authorize(binding.conversationId, policy);
+                if (resolveModel(current.model) === undefined) {
+                  throw new HostError({ code: "model-unavailable" });
+                }
+              },
+            );
+          }, context);
+          const proof = await conversation.commit(
+            (tx) =>
+              lookupProtectedSteer(tx, conversation, binding, {
+                deliveryId: steer.identity.deliveryId,
+                fingerprint,
+              }),
+            context,
+          );
+          if (proof === null) throw new HostError({ code: "session-failed" });
+          return proof;
+        },
         guard,
       ),
     abort: (binding: PiDurableBinding, background = false, guard: Guard = unguarded) =>

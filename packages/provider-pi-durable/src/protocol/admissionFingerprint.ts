@@ -4,6 +4,7 @@ import type {
   PiDurableBinding,
   PiDurableInput,
   PiDurableMaintenanceInput,
+  PiDurableProtectedSteer,
   PiDurableWaitV1,
   PiDurableDecisionV1,
 } from "@t3tools/contracts/piDurableHost";
@@ -66,6 +67,19 @@ export function maintenanceFingerprint({
 
 function digestIdentity(parts: ReadonlyArray<string | number>) {
   return NodeCrypto.createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+
+export function protectedSteerFingerprint(
+  instanceId: string,
+  binding: PiDurableBinding,
+  { identity, text, target }: PiDurableProtectedSteer,
+) {
+  return digestIdentity([
+    "pi-durable-protected-steer-v1",
+    admissionFingerprint(instanceId, binding, { mode: "steer", identity, text }),
+    target.deliveryId,
+    target.fingerprint,
+  ]);
 }
 
 export function piDurableWaitId(

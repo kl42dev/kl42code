@@ -103,6 +103,30 @@ localStorage("recovers an interrupted reserved creation and refuses a different 
   }),
 );
 
+localStorage("refuses an unverified current-run-only writer before creating storage", () =>
+  Effect.promise(async () => {
+    using home = nativeHome();
+    const owner = nativeStorageOwner({
+      ...home.input,
+      runtime: {
+        ...home.input.runtime,
+        piDurableVersion: "1.6.1",
+        storage: { format: 2, writer: "1.6.0-t3-current-run-only.1" },
+      },
+    });
+    const runtime = await offlineRuntime([]);
+    const sessions = makeNativeSessions(owner, runtime);
+    try {
+      await expect(sessions.create(fixtureStorageId)).rejects.toMatchObject({
+        code: "incompatible-storage",
+      });
+      expect(NodeFS.readdirSync(owner.paths.storageRoot)).not.toContain(fixtureStorageId);
+    } finally {
+      await sessions.interruptAndClose();
+    }
+  }),
+);
+
 localStorage("looks up the same maintenance receipt after reopening the native store", () =>
   Effect.promise(async () => {
     using home = nativeHome();
@@ -739,25 +763,40 @@ for (const { boundary, reason, requests } of [
   { boundary: "queued reset", reason: "t3_follow_up", requests: 1 },
   { boundary: "turn limit", reason: "t3_follow_up", requests: 1 },
   { boundary: "model error", reason: "t3_follow_up", requests: 1 },
+  { boundary: "scheduler fault", reason: "t3_follow_up", requests: 1 },
+  { boundary: "abort before placement", reason: "aborted", requests: 1 },
 ]) {
   localStorage(`settles a current-run-only steer at ${boundary}`, () =>
     Effect.promise(async () => {
       using home = nativeHome();
       const entered = Promise.withResolvers<void>();
       const answer = Promise.withResolvers<string>();
+      let fault = false;
       const runtime = await offlineRuntime([
         (_context, helpers) => {
           entered.resolve();
-          if (boundary === "final answer") return answer.promise;
-          return answer.promise.then(() =>
-            boundary === "model error"
+          if (boundary === "final answer" || boundary === "abort before placement") {
+            return answer.promise;
+          }
+          return answer.promise.then(() => {
+            fault = boundary === "scheduler fault";
+            return boundary === "model error" || fault
               ? { ...helpers.reply(""), stopReason: "error", errorMessage: "Fixture failure" }
-              : helpers.reply(helpers.call("unoffered_test_tool", {})),
-          );
+              : helpers.reply(helpers.call("unoffered_test_tool", {}));
+          });
         },
         "Successor model response.",
       ]);
-      const sessions = makeNativeSessions(nativeStorageOwner(home.input), runtime);
+      const sessions = makeNativeSessions(nativeStorageOwner(home.input), {
+        ...runtime,
+        options: {
+          ...runtime.options,
+          settings() {
+            if (fault) throw new Error("Fixture scheduler fault");
+            return runtime.options.settings;
+          },
+        },
+      });
       try {
         const { binding } = await sessions.create(fixtureStorageId);
         if (boundary === "turn limit") {
@@ -792,9 +831,23 @@ for (const { boundary, reason, requests } of [
             return [steer, ordinary?.id] as const;
           },
         );
-        answer.resolve("Root answer.");
         await sessions.withSession(binding, async (session) => {
           const { context, conversation } = session;
+          if (boundary === "abort before placement") {
+            const aborted = conversation.abort(context);
+            try {
+              const submission = await session.harness.submission(steer, context);
+              expect(await submission?.wait(context)).toMatchObject({
+                status: "unanswered",
+                reason: "aborted",
+              });
+            } finally {
+              answer.resolve("Root answer.");
+              await aborted;
+            }
+          } else {
+            answer.resolve("Root answer.");
+          }
           const receipt = await waitForAnswer(session, steer);
           if (reason === undefined) {
             const rootReceipt = await waitForAnswer(session, root.id);
@@ -807,6 +860,12 @@ for (const { boundary, reason, requests } of [
           if (ordinary !== undefined) {
             expect(await waitForAnswer(session, ordinary)).toMatchObject({ status: "done" });
           }
+          if (boundary === "scheduler fault") {
+            expect(await waitForAnswer(session, root.id)).toMatchObject({
+              status: "unanswered",
+              reason: "faulted",
+            });
+          }
           expect(
             await conversation.commit(
               async (tx) => (await tx.doc(InboxDoc, conversation.id)).items.length,
@@ -816,6 +875,7 @@ for (const { boundary, reason, requests } of [
         });
         expect(runtime.calls()).toBe(requests);
       } finally {
+        fault = false;
         answer.resolve("Fixture cleanup.");
         await sessions.interruptAndClose();
       }

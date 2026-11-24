@@ -166,6 +166,17 @@ export const PiDurableInput = Schema.Struct({
 });
 export type PiDurableInput = typeof PiDurableInput.Type;
 
+const PiDurableAdmissionKey = Schema.Struct({ deliveryId: DeliveryId, fingerprint: Digest });
+export type PiDurableAdmissionKey = typeof PiDurableAdmissionKey.Type;
+
+export const PiDurableProtectedSteer = Schema.Struct({
+  version: Schema.Literal(1),
+  identity: PiDurableDeliveryIdentity,
+  text: PiDurableInput.fields.text,
+  target: PiDurableAdmissionKey,
+});
+export type PiDurableProtectedSteer = typeof PiDurableProtectedSteer.Type;
+
 const shortText = (length: number) => Schema.String.check(Schema.isMaxLength(length));
 const safeNumber = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
 
@@ -699,6 +710,13 @@ export const PiDurableSessionCommand = Schema.Union([
     instructionRevision: Schema.optionalKey(UUID),
   }),
   command("lookup-admission", { ...bindingField, deliveryId: DeliveryId, fingerprint: Digest }),
+  command("submit-protected-steer", {
+    ...bindingField,
+    ...modelRevision,
+    ...policy,
+    steer: PiDurableProtectedSteer,
+  }),
+  command("lookup-protected-steer", { ...bindingField, ...PiDurableAdmissionKey.fields }),
   command("lookup-maintenance", { ...bindingField, deliveryId: DeliveryId, fingerprint: Digest }),
   command("abort", {
     ...bindingField,
@@ -769,6 +787,8 @@ const SessionResult = Schema.Union([
   result("deliver-decision", { outcome: PiDurableDecisionResult }),
   result("submit", { receipt: Admission }),
   result("lookup-admission", { receipt: Schema.NullOr(Admission) }),
+  result("submit-protected-steer", { proof: PiDurableDeliveryProof }),
+  result("lookup-protected-steer", { proof: Schema.NullOr(PiDurableDeliveryProof) }),
   result("lookup-maintenance", {
     receipt: Schema.NullOr(
       Schema.Struct({

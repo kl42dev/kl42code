@@ -32,7 +32,8 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
     {
       instanceModels,
       acknowledgeBoundStop,
-    }: { instanceModels: boolean; acknowledgeBoundStop: boolean },
+      currentRunOnly = false,
+    }: { instanceModels: boolean; acknowledgeBoundStop: boolean; currentRunOnly?: boolean },
   ) {
     const subscriptions = new Map<string, Subscription>();
     const instructions = makeInstructionStaging();
@@ -98,6 +99,11 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
       let start: (() => void) | undefined;
       let startAbort: (() => void) | undefined;
       let pendingSubscriptionId: string | undefined;
+      function protectedSteerGuard() {
+        if (!currentRunOnly) throw new HostError({ code: "unsupported-operation" });
+        guard();
+        if (authority.signal.aborted) throw new HostError({ code: "stale-controller" });
+      }
       try {
         const result = await run();
         guard();
@@ -259,6 +265,31 @@ export function makeSessionProtocol(owner: Owner, runtime: NativeRuntime) {
                   guard,
                 )) ?? null,
             };
+          case "submit-protected-steer": {
+            const { binding, steer, modelRevision, policy } = command.body;
+            return {
+              method: command.method,
+              proof: await sessions.submitProtectedSteer(
+                binding,
+                steer,
+                protectedSteerGuard,
+                admission,
+                () => authorizeModel(modelRevision),
+                policy,
+              ),
+            };
+          }
+          case "lookup-protected-steer": {
+            const { binding, deliveryId, fingerprint } = command.body;
+            return {
+              method: command.method,
+              proof: await sessions.lookupProtectedSteer(
+                binding,
+                { deliveryId, fingerprint },
+                protectedSteerGuard,
+              ),
+            };
+          }
           case "lookup-maintenance":
             return {
               method: command.method,

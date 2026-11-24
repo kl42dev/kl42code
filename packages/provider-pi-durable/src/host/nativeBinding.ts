@@ -15,13 +15,20 @@ import {
 import {
   PiDurableDeliveryIdentity,
   PiDurableImageAttachment,
+  PiDurableSteerSeal,
+  type PiDurableAdmissionKey,
   type PiDurableBinding,
+  type PiDurableDeliveryProof,
   type PiDurableInput,
   type PiDurableMaintenanceInput,
+  type PiDurableProtectedSteer,
 } from "@t3tools/contracts/piDurableHost";
 import * as Schema from "effect/Schema";
 
-import { maintenanceFingerprint } from "../protocol/admissionFingerprint.ts";
+import {
+  maintenanceFingerprint,
+  piDurableLinkedStartKey,
+} from "../protocol/admissionFingerprint.ts";
 import { HostError } from "../protocol/management.ts";
 import { replaceInstructions, type InstructionRevision } from "./instructions.ts";
 
@@ -36,6 +43,7 @@ const StoredAdmission = Schema.Struct({
   // File and extraction paths in the prepared prompt can change after admission.
   attachedMessageFingerprint: Schema.optionalKey(Fingerprint),
   afterEntry: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  currentRunOnly: Schema.optionalKey(Schema.Int.check(Schema.isGreaterThan(0))),
   attachments: Schema.optionalKey(Schema.mutable(Schema.Array(PiDurableImageAttachment.fields.id))),
 });
 type StoredAdmission = typeof StoredAdmission.Type;
@@ -63,6 +71,9 @@ export const NativeBindings = defineDoc<{
 export const NativeUserEntry = defineEntry<StoredAdmission>("t3.input");
 const SteerReceiptEntry = defineEntry<StoredAdmission>("t3.steer-receipt");
 const steerReceiptKey = (deliveryId: string) => `t3:steer-receipt:${deliveryId}`;
+const SteerSealEntry = defineEntry<PiDurableSteerSeal>("t3.steer-seal");
+const steerSealKey = (deliveryId: string) => `t3:steer-seal:${deliveryId}`;
+const isSteerSeal = Schema.is(PiDurableSteerSeal);
 const INPUT_KEY_PREFIX = "t3:input:";
 const inputKey = (deliveryId: string) => INPUT_KEY_PREFIX + deliveryId;
 
@@ -111,6 +122,182 @@ function boundReceipt(record: SubmissionRecord, admission: StoredAdmission) {
   return { ...publicReceipt(record), identity, mode, afterEntry };
 }
 
+function steerSeal(
+  binding: PiDurableBinding,
+  identity: PiDurableProtectedSteer["identity"],
+  fingerprint: string,
+  reason: PiDurableSteerSeal["reason"],
+  revision: number,
+): PiDurableSteerSeal {
+  return {
+    version: 1,
+    kind: "steer-seal",
+    identity,
+    binding,
+    fingerprint,
+    revision,
+    reason,
+    linkedStartKey: piDurableLinkedStartKey(identity.deliveryId),
+  };
+}
+
+export async function lookupProtectedSteer(
+  tx: Tx,
+  conversation: Conversation,
+  binding: PiDurableBinding,
+  { deliveryId, fingerprint }: PiDurableAdmissionKey,
+): Promise<PiDurableDeliveryProof | null> {
+  const seal = await tx.submissionByRequest(conversation.id, steerSealKey(deliveryId));
+  if (seal !== undefined) {
+    const entry = seal.entry === undefined ? undefined : await tx.entry(SteerSealEntry, seal.entry);
+    const proof = entry?.data;
+    if (
+      entry?.conversationId !== conversation.id ||
+      !isSteerSeal(proof) ||
+      proof.identity.deliveryId !== deliveryId ||
+      proof.binding.storageId !== binding.storageId ||
+      proof.binding.conversationId !== binding.conversationId
+    ) {
+      throw new HostError({ code: "incompatible-storage" });
+    }
+    if (proof.fingerprint !== fingerprint) throw new HostError({ code: "admission-conflict" });
+    return proof;
+  }
+
+  const existing = await findAdmission(tx, conversation, deliveryId);
+  if (existing === undefined) return null;
+  const { record, admission } = existing;
+  if (admission.currentRunOnly === undefined || admission.fingerprint !== fingerprint) {
+    throw new HostError({ code: "admission-conflict" });
+  }
+  const { identity, afterEntry } = admission;
+  const proof = { version: 1 as const, binding, identity, fingerprint };
+  const receipt = { id: record.id, deliveryId, mode: "steer" as const, identity, afterEntry };
+  if (record.entry !== undefined) {
+    return {
+      ...proof,
+      kind: "admission",
+      revision: 2,
+      receipt: { ...receipt, status: "placed", entry: record.entry },
+    };
+  }
+  if (record.status === "queued") {
+    return { ...proof, kind: "admission", revision: 1, receipt: { ...receipt, status: "queued" } };
+  }
+  if (record.status === "unanswered" && record.reason === "t3_follow_up") {
+    return steerSeal(binding, identity, fingerprint, "unplaced", 2);
+  }
+  if (record.status === "unanswered" && record.reason === "aborted") {
+    return { ...proof, kind: "declined", revision: 2, reason: "aborted" };
+  }
+  throw new HostError({ code: "incompatible-storage" });
+}
+
+async function recordSteerReceipt(tx: Tx, conversation: Conversation, admission: StoredAdmission) {
+  const entry = await tx.appendEntry(SteerReceiptEntry, conversation.id, { data: admission });
+  await tx.createSubmission({
+    type: "write",
+    status: "done",
+    conversationId: conversation.id,
+    requestId: steerReceiptKey(admission.identity.deliveryId),
+    entry: entry.id,
+  });
+}
+
+export async function admitProtectedSteer(
+  tx: Tx,
+  conversation: Conversation,
+  binding: PiDurableBinding,
+  steer: PiDurableProtectedSteer,
+  fingerprint: string,
+  authorizeRoute: () => void,
+  authorizePlacement: () => void,
+) {
+  const { identity, target } = steer;
+  const lookup = { deliveryId: identity.deliveryId, fingerprint };
+  if (await lookupProtectedSteer(tx, conversation, binding, lookup)) return;
+  const original = await findAdmission(tx, conversation, target.deliveryId);
+  if (original === undefined) throw new HostError({ code: "binding-missing" });
+  const root = original.admission;
+  if (
+    root.mode !== "start" ||
+    root.identity.runId !== identity.runId ||
+    root.identity.attemptId !== identity.attemptId ||
+    root.identity.providerTurnId !== identity.providerTurnId ||
+    (root.attachedMessageFingerprint ?? root.fingerprint) !== target.fingerprint ||
+    original.record.entry === undefined
+  ) {
+    throw new HostError({ code: "admission-conflict" });
+  }
+
+  const live = await tx.doc(LiveDoc, conversation.id);
+  const bindings = await tx.doc(NativeBindings, conversation.id);
+  const inbox = await tx.doc(InboxDoc, conversation.id);
+  const ownerEntry = original.record.entry;
+  let reason: PiDurableSteerSeal["reason"] | undefined;
+  if (live.run === undefined) {
+    if (original.record.status === "placed") throw new HostError({ code: "binding-missing" });
+    reason = "idle";
+  } else if (live.run.first !== ownerEntry) {
+    const ownerId = bindings.run?.admission.identity.deliveryId;
+    const owner =
+      ownerId === undefined ? undefined : await findAdmission(tx, conversation, ownerId);
+    if (
+      owner?.admission.mode !== "start" ||
+      owner.record.id !== bindings.run?.submissionId ||
+      owner.record.entry === undefined ||
+      owner.record.entry !== live.run.first ||
+      original.record.status === "placed"
+    ) {
+      throw new HostError({ code: "binding-missing" });
+    }
+    reason = "foreign-owner";
+  } else if (bindings.run?.submissionId !== original.record.id) {
+    throw new HostError({ code: "binding-missing" });
+  } else if (live.run.afterRun !== undefined || live.run.yield !== undefined) {
+    reason = "ended";
+  } else if ((bindings.steers?.length ?? 0) >= MAX_STEERS_PER_RUN) {
+    reason = "capacity";
+  }
+
+  if (reason !== undefined) {
+    authorizeRoute();
+    const proof = steerSeal(binding, identity, fingerprint, reason, 1);
+    const entry = await tx.appendEntry(SteerSealEntry, conversation.id, { data: proof });
+    await tx.createSubmission({
+      type: "write",
+      status: "done",
+      conversationId: conversation.id,
+      requestId: steerSealKey(identity.deliveryId),
+      entry: entry.id,
+    });
+    return;
+  }
+  if (inbox.items.some((item) => item.mode !== "write" && item.currentRunOnly !== undefined)) {
+    throw new HostError({ code: "session-busy" });
+  }
+  const admission: StoredAdmission = {
+    version: 1,
+    mode: "steer",
+    identity,
+    fingerprint,
+    currentRunOnly: ownerEntry,
+    afterEntry: (await tx.latestEntryId(conversation.id)) ?? 0,
+  };
+  authorizeRoute();
+  authorizePlacement();
+  const id = await conversation.submit(tx, {
+    type: "input",
+    requestId: inputKey(identity.deliveryId),
+    content: steer.text,
+    entry: { kind: NativeUserEntry.kind, data: admission },
+    whenBusy: "steer",
+    currentRunOnly: ownerEntry,
+  });
+  (bindings.steers ??= []).push({ submissionId: id, admission });
+  await recordSteerReceipt(tx, conversation, admission);
+}
+
 export async function lookupNativeAdmission(
   tx: Tx,
   conversation: Conversation,
@@ -138,6 +325,9 @@ export async function admitNativeInput(
   instructions?: InstructionRevision,
 ) {
   const { identity, mode } = input;
+  if (await tx.submissionByRequest(conversation.id, steerSealKey(identity.deliveryId))) {
+    throw new HostError({ code: "admission-conflict" });
+  }
   const previous = await findAdmission(tx, conversation, identity.deliveryId);
   if (previous !== undefined) {
     const { attachedMessageFingerprint } = fingerprints;
@@ -210,16 +400,9 @@ export async function admitNativeInput(
     doc.steers = [];
     delete doc.maintenance;
   } else {
+    // A withdrawn steer has no user entry to index its identity.
     (doc.steers ??= []).push(bound);
-    // A withdrawn steer may never get a user entry. A native write receipt indexes its identity only.
-    const entry = await tx.appendEntry(SteerReceiptEntry, conversation.id, { data: admission });
-    await tx.createSubmission({
-      type: "write",
-      status: "done",
-      conversationId: conversation.id,
-      requestId: steerReceiptKey(identity.deliveryId),
-      entry: entry.id,
-    });
+    await recordSteerReceipt(tx, conversation, admission);
   }
   return true;
 }
